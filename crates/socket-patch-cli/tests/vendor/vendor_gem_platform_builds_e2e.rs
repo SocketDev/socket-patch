@@ -3196,3 +3196,24 @@ fn the_contract_and_the_guide_say_what_the_cli_says() {
         );
     }
 }
+
+/// The contract and the guide say which releases read a gem vendored as
+/// platform gems. Released 5.1.0 was run on such a copy: it has no
+/// platform-gem vendoring, its `vendor --check` fails and its `vex` leaves
+/// the gem out, so both say to use the release that vendored the copy or
+/// a later one.
+#[test]
+fn the_contract_and_the_guide_say_which_releases_read_a_platform_gem_copy() {
+    let cli = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for doc in ["CLI_CONTRACT.md", "../../docs/ecosystems.md"] {
+        let text = std::fs::read_to_string(cli.join(doc))
+            .unwrap_or_else(|e| panic!("{doc}: {e}"))
+            .replace("\r\n", "\n");
+        assert!(
+            text.contains(
+                "5.1.0 and earlier have no platform-gem vendoring and do not read such a copy"
+            ) && text.contains("the release that vendored it or a later one"),
+            "{doc}"
+        );
+    }
+}
