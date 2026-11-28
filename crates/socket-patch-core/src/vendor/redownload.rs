@@ -362,6 +362,7 @@ pub async fn restore_with_list(
                             record,
                             &name,
                             &trees,
+                            None,
                             &stage,
                             uuid_dir,
                             true,
@@ -483,6 +484,22 @@ pub async fn restore_with_list(
                 warnings.push(warning);
             }
         }
+        // A gem vendored as platform gems is finished as on every path
+        // that places its trees, before they are moved in: the uuid dir's
+        // metadata (a write that fails is a warning), then git's word on
+        // the commit. Refused, the copy is as it was.
+        if entry.ecosystem == "gem" && !file_shaped && !entry.gem_tree_platforms().is_empty() {
+            let copy_rel = entry.artifact.path.replace('\\', "/");
+            let placing = super::gem::CopyStep::Placing(&stage);
+            let finished =
+                super::gem::finish_platform_copy(root, &copy_rel, placing, false, &mut warnings);
+            if let Err(refusal) = finished.await {
+                if let Some(real_uuid_dir) = artifact.parent() {
+                    super::gem::remove_metadata_alone(real_uuid_dir).await;
+                }
+                return Err(detail(refusal).into());
+            }
+        }
         let swapped = if file_shaped {
             let result = tokio::fs::rename(&stage, &artifact).await;
             if result.is_ok() {
@@ -520,15 +537,6 @@ pub async fn restore_with_list(
                 .await
                 .map_err(|e| format!("cannot restore the vendored dir's git metadata: {e}"))?;
         }
-    } else if entry.ecosystem == "gem" && !entry.gem_tree_platforms().is_empty() {
-        // A gem vendored as platform gems is finished as on every other
-        // path that puts its trees in place: the uuid dir's metadata (a
-        // write that fails is a warning), then git's word on the commit.
-        let copy_rel = entry.artifact.path.replace('\\', "/");
-        let inventory = entry.artifact.file_inventory.as_ref();
-        super::gem::finish_platform_copy(root, &copy_rel, inventory, false, &mut warnings)
-            .await
-            .map_err(detail)?;
     }
     // The jar that vendored mode keeps for the hub of a Bazel workspace
     // alone is one file of a directory that is a repository: the stage held

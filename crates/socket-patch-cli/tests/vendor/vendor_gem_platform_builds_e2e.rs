@@ -466,19 +466,24 @@ fn run(root: &Path, args: &[&str], api: &str) -> (i32, String, String) {
 /// [`run`] with the failure points `failing` (`SOCKET_PATCH_FAILPOINT`):
 /// each named step fails once, as a real fault there would.
 fn run_failing(root: &Path, args: &[&str], api: &str, failing: &str) -> (i32, String, String) {
+    run_in(root, args, api, &[("SOCKET_PATCH_FAILPOINT", failing)])
+}
+
+/// [`run`] with `env` set for the process.
+fn run_in(root: &Path, args: &[&str], api: &str, env: &[(&str, &str)]) -> (i32, String, String) {
     run_with(
         root,
         args,
         api,
         &["--api-token", "fake-token", "--org", ORG],
-        Some(failing),
+        env,
     )
 }
 
 /// [`run`] with the `credentials` flags in place of a token and its
 /// organisation.
 fn run_as(root: &Path, args: &[&str], api: &str, credentials: &[&str]) -> (i32, String, String) {
-    run_with(root, args, api, credentials, None)
+    run_with(root, args, api, credentials, &[])
 }
 
 fn run_with(
@@ -486,12 +491,10 @@ fn run_with(
     args: &[&str],
     api: &str,
     credentials: &[&str],
-    failing: Option<&str>,
+    env: &[(&str, &str)],
 ) -> (i32, String, String) {
     let mut cmd = hermetic::command(&binary());
-    if let Some(failing) = failing {
-        cmd.env("SOCKET_PATCH_FAILPOINT", failing);
-    }
+    cmd.envs(env.iter().copied());
     hermetic::scrub_extra(&mut cmd, &[hermetic::Extra::Bundle]);
     cmd.env_remove("GEM_HOME").env_remove("GEM_PATH");
     crate::common::jvm_env::isolate_cli(&mut cmd);
@@ -1626,6 +1629,11 @@ fn obstruct_gitignore(root: &Path) {
     std::fs::create_dir_all(gitignore.join("in the way")).unwrap();
 }
 
+/// Whether a run's summary says it vendored the gem, or would.
+fn says_it_vendors(stdout: &str) -> bool {
+    stdout.contains("Vendored 1 package.") || stdout.contains("Would vendor 1 package.")
+}
+
 /// What a run says of a copy git would not commit because the uuid
 /// directory's own ignore rules could not be written.
 fn assert_refused_for_unwritten_metadata(said: &str) {
@@ -1641,15 +1649,16 @@ fn assert_refused_for_unwritten_metadata(said: &str) {
     );
 }
 
-/// Every path that puts the trees of a platform-locked gem in place, or
-/// says they stay in force, finishes the copy the same way, so a copy git
-/// would not commit is refused on each of them and the refusal names its
-/// cause. Here a project rule ignores the binaries (`*.so`) and the uuid
-/// directory's `.gitignore`, which keeps such a rule off them, cannot be
-/// written. A first vendor removes what it made; a copy the lock already
-/// names stays where it is.
+/// Git is asked whether it would commit a copy only where trees are about
+/// to be placed, before they are moved in, and a dry run asks the same. A
+/// refusal leaves what is on disk as it was: a first vendor writes
+/// nothing, an intact copy whose list moved stays in force with the
+/// refusal as the reason, and a damaged copy is not restored. A copy that
+/// is already there asks git nothing. Here a project rule ignores the
+/// binaries (`*.so`) and the uuid directory's `.gitignore`, which keeps
+/// such a rule off them, cannot be written.
 #[tokio::test]
-async fn a_copy_git_would_not_commit_is_refused_on_every_path() {
+async fn a_copy_git_would_not_commit_is_refused_before_its_trees_are_placed() {
     let check = ["vendor", "--check", "--json"];
     let failed_with = |env: &serde_json::Value, code: &str| -> String {
         let failed = env["events"]
@@ -1660,8 +1669,9 @@ async fn a_copy_git_would_not_commit_is_refused_on_every_path() {
         let failed = failed.unwrap_or_else(|| panic!("a failed `{code}` event: {env:#}"));
         failed["error"].as_str().unwrap_or_default().to_string()
     };
+    let dry = with(VENDOR, &["--dry-run"]);
 
-    // 1. A first vendor: refused, and nothing of it is left.
+    // 1. A first vendor, dry and wet: refused, and nothing is written.
     let Some(project) = git_project_ignoring_binaries() else {
         return; // no git, nothing to commit
     };
@@ -1669,6 +1679,11 @@ async fn a_copy_git_would_not_commit_is_refused_on_every_path() {
     let lock_before = std::fs::read_to_string(root.join("Gemfile.lock")).unwrap();
     let first = service(&[LINUX], &[DARWIN]).await;
     obstruct_gitignore(root);
+    let before = snapshot(root);
+    let (code, env, stderr) = run_json(root, &dry, &first.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+    assert_refused_for_unwritten_metadata(&failed_with(&env, "vendor_artifact_gitignored"));
+    assert_eq!(snapshot(root), before, "a dry run writes nothing");
     let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
     assert_eq!(code, 1, "{env:#}\n{stderr}");
     assert_refused_for_unwritten_metadata(&failed_with(&env, "vendor_artifact_gitignored"));
@@ -1689,25 +1704,63 @@ async fn a_copy_git_would_not_commit_is_refused_on_every_path() {
     assert_eq!(code, 0, "{env:#}\n{stderr}");
     obstruct_gitignore(root);
     let vendored = snapshot(root);
+    let warning = format!("Warning: could not write `.socket/vendor/gem/{UUID}/.gitignore` and");
 
-    // 2. In step: refused, nothing touched.
-    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
-    assert_eq!(code, 1, "{env:#}\n{stderr}");
-    assert_refused_for_unwritten_metadata(&failed_with(&env, "vendor_artifact_gitignored"));
+    // 2. In step: git is asked nothing. The copy stands, and the run says
+    //    what it could not write.
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &first.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("1 package is already vendored; nothing to do."),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(&warning) && !stderr.contains("Error:"),
+        "{stderr}"
+    );
     assert_eq!(snapshot(root), vendored, "in step");
 
     // 3. A build the list names is not served yet: the copy stays in
-    //    force, and is refused all the same.
+    //    force, and the skip's line ends with the same.
     let building = service_still_building_darwin().await;
-    let (code, env, stderr) = run_json(root, VENDOR, &building.uri());
-    assert_eq!(code, 1, "{env:#}\n{stderr}");
-    assert_refused_for_unwritten_metadata(&failed_with(&env, "vendor_artifact_gitignored"));
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &building.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("its vendored copy stays in force as it is. Also: could not write `"),
+        "{stderr}"
+    );
     assert_eq!(snapshot(root), vendored, "a pending build");
 
-    // 4. A damaged tree: `repair` restores it and refuses the copy, and
-    //    so does the restore of a vendor run.
+    // 4. The list moved: the intact copy stays in force, byte for byte,
+    //    dry and wet, and the note names the rule and the cause.
+    let moved = service(&[DARWIN, LINUX], &[]).await;
+    for args in [with(VENDOR_IT, &["--dry-run"]), VENDOR_IT.to_vec()] {
+        let (code, stdout, stderr) = run(root, &args, &moved.uri());
+        assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
+        let notes: Vec<&str> = stderr.lines().filter(|l| l.starts_with("Note:")).collect();
+        assert!(
+            matches!(notes.as_slice(), [note] if note.starts_with(&format!(
+                "Note: {NAME}@{VERSION} could not be brought in step with the builds the patch \
+                 registry lists (git would not commit the vendored artifact at"
+            )) && note.contains(".gitignore:1:*.so")
+                && note.ends_with("its vendored copy stays in force as it is.")),
+            "{args:?}: {stderr}"
+        );
+        assert_refused_for_unwritten_metadata(&stderr);
+        assert!(
+            !stderr.contains("Error:") && !says_it_vendors(&stdout),
+            "{args:?}: {stdout}\n{stderr}"
+        );
+        assert_eq!(snapshot(root), vendored, "{args:?}");
+    }
+    let (code, env, stderr) = run_json(root, &check, &moved.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+
+    // 5. A damaged tree: neither `repair` nor a vendor run moves in trees
+    //    git would not commit, and the copy is as it was.
+    std::fs::write(tree(root, LINUX).join(SO), b"damaged").unwrap();
+    let damaged = snapshot(root);
     for restore in [&["repair", "--download-only", "--json"][..], VENDOR] {
-        std::fs::write(tree(root, LINUX).join(SO), b"damaged").unwrap();
         let (code, env, stderr) = run_json(root, restore, &first.uri());
         assert_ne!(code, 0, "{restore:?}: {env:#}\n{stderr}");
         assert_refused_for_unwritten_metadata(&env.to_string());
@@ -1715,35 +1768,227 @@ async fn a_copy_git_would_not_commit_is_refused_on_every_path() {
             env.to_string().contains("vendor_artifact_gitignored"),
             "{restore:?}: {env:#}"
         );
-        assert_eq!(snapshot(root), vendored, "{restore:?}: the tree is back");
-        let (code, env, stderr) = run_json(root, &check, &first.uri());
-        assert_eq!(code, 0, "{restore:?}: {env:#}\n{stderr}");
+        assert_eq!(
+            snapshot(root),
+            damaged,
+            "{restore:?}: the copy is as it was"
+        );
+    }
+}
+
+/// An intact copy that is committed, whose list moves while a project
+/// rule would keep a new file out of the commit (one that excludes the
+/// vendored directory, added since): the copy is byte for byte what it
+/// was, the run ends as it does for an intact copy, and one note names
+/// the rule. A dry run says the same.
+#[tokio::test]
+async fn a_committed_copy_stays_as_it_is_when_a_rule_would_ignore_what_its_list_names() {
+    let Some(project) = git_project_ignoring_binaries() else {
+        return; // no git, nothing to commit
+    };
+    let root = project.path();
+    let first = service(&[LINUX], &[DARWIN]).await;
+    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    git(root, &["add", "-f", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "vendor",
+        ],
+    );
+    std::fs::write(root.join(".gitignore"), "*.so\n/.socket/vendor/gem/\n").unwrap();
+    let committed = snapshot(root);
+
+    let moved = service(&[DARWIN, LINUX], &[]).await;
+    for args in [with(VENDOR_IT, &["--dry-run"]), VENDOR_IT.to_vec()] {
+        let (code, stdout, stderr) = run(root, &args, &moved.uri());
+        assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
+        let notes: Vec<&str> = stderr.lines().filter(|l| l.starts_with("Note:")).collect();
+        assert!(
+            matches!(notes.as_slice(), [note] if note.starts_with(&format!(
+                "Note: {NAME}@{VERSION} could not be brought in step with the builds the patch \
+                 registry lists (git would not commit the vendored artifact at"
+            )) && note.contains(".gitignore:2:/.socket/vendor/gem/")
+                && note.ends_with("its vendored copy stays in force as it is.")),
+            "{args:?}: {stderr}"
+        );
+        let warned = stderr
+            .lines()
+            .any(|l| l.starts_with("Warning:") && !l.contains("--api-token"));
+        assert!(
+            !stderr.contains("Error:") && !warned && !says_it_vendors(&stdout),
+            "{args:?}: {stdout}\n{stderr}"
+        );
+        assert_eq!(snapshot(root), committed, "{args:?}: byte for byte");
+    }
+    let (code, env, stderr) = run_json(root, VENDOR, &moved.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_eq!(env["summary"]["failed"], 0, "{env:#}");
+    assert_eq!(env["summary"]["applied"], 0, "{env:#}");
+    let check = ["vendor", "--check", "--json"];
+    let (code, env, stderr) = run_json(root, &check, &moved.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+}
+
+/// A project that was exported without its `.git` into a directory an
+/// outer repository ignores (an artifact in `build/` of a CI workspace).
+/// The gem's backend asks git nothing about a copy in step, so it adds
+/// no refusal there: a scan's dry run finds the copy `already_vendored`
+/// and exits 0. A wet scan still refuses such a project before it looks
+/// at any package, as it does on the base branch and in 5.1.0, by the
+/// run's own ledger check (`vendor_artifact_gitignored` for
+/// `.socket/vendor`, by the outer rule): git would commit neither the
+/// ledger nor the copy from there. What is pinned here is that the
+/// refusal is that one, and not one of the gem's.
+#[tokio::test]
+async fn a_project_in_an_ignored_directory_of_an_outer_repository_is_refused_by_the_run_alone() {
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+    let scan = with(SCAN_IT, &["--json"]);
+    let server = service(&[DARWIN, LINUX], &[]).await;
+    mount_search(&server).await;
+    let made = fresh_project(SCAN_IT);
+    let (code, env, stderr) = run_json(made.path(), &scan, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_per_platform_gem(&env, "applied", "");
+
+    let outer = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .arg("-C")
+        .arg(outer.path())
+        .args(["init", "-q"])
+        .status();
+    if !init.is_ok_and(|status| status.success()) {
+        return; // no git, nothing to ask
+    }
+    std::fs::write(outer.path().join(".gitignore"), "build/\n").unwrap();
+    let root = outer.path().join("build/app");
+    copy_tree(made.path(), &root);
+    let exported = snapshot(&root);
+
+    let dry = with(SCAN_IT, &["--json", "--dry-run"]);
+    let (code, env, stderr) = run_json(&root, &dry, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_per_platform_gem(&env, "skipped", "already_vendored");
+    assert!(
+        !env.to_string().contains("vendor_artifact_gitignored"),
+        "{env:#}"
+    );
+    assert_eq!(snapshot(&root), exported, "the dry run");
+
+    let (code, env, stderr) = run_json(&root, &scan, &server.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+    assert_eq!(env["status"], "error", "{env:#}");
+    assert_eq!(
+        env["error"]["code"], "vendor_artifact_gitignored",
+        "{env:#}"
+    );
+    let message = env["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with(
+            "git would not commit the vendored artifact at .socket/vendor (.gitignore:1:build/"
+        ),
+        "the run's own check, of the vendor directory: {message}"
+    );
+    assert!(
+        env["events"].as_array().is_some_and(Vec::is_empty),
+        "no package was looked at: {env:#}"
+    );
+    assert_eq!(snapshot(&root), exported);
+}
+
+/// A run that finds a copy in step starts git for its own ledger check
+/// and for nothing else: the copy asks git nothing. A run that is about
+/// to place trees asks, and never with the index. Counted with a `git`
+/// first on `PATH` that logs each call and hands it on.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copy_in_step_asks_git_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(project) = git_project_ignoring_binaries() else {
+        return; // no git, nothing to count
+    };
+    let root = project.path();
+    let first = service(&[LINUX], &[DARWIN]).await;
+    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+
+    let path = std::env::var("PATH").unwrap_or_default();
+    let real = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    let shim = tempfile::tempdir().unwrap();
+    let log = shim.path().join("calls.log");
+    let script = format!(
+        "#!/bin/sh\necho \"$@\" >> '{}'\nexec '{}' \"$@\"\n",
+        log.display(),
+        real.display()
+    );
+    let git_shim = shim.path().join("git");
+    std::fs::write(&git_shim, script).unwrap();
+    std::fs::set_permissions(&git_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let shimmed = format!("{}:{path}", shim.path().display());
+    let calls = || std::fs::read_to_string(&log).unwrap_or_default();
+    // What every vendored run asks of git, whatever it finds: whether the
+    // vendor directory and its ledger would be committed.
+    let ledger_check = "-C . rev-parse --is-inside-work-tree\n-C . check-ignore -v -z --stdin\n";
+
+    // In step, wet and dry.
+    for args in [VENDOR_IT.to_vec(), with(VENDOR_IT, &["--dry-run"])] {
+        let _ = std::fs::remove_file(&log);
+        let (code, stdout, stderr) = run_in(root, &args, &first.uri(), &[("PATH", &shimmed)]);
+        assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
+        assert!(stdout.contains("already vendored"), "{args:?}: {stdout}");
+        assert_eq!(
+            calls(),
+            ledger_check,
+            "{args:?}: the run's ledger check, and nothing for the copy"
+        );
     }
 
-    // 5. The list moved: the copy is vendored again, and refused where it
-    //    stands, with the trees the list names in place.
+    // The list moved: trees are about to be placed, so git is asked about
+    // them, dry and wet alike and never with its index.
     let moved = service(&[DARWIN, LINUX], &[]).await;
-    let (code, env, stderr) = run_json(root, VENDOR, &moved.uri());
-    assert_eq!(code, 1, "{env:#}\n{stderr}");
-    assert_refused_for_unwritten_metadata(&failed_with(&env, "vendor_artifact_gitignored"));
+    let mut asked_each = Vec::new();
+    for args in [with(VENDOR_IT, &["--dry-run"]), VENDOR_IT.to_vec()] {
+        let _ = std::fs::remove_file(&log);
+        let (code, stdout, stderr) = run_in(root, &args, &moved.uri(), &[("PATH", &shimmed)]);
+        assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
+        assert!(says_it_vendors(&stdout), "{args:?}: {stdout}");
+        let asked = calls();
+        let about_the_copy = asked.strip_prefix(ledger_check).unwrap_or_default();
+        assert_eq!(
+            about_the_copy,
+            "-C . rev-parse --is-inside-work-tree\n-C . check-ignore -v -z --stdin --no-index\n",
+            "{args:?}: one question about the trees, without the index: {asked}"
+        );
+        asked_each.push(asked);
+    }
     assert_eq!(
-        std::fs::read(tree(root, DARWIN).join(LIB)).unwrap(),
-        stamped(DARWIN_UUID),
-        "the build the list names"
+        asked_each[0], asked_each[1],
+        "a dry run asks what the wet run asks"
     );
-
-    // Tracked, git keeps committing the copy whatever the rules say: the
-    // run succeeds, and says what could not be written.
-    git(root, &["add", "-f", ".socket"]);
-    let (code, stdout, stderr) = run(root, VENDOR_IT, &moved.uri());
-    assert_eq!(code, 0, "{stdout}\n{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "Warning: could not write `.socket/vendor/gem/{UUID}/.gitignore` and"
-        )) && stderr.contains("make those two files writable and run this again"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("Error:"), "{stderr}");
 }
 
 /// The same paths with no rule that ignores the copy: the files that

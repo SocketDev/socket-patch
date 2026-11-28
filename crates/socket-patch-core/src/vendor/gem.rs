@@ -796,7 +796,7 @@ async fn gem_prelude_of(
     // it, so the commit would drop the trees the lock names: refused here,
     // dry run or not, before anything is downloaded. Rules that ignore
     // single files are for [`finish_platform_copy`], once the trees are
-    // known.
+    // staged.
     let in_sync = lock_wired && copy_ok;
     if !locked.platforms.is_empty() && !in_sync {
         if let Some((code, detail)) =
@@ -1379,14 +1379,14 @@ pub async fn vendor_gem_previewing<'a>(
     };
     if lock_wired {
         if copy_ok && moved.is_none() {
-            return match copy_in_force(project_root, record, &prelude, true, dry_run).await {
-                Some(Err(refusal)) => refusal,
-                finished => done(
-                    already_patched_result(purl, copy_dir, &record.files),
-                    None,
-                    finished.and_then(Result::ok).unwrap_or_default(),
-                ),
-            };
+            let warnings = copy_in_force(project_root, record, &prelude, true, dry_run)
+                .await
+                .unwrap_or_default();
+            return done(
+                already_patched_result(purl, copy_dir, &record.files),
+                None,
+                warnings,
+            );
         }
         // Wired (Gemfile + lock + CHECKSUMS) but the committed copy is
         // missing/stale: rebuild the ARTIFACT only — the pair edit is
@@ -1404,6 +1404,7 @@ pub async fn vendor_gem_previewing<'a>(
             let mut warnings: Vec<VendorWarning> = Vec::new();
             let materialised = materialise_patched_copy(
                 purl,
+                (project_root, copy_rel),
                 copy_dir,
                 uuid_dir,
                 name,
@@ -1456,16 +1457,6 @@ pub async fn vendor_gem_previewing<'a>(
             // first run's records, the only copy of the pre-vendor originals.
             let file_inventory =
                 inventory_or_warn(copy_dir, &format!("{name}@{version}"), &mut warnings).await;
-            // The new trees are in place, and the lock names them: one git
-            // would not commit is refused where it stands.
-            if !platforms.is_empty() {
-                let inventory = file_inventory.as_ref();
-                let finished =
-                    finish_platform_copy(project_root, copy_rel, inventory, false, &mut warnings);
-                if let Err(refusal) = finished.await {
-                    return refusal;
-                }
-            }
             let entry = gem_entry(
                 build_gem_purl(name, version),
                 record,
@@ -1494,8 +1485,14 @@ pub async fn vendor_gem_previewing<'a>(
             [] => super::service_fetch::preview_service(service, record, extract_gem_data)
                 .await
                 .map(|()| Vec::new()),
-            _ if lock_wired => preview_platform_builds(service, record, name, &wired).await,
-            _ => preview_platform_builds(service, record, name, &locked(standing)).await,
+            _ => {
+                let trees = match lock_wired {
+                    true => wired,
+                    false => locked(standing),
+                };
+                let place = (project_root, copy_rel);
+                preview_platform_builds(service, record, name, &trees, place).await
+            }
         };
         match checked {
             Ok(builds) => *previewed = builds,
@@ -1536,6 +1533,7 @@ pub async fn vendor_gem_previewing<'a>(
     }
     let (mut result, builds) = match materialise_patched_copy(
         purl,
+        (project_root, copy_rel),
         copy_dir,
         uuid_dir,
         name,
@@ -1557,26 +1555,13 @@ pub async fn vendor_gem_previewing<'a>(
     }
     result.package_path = copy_dir.display().to_string();
 
-    // ── prebuilt trees git would not commit ──────────────────────────────
-    // Asked before either project file is written (see
-    // `finish_platform_copy`). The inventory taken for it is the entry's,
-    // below.
+    // The inventory of the platform trees, which the entry records below.
+    // (Whether git would commit them was asked before they were moved into
+    // place: `finish_platform_copy`.)
     let mut platform_inventory = None;
     if !platforms.is_empty() {
         let inventory =
             inventory_or_warn(copy_dir, &format!("{name}@{version}"), &mut warnings).await;
-        let finished = finish_platform_copy(
-            project_root,
-            copy_rel,
-            inventory.as_ref(),
-            true,
-            &mut warnings,
-        );
-        if let Err(refusal) = finished.await {
-            let _ = remove_tree(uuid_dir).await;
-            prune_empty_vendor_levels(uuid_dir).await;
-            return refusal;
-        }
         platform_inventory = Some(inventory);
     }
 
@@ -1754,19 +1739,19 @@ pub const GEM_LIST_NOT_FOLLOWED: &str = "vendor_gem_list_not_followed";
 /// not read again; otherwise every tree the entry names is checked
 /// ([`recorded_copy_stands`]), as after an attempt to vendor the copy
 /// again, which can fail once the copy was already changed. A copy
-/// vendored as platform gems that stands is then finished as every such
-/// copy is ([`finish_platform_copy`], never by a dry run): the uuid dir's
+/// vendored as platform gems that stands is then confirmed
+/// ([`CopyStep::Confirming`], never by a dry run): the uuid dir's
 /// `.gitignore` and `.gitattributes` are put back where one is missing,
-/// and git is asked whether it would commit the copy. `None` when the
-/// copy does not stand; else what there is to say of it, or the refusal
-/// of a copy git would not commit.
+/// and git is asked nothing, since the copy is already what the project
+/// commits. `None` when the copy does not stand; else what there is to
+/// say of it.
 async fn copy_in_force(
     project_root: &Path,
     record: &PatchRecord,
     prelude: &GemPrelude,
     verified: bool,
     dry_run: bool,
-) -> Option<Result<Vec<VendorWarning>, VendorOutcome>> {
+) -> Option<Vec<VendorWarning>> {
     let (copy_rel, copy_dir) = (prelude.copy_rel.as_str(), prelude.copy_dir.as_path());
     let stands = verified
         || recorded_copy_stands(project_root, record, copy_rel, copy_dir, &prelude.name).await;
@@ -1774,15 +1759,18 @@ async fn copy_in_force(
         return None;
     }
     let mut warnings: Vec<VendorWarning> = Vec::new();
-    if prelude.platforms.is_empty() || dry_run {
-        return Some(Ok(warnings));
+    if !prelude.platforms.is_empty() && !dry_run {
+        // Confirming a copy refuses nothing.
+        let _ = finish_platform_copy(
+            project_root,
+            copy_rel,
+            CopyStep::Confirming,
+            false,
+            &mut warnings,
+        )
+        .await;
     }
-    let entry = recorded_copy(project_root, &record.uuid, copy_rel).await;
-    let inventory = entry
-        .as_ref()
-        .and_then(|entry| entry.artifact.file_inventory.as_ref());
-    let finished = finish_platform_copy(project_root, copy_rel, inventory, false, &mut warnings);
-    Some(finished.await.map(|()| warnings))
+    Some(warnings)
 }
 
 /// Advisory of a copy vendored as platform gems whose uuid dir's
@@ -1792,56 +1780,78 @@ async fn copy_in_force(
 /// files and says to make them writable.
 pub const GEM_GIT_METADATA_UNWRITTEN: &str = "vendor_gem_git_metadata_unwritten";
 
-/// Finish a copy vendored as platform gems whose trees are in place. Every
-/// path that puts such trees in place, or says that they stay in force,
-/// ends here: a first vendor, a rebuild of a copy the lock is wired to, a
-/// restore, a copy found in step and one that stays in force.
+/// What a run is doing with the copy it finishes ([`finish_platform_copy`]).
+pub(super) enum CopyStep<'a> {
+    /// Trees are about to be moved into place: a first vendor, a rebuild of
+    /// a copy the lock is wired to, a restore, or a dry run's preview of
+    /// one. They are staged at this directory.
+    Placing(&'a Path),
+    /// The copy that is there stands: one found in step, or one left in
+    /// force.
+    Confirming,
+}
+
+/// Finish a copy vendored as platform gems: the one step of every path
+/// that is about to put such trees in place, or that says the ones that
+/// are there stay.
 ///
 /// 1. The uuid dir's `.gitignore` and `.gitattributes` are written where
 ///    absent or different ([`restore_uuid_metadata`]). They are not part
 ///    of the copy, so a write that fails is never a failure: it is the
-///    warning [`GEM_GIT_METADATA_UNWRITTEN`].
-/// 2. Git is asked whether it would commit every file of the trees
-///    (`inventory`: the copy's files) and those two files. A rule that
-///    keeps one of them out is the refusal `vendor_artifact_gitignored`,
-///    which gives the files that could not be written as its cause, and
-///    what to do about them, when that is why. Git failing to answer is
-///    only a warning, and nothing is asked without an inventory, whose
-///    absence is already reported. `fresh`: nothing of the copy was there
-///    before this run (a first vendor), so git is asked as if none of it
-///    were tracked. Otherwise the index counts: git keeps committing a
-///    file it tracks whatever the ignore rules say.
+///    warning [`GEM_GIT_METADATA_UNWRITTEN`]. A dry run writes nothing,
+///    and says what it can tell of that write.
+/// 2. Where trees are about to be placed ([`CopyStep::Placing`]), git is
+///    asked whether it would commit them, BEFORE they are moved in, so a
+///    refusal leaves what is on disk as it was. The question needs only
+///    path names, and is asked as if nothing were tracked, which does not
+///    read the index. With the uuid dir's own rules in place no rule
+///    above them reaches a file of the copy, so what can keep the copy out
+///    of a commit is a rule that excludes the directory itself. Without
+///    them every rule of the project applies to every staged file, and
+///    the refusal (`vendor_artifact_gitignored`) gives the files that
+///    could not be written as its cause, with what to do about them. Git
+///    failing to answer is only a warning. A dry run asks the same.
 ///
-/// What a path does about the refusal is its own: a first vendor removes
-/// the copy it just made; every other one has a copy the lock already
-/// names, which stays where it is.
+/// A copy that is already there ([`CopyStep::Confirming`]) is what the
+/// project commits, and git is asked nothing about it.
 pub(super) async fn finish_platform_copy(
     project_root: &Path,
     copy_rel: &str,
-    inventory: Option<&BTreeMap<String, String>>,
-    fresh: bool,
+    step: CopyStep<'_>,
+    dry_run: bool,
     warnings: &mut Vec<VendorWarning>,
 ) -> Result<(), VendorOutcome> {
     let Some((uuid_dir_rel, _)) = copy_rel.rsplit_once('/') else {
         return Ok(());
     };
+    let uuid_dir = project_root.join(uuid_dir_rel);
     let metadata = format!("`{uuid_dir_rel}/.gitignore` and `{uuid_dir_rel}/.gitattributes`");
-    let unwritten = restore_uuid_metadata(&project_root.join(uuid_dir_rel))
-        .await
-        .err();
-    let ignoring = match inventory {
-        Some(inventory) => {
-            let mut paths: Vec<String> = inventory
-                .keys()
-                .map(|file| format!("{copy_rel}/{file}"))
-                .collect();
-            paths.push(format!("{uuid_dir_rel}/.gitignore"));
-            paths.push(format!("{uuid_dir_rel}/.gitattributes"));
-            super::npm_dir::ignoring_rule_lines(project_root, &paths, fresh).await
-        }
-        None => Ok(None),
+    let unwritten: Option<String> = match dry_run {
+        true => metadata_write_would_fail(&uuid_dir).await,
+        false => match restore_uuid_metadata(&uuid_dir).await {
+            Ok(_) => None,
+            Err(e) => Some(e.to_string()),
+        },
     };
-    let ignoring = ignoring.map(|lines| lines.map(|lines| super::npm_dir::summarize_rules(&lines)));
+    let ignoring = match (&step, &unwritten) {
+        (CopyStep::Confirming, _) => Ok(None),
+        (CopyStep::Placing(_), None) => {
+            super::npm_dir::gitignore_probe(project_root, &[format!("{uuid_dir_rel}/")]).await
+        }
+        (CopyStep::Placing(staged), Some(_)) => {
+            match super::verify::compute_dir_inventory(staged).await {
+                Ok(inventory) => {
+                    let paths: Vec<String> = inventory
+                        .keys()
+                        .map(|file| format!("{copy_rel}/{file}"))
+                        .collect();
+                    super::npm_dir::gitignore_probe(project_root, &paths).await
+                }
+                // What could not be listed is already said of the copy.
+                Err(_) => Ok(None),
+            }
+        }
+    };
     match (ignoring, unwritten) {
         (Ok(Some(rules)), None) => Err(refused(
             super::npm_dir::GITIGNORED,
@@ -1874,6 +1884,42 @@ pub(super) async fn finish_platform_copy(
             }
             Ok(())
         }
+    }
+}
+
+/// What a wet run's write of the uuid dir's `.gitignore` and
+/// `.gitattributes` would fail on, as far as a dry run can tell without
+/// writing: something that is not a regular file stands where one of them
+/// belongs.
+async fn metadata_write_would_fail(uuid_dir: &Path) -> Option<String> {
+    for name in [".gitignore", ".gitattributes"] {
+        let there = tokio::fs::symlink_metadata(uuid_dir.join(name)).await;
+        if there.is_ok_and(|file| !file.is_file()) {
+            return Some(format!("{name} is not a regular file"));
+        }
+    }
+    None
+}
+
+/// Remove a uuid dir that holds nothing but its git metadata, and the
+/// vendor levels that leaves empty: a run that did not put its trees in
+/// place leaves no such directory behind.
+pub(super) async fn remove_metadata_alone(uuid_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(uuid_dir).await else {
+        return;
+    };
+    let mut names = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        names.push(entry.file_name());
+    }
+    if names
+        .iter()
+        .all(|name| name == ".gitignore" || name == ".gitattributes")
+    {
+        for name in &names {
+            let _ = tokio::fs::remove_file(uuid_dir.join(name)).await;
+        }
+        prune_empty_vendor_levels(uuid_dir).await;
     }
 }
 
@@ -1910,12 +1956,9 @@ async fn wired_copy_failed(
     }
     let in_force = copy_in_force(project_root, record, prelude, false, dry_run).await;
     match (failure, in_force) {
-        // The copy that stays in force is one git would not commit: that
-        // is what the run has to say of it.
-        (_, Some(Err(refusal))) => refusal,
         // A skip carries no advisory of its own: what there is to say of
         // the copy ends its line.
-        (VendorOutcome::Refused { code, detail }, Some(Ok(warnings))) if pending => {
+        (VendorOutcome::Refused { code, detail }, Some(warnings)) if pending => {
             let also: String = warnings
                 .iter()
                 .map(|warning| format!(" Also: {}.", warning.detail.trim_end_matches('.')))
@@ -1932,7 +1975,7 @@ async fn wired_copy_failed(
                  then."
             ),
         ),
-        (failure, Some(Ok(mut warnings))) => {
+        (failure, Some(mut warnings)) => {
             let why = match &failure {
                 VendorOutcome::Refused { detail, .. } => detail.clone(),
                 VendorOutcome::Done { result, .. } => result.error.clone().unwrap_or_default(),
@@ -3280,8 +3323,9 @@ const GITIGNORE_NEUTRALIZED: &str = "vendor_gem_gitignore_neutralized";
 /// see the same bytes.
 ///
 /// A `.gitignore` the patch itself rewrites is left as the patch has it
-/// (its hash is the record's); what it ignores is then for
-/// [`finish_platform_copy`] to refuse. Returns the paths
+/// (its hash is the record's), with what it ignores: git is asked about
+/// the copy before its trees are in place, where it reads no such file.
+/// Returns the paths
 /// emptied, relative to `tree`.
 async fn empty_shipped_gitignores(
     tree: &Path,
@@ -3363,15 +3407,19 @@ async fn build_artifact(
 /// is the verified patched gem of each platform of `trees`, each from its
 /// own patch, staged in full and then swapped into place, so a failure
 /// leaves any pre-existing (possibly live-wired) copy untouched and no
-/// husk behind. The copy is the caller's to finish, with the uuid dir's
-/// git metadata ([`finish_platform_copy`]): `copy_dir` may itself sit in a stage
-/// (`repair`'s restore). Returns what the ledger records of each tree.
+/// husk behind. `place` is the project and the copy's path in it, where
+/// `copy_dir` is that place: the copy is then finished between the stage
+/// and the swap ([`CopyStep::Placing`]), so one git would not commit is
+/// refused with nothing moved. Without it `copy_dir` itself sits in a
+/// stage (`repair`'s restore), and the copy is the caller's to finish
+/// before it moves that in. Returns what the ledger records of each tree.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn gem_platform_service_copy(
     service: Option<&VendorServiceConfig>,
     record: &PatchRecord,
     name: &str,
     trees: &PlatformTrees<'_>,
+    place: Option<(&Path, &str)>,
     copy_dir: &Path,
     uuid_dir: &Path,
     unwind_uuid_dir: bool,
@@ -3389,8 +3437,24 @@ pub(super) async fn gem_platform_service_copy(
             return Err(outcome);
         }
     };
-    if let Err(e) = swap_stage_into_place(&stage, copy_dir).await {
+    // Nothing was moved in: neither the stage nor a uuid dir that would
+    // hold its git metadata alone is left behind.
+    let abandon = || async {
         cleanup_failed_stage(&stage, uuid_dir, unwind_uuid_dir).await;
+        if place.is_some() && !unwind_uuid_dir {
+            remove_metadata_alone(uuid_dir).await;
+        }
+    };
+    if let Some((project_root, copy_rel)) = place {
+        let placing = CopyStep::Placing(&stage);
+        let finished = finish_platform_copy(project_root, copy_rel, placing, false, warnings);
+        if let Err(refusal) = finished.await {
+            abandon().await;
+            return Err(Box::new(refusal));
+        }
+    }
+    if let Err(e) = swap_stage_into_place(&stage, copy_dir).await {
+        abandon().await;
         return Err(ServicePolicy::Refused.hard(
             "vendor_prebuilt_write_failed",
             format!("cannot move the extracted platform gems into place: {e}"),
@@ -3427,6 +3491,7 @@ async fn preview_platform_builds(
     record: &PatchRecord,
     name: &str,
     trees: &PlatformTrees<'_>,
+    (project_root, copy_rel): (&Path, &str),
 ) -> Result<Vec<GemBuildEntry>, Box<VendorOutcome>> {
     if let Some(outcome) = service_offline_conflict(service) {
         return Err(Box::new(outcome));
@@ -3436,9 +3501,14 @@ async fn preview_platform_builds(
         .ok_or_else(|| Box::new(super::service_fetch::required()))?;
     let scratch = tempfile::tempdir()
         .map_err(|e| Box::new(refused("vendor_prebuilt_extract_failed", e.to_string())))?;
-    stage_platform_builds(cfg, record, name, trees, scratch.path())
+    let (_, built) = stage_platform_builds(cfg, record, name, trees, scratch.path()).await?;
+    // What the wet run asks before it moves the trees in, with nothing
+    // written: the dry run says what that run does.
+    let placing = CopyStep::Placing(scratch.path());
+    finish_platform_copy(project_root, copy_rel, placing, true, &mut Vec::new())
         .await
-        .map(|(_, built)| built)
+        .map_err(Box::new)?;
+    Ok(built)
 }
 
 /// What a run would do with a gem `Gemfile.lock` names as precompiled
@@ -3576,11 +3646,13 @@ pub async fn preview_locked_builds(
 /// Acquire a verified service copy without replacing the prior copy on
 /// failure: the gem's own tree, or one patched platform gem's tree per
 /// platform of `trees` when the lock pins the gem as platform gems.
-/// Those trees are then the caller's to finish ([`finish_platform_copy`]).
+/// Those trees are finished before they are moved into `place`, the
+/// project and the copy's path in it ([`gem_platform_service_copy`]).
 /// Returns what the ledger records of each such tree, with the result.
 #[allow(clippy::too_many_arguments)]
 async fn materialise_patched_copy(
     purl: &str,
+    place: (&Path, &str),
     copy_dir: &Path,
     uuid_dir: &Path,
     name: &str,
@@ -3610,6 +3682,7 @@ async fn materialise_patched_copy(
                 record,
                 name,
                 trees,
+                Some(place),
                 copy_dir,
                 uuid_dir,
                 unwind_uuid_dir,
@@ -14569,29 +14642,33 @@ mod tests {
             assert_eq!(rebuilt, stamped(LINUX), "rebuilt");
         }
 
-        /// A copy git would not commit is refused wherever it is finished,
-        /// and the refusal names its cause: a project rule ignores the
-        /// binaries (`*.so`), and the uuid dir's own `.gitignore`, which
-        /// keeps such a rule off them, could not be written. A first
-        /// vendor removes what it made; a copy the lock already names
-        /// stays where it is. Once git tracks the copy it keeps committing
-        /// it whatever the rules say, and what is left is the warning.
+        /// Git is asked whether it would commit a copy only where trees are
+        /// about to be placed, before they are moved in and as if nothing
+        /// were tracked, and a dry run asks the same. So a refusal leaves
+        /// what is on disk as it was: a first vendor writes nothing, an
+        /// intact copy whose list moved stays in force with the refusal as
+        /// the reason, and a damaged copy is neither restored nor rebuilt.
+        /// A copy that is already there asks git nothing. Here a project
+        /// rule ignores the binaries (`*.so`) and the uuid dir's own
+        /// `.gitignore`, which keeps such a rule off them, cannot be
+        /// written: the refusal names that as its cause.
         #[tokio::test]
-        async fn a_copy_git_would_not_commit_is_refused_wherever_it_is_finished() {
+        async fn a_copy_git_would_not_commit_is_refused_before_its_trees_are_placed() {
             let uuid_rel = format!(".socket/vendor/gem/{UUID}");
             let cause = format!(
                 "`{uuid_rel}/.gitignore` and `{uuid_rel}/.gitattributes`, which keep such a rule \
                  off it, could not be written ("
             );
+            let names_the_cause = |detail: &str| {
+                detail.contains("git would not commit the vendored artifact at")
+                    && detail.contains(".gitignore:1:*.so")
+                    && detail.contains(&cause)
+                    && detail.contains("make those two files writable and vendor again")
+            };
             let refused_for_it = |outcome: VendorOutcome| {
                 let (code, detail) = unwrap_refused(outcome);
                 assert_eq!(code, "vendor_artifact_gitignored", "{detail}");
-                assert!(
-                    detail.starts_with("git would not commit the vendored artifact at")
-                        && detail.contains(&cause)
-                        && detail.ends_with("make those two files writable and vendor again"),
-                    "{detail}"
-                );
+                assert!(names_the_cause(&detail), "{detail}");
             };
             let obstruct = |root: &Path| {
                 let gitignore = root.join(&uuid_rel).join(".gitignore");
@@ -14599,66 +14676,184 @@ mod tests {
                 std::fs::create_dir_all(gitignore.join("in the way")).unwrap();
             };
 
-            // A first vendor: refused, and nothing of it is left.
+            // A first vendor, dry and wet: refused, and nothing is written.
             let (_tmp, root, record) = project(&lock(None)).await;
             if ts::git_project(&root, "*.so\n").is_none() {
                 return; // no git, nothing to commit
             }
             obstruct(&root);
-            let wired_before = text(root.join(GEMFILE_LOCK)).await;
+            let before = ts::tree_snapshot(&root);
             let (_server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            refused_for_it(vendor(&root, &not_installed(&root), &record, &cfg, true).await);
+            assert_eq!(ts::tree_snapshot(&root), before, "a dry run");
             refused_for_it(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
-            assert!(!root.join(&uuid_rel).exists(), "the copy is removed");
-            assert_eq!(text(root.join(GEMFILE_LOCK)).await, wired_before);
+            assert!(
+                !root.join(&uuid_rel).exists(),
+                "nothing of the copy is left"
+            );
+            assert_eq!(text(root.join(GEMFILE_LOCK)).await, lock(None));
 
-            // A copy the lock names: in step, restored and rebuilt.
+            // A copy the lock names, with its `.gitignore` unwritable.
             let entry = vendor_and_persist(&root, &record, &cfg).await;
             obstruct(&root);
             let before = ts::tree_snapshot(&root);
-            refused_for_it(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
-            assert_eq!(
-                ts::tree_snapshot(&root),
-                before,
-                "in step: nothing is touched"
-            );
+
+            // In step: git is asked nothing. The copy stands, with the
+            // warning of the file that could not be written.
+            let (result, _, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(result.success, "{:?}", result.error);
+            let codes: Vec<&str> = warnings.iter().map(|w| w.code).collect();
+            assert_eq!(codes, [GEM_GIT_METADATA_UNWRITTEN], "{warnings:?}");
+
+            // The list moved: the intact copy stays in force, byte for
+            // byte, dry and wet, and the note names the rule and the cause.
+            let (_server, moved) = service(UUID, &[served(DARWIN), served(LINUX)]).await;
+            for dry_run in [true, false] {
+                let outcome = vendor(&root, &not_installed(&root), &record, &moved, dry_run).await;
+                let (result, entry, warnings) = unwrap_done(outcome);
+                assert!(result.success && entry.is_none(), "dry run {dry_run}");
+                let note = warnings.iter().find(|w| w.code == GEM_LIST_NOT_FOLLOWED);
+                let note = note.unwrap_or_else(|| panic!("dry run {dry_run}: {warnings:?}"));
+                assert!(
+                    names_the_cause(&note.detail)
+                        && note
+                            .detail
+                            .ends_with("its vendored copy stays in force as it is."),
+                    "dry run {dry_run}: {note:?}"
+                );
+                assert_eq!(ts::tree_snapshot(&root), before, "dry run {dry_run}");
+            }
+
+            // A damaged copy: neither a restore nor the rebuild moves trees
+            // git would not commit, and the copy is as it was.
             let linux = root.join(rel(UUID)).join(LINUX);
             tokio::fs::remove_dir_all(&linux).await.unwrap();
+            let damaged = ts::tree_snapshot(&root);
             let failed = crate::vendor::redownload::restore(&root, &entry, &record, &cfg)
                 .await
-                .expect_err("a restored copy git would not commit");
+                .expect_err("a restore git would not commit");
             assert!(
                 failed.detail().starts_with("vendor_artifact_gitignored: ")
-                    && failed.detail().contains(&cause),
+                    && names_the_cause(failed.detail()),
                 "{failed}"
             );
-            assert_eq!(
-                ts::tree_snapshot(&root),
-                before,
-                "the trees are back in place"
-            );
-            let (_server, moved) = service(UUID, &[served(DARWIN), served(LINUX)]).await;
-            refused_for_it(vendor(&root, &not_installed(&root), &record, &moved, false).await);
-            let patched = tokio::fs::read(linux.join(RB)).await.unwrap();
-            assert_eq!(patched, stamped(LINUX), "the new trees stay in place");
+            assert_eq!(ts::tree_snapshot(&root), damaged, "the restore");
+            for dry_run in [true, false] {
+                refused_for_it(vendor(&root, &not_installed(&root), &record, &cfg, dry_run).await);
+                assert_eq!(ts::tree_snapshot(&root), damaged, "dry run {dry_run}");
+            }
+        }
 
-            // Tracked, git keeps committing the copy: the warning is left.
-            let git = crate::utils::process::resolve_tool("git").expect("git");
-            let added = std::process::Command::new(git)
-                .arg("-C")
-                .arg(&root)
-                .args(["add", "-f", ".socket"])
-                .status()
-                .expect("git add");
-            assert!(added.success(), "git add");
-            let (result, _, warnings) =
-                unwrap_done(vendor(&root, &not_installed(&root), &record, &moved, false).await);
-            assert!(result.success, "{:?}", result.error);
+        /// With the uuid dir's own rules in place no rule above them
+        /// reaches a file of the copy, and what git can still refuse is a
+        /// rule that excludes the directory itself. Added after the copy
+        /// was vendored, such a rule keeps a moved list from being
+        /// followed: the copy stays in force, dry and wet, and the note
+        /// names the rule. In step, the same copy is asked about nothing.
+        #[tokio::test]
+        async fn a_rule_that_excludes_the_directory_keeps_a_wired_copy_as_it_is() {
+            let (_tmp, root, record) = project(&lock(None)).await;
+            if ts::git_project(&root, "*.so\n").is_none() {
+                return; // no git, nothing to commit
+            }
+            let (_server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            vendor_and_persist(&root, &record, &cfg).await;
+            // (Without the rule, a scan's preview says the wet run vendors.)
+            let (_server, published) = service(UUID, &[served(DARWIN), served(LINUX)]).await;
+            let previewed = preview_locked_builds(&root, NOKO, UUID, false, Some(&published)).await;
             assert!(
-                warnings
-                    .iter()
-                    .any(|w| w.code == GEM_GIT_METADATA_UNWRITTEN),
-                "{warnings:?}"
+                matches!(previewed, Some(LockedBuildsPreview::Vendor(_))),
+                "{previewed:?}"
             );
+            tokio::fs::write(root.join(".gitignore"), "*.so\n/.socket/vendor/gem/\n")
+                .await
+                .unwrap();
+            let before = ts::tree_snapshot(&root);
+
+            let (result, entry, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(result.success && entry.is_none(), "{:?}", result.error);
+            assert!(warnings.is_empty(), "in step: {warnings:?}");
+
+            let (_server, moved) = service(UUID, &[served(DARWIN), served(LINUX)]).await;
+            // The preview of a scan, which downloads nothing, does not say
+            // that the copy would be vendored either.
+            let previewed = preview_locked_builds(&root, NOKO, UUID, false, Some(&moved)).await;
+            assert!(
+                !matches!(previewed, Some(LockedBuildsPreview::Vendor(_))),
+                "{previewed:?}"
+            );
+            for dry_run in [true, false] {
+                let outcome = vendor(&root, &not_installed(&root), &record, &moved, dry_run).await;
+                let (result, entry, warnings) = unwrap_done(outcome);
+                assert!(result.success && entry.is_none(), "dry run {dry_run}");
+                let codes: Vec<&str> = warnings.iter().map(|w| w.code).collect();
+                assert_eq!(
+                    codes,
+                    [GEM_LIST_NOT_FOLLOWED],
+                    "dry run {dry_run}: {warnings:?}"
+                );
+                assert!(
+                    warnings[0]
+                        .detail
+                        .contains(".gitignore:2:/.socket/vendor/gem/")
+                        && warnings[0]
+                            .detail
+                            .ends_with("its vendored copy stays in force as it is."),
+                    "dry run {dry_run}: {warnings:?}"
+                );
+                assert_eq!(ts::tree_snapshot(&root), before, "dry run {dry_run}");
+            }
+        }
+
+        /// A copy that is already there asks git nothing, wherever the
+        /// project sits: one exported without its `.git` into a directory
+        /// an outer repository ignores is found in step like any other,
+        /// with nothing said, though git would call every path of it
+        /// ignored.
+        #[tokio::test]
+        async fn a_copy_in_step_in_an_ignored_directory_of_an_outer_repository_stands() {
+            fn copy_tree(from: &Path, to: &Path) {
+                std::fs::create_dir_all(to).unwrap();
+                for entry in std::fs::read_dir(from).unwrap() {
+                    let entry = entry.unwrap();
+                    let target = to.join(entry.file_name());
+                    if entry.path().is_dir() {
+                        copy_tree(&entry.path(), &target);
+                    } else {
+                        std::fs::copy(entry.path(), &target).unwrap();
+                    }
+                }
+            }
+            let (_tmp, made, record) = project(&lock(None)).await;
+            let (_server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            vendor_and_persist(&made, &record, &cfg).await;
+
+            let outer = tempfile::tempdir().unwrap();
+            if ts::git_project(outer.path(), "build/\n").is_none() {
+                return; // no git, nothing to ask
+            }
+            let root = outer.path().join("build/app");
+            copy_tree(&made, &root);
+            let binary = format!("build/app/{}/{DARWIN}/{SO}", rel(UUID));
+            assert!(
+                crate::vendor::npm_dir::gitignored(outer.path(), &[binary])
+                    .await
+                    .is_some(),
+                "git calls the copy ignored there"
+            );
+            let before = ts::tree_snapshot(&root);
+            for dry_run in [true, false] {
+                let outcome = vendor(&root, &not_installed(&root), &record, &cfg, dry_run).await;
+                let (result, entry, warnings) = unwrap_done(outcome);
+                assert!(result.success, "dry run {dry_run}: {:?}", result.error);
+                assert!(
+                    entry.is_none() && warnings.is_empty(),
+                    "dry run {dry_run}: {warnings:?}"
+                );
+                assert_eq!(ts::tree_snapshot(&root), before, "dry run {dry_run}");
+            }
         }
 
         /// A rebuild that fails leaves no uuid dir behind where there was
