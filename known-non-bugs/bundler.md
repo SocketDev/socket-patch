@@ -235,3 +235,6 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - Vendored mode rewrites a range requirement with a trailing comment to an exact pin without the comment; rollback restores both (2026-11-28).
 - A `.gitignore` rule that covers `.socket/vendor` (`vendor`, the Jekyll default): the vendored scan refuses with the rule's line and writes nothing (2026-11-28).
 - `apply --offline` on a precompiled Rust (`rb_sys`) gem with no source gem cached is refused as documented; with network access it rebuilds from the rubygems.org source gem (2026-11-28).
+- After `bundle remove` of the only parent of a vendored (or hosted) transitive gem, the line socket-patch added keeps that gem in the bundle; `scan`, `vendor --check` and `vex` still count it, and rollback takes the line out. The added line is a pin by design (2026-11-28).
+- Text added inside the `# added by socket-patch (transitive dependency)` comment of a hosted transitive line makes rollback keep the line as the user's own, without `source:`. Contrived (2026-11-28).
+- A trailing comment appended to a vendored `gem` line does not block rollback (#988); any other edit of the line does and is filed as #2338, so don't re-file it per edit (2026-11-28).
