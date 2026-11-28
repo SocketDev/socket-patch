@@ -641,6 +641,12 @@ impl GemBuildView {
             for built in &entry.gem_builds {
                 let purl = built.purl(&entry.base_purl);
                 let upstream = built.is_upstream();
+                // A purl the view already attests keeps its own record,
+                // and the outcome of its own check: a tree of upstream's
+                // gem says nothing of it, as for a hosted build.
+                if upstream && view.patches.contains_key(&purl) {
+                    continue;
+                }
                 // A purl the view already attests keeps its own record.
                 view.patches
                     .entry(purl.clone())
@@ -2553,6 +2559,32 @@ mod tests {
         builds.expand(&mut vendored);
         assert!(vendored.is_empty());
         assert_eq!(builds.not_patched().len(), 2);
+    }
+
+    /// A purl the view already attests keeps its own record and the
+    /// outcome of its own check: a tree of upstream's gem under that purl
+    /// says nothing of it, so the document never states the one product
+    /// both ways. As for a hosted build.
+    #[test]
+    fn a_vendored_tree_of_upstreams_gem_leaves_an_attested_purl_alone() {
+        const DARWIN: &str = "11111111-1111-4111-8111-111111111111";
+        let key = "pkg:gem/nokogiri@1.18.10?platform=ruby";
+        let linux = "pkg:gem/nokogiri@1.18.10?platform=x86_64-linux-gnu";
+        let mut plan = vendored_gem_plan(key, |entry| {
+            entry.gem_builds = vec![
+                gem_build("arm64-darwin", DARWIN),
+                gem_build("x86_64-linux-gnu", ""),
+            ];
+        });
+        plan.view.patches.insert(linux.to_string(), record(U2));
+        let builds = GemBuildView::of(&plan).expect("a gem vendored as platform gems");
+        assert_eq!(builds.view().patches[linux], record(U2), "its own record");
+        assert!(
+            builds.not_patched().is_empty(),
+            "{:?}",
+            builds.not_patched()
+        );
+        assert!(!builds.builds().contains_key(linux));
     }
 
     /// The gem itself stays the attested package where the ledger does not

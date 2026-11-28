@@ -740,8 +740,9 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
     // 5. A damaged tree: the check fails per platform gem, and the next
     //    run rebuilds the copy. The gem patch's reference says which patch
     //    each platform's gem is (the ledger must name the same ones), then
-    //    those patches are asked for in one request. The run then finds
-    //    the rebuilt copy in step with the gem patch's list.
+    //    those patches are asked for in one request. The run asks for the
+    //    gem patch's reference once, ahead of its gems, and reads it there
+    //    both for the restore and to find the rebuilt copy in step.
     std::fs::write(tree(root, LINUX).join(SO), b"another binary").unwrap();
     let (code, env, stderr) = run_json(root, &["vendor", "--check", "--json"], &server.uri());
     assert_eq!(code, 1, "{env:#}\n{stderr}");
@@ -757,7 +758,6 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
         [
             vec![UUID.to_string()],
             vec![DARWIN_UUID.to_string(), LINUX_UUID.to_string()],
-            vec![UUID.to_string()],
         ]
     );
     assert_eq!(
@@ -767,14 +767,19 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
 
     // 5b. The ledger is committed data, and it does not choose what is
     //     unpacked: with the patch of the linux tree edited to another
-    //     served patch, the damaged tree is not rebuilt from it. The run
-    //     fails, downloads nothing and leaves the tree as it was.
+    //     served patch, the damaged tree is not restored from it. `repair`,
+    //     which restores a copy as it was vendored, refuses, downloads
+    //     nothing and names the command that vendors the current build.
+    //     That command does: a vendor run takes the copy from the list of
+    //     the gem's fix, as for a list that moved, so the tree is the
+    //     build the list names and the ledger names its patch again.
     let state_path = root.join(".socket/vendor/state.json");
     let honest = std::fs::read_to_string(&state_path).unwrap();
     std::fs::write(&state_path, honest.replace(LINUX_UUID, DARWIN_UUID)).unwrap();
     std::fs::write(tree(root, LINUX).join(SO), b"another binary").unwrap();
     let fetched = downloads(&server).await.len();
-    let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+    let repair = ["repair", "--download-only", "--json"];
+    let (code, env, stderr) = run_json(root, &repair, &server.uri());
     assert_ne!(code, 0, "{env:#}\n{stderr}");
     // Said as what it is, a build that is no longer the one the fix
     // names, under its own code and with the commands that vendor the
@@ -801,12 +806,19 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
         b"another binary",
         "nothing is unpacked"
     );
-    std::fs::write(&state_path, honest).unwrap();
     let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
     assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_eq!(env["summary"]["failed"], 0, "{env:#}");
     assert_eq!(
         std::fs::read(tree(root, LINUX).join(SO)).unwrap(),
-        LINUX.as_bytes()
+        LINUX.as_bytes(),
+        "the build the list names"
+    );
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        ledger["entries"][PURL]["gemBuilds"][1]["uuid"], LINUX_UUID,
+        "the ledger names the patch the tree came from: {ledger:#}"
     );
     let (code, env, stderr) = run_json(root, &["vendor", "--check", "--json"], &server.uri());
     assert_eq!(code, 0, "{env:#}\n{stderr}");
@@ -1175,6 +1187,183 @@ async fn a_later_run_follows_a_published_and_a_withdrawn_build() {
         lock()
     );
     assert!(!root.join(".socket/vendor").exists());
+}
+
+/// Every regular file under `root`, by relative path.
+fn snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(base: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// A copy that is damaged after the list of its fix moved is vendored
+/// again from that list. The exact restore of the copy as it was vendored
+/// is refused (the list names another build for a platform), and the run
+/// goes on to what it does for an intact copy whose list moved, instead of
+/// failing on every re-run until a rollback. Whichever tree is damaged:
+/// the one of upstream's gem, or the patched one.
+#[tokio::test]
+async fn a_damaged_copy_is_vendored_from_the_list_once_the_list_moved() {
+    for damaged in [DARWIN, LINUX] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_project(root);
+        let first = service(&[LINUX], &[DARWIN]).await;
+        let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+        assert_eq!(code, 0, "{env:#}\n{stderr}");
+        let lock_wired = std::fs::read_to_string(root.join("Gemfile.lock")).unwrap();
+
+        // The darwin build is published, and a tree of the copy is damaged.
+        let server = service(&[DARWIN, LINUX], &[]).await;
+        std::fs::write(tree(root, damaged).join(SO), b"damaged").unwrap();
+        let check = ["vendor", "--check", "--json"];
+        let (code, env, stderr) = run_json(root, &check, &server.uri());
+        assert_eq!(code, 1, "{damaged}: {env:#}\n{stderr}");
+
+        let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+        assert_eq!(code, 0, "{damaged}: {env:#}\n{stderr}");
+        assert_eq!(env["status"], "success", "{damaged}: {env:#}");
+        assert_eq!(env["summary"]["failed"], 0, "{damaged}: {env:#}");
+        assert_eq!(env["summary"]["applied"], 2, "{damaged}: {env:#}");
+        assert_per_platform_gem(&env, "applied", "");
+        for platform in [DARWIN, LINUX] {
+            assert_eq!(
+                std::fs::read(tree(root, platform).join(LIB)).unwrap(),
+                stamped(build_uuid(platform)),
+                "{damaged}: {platform} is the build the list names"
+            );
+            assert_eq!(
+                std::fs::read(tree(root, platform).join(SO)).unwrap(),
+                platform.as_bytes(),
+                "{damaged}: {platform}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile.lock")).unwrap(),
+            lock_wired,
+            "{damaged}"
+        );
+        let (code, env, stderr) = run_json(root, &check, &server.uri());
+        assert_eq!(code, 0, "{damaged}: {env:#}\n{stderr}");
+        let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+        assert_eq!(code, 0, "{damaged}: {env:#}\n{stderr}");
+        assert_per_platform_gem(&env, "skipped", "already_vendored");
+    }
+}
+
+/// An intact copy is never made worse, and a run never fails because of
+/// something it could have left alone. The list of the gem's fix names a
+/// patched build for a platform the copy holds upstream's gem for, and
+/// that build cannot be vendored (its gem is not the one its patch
+/// states). Every file of the project stays byte for byte what it was, the
+/// run exits 0 and counts the copy as it counts one in step, and one line
+/// says that the copy could not be brought in step and stays in force. A
+/// dry run says the same.
+#[tokio::test]
+async fn an_intact_copy_stays_in_force_when_its_list_cannot_be_followed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_project(root);
+    let first = service(&[LINUX], &[DARWIN]).await;
+    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    let before = snapshot(root);
+
+    let server = service(&[DARWIN, LINUX], &[]).await;
+    let gem =
+        format!("/patch/gem/{NAME}/{VERSION}/tok-{DARWIN}/{DARWIN_UUID}/{NAME}-{VERSION}.gem");
+    Mock::given(method("GET"))
+        .and(wm_path(gem))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"not the gem".to_vec()))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let note = format!(
+        "{NAME}@{VERSION} could not be brought in step with the builds the patch registry lists ("
+    );
+    for flags in [&["--dry-run"][..], &[]] {
+        let args = with(VENDOR, flags);
+        let (code, env, stderr) = run_json(root, &args, &server.uri());
+        assert_eq!(code, 0, "{args:?}\n{env:#}\n{stderr}");
+        assert_eq!(env["status"], "success", "{args:?}\n{env:#}");
+        for (count, n) in [
+            ("failed", 0),
+            ("applied", 0),
+            ("verified", 0),
+            ("skipped", 1),
+        ] {
+            assert_eq!(
+                env["summary"][count], n,
+                "{args:?} summary.{count}: {env:#}"
+            );
+        }
+        let events = env["events"].as_array().unwrap();
+        let of = |code: &str| -> Vec<&serde_json::Value> {
+            let coded = events.iter().filter(|event| event["errorCode"] == code);
+            coded.collect()
+        };
+        let notes = of("vendor_gem_list_not_followed");
+        let [said] = notes.as_slice() else {
+            panic!("{args:?}: one line: {env:#}");
+        };
+        let reason = said["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.starts_with(&note)
+                && reason.ends_with("); its vendored copy stays in force as it is."),
+            "{args:?}: {reason}"
+        );
+        assert_eq!(of("already_vendored").len(), 1, "{args:?}: {env:#}");
+        assert_eq!(of("gem_upstream_build_kept").len(), 1, "{args:?}: {env:#}");
+        assert_eq!(
+            snapshot(root),
+            before,
+            "{args:?}: every file, byte for byte"
+        );
+    }
+
+    // For a person: the copy is already vendored, the line of the gem as
+    // the copy holds it, and the note. No error and no warning.
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &server.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("1 package is already vendored; nothing to do."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "{NAME} {VERSION}: patched for {LINUX}; upstream gem kept for {DARWIN} (no patched \
+             build yet)"
+        )),
+        "{stdout}"
+    );
+    let said: Vec<&str> = stderr
+        .lines()
+        .filter(|l| !l.contains("--api-token") && !l.contains("fake-token"))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert!(
+        matches!(said.as_slice(), [line] if line.starts_with(&format!("Note: {note}"))),
+        "one note, no error and no warning:\n{stderr}"
+    );
+    assert_eq!(snapshot(root), before);
+    let check = ["vendor", "--check", "--json"];
+    let (code, env, stderr) = run_json(root, &check, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
 }
 
 /// No locked platform has a patched build: the gem is not vendored, the
@@ -2110,7 +2299,8 @@ async fn every_dry_run_previews_a_gem_with_upstreams_gem_for_a_platform() {
         );
 
         // Vendored: a dry run of a later scan asks for the gem patch's
-        // list, as the wet run does, and promises nothing more.
+        // list, as the wet run does, and says what that run says: each
+        // tree as the copy holds it, and the gem's line.
         let asked = reference_requests(&server).await.len();
         let args = with(command, &["--dry-run", "--json"]);
         let (code, dry, stderr) = run_json(root, &args, &server.uri());
@@ -2121,6 +2311,26 @@ async fn every_dry_run_previews_a_gem_with_upstreams_gem_for_a_platform() {
             [vec![UUID.to_string()]],
             "{args:?}"
         );
+        let in_step = [
+            expected[0].clone(),
+            (
+                expected[1].0.clone(),
+                expected[1].1.clone(),
+                "already_vendored".to_string(),
+            ),
+        ];
+        assert_eq!(trees(&dry), in_step, "{args:?}\n{dry:#}");
+        let args = with(command, &["--json"]);
+        let (code, wet, stderr) = run_json(root, &args, &server.uri());
+        assert_eq!(code, 0, "{args:?}\n{wet:#}\n{stderr}");
+        assert_eq!(trees(&wet), in_step, "{args:?}: the real run\n{wet:#}");
+        for flags in [&["--dry-run"][..], &[]] {
+            let args = with(command, flags);
+            let (code, stdout, stderr) = run(root, &args, &server.uri());
+            assert_eq!(code, 0, "{args:?}\n{stdout}\n{stderr}");
+            let kept = line.replace("would be patched for", "patched for");
+            assert!(stdout.contains(&kept), "{args:?}\n{stdout}\n{stderr}");
+        }
     }
 }
 

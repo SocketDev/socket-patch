@@ -131,12 +131,19 @@ impl PreviewRow {
     /// (`crate::commands::vendor::gem_build_reports`). `gem_recorded` is
     /// what the ledger holds for the gem.
     fn gem_reports(&self) -> Vec<socket_patch_core::hosted::engine::PinReport> {
+        // A copy in step holds the trees the ledger records: the wet run
+        // writes none of them.
+        let in_step = matches!(self.verdict, PreviewVerdict::AlreadyVendored);
+        let builds = match (in_step, self.gem_recorded.as_deref()) {
+            (true, Some(recorded)) => recorded,
+            _ => self.gem_builds.as_slice(),
+        };
         crate::commands::vendor::gem_build_reports(
             &self.purl,
             &self.uuid,
-            &self.gem_builds,
+            builds,
             self.gem_recorded.as_deref(),
-            true,
+            !in_step,
         )
     }
 }
@@ -295,6 +302,17 @@ impl VendorPreview {
         // Offline, the backend refuses before it would ask.
         let service = common.vendor_service_config(Some(client.clone()), use_public_proxy);
         let state = load_state(&common.cwd).await.unwrap_or_default();
+        // The lists of the gems already vendored, in one request, as the
+        // wet run's vendor step asks for them.
+        let mut fixes: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|row| in_sync(row) && platform_gems.contains(&row.purl))
+            .map(|row| row.uuid.clone())
+            .collect();
+        fixes.sort();
+        fixes.dedup();
+        service.remember_references(&fixes).await;
         for row in &mut self.rows {
             let vendored = in_sync(row);
             if !(would_vendor(row) || vendored) || !platform_gems.contains(&row.purl) {

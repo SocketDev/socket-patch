@@ -738,6 +738,9 @@ fn advisory_tier(code: &str) -> AdvisoryTier {
         "vendor_prebuilt_downloaded" | "vendor_artifact_reused" => AdvisoryTier::Verbose,
         // The run did what was asked; these explain how.
         "vendor_fetched_missing"
+        // An intact copy that could not follow its fix's list stays in
+        // force: nothing is wrong with the project.
+        | vendor::gem::GEM_LIST_NOT_FOLLOWED
         | "vendor_would_revert_redirect"
         | "vendor_takeover_reverted_redirect"
         | "cargo_wiring_migrated"
@@ -950,6 +953,9 @@ fn gem_fix_repeats(env: &Envelope, counted: impl Fn(&PatchEvent) -> bool) -> u32
     env.events
         .iter()
         .filter(|event| counted(event))
+        // The advisory event of a tree of upstream's gem is in no count
+        // of `summary`, so it is no repeat of one either.
+        .filter(|event| event.error_code.as_deref() != Some(GEM_UPSTREAM_BUILD_KEPT))
         .filter_map(|event| event.details.as_ref()?.get(GEM_FIX_DETAIL)?.as_str())
         .filter(|fix| !gems.insert(fix))
         .count() as u32
@@ -4099,6 +4105,27 @@ pub(crate) async fn vendor_records_reusing(
             .await
             .into_iter()
             .collect();
+    // A gem already vendored as platform gems follows the list of its
+    // fix. The lists of all of them are asked for in ONE request, here,
+    // and each gem's backend reads its own from the answer: a service
+    // that cannot be reached is asked once, and every copy then stands
+    // as it is.
+    if let Some(cfg) = service {
+        let mut fixes: Vec<String> = platform_gems
+            .iter()
+            .filter_map(|purl| {
+                let record = records.get(purl)?;
+                let entry = lookup_entry(&state.entries, purl)?;
+                let vendored = entry.ecosystem == "gem"
+                    && entry.uuid == record.uuid
+                    && !entry.gem_builds.is_empty();
+                vendored.then(|| record.uuid.clone())
+            })
+            .collect();
+        fixes.sort();
+        fixes.dedup();
+        cfg.remember_references(&fixes).await;
+    }
     let gates = CandidateGates {
         cwd: &common.cwd,
         force,
@@ -4535,6 +4562,15 @@ pub(crate) async fn vendor_records_reusing(
                             }
                             env.record(PatchEvent::new(PatchAction::Rebuilt, candidate.clone()).with_details(serde_json::json!({"redownloaded": true, "path": entry.artifact.path})));
                         }
+                        // A copy vendored as platform gems that cannot be
+                        // restored as it was only because the list of the
+                        // gem's fix names other builds now: the backend
+                        // below vendors it again from that list, as it
+                        // does for an intact copy.
+                        Err(detail)
+                            if entry.ecosystem == "gem"
+                                && !entry.gem_builds.is_empty()
+                                && detail.starts_with(vendor::gem::VENDOR_PREBUILT_REPLACED) => {}
                         Err(detail) => {
                             has_errors = true;
                             env.record(
@@ -4760,7 +4796,7 @@ pub(crate) async fn vendor_records_reusing(
                         // (`format_vendored_gem_build_lines`), not as a
                         // warning: nothing was wrong with the copy.
                         let quiet = (in_sync && w.code == "vendor_prebuilt_downloaded")
-                            || (gem_moved && w.code == "vendor_artifact_rebuilt");
+                            || w.code == vendor::gem::GEM_LIST_FOLLOWED;
                         if quiet {
                             push_advisory_event(env, candidate, w);
                         } else {
@@ -4776,7 +4812,10 @@ pub(crate) async fn vendor_records_reusing(
                     // recording it would give `--revert` an entry that
                     // deletes the artifact yet cannot unwire the project —
                     // leave the ledger as is.
-                    let rebuilt = warnings.iter().any(|w| w.code == "vendor_artifact_rebuilt");
+                    let rebuilt = warnings.iter().any(|w| {
+                        w.code == "vendor_artifact_rebuilt"
+                            || w.code == vendor::gem::GEM_LIST_FOLLOWED
+                    });
                     let entry = entry.filter(|e| {
                         !rebuilt
                             || state
@@ -9211,6 +9250,34 @@ mod ui_format_tests {
         let verified = PatchEvent::new(PatchAction::Verified, GEM);
         let env = record(verified, &checked);
         assert_eq!((env.summary.verified, env.events.len()), (1, 2));
+    }
+
+    /// The advisory event of a tree of upstream's gem is in no count of
+    /// `summary`, so it takes nothing out of the tally: a package that was
+    /// skipped beside a gem in step that holds such a tree is still said.
+    #[test]
+    fn tally_keeps_a_real_skip_beside_a_gem_with_a_tree_of_upstreams_gem() {
+        const GEM: &str = "pkg:gem/nokogiri@1.18.10?platform=ruby";
+        let mut mixed = nokogiri_builds();
+        mixed[1].uuid.clear();
+        let mut env = Envelope::new(Command::Vendor);
+        let already =
+            PatchEvent::new(PatchAction::Skipped, GEM).with_reason("already_vendored", "in sync");
+        let in_step = gem_build_reports(GEM, "source", &mixed, Some(&mixed), false);
+        for event in gem_build_events(&already, &in_step) {
+            record_gem_build_event(&mut env, event);
+        }
+        env.record(
+            PatchEvent::new(PatchAction::Skipped, "pkg:gem/rack@3.1.8")
+                .with_reason("vendor_prebuilt_platform_pending", "left as it is"),
+        );
+        assert_eq!(env.summary.skipped, 2, "{:?}", env.events);
+        let counted = VendorTally::from_envelope(&env, false, 0);
+        assert_eq!(counted, tally(0, 1, 0, 1, 0));
+        assert_eq!(
+            format_vendor_summary(false, &counted),
+            "Vendored 0 packages; 1 already vendored; 1 skipped."
+        );
     }
 
     /// The outcome of a gem vendored as platform gems becomes one event
