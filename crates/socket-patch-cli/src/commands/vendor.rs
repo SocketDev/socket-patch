@@ -54,6 +54,7 @@ use std::time::Duration;
 
 use crate::args::{apply_env_toggles, GlobalArgs};
 use crate::commands::apply::{representative_file, result_to_event, variant_matches_installed};
+use crate::commands::gem_build_lines::format_vendored_gem_build_lines;
 use crate::commands::lock_cli::acquire_or_emit;
 use crate::commands::vendor_orphans::{
     orphan_label, orphan_removal_failed, orphan_removed_event, orphan_still_wired,
@@ -939,39 +940,6 @@ fn gem_build_reports_of(env: &Envelope) -> Vec<PinReport> {
             })
         })
         .collect()
-}
-
-/// Which trees are patched of each gem vendored as platform gems that
-/// holds upstream's own gem for a locked platform, or that this run
-/// brought in step with the builds the patch registry lists: hosted
-/// mode's line for such a gem, one per gem
-/// (`crate::commands::scan::hosted::format_gem_build_lines`). A gem whose
-/// every tree is a patched build says nothing here, as before.
-pub(crate) fn format_vendored_gem_build_lines(reports: &[PinReport], dry_run: bool) -> Vec<String> {
-    let mut fixes: Vec<&str> = Vec::new();
-    for report in reports {
-        if let Some(fix) = report.gem_fix.as_deref().filter(|fix| !fixes.contains(fix)) {
-            fixes.push(fix);
-        }
-    }
-    let mut said: Vec<PinReport> = Vec::new();
-    for fix in fixes {
-        let of_gem = |report: &&PinReport| report.gem_fix.as_deref() == Some(fix);
-        let builds: Vec<&PinReport> = reports.iter().filter(of_gem).collect();
-        let patched = |build: &&&PinReport| build.uuid.is_some();
-        let gained = builds
-            .iter()
-            .filter(patched)
-            .any(|build| build.newly_patched)
-            && builds
-                .iter()
-                .filter(patched)
-                .any(|build| !build.newly_patched);
-        if gained || builds.iter().any(|build| build.uuid.is_none()) {
-            said.extend(builds.into_iter().cloned());
-        }
-    }
-    crate::commands::scan::hosted::format_gem_build_lines(&said, &[], dry_run)
 }
 
 /// How many of the events `counted` picks stand for a gem that an earlier

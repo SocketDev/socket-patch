@@ -14833,7 +14833,9 @@ mod tests {
             assert_eq!(ts::tree_snapshot(&root), before);
 
             // Not judged: a gem the lock names for the ruby platform, and
-            // a lock already wired to the patch's copy.
+            // a lock already wired to the patch's copy while that copy
+            // holds the builds the list names. The list is all the latter
+            // asks for: one request.
             let ruby_gem = "pkg:gem/puma@6.4.2";
             assert!(
                 preview_locked_builds(&root, ruby_gem, UUID, false, Some(&cfg))
@@ -14843,7 +14845,37 @@ mod tests {
             vendor_and_persist(&root, &record, &cfg).await;
             let asked = ts::request_count(&server).await;
             assert!(preview(&root, &cfg).await.is_none());
-            assert_eq!(ts::request_count(&server).await, asked);
+            assert_eq!(ts::request_count(&server).await, asked + 1);
+
+            // A wired lock whose copy holds another build than the list
+            // names now is judged by the list: the trees the wet run puts
+            // in place, for a published build and for a withdrawn one.
+            // Each patched build must be served, as for a fresh vendor.
+            let (withdrawn, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            match preview(&root, &cfg).await {
+                Some(LockedBuildsPreview::Vendor(builds)) => assert_eq!(
+                    builds,
+                    [
+                        named(DARWIN),
+                        GemBuildEntry {
+                            uuid: String::new(),
+                            ..named(LINUX)
+                        }
+                    ]
+                ),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(
+                reference_requests(&withdrawn).await,
+                [vec![UUID.to_string()], vec![build_uuid(UUID, DARWIN)]]
+            );
+            assert_eq!(downloads(&withdrawn).await, Vec::<String>::new());
+            let (_unserved, cfg) =
+                service(UUID, &[unserved(DARWIN, "pending_build"), upstream(LINUX)]).await;
+            assert!(
+                preview(&root, &cfg).await.is_none(),
+                "the copy stays as it is, as in the wet run"
+            );
         }
 
         /// The preview words a skip as the wet run does when the Gemfile

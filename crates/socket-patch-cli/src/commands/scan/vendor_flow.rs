@@ -353,7 +353,7 @@ impl VendorPreview {
     /// prints them (`format_vendored_gem_build_lines`).
     fn gem_build_lines(&self) -> Vec<String> {
         let reports: Vec<_> = self.rows.iter().flat_map(PreviewRow::gem_reports).collect();
-        crate::commands::vendor::format_vendored_gem_build_lines(&reports, true)
+        crate::commands::gem_build_lines::format_vendored_gem_build_lines(&reports, true)
     }
 
     /// The uuids of the rows the wet run would vendor or already holds:
