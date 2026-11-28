@@ -107,7 +107,7 @@
 //!   Ruby gemspec). Hosted mode installs the same gem for such a platform.
 //!   A later run follows the list: the tree becomes the patched build's
 //!   once one is published, and a tree whose patched build was withdrawn
-//!   goes back to upstream's gem ([`moved_list`]). While no locked
+//!   goes back to upstream's gem ([`moved_sources`]). While no locked
 //!   platform has a patched build, the registry does not list one of them
 //!   or lists no platform gem at all, or the patch it names for one is not
 //!   served (it is still being built, or the service does not grant it),
@@ -153,9 +153,9 @@ use super::path::{parse_vendor_path, vendor_uuid_dir_rel};
 use super::registry_fetch::{extract_gem_data, extract_on_blocking_pool};
 use super::revert::{self, KeepPolicy};
 use super::service_fetch::{
-    claim_prestaged, downloaded_warning, fetch_served_reference, fetch_served_references,
-    fetch_verified_archive, fetch_verified_artifact, fetch_verified_secondary,
-    SecondaryArtifactResult, ServiceArtifact, ServicePolicy, Unserved,
+    ask_served_reference, claim_prestaged, downloaded_warning, fetch_served_reference,
+    fetch_served_references, fetch_verified_archive, fetch_verified_artifact,
+    fetch_verified_secondary, SecondaryArtifactResult, ServiceArtifact, ServicePolicy, Unserved,
 };
 use super::source::PackageSource;
 use super::state::{
@@ -795,8 +795,8 @@ async fn gem_prelude_of(
     // ignores the dir itself (`.socket/`) cannot be overridden from inside
     // it, so the commit would drop the trees the lock names: refused here,
     // dry run or not, before anything is downloaded. Rules that ignore
-    // single files are for [`keep_platform_trees_committable`], once the
-    // trees are known.
+    // single files are for [`finish_platform_copy`], once the trees are
+    // known.
     let in_sync = lock_wired && copy_ok;
     if !locked.platforms.is_empty() && !in_sync {
         if let Some((code, detail)) =
@@ -933,29 +933,32 @@ pub fn follows_list(entry: &VendorEntry, uuid: &str) -> bool {
     entry.ecosystem == "gem" && entry.uuid == uuid && !entry.gem_builds.is_empty()
 }
 
-/// The list of the gem's fix `uuid` where it names, for a locked
-/// platform, another gem than the ledger records for the copy: a patched
+/// What the list of the gem's fix `uuid` names for each locked platform
+/// now, where that is not what the ledger records for the copy: a patched
 /// build where the copy holds upstream's gem (the build was published
 /// since), upstream's gem where it holds a patched one (the build was
 /// withdrawn), or the build of another patch. `None` while the list names
 /// what the copy holds. Only a list that names a gem for every locked
 /// platform says that it moved: with no list (the service has not read
 /// the version's gems, or is building one again), a platform the list
-/// leaves out, a request that fails or no service to ask, the copy stands
-/// as it is and nothing is said. ONE request, the fix's reference, asked
-/// for this gem alone: a run makes one per gem it finds vendored this way.
-async fn moved_list(
+/// leaves out, no answer or no service to ask, the copy stands as it is
+/// and nothing is said.
+///
+/// The list is `handed`, where a restore of the copy has just read it,
+/// and else asked for: ONE request for this gem alone, and an advisory
+/// one ([`ask_served_reference`]: a single short attempt, outside the
+/// retry ladder and the circuit breaker), since the copy stands either
+/// way. A service that is down costs a run that attempt per such gem,
+/// and cannot fail what the run really has to vendor.
+async fn moved_sources(
     project_root: &Path,
     service: Option<&VendorServiceConfig>,
     uuid: &str,
     name: &str,
     copy_rel: &str,
     trees: &PlatformTrees<'_>,
-) -> Option<FixList> {
-    let cfg = service.filter(|cfg| cfg.service_enabled())?;
-    if service_offline_conflict(service).is_some() {
-        return None;
-    }
+    handed: Option<&FixList>,
+) -> Option<Vec<BuildSource>> {
     let BuildsFrom::Locked(platforms) = &trees.from else {
         return None;
     };
@@ -963,8 +966,19 @@ async fn moved_list(
     if !follows_list(&entry, uuid) {
         return None;
     }
-    let list = read_fix_list(cfg, uuid, name).await.ok()??;
-    let sources = listed_sources(&list, name, trees, platforms).ok()?;
+    let asked;
+    let list = match handed {
+        Some(list) => list,
+        None => {
+            let cfg = service.filter(|cfg| cfg.service_enabled())?;
+            if service_offline_conflict(service).is_some() {
+                return None;
+            }
+            asked = fix_list_of(uuid, name, ask_served_reference(cfg, uuid).await).ok()??;
+            &asked
+        }
+    };
+    let sources = listed_sources(list, name, trees, platforms).ok()?;
     let moved = sources.iter().any(|source| {
         let recorded = entry
             .gem_builds
@@ -972,7 +986,7 @@ async fn moved_list(
             .find(|b| b.platform == source.platform);
         !recorded.is_some_and(|built| built.uuid.eq_ignore_ascii_case(&source.uuid))
     });
-    moved.then_some(list)
+    moved.then_some(sources)
 }
 
 /// The platforms whose patched build the vendored copy of ANOTHER patch
@@ -1245,11 +1259,12 @@ pub async fn vendor_gem<'a>(
 /// pin back after a refusal). The skip of a gem with a locked platform
 /// that has no patched build then says that the gem stays hosted.
 ///
-/// `list`: the list of the gem's fix that an exact restore of the copy
-/// was just refused over
-/// ([`RestoreError::ListMoved`](super::redownload::RestoreError::ListMoved)).
-/// The damaged copy is vendored again from it, so the restore and this
-/// call read one answer: the fix's reference is not asked for again.
+/// `list`: the list of the gem's fix that a restore of the copy has just
+/// read ([`restore_with_list`](super::redownload::restore_with_list)),
+/// whether it restored the copy or was refused over that list. This call
+/// judges the copy by it, and vendors a damaged copy again from it, so
+/// the two are decided by one answer and the fix's reference is not asked
+/// for again. A list of another fix than `record`'s is ignored.
 #[allow(clippy::too_many_arguments)]
 pub async fn vendor_gem_previewing<'a>(
     purl: &str,
@@ -1327,23 +1342,36 @@ pub async fn vendor_gem_previewing<'a>(
     // An intact copy vendored as platform gems still follows the fix's
     // list: a locked platform that gained a patched build, or lost one to
     // a withdrawal, is vendored again as the list has it now.
+    let list = list.filter(|list| list.is_of(&record.uuid) && lock_wired && !platforms.is_empty());
     let moved = match lock_wired && copy_ok && !platforms.is_empty() {
         true => {
             let wired = locked(Standing::Wired);
-            moved_list(project_root, service, &record.uuid, name, copy_rel, &wired).await
+            let (uuid, root) = (record.uuid.as_str(), project_root);
+            moved_sources(root, service, uuid, name, copy_rel, &wired, list).await
         }
         false => None,
     };
-    // The list of the fix where it was already read, which is then not
-    // read again: by the check above, or by the exact restore of a damaged
-    // copy that was refused because the list names other builds.
-    let read = moved
-        .as_ref()
-        .or(list.filter(|_| lock_wired && !copy_ok && !platforms.is_empty()));
-    let wired = match read {
-        Some(list) => PlatformTrees {
+    // A damaged copy whose exact restore was refused because the list
+    // names other builds is vendored again from the list that restore
+    // read: the gems it names, which settle the copy as the rebuild's own
+    // read of them would.
+    let handed = match list.filter(|_| !copy_ok) {
+        Some(list) => match listed_sources(list, name, &locked(Standing::Wired), platforms) {
+            Ok(sources) => Some(sources),
+            Err(unlisted) => {
+                let prelude = &prelude;
+                return wired_copy_failed(*unlisted, false, project_root, record, prelude, dry_run)
+                    .await;
+            }
+        },
+        None => None,
+    };
+    // The trees of the wired copy: the ones the list was already read to
+    // name (it is not read again), else the locked ones.
+    let wired = match moved.as_ref().or(handed.as_ref()) {
+        Some(sources) => PlatformTrees {
             gem: &label,
-            from: BuildsFrom::Listed(platforms, list),
+            from: BuildsFrom::Listed(sources),
             standing: Standing::Wired,
             held: Vec::new(),
         },
@@ -1351,14 +1379,14 @@ pub async fn vendor_gem_previewing<'a>(
     };
     if lock_wired {
         if copy_ok && moved.is_none() {
-            let warnings = copy_in_force(project_root, record, &prelude, true, dry_run)
-                .await
-                .unwrap_or_default();
-            return done(
-                already_patched_result(purl, copy_dir, &record.files),
-                None,
-                warnings,
-            );
+            return match copy_in_force(project_root, record, &prelude, true, dry_run).await {
+                Some(Err(refusal)) => refusal,
+                finished => done(
+                    already_patched_result(purl, copy_dir, &record.files),
+                    None,
+                    finished.and_then(Result::ok).unwrap_or_default(),
+                ),
+            };
         }
         // Wired (Gemfile + lock + CHECKSUMS) but the committed copy is
         // missing/stale: rebuild the ARTIFACT only — the pair edit is
@@ -1377,7 +1405,6 @@ pub async fn vendor_gem_previewing<'a>(
             let materialised = materialise_patched_copy(
                 purl,
                 copy_dir,
-                copy_rel,
                 uuid_dir,
                 name,
                 &wired,
@@ -1429,6 +1456,16 @@ pub async fn vendor_gem_previewing<'a>(
             // first run's records, the only copy of the pre-vendor originals.
             let file_inventory =
                 inventory_or_warn(copy_dir, &format!("{name}@{version}"), &mut warnings).await;
+            // The new trees are in place, and the lock names them: one git
+            // would not commit is refused where it stands.
+            if !platforms.is_empty() {
+                let inventory = file_inventory.as_ref();
+                let finished =
+                    finish_platform_copy(project_root, copy_rel, inventory, false, &mut warnings);
+                if let Err(refusal) = finished.await {
+                    return refusal;
+                }
+            }
             let entry = gem_entry(
                 build_gem_purl(name, version),
                 record,
@@ -1500,7 +1537,6 @@ pub async fn vendor_gem_previewing<'a>(
     let (mut result, builds) = match materialise_patched_copy(
         purl,
         copy_dir,
-        copy_rel,
         uuid_dir,
         name,
         &locked(plan.standing(hosted)),
@@ -1523,20 +1559,20 @@ pub async fn vendor_gem_previewing<'a>(
 
     // ── prebuilt trees git would not commit ──────────────────────────────
     // Asked before either project file is written (see
-    // `keep_platform_trees_committable`). The inventory taken for it is
-    // the entry's, below.
+    // `finish_platform_copy`). The inventory taken for it is the entry's,
+    // below.
     let mut platform_inventory = None;
     if !platforms.is_empty() {
         let inventory =
             inventory_or_warn(copy_dir, &format!("{name}@{version}"), &mut warnings).await;
-        if let Err(refusal) = keep_platform_trees_committable(
+        let finished = finish_platform_copy(
             project_root,
             copy_rel,
             inventory.as_ref(),
+            true,
             &mut warnings,
-        )
-        .await
-        {
+        );
+        if let Err(refusal) = finished.await {
             let _ = remove_tree(uuid_dir).await;
             prune_empty_vendor_levels(uuid_dir).await;
             return refusal;
@@ -1717,19 +1753,20 @@ pub const GEM_LIST_NOT_FOLLOWED: &str = "vendor_gem_list_not_followed";
 /// the copy intact and nothing has written to it since, so its trees are
 /// not read again; otherwise every tree the entry names is checked
 /// ([`recorded_copy_stands`]), as after an attempt to vendor the copy
-/// again, which can fail once the copy was already changed. The uuid
-/// dir's `.gitignore` and `.gitattributes` are not part of the copy: one
-/// that was deleted (or never written) is put back (never by a dry run),
-/// or a project `*.so` rule drops the binaries from the next commit.
-/// `None` when the copy does not stand; else what there is to say of the
-/// metadata.
+/// again, which can fail once the copy was already changed. A copy
+/// vendored as platform gems that stands is then finished as every such
+/// copy is ([`finish_platform_copy`], never by a dry run): the uuid dir's
+/// `.gitignore` and `.gitattributes` are put back where one is missing,
+/// and git is asked whether it would commit the copy. `None` when the
+/// copy does not stand; else what there is to say of it, or the refusal
+/// of a copy git would not commit.
 async fn copy_in_force(
     project_root: &Path,
     record: &PatchRecord,
     prelude: &GemPrelude,
     verified: bool,
     dry_run: bool,
-) -> Option<Vec<VendorWarning>> {
+) -> Option<Result<Vec<VendorWarning>, VendorOutcome>> {
     let (copy_rel, copy_dir) = (prelude.copy_rel.as_str(), prelude.copy_dir.as_path());
     let stands = verified
         || recorded_copy_stands(project_root, record, copy_rel, copy_dir, &prelude.name).await;
@@ -1737,29 +1774,106 @@ async fn copy_in_force(
         return None;
     }
     let mut warnings: Vec<VendorWarning> = Vec::new();
-    if !prelude.platforms.is_empty() && !dry_run {
-        write_uuid_metadata_or_warn(&prelude.uuid_dir, copy_rel, &mut warnings).await;
+    if prelude.platforms.is_empty() || dry_run {
+        return Some(Ok(warnings));
     }
-    Some(warnings)
+    let entry = recorded_copy(project_root, &record.uuid, copy_rel).await;
+    let inventory = entry
+        .as_ref()
+        .and_then(|entry| entry.artifact.file_inventory.as_ref());
+    let finished = finish_platform_copy(project_root, copy_rel, inventory, false, &mut warnings);
+    Some(finished.await.map(|()| warnings))
 }
 
-/// Write the git metadata of the uuid dir of a copy vendored as platform
-/// gems ([`restore_uuid_metadata`]). It is not part of the copy: a write
-/// that fails is a warning, the one every backend gives for ignore rules
-/// it could not vouch for, and never a failure.
-async fn write_uuid_metadata_or_warn(
-    uuid_dir: &Path,
+/// Advisory of a copy vendored as platform gems whose uuid dir's
+/// `.gitignore` and `.gitattributes` could not be written. The trees are
+/// in place and correct, but those two files are what keeps a project
+/// ignore rule or filter (such as `*.so`) off them: the detail names the
+/// files and says to make them writable.
+pub const GEM_GIT_METADATA_UNWRITTEN: &str = "vendor_gem_git_metadata_unwritten";
+
+/// Finish a copy vendored as platform gems whose trees are in place. Every
+/// path that puts such trees in place, or says that they stay in force,
+/// ends here: a first vendor, a rebuild of a copy the lock is wired to, a
+/// restore, a copy found in step and one that stays in force.
+///
+/// 1. The uuid dir's `.gitignore` and `.gitattributes` are written where
+///    absent or different ([`restore_uuid_metadata`]). They are not part
+///    of the copy, so a write that fails is never a failure: it is the
+///    warning [`GEM_GIT_METADATA_UNWRITTEN`].
+/// 2. Git is asked whether it would commit every file of the trees
+///    (`inventory`: the copy's files) and those two files. A rule that
+///    keeps one of them out is the refusal `vendor_artifact_gitignored`,
+///    which gives the files that could not be written as its cause, and
+///    what to do about them, when that is why. Git failing to answer is
+///    only a warning, and nothing is asked without an inventory, whose
+///    absence is already reported. `fresh`: nothing of the copy was there
+///    before this run (a first vendor), so git is asked as if none of it
+///    were tracked. Otherwise the index counts: git keeps committing a
+///    file it tracks whatever the ignore rules say.
+///
+/// What a path does about the refusal is its own: a first vendor removes
+/// the copy it just made; every other one has a copy the lock already
+/// names, which stays where it is.
+pub(super) async fn finish_platform_copy(
+    project_root: &Path,
     copy_rel: &str,
+    inventory: Option<&BTreeMap<String, String>>,
+    fresh: bool,
     warnings: &mut Vec<VendorWarning>,
-) {
-    if let Err(e) = restore_uuid_metadata(uuid_dir).await {
-        warnings.push(VendorWarning::new(
-            super::npm_dir::GITIGNORE_UNCHECKED,
-            super::npm_dir::gitignore_unchecked_detail(
-                copy_rel,
-                &format!("cannot write the vendored dir's git metadata: {e}"),
+) -> Result<(), VendorOutcome> {
+    let Some((uuid_dir_rel, _)) = copy_rel.rsplit_once('/') else {
+        return Ok(());
+    };
+    let metadata = format!("`{uuid_dir_rel}/.gitignore` and `{uuid_dir_rel}/.gitattributes`");
+    let unwritten = restore_uuid_metadata(&project_root.join(uuid_dir_rel))
+        .await
+        .err();
+    let ignoring = match inventory {
+        Some(inventory) => {
+            let mut paths: Vec<String> = inventory
+                .keys()
+                .map(|file| format!("{copy_rel}/{file}"))
+                .collect();
+            paths.push(format!("{uuid_dir_rel}/.gitignore"));
+            paths.push(format!("{uuid_dir_rel}/.gitattributes"));
+            super::npm_dir::ignoring_rule_lines(project_root, &paths, fresh).await
+        }
+        None => Ok(None),
+    };
+    let ignoring = ignoring.map(|lines| lines.map(|lines| super::npm_dir::summarize_rules(&lines)));
+    match (ignoring, unwritten) {
+        (Ok(Some(rules)), None) => Err(refused(
+            super::npm_dir::GITIGNORED,
+            super::npm_dir::gitignored_detail(copy_rel, &rules),
+        )),
+        (Ok(Some(rules)), Some(e)) => Err(refused(
+            super::npm_dir::GITIGNORED,
+            format!(
+                "git would not commit the vendored artifact at {copy_rel} ({rules}): {metadata}, \
+                 which keep such a rule off it, could not be written ({e}); make those two files \
+                 writable and vendor again"
             ),
-        ));
+        )),
+        (unanswered, unwritten) => {
+            if let Some(e) = unwritten {
+                warnings.push(VendorWarning::new(
+                    GEM_GIT_METADATA_UNWRITTEN,
+                    format!(
+                        "could not write {metadata} ({e}): they keep a project ignore rule or \
+                         filter (such as `*.so`) off the vendored copy at {copy_rel}; make those \
+                         two files writable and run this again"
+                    ),
+                ));
+            }
+            if let Err(why) = unanswered {
+                warnings.push(VendorWarning::new(
+                    super::npm_dir::GITIGNORE_UNCHECKED,
+                    super::npm_dir::gitignore_unchecked_detail(copy_rel, &why),
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1796,10 +1910,21 @@ async fn wired_copy_failed(
     }
     let in_force = copy_in_force(project_root, record, prelude, false, dry_run).await;
     match (failure, in_force) {
-        (VendorOutcome::Refused { code, detail }, Some(_)) if pending => refused(
-            code,
-            format!("{detail}; its vendored copy stays in force as it is."),
-        ),
+        // The copy that stays in force is one git would not commit: that
+        // is what the run has to say of it.
+        (_, Some(Err(refusal))) => refusal,
+        // A skip carries no advisory of its own: what there is to say of
+        // the copy ends its line.
+        (VendorOutcome::Refused { code, detail }, Some(Ok(warnings))) if pending => {
+            let also: String = warnings
+                .iter()
+                .map(|warning| format!(" Also: {}.", warning.detail.trim_end_matches('.')))
+                .collect();
+            refused(
+                code,
+                format!("{detail}; its vendored copy stays in force as it is.{also}"),
+            )
+        }
         (VendorOutcome::Refused { detail, .. }, None) if pending => refused(
             super::VENDOR_PREBUILT_REQUIRED,
             format!(
@@ -1807,7 +1932,7 @@ async fn wired_copy_failed(
                  then."
             ),
         ),
-        (failure, Some(mut warnings)) => {
+        (failure, Some(Ok(mut warnings))) => {
             let why = match &failure {
                 VendorOutcome::Refused { detail, .. } => detail.clone(),
                 VendorOutcome::Done { result, .. } => result.error.clone().unwrap_or_default(),
@@ -2047,10 +2172,10 @@ pub(super) enum BuildsFrom<'a> {
     /// restore of that copy, held to the list of the fix as it was read
     /// for it ([`restore_list`]).
     Recorded(&'a [GemBuildEntry], &'a FixList),
-    /// [`Self::Locked`] where the list was already read ([`moved_list`],
-    /// or a restore that was refused over it), so the fix's reference is
-    /// asked for once.
-    Listed(&'a [String], &'a FixList),
+    /// [`Self::Locked`] where the list was already read: the gem it names
+    /// for each locked platform ([`moved_sources`], or a restore that was
+    /// refused over it), so the fix's reference is asked for once.
+    Listed(&'a [BuildSource]),
 }
 
 /// The list of a gem's fix as ONE request read it: the gem its registry
@@ -2059,8 +2184,17 @@ pub(super) enum BuildsFrom<'a> {
 /// hands it on, so a copy is judged and vendored by one answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixList {
+    /// The fix whose list this is. A list is only ever used for that fix.
+    fix: String,
     builds: Vec<crate::patch::redirect::GemPlatformChecksum>,
     index_url: Option<String>,
+}
+
+impl FixList {
+    /// Whether this is the list of the fix `uuid`.
+    fn is_of(&self, uuid: &str) -> bool {
+        self.fix.eq_ignore_ascii_case(uuid)
+    }
 }
 
 /// The list of the gem's fix `uuid`: ONE request, the fix's package
@@ -2072,7 +2206,16 @@ async fn read_fix_list(
     uuid: &str,
     name: &str,
 ) -> Result<Option<FixList>, Box<VendorOutcome>> {
-    let served = match fetch_served_reference(cfg, uuid).await {
+    fix_list_of(uuid, name, fetch_served_reference(cfg, uuid).await)
+}
+
+/// The list in the `reference` the service answered for the fix `uuid`.
+fn fix_list_of(
+    uuid: &str,
+    name: &str,
+    reference: ServiceArtifact<super::service_fetch::ServedReference>,
+) -> Result<Option<FixList>, Box<VendorOutcome>> {
+    let served = match reference {
         ServiceArtifact::Pending => return Ok(None),
         reference => ServicePolicy::Refused.settle(
             reference,
@@ -2080,10 +2223,12 @@ async fn read_fix_list(
             &format!("platform gems for {name}"),
         )?,
     };
-    let index_url = served.gem_index_url;
-    Ok(served
-        .gem_builds
-        .map(|builds| FixList { builds, index_url }))
+    let (fix, index_url) = (uuid.to_string(), served.gem_index_url);
+    Ok(served.gem_builds.map(|builds| FixList {
+        fix,
+        builds,
+        index_url,
+    }))
 }
 
 /// What a gem has in place of the patch being vendored, should a locked
@@ -2486,22 +2631,23 @@ fn upstream_gem_artifact(
     })
 }
 
-/// The list a restore of a copy of the fix `fix` (the gem `gem`,
-/// `<name>@<version>`) is held to: ONE request. A restore has no copy to
+/// The list a restore of a copy of the fix `fix` (the gem
+/// `name`@`version`) is held to: ONE request. A restore has no copy to
 /// leave in force: with no list it fails, and says when to run it again.
 pub(super) async fn restore_list(
-    service: Option<&VendorServiceConfig>,
+    cfg: &VendorServiceConfig,
     fix: &str,
-    gem: &str,
+    name: &str,
+    version: &str,
 ) -> Result<FixList, Box<VendorOutcome>> {
-    let cfg = service
-        .filter(|cfg| cfg.service_enabled())
-        .ok_or_else(|| Box::new(super::service_fetch::required()))?;
-    let name = gem.rsplit_once('@').map_or(gem, |(name, _)| name);
+    if !cfg.service_enabled() {
+        return Err(Box::new(super::service_fetch::required()));
+    }
     read_fix_list(cfg, fix, name).await?.ok_or_else(|| {
+        let gem = format!("{name}@{version}");
         ServicePolicy::Refused.unserved(
             super::VENDOR_PREBUILT_PENDING,
-            format!("{}; run this again later", no_builds_listed(gem)),
+            format!("{}; run this again later", no_builds_listed(&gem)),
         )
     })
 }
@@ -2518,7 +2664,7 @@ pub(super) async fn recorded_list_moved(
     builds: &[GemBuildEntry],
 ) -> Option<FixList> {
     let gem = format!("{name}@{version}");
-    let list = restore_list(Some(cfg), fix, &gem).await.ok()?;
+    let list = restore_list(cfg, fix, name, version).await.ok()?;
     let trees = PlatformTrees {
         gem: &gem,
         from: BuildsFrom::Recorded(builds, &list),
@@ -2853,10 +2999,9 @@ async fn stage_platform_builds(
     use futures_util::StreamExt as _;
     let policy = ServicePolicy::Refused;
     let platforms: Vec<&str> = match &trees.from {
-        BuildsFrom::Locked(platforms) | BuildsFrom::Listed(platforms, _) => {
-            platforms.iter().map(String::as_str).collect()
-        }
+        BuildsFrom::Locked(platforms) => platforms.iter().map(String::as_str).collect(),
         BuildsFrom::Recorded(builds, _) => builds.iter().map(|b| b.platform.as_str()).collect(),
+        BuildsFrom::Listed(sources) => sources.iter().map(|s| s.platform.as_str()).collect(),
     };
     // SECURITY: a platform names a directory under the stage, and the
     // ledger a restore reads them from is committed, tamper-able data.
@@ -2871,7 +3016,7 @@ async fn stage_platform_builds(
             locked_build_sources(cfg, &record.uuid, name, trees, platforms).await?
         }
         BuildsFrom::Recorded(builds, list) => recorded_build_sources(name, trees, builds, list)?,
-        BuildsFrom::Listed(platforms, list) => listed_sources(list, name, trees, platforms)?,
+        BuildsFrom::Listed(sources) => sources.to_vec(),
     };
 
     let builds = served_builds(cfg, name, trees, &sources).await?;
@@ -3136,7 +3281,7 @@ const GITIGNORE_NEUTRALIZED: &str = "vendor_gem_gitignore_neutralized";
 ///
 /// A `.gitignore` the patch itself rewrites is left as the patch has it
 /// (its hash is the record's); what it ignores is then for
-/// [`keep_platform_trees_committable`] to refuse. Returns the paths
+/// [`finish_platform_copy`] to refuse. Returns the paths
 /// emptied, relative to `tree`.
 async fn empty_shipped_gitignores(
     tree: &Path,
@@ -3218,8 +3363,8 @@ async fn build_artifact(
 /// is the verified patched gem of each platform of `trees`, each from its
 /// own patch, staged in full and then swapped into place, so a failure
 /// leaves any pre-existing (possibly live-wired) copy untouched and no
-/// husk behind. The uuid dir's git metadata is the caller's to write
-/// ([`restore_uuid_metadata`]): `copy_dir` may itself sit in a stage
+/// husk behind. The copy is the caller's to finish, with the uuid dir's
+/// git metadata ([`finish_platform_copy`]): `copy_dir` may itself sit in a stage
 /// (`repair`'s restore). Returns what the ledger records of each tree.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn gem_platform_service_copy(
@@ -3271,45 +3416,6 @@ const UUID_GITIGNORE: &str = "!*\n";
 /// was rewritten.
 pub(crate) async fn restore_uuid_metadata(uuid_dir: &Path) -> std::io::Result<bool> {
     super::npm_dir::write_uuid_metadata(uuid_dir, UUID_GITIGNORE).await
-}
-
-/// Ask git whether it would commit every file of the platform trees just
-/// written (`inventory`: the copy's files) and the uuid dir's `.gitignore`
-/// and `.gitattributes`. A rule the `.gitignore` cannot override refuses
-/// `vendor_artifact_gitignored`, and the caller unwinds; git failing to
-/// answer is only a warning. Nothing is asked without an inventory, whose
-/// absence is already reported.
-async fn keep_platform_trees_committable(
-    project_root: &Path,
-    copy_rel: &str,
-    inventory: Option<&BTreeMap<String, String>>,
-    warnings: &mut Vec<VendorWarning>,
-) -> Result<(), VendorOutcome> {
-    let Some(inventory) = inventory else {
-        return Ok(());
-    };
-    let mut paths: Vec<String> = inventory
-        .keys()
-        .map(|file| format!("{copy_rel}/{file}"))
-        .collect();
-    if let Some((uuid_dir_rel, _)) = copy_rel.rsplit_once('/') {
-        paths.push(format!("{uuid_dir_rel}/.gitignore"));
-        paths.push(format!("{uuid_dir_rel}/.gitattributes"));
-    }
-    match super::npm_dir::gitignore_probe(project_root, &paths).await {
-        Ok(Some(rules)) => Err(refused(
-            super::npm_dir::GITIGNORED,
-            super::npm_dir::gitignored_detail(copy_rel, &rules),
-        )),
-        Ok(None) => Ok(()),
-        Err(why) => {
-            warnings.push(VendorWarning::new(
-                super::npm_dir::GITIGNORE_UNCHECKED,
-                super::npm_dir::gitignore_unchecked_detail(copy_rel, &why),
-            ));
-            Ok(())
-        }
-    }
 }
 
 /// A dry run's check of a gem the lock pins as platform gems: the whole
@@ -3375,7 +3481,7 @@ pub enum LockedBuildsPreview {
 /// tree the ledger records (a patched build published since, upstream's
 /// gem where the patched build was withdrawn), and serves each patched
 /// build it names, the wet run vendors the copy again with those
-/// ([`moved_list`]).
+/// ([`moved_sources`]).
 ///
 /// `None` for a gem this does not judge, so the caller's own verdict
 /// stands: one the lock does not name as platform gems, one whose lock is
@@ -3423,8 +3529,8 @@ pub async fn preview_locked_builds(
             held: Vec::new(),
         };
         let (name, copy_rel) = (prelude.name.as_str(), prelude.copy_rel.as_str());
-        let list = moved_list(project_root, service, uuid, name, copy_rel, &trees).await?;
-        let sources = listed_sources(&list, name, &trees, &prelude.platforms).ok()?;
+        let moved = moved_sources(project_root, service, uuid, name, copy_rel, &trees, None);
+        let sources = moved.await?;
         let cfg = service.filter(|cfg| cfg.service_enabled())?;
         let served = served_builds(cfg, name, &trees, &sources).await;
         return served.is_ok().then(|| builds_of(sources));
@@ -3470,16 +3576,12 @@ pub async fn preview_locked_builds(
 /// Acquire a verified service copy without replacing the prior copy on
 /// failure: the gem's own tree, or one patched platform gem's tree per
 /// platform of `trees` when the lock pins the gem as platform gems.
-/// Those trees get the uuid dir's git metadata once they are in place
-/// ([`write_uuid_metadata_or_warn`]; `copy_rel` names the copy in its
-/// warning): it is not part of the copy, so the trees are in place and
-/// correct whether or not it can be written. Returns what the ledger
-/// records of each such tree, with the result.
+/// Those trees are then the caller's to finish ([`finish_platform_copy`]).
+/// Returns what the ledger records of each such tree, with the result.
 #[allow(clippy::too_many_arguments)]
 async fn materialise_patched_copy(
     purl: &str,
     copy_dir: &Path,
-    copy_rel: &str,
     uuid_dir: &Path,
     name: &str,
     trees: &PlatformTrees<'_>,
@@ -3514,7 +3616,6 @@ async fn materialise_patched_copy(
                 warnings,
             )
             .await?;
-            write_uuid_metadata_or_warn(uuid_dir, copy_rel, warnings).await;
         }
     }
     Ok((
@@ -14353,25 +14454,36 @@ mod tests {
             assert_eq!(ts::tree_snapshot(&root), ledgered);
         }
 
-        /// The git metadata of the uuid dir is not part of the copy. It is
-        /// written once the new trees are in place, and a write that fails
-        /// is a warning, never a failure: the trees are in place and
-        /// correct, the entry handed back records them, and nothing is
-        /// said of a copy left as it was. The same for a first vendor and
-        /// for a damaged copy, which is rebuilt all the same.
+        /// The git metadata of the uuid dir is not part of the copy. Every
+        /// path that puts the trees in place, or says they stay in force,
+        /// finishes the copy the same way: a write of it that fails is a
+        /// warning, never a failure, that names the two files and says to
+        /// make them writable. The trees are in place and correct, and the
+        /// entry handed back records them. A skip, which carries no
+        /// advisory, ends its line with it.
         #[tokio::test]
-        async fn metadata_that_cannot_be_written_is_a_warning_and_the_trees_are_in_place() {
+        async fn metadata_that_cannot_be_written_is_a_warning_on_every_path() {
             let (_tmp, root, record) = project(&lock(None)).await;
             // A directory where the file belongs: every write of it fails.
-            let gitattributes = root.join(format!(".socket/vendor/gem/{UUID}/.gitattributes"));
+            let uuid_rel = format!(".socket/vendor/gem/{UUID}");
+            let gitattributes = root.join(&uuid_rel).join(".gitattributes");
             tokio::fs::create_dir_all(gitattributes.join("in the way"))
                 .await
                 .unwrap();
-            let unchecked = "could not check whether git would commit the vendored artifact";
             let linux = root.join(rel(UUID)).join(LINUX);
-            let warned = |warnings: &[VendorWarning]| {
-                let unchecked = crate::vendor::npm_dir::GITIGNORE_UNCHECKED;
-                warnings.iter().any(|w| w.code == unchecked)
+            let said = format!(
+                "could not write `{uuid_rel}/.gitignore` and `{uuid_rel}/.gitattributes` ("
+            );
+            let remedy = "make those two files writable and run this again";
+            let warned = |warnings: &[VendorWarning]| -> bool {
+                let of_it: Vec<&VendorWarning> = warnings
+                    .iter()
+                    .filter(|w| w.code == GEM_GIT_METADATA_UNWRITTEN)
+                    .collect();
+                let gitignore = warnings.iter().filter(|w| w.code.contains("gitignore"));
+                matches!(of_it.as_slice(), [w] if w.detail.starts_with(&said)
+                    && w.detail.ends_with(remedy))
+                    && gitignore.count() == 0
             };
 
             // A first vendor: vendored, wired and recorded, with the warning.
@@ -14385,36 +14497,43 @@ mod tests {
             assert!(text(root.join(GEMFILE_LOCK)).await.contains("PATH\n"));
             ts::persist(&root, NOKO, entry).await;
 
+            // The copy in step: left as it is, with the warning alone.
+            let (result, entry, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(result.success && entry.is_none(), "{:?}", result.error);
+            assert!(warned(&warnings) && warnings.len() == 1, "{warnings:?}");
+
+            // A skip while the copy stays in force ends its line with it.
+            let prelude = gem_prelude(NOKO, &not_installed(&root), &root, &record)
+                .await
+                .unwrap_or_else(|_| panic!("the prelude of a wired gem"));
+            let pending = refused(
+                crate::vendor::VENDOR_PREBUILT_PLATFORM_PENDING,
+                "nokogiri@1.18.10 was not brought up to date: no patched build yet for java"
+                    .to_string(),
+            );
+            let settled = wired_copy_failed(pending, false, &root, &record, &prelude, false).await;
+            let (code, detail) = unwrap_refused(settled);
+            assert_eq!(code, crate::vendor::VENDOR_PREBUILT_PLATFORM_PENDING);
+            assert!(
+                detail.starts_with(&format!(
+                    "nokogiri@1.18.10 was not brought up to date: no patched build yet for java; \
+                     its vendored copy stays in force as it is. Also: {said}"
+                )) && detail.ends_with(&format!("{remedy}.")),
+                "{detail}"
+            );
+
             // The list moved: the copy takes the build that was published.
             let (_server, cfg) = service(UUID, &[served(DARWIN), served(LINUX)]).await;
             let (result, entry, warnings) =
                 unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
             assert!(result.success, "{:?}", result.error);
             let codes: Vec<&str> = warnings.iter().map(|w| w.code).collect();
-            assert_eq!(
-                codes
-                    .iter()
-                    .filter(|code| code.contains("gitignore"))
-                    .count(),
-                1,
-                "{warnings:?}"
-            );
             assert!(
-                codes.contains(&crate::vendor::npm_dir::GITIGNORE_UNCHECKED)
+                warned(&warnings)
                     && codes.contains(&GEM_LIST_FOLLOWED)
                     && !codes.contains(&GEM_LIST_NOT_FOLLOWED),
                 "{warnings:?}"
-            );
-            let said = warnings
-                .iter()
-                .find(|w| w.code == crate::vendor::npm_dir::GITIGNORE_UNCHECKED)
-                .expect("the warning");
-            assert!(
-                said.detail.starts_with(unchecked)
-                    && said
-                        .detail
-                        .contains("cannot write the vendored dir's git metadata"),
-                "{said:?}"
             );
             let entry = entry.expect("the entry of the trees that are in place");
             assert_eq!(
@@ -14425,22 +14544,121 @@ mod tests {
             let patched = tokio::fs::read(linux.join(RB)).await.unwrap();
             assert_eq!(patched, stamped(LINUX), "the patched build");
             ts::persist(&root, NOKO, entry).await;
+            let entry = crate::vendor::load_state(&root).await.unwrap().entries[NOKO].clone();
 
-            // A damaged copy is rebuilt while the metadata stays unwritable.
+            // A damaged copy is restored, and rebuilt, while the metadata
+            // stays unwritable.
+            tokio::fs::remove_dir_all(&linux).await.unwrap();
+            let restored = crate::vendor::redownload::restore(&root, &entry, &record, &cfg).await;
+            let warnings = restored.expect("a restore never fails over the metadata");
+            assert!(warned(&warnings), "{warnings:?}");
+            assert_eq!(
+                tokio::fs::read(linux.join(RB)).await.unwrap(),
+                stamped(LINUX)
+            );
             tokio::fs::remove_dir_all(&linux).await.unwrap();
             let (result, entry, warnings) =
                 unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
             assert!(result.success, "{:?}", result.error);
             assert!(
-                warnings
-                    .iter()
-                    .any(|w| w.code == crate::vendor::npm_dir::GITIGNORE_UNCHECKED)
-                    && warnings.iter().any(|w| w.code == "vendor_artifact_rebuilt"),
+                warned(&warnings) && warnings.iter().any(|w| w.code == "vendor_artifact_rebuilt"),
                 "{warnings:?}"
             );
             assert!(entry.is_some(), "the rebuilt copy's entry");
             let rebuilt = tokio::fs::read(linux.join(RB)).await.unwrap();
             assert_eq!(rebuilt, stamped(LINUX), "rebuilt");
+        }
+
+        /// A copy git would not commit is refused wherever it is finished,
+        /// and the refusal names its cause: a project rule ignores the
+        /// binaries (`*.so`), and the uuid dir's own `.gitignore`, which
+        /// keeps such a rule off them, could not be written. A first
+        /// vendor removes what it made; a copy the lock already names
+        /// stays where it is. Once git tracks the copy it keeps committing
+        /// it whatever the rules say, and what is left is the warning.
+        #[tokio::test]
+        async fn a_copy_git_would_not_commit_is_refused_wherever_it_is_finished() {
+            let uuid_rel = format!(".socket/vendor/gem/{UUID}");
+            let cause = format!(
+                "`{uuid_rel}/.gitignore` and `{uuid_rel}/.gitattributes`, which keep such a rule \
+                 off it, could not be written ("
+            );
+            let refused_for_it = |outcome: VendorOutcome| {
+                let (code, detail) = unwrap_refused(outcome);
+                assert_eq!(code, "vendor_artifact_gitignored", "{detail}");
+                assert!(
+                    detail.starts_with("git would not commit the vendored artifact at")
+                        && detail.contains(&cause)
+                        && detail.ends_with("make those two files writable and vendor again"),
+                    "{detail}"
+                );
+            };
+            let obstruct = |root: &Path| {
+                let gitignore = root.join(&uuid_rel).join(".gitignore");
+                let _ = std::fs::remove_file(&gitignore);
+                std::fs::create_dir_all(gitignore.join("in the way")).unwrap();
+            };
+
+            // A first vendor: refused, and nothing of it is left.
+            let (_tmp, root, record) = project(&lock(None)).await;
+            if ts::git_project(&root, "*.so\n").is_none() {
+                return; // no git, nothing to commit
+            }
+            obstruct(&root);
+            let wired_before = text(root.join(GEMFILE_LOCK)).await;
+            let (_server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            refused_for_it(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(!root.join(&uuid_rel).exists(), "the copy is removed");
+            assert_eq!(text(root.join(GEMFILE_LOCK)).await, wired_before);
+
+            // A copy the lock names: in step, restored and rebuilt.
+            let entry = vendor_and_persist(&root, &record, &cfg).await;
+            obstruct(&root);
+            let before = ts::tree_snapshot(&root);
+            refused_for_it(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert_eq!(
+                ts::tree_snapshot(&root),
+                before,
+                "in step: nothing is touched"
+            );
+            let linux = root.join(rel(UUID)).join(LINUX);
+            tokio::fs::remove_dir_all(&linux).await.unwrap();
+            let failed = crate::vendor::redownload::restore(&root, &entry, &record, &cfg)
+                .await
+                .expect_err("a restored copy git would not commit");
+            assert!(
+                failed.detail().starts_with("vendor_artifact_gitignored: ")
+                    && failed.detail().contains(&cause),
+                "{failed}"
+            );
+            assert_eq!(
+                ts::tree_snapshot(&root),
+                before,
+                "the trees are back in place"
+            );
+            let (_server, moved) = service(UUID, &[served(DARWIN), served(LINUX)]).await;
+            refused_for_it(vendor(&root, &not_installed(&root), &record, &moved, false).await);
+            let patched = tokio::fs::read(linux.join(RB)).await.unwrap();
+            assert_eq!(patched, stamped(LINUX), "the new trees stay in place");
+
+            // Tracked, git keeps committing the copy: the warning is left.
+            let git = crate::utils::process::resolve_tool("git").expect("git");
+            let added = std::process::Command::new(git)
+                .arg("-C")
+                .arg(&root)
+                .args(["add", "-f", ".socket"])
+                .status()
+                .expect("git add");
+            assert!(added.success(), "git add");
+            let (result, _, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &moved, false).await);
+            assert!(result.success, "{:?}", result.error);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.code == GEM_GIT_METADATA_UNWRITTEN),
+                "{warnings:?}"
+            );
         }
 
         /// A rebuild that fails leaves no uuid dir behind where there was
@@ -14470,10 +14688,13 @@ mod tests {
         /// A gem the lock names as platform gems is no position of the
         /// download plan, and each such gem a run finds vendored asks for
         /// the list of its own fix, live: ONE request, which names that
-        /// fix alone, and nothing downloaded for a copy in step. With no
-        /// answer the copy stands and nothing is said. A copy whose list
-        /// moved is vendored from the list that was read to find that
-        /// out, so the fix's reference is asked for once.
+        /// fix alone, and nothing downloaded for a copy in step. The
+        /// question is advisory: with no answer the copy stands, nothing
+        /// is said, and the circuit breaker is not touched, so a service
+        /// that is down for these reads cannot fail what the run really
+        /// has to vendor. A copy whose list moved is vendored from the
+        /// list that was read to find that out, so the fix's reference is
+        /// asked for once.
         #[tokio::test]
         async fn each_vendored_gem_asks_for_the_list_of_its_own_fix() {
             let (_tmp, root, record) = project(&lock(None)).await;
@@ -14497,14 +14718,29 @@ mod tests {
             );
             assert_eq!(ts::request_count(&server).await, 1, "nothing is downloaded");
 
-            // No answer: the copy stands with nothing said.
+            // No answer (the service is unavailable): the copy stands with
+            // nothing said, each read is one request, and after any number
+            // of them the breaker is closed.
             let down = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(wiremock::ResponseTemplate::new(503))
+                .mount(&down)
+                .await;
             let cfg = ts::service_cfg(&down.uri(), crate::vendor::VendorSource::Service, false);
             let before = ts::tree_snapshot(&root);
-            let (again, entry, warnings) =
-                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
-            assert!(again.success, "{:?}", again.error);
-            assert!(entry.is_none() && warnings.is_empty(), "{warnings:?}");
+            for asked in 1..=3 {
+                let (again, entry, warnings) =
+                    unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+                assert!(again.success, "{:?}", again.error);
+                assert!(entry.is_none() && warnings.is_empty(), "{warnings:?}");
+                assert_eq!(ts::request_count(&down).await, asked);
+            }
+            let client = cfg.client.as_ref().expect("the service's client");
+            assert_eq!(
+                client.vendor_outage_count(),
+                0,
+                "the breaker is not touched"
+            );
             assert_eq!(ts::tree_snapshot(&root), before);
 
             // The list moved: the rebuild takes the gems the list was read
@@ -14521,13 +14757,17 @@ mod tests {
             assert_eq!(fixes.count(), 1, "{asked:?}");
         }
 
-        /// A damaged copy whose list moved: the exact restore is refused
-        /// over the list it read, and hands that list on. The backend
-        /// vendors the copy again from it and does not ask for the fix's
-        /// reference again, wet or dry, so the two read one answer.
+        /// A restore reads the list of the gem's fix once and hands it on,
+        /// whether it is refused over that list or restores the copy, and
+        /// the backend does not ask for the fix's reference again, wet or
+        /// dry: a damaged copy whose list moved is vendored again from the
+        /// list the restore read, and a restored copy is judged in step by
+        /// it. A list of another fix is not used: the backend asks.
         #[tokio::test]
-        async fn a_refused_restore_hands_its_list_to_the_rebuild() {
-            use crate::vendor::redownload::{restore, restore_refused_over, RestoreError};
+        async fn a_restore_hands_the_list_it_read_to_the_backend() {
+            use crate::vendor::redownload::{
+                restore_refused_over, restore_with_list, RestoreError,
+            };
             let (_tmp, root, record) = project(&lock(None)).await;
             let (_server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
             let entry = vendor_and_persist(&root, &record, &cfg).await;
@@ -14546,7 +14786,7 @@ mod tests {
                 let (server, cfg) = service(UUID, &[served(DARWIN), served(LINUX)]).await;
                 let list = match dry_run {
                     true => restore_refused_over(&entry, &record, &cfg).await,
-                    false => match restore(&root, &entry, &record, &cfg).await {
+                    false => match restore_with_list(&root, &entry, &record, &cfg).await {
                         Err(RestoreError::ListMoved(_, list)) => Some(list),
                         other => panic!("the restore is refused over the list: {other:?}"),
                     },
@@ -14570,7 +14810,8 @@ mod tests {
                     &mut previewed,
                 )
                 .await;
-                let (result, rebuilt, _) = unwrap_done(outcome);
+                let (result, rebuilt_entry, _) = unwrap_done(outcome);
+                let rebuilt = rebuilt_entry.clone();
                 assert!(result.success, "dry run {dry_run}: {:?}", result.error);
                 assert_eq!(
                     fix_requests(reference_requests(&server).await),
@@ -14594,7 +14835,64 @@ mod tests {
                     "dry run {dry_run}: vendored from the list that was handed over"
                 );
                 assert_eq!(linux.exists(), !dry_run, "dry run {dry_run}");
+                if !dry_run {
+                    ts::persist(&root, NOKO, rebuilt_entry.expect("the wet run's entry")).await;
+                }
             }
+
+            // A restore that succeeds hands its list on too: the copy it
+            // put back is found in step by that list, with no request.
+            let entry = crate::vendor::load_state(&root).await.unwrap().entries[NOKO].clone();
+            tokio::fs::remove_dir_all(&linux).await.unwrap();
+            let (server, cfg) = service(UUID, &[served(DARWIN), served(LINUX)]).await;
+            let (_, list) = restore_with_list(&root, &entry, &record, &cfg)
+                .await
+                .expect("the list did not move: the copy is restored");
+            let list = list.expect("the list the restore read");
+            assert!(linux.exists(), "restored");
+            let asked = ts::request_count(&server).await;
+            let in_step = |list: Option<FixList>| {
+                let (root, record, cfg) = (root.clone(), record.clone(), cfg.clone());
+                async move {
+                    let blobs = root.join("no-blobs");
+                    let outcome = vendor_gem_previewing(
+                        NOKO,
+                        not_installed(&root).as_path(),
+                        &root,
+                        &record,
+                        &PatchSources::blobs_only(&blobs),
+                        "2026-06-09T00:00:00Z",
+                        false,
+                        false,
+                        Some(&cfg),
+                        false,
+                        list.as_ref(),
+                        &mut Vec::new(),
+                    )
+                    .await;
+                    let (result, entry, warnings) = unwrap_done(outcome);
+                    assert!(result.success, "{:?}", result.error);
+                    assert!(entry.is_none() && warnings.is_empty(), "{warnings:?}");
+                }
+            };
+            in_step(Some(list.clone())).await;
+            assert_eq!(
+                ts::request_count(&server).await,
+                asked,
+                "judged by the list the restore read"
+            );
+            // The list of another fix says nothing of this gem.
+            let foreign = FixList {
+                fix: UUID_B.to_string(),
+                ..list
+            };
+            in_step(Some(foreign)).await;
+            assert_eq!(
+                reference_requests(&server).await.last(),
+                Some(&vec![UUID.to_string()]),
+                "the backend asks for its own fix's list"
+            );
+            assert_eq!(ts::request_count(&server).await, asked + 1);
         }
 
         /// A gem that is left as it is whatever its gems are is never

@@ -766,8 +766,8 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
     //    run rebuilds the copy. The gem patch's reference says which patch
     //    each platform's gem is (the ledger must name the same ones), then
     //    those patches are asked for in one request. The run then finds
-    //    the restored copy in step with the gem patch's list, which it
-    //    asks for where it needs it: once more.
+    //    the restored copy in step by the list the restore read, which
+    //    hands it on: the gem patch's reference is asked for once.
     std::fs::write(tree(root, LINUX).join(SO), b"another binary").unwrap();
     let (code, env, stderr) = run_json(root, &["vendor", "--check", "--json"], &server.uri());
     assert_eq!(code, 1, "{env:#}\n{stderr}");
@@ -783,7 +783,6 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
         [
             vec![UUID.to_string()],
             vec![DARWIN_UUID.to_string(), LINUX_UUID.to_string()],
-            vec![UUID.to_string()],
         ]
     );
     assert_eq!(
@@ -1560,9 +1559,10 @@ async fn metadata_that_cannot_be_written_is_a_warning_and_the_copy_is_vendored()
         "{stdout}"
     );
     assert!(
-        stderr
-            .contains("Warning: could not check whether git would commit the vendored artifact at")
-            && stderr.contains("cannot write the vendored dir's git metadata"),
+        stderr.contains(&format!(
+            "Warning: could not write `.socket/vendor/gem/{UUID}/.gitignore` and \
+             `.socket/vendor/gem/{UUID}/.gitattributes` ("
+        )) && stderr.contains("make those two files writable and run this again"),
         "{stderr}"
     );
     let said = format!("{stdout}\n{stderr}");
@@ -1588,6 +1588,308 @@ async fn metadata_that_cannot_be_written_is_a_warning_and_the_copy_is_vendored()
     let check = ["vendor", "--check", "--json"];
     let (code, env, stderr) = run_json(root, &check, &server.uri());
     assert_eq!(code, 0, "{env:#}\n{stderr}");
+}
+
+/// `git <args>` in `root`, which must succeed.
+fn git(root: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .status()
+        .expect("run git");
+    assert!(status.success(), "git {args:?}");
+}
+
+/// A project that is a git work tree whose own rules ignore compiled
+/// binaries (`*.so`), as stock templates do. `None` without git.
+fn git_project_ignoring_binaries() -> Option<tempfile::TempDir> {
+    let tmp = tempfile::tempdir().unwrap();
+    let init = std::process::Command::new("git")
+        .arg("-C")
+        .arg(tmp.path())
+        .args(["init", "-q"])
+        .status();
+    if !init.is_ok_and(|status| status.success()) {
+        return None;
+    }
+    write_project(tmp.path());
+    std::fs::write(tmp.path().join(".gitignore"), "*.so\n").unwrap();
+    Some(tmp)
+}
+
+/// Put a directory where the uuid directory's `.gitignore` belongs, so
+/// that no run can write that file.
+fn obstruct_gitignore(root: &Path) {
+    let gitignore = root.join(format!(".socket/vendor/gem/{UUID}/.gitignore"));
+    let _ = std::fs::remove_file(&gitignore);
+    std::fs::create_dir_all(gitignore.join("in the way")).unwrap();
+}
+
+/// What a run says of a copy git would not commit because the uuid
+/// directory's own ignore rules could not be written.
+fn assert_refused_for_unwritten_metadata(said: &str) {
+    let cause = format!(
+        "`.socket/vendor/gem/{UUID}/.gitignore` and `.socket/vendor/gem/{UUID}/.gitattributes`, \
+         which keep such a rule off it, could not be written ("
+    );
+    assert!(
+        said.contains("git would not commit the vendored artifact at")
+            && said.contains(&cause)
+            && said.contains("make those two files writable and vendor again"),
+        "{said}"
+    );
+}
+
+/// Every path that puts the trees of a platform-locked gem in place, or
+/// says they stay in force, finishes the copy the same way, so a copy git
+/// would not commit is refused on each of them and the refusal names its
+/// cause. Here a project rule ignores the binaries (`*.so`) and the uuid
+/// directory's `.gitignore`, which keeps such a rule off them, cannot be
+/// written. A first vendor removes what it made; a copy the lock already
+/// names stays where it is.
+#[tokio::test]
+async fn a_copy_git_would_not_commit_is_refused_on_every_path() {
+    let check = ["vendor", "--check", "--json"];
+    let failed_with = |env: &serde_json::Value, code: &str| -> String {
+        let failed = env["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|event| event["action"] == "failed" && event["errorCode"] == code);
+        let failed = failed.unwrap_or_else(|| panic!("a failed `{code}` event: {env:#}"));
+        failed["error"].as_str().unwrap_or_default().to_string()
+    };
+
+    // 1. A first vendor: refused, and nothing of it is left.
+    let Some(project) = git_project_ignoring_binaries() else {
+        return; // no git, nothing to commit
+    };
+    let root = project.path();
+    let lock_before = std::fs::read_to_string(root.join("Gemfile.lock")).unwrap();
+    let first = service(&[LINUX], &[DARWIN]).await;
+    obstruct_gitignore(root);
+    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+    assert_refused_for_unwritten_metadata(&failed_with(&env, "vendor_artifact_gitignored"));
+    assert!(!root.join(format!(".socket/vendor/gem/{UUID}")).exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("Gemfile.lock")).unwrap(),
+        lock_before
+    );
+    // (The refused copy was removed whole, with what stood in its way.)
+    obstruct_gitignore(root);
+    let (code, _stdout, stderr) = run(root, VENDOR_IT, &first.uri());
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("Error:"), "{stderr}");
+    assert_refused_for_unwritten_metadata(&stderr);
+
+    // The copy vendored, then its `.gitignore` made unwritable.
+    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    obstruct_gitignore(root);
+    let vendored = snapshot(root);
+
+    // 2. In step: refused, nothing touched.
+    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+    assert_refused_for_unwritten_metadata(&failed_with(&env, "vendor_artifact_gitignored"));
+    assert_eq!(snapshot(root), vendored, "in step");
+
+    // 3. A build the list names is not served yet: the copy stays in
+    //    force, and is refused all the same.
+    let building = service_still_building_darwin().await;
+    let (code, env, stderr) = run_json(root, VENDOR, &building.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+    assert_refused_for_unwritten_metadata(&failed_with(&env, "vendor_artifact_gitignored"));
+    assert_eq!(snapshot(root), vendored, "a pending build");
+
+    // 4. A damaged tree: `repair` restores it and refuses the copy, and
+    //    so does the restore of a vendor run.
+    for restore in [&["repair", "--download-only", "--json"][..], VENDOR] {
+        std::fs::write(tree(root, LINUX).join(SO), b"damaged").unwrap();
+        let (code, env, stderr) = run_json(root, restore, &first.uri());
+        assert_ne!(code, 0, "{restore:?}: {env:#}\n{stderr}");
+        assert_refused_for_unwritten_metadata(&env.to_string());
+        assert!(
+            env.to_string().contains("vendor_artifact_gitignored"),
+            "{restore:?}: {env:#}"
+        );
+        assert_eq!(snapshot(root), vendored, "{restore:?}: the tree is back");
+        let (code, env, stderr) = run_json(root, &check, &first.uri());
+        assert_eq!(code, 0, "{restore:?}: {env:#}\n{stderr}");
+    }
+
+    // 5. The list moved: the copy is vendored again, and refused where it
+    //    stands, with the trees the list names in place.
+    let moved = service(&[DARWIN, LINUX], &[]).await;
+    let (code, env, stderr) = run_json(root, VENDOR, &moved.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+    assert_refused_for_unwritten_metadata(&failed_with(&env, "vendor_artifact_gitignored"));
+    assert_eq!(
+        std::fs::read(tree(root, DARWIN).join(LIB)).unwrap(),
+        stamped(DARWIN_UUID),
+        "the build the list names"
+    );
+
+    // Tracked, git keeps committing the copy whatever the rules say: the
+    // run succeeds, and says what could not be written.
+    git(root, &["add", "-f", ".socket"]);
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &moved.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "Warning: could not write `.socket/vendor/gem/{UUID}/.gitignore` and"
+        )) && stderr.contains("make those two files writable and run this again"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Error:"), "{stderr}");
+}
+
+/// The same paths with no rule that ignores the copy: the files that
+/// could not be written are a warning, never a failure, on each of them,
+/// said once per run. A skip, which carries no warning, ends its line
+/// with it.
+#[tokio::test]
+async fn unwritable_metadata_is_a_warning_on_every_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_project(root);
+    let warning = format!(
+        "Warning: could not write `.socket/vendor/gem/{UUID}/.gitignore` and \
+         `.socket/vendor/gem/{UUID}/.gitattributes` ("
+    );
+    let warned_once = |stderr: &str| stderr.matches(warning.as_str()).count() == 1;
+    let first = service(&[LINUX], &[DARWIN]).await;
+
+    // A first vendor.
+    obstruct_gitignore(root);
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &first.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Vendored 1 package."), "{stdout}");
+    assert!(
+        warned_once(&stderr) && !stderr.contains("Error:"),
+        "{stderr}"
+    );
+    let check = ["vendor", "--check", "--json"];
+    let (code, env, stderr) = run_json(root, &check, &first.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+
+    // In step.
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &first.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("1 package is already vendored; nothing to do."),
+        "{stdout}"
+    );
+    assert!(warned_once(&stderr), "{stderr}");
+
+    // A build the list names is not served yet: the skip's line ends
+    // with it.
+    let building = service_still_building_darwin().await;
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &building.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("its vendored copy stays in force as it is. Also: could not write `")
+            && stderr.contains("make those two files writable and run this again."),
+        "{stderr}"
+    );
+
+    // A damaged tree, restored by a vendor run and by `repair`: the
+    // warning is said once, though the run finishes the copy twice.
+    std::fs::write(tree(root, LINUX).join(SO), b"damaged").unwrap();
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &first.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(warned_once(&stderr), "{stderr}");
+    assert_eq!(
+        std::fs::read(tree(root, LINUX).join(SO)).unwrap(),
+        LINUX.as_bytes()
+    );
+    std::fs::write(tree(root, LINUX).join(SO), b"damaged").unwrap();
+    let (code, stdout, stderr) = run(root, &["repair", "--download-only"], &first.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(warned_once(&stderr), "{stdout}\n{stderr}");
+
+    // The list moved.
+    let moved = service(&[DARWIN, LINUX], &[]).await;
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &moved.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Vendored 1 package."), "{stdout}");
+    assert!(warned_once(&stderr), "{stderr}");
+}
+
+/// A manifest record for the purl of a platform gem at that build's own
+/// patch, beside the vendored entry (what a record of the build fetched
+/// by its uuid leaves): `vex` attests that build from the committed tree
+/// all the same, online and offline, and names the vendored copy as what
+/// patches it.
+#[tokio::test]
+async fn a_manifest_record_of_a_builds_own_patch_leaves_the_build_attested_from_the_tree() {
+    let server = service(&[DARWIN, LINUX], &[]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_project(root);
+    let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+
+    let manifest_path = root.join(".socket/manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let view = build_view(LINUX);
+    manifest["patches"][format!("{PURL}?platform={LINUX}")] = serde_json::json!({
+        "uuid": LINUX_UUID,
+        "exportedAt": "2026-01-01T00:00:00Z",
+        "files": build_files(LINUX),
+        "vulnerabilities": view["vulnerabilities"],
+        "description": view["description"],
+        "license": "MIT",
+        "tier": "free"
+    });
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let out = root.join("vex.json");
+    for offline in [true, false] {
+        let _ = std::fs::remove_file(&out);
+        let mut args = vec!["vex", "--product", "pkg:gem/app@1.0.0", "--output"];
+        args.push(out.to_str().unwrap());
+        if offline {
+            args.push("--offline");
+        }
+        let (code, stdout, stderr) = run(root, &args, &server.uri());
+        assert_eq!(code, 0, "offline {offline}: {stdout}\n{stderr}");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let statements = doc["statements"].as_array().expect("statements");
+        assert_eq!(statements.len(), 1, "offline {offline}: {doc:#}");
+        let statement = &statements[0];
+        assert_eq!(statement["status"], "not_affected", "{doc:#}");
+        let attested: Vec<&str> = statement["products"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|product| product["subcomponents"].as_array().into_iter().flatten())
+            .filter_map(|component| component["@id"].as_str())
+            .collect();
+        for platform in [DARWIN, LINUX] {
+            let purl = format!("{PURL}?platform={platform}");
+            assert!(
+                attested.contains(&purl.as_str()),
+                "offline {offline}: {platform}: {attested:?}"
+            );
+        }
+        let impact = statement["impact_statement"].as_str().unwrap_or_default();
+        for own in [DARWIN_UUID, LINUX_UUID] {
+            let part = format!("Patched via Socket patch {own} (vendored)");
+            assert!(
+                impact.split("; ").any(|p| p == part),
+                "offline {offline}: {impact}"
+            );
+        }
+    }
 }
 
 /// No locked platform has a patched build: the gem is not vendored, the

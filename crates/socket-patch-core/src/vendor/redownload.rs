@@ -138,6 +138,21 @@ pub async fn restore(
     record: &PatchRecord,
     service: &VendorServiceConfig,
 ) -> Result<Vec<VendorWarning>, RestoreError> {
+    let restored = restore_with_list(root, entry, record, service).await;
+    restored.map(|(warnings, _)| warnings)
+}
+
+/// [`restore`], which also hands back the list of the gem's fix it read
+/// for a gem vendored as platform gems (`None` for every other entry). A
+/// run that goes on to the gem's backend hands it that list, so the copy
+/// is restored and then judged by one answer.
+pub async fn restore_with_list(
+    root: &Path,
+    entry: &VendorEntry,
+    record: &PatchRecord,
+    service: &VendorServiceConfig,
+) -> Result<(Vec<VendorWarning>, Option<super::gem::FixList>), RestoreError> {
+    let mut gem_list = None;
     let ecosystem = super::ecosystem_dir_for_purl(&entry.base_purl);
     if ecosystem != Some(layout::ledger_ecosystem(&entry.ecosystem)) {
         return Err("ledger package identity does not match its artifact ecosystem".into());
@@ -332,12 +347,12 @@ pub async fn restore(
                     .await
                     .map_err(|outcome| detail(*outcome))?,
                     builds => {
-                        let gem = format!("{name}@{version}");
-                        let list = super::gem::restore_list(Some(service), &record.uuid, &gem)
+                        let fix = record.uuid.as_str();
+                        let list = super::gem::restore_list(service, fix, &name, &version)
                             .await
                             .map_err(|outcome| detail(*outcome))?;
                         let trees = super::gem::PlatformTrees {
-                            gem: &gem,
+                            gem: &format!("{name}@{version}"),
                             from: super::gem::BuildsFrom::Recorded(builds, &list),
                             standing: super::gem::Standing::Wired,
                             held: Vec::new(),
@@ -361,6 +376,7 @@ pub async fn restore(
                                 false => RestoreError::Failed(detail),
                             });
                         }
+                        gem_list = Some(list);
                     }
                 }
             }
@@ -496,16 +512,23 @@ pub async fn restore(
                 .map_err(|e| e.to_string())?;
         }
     }
-    // Likewise a gem vendored as platform gems: only the artifact dir was
-    // swapped in from the stage, and without the uuid dir's own metadata a
-    // `*.so` / `*.bundle` rule drops the compiled binaries from the commit.
-    let archive = super::gem::bazel::is_archive(entry);
-    if entry.ecosystem == "gem" && (archive || !entry.gem_tree_platforms().is_empty()) {
+    // Likewise a gem committed as its archive: only the artifact was
+    // swapped in from the stage.
+    if entry.ecosystem == "gem" && super::gem::bazel::is_archive(entry) {
         if let Some(rel) = super::path::vendor_uuid_dir_rel("gem", &entry.uuid) {
             super::gem::restore_uuid_metadata(&root.join(rel))
                 .await
                 .map_err(|e| format!("cannot restore the vendored dir's git metadata: {e}"))?;
         }
+    } else if entry.ecosystem == "gem" && !entry.gem_tree_platforms().is_empty() {
+        // A gem vendored as platform gems is finished as on every other
+        // path that puts its trees in place: the uuid dir's metadata (a
+        // write that fails is a warning), then git's word on the commit.
+        let copy_rel = entry.artifact.path.replace('\\', "/");
+        let inventory = entry.artifact.file_inventory.as_ref();
+        super::gem::finish_platform_copy(root, &copy_rel, inventory, false, &mut warnings)
+            .await
+            .map_err(detail)?;
     }
     // The jar that vendored mode keeps for the hub of a Bazel workspace
     // alone is one file of a directory that is a repository: the stage held
@@ -513,7 +536,7 @@ pub async fn restore(
     if entry.flavor.as_deref() == Some(super::maven_repo::HUB_FLAVOR) {
         super::maven_repo::restore_hub_files(root, entry).await?;
     }
-    Ok(warnings)
+    Ok((warnings, gem_list))
 }
 
 /// Rewrite an npm-family entry's `<uuid>/.gitignore` and

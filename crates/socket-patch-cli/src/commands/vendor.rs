@@ -4498,10 +4498,14 @@ pub(crate) async fn vendor_records_reusing(
                 }
             }
 
-            // The list of a gem's fix that the exact restore below was
-            // refused over: handed to the backend, which vendors the copy
-            // again from it, so the two read one answer.
+            // The list of a gem's fix that the exact restore below read,
+            // whether it restored the copy or was refused over that list:
+            // handed to the backend, which judges the copy by it and
+            // vendors it again from it, so the two are decided by one
+            // answer. And what the restore said of the copy, which the
+            // backend, finishing the same copy, need not say again.
             let mut gem_list: Option<vendor::gem::FixList> = None;
+            let mut restore_said: Vec<VendorWarning> = Vec::new();
             // A dir-shaped entry with no file inventory (vendored before
             // inventories were recorded, or past the inventory cap) gives an
             // exact restore nothing to check a download against: the backend
@@ -4550,7 +4554,8 @@ pub(crate) async fn vendor_records_reusing(
                     use vendor::redownload::RestoreError;
                     let restored = match service {
                         Some(service) => {
-                            vendor::redownload::restore(&common.cwd, entry, record, service).await
+                            let cwd = &common.cwd;
+                            vendor::redownload::restore_with_list(cwd, entry, record, service).await
                         }
                         None => Err(RestoreError::Failed(
                             "vendoring requires a prebuilt artifact from the patch service"
@@ -4558,11 +4563,12 @@ pub(crate) async fn vendor_records_reusing(
                         )),
                     };
                     match restored {
-                        Ok(warnings) => {
+                        Ok((warnings, list)) => {
                             for warning in &warnings {
                                 record_warning(env, candidate, warning, common);
                             }
                             env.record(PatchEvent::new(PatchAction::Rebuilt, candidate.clone()).with_details(serde_json::json!({"redownloaded": true, "path": entry.artifact.path})));
+                            (gem_list, restore_said) = (list, warnings);
                         }
                         Err(RestoreError::ListMoved(_, list)) => gem_list = Some(list),
                         Err(RestoreError::Failed(detail)) => {
@@ -4790,7 +4796,12 @@ pub(crate) async fn vendor_records_reusing(
                     for w in &symlinked {
                         record_warning(env, candidate, w, common);
                     }
-                    for w in &warnings {
+                    let said_before = |w: &VendorWarning| {
+                        let same =
+                            |said: &VendorWarning| said.code == w.code && said.detail == w.detail;
+                        restore_said.iter().any(same)
+                    };
+                    for w in warnings.iter().filter(|w| !said_before(w)) {
                         // "vendored X from the patch service" on a package
                         // this run left untouched would contradict the
                         // "already vendored" count: JSON only.

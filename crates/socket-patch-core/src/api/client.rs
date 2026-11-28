@@ -558,6 +558,12 @@ impl VendorRetryPolicy {
 /// `service` fails closed — the existing miss policy).
 pub(crate) const VENDOR_BREAKER_THRESHOLD: u32 = 2;
 
+/// Bound on an advisory reference read
+/// ([`ApiClient::fetch_vendor_reference_once`]): a service that answers
+/// does so well inside it, and one that does not costs the run this much
+/// and no retry.
+pub(crate) const ADVISORY_REFERENCE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The jitter key of the package-reference POST's retries (archive and
 /// artifact downloads are keyed by their URL).
 const VENDOR_REFERENCES_KEY: &str = "POST vendor package references";
@@ -1824,6 +1830,45 @@ impl ApiClient {
         };
         self.note_vendor_outcome(&outcome, retryable_failure);
         outcome
+    }
+
+    /// [`Self::fetch_vendor_reference`] as an advisory question, one whose
+    /// caller goes on as it was when it gets no answer: ONE attempt, bounded
+    /// by [`ADVISORY_REFERENCE_TIMEOUT`], never retried, and outside the
+    /// circuit breaker, which neither counts its failure nor is reset by
+    /// its answer. So a service that is down costs such a caller one short
+    /// attempt, and cannot make the run's real requests fail unasked. While
+    /// the breaker is open the service is down for this run and nothing is
+    /// asked. Always a request of its own: no plan answers it.
+    pub(crate) async fn fetch_vendor_reference_once(
+        &self,
+        uuid: &str,
+        free_only: bool,
+        vendor_url: Option<&str>,
+        patch_server_url: Option<&str>,
+    ) -> VendorServiceOutcome<VendorReference> {
+        if let Some(refused) = self.vendor_request_refused(uuid) {
+            return VendorServiceOutcome::Failed(refused);
+        }
+        let uuids = [uuid.to_string()];
+        let asked = tokio::time::timeout(
+            ADVISORY_REFERENCE_TIMEOUT,
+            self.request_vendor_references_once(&uuids, free_only, vendor_url),
+        )
+        .await;
+        match asked {
+            Ok(Ok(results)) => match results.get(uuid) {
+                Some(result) => vendor_reference(result, patch_server_url),
+                None => VendorServiceOutcome::Failed(ApiError::Other(format!(
+                    "package response missing a result for {uuid}"
+                ))),
+            },
+            Ok(Err((e, _))) => VendorServiceOutcome::Failed(e),
+            Err(_) => VendorServiceOutcome::Failed(ApiError::Network(format!(
+                "no answer within {}s",
+                ADVISORY_REFERENCE_TIMEOUT.as_secs()
+            ))),
+        }
     }
 
     /// [`Self::fetch_vendor_reference`] for several patches in ONE request
@@ -7146,6 +7191,82 @@ mod vendor_retry_tests {
             VendorServiceOutcome::Ready(_)
         ));
         assert_eq!(c.vendor_outage.load(Ordering::Relaxed), 0);
+    }
+
+    /// An advisory reference read is ONE request, whatever the retry
+    /// policy, and stands outside the breaker: its failures are not
+    /// counted and cannot open it, so the run's real requests are still
+    /// made after any number of them, and its answer resets nothing. With
+    /// the breaker already open it asks nothing. A service that accepts
+    /// the request and never answers costs the bound of the read, not the
+    /// ladder's attempts.
+    #[tokio::test]
+    async fn an_advisory_reference_read_is_one_attempt_outside_the_breaker() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(POST_PATH))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let c = client(&server.uri(), fast());
+        for uuid in [UUID_A, UUID_B, UUID_C] {
+            let o = c.fetch_vendor_reference_once(uuid, false, None, None).await;
+            assert!(matches!(o, VendorServiceOutcome::Failed(_)), "{o:?}");
+        }
+        assert_eq!(posts(&server).await, 3, "one request each, never retried");
+        assert_eq!(c.vendor_outage_count(), 0, "not counted");
+        // The run's real request is made, with its ladder, and counted.
+        let o = c.fetch_vendor_reference(UUID_A, false, None, None).await;
+        assert!(
+            matches!(&o, VendorServiceOutcome::Failed(e) if !e.to_string().contains("not attempted")),
+            "{o:?}"
+        );
+        assert_eq!(posts(&server).await, 6);
+        assert_eq!(c.vendor_outage_count(), 1);
+        // An open breaker: the service is down for this run.
+        c.vendor_outage
+            .store(VENDOR_BREAKER_THRESHOLD, Ordering::Relaxed);
+        let o = c
+            .fetch_vendor_reference_once(UUID_B, false, None, None)
+            .await;
+        assert!(matches!(o, VendorServiceOutcome::Failed(_)), "{o:?}");
+        assert_eq!(posts(&server).await, 6, "nothing is asked");
+
+        // An answer changes the count no more than a failure does.
+        c.vendor_outage.store(1, Ordering::Relaxed);
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path(POST_PATH))
+            .respond_with(granted(&server, UUID_A))
+            .mount(&server)
+            .await;
+        let o = c
+            .fetch_vendor_reference_once(UUID_A, false, None, None)
+            .await;
+        assert!(matches!(o, VendorServiceOutcome::Ready(_)), "{o:?}");
+        assert_eq!(c.vendor_outage_count(), 1);
+
+        // No answer at all: the read gives up at its own bound.
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path(POST_PATH))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(120)))
+            .mount(&server)
+            .await;
+        let started = std::time::Instant::now();
+        let o = c
+            .fetch_vendor_reference_once(UUID_A, false, None, None)
+            .await;
+        let took = started.elapsed();
+        assert!(
+            matches!(&o, VendorServiceOutcome::Failed(e) if e.to_string().contains("no answer within")),
+            "{o:?}"
+        );
+        assert!(
+            took >= ADVISORY_REFERENCE_TIMEOUT && took < ADVISORY_REFERENCE_TIMEOUT * 3,
+            "{took:?}"
+        );
+        assert_eq!(c.vendor_outage_count(), 1);
     }
 
     /// Pending / Unavailable answers prove the service is up: they reset

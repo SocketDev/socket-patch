@@ -247,6 +247,28 @@ pub(crate) async fn fetch_served_reference(
     served_reference(outcome)
 }
 
+/// [`fetch_served_reference`] as an advisory question, for a caller that
+/// leaves things as they are when it gets no answer: one short attempt,
+/// outside the retry ladder and the circuit breaker
+/// ([`crate::api::client::ApiClient::fetch_vendor_reference_once`]).
+pub(crate) async fn ask_served_reference(
+    cfg: &VendorServiceConfig,
+    uuid: &str,
+) -> ServiceArtifact<ServedReference> {
+    let Some(client) = cfg.client.as_ref() else {
+        return ServiceArtifact::Unavailable("vendor service not configured".to_string());
+    };
+    let outcome = client
+        .fetch_vendor_reference_once(
+            uuid,
+            cfg.use_public_proxy,
+            cfg.vendor_url.as_deref(),
+            cfg.patch_server_url.as_deref(),
+        )
+        .await;
+    served_reference(outcome)
+}
+
 /// Why the service does not serve one patch of a
 /// [`fetch_served_references`] batch, when it answered for that patch: the
 /// status of the patch's own reference, which says nothing of the request.
