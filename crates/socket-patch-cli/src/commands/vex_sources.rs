@@ -642,12 +642,11 @@ impl GemBuildView {
                 let purl = built.purl(&entry.base_purl);
                 let upstream = built.is_upstream();
                 // A purl the view already attests keeps its own record,
-                // and the outcome of its own check: a tree of upstream's
-                // gem says nothing of it, as for a hosted build.
-                if upstream && view.patches.contains_key(&purl) {
+                // and the outcome of its own check: no tree of this copy
+                // says anything of it, as for a hosted build.
+                if view.patches.contains_key(&purl) {
                     continue;
                 }
-                // A purl the view already attests keeps its own record.
                 view.patches
                     .entry(purl.clone())
                     .or_insert_with(|| match upstream {
@@ -2585,6 +2584,23 @@ mod tests {
             builds.not_patched()
         );
         assert!(!builds.builds().contains_key(linux));
+
+        // The same for a patched tree: the purl is not attributed to this
+        // gem's fix as well, nor attested as one of its builds.
+        let darwin = "pkg:gem/nokogiri@1.18.10?platform=arm64-darwin";
+        let mut plan = vendored_gem_plan(key, |entry| {
+            entry.gem_builds = vec![
+                gem_build("arm64-darwin", DARWIN),
+                gem_build("x86_64-linux-gnu", U2),
+            ];
+        });
+        plan.view.patches.insert(darwin.to_string(), record(U2));
+        let builds = GemBuildView::of(&plan).expect("a gem vendored as platform gems");
+        assert_eq!(builds.view().patches[darwin], record(U2), "its own record");
+        assert!(!builds.builds().contains_key(darwin));
+        let mut vendored = vec![key.to_string()];
+        builds.expand(&mut vendored);
+        assert_eq!(vendored, [linux], "only the tree the view did not attest");
     }
 
     /// The gem itself stays the attested package where the ledger does not

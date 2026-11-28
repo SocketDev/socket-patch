@@ -302,17 +302,19 @@ impl VendorPreview {
         // Offline, the backend refuses before it would ask.
         let service = common.vendor_service_config(Some(client.clone()), use_public_proxy);
         let state = load_state(&common.cwd).await.unwrap_or_default();
-        // The lists of the gems already vendored, in one request, as the
-        // wet run's vendor step asks for them.
-        let mut fixes: Vec<String> = self
+        // The lists of the gems already vendored are one request, through
+        // the download plan the wet run's vendor step attaches for them:
+        // each such gem is a position whose reference alone is read.
+        let followers: Vec<_> = self
             .rows
             .iter()
-            .filter(|row| in_sync(row) && platform_gems.contains(&row.purl))
-            .map(|row| row.uuid.clone())
+            .filter(|row| in_sync(row))
+            .filter_map(|row| {
+                let (purl, uuid) = (row.purl.as_str(), row.uuid.as_str());
+                crate::commands::vendor::list_follower(&state, &platform_gems, purl, uuid)
+            })
             .collect();
-        fixes.sort();
-        fixes.dedup();
-        service.remember_references(&fixes).await;
+        let _plan = service.prefetch_archives(followers);
         for row in &mut self.rows {
             let vendored = in_sync(row);
             if !(would_vendor(row) || vendored) || !platform_gems.contains(&row.purl) {

@@ -916,7 +916,7 @@ impl VendoredBackend<'_> {
                     common.json,
                     &candidate.purl,
                     "vendor_artifact_redownload_failed",
-                    error,
+                    error.detail,
                 ),
             }
         }
