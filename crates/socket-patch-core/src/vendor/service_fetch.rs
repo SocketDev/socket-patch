@@ -126,6 +126,9 @@ pub(crate) struct ServedReference {
     /// serves them, each with the patch of its patched build if it has
     /// one; `None` when the reference carries no list.
     pub gem_builds: Option<Vec<GemPlatformChecksum>>,
+    /// gem: the index URL of that registry, which serves the gem file of
+    /// each platform it lists at `gems/<file>`.
+    pub gem_index_url: Option<String>,
 }
 
 impl ServedReference {
@@ -141,6 +144,7 @@ impl From<VendorReference> for ServedReference {
             archive: reference.archive,
             secondary: reference.secondary,
             gem_builds: reference.gem_builds,
+            gem_index_url: reference.gem_index_url,
         }
     }
 }

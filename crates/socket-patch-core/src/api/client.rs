@@ -2632,6 +2632,10 @@ pub(crate) struct VendorReference {
     /// serves them (`registryOverride.identifiers.gemBuilds`); `None` when
     /// the reference carries no list.
     pub gem_builds: Option<Vec<crate::patch::redirect::GemPlatformChecksum>>,
+    /// gem: the index URL of that registry (`registryOverride.indexUrl`,
+    /// its host rewritten like every artifact URL): where the registry
+    /// serves the gem file of each platform it lists, `gems/<file>`.
+    pub gem_index_url: Option<String>,
 }
 
 /// Outcome of [`ApiClient::fetch_vendor_package`], and, with the
@@ -2682,14 +2686,19 @@ fn vendor_reference(
     if let Some(miss) = reference_miss(&result.status) {
         return miss;
     }
-    let gem_builds = result
-        .registry_override
-        .as_ref()
-        .and_then(|registry| registry.identifiers.gem_builds.clone());
+    let registry = result.registry_override.as_ref();
+    let gem_builds = registry.and_then(|registry| registry.identifiers.gem_builds.clone());
+    let gem_index_url = registry
+        .filter(|registry| registry.kind == "rubygems-compact-index")
+        .and_then(|registry| match patch_server_url {
+            Some(base) => rewrite_url_host(&registry.index_url, base).ok(),
+            None => Some(registry.index_url.clone()),
+        });
     VendorServiceOutcome::Ready(VendorReference {
         archive: served_artifacts(result, patch_server_url, true).pop(),
         secondary: served_secondary_artifacts(result, patch_server_url),
         gem_builds,
+        gem_index_url,
     })
 }
 

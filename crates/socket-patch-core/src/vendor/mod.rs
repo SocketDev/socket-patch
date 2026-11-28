@@ -728,16 +728,19 @@ pub const VENDOR_PREBUILT_UNAVAILABLE: &str = "vendor_prebuilt_unavailable";
 /// no older vendored patch to keep.
 pub const VENDOR_PREBUILT_REQUIRED: &str = "vendor_prebuilt_required";
 
-/// gem: `Gemfile.lock` pins the gem as precompiled platform gems and at
-/// least one of the locked platforms has no patched build: the gem
-/// patch's registry serves upstream's own gem for it or does not list it,
-/// or the patch it names for that build is not served (still being built,
-/// or not granted). A patched build is named and served only once it is
+/// gem: `Gemfile.lock` pins the gem as precompiled platform gems and the
+/// gem cannot be vendored for them yet: no locked platform has a patched
+/// build (the gem patch's registry serves upstream's own gem for each),
+/// the registry does not list one of them, the patch it names for a build
+/// is not served (still being built, or not granted), or a newer fix has
+/// no patched build for a platform the vendored copy of an earlier patch
+/// holds one for. A patched build is named and served only once it is
 /// published, so "not yet" and "never" look the same from here: the
 /// package is left as it is and the
 /// run does not fail because of it, whether or not an earlier vendored
 /// copy stays in force (the detail says which). A re-run vendors it once
-/// every locked platform has one.
+/// the registry lists a gem for every locked platform, a patched build
+/// for at least one of them, and serves each build it names.
 pub const VENDOR_PREBUILT_PLATFORM_PENDING: &str = "vendor_prebuilt_platform_pending";
 
 /// Whether `code` marks a patch the service does not serve (yet):
