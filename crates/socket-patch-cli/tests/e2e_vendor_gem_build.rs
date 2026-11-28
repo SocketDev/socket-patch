@@ -2867,7 +2867,8 @@ fn platform_purl(platform: &str) -> String {
 /// (`registryOverride.identifiers.gemBuilds`): the ruby gem, each platform
 /// of `patched` with the patch of its patched build ([`build_uuid`]), and
 /// each of `upstream` with none (the registry hands on upstream's own gem
-/// for it); a platform in neither is one the list leaves out, as for a
+/// for it, and serves its file); a platform in neither is one the list
+/// leaves out, as for a
 /// platform upstream does not publish. Each of those patches serves that
 /// platform's gem (`tarball`)
 /// and stub gemspec, and one request answers for every uuid it names. A
@@ -2969,11 +2970,13 @@ async fn platform_patch_service(
             }),
         );
     }
+    let mut upstream_gems = Vec::new();
     for platform in upstream {
         let gem = read("repo/gems", format!("{}.gem", file_of(Some(platform))));
         builds.push(serde_json::json!({
             "platform": platform, "gemChecksumSha256": sha256_hex(&gem), "patchUuid": null,
         }));
+        upstream_gems.push((format!("{}.gem", file_of(Some(platform))), gem));
     }
     for platform in building {
         let own = build_uuid(uuid, platform);
@@ -2993,6 +2996,12 @@ async fn platform_patch_service(
     )[..12];
     let registry = format!("https://patch.socket.dev/patch-registry/gem/grant-token/{uuid}/");
     let artifacts = artifacts(uuid, None);
+    // The registry serves upstream's own gem of a platform it lists with
+    // no patched build, under the snapshot the list goes by.
+    for (file, gem) in upstream_gems {
+        let route = format!("/patch-registry/gem/grant-token/{uuid}/s/{key}/gems/{file}");
+        mounts.push((route, gem));
+    }
     let reference = |listed: bool| {
         let mut identifiers = serde_json::json!({
             "name": PLAT, "version": PLAT_VERSION, "gemChecksumSha256": ruby_sha,
@@ -3078,7 +3087,12 @@ async fn service_requests(server: &MockServer) -> usize {
         .await
         .unwrap_or_default()
         .iter()
-        .filter(|r| r.url.path().ends_with("/package") || r.url.path().starts_with("/patch/gem/"))
+        .filter(|r| {
+            let path = r.url.path();
+            path.ends_with("/package")
+                || path.starts_with("/patch/gem/")
+                || path.starts_with("/patch-registry/")
+        })
         .count()
 }
 
@@ -3340,15 +3354,16 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
     let unvendored = base.join("unvendored");
     common::fs_tree::copy_tree(&proj, &unvendored);
 
-    // 2. One locked platform has no patched build yet: the gem is not
+    // 2. One locked platform has no gem to vendor: the gem is not
     //    vendored, in one line, the run does not fail, no gem is
-    //    downloaded and nothing is written. The same whether the service
-    //    lists upstream's own gem for that platform or names a patch for
-    //    it whose own reference says it is still being built (which a run
-    //    learns from its second request, for the platform patches). A
-    //    platform the list leaves out is not one to wait for: the line
-    //    says that the registry does not list it, and what settles that.
-    //    A dry run says what the wet run says.
+    //    downloaded and nothing is written. Either the service names a
+    //    patch for that platform whose own reference says it is still
+    //    being built (which a run learns from its second request, for the
+    //    platform patches), or the list leaves the platform out, which is
+    //    not one to wait for: the line says that the registry does not
+    //    list it, and what settles that. A dry run says what the wet run
+    //    says. (A platform the registry lists as upstream's own gem is
+    //    vendored as that gem: step 2b.)
     let mut own_patches: Vec<String> = platforms.iter().map(|p| build_uuid(UUID, p)).collect();
     own_patches.sort();
     let (with_build, without_build) = platforms.split_at(2);
@@ -3367,13 +3382,13 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
          --remove-platform {0}`), or the registry lists a gem for every locked platform.",
         without_build[0]
     );
-    for (listed, building) in [(without_build, none), (none, none), (none, without_build)] {
-        let not_vendored = match listed.is_empty() && building.is_empty() {
+    for building in [none, without_build] {
+        let not_vendored = match building.is_empty() {
             true => &not_listed,
             false => &not_vendored,
         };
         let partial =
-            platform_patch_service(&fixture, &purl, UUID, with_build, listed, building).await;
+            platform_patch_service(&fixture, &purl, UUID, with_build, none, building).await;
         let mut asked = vec![vec![UUID.to_string()]];
         if !building.is_empty() {
             asked.push(own_patches.clone());
@@ -3443,6 +3458,208 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
             "{stdout}"
         );
         assert!(!unvendored.join(".socket/vendor").exists());
+    }
+
+    // 2b. One locked platform has no patched build, and the registry
+    //     serves upstream's own gem for it: the gem is vendored, with the
+    //     patched build's tree for the platforms that have one (this
+    //     machine's among them) and upstream's gem for the other. A fresh
+    //     checkout installs frozen with no request to the patch service,
+    //     Ruby loads the patched build, and revert restores both files.
+    {
+        let mixed = base.join("mixed");
+        common::fs_tree::copy_tree(&proj, &mixed);
+        let server =
+            platform_patch_service(&fixture, &purl, UUID, with_build, without_build, none).await;
+        let unpatched = &without_build[0];
+        let (code, stdout, stderr) = vendor_in(&mixed, &server, true);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        let env = parse_json_envelope(&stdout);
+        assert_eq!(env["status"], "success", "{env}");
+        assert_eq!(env["summary"]["applied"], 2, "the patched builds: {env}");
+        assert_eq!(env["summary"]["skipped"], 0, "{env}");
+        assert_eq!(env["summary"]["failed"], 0, "{env}");
+        assert_eq!(
+            platform_gem_events(&env, "applied"),
+            per_platform_gem(&have, ""),
+            "{env}"
+        );
+        let kept: Vec<_> = platform_gem_events(&env, "skipped")
+            .into_iter()
+            .filter(|event| event.4 == "gem_upstream_build_kept")
+            .collect();
+        assert_eq!(
+            kept,
+            [(
+                platform_purl(unpatched),
+                String::new(),
+                UUID.to_string(),
+                unpatched.clone(),
+                "gem_upstream_build_kept".to_string()
+            )],
+            "the tree of upstream's gem is reported with no patch: {env}"
+        );
+        assert!(
+            env["warnings"].as_array().is_none_or(Vec::is_empty),
+            "no warning: {env}"
+        );
+        // The requests: the gem patch's list, the patched builds'
+        // references in one request, their gems and stubs, and upstream's
+        // gem from the gem patch's registry.
+        let mut patched_patches: Vec<String> =
+            with_build.iter().map(|p| build_uuid(UUID, p)).collect();
+        patched_patches.sort();
+        assert_eq!(
+            reference_requests(&server).await,
+            [vec![UUID.to_string()], patched_patches]
+        );
+        let registry_gems: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().starts_with("/patch-registry/"))
+            .filter_map(|r| r.url.path().rsplit('/').next().map(str::to_string))
+            .collect();
+        assert_eq!(
+            registry_gems,
+            [format!("{PLAT}-{PLAT_VERSION}-{unpatched}.gem")],
+            "upstream's gem comes from the patch server"
+        );
+        assert_eq!(artifact_downloads(&server).await.len(), 4);
+
+        let copy_rel = format!(".socket/vendor/gem/{UUID}/{PLAT}-{PLAT_VERSION}");
+        for platform in &platforms {
+            let tree = mixed.join(&copy_rel).join(platform);
+            let expected = match platform == unpatched {
+                true => PLAT_PRISTINE,
+                false => patched.as_str(),
+            };
+            assert_eq!(
+                std::fs::read_to_string(tree.join("lib/sockplat.rb")).unwrap(),
+                expected,
+                "{platform}"
+            );
+            assert_eq!(
+                &std::fs::read_to_string(tree.join("lib/sockplat/build")).unwrap(),
+                platform,
+                "{platform}: the tree is that platform's own gem"
+            );
+        }
+        let gemspec = mixed
+            .join(&copy_rel)
+            .join(unpatched)
+            .join(format!("{PLAT}.gemspec"));
+        let gemspec = std::fs::read_to_string(gemspec).unwrap();
+        assert!(
+            gemspec.starts_with("--- !ruby/object:Gem::Specification"),
+            "the gemspec upstream's gem carries:\n{gemspec}"
+        );
+        let lock = std::fs::read_to_string(mixed.join("Gemfile.lock")).unwrap();
+        assert!(
+            lock.starts_with(&format!(
+                "PATH\n  remote: {copy_rel}\n  specs:\n{blocks}\nGEM\n"
+            )),
+            "every platform block sits in the one PATH section:\n{lock}"
+        );
+        // For a person: one package, and the line that says which
+        // platforms are patched.
+        let person = base.join("mixed-person");
+        common::fs_tree::copy_tree(&unvendored, &person);
+        let (code, stdout, stderr) = vendor_in(&person, &server, false);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.contains("Vendored 1 package."), "{stdout}");
+        let line = format!(
+            "{PLAT} {PLAT_VERSION}: patched for {}, {}; upstream gem kept for {unpatched} (no \
+             patched build yet)",
+            have[0], have[1]
+        );
+        let flat = stdout.replace("\n  ", " ");
+        assert!(flat.contains(&line), "{line}\n{stdout}");
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|line| !line.contains("SOCKET_API_TOKEN"))
+            .collect();
+        assert_eq!(said, Vec::<&str>::new(), "no warning:\n{stderr}");
+
+        // A fresh checkout: only the committable files.
+        let fresh = base.join("mixed-fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::copy(mixed.join("Gemfile"), fresh.join("Gemfile")).unwrap();
+        std::fs::copy(mixed.join("Gemfile.lock"), fresh.join("Gemfile.lock")).unwrap();
+        common::fs_tree::copy_tree(&mixed.join(".socket"), &fresh.join(".socket"));
+        common::fs_tree::copy_tree(&mixed.join(".bundle"), &fresh.join(".bundle"));
+        let lock_wired = std::fs::read(mixed.join("Gemfile.lock")).unwrap();
+        let served_before = service_requests(&server).await;
+        let ci = bundle(&fresh, &["install"], true);
+        assert!(
+            ci.status.success(),
+            "a frozen `bundle install` over a copy with upstream's gem for a platform.\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&ci.stdout),
+            String::from_utf8_lossy(&ci.stderr),
+        );
+        assert_eq!(
+            std::fs::read(fresh.join("Gemfile.lock")).unwrap(),
+            lock_wired
+        );
+        let script = format!(
+            "require \"{declared}\"\n\
+             abort \"probe constant missing after require\" unless defined?(Sockplat::SOCKET_PATCH_VENDOR_E2E)\n\
+             loaded = $LOADED_FEATURES.grep(%r{{/sockplat\\.rb\\z}})\n\
+             puts loaded\n\
+             puts \"build=\" + File.read(File.join(File.dirname(loaded.first), \"sockplat/build\"))"
+        );
+        let probe = bundle(&fresh, &["exec", "ruby", "-e", script.as_str()], false);
+        let probe_out = String::from_utf8_lossy(&probe.stdout).into_owned();
+        assert!(
+            probe.status.success(),
+            "the runtime probe failed.\nstdout:\n{probe_out}\nstderr:\n{}",
+            String::from_utf8_lossy(&probe.stderr),
+        );
+        assert!(
+            probe_out.contains(&format!("{copy_rel}/{own}/lib/sockplat.rb"))
+                && probe_out.contains(&format!("build={own}")),
+            "Ruby loads the patched build of the running platform:\n{probe_out}"
+        );
+        for args in [&["install"][..], &["lock"][..]] {
+            let regen = bundle(&fresh, args, false);
+            assert!(
+                regen.status.success(),
+                "`bundle {}` over the vendored pair failed:\n{}",
+                args.join(" "),
+                String::from_utf8_lossy(&regen.stderr)
+            );
+            assert_eq!(
+                std::fs::read(fresh.join("Gemfile.lock")).unwrap(),
+                lock_wired,
+                "`bundle {}` regenerates the committed lock byte for byte",
+                args.join(" ")
+            );
+        }
+        assert_eq!(
+            service_requests(&server).await,
+            served_before,
+            "the fresh checkout installs with no request to the patch service"
+        );
+
+        // `vendor --check` verifies the copy, and revert restores both
+        // files byte for byte.
+        let root = mixed.to_str().unwrap();
+        let (code, stdout, stderr) =
+            run_socket(&mixed, &["vendor", "--check", "--json", "--cwd", root]);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        let (code, stdout, stderr) =
+            run_socket(&mixed, &["vendor", "--revert", "--json", "--cwd", root]);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(
+            std::fs::read(mixed.join("Gemfile")).unwrap(),
+            gemfile_before
+        );
+        assert_eq!(
+            std::fs::read(mixed.join("Gemfile.lock")).unwrap(),
+            lock_before
+        );
+        assert!(!mixed.join(".socket/vendor").exists());
     }
 
     // 3. A patched build of every platform: a dry run names the platform
@@ -3796,7 +4013,8 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
         });
     });
 
-    // 6. A second run changes nothing and asks the service nothing.
+    // 6. A second run changes nothing. It asks the service for the gem
+    //    patch's list, which names the builds the copy holds.
     let gemfile_wired = std::fs::read(&gemfile_path).unwrap();
     let state_wired = std::fs::read(&state_path).unwrap();
     let (code, stdout, stderr) = vendor(&server);
@@ -3816,13 +4034,13 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
     assert_eq!(std::fs::read(&state_path).unwrap(), state_wired);
     assert_eq!(
         service_requests(&server).await,
-        served_before,
-        "an in-sync re-run downloads nothing"
+        served_before + 1,
+        "an in-sync re-run asks for the gem patch's list and downloads nothing"
     );
 
-    // A newer patch of the gem that lacks one platform's patched build:
-    // the vendored patch stays in force, and the run says so in one line
-    // and does not fail.
+    // A newer patch of the gem that lacks the patched build of a platform
+    // the vendored copy holds one for: the vendored patch stays in force,
+    // and the run says so in one line and does not fail.
     let manifest_path = proj.join(".socket/manifest.json");
     let manifest = std::fs::read_to_string(&manifest_path).unwrap();
     std::fs::write(&manifest_path, manifest.replace(UUID, UUID_NEXT)).unwrap();
@@ -3845,10 +4063,9 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
     assert_eq!(
         kept["reason"],
         format!(
-            "{PLAT}@{PLAT_VERSION} was not brought up to date: no patched build yet for {} ({} \
-             and {} have one). Vendored mode needs every locked platform; its vendored copy of \
-             an earlier patch stays in force as it is.",
-            without_build[0], have[0], have[1]
+            "{PLAT}@{PLAT_VERSION} was not brought up to date: the newer fix has no patched \
+             build for {} yet; its vendored copy of an earlier patch stays in force as it is.",
+            without_build[0]
         )
         .as_str(),
         "{kept}"
