@@ -367,8 +367,16 @@ pub struct GemBuildEntry {
     /// no patch, no gemspec digest and no files: nothing in it is patched,
     /// the copy's file inventory vouches for every byte of it as it does
     /// for a patched tree, and its gem digest is what a restore fetches
-    /// it again by. A reader that requires a patch of every tree fails on
-    /// the entry, and so never attests the tree as patched.
+    /// it again by.
+    ///
+    /// Older readers: one that requires a patch of every tree (the first
+    /// to record `gemBuilds`) fails on the entry. One that knows no
+    /// `gemBuilds` ignores the key and judges the trees it finds on disk
+    /// by the files of the gem's patch and the copy's inventory, under
+    /// which a tree that ships none of the patched files passes: it
+    /// would take a tree of upstream's gem for a patched one whenever that
+    /// gem ships none of them. A project vendored this way must not be
+    /// attested by a CLI that does not read this entry.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uuid: String,
     /// The digest (SRI) of the platform `.gem` the tree was unpacked

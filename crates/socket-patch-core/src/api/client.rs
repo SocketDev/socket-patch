@@ -336,6 +336,15 @@ pub struct ApiClient {
     /// here so every blob/tarball download shares one connection pool
     /// instead of paying a fresh TLS-config build + handshake per request.
     plain: reqwest::Client,
+    /// `plain` that follows no redirect: for a download that must come
+    /// from the host it is asked of ([`Self::download_registry_gem`]).
+    plain_no_redirect: reqwest::Client,
+    /// The package references this client was told to remember
+    /// ([`Self::remember_vendor_references`]), by patch uuid: the answer,
+    /// or `None` for a patch that request brought no answer for. Shared by
+    /// clones.
+    remembered_references:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Option<PackageVendorResult>>>>,
     api_url: String,
     /// Bearer token; always `None` on an [`ApiRoute::Proxy`] client.
     api_token: Option<String>,
@@ -629,7 +638,9 @@ impl ApiClient {
         };
         Self {
             client: api_client(api_token.as_deref(), &timeouts),
-            plain: plain_client(&timeouts),
+            plain: plain_client(&timeouts, true),
+            plain_no_redirect: plain_client(&timeouts, false),
+            remembered_references: Arc::default(),
             api_url,
             api_token,
             route: options.route,
@@ -715,7 +726,8 @@ impl ApiClient {
     /// cloning the client.
     pub fn with_api_timeouts(mut self, timeouts: ApiTimeouts) -> Self {
         self.client = api_client(self.api_token.as_deref(), &timeouts);
-        self.plain = plain_client(&timeouts);
+        self.plain = plain_client(&timeouts, true);
+        self.plain_no_redirect = plain_client(&timeouts, false);
         self
     }
 
@@ -1866,6 +1878,55 @@ impl ApiClient {
             .collect())
     }
 
+    /// Ask for the package references of `uuids` in ONE request (per
+    /// [`MAX_REFERENCE_BATCH`]) and remember what came back: a later
+    /// [`Self::fetch_vendor_reference`] of one of them, by this client or
+    /// a clone, is answered from here and makes no request. A patch the
+    /// request brought no answer for (it failed, or the response left the
+    /// patch out) is remembered as such, and a later ask of it fails at
+    /// once: a service that cannot be reached is asked once for all of
+    /// them, not once per patch. For a run that reads the references of
+    /// several patches one after another, over seconds.
+    pub async fn remember_vendor_references(
+        &self,
+        uuids: &[String],
+        free_only: bool,
+        vendor_url: Option<&str>,
+    ) {
+        let mut answers: std::collections::HashMap<String, Option<PackageVendorResult>> =
+            uuids.iter().map(|uuid| (uuid.clone(), None)).collect();
+        let refused = uuids
+            .iter()
+            .any(|uuid| self.vendor_request_refused(uuid).is_some());
+        if !refused {
+            for chunk in uuids.chunks(MAX_REFERENCE_BATCH) {
+                match self
+                    .request_vendor_references(chunk, free_only, vendor_url)
+                    .await
+                {
+                    Ok(answered) => {
+                        self.vendor_outage.store(0, Ordering::Relaxed);
+                        answers.extend(
+                            answered
+                                .into_iter()
+                                .map(|(uuid, result)| (uuid, Some(result))),
+                        );
+                    }
+                    // As `note_vendor_outcome` counts one failed request.
+                    Err((_, retryable)) => {
+                        if retryable {
+                            self.vendor_outage.fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(mut held) = self.remembered_references.lock() {
+            held.extend(answers);
+        }
+    }
+
     /// Attach a download plan: `uuids` are the packages the vendor loop is
     /// expected to download from the service, in loop order, with these
     /// request parameters. Until the guard drops, the loop's
@@ -2077,6 +2138,25 @@ impl ApiClient {
         free_only: bool,
         vendor_url: Option<&str>,
     ) -> Result<PackageVendorResult, (ApiError, bool)> {
+        let remembered = self
+            .remembered_references
+            .lock()
+            .ok()
+            .and_then(|held| held.get(uuid).cloned());
+        match remembered {
+            Some(Some(result)) => return Ok(result),
+            // Asked moments ago, in this run, and not answered: not asked
+            // again. The failed request was counted when it was made.
+            Some(None) => {
+                return Err((
+                    ApiError::Network(format!(
+                        "the patch service did not answer for {uuid} earlier in this run"
+                    )),
+                    false,
+                ))
+            }
+            None => {}
+        }
         let plan = self
             .vendor_prefetch
             .lock()
@@ -2279,6 +2359,20 @@ impl ApiClient {
         max_bytes: u64,
         noun: &str,
     ) -> Result<ServeDownload, VendorAttemptError> {
+        self.serve_get_once_with(&self.plain, url, max_bytes, noun)
+            .await
+    }
+
+    /// [`Self::serve_get_once`] with `client`, which is `plain` or its
+    /// twin that follows no redirect: a redirect that one is answered is
+    /// a terminal miss, like a 404.
+    async fn serve_get_once_with(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        max_bytes: u64,
+        noun: &str,
+    ) -> Result<ServeDownload, VendorAttemptError> {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err((
                 ApiError::Other(format!(
@@ -2293,7 +2387,7 @@ impl ApiClient {
         // below gets its own (larger) bound — archives can be big.
         let sent = tokio::time::timeout(
             self.vendor_retry.attempt_timeout,
-            self.plain
+            client
                 .get(url)
                 .header(header::ACCEPT, "application/octet-stream")
                 .send(),
@@ -2327,6 +2421,8 @@ impl ApiClient {
             // 404 (build_failed / not stored) and 410 (withdrawn) are terminal
             // misses; the caller decides build-fallback vs hard-fail.
             StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(ServeDownload::NotFound),
+            // Only the client that follows none is answered a redirect.
+            status if status.is_redirection() => return Ok(ServeDownload::NotFound),
             // 408 = the archive is still building (Retry-After) — the
             // caller's pending policy, never retried here.
             StatusCode::REQUEST_TIMEOUT => return Ok(ServeDownload::Pending),
@@ -2380,6 +2476,25 @@ impl ApiClient {
     /// reference promised should be present).
     pub(crate) async fn download_artifact(&self, url: &str) -> Result<Vec<u8>, ApiError> {
         artifact_download_result(self.download_vendor_archive(url, None).await, url)
+    }
+
+    /// [`Self::download_artifact`] for a gem file a patch registry lists
+    /// as upstream's own (`<index>/gems/<file>`), which a vendored copy
+    /// takes from the patch service and from nowhere else: no redirect is
+    /// followed, and one the registry answers is the gem not being served
+    /// ("artifact not found").
+    pub(crate) async fn download_registry_gem(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        let outcome = self
+            .retry_vendor(url, "vendor package download", None, || {
+                self.serve_get_once_with(
+                    &self.plain_no_redirect,
+                    url,
+                    MAX_VENDOR_PACKAGE_BYTES,
+                    "vendor package",
+                )
+            })
+            .await;
+        artifact_download_result(outcome, url)
     }
 
     /// The first attempt of [`Self::download_artifact`] alone: `Ok` with
@@ -2794,18 +2909,21 @@ fn api_client(api_token: Option<&str>, timeouts: &ApiTimeouts) -> reqwest::Clien
 /// A serve URL holds its grant token in the path, and a serve route can
 /// answer with a redirect to another host, which the client follows. No
 /// `Referer` is set on the way: it would hand that URL to the next host.
-fn plain_client(timeouts: &ApiTimeouts) -> reqwest::Client {
+fn plain_client(timeouts: &ApiTimeouts, follow_redirects: bool) -> reqwest::Client {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::USER_AGENT,
         HeaderValue::from_static(USER_AGENT_VALUE),
     );
+    let builder = crate::utils::http::client_builder()
+        .default_headers(headers)
+        .referer(false);
+    let builder = match follow_redirects {
+        true => builder,
+        false => builder.redirect(reqwest::redirect::Policy::none()),
+    };
     timeouts
-        .apply(
-            crate::utils::http::client_builder()
-                .default_headers(headers)
-                .referer(false),
-        )
+        .apply(builder)
         .build()
         .expect("failed to build plain reqwest client")
 }
@@ -6234,6 +6352,105 @@ mod vendor_package_tests {
         );
         let sent = format!("{:?} {}", request.headers, request.url);
         assert!(!sent.contains(GRANT), "the grant token: {sent}");
+    }
+
+    /// Upstream's own gem of a patch registry is taken from that registry
+    /// alone: a redirect it answers is not followed, and is the gem not
+    /// being served. The file itself downloads as any artifact does.
+    #[tokio::test]
+    async fn download_registry_gem_follows_no_redirect() {
+        let registry = MockServer::start().await;
+        let elsewhere = MockServer::start().await;
+        let redirected = "/patch-registry/gem/tok/u/s/4f/gems/a-1.0.0-java.gem";
+        let relayed = "/patch-registry/gem/tok/u/s/4f/gems/a-1.0.0-x86_64-linux.gem";
+        Mock::given(method("GET"))
+            .and(path(redirected))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "Location",
+                format!("{}/gems/a.gem", elsewhere.uri()).as_str(),
+            ))
+            .mount(&registry)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(relayed))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"upstream".to_vec()))
+            .mount(&registry)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"elsewhere".to_vec()))
+            .mount(&elsewhere)
+            .await;
+        let client = auth_client(registry.uri());
+        let err = client
+            .download_registry_gem(&format!("{}{redirected}", registry.uri()))
+            .await
+            .expect_err("a redirect is the gem not being served");
+        assert!(err.to_string().contains("artifact not found"), "{err}");
+        let asked = elsewhere.received_requests().await.unwrap_or_default();
+        assert!(asked.is_empty(), "the redirect was followed: {asked:?}");
+        let bytes = client
+            .download_registry_gem(&format!("{}{relayed}", registry.uri()))
+            .await
+            .expect("the registry's own file");
+        assert_eq!(bytes, b"upstream");
+    }
+
+    /// References asked for at once are remembered: a later read of one
+    /// of them, by the client or a clone, makes no request, whatever the
+    /// answer was. A patch the response leaves out, and every patch of a
+    /// request that failed, fails at once on a later read, with no request.
+    #[tokio::test]
+    async fn remembered_references_answer_later_reads_without_a_request() {
+        const SERVED: &str = "22222222-2222-4222-8222-222222222222";
+        const BUILDING: &str = "33333333-3333-4333-8333-333333333333";
+        const LEFT_OUT: &str = "44444444-4444-4444-8444-444444444444";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v0/orgs/acme/patches/package"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": {
+                    SERVED: {
+                        "status": "granted",
+                        "url": format!("{}/patch/gem/a.gem", server.uri()),
+                        "artifacts": [
+                            { "kind": "tarball", "integrity": { "sha512": "sha512-GEM==" } }
+                        ]
+                    },
+                    BUILDING: { "status": "pending_build", "url": null, "artifacts": [] }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = auth_client(server.uri());
+        let uuids = [SERVED, BUILDING, LEFT_OUT].map(str::to_string);
+        client.remember_vendor_references(&uuids, false, None).await;
+        for _ in 0..2 {
+            let clone = client.clone();
+            let served = clone.fetch_vendor_reference(SERVED, false, None, None);
+            assert!(matches!(served.await, VendorServiceOutcome::Ready(_)));
+        }
+        let building = client.fetch_vendor_reference(BUILDING, false, None, None);
+        assert!(matches!(building.await, VendorServiceOutcome::Pending));
+        let left_out = client.fetch_vendor_reference(LEFT_OUT, false, None, None);
+        assert!(matches!(left_out.await, VendorServiceOutcome::Failed(_)));
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            1
+        );
+
+        // A request that fails is made once for all of its patches.
+        let down = MockServer::start().await;
+        let client = auth_client(down.uri()).with_vendor_retry(VendorRetryPolicy::none());
+        client.remember_vendor_references(&uuids, false, None).await;
+        for uuid in &uuids {
+            let read = client.fetch_vendor_reference(uuid, false, None, None);
+            assert!(
+                matches!(read.await, VendorServiceOutcome::Failed(_)),
+                "{uuid}"
+            );
+        }
+        assert_eq!(down.received_requests().await.unwrap_or_default().len(), 1);
     }
 
     /// A promised secondary that 404s must ERROR ("artifact not found"),

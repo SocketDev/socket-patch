@@ -390,6 +390,26 @@ impl VendorServiceConfig {
             && crate::utils::concurrent::api_concurrency(self.use_public_proxy) > 1
     }
 
+    /// Ask the service, in ONE request, for the package references of
+    /// `uuids` and keep the answers for this run's later reads of them
+    /// (see
+    /// [`crate::api::client::ApiClient::remember_vendor_references`]).
+    /// Nothing is asked offline or with no client.
+    pub async fn remember_references(&self, uuids: &[String]) {
+        if uuids.is_empty() || !self.service_enabled() {
+            return;
+        }
+        if let Some(client) = self.client.as_ref() {
+            client
+                .remember_vendor_references(
+                    uuids,
+                    self.use_public_proxy,
+                    self.vendor_url.as_deref(),
+                )
+                .await;
+        }
+    }
+
     /// Attach a download plan to this config's client: `downloads` are the
     /// records the vendor loop is expected to download from the service,
     /// in loop order, each with the secondary artifact its backend fetches

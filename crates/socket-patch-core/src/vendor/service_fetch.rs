@@ -463,6 +463,25 @@ pub(crate) async fn fetch_verified_artifact(
     cfg: &VendorServiceConfig,
     artifact: Option<&SecondaryArtifact>,
 ) -> SecondaryArtifactResult {
+    fetch_verified(cfg, artifact, false).await
+}
+
+/// [`fetch_verified_artifact`] for a gem file a patch registry lists as
+/// upstream's own: it is taken from the patch service alone, so no
+/// redirect is followed
+/// ([`crate::api::client::ApiClient::download_registry_gem`]).
+pub(crate) async fn fetch_verified_registry_gem(
+    cfg: &VendorServiceConfig,
+    artifact: &SecondaryArtifact,
+) -> SecondaryArtifactResult {
+    fetch_verified(cfg, Some(artifact), true).await
+}
+
+async fn fetch_verified(
+    cfg: &VendorServiceConfig,
+    artifact: Option<&SecondaryArtifact>,
+    registry_gem: bool,
+) -> SecondaryArtifactResult {
     let Some(client) = cfg.client.as_ref() else {
         return SecondaryArtifactResult::Failed("vendor service not configured".to_string());
     };
@@ -474,6 +493,7 @@ pub(crate) async fn fetch_verified_artifact(
     // live request (its debug lines print here, where this call's would).
     let downloaded = match artifact.prefetched.as_ref().and_then(|p| p.take()) {
         Some(held) => held.release(),
+        None if registry_gem => client.download_registry_gem(&artifact.url).await,
         None => client.download_artifact(&artifact.url).await,
     };
     let bytes = match downloaded {

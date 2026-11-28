@@ -964,6 +964,11 @@ async fn moved_sources(
         return None;
     };
     let entry = recorded_copy(project_root, uuid, copy_rel).await?;
+    // An entry that names no build of its trees (a development build's
+    // ledger) cannot say that the list names another one: the copy stands.
+    if entry.gem_builds.is_empty() {
+        return None;
+    }
     let sources = locked_build_sources(cfg, uuid, name, trees, platforms)
         .await
         .ok()?;
@@ -1371,7 +1376,7 @@ pub async fn vendor_gem_previewing<'a>(
                 return refusal;
             }
             let mut warnings: Vec<VendorWarning> = Vec::new();
-            let (result, builds) = match materialise_patched_copy(
+            let materialised = materialise_patched_copy(
                 purl,
                 copy_dir,
                 uuid_dir,
@@ -1382,30 +1387,37 @@ pub async fn vendor_gem_previewing<'a>(
                 service,
                 &mut warnings,
             )
-            .await
-            {
-                Ok(materialised) => materialised,
+            .await;
+            let (result, builds) = match materialised {
+                Ok((result, builds)) if result.success => (result, builds),
+                // The copy was intact, and only the list said to vendor it
+                // again: it stays in force, whatever went wrong.
+                failed if moved => {
+                    let failed = failed.map(|(result, _)| result);
+                    return list_not_followed(failed, project_root, record, &prelude).await;
+                }
+                Ok((result, _)) => return done(result, None, warnings),
                 Err(outcome) => {
                     return wired_copy_not_rebuilt(*outcome, project_root, record, &prelude).await
                 }
             };
-            if !result.success {
-                return done(result, None, warnings);
-            }
-            warnings.push(VendorWarning::new(
-                "vendor_artifact_rebuilt",
-                match moved {
-                    true => format!(
+            warnings.push(match moved {
+                true => VendorWarning::new(
+                    GEM_LIST_FOLLOWED,
+                    format!(
                         "the patch registry lists other builds for {name}@{version} than the \
-                         vendored copy holds; vendored again at {copy_rel} (Gemfile and \
+                         vendored copy held; vendored again at {copy_rel} (Gemfile and \
                          Gemfile.lock untouched)"
                     ),
-                    false => format!(
+                ),
+                false => VendorWarning::new(
+                    "vendor_artifact_rebuilt",
+                    format!(
                         "the committed vendored copy for {name}@{version} was missing or \
                          stale; rebuilt at {copy_rel} (Gemfile and Gemfile.lock untouched)"
                     ),
-                },
-            ));
+                ),
+            });
             // The rebuilt tree may differ from the one the ledger
             // inventoried (a service ↔ local flip swaps the stub gemspec):
             // hand back a refreshed entry. Its wiring is empty ON PURPOSE —
@@ -1445,6 +1457,10 @@ pub async fn vendor_gem_previewing<'a>(
         };
         match checked {
             Ok(builds) => *previewed = builds,
+            // As the wet run settles it: an intact copy stays in force.
+            Err(outcome) if moved => {
+                return list_not_followed(Err(outcome), project_root, record, &prelude).await
+            }
             Err(outcome) => {
                 return match lock_wired {
                     true => wired_copy_not_rebuilt(*outcome, project_root, record, &prelude).await,
@@ -1671,6 +1687,66 @@ pub async fn vendor_gem_previewing<'a>(
     );
 
     done(result, Some(entry), warnings)
+}
+
+/// Advisory of a run that vendored an intact copy again because the list
+/// of the gem's fix names another build for a locked platform than the
+/// copy held: a patched build published since, or upstream's gem where
+/// the patched build was withdrawn. The entry it comes with replaces the
+/// copy's own, as an artifact rebuild's does.
+pub const GEM_LIST_FOLLOWED: &str = "vendor_gem_list_followed";
+
+/// Advisory of a run that found the same and could not vendor the copy
+/// again (a request that failed, a build that is not served or fails its
+/// digest, a gem that does not unpack): the copy is intact and stays in
+/// force as it is, and the run ends as it does for a copy in step.
+pub const GEM_LIST_NOT_FOLLOWED: &str = "vendor_gem_list_not_followed";
+
+/// The outcome of an INTACT copy the lock is wired to that this run tried
+/// to vendor again, because the list of the gem's fix names another build
+/// for a locked platform, and could not (`failed`: the refusal, or the
+/// result that did not succeed). The copy is never made worse and the run
+/// never fails over it: nothing of the copy was touched (the new one is
+/// staged beside it), so it stays in force and the run reports it as it
+/// reports a copy in step, with one line that says why it was not brought
+/// in step ([`GEM_LIST_NOT_FOLLOWED`]). A build the list names that is not
+/// served yet keeps the skip of [`wired_copy_not_rebuilt`].
+async fn list_not_followed(
+    failed: Result<ApplyResult, Box<VendorOutcome>>,
+    project_root: &Path,
+    record: &PatchRecord,
+    prelude: &GemPrelude,
+) -> VendorOutcome {
+    let why = match failed {
+        Err(outcome) => match *outcome {
+            VendorOutcome::Refused { code, detail }
+                if code == super::VENDOR_PREBUILT_PLATFORM_PENDING =>
+            {
+                let pending = refused(code, detail);
+                return wired_copy_not_rebuilt(pending, project_root, record, prelude).await;
+            }
+            VendorOutcome::Refused { detail, .. } => detail,
+            VendorOutcome::Done { result, .. } => result.error.unwrap_or_default(),
+        },
+        Ok(result) => result.error.unwrap_or_default(),
+    };
+    let why = match why.trim().trim_end_matches('.') {
+        "" => String::new(),
+        why => format!(" ({why})"),
+    };
+    let purl = build_gem_purl(&prelude.name, &prelude.version);
+    done(
+        already_patched_result(&purl, &prelude.copy_dir, &record.files),
+        None,
+        vec![VendorWarning::new(
+            GEM_LIST_NOT_FOLLOWED,
+            format!(
+                "{}@{} could not be brought in step with the builds the patch registry lists{why}; \
+                 its vendored copy stays in force as it is.",
+                prelude.name, prelude.version
+            ),
+        )],
+    )
 }
 
 /// The outcome of a copy the lock is ALREADY wired to that this run could
@@ -2220,65 +2296,33 @@ async fn locked_build_sources(
     let Some(builds) = served.gem_builds.as_deref() else {
         return Err(no_builds_listed_skip(trees));
     };
-    let version = trees
-        .gem
-        .rsplit_once('@')
-        .map_or("", |(_, version)| version);
-    let mut sources: Vec<BuildSource> = Vec::with_capacity(platforms.len());
+    let mut listed = Vec::with_capacity(platforms.len());
     let mut missing = NoPatchedBuild::default();
     for platform in platforms {
-        let Some(build) = builds.iter().find(|build| build.platform == *platform) else {
-            missing.unlisted.push(platform);
-            continue;
-        };
-        let pinned = BuildPin::Registry(build.gem_checksum_sha256.clone());
-        let upstream = match build.patch_uuid {
-            Some(_) => None,
-            // Upstream's own gem, from the registry that lists it.
-            None => {
-                let listed = served
-                    .gem_index_url
-                    .as_deref()
-                    .zip(sha256_sri(&build.gem_checksum_sha256));
-                let Some((index, integrity_sri)) = listed else {
-                    return Err(policy.miss(format!(
-                        "the patch service names no registry or no sha256 for upstream's \
-                         gem of {name} ({platform})"
-                    )));
-                };
-                Some(crate::api::client::SecondaryArtifact {
-                    kind: "gem".to_string(),
-                    url: format!(
-                        "{}/gems/{name}-{version}-{platform}.gem",
-                        index.trim_end_matches('/')
-                    ),
-                    integrity_sri,
-                    prefetched: None,
-                })
-            }
-        };
-        sources.push(BuildSource {
-            platform: platform.clone(),
-            uuid: build.patch_uuid.clone().unwrap_or_default(),
-            upstream,
-            pinned,
-        });
+        match builds.iter().find(|build| build.platform == *platform) {
+            Some(build) => listed.push((platform, build)),
+            None => missing.unlisted.push(platform),
+        }
     }
-    // A platform the list leaves out has no gem to vendor at all.
+    // The skips first: a gem that is left as it is whatever its gems are
+    // is never failed over one of them. A platform the list leaves out
+    // has no gem to vendor at all.
     if !missing.is_empty() {
         return Err(no_patched_build(trees, &missing, &[]));
     }
-    let of = |upstream: bool| -> Vec<&str> {
-        let kept = sources.iter().filter(|s| s.upstream.is_some() == upstream);
-        kept.map(|s| s.platform.as_str()).collect()
+    let of = |patched: bool| -> Vec<&str> {
+        let kept = listed
+            .iter()
+            .filter(|(_, build)| build.patch_uuid.is_some() == patched);
+        kept.map(|(platform, _)| platform.as_str()).collect()
     };
-    let patched = of(false);
+    let patched = of(true);
     // With no patched build among the locked platforms there is nothing
     // to vendor the gem for. A copy the lock is already wired to follows
     // the list all the same, as a hosted lock does: its builds were
     // withdrawn, and its trees go back to upstream's gems.
     if patched.is_empty() && trees.standing != Standing::Wired {
-        return Err(none_patched_skip(trees, &of(true)));
+        return Err(none_patched_skip(trees, &of(false)));
     }
     let lost: Vec<&str> = trees
         .held
@@ -2289,7 +2333,59 @@ async fn locked_build_sources(
     if !lost.is_empty() {
         return Err(newer_fix_waits(trees, &lost));
     }
+    let mut sources: Vec<BuildSource> = Vec::with_capacity(listed.len());
+    for (platform, build) in listed {
+        let upstream = match build.patch_uuid {
+            Some(_) => None,
+            // Upstream's own gem, from the registry that lists it.
+            None => {
+                let index = served.gem_index_url.as_deref();
+                let gem = upstream_gem_artifact(index, trees.gem, platform, build);
+                Some(gem.ok_or_else(|| {
+                    policy.miss(format!(
+                        "the patch service names no registry or no sha256 for upstream's \
+                         gem of {name} ({platform})"
+                    ))
+                })?)
+            }
+        };
+        sources.push(BuildSource {
+            platform: platform.clone(),
+            uuid: build.patch_uuid.clone().unwrap_or_default(),
+            upstream,
+            pinned: BuildPin::Registry(build.gem_checksum_sha256.clone()),
+        });
+    }
     Ok(sources)
+}
+
+/// The version of `gem` (`<name>@<version>`, as [`PlatformTrees::gem`]
+/// names it).
+fn gem_version(gem: &str) -> &str {
+    gem.rsplit_once('@').map_or("", |(_, version)| version)
+}
+
+/// Upstream's own gem of `platform` as the registry at `index` (the
+/// gem patch's `indexUrl`) serves it and `listed` pins it: the file
+/// `<index>/gems/<name>-<version>-<platform>.gem`, with the sha256 of the
+/// list. `None` when the reference names no registry, or no sha256 that
+/// is one. `gem` is `<name>@<version>`.
+fn upstream_gem_artifact(
+    index: Option<&str>,
+    gem: &str,
+    platform: &str,
+    listed: &crate::patch::redirect::GemPlatformChecksum,
+) -> Option<crate::api::client::SecondaryArtifact> {
+    let (name, version) = gem.rsplit_once('@')?;
+    Some(crate::api::client::SecondaryArtifact {
+        kind: "gem".to_string(),
+        url: format!(
+            "{}/gems/{name}-{version}-{platform}.gem",
+            index?.trim_end_matches('/')
+        ),
+        integrity_sri: sha256_sri(&listed.gem_checksum_sha256)?,
+        prefetched: None,
+    })
 }
 
 /// A restore found that the build a ledger entry records for a platform is
@@ -2298,7 +2394,7 @@ async fn locked_build_sources(
 /// carries no list says neither ([`no_builds_listed`]).
 /// Nothing is unpacked. Not an integrity failure: the same state follows
 /// an edited ledger, and neither is told from the other here.
-pub(crate) const VENDOR_PREBUILT_REPLACED: &str = "vendor_prebuilt_replaced";
+pub const VENDOR_PREBUILT_REPLACED: &str = "vendor_prebuilt_replaced";
 
 /// The sources of the trees a ledger entry records, for a restore.
 ///
@@ -2367,10 +2463,13 @@ async fn recorded_build_sources(
         // entry pins.
         if built.is_upstream() {
             let upstream = now.filter(|gem| gem.patch_uuid.is_none()).and_then(|gem| {
-                let index = served.gem_index_url.as_deref()?;
-                Some((gem, index, sha256_sri(&gem.gem_checksum_sha256)?))
+                let index = served.gem_index_url.as_deref();
+                Some((
+                    gem,
+                    upstream_gem_artifact(index, trees.gem, &built.platform, gem)?,
+                ))
             });
-            let Some((gem, index, integrity_sri)) = upstream else {
+            let Some((gem, artifact)) = upstream else {
                 return Err(policy.hard(
                     VENDOR_PREBUILT_REPLACED,
                     format!(
@@ -2394,23 +2493,10 @@ async fn recorded_build_sources(
                     ),
                 ));
             }
-            let version = trees
-                .gem
-                .rsplit_once('@')
-                .map_or("", |(_, version)| version);
             sources.push(BuildSource {
                 platform: built.platform.clone(),
                 uuid: String::new(),
-                upstream: Some(crate::api::client::SecondaryArtifact {
-                    kind: "gem".to_string(),
-                    url: format!(
-                        "{}/gems/{name}-{version}-{}.gem",
-                        index.trim_end_matches('/'),
-                        built.platform
-                    ),
-                    integrity_sri,
-                    prefetched: None,
-                }),
+                upstream: Some(artifact),
                 pinned: BuildPin::Restored {
                     sha256: gem.gem_checksum_sha256.clone(),
                     gem: built.gem_integrity.clone(),
@@ -2657,16 +2743,16 @@ async fn stage_platform_builds(
     };
 
     let builds = served_builds(cfg, name, trees, &sources).await?;
-    let version = trees
-        .gem
-        .rsplit_once('@')
-        .map_or("", |(_, version)| version);
+    let version = gem_version(trees.gem);
 
     // The gems, a few platforms at a time and taken in lock order.
     let mut downloads = std::pin::pin!(futures_util::stream::iter(&builds)
         .map(|(source, subject, gem, stub)| async move {
             let what = gem_noun(source);
-            let gem_bytes = build_artifact(cfg, gem, what, subject).await?;
+            // Upstream's own gem comes from the patch registry and from
+            // nowhere it might point to.
+            let from_registry = source.upstream.is_some();
+            let gem_bytes = build_artifact(cfg, gem, what, subject, from_registry).await?;
             source.pinned.check_gem(&gem_bytes, what, subject)?;
             let Some(stub) = stub else {
                 // Upstream's own gem: its gemspec is the one it carries,
@@ -2675,7 +2761,7 @@ async fn stage_platform_builds(
                 let gemspec = upstream_gemspec(&gem_bytes, &leaf, subject)?;
                 return Ok((gem_bytes, gemspec, BTreeMap::new()));
             };
-            let stub_bytes = build_artifact(cfg, stub, "stub gemspec", subject).await?;
+            let stub_bytes = build_artifact(cfg, stub, "stub gemspec", subject, false).await?;
             source.pinned.check_stub(&stub_bytes, subject)?;
             let files = build_files(cfg, source, subject).await?;
             Ok::<_, Box<VendorOutcome>>((gem_bytes, stub_bytes, files))
@@ -2752,9 +2838,12 @@ async fn stage_platform_builds(
         });
     }
 
+    // Where the copy came from: a patched build's gem, else (a copy of
+    // upstream's gems alone, after a withdrawal) the first gem of it.
     let source_url = builds
         .iter()
         .find(|(source, ..)| source.upstream.is_none())
+        .or(builds.first())
         .map(|(_, _, gem, _)| gem.url.as_str())
         .unwrap_or_default();
     let of = |upstream: bool| -> Vec<&str> {
@@ -2763,20 +2852,30 @@ async fn stage_platform_builds(
             .filter(|(source, ..)| source.upstream.is_some() == upstream);
         kept.map(|(source, ..)| source.platform.as_str()).collect()
     };
-    let subject = match of(true).as_slice() {
-        [] => format!("{name} as patched platform gems ({})", platforms.join(", ")),
-        upstream => format!(
+    let (patched, upstream) = (of(false), of(true));
+    let subject = match (patched.as_slice(), upstream.as_slice()) {
+        (_, []) => format!("{name} as patched platform gems ({})", platforms.join(", ")),
+        ([], upstream) => format!(
+            "{name} as upstream's own platform gems ({})",
+            upstream.join(", ")
+        ),
+        (patched, upstream) => format!(
             "{name} as platform gems (patched: {}; upstream's own: {})",
-            of(false).join(", "),
+            patched.join(", "),
             upstream.join(", ")
         ),
     };
     let mut warnings = vec![downloaded_warning(subject, source_url)];
     if !emptied.is_empty() {
+        // Whose `.gitignore` it is: the gems of the copy, patched or not.
+        let gems = match upstream.is_empty() {
+            true => "the patched platform gems",
+            false => "the platform gems",
+        };
         warnings.push(VendorWarning::new(
             GITIGNORE_NEUTRALIZED,
             format!(
-                "{name}: the patched platform gems ship their own `.gitignore` ({}), whose \
+                "{name}: {gems} ship their own `.gitignore` ({}), whose \
                  rules would keep git from committing files of the vendored trees; emptied in \
                  the vendored copy (commit it)",
                 super::npm_dir::summarize_rules(&emptied)
@@ -2958,9 +3057,14 @@ async fn build_artifact(
     artifact: &crate::api::client::SecondaryArtifact,
     what: &str,
     subject: &str,
+    from_registry: bool,
 ) -> Result<Vec<u8>, Box<VendorOutcome>> {
     let policy = ServicePolicy::Refused;
-    match fetch_verified_artifact(cfg, Some(artifact)).await {
+    let fetched = match from_registry {
+        true => super::service_fetch::fetch_verified_registry_gem(cfg, artifact).await,
+        false => fetch_verified_artifact(cfg, Some(artifact)).await,
+    };
+    match fetched {
         SecondaryArtifactResult::Ready(bytes) => Ok(bytes),
         SecondaryArtifactResult::Absent => {
             Err(policy.miss(format!("the patch service served no {what} for {subject}")))
@@ -13933,9 +14037,33 @@ mod tests {
                 let entry = entry.expect("the copy's new ledger entry");
                 assert_eq!(entry.gem_builds, expected);
                 assert!(
-                    warnings.iter().any(|w| w.code == "vendor_artifact_rebuilt"
+                    warnings.iter().any(|w| w.code == GEM_LIST_FOLLOWED
                         && w.detail.contains("lists other builds for nokogiri@1.18.10")),
                     "{warnings:?}"
+                );
+                // The download advisory names the gems as they are: the
+                // patched ones, upstream's, or both, and where they came
+                // from.
+                let all_upstream = expected.iter().all(GemBuildEntry::is_upstream);
+                let downloaded: Vec<&str> = warnings
+                    .iter()
+                    .filter(|w| w.code == "vendor_prebuilt_downloaded")
+                    .map(|w| w.detail.as_str())
+                    .collect();
+                let [downloaded] = downloaded.as_slice() else {
+                    panic!("one download advisory: {warnings:?}");
+                };
+                assert!(
+                    !downloaded.contains("patched: ;") && downloaded.contains(" (http"),
+                    "{downloaded}"
+                );
+                assert_eq!(
+                    downloaded.contains(
+                        "vendored nokogiri as upstream's own platform gems (arm64-darwin, \
+                         x86_64-linux-gnu) from the patch service (http"
+                    ),
+                    all_upstream,
+                    "{downloaded}"
                 );
                 ts::persist(&root, NOKO, entry).await;
                 let saved = crate::vendor::load_state(&root).await.unwrap().entries[NOKO].clone();
@@ -13966,6 +14094,295 @@ mod tests {
                 assert!(entry.is_none() && warnings.is_empty(), "{warnings:?}");
                 assert_eq!(ts::request_count(&server).await, requests + 1);
             }
+        }
+
+        /// An intact copy is never made worse, and a run never fails over
+        /// something it could have left alone. When the list names another
+        /// build for a locked platform and that build cannot be vendored
+        /// (its gem fails the digest, its stub is not served, upstream's
+        /// gem does not unpack), nothing of the copy is touched: the run
+        /// ends as it does for a copy in step, with the one line that says
+        /// the copy stays in force. A build the list names that is not
+        /// served yet keeps its skip. A dry run says the same. An entry
+        /// that names no build of its trees says nothing of the list: no
+        /// request is made for it.
+        #[tokio::test]
+        async fn an_intact_copy_stays_in_force_when_the_list_cannot_be_followed() {
+            let (_tmp, root, record) = project(&lock(None)).await;
+            let (_server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            vendor_and_persist(&root, &record, &cfg).await;
+            let before = ts::tree_snapshot(&root);
+            let another = make_gem(&[(RB, &stamped(LINUX)), (SO, &b"another"[..])]);
+            let failing: [(Vec<Served>, &str); 3] = [
+                (
+                    vec![
+                        served(DARWIN),
+                        Served {
+                            gem_sha512: Some(sri_sha512(&another)),
+                            ..served(LINUX)
+                        },
+                    ],
+                    "failed integrity verification",
+                ),
+                (
+                    vec![
+                        served(DARWIN),
+                        Served {
+                            stub: None,
+                            ..served(LINUX)
+                        },
+                    ],
+                    "stub gemspec",
+                ),
+                (
+                    vec![
+                        Served {
+                            gem: Some(b"not a gem".to_vec()),
+                            ..upstream(DARWIN)
+                        },
+                        upstream(LINUX),
+                    ],
+                    "arm64-darwin",
+                ),
+            ];
+            for (list, why) in failing {
+                let (_server, cfg) = service(UUID, &list).await;
+                for dry_run in [true, false] {
+                    let (result, rerun_entry, warnings) = unwrap_done(
+                        vendor(&root, &not_installed(&root), &record, &cfg, dry_run).await,
+                    );
+                    assert!(result.success, "{why}: {:?}", result.error);
+                    assert!(rerun_entry.is_none(), "{why}: the ledger entry stands");
+                    let [said] = warnings.as_slice() else {
+                        panic!("{why}: one line: {warnings:?}");
+                    };
+                    assert_eq!(said.code, GEM_LIST_NOT_FOLLOWED, "{why}");
+                    assert!(
+                        said.detail.starts_with(
+                            "nokogiri@1.18.10 could not be brought in step with the builds the \
+                             patch registry lists ("
+                        ) && said
+                            .detail
+                            .ends_with("); its vendored copy stays in force as it is.")
+                            && said.detail.contains(why),
+                        "{why}: {}",
+                        said.detail
+                    );
+                    assert_eq!(ts::tree_snapshot(&root), before, "{why}: byte for byte");
+                }
+            }
+
+            // A build the list names that is not served yet: the skip.
+            let (_server, cfg) =
+                service(UUID, &[served(DARWIN), unserved(LINUX, "pending_build")]).await;
+            let (code, detail) =
+                unwrap_refused(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert_eq!(code, crate::vendor::VENDOR_PREBUILT_PLATFORM_PENDING);
+            assert!(
+                detail.ends_with("; its vendored copy stays in force as it is."),
+                "{detail}"
+            );
+            assert_eq!(ts::tree_snapshot(&root), before);
+
+            // An entry that names no build of its trees (a development
+            // build's ledger), over trees that hold the files of the gem's
+            // own patch, which is what such an entry is checked against.
+            let plain = |platform: &'static str| Served {
+                gem: Some(make_gem(&[(RB, RB_PATCHED), (SO, platform.as_bytes())])),
+                files: BTreeMap::from([(
+                    RB.to_string(),
+                    PatchFileInfo {
+                        before_hash: compute_git_sha256_from_bytes(RB_PRISTINE),
+                        after_hash: compute_git_sha256_from_bytes(RB_PATCHED),
+                    },
+                )]),
+                ..served(platform)
+            };
+            let (_tmp, root, record) = project(&lock(None)).await;
+            let (_server, cfg) = service(UUID, &[plain(DARWIN), plain(LINUX)]).await;
+            let mut no_builds = vendor_and_persist(&root, &record, &cfg).await;
+            no_builds.gem_builds.clear();
+            ts::persist(&root, NOKO, no_builds).await;
+            let ledgered = ts::tree_snapshot(&root);
+            let (server, cfg) = service(UUID, &[plain(DARWIN), upstream(LINUX)]).await;
+            let (result, rerun_entry, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(result.success, "{:?}", result.error);
+            assert!(rerun_entry.is_none() && warnings.is_empty(), "{warnings:?}");
+            assert_eq!(ts::request_count(&server).await, 0);
+            assert_eq!(ts::tree_snapshot(&root), ledgered);
+        }
+
+        /// The lists of the gems a run finds already vendored are asked
+        /// for in one request, ahead of the gems
+        /// ([`VendorServiceConfig::remember_references`]). A copy in step
+        /// then asks nothing more, a copy whose list moved reads the fix's
+        /// reference from that answer (it is asked for once in all), and a
+        /// service that does not answer is asked once: the copy stands.
+        #[tokio::test]
+        async fn the_lists_asked_for_at_once_serve_the_gems_that_follow_them() {
+            let (_tmp, root, record) = project(&lock(None)).await;
+            let (_server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            vendor_and_persist(&root, &record, &cfg).await;
+            let fixes = [UUID.to_string()];
+
+            let (server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            cfg.remember_references(&fixes).await;
+            assert_eq!(ts::request_count(&server).await, 1);
+            let (again, entry, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(again.success, "{:?}", again.error);
+            assert!(entry.is_none() && warnings.is_empty(), "{warnings:?}");
+            assert_eq!(ts::request_count(&server).await, 1, "read from the answer");
+
+            // No answer: one request (this client retries nothing), and the
+            // copy stands with nothing said.
+            let down = wiremock::MockServer::start().await;
+            let cfg = ts::service_cfg(&down.uri(), crate::vendor::VendorSource::Service, false);
+            let before = ts::tree_snapshot(&root);
+            cfg.remember_references(&fixes).await;
+            let (again, entry, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(again.success, "{:?}", again.error);
+            assert!(entry.is_none() && warnings.is_empty(), "{warnings:?}");
+            assert_eq!(ts::request_count(&down).await, 1);
+            assert_eq!(ts::tree_snapshot(&root), before);
+
+            let (server, cfg) = service(UUID, &[served(DARWIN), served(LINUX)]).await;
+            cfg.remember_references(&fixes).await;
+            let (result, entry, _) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(result.success, "{:?}", result.error);
+            assert_eq!(
+                entry.expect("the copy's new entry").gem_builds,
+                [built(UUID, DARWIN), built(UUID, LINUX)]
+            );
+            assert_eq!(
+                reference_requests(&server).await,
+                [
+                    vec![UUID.to_string()],
+                    vec![build_uuid(UUID, DARWIN), build_uuid(UUID, LINUX)]
+                ],
+                "the fix's reference once, then the builds' in one request"
+            );
+        }
+
+        /// A gem that is left as it is whatever its gems are is never
+        /// failed over one of them: the skips are judged before an
+        /// upstream gem the list does not pin. Beside a patched build that
+        /// gem is the miss it was. Upstream's gem is taken from the patch
+        /// registry alone: a redirect it answers is the gem not being
+        /// served, and is not followed.
+        #[tokio::test]
+        async fn a_skip_is_judged_before_an_upstream_gem_that_cannot_be_fetched() {
+            use wiremock::matchers::{method, path};
+            use wiremock::{Mock, ResponseTemplate};
+            let unpinned = |platform| Served {
+                listed_sha256: Some("not a sha256".to_string()),
+                ..upstream(platform)
+            };
+            let unlisted = Served {
+                listed: Listed::Unlisted,
+                ..served(LINUX)
+            };
+            let skips = [
+                (
+                    vec![unpinned(DARWIN), unlisted],
+                    "the patch registry does not list x86_64-linux-gnu",
+                ),
+                (
+                    vec![unpinned(DARWIN), upstream(LINUX)],
+                    "is not vendored: no patched build yet for arm64-darwin and \
+                     x86_64-linux-gnu.",
+                ),
+            ];
+            for (list, says) in skips {
+                let (_tmp, root, record) = project(&lock(None)).await;
+                let (server, cfg) = service(UUID, &list).await;
+                let (code, detail) = unwrap_refused(
+                    vendor(&root, &not_installed(&root), &record, &cfg, false).await,
+                );
+                assert_eq!(
+                    code,
+                    crate::vendor::VENDOR_PREBUILT_PLATFORM_PENDING,
+                    "{detail}"
+                );
+                assert!(detail.contains(says), "{detail}");
+                assert_eq!(downloads(&server).await, Vec::<String>::new());
+            }
+
+            let (_tmp, root, record) = project(&lock(None)).await;
+            let (_server, cfg) = service(UUID, &[unpinned(DARWIN), served(LINUX)]).await;
+            let (code, detail) =
+                unwrap_refused(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert_eq!(code, crate::vendor::VENDOR_PREBUILT_REQUIRED, "{detail}");
+            assert!(
+                detail.contains("no sha256 for upstream's gem of nokogiri (arm64-darwin)"),
+                "{detail}"
+            );
+            assert!(!root.join(".socket/vendor/gem").exists());
+
+            // The registry answers the gem's file with a redirect.
+            let elsewhere = wiremock::MockServer::start().await;
+            let (server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            let file =
+                format!("/patch-registry/gem/tok/{UUID}/s/4/gems/nokogiri-1.18.10-{LINUX}.gem");
+            Mock::given(method("GET"))
+                .and(path(file.as_str()))
+                .respond_with(ResponseTemplate::new(302).insert_header(
+                    "Location",
+                    format!("{}/gems/nokogiri-1.18.10-{LINUX}.gem", elsewhere.uri()).as_str(),
+                ))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let (code, detail) =
+                unwrap_refused(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert_eq!(code, crate::vendor::VENDOR_PREBUILT_REQUIRED, "{detail}");
+            assert!(
+                detail.contains(
+                    "could not fetch the upstream platform gem for nokogiri (x86_64-linux-gnu) \
+                     (artifact not found"
+                ),
+                "{detail}"
+            );
+            assert_eq!(
+                ts::request_count(&elsewhere).await,
+                0,
+                "no redirect is followed"
+            );
+            assert!(!root.join(".socket/vendor/gem").exists());
+        }
+
+        /// A `.gitignore` a gem of the copy ships is emptied whichever gem
+        /// it is, and the advisory names the gems as they are.
+        #[tokio::test]
+        async fn a_gitignore_upstreams_gem_ships_is_emptied_and_named_as_such() {
+            let (_tmp, root, record) = project(&lock(None)).await;
+            let shipping = Served {
+                gem: Some(make_gem_with_metadata(
+                    upstream_gemspec_yaml(LINUX).as_bytes(),
+                    &[(RB, RB_PRISTINE), (".gitignore", &b"*.so\n"[..])],
+                )),
+                ..upstream(LINUX)
+            };
+            let (_server, cfg) = service(UUID, &[served(DARWIN), shipping]).await;
+            let (result, _, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(result.success, "{:?}", result.error);
+            let said: Vec<&str> = warnings
+                .iter()
+                .filter(|w| w.code == GITIGNORE_NEUTRALIZED)
+                .map(|w| w.detail.as_str())
+                .collect();
+            assert!(
+                matches!(said.as_slice(), [said] if said.starts_with(
+                    "nokogiri: the platform gems ship their own `.gitignore` ("
+                )),
+                "{warnings:?}"
+            );
+            let emptied = root.join(rel(UUID)).join(LINUX).join(".gitignore");
+            assert_eq!(tokio::fs::read(emptied).await.unwrap(), b"");
         }
 
         /// A fresh vendor of a gem none of whose locked platforms has a
