@@ -3695,6 +3695,8 @@ pub(crate) fn list_follower(
 /// backend's own preflight refuses. An in-sync gem that follows the list
 /// of its fix is a position of its own, whose reference alone is read
 /// ([`list_follower`]).
+// The tests name the plan of a wet run through this shim.
+#[cfg(test)]
 async fn plan_service_downloads(
     gates: &CandidateGates<'_>,
     ledger: &VendorState,
@@ -3708,9 +3710,10 @@ async fn plan_service_downloads(
     plan_run_downloads(gates, ledger, all_packages, variant_groups, caches, false).await
 }
 
-/// [`plan_service_downloads`], or with `followers_only` (a dry run, which
-/// downloads nothing ahead) only its positions whose reference alone is
-/// read: no backend's preflight is run for anything else.
+/// The plan of a run: [`plan_service_downloads`]'s, or with
+/// `followers_only` (a dry run, which downloads nothing ahead) only its
+/// positions whose reference alone is read. No backend's preflight is run
+/// for anything else then.
 async fn plan_run_downloads(
     gates: &CandidateGates<'_>,
     ledger: &VendorState,
