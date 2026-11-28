@@ -94,6 +94,52 @@ fn platform_gem(platform: &str) -> Vec<u8> {
     ])
 }
 
+/// The gemspec upstream's gem for `platform` carries (its `metadata.gz`,
+/// as YAML).
+fn upstream_gemspec(platform: &str) -> String {
+    format!(
+        "--- !ruby/object:Gem::Specification\nname: {NAME}\nversion: \
+         !ruby/object:Gem::Version\n  version: {VERSION}\nplatform: {platform}\nauthors:\n- \
+         Socket\nextensions: []\nrequire_paths:\n- lib\nsummary: a synthetic fixture gem\n"
+    )
+}
+
+/// Upstream's own gem of `platform`, which has no patched build: the
+/// pristine Ruby file, upstream's binary, and its gemspec.
+fn upstream_gem(platform: &str) -> Vec<u8> {
+    let gz = |bytes: &[u8]| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, bytes).unwrap();
+        gz.finish().unwrap()
+    };
+    let binary = format!("upstream's {platform}");
+    let data = make_gem(&[(LIB, PRISTINE), (SO, binary.as_bytes())]);
+    // `make_gem` wraps the data archive alone: take it out and put the
+    // gemspec beside it, as a gem holds them.
+    let mut inner = tar::Archive::new(data.as_slice());
+    let mut data_tar_gz = Vec::new();
+    for entry in inner.entries().unwrap() {
+        std::io::Read::read_to_end(&mut entry.unwrap(), &mut data_tar_gz).unwrap();
+    }
+    let mut gem = tar::Builder::new(Vec::new());
+    let metadata = gz(upstream_gemspec(platform).as_bytes());
+    for (name, bytes) in [("metadata.gz", &metadata), ("data.tar.gz", &data_tar_gz)] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        gem.append_data(&mut header, name, bytes.as_slice())
+            .unwrap();
+    }
+    gem.into_inner().unwrap()
+}
+
+/// Where the registry of the gem patch `uuid` serves upstream's gem of
+/// `platform`.
+fn upstream_route(uuid: &str, platform: &str) -> String {
+    format!("/patch-registry/gem/tok/{uuid}/s/4/gems/{NAME}-{VERSION}-{platform}.gem")
+}
+
 fn stub(platform: &str) -> Vec<u8> {
     format!(
         "Gem::Specification.new do |s|\n  s.name = \"{NAME}\"\n  s.version = \"{VERSION}\"\n  \
@@ -168,8 +214,15 @@ fn build_files(platform: &str) -> serde_json::Value {
     })
 }
 
+/// A patch service where `linux` has a patched build and the patch of
+/// darwin's build, which the gem patch's list names, is still being built.
+async fn service_still_building_darwin() -> MockServer {
+    service_of(UUID, &[(DARWIN, Some("pending_build")), (LINUX, None)], &[]).await
+}
+
 /// A patch service where the platforms of `patched` have a patched build
-/// and those of `pass_through` are listed as upstream's own gem.
+/// and those of `pass_through` are listed as upstream's own gem, which the
+/// gem patch's registry serves.
 async fn service(patched: &[&'static str], pass_through: &[&'static str]) -> MockServer {
     let granted: Vec<(&'static str, Option<&'static str>)> =
         patched.iter().map(|platform| (*platform, None)).collect();
@@ -250,9 +303,15 @@ async fn service_of(
         }
     }
     for platform in pass_through {
+        let gem = upstream_gem(platform);
         gem_builds.push(serde_json::json!({
-            "platform": platform, "gemChecksumSha256": "ab".repeat(32), "patchUuid": null
+            "platform": platform, "gemChecksumSha256": sha256_hex(&gem), "patchUuid": null
         }));
+        Mock::given(method("GET"))
+            .and(wm_path(upstream_route(uuid, platform)))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(gem))
+            .mount(&server)
+            .await;
     }
     gem_builds.sort_by_key(|build| build["platform"].as_str().map(str::to_string));
     let ruby_gem = make_gem(&[(LIB, &stamped(uuid))]);
@@ -345,7 +404,7 @@ async fn downloads(server: &MockServer) -> Vec<String> {
     let mut paths: Vec<String> = requests
         .iter()
         .map(|request| request.url.path().to_string())
-        .filter(|path| path.starts_with("/patch/gem/"))
+        .filter(|path| path.starts_with("/patch/gem/") || path.contains("/gems/"))
         .collect();
     paths.sort();
     paths
@@ -591,7 +650,11 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
         stdout.contains("1 package is already vendored; nothing to do."),
         "the gem is one package:\n{stdout}\n{stderr}"
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), asked);
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        asked + 2,
+        "each run asks for the gem patch's list, which names the builds the copy holds"
+    );
 
     // 3. `vendor --check`: one verdict per platform gem.
     let (code, env, stderr) = run_json(root, &["vendor", "--check", "--json"], &server.uri());
@@ -670,14 +733,15 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
     );
     assert_eq!(
         server.received_requests().await.unwrap().len(),
-        asked,
-        "offline"
+        asked + 2,
+        "`vendor --check` and an offline `vex` ask nothing"
     );
 
     // 5. A damaged tree: the check fails per platform gem, and the next
     //    run rebuilds the copy. The gem patch's reference says which patch
     //    each platform's gem is (the ledger must name the same ones), then
-    //    those patches are asked for in one request.
+    //    those patches are asked for in one request. The run then finds
+    //    the rebuilt copy in step with the gem patch's list.
     std::fs::write(tree(root, LINUX).join(SO), b"another binary").unwrap();
     let (code, env, stderr) = run_json(root, &["vendor", "--check", "--json"], &server.uri());
     assert_eq!(code, 1, "{env:#}\n{stderr}");
@@ -692,7 +756,8 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
         reference_requests(&server).await[before..],
         [
             vec![UUID.to_string()],
-            vec![DARWIN_UUID.to_string(), LINUX_UUID.to_string()]
+            vec![DARWIN_UUID.to_string(), LINUX_UUID.to_string()],
+            vec![UUID.to_string()],
         ]
     );
     assert_eq!(
@@ -760,19 +825,369 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
     assert!(!root.join(".socket/vendor").exists());
 }
 
-/// A locked platform with no patched build: the gem is not vendored, the
-/// run exits 0 with nothing written and nothing downloaded, and says so in
-/// one plain line (a counted benign skip in `--json`).
+/// A locked platform with no patched build, beside one that has one: the
+/// gem is vendored. The patched platform gets its patched build's tree,
+/// the other the tree of upstream's own gem, which the gem patch's
+/// registry serves, with the gemspec that gem carries. The run counts the
+/// patched build alone, reports the other as hosted mode does (the
+/// advisory `gem_upstream_build_kept`, with no patch), and says which is
+/// which in one line. A later run finds the copy in step, `vendor --check`
+/// verifies it and finds a change to the upstream tree, `vex` attests the
+/// patched build and states the other `affected`, and revert restores
+/// both files byte for byte.
 #[tokio::test]
-async fn a_locked_platform_without_a_patched_build_is_one_line_and_no_failure() {
+async fn a_locked_platform_without_a_patched_build_gets_upstreams_gem() {
     let server = service(&[LINUX], &[DARWIN]).await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     write_project(root);
     let line = format!(
-        "{NAME}@{VERSION} is not vendored: no patched build yet for {DARWIN} ({LINUX} has one). \
-         Vendored mode needs every locked platform; `scan --mode hosted` can patch the others now."
+        "{NAME} {VERSION}: patched for {LINUX}; upstream gem kept for {DARWIN} (no patched build \
+         yet)"
     );
+    let kept =
+        format!("the patch registry serves upstream's own gem for {DARWIN}: no patched build yet");
+    let darwin_purl = format!("{PURL}?platform={DARWIN}");
+    let linux_purl = format!("{PURL}?platform={LINUX}");
+    // The events of the gem's trees: the patched build, counted, and the
+    // advisory one of upstream's gem, which `summary` leaves out.
+    let assert_trees = |env: &serde_json::Value, action: &str, code: &str| {
+        let trees: Vec<&serde_json::Value> = env["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["details"]["gemFix"] == UUID)
+            .filter(|event| event["errorCode"] != "vendor_prebuilt_downloaded")
+            .collect();
+        assert_eq!(trees.len(), 2, "{env:#}");
+        let (upstream, patched) = (trees[0], trees[1]);
+        assert_eq!(upstream["action"], "skipped", "{env:#}");
+        assert_eq!(upstream["purl"], darwin_purl.as_str(), "{env:#}");
+        assert_eq!(upstream["errorCode"], "gem_upstream_build_kept", "{env:#}");
+        assert_eq!(upstream["reason"], kept.as_str(), "{env:#}");
+        assert!(upstream.get("uuid").is_none(), "no patch: {upstream:#}");
+        assert_eq!(upstream["details"]["platform"], DARWIN, "{env:#}");
+        assert_eq!(patched["action"], action, "{env:#}");
+        assert_eq!(patched["purl"], linux_purl.as_str(), "{env:#}");
+        assert_eq!(patched["uuid"], LINUX_UUID, "{env:#}");
+        let coded = patched["errorCode"].as_str().unwrap_or_default();
+        assert_eq!(coded, code, "{env:#}");
+    };
+
+    // 1. A dry run says what the wet run does and writes nothing.
+    let dry = with(VENDOR_IT, &["--dry-run"]);
+    let (code, stdout, stderr) = run(root, &dry, &server.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Would vendor 1 package."), "{stdout}");
+    assert!(
+        stdout.contains(&line.replace("patched for", "would be patched for")),
+        "{stdout}"
+    );
+    assert_eq!(said_of_the_gem(&stderr), Vec::<&str>::new(), "{stderr}");
+    assert_nothing_vendored(root);
+
+    // 2. The wet run.
+    let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_eq!(env["status"], "success", "{env:#}");
+    assert_eq!(env["summary"]["applied"], 1, "{env:#}");
+    assert_eq!(env["summary"]["skipped"], 0, "{env:#}");
+    assert_eq!(env["summary"]["failed"], 0, "{env:#}");
+    assert_trees(&env, "applied", "");
+    assert!(
+        env["warnings"].as_array().is_none_or(Vec::is_empty),
+        "{env:#}"
+    );
+    assert_eq!(
+        std::fs::read(tree(root, LINUX).join(LIB)).unwrap(),
+        stamped(LINUX_UUID)
+    );
+    assert_eq!(
+        std::fs::read(tree(root, DARWIN).join(LIB)).unwrap(),
+        PRISTINE
+    );
+    assert_eq!(
+        std::fs::read(tree(root, DARWIN).join(SO)).unwrap(),
+        format!("upstream's {DARWIN}").as_bytes()
+    );
+    assert_eq!(
+        std::fs::read_to_string(tree(root, DARWIN).join(format!("{NAME}.gemspec"))).unwrap(),
+        upstream_gemspec(DARWIN),
+        "the gemspec upstream's gem carries"
+    );
+    let lock_wired = std::fs::read_to_string(root.join("Gemfile.lock")).unwrap();
+    for platform in [DARWIN, LINUX] {
+        let block = format!("PATH\n  remote: .socket/vendor/gem/{UUID}/{NAME}-{VERSION}\n");
+        assert!(lock_wired.contains(&block), "{lock_wired}");
+        assert!(
+            lock_wired.contains(&format!("    {NAME} ({VERSION}-{platform})\n")),
+            "{lock_wired}"
+        );
+    }
+    // The requests: the gem patch's list, the reference of the one
+    // patched build, its gem and stub, and upstream's gem from the gem
+    // patch's registry. Nothing else is downloaded.
+    assert_eq!(
+        reference_requests(&server).await[2..],
+        [vec![UUID.to_string()], vec![LINUX_UUID.to_string()]]
+    );
+    let base = format!("/patch/gem/{NAME}/{VERSION}/tok-{LINUX}/{LINUX_UUID}/{NAME}-{VERSION}");
+    let wet = [
+        format!("{base}.gem"),
+        format!("{base}.gemspec"),
+        upstream_route(UUID, DARWIN),
+    ];
+    // (The dry run of `vendor` downloads and verifies the same three.)
+    let mut expected = [wet.clone(), wet].concat();
+    expected.sort();
+    assert_eq!(downloads(&server).await, expected);
+    // The ledger: the tree of upstream's gem names no patch.
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join(".socket/vendor/state.json")).unwrap())
+            .unwrap();
+    let builds = &ledger["entries"][PURL]["gemBuilds"];
+    assert_eq!(builds[0]["platform"], DARWIN, "{builds:#}");
+    assert!(builds[0].get("uuid").is_none(), "{builds:#}");
+    assert!(builds[0].get("files").is_none(), "{builds:#}");
+    let sha256 = base64::engine::general_purpose::STANDARD
+        .encode(sha2::Sha256::digest(upstream_gem(DARWIN)));
+    assert_eq!(
+        builds[0]["gemIntegrity"],
+        format!("sha256-{sha256}").as_str()
+    );
+    assert_eq!(builds[1]["uuid"], LINUX_UUID, "{builds:#}");
+
+    // 3. A later run: in step, one request (the list), the same line.
+    let asked = server.received_requests().await.unwrap().len();
+    let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 0, "{env:#}");
+    assert_eq!(env["summary"]["skipped"], 1, "{env:#}");
+    assert_trees(&env, "skipped", "already_vendored");
+    assert_eq!(server.received_requests().await.unwrap().len(), asked + 1);
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &server.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("1 package is already vendored; nothing to do."),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&line), "{stdout}");
+    assert_eq!(said_of_the_gem(&stderr), Vec::<&str>::new(), "{stderr}");
+
+    // 4. `vendor --check`: the patched tree verifies, the tree of
+    //    upstream's gem is reported as such, and a change to it is found.
+    let check = ["vendor", "--check", "--json"];
+    let (code, env, stderr) = run_json(root, &check, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_eq!(env["summary"]["verified"], 1, "{env:#}");
+    assert_trees(&env, "verified", "vendor_check_ok");
+    let binary = tree(root, DARWIN).join(SO);
+    std::fs::write(&binary, b"not upstream's").unwrap();
+    let (code, env, stderr) = run_json(root, &check, &server.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+    assert_eq!(
+        env["summary"]["failed"], 2,
+        "every tree of the copy: {env:#}"
+    );
+    std::fs::write(&binary, format!("upstream's {DARWIN}")).unwrap();
+    let (code, env, stderr) = run_json(root, &check, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+
+    // 5. `vex`, offline from the ledger: the patched build is attested
+    //    under its own patch, and the build on upstream's gem is stated
+    //    affected, with what changes that.
+    let out = root.join("vex.json");
+    let vex = [
+        "vex",
+        "--offline",
+        "--json",
+        "--product",
+        "pkg:gem/app@1.0.0",
+        "--output",
+        out.to_str().unwrap(),
+    ];
+    let (code, env, stderr) = run_json(root, &vex, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let status_of = |purl: &str| -> Vec<(String, String)> {
+        let statements = doc["statements"].as_array().unwrap().iter();
+        statements
+            .filter(|statement| statement.to_string().contains(purl))
+            .map(|statement| {
+                let text = |key: &str| statement[key].as_str().unwrap_or_default().to_string();
+                (text("status"), text("action_statement"))
+            })
+            .collect()
+    };
+    assert_eq!(
+        status_of(&linux_purl),
+        [("not_affected".to_string(), String::new())],
+        "{doc:#}"
+    );
+    let affected = status_of(&darwin_purl);
+    assert_eq!(affected.len(), 1, "{doc:#}");
+    assert_eq!(affected[0].0, "affected", "{doc:#}");
+    assert_eq!(
+        affected[0].1,
+        format!(
+            "The vendored copy holds upstream's own gem for {DARWIN}: the patch registry had no \
+             patched build of this gem for it when the copy was vendored, so an install on that \
+             platform is without Socket patch {UUID}. Run `socket-patch scan --mode vendored` \
+             again later: the copy takes the patched build once it is published."
+        ),
+        "{doc:#}"
+    );
+    let kept_events: Vec<&serde_json::Value> = env["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["errorCode"] == "gem_upstream_build_kept")
+        .collect();
+    assert_eq!(kept_events.len(), 1, "{env:#}");
+    assert_eq!(kept_events[0]["purl"], darwin_purl.as_str(), "{env:#}");
+
+    // 6. Revert.
+    let (code, env, stderr) = run_json(root, &["vendor", "--revert", "--json"], &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("Gemfile")).unwrap(),
+        GEMFILE
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("Gemfile.lock")).unwrap(),
+        lock()
+    );
+    assert!(!root.join(".socket/vendor").exists());
+}
+
+/// The copy follows the builds the gem patch's registry lists. A later
+/// run takes a patched build that was published since in place of
+/// upstream's gem, and puts upstream's gem back where a patched build was
+/// withdrawn: one line each, counted as hosted mode counts them, with no
+/// warning, and a dry run says the same first. The Gemfile and the lock
+/// stay as the first run left them.
+#[tokio::test]
+async fn a_later_run_follows_a_published_and_a_withdrawn_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_project(root);
+    let first = service(&[LINUX], &[DARWIN]).await;
+    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    let lock_wired = std::fs::read_to_string(root.join("Gemfile.lock")).unwrap();
+    let darwin_lib = tree(root, DARWIN).join(LIB);
+    let linux_lib = tree(root, LINUX).join(LIB);
+
+    let steps: [(&[&'static str], &[&'static str], String); 2] = [
+        // The darwin build is published.
+        (
+            &[DARWIN, LINUX],
+            &[],
+            format!("{NAME} {VERSION}: now also patched for {DARWIN}; already patched for {LINUX}"),
+        ),
+        // The linux build is withdrawn.
+        (
+            &[DARWIN],
+            &[LINUX],
+            format!(
+                "{NAME} {VERSION}: patched for {DARWIN}; upstream gem back for {LINUX} (its \
+                 patched build was withdrawn)"
+            ),
+        ),
+    ];
+    for (patched, pass_through, line) in steps {
+        let server = service(patched, pass_through).await;
+        let before = std::fs::read(&linux_lib).unwrap();
+        let dry = with(VENDOR_IT, &["--dry-run"]);
+        let (code, stdout, stderr) = run(root, &dry, &server.uri());
+        assert_eq!(code, 0, "{stdout}\n{stderr}");
+        let would = line
+            .replace("now also patched", "would also be patched")
+            .replace("gem back for", "gem would be back for");
+        assert!(stdout.contains(&would), "{would}\n{stdout}");
+        assert!(stdout.contains("Would vendor 1 package."), "{stdout}");
+        assert_eq!(
+            std::fs::read(&linux_lib).unwrap(),
+            before,
+            "a dry run writes nothing"
+        );
+
+        let (code, stdout, stderr) = run(root, VENDOR_IT, &server.uri());
+        assert_eq!(code, 0, "{stdout}\n{stderr}");
+        assert!(stdout.contains(&line), "{line}\n{stdout}");
+        assert!(stdout.contains("Vendored 1 package."), "{stdout}");
+        // Nothing on stderr but the note about this test's stand-in token.
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|l| !l.contains("--api-token") && !l.contains("fake-token"))
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        assert_eq!(said, Vec::<&str>::new(), "no warning: {stderr}");
+        let is_patched = |platform: &str| patched.contains(&platform);
+        for (lib, platform) in [(&darwin_lib, DARWIN), (&linux_lib, LINUX)] {
+            let expected = match is_patched(platform) {
+                true => stamped(build_uuid(platform)),
+                false => PRISTINE.to_vec(),
+            };
+            assert_eq!(std::fs::read(lib).unwrap(), expected, "{platform}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile.lock")).unwrap(),
+            lock_wired
+        );
+        let check = ["vendor", "--check", "--json"];
+        let (code, env, stderr) = run_json(root, &check, &server.uri());
+        assert_eq!(code, 0, "{env:#}\n{stderr}");
+
+        // In step again: each patched build the copy holds, already
+        // vendored.
+        let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+        assert_eq!(code, 0, "{env:#}\n{stderr}");
+        assert_eq!(env["summary"]["applied"], 0, "{env:#}");
+        assert_eq!(env["summary"]["skipped"], patched.len(), "{env:#}");
+    }
+
+    // The JSON of a run that takes a published build: `applied` per
+    // patched build, `newlyPatched` on the one it put in place.
+    let server = service(&[DARWIN, LINUX], &[]).await;
+    let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 2, "{env:#}");
+    assert_per_platform_gem(&env, "applied", "");
+    let newly: Vec<&str> = env["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["details"]["newlyPatched"] == true)
+        .filter_map(|event| event["details"]["platform"].as_str())
+        .collect();
+    assert_eq!(newly, [LINUX], "{env:#}");
+    assert!(
+        env["warnings"].as_array().is_none_or(Vec::is_empty),
+        "{env:#}"
+    );
+
+    // Revert: both files as they were before the first run.
+    let (code, env, stderr) = run_json(root, &["vendor", "--revert", "--json"], &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("Gemfile.lock")).unwrap(),
+        lock()
+    );
+    assert!(!root.join(".socket/vendor").exists());
+}
+
+/// No locked platform has a patched build: the gem is not vendored, the
+/// run exits 0 with nothing written and nothing downloaded, and says so in
+/// one plain line (a counted benign skip in `--json`).
+#[tokio::test]
+async fn a_gem_with_no_patched_build_for_any_locked_platform_is_one_line_and_no_failure() {
+    let server = service(&[], &[DARWIN, LINUX]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_project(root);
+    let line =
+        format!("{NAME}@{VERSION} is not vendored: no patched build yet for {DARWIN} and {LINUX}.");
 
     let (code, stdout, stderr) = run(
         root,
@@ -918,13 +1333,13 @@ fn write_hosted_project(root: &Path) -> (String, String) {
     (gemfile, lock)
 }
 
-/// An eject (`vendor` over a hosted lock) of a gem whose registry serves
-/// upstream's own gem for one locked platform cannot vendor it: the eject
-/// is refused whole, the reason names the platform, and the lock stays
-/// hosted, byte for byte.
+/// An eject (`vendor` over a hosted lock) of a gem while the patch of one
+/// locked platform's build is still being built cannot vendor it: the
+/// eject is refused whole, the reason names the platform, and the lock
+/// stays hosted, byte for byte.
 #[tokio::test]
-async fn an_eject_of_a_gem_with_a_pass_through_platform_is_refused_whole() {
-    let server = service(&[LINUX], &[DARWIN]).await;
+async fn an_eject_of_a_gem_with_a_build_still_being_built_is_refused_whole() {
+    let server = service_still_building_darwin().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let (gemfile, lock) = write_hosted_project(root);
@@ -1148,11 +1563,72 @@ async fn a_vendored_scan_takes_over_a_hosted_platform_gem() {
 }
 
 /// The same takeover while the registry serves upstream's own gem for one
-/// locked platform: the gem is not vendored and stays hosted, byte for
+/// locked platform: the gem is vendored all the same, with the patched
+/// build's tree for the one platform and upstream's gem for the other, as
+/// the hosted lock installed them. The scan's dry run says so first, and
+/// an eject (`vendor` over the hosted lock) vendors the same.
+#[tokio::test]
+async fn a_takeover_of_a_hosted_gem_with_upstreams_gem_for_a_platform_vendors_both() {
+    for command in [SCAN_IT, VENDOR_IT] {
+        let server = service(&[LINUX], &[DARWIN]).await;
+        mount_search(&server).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (_, hosted_lock) = write_hosted_project(root);
+        if command[0] == "scan" {
+            install_darwin_gem(root);
+        }
+        let line = format!(
+            "{NAME} {VERSION}: patched for {LINUX}; upstream gem kept for {DARWIN} (no patched \
+             build yet)"
+        );
+
+        let dry = with(command, &["--dry-run"]);
+        let (code, stdout, stderr) = run(root, &dry, &server.uri());
+        assert_eq!(code, 0, "{dry:?}\n{stdout}\n{stderr}");
+        // (An eject's dry run names the packages it would eject and asks
+        // the patch service nothing.)
+        if command[0] == "scan" {
+            let would = line.replace("patched for", "would be patched for");
+            assert!(stdout.contains(&would), "{dry:?}\n{stdout}\n{stderr}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile.lock")).unwrap(),
+            hosted_lock
+        );
+        assert!(!root.join(".socket/vendor/gem").exists());
+
+        let (code, stdout, stderr) = run(root, command, &server.uri());
+        assert_eq!(code, 0, "{command:?}\n{stdout}\n{stderr}");
+        assert!(stdout.contains(&line), "{command:?}\n{stdout}\n{stderr}");
+        let lock = std::fs::read_to_string(root.join("Gemfile.lock")).unwrap();
+        assert!(
+            lock.starts_with(&format!(
+                "PATH\n  remote: .socket/vendor/gem/{UUID}/{NAME}-{VERSION}\n"
+            )),
+            "{lock}"
+        );
+        assert!(!lock.contains("patch-registry"), "{lock}");
+        assert_eq!(
+            std::fs::read(tree(root, LINUX).join(LIB)).unwrap(),
+            stamped(LINUX_UUID)
+        );
+        assert_eq!(
+            std::fs::read(tree(root, DARWIN).join(LIB)).unwrap(),
+            PRISTINE
+        );
+        let check = ["vendor", "--check", "--json"];
+        let (code, env, stderr) = run_json(root, &check, &server.uri());
+        assert_eq!(code, 0, "{env:#}\n{stderr}");
+    }
+}
+
+/// The same takeover while the patch of one locked platform's build is
+/// still being built: the gem is not vendored and stays hosted, byte for
 /// byte, the run does not fail, and its one line says the pin stays.
 #[tokio::test]
-async fn a_vendored_scan_leaves_a_hosted_gem_with_a_pass_through_platform_hosted() {
-    let server = service(&[LINUX], &[DARWIN]).await;
+async fn a_vendored_scan_leaves_a_hosted_gem_with_a_build_still_being_built_hosted() {
+    let server = service_still_building_darwin().await;
     mount_search(&server).await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -1530,21 +2006,121 @@ async fn a_vendored_get_dry_run_follows_the_runs_fallback_to_the_public_proxy() 
     }
 }
 
-/// Every dry run of a gem with a locked platform that has no patched build
-/// says what the wet run says, and neither claims to vendor it: the gem
-/// patch's reference lists upstream's own gem for the platform, so that
-/// one request is all a run makes.
+/// Every dry run of a gem none of whose locked platforms has a patched
+/// build says what the wet run says, and neither claims to vendor it: the
+/// gem patch's reference lists upstream's own gem for each platform, so
+/// that one request is all a run makes.
 #[tokio::test]
-async fn every_dry_run_says_the_wet_runs_line_for_a_platform_with_no_patched_build() {
+async fn every_dry_run_says_the_wet_runs_line_for_a_gem_with_no_patched_build() {
+    let line =
+        format!("{NAME}@{VERSION} is not vendored: no patched build yet for {DARWIN} and {LINUX}.");
+    for command in [VENDOR_IT, SCAN_IT, GET_IT] {
+        let server = service(&[], &[DARWIN, LINUX]).await;
+        mount_search(&server).await;
+        assert_dry_and_wet_runs_skip_alike(&server, command, &line, &[vec![UUID.to_string()]])
+            .await;
+    }
+}
+
+/// Every dry run of a gem with a patched build for one locked platform and
+/// upstream's own gem for the other says what the wet run does: it would
+/// vendor the gem, with the one line that says which platform is patched,
+/// the patched build `verified` where the wet run reports `applied`, and
+/// the advisory event of the build on upstream's gem in both. `scan` and
+/// `get` ask for the references the wet run asks for and download nothing.
+#[tokio::test]
+async fn every_dry_run_previews_a_gem_with_upstreams_gem_for_a_platform() {
     let line = format!(
-        "{NAME}@{VERSION} is not vendored: no patched build yet for {DARWIN} ({LINUX} has one). \
-         Vendored mode needs every locked platform; `scan --mode hosted` can patch the others now."
+        "{NAME} {VERSION}: would be patched for {LINUX}; upstream gem kept for {DARWIN} (no \
+         patched build yet)"
     );
     for command in [VENDOR_IT, SCAN_IT, GET_IT] {
         let server = service(&[LINUX], &[DARWIN]).await;
         mount_search(&server).await;
-        assert_dry_and_wet_runs_skip_alike(&server, command, &line, &[vec![UUID.to_string()]])
-            .await;
+        let project = fresh_project(command);
+        let root = project.path();
+        let trees = |env: &serde_json::Value| -> Vec<(String, String, String)> {
+            let events = env["events"].as_array().unwrap().iter();
+            events
+                .filter(|event| event["details"]["gemFix"] == UUID)
+                .filter(|event| event["errorCode"] != "vendor_prebuilt_downloaded")
+                .map(|event| {
+                    let text = |key: &str| event[key].as_str().unwrap_or_default().to_string();
+                    (text("purl"), text("uuid"), text("errorCode"))
+                })
+                .collect()
+        };
+        let expected = [
+            (
+                format!("{PURL}?platform={DARWIN}"),
+                String::new(),
+                "gem_upstream_build_kept".to_string(),
+            ),
+            (
+                format!("{PURL}?platform={LINUX}"),
+                LINUX_UUID.to_string(),
+                String::new(),
+            ),
+        ];
+
+        let args = with(command, &["--dry-run", "--json"]);
+        let (code, dry, stderr) = run_json(root, &args, &server.uri());
+        assert_eq!(code, 0, "{args:?}\n{dry:#}\n{stderr}");
+        assert_eq!(dry["status"], "success", "{dry:#}");
+        assert_eq!(trees(&dry), expected, "{args:?}\n{dry:#}");
+        for (count, n) in [
+            ("verified", 1),
+            ("applied", 0),
+            ("skipped", 0),
+            ("failed", 0),
+        ] {
+            assert_eq!(dry["summary"][count], n, "summary.{count}: {dry:#}");
+        }
+        assert_eq!(
+            reference_requests(&server).await,
+            [vec![UUID.to_string()], vec![LINUX_UUID.to_string()]],
+            "{command:?}: the wet run's reference requests"
+        );
+        let downloaded = downloads(&server).await.len();
+        match command[0] {
+            "vendor" => assert_eq!(downloaded, 3, "the gems and the stub, verified"),
+            _ => assert_eq!(downloaded, 0, "{command:?} downloads nothing"),
+        }
+        assert_nothing_vendored(root);
+
+        let args = with(command, &["--dry-run"]);
+        let (code, stdout, stderr) = run(root, &args, &server.uri());
+        assert_eq!(code, 0, "{args:?}\n{stdout}\n{stderr}");
+        assert!(stdout.contains(&line), "{args:?}\n{stdout}");
+        assert_eq!(said_of_the_gem(&stderr), Vec::<&str>::new(), "{stderr}");
+        assert_nothing_vendored(root);
+
+        let args = with(command, &["--json"]);
+        let (code, wet, stderr) = run_json(root, &args, &server.uri());
+        assert_eq!(code, 0, "{args:?}\n{wet:#}\n{stderr}");
+        assert_eq!(wet["summary"]["applied"], 1, "{wet:#}");
+        assert_eq!(trees(&wet), expected, "{args:?}\n{wet:#}");
+        assert_eq!(
+            std::fs::read(tree(root, LINUX).join(LIB)).unwrap(),
+            stamped(LINUX_UUID)
+        );
+        assert_eq!(
+            std::fs::read(tree(root, DARWIN).join(LIB)).unwrap(),
+            PRISTINE
+        );
+
+        // Vendored: a dry run of a later scan asks for the gem patch's
+        // list, as the wet run does, and promises nothing more.
+        let asked = reference_requests(&server).await.len();
+        let args = with(command, &["--dry-run", "--json"]);
+        let (code, dry, stderr) = run_json(root, &args, &server.uri());
+        assert_eq!(code, 0, "{args:?}\n{dry:#}\n{stderr}");
+        assert_eq!(dry["summary"]["verified"], 0, "{args:?}\n{dry:#}");
+        assert_eq!(
+            reference_requests(&server).await[asked..],
+            [vec![UUID.to_string()]],
+            "{args:?}"
+        );
     }
 }
 
@@ -1689,20 +2265,17 @@ async fn an_unserved_platform_patch_still_fails_a_damaged_wired_copy_and_an_ejec
     }
 }
 
-/// `scan --mode vendored` over a lock that pins the gem hosted, while a
-/// locked platform has no patched build (the registry serves upstream's
-/// own gem for it, or the patch of its build is still being built): the
-/// dry run and the wet run both say the gem stays hosted, and it does,
-/// byte for byte.
+/// `scan --mode vendored` over a lock that pins the gem hosted, while the
+/// patch of one locked platform's build is still being built: the dry run
+/// and the wet run both say the gem stays hosted, and it does, byte for
+/// byte.
 #[tokio::test]
-async fn a_takeover_of_a_hosted_gem_with_an_unpatched_platform_stays_hosted_dry_or_wet() {
+async fn a_takeover_of_a_hosted_gem_with_a_build_still_being_built_stays_hosted_dry_or_wet() {
     let line = format!(
         "{NAME}@{VERSION} is not vendored: no patched build yet for {DARWIN} ({LINUX} has one). \
          Vendored mode needs every locked platform; the gem stays hosted."
     );
-    let pass_through = service(&[LINUX], &[DARWIN]).await;
-    let building = service_of(UUID, &[(DARWIN, Some("pending_build")), (LINUX, None)], &[]).await;
-    for server in [pass_through, building] {
+    for server in [service_still_building_darwin().await] {
         mount_search(&server).await;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1732,7 +2305,7 @@ async fn a_takeover_of_a_hosted_gem_with_an_unpatched_platform_stays_hosted_dry_
 }
 
 /// No run tells a gem that stays hosted to run hosted mode. A hosted gem
-/// with a locked platform that has no patched build reaches the vendored
+/// with a locked platform whose patched build is still being built reaches the vendored
 /// backend three ways: `scan` and `get` take it over (their dry runs ask
 /// the patch service with no record of the patch), and `vendor` ejects it,
 /// which is all or nothing and so fails. Each of them, dry or wet, for a
@@ -1746,7 +2319,7 @@ async fn no_run_tells_a_gem_that_stays_hosted_to_run_hosted_mode() {
          Vendored mode needs every locked platform; the gem stays hosted."
     );
     for command in [SCAN_IT, GET_IT, VENDOR_IT] {
-        let server = service(&[LINUX], &[DARWIN]).await;
+        let server = service_still_building_darwin().await;
         mount_search(&server).await;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -1782,7 +2355,7 @@ async fn no_run_tells_a_gem_that_stays_hosted_to_run_hosted_mode() {
 
     // The same platforms for a gem with no hosted pin: hosted mode is what
     // patches the others.
-    let server = service(&[LINUX], &[DARWIN]).await;
+    let server = service_still_building_darwin().await;
     let project = fresh_project(VENDOR_IT);
     let (code, stdout, stderr) = run(project.path(), VENDOR_IT, &server.uri());
     assert_eq!(code, 0, "{stdout}\n{stderr}");
