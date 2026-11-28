@@ -533,11 +533,17 @@ class NokogiriE2E
   #             patched nothing moves. Once the service has the builds that
   #             were missing, the next scan moves the lock to the newer
   #             registry snapshot and the install is the patched gem.
-  #   vendored  The scan commits the patched platform gem of every locked
-  #             platform, each from its own patch, and a fresh checkout
-  #             installs from that tree with the service unreachable. While
-  #             a locked platform has no patched build nothing is vendored:
-  #             the run says so and exits 0.
+  #   vendored  The scan commits one tree per locked platform: the patched
+  #             platform gem, from its own patch, where the platform has a
+  #             patched build, and upstream's own gem, which the patch
+  #             registry serves, where it has none yet. A fresh checkout
+  #             installs from those trees with the service unreachable, and
+  #             Ruby there loads the patched gem where this machine's
+  #             platform has one and upstream's own where it has none. Once
+  #             the service has the builds that were missing, the next scan
+  #             puts their trees in place. While no locked platform has a
+  #             patched build nothing is vendored: the run says so and
+  #             exits 0.
   #
   # Either way the scenario ends with `vex` and a `rollback` to the lock as
   # it was.
@@ -797,8 +803,12 @@ class NokogiriE2E
   # The vendored scans, up to the lock that takes nokogiri from the
   # committed tree. Returns that lock.
   def vendored(service, platforms, waiting, lock, gemfile)
-    unless waiting.empty?
-      # A locked platform with no patched build: nothing is vendored.
+    have = platforms - waiting
+    if !waiting.empty? && !have.empty?
+      vendored_with_upstream(service, platforms, waiting, have)
+      waiting.each { |platform| service.publish(platform) }
+    elsif !waiting.empty?
+      # No locked platform has a patched build: nothing is vendored.
       code, stdout, stderr, secs = sp_service("scan", "--mode", "vendored", "--yes", "--json")
       pending = events(stdout).find { |e| e["errorCode"] == "vendor_prebuilt_platform_pending" } || {}
       check(code.zero? && pending["action"] == "skipped",
@@ -818,6 +828,14 @@ class NokogiriE2E
     code, stdout, stderr, secs = sp_service("scan", "--mode", "vendored", "--yes", "--json")
     said = tail(stdout) + tail(stderr)
     check(code.zero?, "`scan --mode vendored` succeeds (#{secs.round}s)", "exit #{code}\n#{said}")
+    unless waiting.empty? || have.empty?
+      # The copy held upstream's gem for these: the scan puts the patched
+      # builds in their place, and says so with no warning.
+      gained = events(stdout).select { |e| e["details"].is_a?(Hash) && e["details"]["newlyPatched"] }
+                             .map { |e| e["details"]["platform"] }
+      check(gained.sort == waiting.sort && warning_codes(stdout).empty?,
+            "it takes the builds published since in place of upstream's gem", "#{gained.inspect}\n#{said}")
+    end
     rewritten = File.read(lock_path)
     check(rewritten != lock, "it rewires the lock", said)
     vendored = Dir.glob(File.join(@proj, ".socket", "vendor", "gem", "**", "*.gemspec"))
@@ -843,9 +861,74 @@ class NokogiriE2E
     rewritten
   end
 
+  # A lock with a patched build for some platforms (`have`) and none yet for
+  # the others (`waiting`): the scan vendors the gem, with upstream's own
+  # gem for the latter, and a fresh checkout installs from the trees with
+  # the service unreachable.
+  def vendored_with_upstream(service, platforms, waiting, have)
+    service.forget_requests
+    code, stdout, stderr, secs = sp_service("scan", "--mode", "vendored", "--yes", "--json")
+    said = tail(stdout) + tail(stderr)
+    builds = events(stdout).select { |e| e["details"].is_a?(Hash) && e["details"]["gemFix"] == UUID }
+    kept = builds.select { |e| e["errorCode"] == "gem_upstream_build_kept" }
+    applied = builds.select { |e| e["action"] == "applied" }
+    platforms_of = lambda { |list| list.map { |e| e["details"]["platform"] }.sort }
+    check(code.zero? && platforms_of.call(applied) == have.sort && platforms_of.call(kept) == waiting.sort,
+          "`scan --mode vendored` vendors the gem: patched for #{have.join(', ')}, upstream's own gem for " \
+          "#{waiting.join(', ')} (#{secs.round}s)", "exit #{code}\n#{said}")
+    check(kept.all? { |e| e["uuid"].nil? } && applied.all? { |e| e["uuid"] == service.uuid_of(e["details"]["platform"]) },
+          "each patched build under its own patch, the others under none", builds.inspect)
+    check(warning_codes(stdout).empty?, "with no warning", said)
+    mixed = File.read(lock_path)
+    check(mixed =~ /^PATH\n  remote: \.socket\/vendor\/gem\//, "the lock takes nokogiri from the vendored path", mixed)
+    gemspec = lambda do |platform|
+      Dir.glob(File.join(@proj, ".socket", "vendor", "gem", "*", "nokogiri-#{@version}", platform, "nokogiri.gemspec")).first
+    end
+    check(platforms.all? { |p| gemspec.call(p) }, "with a tree for each of #{platforms.size} platforms")
+    check(waiting.all? { |p| File.read(gemspec.call(p).to_s).start_with?("---") } &&
+          have.none? { |p| File.read(gemspec.call(p).to_s).start_with?("---") },
+          "a tree of upstream's gem carries the gemspec that gem holds")
+    # Upstream's gem comes from the patch registry, as its list names it.
+    files = waiting.map { |p| "nokogiri-#{@version}-#{p}.gem" }.sort
+    fetched = service.requests.select { |_, path, _| path.include?("/gems/") }
+                     .map { |_, path, status| [File.basename(path), status] }.sort
+    check(fetched == files.map { |f| [f, @opts[:redirect] ? 302 : 200] },
+          "upstream's gem is asked of the patch registry", fetched.inspect)
+    unless @opts[:redirect]
+      check(service.upstream_requests.empty?, "and of nothing else", service.upstream_requests.inspect)
+    end
+    # A later scan finds the copy in step and says which platforms are
+    # patched.
+    code, stdout, stderr, = sp_service("scan", "--mode", "vendored", "--yes")
+    line = stdout.gsub(/\n\s+/, " ")
+    check(code.zero? && line.include?("nokogiri #{@version}: patched for") && line.include?("upstream gem kept for") &&
+          waiting.all? { |p| line.include?(p) } && File.read(lock_path) == mixed,
+          "a later scan changes nothing and says which platforms are patched", "exit #{code}\n#{tail(stdout)}#{tail(stderr)}")
+    # `vex`: a patched build is attested, a build on upstream's gem is not.
+    code, stdout, stderr, = sp_service("vex", "--offline", "--product", PRODUCT, "--output", File.join(@proj, "vex.json"))
+    statements = begin
+      JSON.parse(File.read(File.join(@proj, "vex.json"))).fetch("statements", [])
+    rescue StandardError
+      []
+    end
+    status_of = lambda do |platform|
+      purl = "pkg:gem/nokogiri@#{@version}?platform=#{platform}"
+      statements.select { |st| st.to_s.include?(purl) }.map { |st| st["status"] }.uniq
+    end
+    check(code.zero? && have.all? { |p| status_of.call(p) == ["not_affected"] } &&
+          waiting.all? { |p| status_of.call(p) == ["affected"] },
+          "`vex` attests the patched builds and states the builds on upstream's gem affected",
+          "exit #{code}\n#{tail(stdout)}#{tail(stderr)}")
+    # A fresh checkout, with the patch service unreachable.
+    service.take_down
+    installs_frozen(service, "vendored", mixed, have.include?(own_platform))
+    service.bring_up
+  end
+
   # A fresh checkout of what the scan left to commit installs with the lock
   # frozen, and Ruby there loads nokogiri: the patched gem when `patched`,
-  # else upstream's own, which the patch registry hands on.
+  # else upstream's own, which the patch registry hands on (hosted) or the
+  # vendored tree holds (vendored).
   def installs_frozen(service, mode, rewritten, patched)
     checkout = fresh_checkout(mode == "vendored" ? [".socket"] : [])
     service.forget_requests
@@ -861,7 +944,9 @@ class NokogiriE2E
               JSON.pretty_generate(now))
         file = "nokogiri-#{@version}-#{own_platform}.gem"
         answers = service.requests.select { |_, path, _| path.end_with?("/gems/#{file}") }.map(&:last).uniq
-        if @opts[:redirect]
+        if mode == "vendored"
+          check(answers.empty?, "from the tree of upstream's gem the scan committed", answers.inspect)
+        elsif @opts[:redirect]
           check(answers == [302] && service.upstream_requests.include?(["GET", "/gems/#{file}", 200]),
                 "which the patch registry answers with a redirect to the upstream registry",
                 (service.requests + service.upstream_requests).inspect)
