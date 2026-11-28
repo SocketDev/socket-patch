@@ -940,28 +940,41 @@ async fn listing_moved(
     copy_rel: &str,
     trees: &PlatformTrees<'_>,
 ) -> bool {
-    let Some(cfg) = service.filter(|cfg| cfg.service_enabled()) else {
-        return false;
-    };
+    moved_sources(project_root, service, &record.uuid, name, copy_rel, trees)
+        .await
+        .is_some()
+}
+
+/// [`listing_moved`] for the copy of the patch `uuid`: what the list
+/// names for each locked platform now, where that is not what the ledger
+/// records.
+async fn moved_sources(
+    project_root: &Path,
+    service: Option<&VendorServiceConfig>,
+    uuid: &str,
+    name: &str,
+    copy_rel: &str,
+    trees: &PlatformTrees<'_>,
+) -> Option<Vec<BuildSource>> {
+    let cfg = service.filter(|cfg| cfg.service_enabled())?;
     if service_offline_conflict(service).is_some() {
-        return false;
+        return None;
     }
     let BuildsFrom::Locked(platforms) = &trees.from else {
-        return false;
+        return None;
     };
-    let Some(entry) = recorded_copy(project_root, &record.uuid, copy_rel).await else {
-        return false;
-    };
-    let Ok(sources) = locked_build_sources(cfg, &record.uuid, name, trees, platforms).await else {
-        return false;
-    };
-    sources.iter().any(|source| {
+    let entry = recorded_copy(project_root, uuid, copy_rel).await?;
+    let sources = locked_build_sources(cfg, uuid, name, trees, platforms)
+        .await
+        .ok()?;
+    let moved = sources.iter().any(|source| {
         let recorded = entry
             .gem_builds
             .iter()
             .find(|b| b.platform == source.platform);
         !recorded.is_some_and(|built| built.uuid.eq_ignore_ascii_case(&source.uuid))
-    })
+    });
+    moved.then_some(sources)
 }
 
 /// The platforms whose patched build the vendored copy of ANOTHER patch
@@ -3091,10 +3104,11 @@ async fn preview_platform_builds(
 /// ([`preview_locked_builds`]).
 #[derive(Debug)]
 pub enum LockedBuildsPreview {
-    /// Every locked platform has a patched build, and the service serves
-    /// the patch of each: the tree of each, in lock order, with the patch
-    /// it is vendored from. Nothing was downloaded, so the entries carry
-    /// no digest.
+    /// The registry lists a gem for every locked platform and a patched
+    /// build for at least one, and the service serves the patch of each
+    /// patched build: the tree of each platform, in lock order, with the
+    /// patch it is vendored from (none for a tree of upstream's own gem).
+    /// Nothing was downloaded, so the entries carry no digest.
     Vendor(Vec<GemBuildEntry>),
     /// What the backend refuses the gem with before it downloads
     /// anything: the skip of a gem with a locked platform that has no
@@ -3120,11 +3134,18 @@ pub enum LockedBuildsPreview {
 /// the skip of a locked platform with no patched build says that the gem
 /// stays hosted, as the wet run's does ([`vendor_gem_previewing`]).
 ///
+/// A lock already wired to this patch's copy is judged by the list
+/// alone: where it names another build for a locked platform than the
+/// tree the ledger records (a patched build published since, upstream's
+/// gem where the patched build was withdrawn), and serves each patched
+/// build it names, the wet run vendors the copy again with those
+/// ([`listing_moved`]).
+///
 /// `None` for a gem this does not judge, so the caller's own verdict
 /// stands: one the lock does not name as platform gems, one whose lock is
-/// already wired to this patch's copy (only the copy tells what a run
-/// does with it), one a hub of a Bazel workspace takes, and a lock the
-/// edit fails on.
+/// already wired to this patch's copy and holds what the list names (only
+/// the copy tells what a run does with it), one a hub of a Bazel
+/// workspace takes, and a lock the edit fails on.
 pub async fn preview_locked_builds(
     project_root: &Path,
     purl: &str,
@@ -3144,11 +3165,32 @@ pub async fn preview_locked_builds(
         Ok(prelude) => prelude,
         Err(outcome) => return refusal(outcome),
     };
-    if prelude.platforms.is_empty()
-        || prelude.lock_wired
-        || bazel::takes(&prelude, project_root, uuid).await
-    {
+    if prelude.platforms.is_empty() || bazel::takes(&prelude, project_root, uuid).await {
         return None;
+    }
+    let builds_of = |sources: Vec<BuildSource>| {
+        let build = |source: BuildSource| GemBuildEntry {
+            platform: source.platform,
+            uuid: source.uuid,
+            gem_integrity: String::new(),
+            gemspec_integrity: String::new(),
+            files: BTreeMap::new(),
+        };
+        LockedBuildsPreview::Vendor(sources.into_iter().map(build).collect())
+    };
+    if prelude.lock_wired {
+        let label = format!("{}@{}", prelude.name, prelude.version);
+        let trees = PlatformTrees {
+            gem: &label,
+            from: BuildsFrom::Locked(&prelude.platforms),
+            standing: Standing::Wired,
+            held: Vec::new(),
+        };
+        let (name, copy_rel) = (prelude.name.as_str(), prelude.copy_rel.as_str());
+        let sources = moved_sources(project_root, service, uuid, name, copy_rel, &trees).await?;
+        let cfg = service.filter(|cfg| cfg.service_enabled())?;
+        let served = served_builds(cfg, name, &trees, &sources).await;
+        return served.is_ok().then(|| builds_of(sources));
     }
     let standing = match hosted {
         true => Standing::Hosted,
@@ -3185,18 +3227,7 @@ pub async fn preview_locked_builds(
     if let Err(outcome) = served_builds(cfg, &prelude.name, &trees, &sources).await {
         return refusal(*outcome);
     }
-    Some(LockedBuildsPreview::Vendor(
-        sources
-            .into_iter()
-            .map(|source| GemBuildEntry {
-                platform: source.platform,
-                uuid: source.uuid,
-                gem_integrity: String::new(),
-                gemspec_integrity: String::new(),
-                files: BTreeMap::new(),
-            })
-            .collect(),
-    ))
+    Some(builds_of(sources))
 }
 
 /// Acquire a verified service copy without replacing the prior copy on

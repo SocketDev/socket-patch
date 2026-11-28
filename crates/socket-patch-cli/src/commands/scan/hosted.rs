@@ -3945,8 +3945,10 @@ fn format_gem_manifest_edits(
 /// (`would also be patched for`) of the builds a wet run would put in
 /// place, and `upstream gem would be back for` of those it would put back.
 /// `reports` are the run's pins per locked build (`engine::pin_reports`),
-/// `skipped` its skips.
-fn format_gem_build_lines(
+/// `skipped` its skips. Vendored mode says the same of a gem it vendors
+/// as platform gems, with a tree in place of a locked build
+/// (`crate::commands::vendor::format_vendored_gem_build_lines`).
+pub(crate) fn format_gem_build_lines(
     reports: &[socket_patch_core::hosted::engine::PinReport],
     skipped: &[socket_patch_core::hosted::engine::SkippedPatch],
     dry_run: bool,

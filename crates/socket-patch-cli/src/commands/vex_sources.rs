@@ -518,7 +518,11 @@ fn gate_unattested(
 /// with the vulnerabilities of the gem patch's record: the fix is the same
 /// in every one of them. Read from the plan alone, with no request: the
 /// ledger is what says which patch built which tree. An entry that names
-/// no patch for its trees is attested as the gem itself.
+/// no patch for its trees is attested as the gem itself. A tree the
+/// ledger records as upstream's own gem (a locked platform that had no
+/// patched build when the gem was vendored) is stated `affected`, like a
+/// hosted build on upstream's gem, with what changes that
+/// ([`upstream_tree_action`]).
 ///
 /// A gem a lock takes from its patch registry as platform builds is one
 /// hosted pin, judged as one. The registry serves a patched build for some
@@ -559,6 +563,21 @@ pub(crate) struct GemBuildInfo {
     /// A hosted build of which nothing shows what the lock installs: why,
     /// as its event says it ([`GemBuildUnshown::reason`]).
     pub unshown: Option<String>,
+}
+
+/// The action statement of a tree of upstream's own gem in a copy
+/// vendored as platform gems
+/// ([`socket_patch_core::vendor::GemBuildEntry::is_upstream`]): why an
+/// install on `platform` is without the gem's patch `gem_fix`, and what
+/// changes that. The ledger says what was vendored, not what the patch
+/// registry lists today.
+fn upstream_tree_action(platform: &str, gem_fix: &str) -> String {
+    format!(
+        "The vendored copy holds upstream's own gem for {platform}: the patch registry had no \
+         patched build of this gem for it when the copy was vendored, so an install on that \
+         platform is without Socket patch {gem_fix}. Run `socket-patch scan --mode vendored` \
+         again later: the copy takes the patched build once it is published."
+    )
 }
 
 /// The action statement of a hosted gem build on upstream's gem
@@ -618,32 +637,42 @@ impl GemBuildView {
         let mut builds = BTreeMap::new();
         for (key, entry, record) in vendored {
             view.patches.remove(key);
-            let purls: Vec<String> = entry
-                .gem_builds
-                .iter()
-                .map(|built| {
-                    let purl = built.purl(&entry.base_purl);
-                    // A purl the view already attests keeps its own record.
-                    view.patches
-                        .entry(purl.clone())
-                        .or_insert_with(|| PatchRecord {
+            let mut patched = Vec::new();
+            for built in &entry.gem_builds {
+                let purl = built.purl(&entry.base_purl);
+                let upstream = built.is_upstream();
+                // A purl the view already attests keeps its own record.
+                view.patches
+                    .entry(purl.clone())
+                    .or_insert_with(|| match upstream {
+                        // A tree of upstream's own gem, named for the
+                        // document alone: what it is affected by, as the
+                        // record of the gem's patch states it. No copy is
+                        // checked against this record.
+                        true => record.clone(),
+                        false => PatchRecord {
                             uuid: built.uuid.clone(),
                             files: entry.gem_tree_files(&built.platform, &record.files),
                             ..record.clone()
-                        });
-                    builds.insert(
-                        purl.clone(),
-                        GemBuildInfo {
-                            gem_fix: entry.uuid.clone(),
-                            platform: Some(built.platform.clone()),
-                            kept_upstream: false,
-                            unshown: None,
                         },
-                    );
-                    purl
-                })
-                .collect();
-            platform_gems.insert(key.clone(), purls);
+                    });
+                builds.insert(
+                    purl.clone(),
+                    GemBuildInfo {
+                        gem_fix: entry.uuid.clone(),
+                        platform: Some(built.platform.clone()),
+                        kept_upstream: upstream,
+                        unshown: None,
+                    },
+                );
+                match upstream {
+                    true => {
+                        not_patched.push((purl, upstream_tree_action(&built.platform, &entry.uuid)))
+                    }
+                    false => patched.push(purl),
+                }
+            }
+            platform_gems.insert(key.clone(), patched);
         }
         for (key, gem, record) in hosted {
             view.patches.remove(key);
@@ -2463,6 +2492,67 @@ mod tests {
                 (linux.to_string(), "why".to_string())
             ]
         );
+    }
+
+    /// A tree of upstream's own gem in a vendored copy is never among the
+    /// gem's patched builds. The document names it, under the gem's patch
+    /// and with its vulnerabilities, as a build to state `affected`, with
+    /// what changes that; the patched tree is attested as before.
+    #[test]
+    fn a_vendored_tree_of_upstreams_gem_is_stated_affected() {
+        const DARWIN: &str = "11111111-1111-4111-8111-111111111111";
+        let key = "pkg:gem/nokogiri@1.18.10?platform=ruby";
+        let darwin = "pkg:gem/nokogiri@1.18.10?platform=arm64-darwin";
+        let linux = "pkg:gem/nokogiri@1.18.10?platform=x86_64-linux-gnu";
+        let plan = vendored_gem_plan(key, |entry| {
+            entry.gem_builds = vec![
+                gem_build("arm64-darwin", DARWIN),
+                gem_build("x86_64-linux-gnu", ""),
+            ];
+        });
+        let builds = GemBuildView::of(&plan).expect("a gem vendored as platform gems");
+        let view = builds.view();
+        assert_eq!(view.patches[darwin].uuid, DARWIN);
+        assert_eq!(
+            view.patches[linux],
+            record(U1),
+            "named under the gem's patch"
+        );
+        assert!(!view.patches.contains_key(key));
+
+        let mut vendored = vec![key.to_string()];
+        builds.expand(&mut vendored);
+        assert_eq!(vendored, [darwin], "only the patched tree is attested");
+        assert_eq!(
+            builds.not_patched(),
+            [(
+                linux.to_string(),
+                format!(
+                    "The vendored copy holds upstream's own gem for x86_64-linux-gnu: the patch \
+                     registry had no patched build of this gem for it when the copy was \
+                     vendored, so an install on that platform is without Socket patch {U1}. Run \
+                     `socket-patch scan --mode vendored` again later: the copy takes the patched \
+                     build once it is published."
+                )
+            )]
+        );
+        let info = &builds.builds()[linux];
+        assert!(info.kept_upstream && info.unshown.is_none());
+        assert_eq!(info.gem_fix, U1);
+        assert!(!builds.builds()[darwin].kept_upstream);
+
+        // A copy that holds upstream's gems alone attests no build.
+        let none = vendored_gem_plan(key, |entry| {
+            entry.gem_builds = vec![
+                gem_build("arm64-darwin", ""),
+                gem_build("x86_64-linux-gnu", ""),
+            ];
+        });
+        let builds = GemBuildView::of(&none).expect("a gem vendored as platform gems");
+        let mut vendored = vec![key.to_string()];
+        builds.expand(&mut vendored);
+        assert!(vendored.is_empty());
+        assert_eq!(builds.not_patched().len(), 2);
     }
 
     /// The gem itself stays the attested package where the ledger does not
