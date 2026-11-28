@@ -803,6 +803,16 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
     let honest = std::fs::read_to_string(&state_path).unwrap();
     std::fs::write(&state_path, honest.replace(LINUX_UUID, DARWIN_UUID)).unwrap();
     std::fs::write(tree(root, LINUX).join(SO), b"another binary").unwrap();
+    // A dry run says what the wet run does. Both trees are patched in
+    // the ledger and in the list, under another patch for one of them: the
+    // copy is not in step, it would be vendored again.
+    let dry = with(VENDOR_IT, &["--dry-run"]);
+    let (code, stdout, stderr) = run(root, &dry, &server.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("Would vendor 1 package.") && !stdout.contains("already vendored"),
+        "{stdout}\n{stderr}"
+    );
     let fetched = downloads(&server).await.len();
     let repair = ["repair", "--download-only", "--json"];
     let (code, env, stderr) = run_json(root, &repair, &server.uri());
@@ -1433,97 +1443,108 @@ async fn an_intact_copy_stays_in_force_when_its_list_cannot_be_followed() {
 }
 
 /// A run that could not vendor an intact copy again says that the copy
-/// stays in force only when it still stands. Two failures happen after
-/// the copy was changed, and each is a failure the user sees (exit 1, the
-/// error, no word of a copy in force):
-///
-/// * the new trees are in place and the git metadata of the uuid dir
-///   cannot be written: the disk holds the new builds, the ledger the old;
-/// * the stage cannot be moved into place and the copy that was moved
-///   aside cannot be moved back: the lock names a path that holds nothing
-///   (the old copy is kept beside it).
-///
+/// stays in force only when it still stands. One failure happens after
+/// the copy was changed, and is a failure the user sees (exit 1, the
+/// error, no word of a copy in force): the stage cannot be moved into
+/// place and the copy that was moved aside cannot be moved back, so the
+/// lock names a path that holds nothing (the old copy is kept beside it).
 /// The next run vendors the copy again from the list, as for any damaged
 /// copy.
 #[tokio::test]
 async fn a_copy_changed_by_a_failed_rebuild_is_not_said_to_stay_in_force() {
     let copy = format!(".socket/vendor/gem/{UUID}/{NAME}-{VERSION}");
-    let cases = [
-        (
-            "vendor_gem_uuid_metadata~fail",
-            "cannot write the git metadata",
-        ),
-        (
-            "vendor_swap_stage~fail,vendor_swap_restore~fail",
-            "failpoint `vendor_swap_stage` injected an error",
-        ),
-    ];
-    for (failing, says) in cases {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        write_project(root);
-        let first = service(&[LINUX], &[DARWIN]).await;
-        let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
-        assert_eq!(code, 0, "{env:#}\n{stderr}");
-        let ledger = std::fs::read(root.join(".socket/vendor/state.json")).unwrap();
+    let failing = "vendor_swap_stage~fail,vendor_swap_restore~fail";
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_project(root);
+    let first = service(&[LINUX], &[DARWIN]).await;
+    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    let ledger = std::fs::read(root.join(".socket/vendor/state.json")).unwrap();
 
-        // The darwin build is published: the list moved.
-        let server = service(&[DARWIN, LINUX], &[]).await;
-        let (code, stdout, stderr) = run_failing(root, VENDOR_IT, &server.uri(), failing);
-        assert_eq!(code, 1, "{failing}:\n{stdout}\n{stderr}");
-        assert!(
-            stderr.contains("Error:") && stderr.contains(says),
-            "{failing}:\n{stderr}"
-        );
-        let said = format!("{stdout}\n{stderr}");
-        assert!(
-            !said.contains("stays in force") && !said.contains("already vendored"),
-            "{failing}: the copy is not in force as it was:\n{said}"
-        );
-        assert!(stdout.contains("1 failed"), "{failing}:\n{stdout}");
+    // The darwin build is published: the list moved.
+    let server = service(&[DARWIN, LINUX], &[]).await;
+    let (code, stdout, stderr) = run_failing(root, VENDOR_IT, &server.uri(), failing);
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("Error:")
+            && stderr.contains("failpoint `vendor_swap_stage` injected an error"),
+        "{stderr}"
+    );
+    let said = format!("{stdout}\n{stderr}");
+    assert!(
+        !said.contains("stays in force") && !said.contains("already vendored"),
+        "the copy is not in force as it was:\n{said}"
+    );
+    assert!(stdout.contains("1 failed"), "{stdout}");
+    assert_eq!(
+        std::fs::read(root.join(".socket/vendor/state.json")).unwrap(),
+        ledger,
+        "the ledger is as it was"
+    );
+    // The path the lock names holds nothing; the old copy is beside it.
+    assert!(!root.join(&copy).exists());
+    assert!(root.join(format!("{copy}.socket-old")).exists());
+    let check = ["vendor", "--check", "--json"];
+    let (code, env, stderr) = run_json(root, &check, &server.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+
+    // The next run: vendored again from the list.
+    let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    assert_eq!(env["summary"]["failed"], 0, "{env:#}");
+    for platform in [DARWIN, LINUX] {
         assert_eq!(
-            std::fs::read(root.join(".socket/vendor/state.json")).unwrap(),
-            ledger,
-            "{failing}: the ledger is as it was"
+            std::fs::read(tree(root, platform).join(LIB)).unwrap(),
+            stamped(build_uuid(platform)),
+            "{platform}"
         );
-        match failing.starts_with("vendor_swap") {
-            // The path the lock names holds nothing; the old copy is beside it.
-            true => {
-                assert!(!root.join(&copy).exists(), "{failing}");
-                assert!(
-                    root.join(format!("{copy}.socket-old")).exists(),
-                    "{failing}"
-                );
-            }
-            // The new trees are in place.
-            false => assert_eq!(
-                std::fs::read(tree(root, DARWIN).join(LIB)).unwrap(),
-                stamped(DARWIN_UUID),
-                "{failing}"
-            ),
-        }
-        let check = ["vendor", "--check", "--json"];
-        let (code, env, stderr) = run_json(root, &check, &server.uri());
-        assert_eq!(code, 1, "{failing}: {env:#}\n{stderr}");
-
-        // The next run: vendored again from the list.
-        let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
-        assert_eq!(code, 0, "{failing}: {env:#}\n{stderr}");
-        assert_eq!(env["summary"]["failed"], 0, "{failing}: {env:#}");
-        for platform in [DARWIN, LINUX] {
-            assert_eq!(
-                std::fs::read(tree(root, platform).join(LIB)).unwrap(),
-                stamped(build_uuid(platform)),
-                "{failing}: {platform}"
-            );
-        }
-        assert!(
-            !root.join(format!("{copy}.socket-old")).exists(),
-            "{failing}"
-        );
-        let (code, env, stderr) = run_json(root, &check, &server.uri());
-        assert_eq!(code, 0, "{failing}: {env:#}\n{stderr}");
     }
+    assert!(!root.join(format!("{copy}.socket-old")).exists());
+    let (code, env, stderr) = run_json(root, &check, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+}
+
+/// The git metadata of the uuid directory is written before the new trees
+/// are moved in. When it cannot be written (a directory stands where the
+/// file belongs), the copy the lock is wired to is as it was: it stays in
+/// force, the run exits 0 and says why it was not brought in step.
+#[tokio::test]
+async fn metadata_that_cannot_be_written_leaves_the_copy_in_force() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_project(root);
+    let first = service(&[LINUX], &[DARWIN]).await;
+    let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
+    let gitattributes = root.join(format!(".socket/vendor/gem/{UUID}/.gitattributes"));
+    std::fs::remove_file(&gitattributes).unwrap();
+    std::fs::create_dir(&gitattributes).unwrap();
+    std::fs::write(gitattributes.join("in the way"), b"").unwrap();
+    let before = snapshot(root);
+
+    // The darwin build is published: the list moved.
+    let server = service(&[DARWIN, LINUX], &[]).await;
+    let (code, stdout, stderr) = run(root, VENDOR_IT, &server.uri());
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("1 package is already vendored; nothing to do."),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "Note: {NAME}@{VERSION} could not be brought in step with the builds the patch \
+             registry lists ("
+        )) && stderr.contains("cannot write the git metadata of")
+            && stderr.contains("its vendored copy stays in force as it is."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Error:"), "{stderr}");
+    assert_eq!(snapshot(root), before, "nothing was moved in");
+    assert_eq!(
+        std::fs::read(tree(root, DARWIN).join(LIB)).unwrap(),
+        PRISTINE
+    );
 }
 
 /// No locked platform has a patched build: the gem is not vendored, the

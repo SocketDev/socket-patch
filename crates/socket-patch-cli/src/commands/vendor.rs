@@ -3669,32 +3669,14 @@ impl<'a> CandidateGates<'a> {
     }
 }
 
-/// The plan position of a gem the run finds already vendored as platform
-/// gems for the patch `uuid`: its backend reads the list of the gem's fix
-/// on every run, to follow a build that was published or withdrawn, and
-/// downloads nothing while the list names what the copy holds. So its
-/// package reference shares the plan's one reference request and nothing
-/// of it is fetched ahead. `None` for every other package. The one rule
-/// for which packages these are, for the vendor loop (a wet and a dry run)
-/// and for the dry-run preview of a scan.
-pub(crate) fn list_follower(
-    ledger: &VendorState,
-    platform_gems: &HashSet<String>,
-    purl: &str,
-    uuid: &str,
-) -> Option<socket_patch_core::api::client::PlannedDownload> {
-    let entry = lookup_entry(&ledger.entries, purl)?;
-    (platform_gems.contains(purl) && vendor::gem::follows_list(entry, uuid))
-        .then(|| socket_patch_core::api::client::PlannedDownload::reference(uuid.to_string()))
-}
-
 /// The service downloads the vendor loop will ask for, in loop order: each
 /// candidate [`CandidateGates::judge`] sends to its backend, less the ones
 /// the loop answers without the service (a hosted takeover, an npm
 /// artifact the ledger anchors, an in-sync re-run) and the ones the
-/// backend's own preflight refuses. An in-sync gem that follows the list
-/// of its fix is a position of its own, whose reference alone is read
-/// ([`list_follower`]).
+/// backend's own preflight refuses. An in-sync package whose backend still
+/// reads its package reference (a gem that follows the list of its fix) is
+/// a position of its own, whose reference alone is read
+/// ([`vendor::in_step_reference`]).
 // The tests name the plan of a wet run through this shim.
 #[cfg(test)]
 async fn plan_service_downloads(
@@ -3711,9 +3693,11 @@ async fn plan_service_downloads(
 }
 
 /// The plan of a run: [`plan_service_downloads`]'s, or with
-/// `followers_only` (a dry run, which downloads nothing ahead) only its
-/// positions whose reference alone is read. No backend's preflight is run
-/// for anything else then.
+/// `references_only` (a run that fetches nothing ahead: a dry run, or one
+/// whose API in-flight cap is one) only the in-step positions whose
+/// reference alone is read. Then no candidate is judged and no backend's
+/// preflight is run for anything else, and a ledger with no such entry
+/// costs nothing.
 async fn plan_run_downloads(
     gates: &CandidateGates<'_>,
     ledger: &VendorState,
@@ -3723,16 +3707,28 @@ async fn plan_run_downloads(
         &tokio::sync::OnceCell<Option<u32>>,
         &vendor::pypi::InstalledSiteListings,
     ),
-    followers_only: bool,
+    references_only: bool,
 ) -> Vec<socket_patch_core::api::client::PlannedDownload> {
     use socket_patch_core::api::client::PlannedDownload;
     let cwd = gates.cwd;
     let uninstalled = cwd.join(UNINSTALLED_REL);
+    // Whether the ledger's entry for `purl` is one whose backend still
+    // reads a reference for the patch it records.
+    let reads_reference = |purl: &str| {
+        lookup_entry(&ledger.entries, purl)
+            .is_some_and(|entry| vendor::in_step_reference(entry, &entry.uuid).is_some())
+    };
+    if references_only && !ledger.entries.keys().any(|purl| reads_reference(purl)) {
+        return Vec::new();
+    }
     // Each loop candidate that reaches its backend, in loop order: one to
     // preflight, or a position that is already known.
     let mut reaching: Vec<(&str, &PatchRecord, &Path, Option<PlannedDownload>)> = Vec::new();
     for group in candidate_groups(all_packages, variant_groups) {
         for candidate in &group.candidates {
+            if references_only && !reads_reference(candidate) {
+                continue;
+            }
             let CandidateVerdict::Vendor {
                 purl: candidate,
                 record,
@@ -3764,14 +3760,16 @@ async fn plan_run_downloads(
             // committed artifact, which the loop's own call repeats. Left
             // out of the plan: should the artifact need rebuilding after all,
             // the loop fetches it live.
-            if lookup_entry(&ledger.entries, candidate).is_some_and(|e| e.uuid == record.uuid) {
-                let follower = list_follower(ledger, gates.platform_gems, candidate, &record.uuid);
-                if follower.is_some() {
-                    reaching.push((candidate, record, source_path, follower));
+            let in_step =
+                lookup_entry(&ledger.entries, candidate).filter(|e| e.uuid == record.uuid);
+            if let Some(entry) = in_step {
+                let reference = vendor::in_step_reference(entry, &record.uuid);
+                if reference.is_some() {
+                    reaching.push((candidate, record, source_path, reference));
                 }
                 continue;
             }
-            if !followers_only {
+            if !references_only {
                 reaching.push((candidate, record, source_path, None));
             }
         }
@@ -4174,18 +4172,20 @@ pub(crate) async fn vendor_records_reusing(
     // build and counts against quota, so a package the loop refuses is
     // never granted on its behalf. The plan stays advisory — every outcome
     // is still decided at the loop's own call (see `VendorPrefetch`).
-    // A dry run downloads nothing ahead; its plan holds only the gems
-    // whose backend reads the list of their fix on every run
-    // ([`list_follower`]), so that those lists are one request for it too.
-    let service_prefetch = match service.filter(|cfg| cfg.wants_prefetch()) {
+    // A dry run fetches nothing ahead, nor does a run whose API in-flight
+    // cap is one. Its plan still holds the in-step packages whose backend
+    // reads a reference on every run, so that those are one request for it
+    // too: that does not depend on what gates the downloads.
+    let service_prefetch = match service.filter(|cfg| cfg.service_enabled()) {
         Some(cfg) => {
+            let references_only = common.dry_run || !cfg.wants_prefetch();
             let planned = plan_run_downloads(
                 &gates,
                 &state,
                 &all_packages,
                 &variant_groups,
                 (&pipenv_version, &installed_sites),
-                common.dry_run,
+                references_only,
             )
             .await;
             cfg.prefetch_archives(planned)
@@ -4591,14 +4591,12 @@ pub(crate) async fn vendor_records_reusing(
                         continue;
                     }
                 } else if redownload {
+                    use vendor::redownload::RestoreError;
                     let restored = match service {
                         Some(service) => {
-                            vendor::redownload::restore(&common.cwd, entry, record, service)
-                                .await
-                                .map_err(|reason| (reason.list_moved, reason.detail))
+                            vendor::redownload::restore(&common.cwd, entry, record, service).await
                         }
-                        None => Err((
-                            false,
+                        None => Err(RestoreError::Failed(
                             "vendoring requires a prebuilt artifact from the patch service"
                                 .to_string(),
                         )),
@@ -4610,8 +4608,8 @@ pub(crate) async fn vendor_records_reusing(
                             }
                             env.record(PatchEvent::new(PatchAction::Rebuilt, candidate.clone()).with_details(serde_json::json!({"redownloaded": true, "path": entry.artifact.path})));
                         }
-                        Err((true, _)) => {}
-                        Err((false, detail)) => {
+                        Err(RestoreError::ListMoved(_)) => {}
+                        Err(RestoreError::Failed(detail)) => {
                             has_errors = true;
                             env.record(
                                 PatchEvent::new(PatchAction::Failed, candidate.clone())
@@ -4702,12 +4700,20 @@ pub(crate) async fn vendor_records_reusing(
             );
             // The run puts other trees in place than the ledger records:
             // the list of the gem's fix names another build for a locked
-            // platform (a patched build published since, or upstream's
-            // gem where the patched build was withdrawn).
-            let gem_moved = gem_reports
-                .iter()
-                .any(|report| report.newly_patched || report.withdrawn)
-                && gem_recorded.is_some();
+            // platform (a patched build published since, upstream's gem
+            // where the patched build was withdrawn, or the build of
+            // another patch).
+            let gem_moved = gem_wrote
+                && gem_recorded.as_deref().is_some_and(|recorded| {
+                    let held = |built: &vendor::GemBuildEntry| {
+                        let same = |was: &&vendor::GemBuildEntry| {
+                            was.platform == built.platform
+                                && was.uuid.eq_ignore_ascii_case(&built.uuid)
+                        };
+                        recorded.iter().any(|was| same(&was))
+                    };
+                    gem_builds.len() != recorded.len() || !gem_builds.iter().all(held)
+                });
             match outcome {
                 None => {
                     env.record(
@@ -6548,6 +6554,22 @@ mod plan_gate_tests {
             ),
         )
         .await;
+        // A run that fetches nothing ahead plans only the in-step packages
+        // whose backend still reads a reference: with none in the ledger,
+        // nothing is planned (and no candidate is judged for it).
+        let references = plan_run_downloads(
+            &gates(root, &records, &HashSet::new()),
+            &VendorState::default(),
+            &all_packages,
+            &HashMap::new(),
+            (
+                &tokio::sync::OnceCell::new(),
+                &vendor::pypi::InstalledSiteListings::default(),
+            ),
+            true,
+        )
+        .await;
+        assert!(references.is_empty(), "{references:?}");
         let uuids: Vec<&str> = planned.iter().map(|d| d.uuid.as_str()).collect();
         assert_eq!(
             uuids,

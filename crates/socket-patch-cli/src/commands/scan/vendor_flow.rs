@@ -308,10 +308,10 @@ impl VendorPreview {
         let followers: Vec<_> = self
             .rows
             .iter()
-            .filter(|row| in_sync(row))
+            .filter(|row| in_sync(row) && platform_gems.contains(&row.purl))
             .filter_map(|row| {
-                let (purl, uuid) = (row.purl.as_str(), row.uuid.as_str());
-                crate::commands::vendor::list_follower(&state, &platform_gems, purl, uuid)
+                let entry = lookup_entry(&state.entries, &row.purl)?;
+                socket_patch_core::vendor::in_step_reference(entry, &row.uuid)
             })
             .collect();
         let _plan = service.prefetch_archives(followers);
