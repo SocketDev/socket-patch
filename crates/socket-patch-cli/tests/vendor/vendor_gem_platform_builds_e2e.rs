@@ -766,8 +766,8 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
     //    run rebuilds the copy. The gem patch's reference says which patch
     //    each platform's gem is (the ledger must name the same ones), then
     //    those patches are asked for in one request. The run then finds
-    //    the restored copy in step with the gem patch's list: the same
-    //    answer, read once.
+    //    the restored copy in step with the gem patch's list, which it
+    //    asks for where it needs it: once more.
     std::fs::write(tree(root, LINUX).join(SO), b"another binary").unwrap();
     let (code, env, stderr) = run_json(root, &["vendor", "--check", "--json"], &server.uri());
     assert_eq!(code, 1, "{env:#}\n{stderr}");
@@ -783,6 +783,7 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
         [
             vec![UUID.to_string()],
             vec![DARWIN_UUID.to_string(), LINUX_UUID.to_string()],
+            vec![UUID.to_string()],
         ]
     );
     assert_eq!(
@@ -1276,11 +1277,23 @@ async fn a_damaged_copy_is_vendored_from_the_list_once_the_list_moved() {
         assert_eq!(code, 1, "{damaged}: {env:#}\n{stderr}");
 
         // A dry run says what the wet run does: it would vendor the copy
-        // from the list, not download it again as it was.
+        // from the list, not download it again as it was. The refused
+        // restore hands the list it read to the backend, so either run
+        // asks for the fix's list once, and then for the patches it names.
+        let one_list = [
+            vec![UUID.to_string()],
+            vec![DARWIN_UUID.to_string(), LINUX_UUID.to_string()],
+        ];
         let before = snapshot(root);
+        let asked = reference_requests(&server).await.len();
         let dry = with(VENDOR, &["--dry-run"]);
         let (code, env, stderr) = run_json(root, &dry, &server.uri());
         assert_eq!(code, 0, "{damaged}: {env:#}\n{stderr}");
+        assert_eq!(
+            reference_requests(&server).await[asked..],
+            one_list,
+            "{damaged}: the dry run"
+        );
         assert_per_platform_gem(&env, "verified", "");
         assert_eq!(env["summary"]["verified"], 2, "{damaged}: {env:#}");
         assert!(
@@ -1301,8 +1314,14 @@ async fn a_damaged_copy_is_vendored_from_the_list_once_the_list_moved() {
             "{damaged}: a dry run writes nothing"
         );
 
+        let asked = reference_requests(&server).await.len();
         let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
         assert_eq!(code, 0, "{damaged}: {env:#}\n{stderr}");
+        assert_eq!(
+            reference_requests(&server).await[asked..],
+            one_list,
+            "{damaged}: the wet run"
+        );
         assert_eq!(env["status"], "success", "{damaged}: {env:#}");
         assert_eq!(env["summary"]["failed"], 0, "{damaged}: {env:#}");
         assert_eq!(env["summary"]["applied"], 2, "{damaged}: {env:#}");
@@ -1509,12 +1528,15 @@ async fn a_copy_changed_by_a_failed_rebuild_is_not_said_to_stay_in_force() {
     assert_eq!(code, 0, "{env:#}\n{stderr}");
 }
 
-/// The git metadata of the uuid directory is written before the new trees
-/// are moved in. When it cannot be written (a directory stands where the
-/// file belongs), the copy the lock is wired to is as it was: it stays in
-/// force, the run exits 0 and says why it was not brought in step.
+/// The git metadata of the uuid directory is not part of the copy: it is
+/// written once the new trees are in place, and a write that fails (a
+/// directory stands where the file belongs) is a warning, never a
+/// failure. The run exits 0 with the trees the list names in place and
+/// the ledger recording them, says the warning every backend gives for
+/// ignore rules it could not vouch for, and says nothing of a copy that
+/// stays as it was.
 #[tokio::test]
-async fn metadata_that_cannot_be_written_leaves_the_copy_in_force() {
+async fn metadata_that_cannot_be_written_is_a_warning_and_the_copy_is_vendored() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     write_project(root);
@@ -1525,30 +1547,47 @@ async fn metadata_that_cannot_be_written_leaves_the_copy_in_force() {
     std::fs::remove_file(&gitattributes).unwrap();
     std::fs::create_dir(&gitattributes).unwrap();
     std::fs::write(gitattributes.join("in the way"), b"").unwrap();
-    let before = snapshot(root);
 
     // The darwin build is published: the list moved.
     let server = service(&[DARWIN, LINUX], &[]).await;
     let (code, stdout, stderr) = run(root, VENDOR_IT, &server.uri());
     assert_eq!(code, 0, "{stdout}\n{stderr}");
     assert!(
-        stdout.contains("1 package is already vendored; nothing to do."),
+        stdout.contains("Vendored 1 package.")
+            && stdout.contains(&format!(
+                "{NAME} {VERSION}: now also patched for {DARWIN}; already patched for {LINUX}"
+            )),
         "{stdout}"
     );
     assert!(
-        stderr.contains(&format!(
-            "Note: {NAME}@{VERSION} could not be brought in step with the builds the patch \
-             registry lists ("
-        )) && stderr.contains("cannot write the git metadata of")
-            && stderr.contains("its vendored copy stays in force as it is."),
+        stderr
+            .contains("Warning: could not check whether git would commit the vendored artifact at")
+            && stderr.contains("cannot write the vendored dir's git metadata"),
         "{stderr}"
     );
-    assert!(!stderr.contains("Error:"), "{stderr}");
-    assert_eq!(snapshot(root), before, "nothing was moved in");
-    assert_eq!(
-        std::fs::read(tree(root, DARWIN).join(LIB)).unwrap(),
-        PRISTINE
+    let said = format!("{stdout}\n{stderr}");
+    assert!(
+        !said.contains("Error:") && !said.contains("stays in force") && !said.contains("failed"),
+        "{said}"
     );
+    for platform in [DARWIN, LINUX] {
+        assert_eq!(
+            std::fs::read(tree(root, platform).join(LIB)).unwrap(),
+            stamped(build_uuid(platform)),
+            "{platform}"
+        );
+    }
+    let recorded = &ledger(root)["entries"][PURL]["gemBuilds"];
+    let patches: Vec<&str> = recorded
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|built| built["uuid"].as_str())
+        .collect();
+    assert_eq!(patches, [DARWIN_UUID, LINUX_UUID], "{recorded:#}");
+    let check = ["vendor", "--check", "--json"];
+    let (code, env, stderr) = run_json(root, &check, &server.uri());
+    assert_eq!(code, 0, "{env:#}\n{stderr}");
 }
 
 /// No locked platform has a patched build: the gem is not vendored, the

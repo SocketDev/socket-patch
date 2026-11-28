@@ -397,27 +397,13 @@ impl VendorServiceConfig {
     /// [`crate::api::client::ApiClient::prefetch_vendor_downloads`]). As
     /// many downloads run at once as the API's in-flight cap allows, and at
     /// most [`ARCHIVE_PREFETCH_BYTES`] of fetched archives wait for the loop.
-    /// A position whose reference alone the loop reads
-    /// ([`crate::api::client::PlannedDownload::reference`]) shares the
-    /// plan's one reference request and downloads nothing.
-    /// Those positions do not depend on what gates the downloads: where
-    /// nothing is fetched ahead ([`Self::wants_prefetch`] is false, or
-    /// fewer than two downloads are planned, with nothing to overlap) the
-    /// plan holds them alone, and its task, which only a download starts,
-    /// never runs. One such position is worth a plan by itself: its
-    /// backend may read the reference more than once (a restore, then the
-    /// rebuild), and the plan answers every read with the one answer.
-    /// `None` — nothing attached — when the service is not enabled or the
-    /// plan would hold nothing.
+    /// `None` — nothing attached — when [`Self::wants_prefetch`] is false,
+    /// or when fewer than two downloads are planned (nothing to overlap).
     pub fn prefetch_archives(
         &self,
-        mut downloads: Vec<crate::api::client::PlannedDownload>,
+        downloads: Vec<crate::api::client::PlannedDownload>,
     ) -> Option<crate::api::client::VendorPrefetchGuard> {
-        let archives = downloads.iter().filter(|d| !d.reference_only).count();
-        if !self.wants_prefetch() || archives < 2 {
-            downloads.retain(|d| d.reference_only);
-        }
-        if !self.service_enabled() || downloads.is_empty() {
+        if !self.wants_prefetch() || downloads.len() < 2 {
             return None;
         }
         let client = self.client.as_ref()?;
@@ -1002,20 +988,6 @@ pub async fn service_preflight(
         }
         _ => None,
     }
-}
-
-/// The plan position of a package the ledger already records at the uuid
-/// of the patch being vendored: a re-run, which every backend answers
-/// without downloading. `None` where it asks the service nothing either.
-/// A gem copy vendored as platform gems reads the list of its fix on
-/// every run, to follow a build that was published or withdrawn
-/// ([`gem::follows_list`]): a position whose reference alone is read.
-pub fn in_step_reference(
-    entry: &VendorEntry,
-    uuid: &str,
-) -> Option<crate::api::client::PlannedDownload> {
-    gem::follows_list(entry, uuid)
-        .then(|| crate::api::client::PlannedDownload::reference(uuid.to_string()))
 }
 
 /// The lock-text refusals among `candidates` (purls with the uuid of the

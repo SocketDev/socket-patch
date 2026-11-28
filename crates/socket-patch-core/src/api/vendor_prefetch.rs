@@ -170,17 +170,7 @@ pub(crate) struct VendorPrefetch {
     state: tokio::sync::Mutex<PrefetchState>,
     /// The plan's package references, resolved in one batch by the first
     /// planned call (see [`Self::reference`]) and taken uuid by uuid.
-    references: tokio::sync::OnceCell<std::sync::Mutex<ReferenceBatch>>,
-}
-
-/// What the plan's one reference batch brought ([`VendorPrefetch::reference`]).
-#[derive(Debug, Default)]
-struct ReferenceBatch {
-    /// The answers, by uuid, less the patches still building.
-    answers: HashMap<String, PackageVendorResult>,
-    /// The request that failed, if one did, with the uuids it named: the
-    /// answer to every reference-only position among them.
-    failed: Option<(Vec<String>, ApiError)>,
+    references: tokio::sync::OnceCell<std::sync::Mutex<HashMap<String, PackageVendorResult>>>,
 }
 
 /// The window of plan positions the task may request: `[at, at + reach)`,
@@ -376,7 +366,6 @@ impl VendorPrefetch {
                     Riders {
                         secondary: d.secondary,
                         stage: d.stage,
-                        reference_only: d.reference_only,
                     },
                 )
             })
@@ -407,14 +396,6 @@ impl VendorPrefetch {
     /// live request. A package still building (`pending_build`) is asked
     /// again at its own turn, as the serial loop did, since it may be
     /// ready by then; every other answer is final and is reused.
-    ///
-    /// A position whose reference alone is read
-    /// ([`PlannedDownload::reference_only`]) differs in two ways, because
-    /// nothing else of it is fetched and its backend may read the
-    /// reference more than once (a restore, then the rebuild): its answer
-    /// is kept, so every read of it sees the same one, and a request of
-    /// the batch that failed is its answer too, so a batch the service
-    /// refuses is not asked again once per such position.
     pub(crate) async fn reference(
         &self,
         client: &ApiClient,
@@ -426,7 +407,6 @@ impl VendorPrefetch {
             return None;
         }
         let at = self.planned.iter().position(|planned| planned == uuid)?;
-        let kept_for_all = self.riders[at].reference_only;
         let mut own = None;
         let cache = self
             .references
@@ -439,7 +419,7 @@ impl VendorPrefetch {
                         order.push(planned.clone());
                     }
                 }
-                let mut batch = ReferenceBatch::default();
+                let mut kept = HashMap::new();
                 for (i, chunk) in order.chunks(MAX_REFERENCE_BATCH).enumerate() {
                     match client
                         .request_vendor_references(chunk, free_only, vendor_url)
@@ -447,11 +427,7 @@ impl VendorPrefetch {
                     {
                         Ok(mut results) => {
                             if i == 0 {
-                                let answer = match kept_for_all {
-                                    true => results.get(uuid).cloned(),
-                                    false => results.remove(uuid),
-                                };
-                                own = Some(answer.ok_or_else(|| {
+                                own = Some(results.remove(uuid).ok_or_else(|| {
                                     (
                                         ApiError::Other(format!(
                                             "package response missing a result for {uuid}"
@@ -460,44 +436,27 @@ impl VendorPrefetch {
                                     )
                                 }));
                             }
-                            batch.answers.extend(
+                            kept.extend(
                                 results
                                     .into_iter()
                                     .filter(|(_, r)| r.status != "pending_build"),
                             );
                         }
-                        // The chunk's uuids make their live requests, but
-                        // for the positions whose reference alone is read.
-                        Err((e, retryable)) => {
-                            batch.failed = Some((chunk.to_vec(), e.clone()));
-                            if i == 0 {
-                                own = Some(Err((e, retryable)));
-                            }
+                        Err(e) if i == 0 => {
+                            own = Some(Err(e));
                             break;
                         }
+                        // The chunk's uuids make their live requests.
+                        Err(_) => break,
                     }
                 }
-                std::sync::Mutex::new(batch)
+                std::sync::Mutex::new(kept)
             })
             .await;
         if own.is_some() {
             return own;
         }
-        let mut batch = cache.lock().ok()?;
-        if !kept_for_all {
-            return batch.answers.remove(uuid).map(Ok);
-        }
-        if let Some(answer) = batch.answers.get(uuid) {
-            return Some(Ok(answer.clone()));
-        }
-        // The request that named this position failed: that is its answer.
-        // It was one request, counted once, so it is no further
-        // availability failure.
-        let (asked, failure) = batch.failed.as_ref()?;
-        asked
-            .iter()
-            .any(|asked| asked == uuid)
-            .then(|| Err((failure.clone(), false)))
+        cache.lock().ok()?.remove(uuid).map(Ok)
     }
 
     /// The prefetched outcome of the loop's call for `uuid`, or `None` to
@@ -519,13 +478,10 @@ impl VendorPrefetch {
         }
         let mut state = self.state.lock().await;
         let from = state.next;
-        // A position whose reference alone is read is never fetched, so
-        // there is no outcome of it to take.
         let position = from
             + self.planned[from..]
                 .iter()
-                .zip(&self.riders[from..])
-                .position(|(planned, riders)| planned == uuid && !riders.reference_only)?;
+                .position(|planned| planned == uuid)?;
         // Pass over every position before this one: the task must not
         // request them, anything they already answered is dropped
         // (unreleased, with its debug lines), and the loop's arrival here
@@ -603,9 +559,7 @@ impl VendorPrefetch {
                     .map(
                         move |(offset, (uuid, riders)): (usize, (String, Riders))| async move {
                             let index = from + offset;
-                            // Its reference is the plan's batch's to
-                            // answer; nothing of it is downloaded.
-                            if riders.reference_only || !look.admits(index).await {
+                            if !look.admits(index).await {
                                 return None;
                             }
                             let mut held = hold_back_debug(client.fetch_vendor_package_once(
@@ -675,10 +629,6 @@ fn archive_bytes(fetched: &Fetched) -> usize {
 struct Riders {
     secondary: Option<String>,
     stage: Option<PrestageRecipe>,
-    /// The loop reads this position's reference and never its archive
-    /// ([`PlannedDownload::reference_only`]): the task fetches nothing
-    /// for it.
-    reference_only: bool,
 }
 
 /// Do what rides a planned download — exactly when the loop's backend
@@ -692,9 +642,7 @@ struct Riders {
 /// * The stage recipe runs on the bytes (see [`crate::vendor::prestage`]);
 ///   what it produced rides the archive to the backend.
 async fn ride_along(client: &ApiClient, held: &mut Fetched, riders: Riders) {
-    let Riders {
-        secondary, stage, ..
-    } = riders;
+    let Riders { secondary, stage } = riders;
     if secondary.is_none() && stage.is_none() {
         return;
     }
@@ -779,157 +727,6 @@ mod tests {
         Forbidden,
         Pending,
         NotFound,
-    }
-
-    /// A position whose reference alone is read shares the plan's one
-    /// reference request and is never fetched ahead: once the loop takes
-    /// the archive before it and the task runs, nothing of that position
-    /// is downloaded, and its reference is answered from the batch.
-    #[tokio::test]
-    async fn a_reference_only_position_is_batched_and_never_downloaded() {
-        let server = MockServer::start().await;
-        let (archive, listed) = (uuid(1), uuid(2));
-        let sri = |bytes: &[u8]| {
-            let digest = base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes));
-            format!("sha512-{digest}")
-        };
-        let url = |u: &str| format!("{}/serve/{u}.gem", server.uri());
-        let granted = |u: &str| {
-            serde_json::json!({ "status": "granted", "url": url(u), "artifacts": [
-                { "kind": "tarball", "url": url(u), "integrity": { "sha512": sri(b"bytes") } }
-            ] })
-        };
-        Mock::given(method("POST"))
-            .and(path(POST_PATH))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "results": { archive.clone(): granted(&archive), listed.clone(): granted(&listed) }
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"bytes".to_vec()))
-            .mount(&server)
-            .await;
-        let client = client(&server.uri());
-        let _guard = client.prefetch_vendor_downloads(
-            vec![
-                PlannedDownload::archive(archive.clone()),
-                PlannedDownload::reference(listed.clone()),
-            ],
-            false,
-            None,
-            None,
-            4,
-            usize::MAX,
-        );
-        let fetched = client
-            .fetch_vendor_package(&archive, false, None, None)
-            .await;
-        assert!(
-            matches!(fetched, VendorServiceOutcome::Ready(_)),
-            "{fetched:?}"
-        );
-        // The task has had every chance to run ahead of the loop.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let read = client
-            .fetch_vendor_reference(&listed, false, None, None)
-            .await;
-        assert!(matches!(read, VendorServiceOutcome::Ready(_)));
-        let requests = server.received_requests().await.unwrap_or_default();
-        let asked = |verb: &str| -> Vec<String> {
-            let of_verb = requests.iter().filter(|r| r.method.as_str() == verb);
-            of_verb.map(|r| r.url.path().to_string()).collect()
-        };
-        assert_eq!(asked("POST"), [POST_PATH], "one reference request for both");
-        assert_eq!(
-            asked("GET"),
-            [format!("/serve/{archive}.gem")],
-            "one download"
-        );
-    }
-
-    /// A position whose reference alone is read keeps the batch's answer:
-    /// every read of it is that answer, with no further request. When the
-    /// batch failed, that failure is the answer of every such position it
-    /// named, so a batch the service refuses is not asked again once per
-    /// position. And no package fetch waits on such a position, of which
-    /// nothing is ever fetched: it makes its own requests.
-    #[tokio::test]
-    async fn a_reference_only_answer_is_kept_and_a_failed_batch_is_its_answer() {
-        let (first, second) = (uuid(1), uuid(2));
-        let plan = |client: &ApiClient| {
-            client.prefetch_vendor_downloads(
-                vec![
-                    PlannedDownload::reference(first.clone()),
-                    PlannedDownload::reference(second.clone()),
-                ],
-                false,
-                None,
-                None,
-                4,
-                usize::MAX,
-            )
-        };
-        let posts = |requests: &[wiremock::Request]| {
-            let posted = requests.iter().filter(|r| r.method.as_str() == "POST");
-            posted.count()
-        };
-
-        let server = MockServer::start().await;
-        let url = format!("{}/serve/a.gem", server.uri());
-        let granted = serde_json::json!({ "status": "granted", "url": url, "artifacts": [
-            { "kind": "tarball", "url": url, "integrity": { "sha512": "sha512-GEM==" } }
-        ] });
-        Mock::given(method("POST"))
-            .and(path(POST_PATH))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "results": { first.clone(): granted.clone(), second.clone(): granted }
-            })))
-            .mount(&server)
-            .await;
-        let client = client(&server.uri());
-        let guard = plan(&client);
-        for uuid in [&first, &first, &second, &second, &first] {
-            let read = client.fetch_vendor_reference(uuid, false, None, None).await;
-            assert!(matches!(read, VendorServiceOutcome::Ready(_)), "{uuid}");
-        }
-        let requests = server.received_requests().await.unwrap_or_default();
-        assert_eq!(posts(&requests), 1, "every read is the batch's answer");
-        // A package fetch of such a position does not wait for the plan.
-        let fetched = tokio::time::timeout(
-            Duration::from_secs(20),
-            client.fetch_vendor_package(&first, false, None, None),
-        )
-        .await
-        .expect("the fetch makes its own requests");
-        assert!(
-            !matches!(fetched, VendorServiceOutcome::Pending),
-            "{fetched:?}"
-        );
-        drop(guard);
-
-        // The service refuses the batch (not an availability failure).
-        let refusing = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path(POST_PATH))
-            .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
-            .mount(&refusing)
-            .await;
-        let client = super::tests::client(&refusing.uri());
-        let _guard = plan(&client);
-        for uuid in [&first, &second, &second] {
-            let read = client.fetch_vendor_reference(uuid, false, None, None).await;
-            assert!(
-                matches!(read, VendorServiceOutcome::Failed(_)),
-                "{uuid}: {read:?}"
-            );
-        }
-        let requests = refusing.received_requests().await.unwrap_or_default();
-        assert_eq!(
-            posts(&requests),
-            1,
-            "the refusal is every position's answer"
-        );
     }
 
     fn uuid(i: usize) -> String {

@@ -2622,12 +2622,6 @@ pub struct PlannedDownload {
     /// backend's stage, or run its afterHash check (see
     /// [`crate::vendor::prestage`]). Built by the backends' plan gates.
     pub stage: Option<crate::vendor::prestage::PrestageRecipe>,
-    /// The loop reads this patch's package reference and downloads nothing
-    /// of it (a gem vendored as platform gems, whose backend reads the
-    /// list of its fix and takes its gems from other patches). The
-    /// position takes part in the plan's one reference request and is
-    /// never fetched ahead.
-    pub reference_only: bool,
 }
 
 impl PlannedDownload {
@@ -2637,16 +2631,6 @@ impl PlannedDownload {
             uuid,
             secondary: None,
             stage: None,
-            reference_only: false,
-        }
-    }
-
-    /// A patch whose package reference alone the loop reads
-    /// ([`Self::reference_only`]).
-    pub fn reference(uuid: String) -> Self {
-        Self {
-            reference_only: true,
-            ..Self::archive(uuid)
         }
     }
 }
@@ -3564,7 +3548,7 @@ fn assemble_batch_from_individual(
 // ── Error type ────────────────────────────────────────────────────────
 
 /// Errors returned by [`ApiClient`] methods.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("{0}")]
     Network(String),

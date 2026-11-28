@@ -318,6 +318,7 @@ async fn takeover_dry_refusal(
         // The pin this previews the takeover of stays when the backend
         // refuses.
         true,
+        None,
         &mut Vec::new(),
     ))
     .await;
@@ -357,11 +358,13 @@ fn restored_text_previewable(
 /// Dispatch one purl to its ecosystem backend. `pkg_path` is the crawler's
 /// installed location (site-packages root for pypi, the package dir
 /// otherwise), when available. Returns `None` for purls with no vendor
-/// backend in this build. Two arguments are the gem backend's alone (see
+/// backend in this build. Three arguments are the gem backend's alone (see
 /// [`vendor::gem::vendor_gem_previewing`]): `hosted` says the lockfile
 /// pins the package hosted and the caller keeps that pin when the backend
 /// does not vendor it (a takeover or an eject), so the backend words its
-/// refusal for a gem that stays hosted; `gem_preview` receives the
+/// refusal for a gem that stays hosted; `gem_list` is the list of the
+/// gem's fix that an exact restore of its copy was refused over, from
+/// which the backend vendors the copy again; `gem_preview` receives the
 /// platform gems a dry run found the wet run would vendor for a gem
 /// locked as platform gems.
 #[allow(clippy::too_many_arguments)]
@@ -378,6 +381,7 @@ pub(crate) async fn dispatch_vendor_one(
     pipenv_version: &tokio::sync::OnceCell<Option<u32>>,
     installed_sites: &vendor::pypi::InstalledSiteListings,
     hosted: bool,
+    gem_list: Option<&vendor::gem::FixList>,
     gem_preview: &mut Vec<vendor::GemBuildEntry>,
 ) -> Option<VendorOutcome> {
     let eco = ecosystem_dir_for_purl(purl)?;
@@ -454,6 +458,7 @@ pub(crate) async fn dispatch_vendor_one(
                 force,
                 service,
                 hosted,
+                gem_list,
                 gem_preview,
             )
             .await
@@ -3673,32 +3678,8 @@ impl<'a> CandidateGates<'a> {
 /// candidate [`CandidateGates::judge`] sends to its backend, less the ones
 /// the loop answers without the service (a hosted takeover, an npm
 /// artifact the ledger anchors, an in-sync re-run) and the ones the
-/// backend's own preflight refuses. An in-sync package whose backend still
-/// reads its package reference (a gem that follows the list of its fix) is
-/// a position of its own, whose reference alone is read
-/// ([`vendor::in_step_reference`]).
-// The tests name the plan of a wet run through this shim.
-#[cfg(test)]
+/// backend's own preflight refuses.
 async fn plan_service_downloads(
-    gates: &CandidateGates<'_>,
-    ledger: &VendorState,
-    all_packages: &[(String, StagedSource)],
-    variant_groups: &HashMap<String, Vec<String>>,
-    caches: (
-        &tokio::sync::OnceCell<Option<u32>>,
-        &vendor::pypi::InstalledSiteListings,
-    ),
-) -> Vec<socket_patch_core::api::client::PlannedDownload> {
-    plan_run_downloads(gates, ledger, all_packages, variant_groups, caches, false).await
-}
-
-/// The plan of a run: [`plan_service_downloads`]'s, or with
-/// `references_only` (a run that fetches nothing ahead: a dry run, or one
-/// whose API in-flight cap is one) only the in-step positions whose
-/// reference alone is read. Then no candidate is judged and no backend's
-/// preflight is run for anything else, and a ledger with no such entry
-/// costs nothing.
-async fn plan_run_downloads(
     gates: &CandidateGates<'_>,
     ledger: &VendorState,
     all_packages: &[(String, StagedSource)],
@@ -3707,28 +3688,13 @@ async fn plan_run_downloads(
         &tokio::sync::OnceCell<Option<u32>>,
         &vendor::pypi::InstalledSiteListings,
     ),
-    references_only: bool,
 ) -> Vec<socket_patch_core::api::client::PlannedDownload> {
-    use socket_patch_core::api::client::PlannedDownload;
     let cwd = gates.cwd;
     let uninstalled = cwd.join(UNINSTALLED_REL);
-    // Whether the ledger's entry for `purl` is one whose backend still
-    // reads a reference for the patch it records.
-    let reads_reference = |purl: &str| {
-        lookup_entry(&ledger.entries, purl)
-            .is_some_and(|entry| vendor::in_step_reference(entry, &entry.uuid).is_some())
-    };
-    if references_only && !ledger.entries.keys().any(|purl| reads_reference(purl)) {
-        return Vec::new();
-    }
-    // Each loop candidate that reaches its backend, in loop order: one to
-    // preflight, or a position that is already known.
-    let mut reaching: Vec<(&str, &PatchRecord, &Path, Option<PlannedDownload>)> = Vec::new();
+    // Each loop candidate that reaches its backend, in loop order.
+    let mut reaching: Vec<(&str, &PatchRecord, &Path)> = Vec::new();
     for group in candidate_groups(all_packages, variant_groups) {
         for candidate in &group.candidates {
-            if references_only && !reads_reference(candidate) {
-                continue;
-            }
             let CandidateVerdict::Vendor {
                 purl: candidate,
                 record,
@@ -3760,25 +3726,17 @@ async fn plan_run_downloads(
             // committed artifact, which the loop's own call repeats. Left
             // out of the plan: should the artifact need rebuilding after all,
             // the loop fetches it live.
-            let in_step =
-                lookup_entry(&ledger.entries, candidate).filter(|e| e.uuid == record.uuid);
-            if let Some(entry) = in_step {
-                let reference = vendor::in_step_reference(entry, &record.uuid);
-                if reference.is_some() {
-                    reaching.push((candidate, record, source_path, reference));
-                }
+            if lookup_entry(&ledger.entries, candidate).is_some_and(|e| e.uuid == record.uuid) {
                 continue;
             }
-            if !references_only {
-                reaching.push((candidate, record, source_path, None));
-            }
+            reaching.push((candidate, record, source_path));
         }
     }
 
     let npm: Vec<(&str, &PatchRecord)> = reaching
         .iter()
-        .filter(|(purl, ..)| purl.starts_with("pkg:npm/"))
-        .map(|(purl, record, ..)| (*purl, *record))
+        .filter(|(purl, _, _)| purl.starts_with("pkg:npm/"))
+        .map(|(purl, record, _)| (*purl, *record))
         .collect();
     let mut npm_verdicts = if npm.is_empty() {
         Vec::new()
@@ -3790,14 +3748,14 @@ async fn plan_run_downloads(
     // of the project's lockfiles (a cargo gate clones the whole Cargo.lock
     // document), which a monorepo pays for in peak memory.
     let mut planned = Vec::new();
-    for (purl, record, source_path, known) in &reaching {
-        let download = if known.is_some() {
-            known.clone()
-        } else if purl.starts_with("pkg:npm/") {
+    for (purl, record, source_path) in &reaching {
+        let download = if purl.starts_with("pkg:npm/") {
             npm_verdicts
                 .next()
                 .filter(|verdict| verdict.is_ok())
-                .map(|_| PlannedDownload::archive(record.uuid.clone()))
+                .map(|_| {
+                    socket_patch_core::api::client::PlannedDownload::archive(record.uuid.clone())
+                })
         } else {
             vendor::service_preflight(
                 purl,
@@ -4172,20 +4130,14 @@ pub(crate) async fn vendor_records_reusing(
     // build and counts against quota, so a package the loop refuses is
     // never granted on its behalf. The plan stays advisory — every outcome
     // is still decided at the loop's own call (see `VendorPrefetch`).
-    // A dry run fetches nothing ahead, nor does a run whose API in-flight
-    // cap is one. Its plan still holds the in-step packages whose backend
-    // reads a reference on every run, so that those are one request for it
-    // too: that does not depend on what gates the downloads.
-    let service_prefetch = match service.filter(|cfg| cfg.service_enabled()) {
+    let service_prefetch = match service.filter(|cfg| !common.dry_run && cfg.wants_prefetch()) {
         Some(cfg) => {
-            let references_only = common.dry_run || !cfg.wants_prefetch();
-            let planned = plan_run_downloads(
+            let planned = plan_service_downloads(
                 &gates,
                 &state,
                 &all_packages,
                 &variant_groups,
                 (&pipenv_version, &installed_sites),
-                references_only,
             )
             .await;
             cfg.prefetch_archives(planned)
@@ -4546,6 +4498,10 @@ pub(crate) async fn vendor_records_reusing(
                 }
             }
 
+            // The list of a gem's fix that the exact restore below was
+            // refused over: handed to the backend, which vendors the copy
+            // again from it, so the two read one answer.
+            let mut gem_list: Option<vendor::gem::FixList> = None;
             // A dir-shaped entry with no file inventory (vendored before
             // inventories were recorded, or past the inventory cap) gives an
             // exact restore nothing to check a download against: the backend
@@ -4580,13 +4536,13 @@ pub(crate) async fn vendor_records_reusing(
                 // copy. A dry run asks the same question, so that it says
                 // what the wet run does.
                 if redownload && common.dry_run {
-                    let follows = match service {
+                    gem_list = match service {
                         Some(service) => {
-                            vendor::redownload::restore_follows_list(entry, record, service).await
+                            vendor::redownload::restore_refused_over(entry, record, service).await
                         }
-                        None => false,
+                        None => None,
                     };
-                    if !follows {
+                    if gem_list.is_none() {
                         env.record(PatchEvent::new(PatchAction::Verified, candidate.clone()).with_details(serde_json::json!({"wouldRedownload": true, "path": entry.artifact.path})));
                         continue;
                     }
@@ -4608,7 +4564,7 @@ pub(crate) async fn vendor_records_reusing(
                             }
                             env.record(PatchEvent::new(PatchAction::Rebuilt, candidate.clone()).with_details(serde_json::json!({"redownloaded": true, "path": entry.artifact.path})));
                         }
-                        Err(RestoreError::ListMoved(_)) => {}
+                        Err(RestoreError::ListMoved(_, list)) => gem_list = Some(list),
                         Err(RestoreError::Failed(detail)) => {
                             has_errors = true;
                             env.record(
@@ -4647,6 +4603,7 @@ pub(crate) async fn vendor_records_reusing(
                 // A takeover the backend does not carry through keeps its
                 // hosted pin (below).
                 hosted_pin_of(candidate).is_some(),
+                gem_list.as_ref(),
                 &mut gem_preview,
             )
             .await;
@@ -6284,6 +6241,7 @@ mod dispatch_tests {
             &tokio::sync::OnceCell::new(),
             &Default::default(),
             false,
+            None,
             &mut Vec::new(),
         )
         .await;
@@ -6554,22 +6512,6 @@ mod plan_gate_tests {
             ),
         )
         .await;
-        // A run that fetches nothing ahead plans only the in-step packages
-        // whose backend still reads a reference: with none in the ledger,
-        // nothing is planned (and no candidate is judged for it).
-        let references = plan_run_downloads(
-            &gates(root, &records, &HashSet::new()),
-            &VendorState::default(),
-            &all_packages,
-            &HashMap::new(),
-            (
-                &tokio::sync::OnceCell::new(),
-                &vendor::pypi::InstalledSiteListings::default(),
-            ),
-            true,
-        )
-        .await;
-        assert!(references.is_empty(), "{references:?}");
         let uuids: Vec<&str> = planned.iter().map(|d| d.uuid.as_str()).collect();
         assert_eq!(
             uuids,

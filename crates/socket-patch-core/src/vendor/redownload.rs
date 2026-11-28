@@ -78,8 +78,9 @@ pub enum RestoreError {
     /// list of the gem's fix names another build for a platform than the
     /// entry records (`vendor_prebuilt_replaced`). Nothing is wrong with
     /// the service or the download: a run that vendors takes the copy
-    /// from the list as it is now.
-    ListMoved(String),
+    /// from the list as it is now, which comes with the refusal so that
+    /// the run does not ask for it again.
+    ListMoved(String, super::gem::FixList),
     /// Every other reason.
     Failed(String),
 }
@@ -88,7 +89,7 @@ impl RestoreError {
     /// What to say of it.
     pub fn detail(&self) -> &str {
         match self {
-            RestoreError::ListMoved(detail) | RestoreError::Failed(detail) => detail,
+            RestoreError::ListMoved(detail, _) | RestoreError::Failed(detail) => detail,
         }
     }
 }
@@ -111,24 +112,22 @@ impl From<&str> for RestoreError {
     }
 }
 
-/// Whether [`restore`] of `entry` would be refused because the list of
-/// its gem's fix moved ([`RestoreError::ListMoved`]): what a dry run asks
-/// in place of the restore. ONE request, nothing downloaded or written.
-/// `false` for every entry that is not a gem vendored as platform gems,
-/// and offline.
-pub async fn restore_follows_list(
+/// The list of its gem's fix that [`restore`] of `entry` would be refused
+/// over because it moved ([`RestoreError::ListMoved`]): what a dry run
+/// asks in place of the restore. ONE request, nothing downloaded or
+/// written. `None` when the restore would not be refused for that, for
+/// every entry that is not a gem vendored as platform gems, and offline.
+pub async fn restore_refused_over(
     entry: &VendorEntry,
     record: &PatchRecord,
     service: &VendorServiceConfig,
-) -> bool {
+) -> Option<super::gem::FixList> {
     if !super::gem::follows_list(entry, &record.uuid)
         || super::common::service_offline_conflict(Some(service)).is_some()
     {
-        return false;
+        return None;
     }
-    let Some((name, version)) = parse_gem_purl(&entry.base_purl) else {
-        return false;
-    };
+    let (name, version) = parse_gem_purl(&entry.base_purl)?;
     super::gem::recorded_list_moved(service, &record.uuid, &name, &version, &entry.gem_builds).await
 }
 
@@ -318,28 +317,32 @@ pub async fn restore(
                 // A gem vendored as platform gems is restored tree by tree,
                 // each from the patch the gem's fix names for its platform
                 // today, which must be the one the ledger records, and
-                // against the digests recorded with it.
-                let copied = match entry.gem_builds.as_slice() {
-                    [] => {
-                        super::gem::gem_service_copy(
-                            Some(service),
-                            record,
-                            &name,
-                            &stage,
-                            uuid_dir,
-                            true,
-                            &mut warnings,
-                        )
-                        .await
-                    }
+                // against the digests recorded with it. The fix's list is
+                // read once, here: a refusal over it hands it on.
+                match entry.gem_builds.as_slice() {
+                    [] => super::gem::gem_service_copy(
+                        Some(service),
+                        record,
+                        &name,
+                        &stage,
+                        uuid_dir,
+                        true,
+                        &mut warnings,
+                    )
+                    .await
+                    .map_err(|outcome| detail(*outcome))?,
                     builds => {
+                        let gem = format!("{name}@{version}");
+                        let list = super::gem::restore_list(Some(service), &record.uuid, &gem)
+                            .await
+                            .map_err(|outcome| detail(*outcome))?;
                         let trees = super::gem::PlatformTrees {
-                            gem: &format!("{name}@{version}"),
-                            from: super::gem::BuildsFrom::Recorded(builds),
+                            gem: &gem,
+                            from: super::gem::BuildsFrom::Recorded(builds, &list),
                             standing: super::gem::Standing::Wired,
                             held: Vec::new(),
                         };
-                        super::gem::gem_platform_service_copy(
+                        let copied = super::gem::gem_platform_service_copy(
                             Some(service),
                             record,
                             &name,
@@ -349,14 +352,17 @@ pub async fn restore(
                             true,
                             &mut warnings,
                         )
-                        .await
-                        .map(|_| ())
+                        .await;
+                        if let Err(outcome) = copied {
+                            let moved = super::gem::is_list_moved(&outcome);
+                            let detail = detail(*outcome);
+                            return Err(match moved {
+                                true => RestoreError::ListMoved(detail, list),
+                                false => RestoreError::Failed(detail),
+                            });
+                        }
                     }
-                };
-                copied.map_err(|outcome| match super::gem::is_list_moved(&outcome) {
-                    true => RestoreError::ListMoved(detail(*outcome)),
-                    false => RestoreError::Failed(detail(*outcome)),
-                })?;
+                }
             }
             "npm" => {
                 let (name, version) = super::npm_common::parse_npm_purl(&entry.base_purl)
