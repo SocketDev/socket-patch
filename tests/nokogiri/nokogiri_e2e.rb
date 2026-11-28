@@ -804,7 +804,10 @@ class NokogiriE2E
   # committed tree. Returns that lock.
   def vendored(service, platforms, waiting, lock, gemfile)
     have = platforms - waiting
-    if !waiting.empty? && !have.empty?
+    if !waiting.empty? && !have.empty? && @opts[:redirect]
+      vendored_redirect_not_followed(service, lock, gemfile)
+      waiting.each { |platform| service.publish(platform) }
+    elsif !waiting.empty? && !have.empty?
       vendored_with_upstream(service, platforms, waiting, have)
       waiting.each { |platform| service.publish(platform) }
     elsif !waiting.empty?
@@ -828,7 +831,7 @@ class NokogiriE2E
     code, stdout, stderr, secs = sp_service("scan", "--mode", "vendored", "--yes", "--json")
     said = tail(stdout) + tail(stderr)
     check(code.zero?, "`scan --mode vendored` succeeds (#{secs.round}s)", "exit #{code}\n#{said}")
-    unless waiting.empty? || have.empty?
+    unless waiting.empty? || have.empty? || @opts[:redirect]
       # The copy held upstream's gem for these: the scan puts the patched
       # builds in their place, and says so with no warning.
       gained = events(stdout).select { |e| e["details"].is_a?(Hash) && e["details"]["newlyPatched"] }
@@ -859,6 +862,26 @@ class NokogiriE2E
     service.take_down
     service.forget_requests
     rewritten
+  end
+
+  # The same lock against a registry that answers the file of upstream's
+  # gem with a redirect to the upstream registry (`--pass-through-redirect`).
+  # Vendored mode takes that gem from the patch service alone: the
+  # redirect is not followed, the gem is not served as far as the scan is
+  # concerned, and nothing is vendored or written.
+  def vendored_redirect_not_followed(service, lock, gemfile)
+    service.forget_requests
+    code, stdout, stderr, secs = sp_service("scan", "--mode", "vendored", "--yes", "--json")
+    said = stdout + stderr
+    check(!code.zero? && said.include?("could not fetch the upstream platform gem"),
+          "`scan --mode vendored` does not vendor the gem while the registry redirects upstream's gem (#{secs.round}s)",
+          "exit #{code}\n#{tail(stdout)}#{tail(stderr)}")
+    answers = service.requests.select { |_, path, _| path.include?("/gems/") }.map(&:last).uniq
+    check(answers == [302] && service.upstream_requests.empty?,
+          "the redirect is not followed: nothing is asked of the upstream registry",
+          (service.requests + service.upstream_requests).inspect)
+    check(File.read(lock_path) == lock && File.read(File.join(@proj, "Gemfile")) == gemfile &&
+          !File.exist?(File.join(@proj, ".socket", "vendor", "gem")), "nothing is written")
   end
 
   # A lock with a patched build for some platforms (`have`) and none yet for
@@ -892,11 +915,8 @@ class NokogiriE2E
     files = waiting.map { |p| "nokogiri-#{@version}-#{p}.gem" }.sort
     fetched = service.requests.select { |_, path, _| path.include?("/gems/") }
                      .map { |_, path, status| [File.basename(path), status] }.sort
-    check(fetched == files.map { |f| [f, @opts[:redirect] ? 302 : 200] },
-          "upstream's gem is asked of the patch registry", fetched.inspect)
-    unless @opts[:redirect]
-      check(service.upstream_requests.empty?, "and of nothing else", service.upstream_requests.inspect)
-    end
+    check(fetched == files.map { |f| [f, 200] }, "upstream's gem is asked of the patch registry", fetched.inspect)
+    check(service.upstream_requests.empty?, "and of nothing else", service.upstream_requests.inspect)
     # A later scan finds the copy in step and says which platforms are
     # patched.
     code, stdout, stderr, = sp_service("scan", "--mode", "vendored", "--yes")
