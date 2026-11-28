@@ -14357,22 +14357,33 @@ mod tests {
         /// written once the new trees are in place, and a write that fails
         /// is a warning, never a failure: the trees are in place and
         /// correct, the entry handed back records them, and nothing is
-        /// said of a copy left as it was. The same for a damaged copy,
-        /// which is rebuilt all the same.
+        /// said of a copy left as it was. The same for a first vendor and
+        /// for a damaged copy, which is rebuilt all the same.
         #[tokio::test]
         async fn metadata_that_cannot_be_written_is_a_warning_and_the_trees_are_in_place() {
             let (_tmp, root, record) = project(&lock(None)).await;
-            let (_server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
-            vendor_and_persist(&root, &record, &cfg).await;
-            // A directory where the file belongs: the write fails.
+            // A directory where the file belongs: every write of it fails.
             let gitattributes = root.join(format!(".socket/vendor/gem/{UUID}/.gitattributes"));
-            tokio::fs::remove_file(&gitattributes).await.unwrap();
-            tokio::fs::create_dir(&gitattributes).await.unwrap();
-            tokio::fs::write(gitattributes.join("in the way"), b"")
+            tokio::fs::create_dir_all(gitattributes.join("in the way"))
                 .await
                 .unwrap();
             let unchecked = "could not check whether git would commit the vendored artifact";
             let linux = root.join(rel(UUID)).join(LINUX);
+            let warned = |warnings: &[VendorWarning]| {
+                let unchecked = crate::vendor::npm_dir::GITIGNORE_UNCHECKED;
+                warnings.iter().any(|w| w.code == unchecked)
+            };
+
+            // A first vendor: vendored, wired and recorded, with the warning.
+            let (_server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
+            let (result, entry, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(result.success, "{:?}", result.error);
+            assert!(warned(&warnings), "{warnings:?}");
+            let entry = entry.expect("the first vendor's entry");
+            assert_eq!(entry.gem_builds, [built(UUID, DARWIN), kept(LINUX)]);
+            assert!(text(root.join(GEMFILE_LOCK)).await.contains("PATH\n"));
+            ts::persist(&root, NOKO, entry).await;
 
             // The list moved: the copy takes the build that was published.
             let (_server, cfg) = service(UUID, &[served(DARWIN), served(LINUX)]).await;

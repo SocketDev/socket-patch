@@ -2884,11 +2884,12 @@ fn the_contract_and_the_guide_say_what_the_cli_says() {
     );
     for (name, text) in [("contract", &contract), ("guide", &guide)] {
         assert!(!text.contains("needs every locked platform"), "{name}");
+        // What released 5.1.0 does on such a copy was run, not assumed:
+        // it fails the check and attests nothing for the gem.
         assert!(
             text.contains(
-                "5.1.0 and earlier do not know a tree of upstream's gem and can attest the gem as \
-                 patched for every platform"
-            ),
+                "5.1.0 and earlier have no platform-gem vendoring and do not read such a copy"
+            ) && !text.contains("can attest the gem as patched for every platform"),
             "{name}"
         );
     }
