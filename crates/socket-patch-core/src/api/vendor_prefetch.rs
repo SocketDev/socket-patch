@@ -366,6 +366,7 @@ impl VendorPrefetch {
                     Riders {
                         secondary: d.secondary,
                         stage: d.stage,
+                        reference_only: d.reference_only,
                     },
                 )
             })
@@ -559,7 +560,9 @@ impl VendorPrefetch {
                     .map(
                         move |(offset, (uuid, riders)): (usize, (String, Riders))| async move {
                             let index = from + offset;
-                            if !look.admits(index).await {
+                            // Its reference is the plan's batch's to
+                            // answer; nothing of it is downloaded.
+                            if riders.reference_only || !look.admits(index).await {
                                 return None;
                             }
                             let mut held = hold_back_debug(client.fetch_vendor_package_once(
@@ -629,6 +632,10 @@ fn archive_bytes(fetched: &Fetched) -> usize {
 struct Riders {
     secondary: Option<String>,
     stage: Option<PrestageRecipe>,
+    /// The loop reads this position's reference and never its archive
+    /// ([`PlannedDownload::reference_only`]): the task fetches nothing
+    /// for it.
+    reference_only: bool,
 }
 
 /// Do what rides a planned download — exactly when the loop's backend
@@ -642,7 +649,9 @@ struct Riders {
 /// * The stage recipe runs on the bytes (see [`crate::vendor::prestage`]);
 ///   what it produced rides the archive to the backend.
 async fn ride_along(client: &ApiClient, held: &mut Fetched, riders: Riders) {
-    let Riders { secondary, stage } = riders;
+    let Riders {
+        secondary, stage, ..
+    } = riders;
     if secondary.is_none() && stage.is_none() {
         return;
     }
@@ -727,6 +736,73 @@ mod tests {
         Forbidden,
         Pending,
         NotFound,
+    }
+
+    /// A position whose reference alone is read shares the plan's one
+    /// reference request and is never fetched ahead: once the loop takes
+    /// the archive before it and the task runs, nothing of that position
+    /// is downloaded, and its reference is answered from the batch.
+    #[tokio::test]
+    async fn a_reference_only_position_is_batched_and_never_downloaded() {
+        let server = MockServer::start().await;
+        let (archive, listed) = (uuid(1), uuid(2));
+        let sri = |bytes: &[u8]| {
+            let digest = base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes));
+            format!("sha512-{digest}")
+        };
+        let url = |u: &str| format!("{}/serve/{u}.gem", server.uri());
+        let granted = |u: &str| {
+            serde_json::json!({ "status": "granted", "url": url(u), "artifacts": [
+                { "kind": "tarball", "url": url(u), "integrity": { "sha512": sri(b"bytes") } }
+            ] })
+        };
+        Mock::given(method("POST"))
+            .and(path(POST_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": { archive.clone(): granted(&archive), listed.clone(): granted(&listed) }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"bytes".to_vec()))
+            .mount(&server)
+            .await;
+        let client = client(&server.uri());
+        let _guard = client.prefetch_vendor_downloads(
+            vec![
+                PlannedDownload::archive(archive.clone()),
+                PlannedDownload::reference(listed.clone()),
+            ],
+            false,
+            None,
+            None,
+            4,
+            usize::MAX,
+        );
+        let fetched = client
+            .fetch_vendor_package(&archive, false, None, None)
+            .await;
+        assert!(
+            matches!(fetched, VendorServiceOutcome::Ready(_)),
+            "{fetched:?}"
+        );
+        // The task has had every chance to run ahead of the loop.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let read = client
+            .fetch_vendor_reference(&listed, false, None, None)
+            .await;
+        assert!(matches!(read, VendorServiceOutcome::Ready(_)));
+        let requests = server.received_requests().await.unwrap_or_default();
+        let asked = |verb: &str| -> Vec<String> {
+            let of_verb = requests.iter().filter(|r| r.method.as_str() == verb);
+            of_verb.map(|r| r.url.path().to_string()).collect()
+        };
+        assert_eq!(asked("POST"), [POST_PATH], "one reference request for both");
+        assert_eq!(
+            asked("GET"),
+            [format!("/serve/{archive}.gem")],
+            "one download"
+        );
     }
 
     fn uuid(i: usize) -> String {

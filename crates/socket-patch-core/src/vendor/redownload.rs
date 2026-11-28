@@ -70,12 +70,74 @@ pub(super) fn ledger_blocks_restore(entry: &VendorEntry) -> Option<String> {
     None
 }
 
+/// Why [`restore`] did not restore an entry's artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreError {
+    /// What to say: `<code>: <detail>` where the backend names a code.
+    pub detail: String,
+    /// gem: the copy cannot be restored AS IT WAS VENDORED because the
+    /// list of the gem's fix names another build for a platform than the
+    /// entry records (`vendor_prebuilt_replaced`). Nothing is wrong with
+    /// the service or the download: a run that vendors takes the copy
+    /// from the list as it is now.
+    pub list_moved: bool,
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::ops::Deref for RestoreError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.detail
+    }
+}
+
 /// Restore only the recorded artifact. Project wiring and ledger are never written.
 pub async fn restore(
     root: &Path,
     entry: &VendorEntry,
     record: &PatchRecord,
     service: &VendorServiceConfig,
+) -> Result<Vec<VendorWarning>, RestoreError> {
+    let mut list_moved = false;
+    restore_artifact(root, entry, record, service, &mut list_moved)
+        .await
+        .map_err(|detail| RestoreError { detail, list_moved })
+}
+
+/// Whether [`restore`] of `entry` would be refused because the list of
+/// its gem's fix moved ([`RestoreError::list_moved`]): what a dry run asks
+/// in place of the restore. ONE request, nothing downloaded or written.
+/// `false` for every entry that is not a gem vendored as platform gems,
+/// and offline.
+pub async fn restore_follows_list(
+    entry: &VendorEntry,
+    record: &PatchRecord,
+    service: &VendorServiceConfig,
+) -> bool {
+    if !super::gem::follows_list(entry, &record.uuid)
+        || super::common::service_offline_conflict(Some(service)).is_some()
+    {
+        return false;
+    }
+    let Some((name, version)) = parse_gem_purl(&entry.base_purl) else {
+        return false;
+    };
+    super::gem::recorded_list_moved(service, &record.uuid, &name, &version, &entry.gem_builds).await
+}
+
+/// [`restore`], with its answer in words; `list_moved` is set where that
+/// is the reason ([`RestoreError::list_moved`]).
+async fn restore_artifact(
+    root: &Path,
+    entry: &VendorEntry,
+    record: &PatchRecord,
+    service: &VendorServiceConfig,
+    list_moved: &mut bool,
 ) -> Result<Vec<VendorWarning>, String> {
     let ecosystem = super::ecosystem_dir_for_purl(&entry.base_purl);
     if ecosystem != Some(layout::ledger_ecosystem(&entry.ecosystem)) {
@@ -290,7 +352,10 @@ pub async fn restore(
                         .map(|_| ())
                     }
                 };
-                copied.map_err(|outcome| detail(*outcome))?;
+                copied.map_err(|outcome| {
+                    *list_moved = super::gem::is_list_moved(&outcome);
+                    detail(*outcome)
+                })?;
             }
             "npm" => {
                 let (name, version) = super::npm_common::parse_npm_purl(&entry.base_purl)

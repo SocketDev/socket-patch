@@ -375,7 +375,11 @@ pub(crate) async fn swap_stage_into_place(stage: &Path, copy_dir: &Path) -> std:
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
     };
-    match tokio::fs::rename(stage, copy_dir).await {
+    let renamed = match crate::utils::failpoint::hit_or_error("vendor_swap_stage") {
+        Ok(()) => tokio::fs::rename(stage, copy_dir).await,
+        Err(e) => Err(e),
+    };
+    match renamed {
         Ok(()) => {
             crate::utils::durability::moved(stage, copy_dir);
             if had_old {
@@ -384,7 +388,7 @@ pub(crate) async fn swap_stage_into_place(stage: &Path, copy_dir: &Path) -> std:
             Ok(())
         }
         Err(e) => {
-            if had_old {
+            if had_old && !crate::utils::failpoint::fails("vendor_swap_restore") {
                 let _ = tokio::fs::rename(&backup, copy_dir).await;
             }
             Err(e)
