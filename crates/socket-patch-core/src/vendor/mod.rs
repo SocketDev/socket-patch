@@ -404,9 +404,11 @@ impl VendorServiceConfig {
     /// nothing is fetched ahead ([`Self::wants_prefetch`] is false, or
     /// fewer than two downloads are planned, with nothing to overlap) the
     /// plan holds them alone, and its task, which only a download starts,
-    /// never runs. `None` — nothing attached — when the service is not
-    /// enabled or the plan would hold fewer than two positions (one has
-    /// nothing to share a request with).
+    /// never runs. One such position is worth a plan by itself: its
+    /// backend may read the reference more than once (a restore, then the
+    /// rebuild), and the plan answers every read with the one answer.
+    /// `None` — nothing attached — when the service is not enabled or the
+    /// plan would hold nothing.
     pub fn prefetch_archives(
         &self,
         mut downloads: Vec<crate::api::client::PlannedDownload>,
@@ -415,7 +417,7 @@ impl VendorServiceConfig {
         if !self.wants_prefetch() || archives < 2 {
             downloads.retain(|d| d.reference_only);
         }
-        if !self.service_enabled() || downloads.len() < 2 {
+        if !self.service_enabled() || downloads.is_empty() {
             return None;
         }
         let client = self.client.as_ref()?;

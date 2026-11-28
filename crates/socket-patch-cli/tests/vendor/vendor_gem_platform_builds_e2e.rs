@@ -766,8 +766,8 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
     //    run rebuilds the copy. The gem patch's reference says which patch
     //    each platform's gem is (the ledger must name the same ones), then
     //    those patches are asked for in one request. The run then finds
-    //    the restored copy in step with the gem patch's list, which it
-    //    reads again.
+    //    the restored copy in step with the gem patch's list: the same
+    //    answer, read once.
     std::fs::write(tree(root, LINUX).join(SO), b"another binary").unwrap();
     let (code, env, stderr) = run_json(root, &["vendor", "--check", "--json"], &server.uri());
     assert_eq!(code, 1, "{env:#}\n{stderr}");
@@ -783,7 +783,6 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
         [
             vec![UUID.to_string()],
             vec![DARWIN_UUID.to_string(), LINUX_UUID.to_string()],
-            vec![UUID.to_string()],
         ]
     );
     assert_eq!(

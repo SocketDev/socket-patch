@@ -14427,6 +14427,12 @@ mod tests {
             let (server, cfg) = service(UUID, &[served(DARWIN), upstream(LINUX)]).await;
             let plan = cfg.prefetch_archives(planned());
             assert!(plan.is_some(), "the plan is attached");
+            // A single such gem is worth a plan too: its reads share one
+            // answer.
+            let alone = vec![PlannedDownload::reference(UUID_B.to_string())];
+            assert!(cfg.prefetch_archives(alone).is_some());
+            drop(plan);
+            let plan = cfg.prefetch_archives(planned());
             let (again, entry, warnings) =
                 unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
             assert!(again.success, "{:?}", again.error);
