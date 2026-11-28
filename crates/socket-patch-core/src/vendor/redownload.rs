@@ -70,47 +70,49 @@ pub(super) fn ledger_blocks_restore(entry: &VendorEntry) -> Option<String> {
     None
 }
 
-/// Why [`restore`] did not restore an entry's artifact.
+/// Why [`restore`] did not restore an entry's artifact, each with what to
+/// say of it (`<code>: <detail>` where the backend names a code).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreError {
-    /// What to say: `<code>: <detail>` where the backend names a code.
-    pub detail: String,
+pub enum RestoreError {
     /// gem: the copy cannot be restored AS IT WAS VENDORED because the
     /// list of the gem's fix names another build for a platform than the
     /// entry records (`vendor_prebuilt_replaced`). Nothing is wrong with
     /// the service or the download: a run that vendors takes the copy
     /// from the list as it is now.
-    pub list_moved: bool,
+    ListMoved(String),
+    /// Every other reason.
+    Failed(String),
+}
+
+impl RestoreError {
+    /// What to say of it.
+    pub fn detail(&self) -> &str {
+        match self {
+            RestoreError::ListMoved(detail) | RestoreError::Failed(detail) => detail,
+        }
+    }
 }
 
 impl std::fmt::Display for RestoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.detail)
+        f.write_str(self.detail())
     }
 }
 
-impl std::ops::Deref for RestoreError {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.detail
+impl From<String> for RestoreError {
+    fn from(detail: String) -> Self {
+        RestoreError::Failed(detail)
     }
 }
 
-/// Restore only the recorded artifact. Project wiring and ledger are never written.
-pub async fn restore(
-    root: &Path,
-    entry: &VendorEntry,
-    record: &PatchRecord,
-    service: &VendorServiceConfig,
-) -> Result<Vec<VendorWarning>, RestoreError> {
-    let mut list_moved = false;
-    restore_artifact(root, entry, record, service, &mut list_moved)
-        .await
-        .map_err(|detail| RestoreError { detail, list_moved })
+impl From<&str> for RestoreError {
+    fn from(detail: &str) -> Self {
+        RestoreError::Failed(detail.to_string())
+    }
 }
 
 /// Whether [`restore`] of `entry` would be refused because the list of
-/// its gem's fix moved ([`RestoreError::list_moved`]): what a dry run asks
+/// its gem's fix moved ([`RestoreError::ListMoved`]): what a dry run asks
 /// in place of the restore. ONE request, nothing downloaded or written.
 /// `false` for every entry that is not a gem vendored as platform gems,
 /// and offline.
@@ -130,15 +132,13 @@ pub async fn restore_follows_list(
     super::gem::recorded_list_moved(service, &record.uuid, &name, &version, &entry.gem_builds).await
 }
 
-/// [`restore`], with its answer in words; `list_moved` is set where that
-/// is the reason ([`RestoreError::list_moved`]).
-async fn restore_artifact(
+/// Restore only the recorded artifact. Project wiring and ledger are never written.
+pub async fn restore(
     root: &Path,
     entry: &VendorEntry,
     record: &PatchRecord,
     service: &VendorServiceConfig,
-    list_moved: &mut bool,
-) -> Result<Vec<VendorWarning>, String> {
+) -> Result<Vec<VendorWarning>, RestoreError> {
     let ecosystem = super::ecosystem_dir_for_purl(&entry.base_purl);
     if ecosystem != Some(layout::ledger_ecosystem(&entry.ecosystem)) {
         return Err("ledger package identity does not match its artifact ecosystem".into());
@@ -149,16 +149,17 @@ async fn restore_artifact(
         return Err(format!(
             "vendor_dir_symlink_unsupported: {}",
             super::path::vendor_dir_symlink_detail(&link)
-        ));
+        )
+        .into());
     }
     if let Some(outcome) = super::common::service_offline_conflict(Some(service)) {
-        return Err(detail(outcome));
+        return Err(detail(outcome).into());
     }
     // A JVM tree belongs to its build root: repairing from a subproject
     // would restore it where the real build never looks (#428).
     if entry.ecosystem == layout::LEDGER_ECOSYSTEM {
         if let Some(detail) = super::maven_repo::not_build_root(root) {
-            return Err(format!("vendor_jvm_shape_unsupported: {detail}"));
+            return Err(format!("vendor_jvm_shape_unsupported: {detail}").into());
         }
     }
     let artifact = match super::verify::checked_artifact_path(root, entry, record) {
@@ -176,13 +177,13 @@ async fn restore_artifact(
                 &record.uuid,
             )?)
         }
-        Err(reason) => return Err(reason),
+        Err(reason) => return Err(reason.into()),
     };
     if crate::utils::containment::linked_level(root, &root.join(&entry.artifact.path)).is_some() {
         return Err("vendor_path_unsafe: artifact path contains a symlink".into());
     }
     if let Some(detail) = ledger_blocks_restore(entry) {
-        return Err(detail);
+        return Err(detail.into());
     }
     let file_shaped = !super::verify::is_vlt_dir_entry(entry)
         && super::verify::artifact_is_file_shaped(&entry.artifact.path);
@@ -352,9 +353,9 @@ async fn restore_artifact(
                         .map(|_| ())
                     }
                 };
-                copied.map_err(|outcome| {
-                    *list_moved = super::gem::is_list_moved(&outcome);
-                    detail(*outcome)
+                copied.map_err(|outcome| match super::gem::is_list_moved(&outcome) {
+                    true => RestoreError::ListMoved(detail(*outcome)),
+                    false => RestoreError::Failed(detail(*outcome)),
                 })?;
             }
             "npm" => {
@@ -404,12 +405,7 @@ async fn restore_artifact(
                     return Err("server module does not carry the patched files".into());
                 }
             }
-            _ => {
-                return Err(format!(
-                    "unsupported artifact ecosystem {}",
-                    entry.ecosystem
-                ))
-            }
+            _ => return Err(format!("unsupported artifact ecosystem {}", entry.ecosystem).into()),
         }
         {
             let inventory = entry
@@ -479,7 +475,7 @@ async fn restore_artifact(
                 let _ =
                     super::vlt_lock::keep_vlt_links(entry, &temporary.path().join(rel), root).await;
             }
-            return Err(error.to_string());
+            return Err(error.to_string().into());
         }
     }
     restore_npm_uuid_metadata(entry, root)
@@ -1123,7 +1119,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.starts_with("vendor_dir_symlink_unsupported"),
+            error.detail().starts_with("vendor_dir_symlink_unsupported"),
             "{error}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1148,9 +1144,11 @@ mod tests {
         let error = restore(root.path(), &entry, &record(), &cfg)
             .await
             .unwrap_err();
-        assert!(error.contains("no archive SHA-256"), "{error}");
+        assert!(error.detail().contains("no archive SHA-256"), "{error}");
         assert!(
-            error.contains(super::super::common::REVERT_ALL_AND_REVENDOR),
+            error
+                .detail()
+                .contains(super::super::common::REVERT_ALL_AND_REVENDOR),
             "the refusal names the remedy that records a new fingerprint: {error}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1182,6 +1180,7 @@ mod tests {
         assert!(restore(root.path(), &entry, &record(), &cfg)
             .await
             .unwrap_err()
+            .detail()
             .contains("recorded SHA-256"));
         assert_eq!(tree_snapshot(root.path()), before);
         server.reset().await;
@@ -1215,6 +1214,7 @@ mod tests {
         )
         .await
         .unwrap_err()
+        .detail()
         .contains("hash_mismatch"));
         assert!(!root.path().join(&entry.artifact.path).exists());
     }
@@ -1280,13 +1280,16 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.contains("no complete file inventory"), "{error}");
         assert!(
-            error.contains("re-run the vendoring command"),
+            error.detail().contains("no complete file inventory"),
+            "{error}"
+        );
+        assert!(
+            error.detail().contains("re-run the vendoring command"),
             "the refusal names the remedy that rebuilds the copy: {error}"
         );
         assert!(
-            !error.contains("--revert"),
+            !error.detail().contains("--revert"),
             "no revert is needed for a dir copy: {error}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1300,6 +1303,7 @@ mod tests {
         )
         .await
         .unwrap_err()
+        .detail()
         .contains("identity"));
         assert_eq!(tree_snapshot(root.path()), before);
     }
@@ -1367,7 +1371,7 @@ mod tests {
             let error = restore(root.path(), &entry, &record(), &cfg)
                 .await
                 .unwrap_err();
-            assert!(error.contains(expected), "{status}: {error}");
+            assert!(error.detail().contains(expected), "{status}: {error}");
             assert_eq!(tree_snapshot(root.path()), before, "{status}");
         }
     }

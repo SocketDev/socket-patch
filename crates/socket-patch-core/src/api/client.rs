@@ -3564,7 +3564,7 @@ fn assemble_batch_from_individual(
 // ── Error type ────────────────────────────────────────────────────────
 
 /// Errors returned by [`ApiClient`] methods.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ApiError {
     #[error("{0}")]
     Network(String),
