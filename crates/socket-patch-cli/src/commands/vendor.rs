@@ -9476,16 +9476,19 @@ mod ui_format_tests {
         let purl = "pkg:gem/nokogiri@1.19.3?platform=ruby";
         for line in [
             "nokogiri@1.19.3 is not vendored: no patched build yet for arm64-darwin \
-             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs every \
-             locked platform; `scan --mode hosted` can patch the others now.",
+             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs a gem, patched \
+             or upstream's own, for every locked platform; `scan --mode hosted` can patch the \
+             others now.",
             "nokogiri@1.19.3 is not vendored: no patched build yet for arm64-darwin \
-             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs every \
-             locked platform; the gem stays hosted.",
+             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs a gem, patched \
+             or upstream's own, for every locked platform; the gem stays hosted.",
             "nokogiri@1.19.3 was not brought up to date: no patched build yet for java. \
-             Vendored mode needs every locked platform; its vendored copy stays in force as \
+             Vendored mode needs a gem, patched or upstream's own, for every locked platform; its \
+             vendored copy stays in force as \
              it is.",
-            "nokogiri@1.19.3 is not vendored: the patch registry does not list java. Vendored \
-             mode needs every locked platform, and a re-run does not change what the registry \
+            "nokogiri@1.19.3 is not vendored: the patch registry does not list java. Vendored mode \
+             needs a gem, patched or upstream's own, for every locked platform, and a re-run does \
+             not change what the registry \
              lists: this is settled once the lockfile no longer names java (`bundle lock \
              --remove-platform java`), or the registry lists a gem for every locked platform.",
             "nokogiri@1.19.3 is not vendored: the patch service lists no builds for it right \

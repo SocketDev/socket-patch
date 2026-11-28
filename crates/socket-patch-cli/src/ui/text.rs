@@ -482,16 +482,32 @@ mod tests {
              x86_64-linux-gnu; left on its upstream registry"
         );
         let vendored = "nokogiri@1.19.3 is not vendored: no patched build yet for arm64-darwin \
-                        (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs \
-                        every locked platform; `scan --mode hosted` can patch the others now.";
+                        (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs a \
+                        gem, patched or upstream's own, for every locked platform; `scan --mode \
+                        hosted` can patch the others now.";
         assert_eq!(
             wrap_line(vendored, Some(80)),
             "nokogiri@1.19.3 is not vendored: no patched build yet for arm64-darwin\n  \
-             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs every\n  \
-             locked platform; `scan --mode hosted` can patch the others now."
+             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs a gem,\n  \
+             patched or upstream's own, for every locked platform;\n  \
+             `scan --mode hosted` can patch the others now."
+        );
+        let unlisted = "nokogiri@1.19.3 is not vendored: the patch registry does not list java. \
+                        Vendored mode needs a gem, patched or upstream's own, for every locked \
+                        platform, and a re-run does not change what the registry lists: this is \
+                        settled once the lockfile no longer names java (`bundle lock \
+                        --remove-platform java`), or the registry lists a gem for every locked \
+                        platform.";
+        assert_eq!(
+            wrap_line(unlisted, Some(80)),
+            "nokogiri@1.19.3 is not vendored: the patch registry does not list java. Vendored\n  \
+             mode needs a gem, patched or upstream's own, for every locked platform, and a\n  \
+             re-run does not change what the registry lists: this is settled once the\n  \
+             lockfile no longer names java (`bundle lock --remove-platform java`), or the\n  \
+             registry lists a gem for every locked platform."
         );
         for width in [80, 100, 120] {
-            for line in [kept, waiting, vendored] {
+            for line in [kept, waiting, vendored, unlisted] {
                 let wrapped = wrap_line(line, Some(width));
                 assert!(
                     wrapped.lines().all(|row| row.chars().count() <= width),

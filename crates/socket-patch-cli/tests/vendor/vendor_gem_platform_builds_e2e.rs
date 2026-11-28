@@ -824,7 +824,12 @@ async fn a_platform_locked_gem_vendors_and_reports_per_platform_gem() {
         said.contains("vendor_prebuilt_replaced")
             && said.contains("cannot be restored as it was vendored")
             && said.contains("the gem's fix now names patch")
-            && said.contains("socket-patch scan --mode vendored"),
+            && said.contains(
+                "Nothing was restored. Run `socket-patch scan --mode vendored`, which vendors \
+                 what the patch service serves now"
+            )
+            && said.matches("`socket-patch ").count() == 1
+            && !said.contains("rollback"),
         "{env:#}"
     );
     assert!(
@@ -1730,7 +1735,8 @@ async fn an_eject_of_a_gem_with_a_build_still_being_built_is_refused_whole() {
         failed["error"],
         format!(
             "{NAME}@{VERSION} is not vendored: no patched build yet for {DARWIN} ({LINUX} has \
-             one). Vendored mode needs every locked platform; the gem stays hosted."
+             one). Vendored mode needs a gem, patched or upstream's own, for every locked \
+             platform; the gem stays hosted."
         )
         .as_str(),
         "{failed:#}"
@@ -2019,7 +2025,8 @@ async fn a_vendored_scan_leaves_a_hosted_gem_with_a_build_still_being_built_host
         skipped["reason"],
         format!(
             "{NAME}@{VERSION} is not vendored: no patched build yet for {DARWIN} ({LINUX} has \
-             one). Vendored mode needs every locked platform; the gem stays hosted."
+             one). Vendored mode needs a gem, patched or upstream's own, for every locked \
+             platform; the gem stays hosted."
         )
         .as_str(),
         "{skipped:#}"
@@ -2528,7 +2535,8 @@ async fn a_platform_patch_that_is_not_served_is_the_same_skip_in_every_dry_and_w
     ] {
         let line = format!(
             "{NAME}@{VERSION} is not vendored: {none} {DARWIN} ({LINUX} has one). Vendored mode \
-             needs every locked platform; `scan --mode hosted` can patch the others now."
+             needs a gem, patched or upstream's own, for every locked platform; `scan --mode \
+             hosted` can patch the others now."
         );
         for command in [VENDOR_IT, SCAN_IT, GET_IT] {
             let server = service_of(UUID, &[(DARWIN, Some(status)), (LINUX, None)], &[]).await;
@@ -2562,7 +2570,8 @@ async fn an_unserved_platform_patch_keeps_the_vendored_copy_of_an_earlier_patch(
         let newer = service_of(UUID_B, &[(DARWIN, Some(status)), (LINUX, None)], &[]).await;
         let line = format!(
             "{NAME}@{VERSION} was not brought up to date: {none} {DARWIN} ({LINUX} has one). \
-             Vendored mode needs every locked platform; its vendored copy of an earlier patch \
+             Vendored mode needs a gem, patched or upstream's own, for every locked platform; its \
+             vendored copy of an earlier patch \
              stays in force as it is."
         );
         for flags in [&["--dry-run"][..], &[]] {
@@ -2637,7 +2646,8 @@ async fn an_unserved_platform_patch_still_fails_a_damaged_wired_copy_and_an_ejec
             failed["error"],
             format!(
                 "{NAME}@{VERSION} is not vendored: {none} {DARWIN} ({LINUX} has one). Vendored \
-                 mode needs every locked platform; the gem stays hosted."
+                 mode needs a gem, patched or upstream's own, for every locked platform; the gem \
+                 stays hosted."
             )
             .as_str(),
             "{failed:#}"
@@ -2663,7 +2673,8 @@ async fn an_unserved_platform_patch_still_fails_a_damaged_wired_copy_and_an_ejec
 async fn a_takeover_of_a_hosted_gem_with_a_build_still_being_built_stays_hosted_dry_or_wet() {
     let line = format!(
         "{NAME}@{VERSION} is not vendored: no patched build yet for {DARWIN} ({LINUX} has one). \
-         Vendored mode needs every locked platform; the gem stays hosted."
+         Vendored mode needs a gem, patched or upstream's own, for every locked platform; the gem \
+         stays hosted."
     );
     for server in [service_still_building_darwin().await] {
         mount_search(&server).await;
@@ -2706,7 +2717,8 @@ async fn a_takeover_of_a_hosted_gem_with_a_build_still_being_built_stays_hosted_
 async fn no_run_tells_a_gem_that_stays_hosted_to_run_hosted_mode() {
     let stays = format!(
         "{NAME}@{VERSION} is not vendored: no patched build yet for {DARWIN} ({LINUX} has one). \
-         Vendored mode needs every locked platform; the gem stays hosted."
+         Vendored mode needs a gem, patched or upstream's own, for every locked platform; the gem \
+         stays hosted."
     );
     for command in [SCAN_IT, GET_IT, VENDOR_IT] {
         let server = service_still_building_darwin().await;
@@ -2794,4 +2806,51 @@ async fn an_offline_dry_run_asks_nothing_and_promises_nothing() {
         0,
         "offline"
     );
+}
+
+/// The contract and the guide say what the CLI says. The remedy of a build
+/// that was replaced is the vendored scan alone, in the row of its code as
+/// in the message. What vendored mode needs of a gem locked as platform
+/// gems is a gem for every locked platform, patched or upstream's. And both
+/// say which releases read a copy with a tree of upstream's gem.
+#[test]
+fn the_contract_and_the_guide_say_what_the_cli_says() {
+    let cli = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |path: std::path::PathBuf| {
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .replace("\r\n", "\n")
+    };
+    let contract = read(cli.join("CLI_CONTRACT.md"));
+    let guide = read(cli.join("../../docs/ecosystems.md"));
+
+    let row = contract
+        .lines()
+        .find(|line| line.starts_with("| `vendor_prebuilt_replaced` |"))
+        .expect("the row of vendor_prebuilt_replaced");
+    assert!(
+        row.ends_with(
+            "the one command that works: run `socket-patch scan --mode vendored`, which vendors \
+             what the patch service serves now. |"
+        ),
+        "{row}"
+    );
+    assert!(!row.contains("socket-patch rollback"), "{row}");
+
+    assert!(
+        contract.contains(
+            "Vendored mode needs a gem, patched or upstream's own, for every locked platform"
+        ),
+        "the contract quotes the line"
+    );
+    for (name, text) in [("contract", &contract), ("guide", &guide)] {
+        assert!(!text.contains("needs every locked platform"), "{name}");
+        assert!(
+            text.contains(
+                "5.1.0 and earlier do not know a tree of upstream's gem and can attest the gem as \
+                 patched for every platform"
+            ),
+            "{name}"
+        );
+    }
 }

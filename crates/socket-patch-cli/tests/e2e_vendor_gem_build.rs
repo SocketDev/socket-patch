@@ -3371,13 +3371,15 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
     have.sort();
     let not_vendored = format!(
         "{PLAT}@{PLAT_VERSION} is not vendored: no patched build yet for {} ({} and {} have \
-         one). Vendored mode needs every locked platform; `scan --mode hosted` can patch the \
+         one). Vendored mode needs a gem, patched or upstream's own, for every locked platform; \
+         `scan --mode hosted` can patch the \
          others now.",
         without_build[0], have[0], have[1]
     );
     let not_listed = format!(
         "{PLAT}@{PLAT_VERSION} is not vendored: the patch registry does not list {0}. Vendored \
-         mode needs every locked platform, and a re-run does not change what the registry \
+         mode needs a gem, patched or upstream's own, for every locked platform, and a re-run does \
+         not change what the registry \
          lists: this is settled once the lockfile no longer names {0} (`bundle lock \
          --remove-platform {0}`), or the registry lists a gem for every locked platform.",
         without_build[0]

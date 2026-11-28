@@ -2135,6 +2135,18 @@ impl NoPatchedBuild<'_> {
     }
 }
 
+/// What vendored mode needs of the patch registry for a gem locked as
+/// platform gems, in the lines of a gem it leaves as it is: a tree for
+/// each locked platform, of the patched build or of upstream's own gem.
+const NEEDS_A_GEM: &str =
+    "Vendored mode needs a gem, patched or upstream's own, for every locked platform";
+
+/// The remedy of a copy that cannot be restored as it was vendored because
+/// the list of its fix moved ([`VENDOR_PREBUILT_REPLACED`]): the run that
+/// vendors the copy again from that list.
+const VENDOR_FROM_THE_LIST: &str =
+    "Run `socket-patch scan --mode vendored`, which vendors what the patch service serves now";
+
 /// The one line for a gem left as it is because the locked platforms of
 /// `missing` have no patched build, while `patched` (the other locked
 /// platforms) have one. Its last clause says what the gem's `standing`
@@ -2182,11 +2194,10 @@ fn no_patched_build_detail(
             Standing::Hosted => "; the gem stays hosted.",
         };
         return format!(
-            "{gem} {lead}: the patch registry does not list {names}{also}. Vendored mode needs \
-             every locked platform, and a re-run does not change what the registry lists: this \
-             is settled once the lockfile no longer names {names} (`bundle lock \
-             --remove-platform {args}`), or the registry lists a gem for every locked \
-             platform{tail}",
+            "{gem} {lead}: the patch registry does not list {names}{also}. {NEEDS_A_GEM}, and a \
+             re-run does not change what the registry lists: this is settled once the \
+             lockfile no longer names {names} (`bundle lock --remove-platform {args}`), or the \
+             registry lists a gem for every locked platform{tail}",
             names = listed(unlisted),
             args = unlisted.join(" "),
         );
@@ -2205,7 +2216,7 @@ fn no_patched_build_detail(
         (Standing::NotVendored, false) => "; `scan --mode hosted` can patch the others now.",
         (Standing::Hosted, false) => "; the gem stays hosted.",
     };
-    format!("{gem} {lead}: {none}{have}. Vendored mode needs every locked platform{tail}")
+    format!("{gem} {lead}: {none}{have}. {NEEDS_A_GEM}{tail}")
 }
 
 /// The skip of a gem none of whose locked platforms (`upstream`) has a
@@ -2519,10 +2530,8 @@ async fn recorded_build_sources(
                 format!(
                     "the copy of the platform gem for {subject} cannot be restored as it was \
                      vendored: the vendor ledger records patch {} for it, and the gem's fix \
-                     {now}. Nothing was restored. To vendor what the patch service serves \
-                     now, run `socket-patch rollback pkg:gem/{}` and then \
-                     `socket-patch scan --mode vendored`",
-                    built.uuid, trees.gem
+                     {now}. Nothing was restored. {VENDOR_FROM_THE_LIST}",
+                    built.uuid
                 ),
             )
         };
@@ -2537,8 +2546,7 @@ async fn recorded_build_sources(
                     format!(
                         "the copy of upstream's gem for {subject} cannot be restored as it \
                          was vendored: the gem's fix {} for that platform now. Nothing was \
-                         restored. Run `socket-patch scan --mode vendored`, which vendors \
-                         what the patch service serves now",
+                         restored. {VENDOR_FROM_THE_LIST}",
                         match now.and_then(|gem| gem.patch_uuid.as_deref()) {
                             Some(uuid) => format!("names the patched build of patch {uuid}"),
                             None => "lists no gem".to_string(),
@@ -14718,6 +14726,21 @@ mod tests {
                     crate::vendor::redownload::RestoreError::ListMoved(_)
                 );
                 assert_eq!(list_moved, moved, "{refused}");
+                // A list that moved names the one command that works, once:
+                // the scan that vendors the copy again from that list.
+                assert_eq!(
+                    refused.detail().ends_with(
+                        "Nothing was restored. Run `socket-patch scan --mode vendored`, which \
+                         vendors what the patch service serves now"
+                    ),
+                    moved,
+                    "{refused}"
+                );
+                assert_eq!(
+                    refused.detail().matches("`socket-patch ").count(),
+                    usize::from(moved),
+                    "{refused}"
+                );
                 let asked = crate::vendor::redownload::restore_follows_list(&entry, &record, &cfg);
                 assert_eq!(asked.await, moved, "{says}");
             }
@@ -14795,7 +14818,8 @@ mod tests {
                     vec![listed(DARWIN, Listed::Unlisted), served(LINUX)],
                     true,
                     "nokogiri@1.18.10 is not vendored: the patch registry does not list \
-                     arm64-darwin. Vendored mode needs every locked platform, and a re-run does \
+                     arm64-darwin. Vendored mode needs a gem, patched or upstream's own, for every \
+                     locked platform, and a re-run does \
                      not change what the registry lists: this is settled once the lockfile no \
                      longer names arm64-darwin (`bundle lock --remove-platform arm64-darwin`), \
                      or the registry lists a gem for every locked platform.",
@@ -14807,7 +14831,8 @@ mod tests {
                     ],
                     true,
                     "nokogiri@1.18.10 is not vendored: the patch registry does not list \
-                     arm64-darwin. Vendored mode needs every locked platform, and a re-run does \
+                     arm64-darwin. Vendored mode needs a gem, patched or upstream's own, for every \
+                     locked platform, and a re-run does \
                      not change what the registry lists: this is settled once the lockfile no \
                      longer names arm64-darwin (`bundle lock --remove-platform arm64-darwin`), \
                      or the registry lists a gem for every locked platform.",
@@ -14825,8 +14850,9 @@ mod tests {
                     Vec::new(),
                     true,
                     "nokogiri@1.18.10 is not vendored: the patch registry does not list \
-                     arm64-darwin and x86_64-linux-gnu. Vendored mode needs every locked \
-                     platform, and a re-run does not change what the registry lists: this is \
+                     arm64-darwin and x86_64-linux-gnu. Vendored mode needs a gem, patched or \
+                     upstream's own, for every locked platform, and a re-run does not change what \
+                     the registry lists: this is \
                      settled once the lockfile no longer names arm64-darwin and \
                      x86_64-linux-gnu (`bundle lock --remove-platform arm64-darwin \
                      x86_64-linux-gnu`), or the registry lists a gem for every locked platform.",
@@ -14949,8 +14975,9 @@ mod tests {
                 assert_eq!(
                     detail,
                     "nokogiri@1.18.10 was not brought up to date: no patched build yet for java \
-                     (arm64-darwin and x86_64-linux-gnu have one). Vendored mode needs every \
-                     locked platform; its vendored copy stays in force as it is."
+                     (arm64-darwin and x86_64-linux-gnu have one). Vendored mode needs a gem, \
+                     patched or upstream's own, for every locked platform; its vendored copy stays \
+                     in force as it is."
                 );
                 assert_eq!(ts::tree_snapshot(&root), before, "dry_run={dry_run}");
             }
@@ -14982,7 +15009,8 @@ mod tests {
                 assert_eq!(
                     detail,
                     "nokogiri@1.18.10 was not brought up to date: the patch registry does not \
-                     list x86_64-linux-gnu. Vendored mode needs every locked platform, and a \
+                     list x86_64-linux-gnu. Vendored mode needs a gem, patched or upstream's own, \
+                     for every locked platform, and a \
                      re-run does not change what the registry lists: this is settled once the \
                      lockfile no longer names x86_64-linux-gnu (`bundle lock --remove-platform \
                      x86_64-linux-gnu`), or the registry lists a gem for every locked platform; \
@@ -15021,7 +15049,8 @@ mod tests {
         /// download and nothing written.
         #[tokio::test]
         async fn a_platform_patch_that_is_not_served_is_a_skip_that_downloads_nothing() {
-            const NEEDS: &str = "Vendored mode needs every locked platform";
+            const NEEDS: &str =
+                "Vendored mode needs a gem, patched or upstream's own, for every locked platform";
             const HOSTED: &str = "`scan --mode hosted` can patch the others now.";
             let mut cases: Vec<(Vec<Served>, String)> = vec![
                 (
@@ -15113,8 +15142,9 @@ mod tests {
                         detail,
                         format!(
                             "nokogiri@1.18.10 was not brought up to date: {none} \
-                             x86_64-linux-gnu (arm64-darwin has one). Vendored mode needs every \
-                             locked platform; its vendored copy of an earlier patch stays in \
+                             x86_64-linux-gnu (arm64-darwin has one). Vendored mode needs a gem, \
+                             patched or upstream's own, for every locked platform; its vendored \
+                             copy of an earlier patch stays in \
                              force as it is."
                         )
                     );
@@ -15141,8 +15171,9 @@ mod tests {
                         detail,
                         format!(
                             "nokogiri@1.18.10 was not brought up to date: {none} java \
-                             (arm64-darwin and x86_64-linux-gnu have one). Vendored mode needs \
-                             every locked platform; its vendored copy stays in force as it is."
+                             (arm64-darwin and x86_64-linux-gnu have one). Vendored mode needs a \
+                             gem, patched or upstream's own, for every locked platform; its \
+                             vendored copy stays in force as it is."
                         )
                     );
                     assert_eq!(ts::tree_snapshot(&root), before, "dry_run={dry_run}");
@@ -15182,7 +15213,8 @@ mod tests {
                         format!(
                             "nokogiri@1.18.10 was not brought up to date: no patched build \
                              {none} for x86_64-linux-gnu (arm64-darwin has one). Vendored mode \
-                             needs every locked platform; its vendored copy is missing or \
+                             needs a gem, patched or upstream's own, for every locked platform; \
+                             its vendored copy is missing or \
                              damaged and cannot be rebuilt until then."
                         )
                     );
@@ -15590,7 +15622,8 @@ mod tests {
         fn the_line_of_an_unpatched_platform_ends_with_what_the_gem_is_left_with() {
             const GEM: &str = "nokogiri@1.18.10";
             const NONE_YET: &str = "no patched build yet for arm64-darwin";
-            const NEEDS: &str = "Vendored mode needs every locked platform";
+            const NEEDS: &str =
+                "Vendored mode needs a gem, patched or upstream's own, for every locked platform";
             let yet = NoPatchedBuild {
                 yet: vec![DARWIN],
                 ..NoPatchedBuild::default()
@@ -15743,7 +15776,8 @@ mod tests {
                 .await;
                 unwrap_refused(outcome)
             }
-            const NEEDS: &str = "Vendored mode needs every locked platform";
+            const NEEDS: &str =
+                "Vendored mode needs a gem, patched or upstream's own, for every locked platform";
             let cases: [(Vec<Served>, String); 3] = [
                 (
                     vec![served(DARWIN), unserved(LINUX, "pending_build")],
@@ -16486,6 +16520,23 @@ mod tests {
                     .await
                     .expect_err("an edited ledger entry is refused");
                 assert!(format!("{refused:?}").contains(why), "{refused:?}");
+                // Only the list that names another patch has a remedy, the
+                // scan that vendors the copy again from it, named once and
+                // with no rollback before it.
+                let replaced = why.starts_with("the gem's fix");
+                assert_eq!(
+                    refused.detail().ends_with(
+                        "Nothing was restored. Run `socket-patch scan --mode vendored`, which \
+                         vendors what the patch service serves now"
+                    ),
+                    replaced,
+                    "{refused}"
+                );
+                assert_eq!(
+                    refused.detail().matches("`socket-patch ").count(),
+                    usize::from(replaced),
+                    "{refused}"
+                );
                 assert!(!tree.exists(), "nothing is unpacked: {why}");
                 assert_eq!(downloads(&server).await.len(), fetched, "{why}");
             }
