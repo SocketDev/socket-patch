@@ -641,18 +641,15 @@ impl GemBuildView {
             for built in &entry.gem_builds {
                 let purl = built.purl(&entry.base_purl);
                 let upstream = built.is_upstream();
-                // A purl the view already attests under another patch
-                // keeps its own record and the outcome of its own check:
-                // no tree of this copy says anything of it, as for a
-                // hosted build. A record of the tree's own patch is of
-                // the same build, which the committed tree attests.
-                let own = |held: &PatchRecord| !upstream && held.uuid == built.uuid;
-                if view.patches.get(&purl).is_some_and(|held| !own(held)) {
+                // A purl the view already attests keeps its own record,
+                // and the outcome of its own check: no tree of this copy
+                // says anything of it, as for a hosted build.
+                if view.patches.contains_key(&purl) {
                     continue;
                 }
-                view.patches
-                    .entry(purl.clone())
-                    .or_insert_with(|| match upstream {
+                view.patches.insert(
+                    purl.clone(),
+                    match upstream {
                         // A tree of upstream's own gem, named for the
                         // document alone: what it is affected by, as the
                         // record of the gem's patch states it. No copy is
@@ -663,7 +660,8 @@ impl GemBuildView {
                             files: entry.gem_tree_files(&built.platform, &record.files),
                             ..record.clone()
                         },
-                    });
+                    },
+                );
                 builds.insert(
                     purl.clone(),
                     GemBuildInfo {
@@ -2604,30 +2602,6 @@ mod tests {
         let mut vendored = vec![key.to_string()];
         builds.expand(&mut vendored);
         assert_eq!(vendored, [linux], "only the tree the view did not attest");
-
-        // A record of the tree's OWN patch is of the same build: the
-        // committed tree attests it, and the record stays the view's.
-        let mut plan = vendored_gem_plan(key, |entry| {
-            entry.gem_builds = vec![
-                gem_build("arm64-darwin", DARWIN),
-                gem_build("x86_64-linux-gnu", U2),
-            ];
-        });
-        let same = PatchRecord {
-            description: "the build's own record".to_string(),
-            ..record(DARWIN)
-        };
-        plan.view.patches.insert(darwin.to_string(), same.clone());
-        let builds = GemBuildView::of(&plan).expect("a gem vendored as platform gems");
-        assert_eq!(builds.view().patches[darwin], same, "kept as it is");
-        assert_eq!(builds.builds()[darwin].gem_fix, U1);
-        let mut vendored = vec![key.to_string()];
-        builds.expand(&mut vendored);
-        assert_eq!(
-            vendored,
-            [darwin, linux],
-            "both trees are the copy's to attest"
-        );
     }
 
     /// The gem itself stays the attested package where the ledger does not

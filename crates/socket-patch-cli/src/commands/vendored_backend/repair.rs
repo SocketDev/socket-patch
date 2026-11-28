@@ -916,10 +916,7 @@ impl VendoredBackend<'_> {
                     common.json,
                     &candidate.purl,
                     "vendor_artifact_redownload_failed",
-                    match error {
-                        vendor::redownload::RestoreError::ListMoved(detail)
-                        | vendor::redownload::RestoreError::Failed(detail) => detail,
-                    },
+                    error.detail().to_string(),
                 ),
             }
         }
