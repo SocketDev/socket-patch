@@ -3602,8 +3602,20 @@ pub async fn preview_locked_builds(
         let moved = moved_sources(project_root, service, uuid, name, copy_rel, &trees, None);
         let sources = moved.await?;
         let cfg = service.filter(|cfg| cfg.service_enabled())?;
-        let served = served_builds(cfg, name, &trees, &sources).await;
-        return served.is_ok().then(|| builds_of(sources));
+        // A patched build the list names that is not served yet is the
+        // wet run's skip, with the copy left in force
+        // ([`wired_copy_failed`]): the caller says so of an intact copy.
+        return match served_builds(cfg, name, &trees, &sources).await {
+            Ok(_) => Some(builds_of(sources)),
+            Err(outcome) => match *outcome {
+                VendorOutcome::Refused { code, detail }
+                    if code == super::VENDOR_PREBUILT_PLATFORM_PENDING =>
+                {
+                    Some(LockedBuildsPreview::Refused { code, detail })
+                }
+                _ => None,
+            },
+        };
     }
     let standing = match hosted {
         true => Standing::Hosted,
@@ -14496,6 +14508,15 @@ mod tests {
                 detail.ends_with("; its vendored copy stays in force as it is."),
                 "{detail}"
             );
+            assert_eq!(ts::tree_snapshot(&root), before);
+            // A scan's preview says the same skip, not a copy in step.
+            match preview_locked_builds(&root, NOKO, UUID, false, Some(&cfg)).await {
+                Some(LockedBuildsPreview::Refused { code, detail: said }) => {
+                    assert_eq!(code, crate::vendor::VENDOR_PREBUILT_PLATFORM_PENDING);
+                    assert!(detail.starts_with(&said), "{said} / {detail}");
+                }
+                previewed => panic!("{previewed:?}"),
+            }
             assert_eq!(ts::tree_snapshot(&root), before);
 
             // An entry that names no build of its trees (a development

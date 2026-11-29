@@ -328,6 +328,15 @@ impl VendorPreview {
                     row.gem_builds = builds;
                     continue;
                 }
+                // A patched build the list names is not served yet: the
+                // wet run skips the gem and leaves its intact copy in
+                // force as it is (`wired_copy_failed`).
+                Some(LockedBuildsPreview::Refused { code, detail })
+                    if vendored && code == VENDOR_PREBUILT_PLATFORM_PENDING =>
+                {
+                    let detail = format!("{detail}; its vendored copy stays in force as it is.");
+                    (code, detail)
+                }
                 // What the wet run leaves a vendored copy with is the
                 // copy as it is.
                 Some(LockedBuildsPreview::Refused { .. }) if vendored => continue,
