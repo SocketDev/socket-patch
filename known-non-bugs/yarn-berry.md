@@ -105,3 +105,6 @@ One line per item. Moved from state/yarn-berry.md on 2026-11-27 (runs 1-48); app
 - `SOCKET_PATCH_MIRROR_URL` with an uppercase scheme (`HTTP://`) is a usage error, exit 2 ("not an http(s) URL"); an uppercase host is accepted and matches the lowercase pin (run 49).
 - A mirrored pin read without the mirror setting is on an unconfigured host: `rollback` says "Manifest not found", and a scan under another base warns `redirect_pin_on_unconfigured_host` (documented in CLI_CONTRACT "What every command reads") (run 49).
 - An unreachable or 404 mirror: `redirect_mirror_unavailable`, exit 0, nothing written (documented) (run 49).
+- A mirror pin rolled back with `SOCKET_PATCH_MIRROR_URL` unset says "No patches in this project; nothing to roll back" (JSON `manifest_not_found`). Documented in CLI_CONTRACT "Patch mirror", *What every command reads*: without the setting a mirror pin is not a hosted pin (run 50).
+- A 4.19.0-written lock installed with yarn 4.0.2 `--immutable` fails YN0028 (`version: 10` → `8`, checksum respelled); the unpatched lock fails the same way (run 50).
+- `vex -o <file>` is `--org`; the output flag is `-O` (run 50).
