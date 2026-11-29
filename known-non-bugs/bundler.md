@@ -238,3 +238,7 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - After `bundle remove` of the only parent of a vendored (or hosted) transitive gem, the line socket-patch added keeps that gem in the bundle; `scan`, `vendor --check` and `vex` still count it, and rollback takes the line out. The added line is a pin by design (2026-11-28).
 - Text added inside the `# added by socket-patch (transitive dependency)` comment of a hosted transitive line makes rollback keep the line as the user's own, without `source:`. Contrived (2026-11-28).
 - A trailing comment appended to a vendored `gem` line does not block rollback (#988); any other edit of the line does and is filed as #2338, so don't re-file it per edit (2026-11-28).
+- A hosted or vendored scan patches fewer gems than the mock serves: the lock resolved other versions than the mock was started with (check the `batch` request body). Harness mistake (11-29).
+- Hosted next steps say "Commit Gemfile and Gemfile.lock" in a library whose lock is git-ignored: a clone without the lock resolves the same lock from the Gemfile's `source:` options and loads the patched gems. Not filed (11-29).
+- `bundle lock --add-platform <p>` on a hosted platform gem with no prebuild for `<p>` adds the patched `ruby` gem (a source build on that platform): Bundler's resolution; re-scan, `vex` and rollback handle it (11-29).
+- `vendor --revert <purl>` is a usage error: `vendor --revert` takes no package; `remove <purl>` unwinds one gem (11-29).
