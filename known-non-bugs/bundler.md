@@ -242,3 +242,6 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - Hosted next steps say "Commit Gemfile and Gemfile.lock" in a library whose lock is git-ignored: a clone without the lock resolves the same lock from the Gemfile's `source:` options and loads the patched gems. Not filed (11-29).
 - `bundle lock --add-platform <p>` on a hosted platform gem with no prebuild for `<p>` adds the patched `ruby` gem (a source build on that platform): Bundler's resolution; re-scan, `vex` and rollback handle it (11-29).
 - `vendor --revert <purl>` is a usage error: `vendor --revert` takes no package; `remove <purl>` unwinds one gem (11-29).
+- Bundler 2.5.22 prints "Cannot write a changed lockfile while frozen." on a deployment install of a hosted or vendored Bundler 4 lock and still completes: it prints the same on the unpatched lock (11-29).
+- Agent `rollback` of every patch leaves `.socket/manifest.json` as `{"patches": {}}` in a project that had no `.socket/`: not gem-specific, harmless, not filed (11-29).
+- `scan` in a directory with a `Gemfile` but no `Gemfile.lock` reports the gems of the running Ruby's gem home and "No patches available": nothing is written (11-29).
