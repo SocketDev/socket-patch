@@ -118,3 +118,7 @@ Moved from state/uv.md on 2026-11-27 when the state file was compacted. Search w
 - After a byte-identical rollback under `UV_LINK_MODE=symlink`, deleting the uv cache breaks the venv (its files are symlinks into the cache). That's uv behaviour, not ours (run 30).
 - The hosted platform-wheel refusal now also withholds interpreter-bound pure wheels (`cp311-none-any`), as of #1053; the run-28 note above about it being treated as portable is superseded.
 - (2026-11-27) uv.lock with only the root project beside a requirements.txt that pins six: vendored refuses `pypi_uv_lock_package_missing` (correct: uv.lock governs). Its remedy "run `uv lock` first" is a no-op there (uv lock writes the same lock); friction only, not filed.
+- Hosted mock artifact URL outside the patch-server path shape (`/patch/pypi/<name>/<ver>/<token>/<uuid>/<wheel>`) → `redirect_unattributable` (harness, run 49).
+- `--patch-mirror-url` on the same host as the existing pin's origin, outside the mirror base → `redirect_uv_lock_unsupported` + `redirect_mirror_pin_not_moved`: by contract that pin is the user's (run 49).
+- A pin on a `--patch-server-url` origin isn't taken over onto a mirror. Only Socket's patch server or the new origin are, per the contract (run 49).
+- Vendored into uv.lock while a Bazel pip hub reads an exported requirements file holding the package: the hub builds unpatched bytes and vex says `not_affected`. Acknowledged as "not judged yet" in `bazel/built.rs` tests (experimental Bazel). Not filed (run 49).
