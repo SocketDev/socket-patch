@@ -16196,10 +16196,14 @@ mod tests {
             assert_eq!(downloads(&withdrawn).await, Vec::<String>::new());
             let (_unserved, cfg) =
                 service(UUID, &[unserved(DARWIN, "pending_build"), upstream(LINUX)]).await;
-            assert!(
-                preview(&root, &cfg).await.is_none(),
-                "the copy stays as it is, as in the wet run"
-            );
+            // The wet run skips the gem and leaves the copy as it is; the
+            // preview says that skip rather than a copy in step.
+            match preview(&root, &cfg).await {
+                Some(LockedBuildsPreview::Refused { code, .. }) => {
+                    assert_eq!(code, crate::vendor::VENDOR_PREBUILT_PLATFORM_PENDING)
+                }
+                other => panic!("the wet run's pending skip: {other:?}"),
+            }
         }
 
         /// The preview words a skip as the wet run does when the Gemfile
