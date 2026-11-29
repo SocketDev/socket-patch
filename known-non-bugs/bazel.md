@@ -10,3 +10,4 @@
 - 2026-11-27: `vex` says `not_affected` of an agent-mode Go patch in a gazelle workspace. Documented: the Go VEX cell is "Supported with a hosted or vendored patch", and the table says not to publish that document.
 - 2026-11-27: no `.bazelignore` pair is added beside a line `.socket/` or `./.socket/vendor/golang`. By design (`plain` in `crates/socket-patch-core/src/bazel/ignore.rs` and its unit test). Only a real Bazel that walks such a directory would make it a bug.
 - 2026-11-27: agent, hosted and vendored mode exiting 0 in a "Not supported" cell is documented ("Not supported does not mean that the command refuses"). The missing message for agent mode is #2311.
+- 2026-11-29: `.socket/manifest.json` stays after `scan --mode agent` and `rollback --yes` in a Bazel workspace. Not Bazel's: v5.1.0 and a project in no workspace leave it too (Cargo, rules_rust fixture).
