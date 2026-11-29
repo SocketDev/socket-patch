@@ -88,3 +88,6 @@ One line per ruled-out false positive or documented limitation. Search with `git
 - With several exported pylocks (`--with dev` → `pylock.toml`, `--with test` → `pylock.test.toml`), hosted warns `redirect_uv_entry_not_found` for each package a pylock deliberately doesn't list, and vendored repeats one generic "wiring pylock.test.toml, pylock.toml" warning per package. Cosmetic, handed to pip (r26).
 - `list --json` reports patches as `events[]` with `action: discovered`, not a `patches` array. Not a bug.
 - Hosted / vendored `rollback` on Poetry 1.4+ (1.8.5, 2.5.2): the next `poetry install` prints "Updating six (… -> 1.16.0)" and restores upstream bytes, so the generic reinstall note is right there (r29). Only 1.0–1.3 are wrong (#2320).
+- Root vendored run on a non-root tree leaves `.socket/` root-owned, so the owner's `vendor --revert` fails with "Check that ./.socket is writable". PR #1636 keeps lockfile owners and lists new `.socket/` files as a deliberate follow-up (r30).
+- Poetry 1.8 `install --sync` without `--with dev` keeps a package from an optional group that an earlier `--with dev` installed. Same on a pristine lock; it's Poetry's behavior (r30).
+- Hosted `scan --dry-run` re-run says "Would patch 1 package" when the pin is already in place, while the real re-run says "already on hosted patches" and writes nothing. Cosmetic (r30).
