@@ -72,3 +72,4 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - vlt runs `prepare` for a `file:` directory dependency (1.0.10 … 1.4.0), so the vendored `prepare` refusal is right; registry nodes never run prepare-family scripts.
 - npm hosted / vendored rollback's "unwired packages keep their patched bytes" note is true on npm (the copy stays until `npm ci`); only the vlt note is false (#2323, 2026-11-27).
 - vlt 1.4.0 … 1.9.0 still write `lockfileVersion: 1` with root edge key `file~_d`; no new lock format to refuse (2026-11-27).
+- `vlt deploy` output of an agent-mode project is pristine: deploy installs fresh from the lock, like `vlt ci` (2026-11-29).
