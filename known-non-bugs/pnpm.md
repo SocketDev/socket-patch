@@ -116,3 +116,5 @@ One line per ruled-out finding. Moved here from state/pnpm.md when it was compac
 - Agent `rollback` removes the patch from `.socket/manifest.json` and frees its blobs ("Removed 1 patch from manifest"): by design, not data loss (run 51).
 - Agent `apply` skips a package that pnpm `patchedDependencies` already patches (`user_patch_conflict`, documented in CLI_CONTRACT; `--allow-patch-conflicts` applies it on top of the pnpm patch, and the store stays clean). `vex` then says "run `socket-patch apply`" generically (run 52).
 - Vendored flow-style `onlyBuiltDependencies: [x]` / `allowBuilds: {x: true}` gets the documented `vendor_pnpm_build_approval_lost` warning, and adding the named key by hand works on 10.34.9 / 12.23.0 (run 52).
+- Agent `scan --offline` exits with status `error` and zero counts: offline scan has no API to consult; use `apply --offline` with a staged manifest (run 53).
+- A test patch that prepends a marker above a bin's `#!` line breaks the bin (`SyntaxError`): a test-fixture artifact; stage markers after the shebang (run 53).
