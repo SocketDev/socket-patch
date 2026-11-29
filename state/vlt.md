@@ -50,5 +50,4 @@ Full list: `known-non-bugs/vlt.md` (search it with `git grep`). Most likely to b
 - `vlt update` re-resolves exact specs and drops a hosted pin (documented).
 - A mock `/patches/batch` that answers every request gives false `partial_failure`; filter by the request body.
 - #941 (brotli rollback restores gzip) was closed not_planned; don't re-file.
-- `vex --json` needs `-O <file>` (`json_requires_output`).
 - Agent-mode `vlt deploy` output is pristine (deploy installs fresh, like `vlt ci`).
