@@ -61,7 +61,7 @@ Moved from state/pip.md on 2026-11-26 when the state file was compacted. Search 
 - Hosted `rollback` only recognises hosted URLs of the shape `/patch/pypi/<name>/<ver>/<tok>/<uuid>/<file>`; a mock without that path gets "Manifest not found".
 - Agent mode doesn't crawl `pip install --target <dir>` trees; it reports the package `[NOT INSTALLED]` with a skip hint (not silent). Hosted works for such projects.
 - In the sandbox, the CLI can't reach pypi.org directly (`NO_PROXY` lists it), so hosted `rollback`'s upstream lookup fails with "error sending request". Run with `NO_PROXY=localhost,127.0.0.1`.
-- pip 24 refuses hashed constraints next to an unhashed root, so constraint-only hash layouts aren't a socket-patch case.
+- pip 20.3–26.0 refuse hashed constraints next to an unhashed root, so on those versions a constraint-only hash layout fails before socket-patch touches it. pip ≥ 26.1 accepts it, and vendored mode breaks it: #2357 (2026-11-29). Hosted is fine there.
 - A SIGKILLed scan can leave `.socket-stage-<file>-<uuid>` in the project root, and later runs don't remove it; SIGTERM leaves nothing. Not filed (inherent to SIGKILL, cross-ecosystem).
 - Hosted refuses bare URL / bare path lines (no `name @`) and `${VAR}` pins with `redirect_requirements_entry_not_found`, exit 0 (the documented hosted-refusal posture).
 - A hosted rollback restores a pip-equivalent line, not the original bytes (comment spacing, joined continuations, `(==X)` → `==X`, case).
@@ -110,3 +110,5 @@ Moved from state/pip.md on 2026-11-26 when the state file was compacted. Search 
 - A hand-written pylock with `dependency-groups` + `'dev' in dependency_groups` markers, hosted or vendored: `vex` against a venv that installed only `--group pylock.toml:web` still attests the `dev` package. Documented: hosted with nothing installed attests from the lock pin; vendored attests the committed artifact (CLI_CONTRACT "Verification basis") (2026-11-27).
 - Vendored over a latin-1 PEP 263 requirements.txt refuses every package ("not UTF-8 text"), exit 1, nothing written: fail-closed like the hosted twin (2026-11-27).
 - With `--patch-mirror-url <host>/mirror`, a requirements.txt pin in the patch-server path shape under another repository of the same host (`<host>/other/patch/pypi/…`) is left alone with `redirect_pin_on_unconfigured_host`, and list / vex ignore it: the contract's "fork on the mirror's host" rule (2026-11-28).
+- Vendored with `--patch-mirror-url`: a `six @ <mirror-host>/other/patch/pypi/…` fork (outside the mirror base) is refused as `pypi_requirement_not_pinned`, exit 1, the other package still wired. It is the project's own source by the contract's mirror rules (2026-11-29).
+- A `-r`-include pin kept vendored under a hosted run (`redirect_requirements_takeover_unreachable`) is counted "left to patch" in the closing totals: the cross-ecosystem #2304 (PyPI evidence commented there, 2026-11-29). Don't file it separately.
