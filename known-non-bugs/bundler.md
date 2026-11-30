@@ -245,3 +245,7 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - Bundler 2.5.22 prints "Cannot write a changed lockfile while frozen." on a deployment install of a hosted or vendored Bundler 4 lock and still completes: it prints the same on the unpatched lock (11-29).
 - Agent `rollback` of every patch leaves `.socket/manifest.json` as `{"patches": {}}` in a project that had no `.socket/`: not gem-specific, harmless, not filed (11-29).
 - `scan` in a directory with a `Gemfile` but no `Gemfile.lock` reports the gems of the running Ruby's gem home and "No patches available": nothing is written (11-29).
+- `scan --mode agent` leaving only `.socket/manifest.json` (no `.socket/blobs/`): a mock artifact. The repo's stand-in serves a patch view without `blobContent`; with it the scan keeps the blobs, and `apply --offline` works after a reinstall (11-30).
+- Hosted `rollback` prints "1 unwired package keeps its patched bytes in installed trees" for a gem of an `optional: true` group that is not installed at all: the generic note, as for vendored-only gems (11-30).
+- Hosted `vex` attests a gem of an optional group that this machine has not installed: the statement is read from the lock, which pins the patched build for every machine that does install it (11-30).
+- Agent `scan` skips a patched gem of an optional group that is not installed, with "[skip] … (not installed; run your package manager's install first, or `socket-patch scan --mode vendored` …)": the message names the step (11-30).
