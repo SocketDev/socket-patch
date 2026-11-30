@@ -126,6 +126,9 @@ pub(crate) struct ServedReference {
     /// serves them, each with the patch of its patched build if it has
     /// one; `None` when the reference carries no list.
     pub gem_builds: Option<Vec<GemPlatformChecksum>>,
+    /// gem: the index URL of that registry, which serves the gem file of
+    /// each platform it lists at `gems/<file>`.
+    pub gem_index_url: Option<String>,
 }
 
 impl ServedReference {
@@ -141,6 +144,7 @@ impl From<VendorReference> for ServedReference {
             archive: reference.archive,
             secondary: reference.secondary,
             gem_builds: reference.gem_builds,
+            gem_index_url: reference.gem_index_url,
         }
     }
 }
@@ -234,6 +238,28 @@ pub(crate) async fn fetch_served_reference(
     };
     let outcome = client
         .fetch_vendor_reference(
+            uuid,
+            cfg.use_public_proxy,
+            cfg.vendor_url.as_deref(),
+            cfg.patch_server_url.as_deref(),
+        )
+        .await;
+    served_reference(outcome)
+}
+
+/// [`fetch_served_reference`] as an advisory question, for a caller that
+/// leaves things as they are when it gets no answer: one short attempt,
+/// outside the retry ladder and the circuit breaker
+/// ([`crate::api::client::ApiClient::fetch_vendor_reference_once`]).
+pub(crate) async fn ask_served_reference(
+    cfg: &VendorServiceConfig,
+    uuid: &str,
+) -> ServiceArtifact<ServedReference> {
+    let Some(client) = cfg.client.as_ref() else {
+        return ServiceArtifact::Unavailable("vendor service not configured".to_string());
+    };
+    let outcome = client
+        .fetch_vendor_reference_once(
             uuid,
             cfg.use_public_proxy,
             cfg.vendor_url.as_deref(),
@@ -459,6 +485,25 @@ pub(crate) async fn fetch_verified_artifact(
     cfg: &VendorServiceConfig,
     artifact: Option<&SecondaryArtifact>,
 ) -> SecondaryArtifactResult {
+    fetch_verified(cfg, artifact, false).await
+}
+
+/// [`fetch_verified_artifact`] for a gem file a patch registry lists as
+/// upstream's own: it is taken from the patch service alone, so no
+/// redirect is followed
+/// ([`crate::api::client::ApiClient::download_registry_gem`]).
+pub(crate) async fn fetch_verified_registry_gem(
+    cfg: &VendorServiceConfig,
+    artifact: &SecondaryArtifact,
+) -> SecondaryArtifactResult {
+    fetch_verified(cfg, Some(artifact), true).await
+}
+
+async fn fetch_verified(
+    cfg: &VendorServiceConfig,
+    artifact: Option<&SecondaryArtifact>,
+    registry_gem: bool,
+) -> SecondaryArtifactResult {
     let Some(client) = cfg.client.as_ref() else {
         return SecondaryArtifactResult::Failed("vendor service not configured".to_string());
     };
@@ -470,6 +515,7 @@ pub(crate) async fn fetch_verified_artifact(
     // live request (its debug lines print here, where this call's would).
     let downloaded = match artifact.prefetched.as_ref().and_then(|p| p.take()) {
         Some(held) => held.release(),
+        None if registry_gem => client.download_registry_gem(&artifact.url).await,
         None => client.download_artifact(&artifact.url).await,
     };
     let bytes = match downloaded {

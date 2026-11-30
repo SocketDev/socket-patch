@@ -336,6 +336,9 @@ pub struct ApiClient {
     /// here so every blob/tarball download shares one connection pool
     /// instead of paying a fresh TLS-config build + handshake per request.
     plain: reqwest::Client,
+    /// `plain` that follows no redirect: for a download that must come
+    /// from the host it is asked of ([`Self::download_registry_gem`]).
+    plain_no_redirect: reqwest::Client,
     api_url: String,
     /// Bearer token; always `None` on an [`ApiRoute::Proxy`] client.
     api_token: Option<String>,
@@ -555,6 +558,12 @@ impl VendorRetryPolicy {
 /// `service` fails closed — the existing miss policy).
 pub(crate) const VENDOR_BREAKER_THRESHOLD: u32 = 2;
 
+/// Bound on an advisory reference read
+/// ([`ApiClient::fetch_vendor_reference_once`]): a service that answers
+/// does so well inside it, and one that does not costs the run this much
+/// and no retry.
+pub(crate) const ADVISORY_REFERENCE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The jitter key of the package-reference POST's retries (archive and
 /// artifact downloads are keyed by their URL).
 const VENDOR_REFERENCES_KEY: &str = "POST vendor package references";
@@ -629,7 +638,8 @@ impl ApiClient {
         };
         Self {
             client: api_client(api_token.as_deref(), &timeouts),
-            plain: plain_client(&timeouts),
+            plain: plain_client(&timeouts, true),
+            plain_no_redirect: plain_client(&timeouts, false),
             api_url,
             api_token,
             route: options.route,
@@ -715,7 +725,8 @@ impl ApiClient {
     /// cloning the client.
     pub fn with_api_timeouts(mut self, timeouts: ApiTimeouts) -> Self {
         self.client = api_client(self.api_token.as_deref(), &timeouts);
-        self.plain = plain_client(&timeouts);
+        self.plain = plain_client(&timeouts, true);
+        self.plain_no_redirect = plain_client(&timeouts, false);
         self
     }
 
@@ -1821,6 +1832,45 @@ impl ApiClient {
         outcome
     }
 
+    /// [`Self::fetch_vendor_reference`] as an advisory question, one whose
+    /// caller goes on as it was when it gets no answer: ONE attempt, bounded
+    /// by [`ADVISORY_REFERENCE_TIMEOUT`], never retried, and outside the
+    /// circuit breaker, which neither counts its failure nor is reset by
+    /// its answer. So a service that is down costs such a caller one short
+    /// attempt, and cannot make the run's real requests fail unasked. While
+    /// the breaker is open the service is down for this run and nothing is
+    /// asked. Always a request of its own: no plan answers it.
+    pub(crate) async fn fetch_vendor_reference_once(
+        &self,
+        uuid: &str,
+        free_only: bool,
+        vendor_url: Option<&str>,
+        patch_server_url: Option<&str>,
+    ) -> VendorServiceOutcome<VendorReference> {
+        if let Some(refused) = self.vendor_request_refused(uuid) {
+            return VendorServiceOutcome::Failed(refused);
+        }
+        let uuids = [uuid.to_string()];
+        let asked = tokio::time::timeout(
+            ADVISORY_REFERENCE_TIMEOUT,
+            self.request_vendor_references_once(&uuids, free_only, vendor_url),
+        )
+        .await;
+        match asked {
+            Ok(Ok(results)) => match results.get(uuid) {
+                Some(result) => vendor_reference(result, patch_server_url),
+                None => VendorServiceOutcome::Failed(ApiError::Other(format!(
+                    "package response missing a result for {uuid}"
+                ))),
+            },
+            Ok(Err((e, _))) => VendorServiceOutcome::Failed(e),
+            Err(_) => VendorServiceOutcome::Failed(ApiError::Network(format!(
+                "no answer within {}s",
+                ADVISORY_REFERENCE_TIMEOUT.as_secs()
+            ))),
+        }
+    }
+
     /// [`Self::fetch_vendor_reference`] for several patches in ONE request
     /// (per [`MAX_REFERENCE_BATCH`] uuids): the outcome of each of `uuids`,
     /// in their order. `Err` when no answer was had at all (a refused or
@@ -2279,6 +2329,24 @@ impl ApiClient {
         max_bytes: u64,
         noun: &str,
     ) -> Result<ServeDownload, VendorAttemptError> {
+        self.serve_get_once_with(true, url, max_bytes, noun).await
+    }
+
+    /// [`Self::serve_get_once`] with the plain client (`follow_redirects`)
+    /// or its twin that follows no redirect. Only for that twin is a
+    /// redirect an answer of its own: a terminal miss, like a 404. The
+    /// client that follows redirects answers as it always did.
+    async fn serve_get_once_with(
+        &self,
+        follow_redirects: bool,
+        url: &str,
+        max_bytes: u64,
+        noun: &str,
+    ) -> Result<ServeDownload, VendorAttemptError> {
+        let client = match follow_redirects {
+            true => &self.plain,
+            false => &self.plain_no_redirect,
+        };
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err((
                 ApiError::Other(format!(
@@ -2293,7 +2361,7 @@ impl ApiClient {
         // below gets its own (larger) bound — archives can be big.
         let sent = tokio::time::timeout(
             self.vendor_retry.attempt_timeout,
-            self.plain
+            client
                 .get(url)
                 .header(header::ACCEPT, "application/octet-stream")
                 .send(),
@@ -2327,6 +2395,11 @@ impl ApiClient {
             // 404 (build_failed / not stored) and 410 (withdrawn) are terminal
             // misses; the caller decides build-fallback vs hard-fail.
             StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(ServeDownload::NotFound),
+            // The gem's registry answered a redirect to the client that
+            // follows none: the gem is not served here.
+            status if !follow_redirects && status.is_redirection() => {
+                return Ok(ServeDownload::NotFound)
+            }
             // 408 = the archive is still building (Retry-After) — the
             // caller's pending policy, never retried here.
             StatusCode::REQUEST_TIMEOUT => return Ok(ServeDownload::Pending),
@@ -2380,6 +2453,20 @@ impl ApiClient {
     /// reference promised should be present).
     pub(crate) async fn download_artifact(&self, url: &str) -> Result<Vec<u8>, ApiError> {
         artifact_download_result(self.download_vendor_archive(url, None).await, url)
+    }
+
+    /// [`Self::download_artifact`] for a gem file a patch registry lists
+    /// as upstream's own (`<index>/gems/<file>`), which a vendored copy
+    /// takes from the patch service and from nowhere else: no redirect is
+    /// followed, and one the registry answers is the gem not being served
+    /// ("artifact not found").
+    pub(crate) async fn download_registry_gem(&self, url: &str) -> Result<Vec<u8>, ApiError> {
+        let outcome = self
+            .retry_vendor(url, "vendor package download", None, || {
+                self.serve_get_once_with(false, url, MAX_VENDOR_PACKAGE_BYTES, "vendor package")
+            })
+            .await;
+        artifact_download_result(outcome, url)
     }
 
     /// The first attempt of [`Self::download_artifact`] alone: `Ok` with
@@ -2632,6 +2719,10 @@ pub(crate) struct VendorReference {
     /// serves them (`registryOverride.identifiers.gemBuilds`); `None` when
     /// the reference carries no list.
     pub gem_builds: Option<Vec<crate::patch::redirect::GemPlatformChecksum>>,
+    /// gem: the index URL of that registry (`registryOverride.indexUrl`,
+    /// its host rewritten like every artifact URL): where the registry
+    /// serves the gem file of each platform it lists, `gems/<file>`.
+    pub gem_index_url: Option<String>,
 }
 
 /// Outcome of [`ApiClient::fetch_vendor_package`], and, with the
@@ -2682,14 +2773,19 @@ fn vendor_reference(
     if let Some(miss) = reference_miss(&result.status) {
         return miss;
     }
-    let gem_builds = result
-        .registry_override
-        .as_ref()
-        .and_then(|registry| registry.identifiers.gem_builds.clone());
+    let registry = result.registry_override.as_ref();
+    let gem_builds = registry.and_then(|registry| registry.identifiers.gem_builds.clone());
+    let gem_index_url = registry
+        .filter(|registry| registry.kind == "rubygems-compact-index")
+        .and_then(|registry| match patch_server_url {
+            Some(base) => rewrite_url_host(&registry.index_url, base).ok(),
+            None => Some(registry.index_url.clone()),
+        });
     VendorServiceOutcome::Ready(VendorReference {
         archive: served_artifacts(result, patch_server_url, true).pop(),
         secondary: served_secondary_artifacts(result, patch_server_url),
         gem_builds,
+        gem_index_url,
     })
 }
 
@@ -2785,18 +2881,21 @@ fn api_client(api_token: Option<&str>, timeouts: &ApiTimeouts) -> reqwest::Clien
 /// A serve URL holds its grant token in the path, and a serve route can
 /// answer with a redirect to another host, which the client follows. No
 /// `Referer` is set on the way: it would hand that URL to the next host.
-fn plain_client(timeouts: &ApiTimeouts) -> reqwest::Client {
+fn plain_client(timeouts: &ApiTimeouts, follow_redirects: bool) -> reqwest::Client {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::USER_AGENT,
         HeaderValue::from_static(USER_AGENT_VALUE),
     );
+    let builder = crate::utils::http::client_builder()
+        .default_headers(headers)
+        .referer(false);
+    let builder = match follow_redirects {
+        true => builder,
+        false => builder.redirect(reqwest::redirect::Policy::none()),
+    };
     timeouts
-        .apply(
-            crate::utils::http::client_builder()
-                .default_headers(headers)
-                .referer(false),
-        )
+        .apply(builder)
         .build()
         .expect("failed to build plain reqwest client")
 }
@@ -6227,6 +6326,66 @@ mod vendor_package_tests {
         assert!(!sent.contains(GRANT), "the grant token: {sent}");
     }
 
+    /// Upstream's own gem of a patch registry is taken from that registry
+    /// alone: a redirect it answers is not followed, and is the gem not
+    /// being served. The file itself downloads as any artifact does.
+    #[tokio::test]
+    async fn download_registry_gem_follows_no_redirect() {
+        let registry = MockServer::start().await;
+        let elsewhere = MockServer::start().await;
+        let redirected = "/patch-registry/gem/tok/u/s/4f/gems/a-1.0.0-java.gem";
+        let relayed = "/patch-registry/gem/tok/u/s/4f/gems/a-1.0.0-x86_64-linux.gem";
+        Mock::given(method("GET"))
+            .and(path(redirected))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "Location",
+                format!("{}/gems/a.gem", elsewhere.uri()).as_str(),
+            ))
+            .mount(&registry)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(relayed))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"upstream".to_vec()))
+            .mount(&registry)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"elsewhere".to_vec()))
+            .mount(&elsewhere)
+            .await;
+        let client = auth_client(registry.uri());
+        let err = client
+            .download_registry_gem(&format!("{}{redirected}", registry.uri()))
+            .await
+            .expect_err("a redirect is the gem not being served");
+        assert!(err.to_string().contains("artifact not found"), "{err}");
+        let asked = elsewhere.received_requests().await.unwrap_or_default();
+        assert!(asked.is_empty(), "the redirect was followed: {asked:?}");
+        let bytes = client
+            .download_registry_gem(&format!("{}{relayed}", registry.uri()))
+            .await
+            .expect("the registry's own file");
+        assert_eq!(bytes, b"upstream");
+
+        // The client that follows redirects answers a redirect it cannot
+        // follow (no `Location`) as it always did: a failed download, with
+        // its status, and not a file that is not served.
+        let odd = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302))
+            .mount(&odd)
+            .await;
+        let client = auth_client(odd.uri()).with_vendor_retry(VendorRetryPolicy::none());
+        let err = client
+            .download_artifact(&format!("{}/patch/gem/a.gem", odd.uri()))
+            .await
+            .expect_err("a redirect with nowhere to go");
+        let said = err.to_string();
+        assert!(
+            said.contains("download failed with status") && !said.contains("artifact not found"),
+            "{said}"
+        );
+    }
+
     /// A promised secondary that 404s must ERROR ("artifact not found"),
     /// and a still-building 408 maps to "artifact still building" — the
     /// arms encoding the no-soft-skip policy for promised artifacts.
@@ -7032,6 +7191,82 @@ mod vendor_retry_tests {
             VendorServiceOutcome::Ready(_)
         ));
         assert_eq!(c.vendor_outage.load(Ordering::Relaxed), 0);
+    }
+
+    /// An advisory reference read is ONE request, whatever the retry
+    /// policy, and stands outside the breaker: its failures are not
+    /// counted and cannot open it, so the run's real requests are still
+    /// made after any number of them, and its answer resets nothing. With
+    /// the breaker already open it asks nothing. A service that accepts
+    /// the request and never answers costs the bound of the read, not the
+    /// ladder's attempts.
+    #[tokio::test]
+    async fn an_advisory_reference_read_is_one_attempt_outside_the_breaker() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(POST_PATH))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let c = client(&server.uri(), fast());
+        for uuid in [UUID_A, UUID_B, UUID_C] {
+            let o = c.fetch_vendor_reference_once(uuid, false, None, None).await;
+            assert!(matches!(o, VendorServiceOutcome::Failed(_)), "{o:?}");
+        }
+        assert_eq!(posts(&server).await, 3, "one request each, never retried");
+        assert_eq!(c.vendor_outage_count(), 0, "not counted");
+        // The run's real request is made, with its ladder, and counted.
+        let o = c.fetch_vendor_reference(UUID_A, false, None, None).await;
+        assert!(
+            matches!(&o, VendorServiceOutcome::Failed(e) if !e.to_string().contains("not attempted")),
+            "{o:?}"
+        );
+        assert_eq!(posts(&server).await, 6);
+        assert_eq!(c.vendor_outage_count(), 1);
+        // An open breaker: the service is down for this run.
+        c.vendor_outage
+            .store(VENDOR_BREAKER_THRESHOLD, Ordering::Relaxed);
+        let o = c
+            .fetch_vendor_reference_once(UUID_B, false, None, None)
+            .await;
+        assert!(matches!(o, VendorServiceOutcome::Failed(_)), "{o:?}");
+        assert_eq!(posts(&server).await, 6, "nothing is asked");
+
+        // An answer changes the count no more than a failure does.
+        c.vendor_outage.store(1, Ordering::Relaxed);
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path(POST_PATH))
+            .respond_with(granted(&server, UUID_A))
+            .mount(&server)
+            .await;
+        let o = c
+            .fetch_vendor_reference_once(UUID_A, false, None, None)
+            .await;
+        assert!(matches!(o, VendorServiceOutcome::Ready(_)), "{o:?}");
+        assert_eq!(c.vendor_outage_count(), 1);
+
+        // No answer at all: the read gives up at its own bound.
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path(POST_PATH))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(120)))
+            .mount(&server)
+            .await;
+        let started = std::time::Instant::now();
+        let o = c
+            .fetch_vendor_reference_once(UUID_A, false, None, None)
+            .await;
+        let took = started.elapsed();
+        assert!(
+            matches!(&o, VendorServiceOutcome::Failed(e) if e.to_string().contains("no answer within")),
+            "{o:?}"
+        );
+        assert!(
+            took >= ADVISORY_REFERENCE_TIMEOUT && took < ADVISORY_REFERENCE_TIMEOUT * 3,
+            "{took:?}"
+        );
+        assert_eq!(c.vendor_outage_count(), 1);
     }
 
     /// Pending / Unavailable answers prove the service is up: they reset

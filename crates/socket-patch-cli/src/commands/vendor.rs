@@ -25,6 +25,9 @@ use futures_util::StreamExt;
 use socket_patch_core::api::client::get_api_client_with_overrides;
 use socket_patch_core::constants::SOCKET_DIR;
 use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
+use socket_patch_core::hosted::engine::{
+    gem_upstream_build_kept_detail, PinReport, GEM_UPSTREAM_BUILD_KEPT,
+};
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest, write_manifest};
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::{verify_file_patch, PatchSources};
@@ -51,6 +54,7 @@ use std::time::Duration;
 
 use crate::args::{apply_env_toggles, GlobalArgs};
 use crate::commands::apply::{representative_file, result_to_event, variant_matches_installed};
+use crate::commands::gem_build_lines::format_vendored_gem_build_lines;
 use crate::commands::lock_cli::acquire_or_emit;
 use crate::commands::vendor_orphans::{
     orphan_label, orphan_removal_failed, orphan_removed_event, orphan_still_wired,
@@ -314,6 +318,7 @@ async fn takeover_dry_refusal(
         // The pin this previews the takeover of stays when the backend
         // refuses.
         true,
+        None,
         &mut Vec::new(),
     ))
     .await;
@@ -353,11 +358,13 @@ fn restored_text_previewable(
 /// Dispatch one purl to its ecosystem backend. `pkg_path` is the crawler's
 /// installed location (site-packages root for pypi, the package dir
 /// otherwise), when available. Returns `None` for purls with no vendor
-/// backend in this build. Two arguments are the gem backend's alone (see
+/// backend in this build. Three arguments are the gem backend's alone (see
 /// [`vendor::gem::vendor_gem_previewing`]): `hosted` says the lockfile
 /// pins the package hosted and the caller keeps that pin when the backend
 /// does not vendor it (a takeover or an eject), so the backend words its
-/// refusal for a gem that stays hosted; `gem_preview` receives the
+/// refusal for a gem that stays hosted; `gem_list` is the list of the
+/// gem's fix that an exact restore of its copy was refused over, from
+/// which the backend vendors the copy again; `gem_preview` receives the
 /// platform gems a dry run found the wet run would vendor for a gem
 /// locked as platform gems.
 #[allow(clippy::too_many_arguments)]
@@ -374,6 +381,7 @@ pub(crate) async fn dispatch_vendor_one(
     pipenv_version: &tokio::sync::OnceCell<Option<u32>>,
     installed_sites: &vendor::pypi::InstalledSiteListings,
     hosted: bool,
+    gem_list: Option<&vendor::gem::FixList>,
     gem_preview: &mut Vec<vendor::GemBuildEntry>,
 ) -> Option<VendorOutcome> {
     let eco = ecosystem_dir_for_purl(purl)?;
@@ -450,6 +458,7 @@ pub(crate) async fn dispatch_vendor_one(
                 force,
                 service,
                 hosted,
+                gem_list,
                 gem_preview,
             )
             .await
@@ -734,6 +743,9 @@ fn advisory_tier(code: &str) -> AdvisoryTier {
         "vendor_prebuilt_downloaded" | "vendor_artifact_reused" => AdvisoryTier::Verbose,
         // The run did what was asked; these explain how.
         "vendor_fetched_missing"
+        // An intact copy that could not follow its fix's list stays in
+        // force: nothing is wrong with the project.
+        | vendor::gem::GEM_LIST_NOT_FOLLOWED
         | "vendor_would_revert_redirect"
         | "vendor_takeover_reverted_redirect"
         | "cargo_wiring_migrated"
@@ -819,31 +831,121 @@ const GEM_FIX_DETAIL: &str = "gemFix";
 /// `details` key of those events: the platform of the event's gem.
 const GEM_PLATFORM_DETAIL: &str = "platform";
 
-/// `event`, the outcome of a gem vendored as platform gems, once per tree
-/// of `builds`: each names that platform gem
-/// (`pkg:gem/<name>@<version>?platform=<platform>`) and its own patch,
-/// and `details` ties it to the gem's patch `fix`.
-pub(crate) fn gem_build_events(
-    event: &PatchEvent,
+/// What a run reports of each tree of a gem vendored as platform gems
+/// (`builds`, of the gem `base_purl` under the gem's patch `fix`), as
+/// hosted mode reports the locked builds of a pin ([`PinReport`]): a
+/// patched build under its own patch, a tree of upstream's own gem under
+/// none. `wrote`: the run put `builds` in place (or is a dry run of one
+/// that would), over the trees the ledger recorded for the gem before
+/// (`prior`). A patched build the ledger did not hold is then
+/// `newly_patched`, and a tree of upstream's gem where it held a patched
+/// build is `withdrawn`.
+pub(crate) fn gem_build_reports(
     base_purl: &str,
     fix: &str,
     builds: &[vendor::GemBuildEntry],
-) -> Vec<PatchEvent> {
+    prior: Option<&[vendor::GemBuildEntry]>,
+    wrote: bool,
+) -> Vec<PinReport> {
     builds
         .iter()
         .map(|built| {
-            let mut event = event.clone();
-            event.purl = Some(built.purl(base_purl));
-            event.uuid = Some(built.uuid.clone());
-            let mut details = event
+            let before =
+                prior.and_then(|prior| prior.iter().find(|b| b.platform == built.platform));
+            let was_patched = before.is_some_and(|before| !before.is_upstream());
+            PinReport {
+                purl: built.purl(base_purl),
+                uuid: (!built.is_upstream()).then(|| built.uuid.clone()),
+                gem_fix: Some(fix.to_string()),
+                platform: Some(built.platform.clone()),
+                newly_patched: wrote && !built.is_upstream() && !was_patched,
+                withdrawn: wrote && built.is_upstream() && was_patched,
+            }
+        })
+        .collect()
+}
+
+/// `event`, the outcome of a gem vendored as platform gems, once per tree
+/// of the gem (`reports`, see [`gem_build_reports`]), as hosted mode
+/// reports a pin's locked builds. A patched build is the gem's event under
+/// that platform gem (`pkg:gem/<name>@<version>?platform=<platform>`) and
+/// its own patch, with `newlyPatched: true` where this run put it in place
+/// of upstream's gem. A tree of upstream's own gem is the advisory
+/// `skipped` event hosted mode records for such a build
+/// ([`GEM_UPSTREAM_BUILD_KEPT`]), with no `uuid` and `withdrawn: true`
+/// where this run put it in place of a patched build: `summary` does not
+/// count it ([`record_gem_build_event`]). Only where the gem's event is a
+/// failure (the copy did not verify) does such a tree share it. `details`
+/// ties each event to the gem's patch.
+pub(crate) fn gem_build_events(event: &PatchEvent, reports: &[PinReport]) -> Vec<PatchEvent> {
+    reports
+        .iter()
+        .map(|report| {
+            let platform = report.platform.as_deref().unwrap_or_default();
+            let mut built = match &report.uuid {
+                Some(_) => event.clone(),
+                None if event.action == PatchAction::Failed => event.clone(),
+                None => PatchEvent::new(PatchAction::Skipped, report.purl.as_str()).with_reason(
+                    GEM_UPSTREAM_BUILD_KEPT,
+                    gem_upstream_build_kept_detail(platform, report.withdrawn),
+                ),
+            };
+            built.purl = Some(report.purl.clone());
+            built.uuid = report.uuid.clone();
+            let mut details = built
                 .details
                 .take()
                 .filter(serde_json::Value::is_object)
                 .unwrap_or_else(|| serde_json::json!({}));
-            details[GEM_FIX_DETAIL] = serde_json::json!(fix);
-            details[GEM_PLATFORM_DETAIL] = serde_json::json!(built.platform);
-            event.details = Some(details);
-            event
+            details[GEM_FIX_DETAIL] = serde_json::json!(report.gem_fix);
+            details[GEM_PLATFORM_DETAIL] = serde_json::json!(platform);
+            if report.newly_patched {
+                details["newlyPatched"] = serde_json::json!(true);
+            }
+            if report.withdrawn {
+                details["withdrawn"] = serde_json::json!(true);
+            }
+            built.details = Some(details);
+            built
+        })
+        .collect()
+}
+
+/// Record one event of [`gem_build_events`]: `summary` counts each but
+/// the advisory one of a tree of upstream's gem, where nothing was
+/// skipped (as hosted mode records it).
+pub(crate) fn record_gem_build_event(env: &mut Envelope, event: PatchEvent) {
+    if event.error_code.as_deref() == Some(GEM_UPSTREAM_BUILD_KEPT) {
+        env.events.push(event);
+    } else {
+        env.record(event);
+    }
+}
+
+/// The run's reports of the gems it vendored as platform gems, read back
+/// from the events of [`gem_build_events`] in `env`: one per tree a run
+/// holds in place (or a dry run would).
+fn gem_build_reports_of(env: &Envelope) -> Vec<PinReport> {
+    let flag = |details: &serde_json::Value, key: &str| details[key].as_bool() == Some(true);
+    env.events
+        .iter()
+        .filter(|event| {
+            matches!(event.action, PatchAction::Applied | PatchAction::Verified)
+                || matches!(
+                    event.error_code.as_deref(),
+                    Some("already_vendored" | GEM_UPSTREAM_BUILD_KEPT)
+                )
+        })
+        .filter_map(|event| {
+            let details = event.details.as_ref()?;
+            Some(PinReport {
+                purl: event.purl.clone()?,
+                uuid: event.uuid.clone(),
+                gem_fix: Some(details.get(GEM_FIX_DETAIL)?.as_str()?.to_string()),
+                platform: Some(details.get(GEM_PLATFORM_DETAIL)?.as_str()?.to_string()),
+                newly_patched: flag(details, "newlyPatched"),
+                withdrawn: flag(details, "withdrawn"),
+            })
         })
         .collect()
 }
@@ -856,6 +958,9 @@ fn gem_fix_repeats(env: &Envelope, counted: impl Fn(&PatchEvent) -> bool) -> u32
     env.events
         .iter()
         .filter(|event| counted(event))
+        // The advisory event of a tree of upstream's gem is in no count
+        // of `summary`, so it is no repeat of one either.
+        .filter(|event| event.error_code.as_deref() != Some(GEM_UPSTREAM_BUILD_KEPT))
         .filter_map(|event| event.details.as_ref()?.get(GEM_FIX_DETAIL)?.as_str())
         .filter(|fix| !gems.insert(fix))
         .count() as u32
@@ -1664,9 +1769,15 @@ async fn run_check(args: &VendorArgs) -> i32 {
         // A gem vendored as platform gems: the verdict of its directory,
         // once per platform gem and under that gem's own patch.
         if entry.ecosystem == "gem" && !entry.gem_builds.is_empty() {
-            for event in gem_build_events(&event, &entry.base_purl, &entry.uuid, &entry.gem_builds)
-            {
-                env.record(event);
+            let reports = gem_build_reports(
+                &entry.base_purl,
+                &entry.uuid,
+                &entry.gem_builds,
+                None,
+                false,
+            );
+            for event in gem_build_events(&event, &reports) {
+                record_gem_build_event(&mut env, event);
             }
         } else {
             env.record(event);
@@ -2918,7 +3029,9 @@ fn vendor_outcomes(
     crate::telemetry_outcomes::patch_outcomes(
         env.events
             .iter()
-            .filter(|event| event.error_code.as_deref() != Some("vendor_orphan_removed")),
+            .filter(|event| event.error_code.as_deref() != Some("vendor_orphan_removed"))
+            // A tree of upstream's own gem is about no patch.
+            .filter(|event| event.error_code.as_deref() != Some(GEM_UPSTREAM_BUILD_KEPT)),
         MODE_VENDORED,
         crate::telemetry_outcomes::uuid_lookup(uuids),
     )
@@ -4385,6 +4498,14 @@ pub(crate) async fn vendor_records_reusing(
                 }
             }
 
+            // The list of a gem's fix that the exact restore below read,
+            // whether it restored the copy or was refused over that list:
+            // handed to the backend, which judges the copy by it and
+            // vendors it again from it, so the two are decided by one
+            // answer. And what the restore said of the copy, which the
+            // backend, finishing the same copy, need not say again.
+            let mut gem_list: Option<vendor::gem::FixList> = None;
+            let mut restore_said: Vec<VendorWarning> = Vec::new();
             // A dir-shaped entry with no file inventory (vendored before
             // inventories were recorded, or past the inventory cap) gives an
             // exact restore nothing to check a download against: the backend
@@ -4412,28 +4533,45 @@ pub(crate) async fn vendor_records_reusing(
                         }
                         _ => true,
                     };
-                if redownload {
-                    if common.dry_run {
+                // A copy vendored as platform gems that cannot be restored
+                // as it was only because the list of the gem's fix names
+                // other builds now is not restored: the backend below
+                // vendors it again from that list, as it does for an intact
+                // copy. A dry run asks the same question, so that it says
+                // what the wet run does.
+                if redownload && common.dry_run {
+                    gem_list = match service {
+                        Some(service) => {
+                            vendor::redownload::restore_refused_over(entry, record, service).await
+                        }
+                        None => None,
+                    };
+                    if gem_list.is_none() {
                         env.record(PatchEvent::new(PatchAction::Verified, candidate.clone()).with_details(serde_json::json!({"wouldRedownload": true, "path": entry.artifact.path})));
                         continue;
                     }
+                } else if redownload {
+                    use vendor::redownload::RestoreError;
                     let restored = match service {
                         Some(service) => {
-                            vendor::redownload::restore(&common.cwd, entry, record, service).await
+                            let cwd = &common.cwd;
+                            vendor::redownload::restore_with_list(cwd, entry, record, service).await
                         }
-                        None => Err(
+                        None => Err(RestoreError::Failed(
                             "vendoring requires a prebuilt artifact from the patch service"
                                 .to_string(),
-                        ),
+                        )),
                     };
                     match restored {
-                        Ok(warnings) => {
+                        Ok((warnings, list)) => {
                             for warning in &warnings {
                                 record_warning(env, candidate, warning, common);
                             }
                             env.record(PatchEvent::new(PatchAction::Rebuilt, candidate.clone()).with_details(serde_json::json!({"redownloaded": true, "path": entry.artifact.path})));
+                            (gem_list, restore_said) = (list, warnings);
                         }
-                        Err(detail) => {
+                        Err(RestoreError::ListMoved(_, list)) => gem_list = Some(list),
+                        Err(RestoreError::Failed(detail)) => {
                             has_errors = true;
                             env.record(
                                 PatchEvent::new(PatchAction::Failed, candidate.clone())
@@ -4471,6 +4609,7 @@ pub(crate) async fn vendor_records_reusing(
                 // A takeover the backend does not carry through keeps its
                 // hosted pin (below).
                 hosted_pin_of(candidate).is_some(),
+                gem_list.as_ref(),
                 &mut gem_preview,
             )
             .await;
@@ -4497,16 +4636,47 @@ pub(crate) async fn vendor_records_reusing(
             // below: the ones this run wrote, or a dry run found the wet
             // run would write, else the ones the ledger records for this
             // patch (an in-sync re-run writes none).
-            let gem_builds: Vec<vendor::GemBuildEntry> = match &outcome {
+            // What the ledger held for the gem before this run says which
+            // of them the run put in place.
+            let gem_recorded: Option<Vec<vendor::GemBuildEntry>> =
+                lookup_entry(&state.entries, candidate)
+                    .filter(|entry| entry.ecosystem == "gem" && !entry.gem_builds.is_empty())
+                    .map(|entry| entry.gem_builds.clone());
+            let (gem_builds, gem_wrote): (Vec<vendor::GemBuildEntry>, bool) = match &outcome {
                 Some(VendorOutcome::Done {
                     entry: Some(entry), ..
-                }) => entry.gem_builds.clone(),
-                _ if !gem_preview.is_empty() => gem_preview,
-                _ => lookup_entry(&state.entries, candidate)
-                    .filter(|entry| entry.ecosystem == "gem" && entry.uuid == record.uuid)
-                    .map(|entry| entry.gem_builds.clone())
-                    .unwrap_or_default(),
+                }) => (entry.gem_builds.clone(), true),
+                _ if !gem_preview.is_empty() => (gem_preview, true),
+                _ => {
+                    let recorded = lookup_entry(&state.entries, candidate)
+                        .filter(|entry| entry.ecosystem == "gem" && entry.uuid == record.uuid)
+                        .map(|entry| entry.gem_builds.clone());
+                    (recorded.unwrap_or_default(), false)
+                }
             };
+            let gem_reports = gem_build_reports(
+                candidate,
+                &record.uuid,
+                &gem_builds,
+                gem_recorded.as_deref(),
+                gem_wrote,
+            );
+            // The run puts other trees in place than the ledger records:
+            // the list of the gem's fix names another build for a locked
+            // platform (a patched build published since, upstream's gem
+            // where the patched build was withdrawn, or the build of
+            // another patch).
+            let gem_moved = gem_wrote
+                && gem_recorded.as_deref().is_some_and(|recorded| {
+                    let held = |built: &vendor::GemBuildEntry| {
+                        let same = |was: &&vendor::GemBuildEntry| {
+                            was.platform == built.platform
+                                && was.uuid.eq_ignore_ascii_case(&built.uuid)
+                        };
+                        recorded.iter().any(|was| same(&was))
+                    };
+                    gem_builds.len() != recorded.len() || !gem_builds.iter().all(held)
+                });
             match outcome {
                 None => {
                     env.record(
@@ -4591,6 +4761,7 @@ pub(crate) async fn vendor_records_reusing(
                     // ledger recording this exact patch is the tell.
                     let dry_previewed_in_sync = common.dry_run
                         && event.action == PatchAction::Verified
+                        && !gem_moved
                         && lookup_entry(&state.entries, candidate)
                             .is_some_and(|e| e.uuid == record.uuid);
                     if dry_previewed_in_sync {
@@ -4615,10 +4786,9 @@ pub(crate) async fn vendor_records_reusing(
                     let per_build =
                         matches!(event.action, PatchAction::Applied | PatchAction::Verified)
                             || in_sync;
-                    if per_build && !gem_builds.is_empty() {
-                        for event in gem_build_events(&event, candidate, &record.uuid, &gem_builds)
-                        {
-                            env.record(event);
+                    if per_build && !gem_reports.is_empty() {
+                        for event in gem_build_events(&event, &gem_reports) {
+                            record_gem_build_event(env, event);
                         }
                     } else {
                         env.record(event);
@@ -4626,11 +4796,22 @@ pub(crate) async fn vendor_records_reusing(
                     for w in &symlinked {
                         record_warning(env, candidate, w, common);
                     }
-                    for w in &warnings {
+                    let said_before = |w: &VendorWarning| {
+                        let same =
+                            |said: &VendorWarning| said.code == w.code && said.detail == w.detail;
+                        restore_said.iter().any(same)
+                    };
+                    for w in warnings.iter().filter(|w| !said_before(w)) {
                         // "vendored X from the patch service" on a package
                         // this run left untouched would contradict the
                         // "already vendored" count: JSON only.
-                        if in_sync && w.code == "vendor_prebuilt_downloaded" {
+                        // And a copy vendored again because the fix's list
+                        // names other builds is said by the gem's own line
+                        // (`format_vendored_gem_build_lines`), not as a
+                        // warning: nothing was wrong with the copy.
+                        let quiet = (in_sync && w.code == "vendor_prebuilt_downloaded")
+                            || w.code == vendor::gem::GEM_LIST_FOLLOWED;
+                        if quiet {
                             push_advisory_event(env, candidate, w);
                         } else {
                             record_warning(env, candidate, w, common);
@@ -4645,7 +4826,10 @@ pub(crate) async fn vendor_records_reusing(
                     // recording it would give `--revert` an entry that
                     // deletes the artifact yet cannot unwire the project —
                     // leave the ledger as is.
-                    let rebuilt = warnings.iter().any(|w| w.code == "vendor_artifact_rebuilt");
+                    let rebuilt = warnings.iter().any(|w| {
+                        w.code == "vendor_artifact_rebuilt"
+                            || w.code == vendor::gem::GEM_LIST_FOLLOWED
+                    });
                     let entry = entry.filter(|e| {
                         !rebuilt
                             || state
@@ -5005,6 +5189,12 @@ fn print_vendor_closing(
     }
     let tally = VendorTally::from_envelope(env, common.dry_run, dry_in_sync);
     println!("{}", format_vendor_summary(common.dry_run, &tally));
+    // For a gem vendored as platform gems that holds upstream's own gem
+    // for a locked platform: which of its platforms are patched.
+    let stdout_width = crate::ui::attended(crate::ui::Stream::Stdout).then(crate::ui::stdout_width);
+    for line in format_vendored_gem_build_lines(&gem_build_reports_of(env), common.dry_run) {
+        println!("{}", crate::ui::wrap_line(&line, stdout_width));
+    }
     if let Some(lines) = closing_lines {
         let vendored: Vec<&str> = env
             .events
@@ -6062,6 +6252,7 @@ mod dispatch_tests {
             &tokio::sync::OnceCell::new(),
             &Default::default(),
             false,
+            None,
             &mut Vec::new(),
         )
         .await;
@@ -8925,6 +9116,185 @@ mod ui_format_tests {
             .collect()
     }
 
+    /// [`gem_build_events`] of trees the ledger records, as a run that
+    /// wrote none of them reports them.
+    fn build_events(
+        event: &PatchEvent,
+        purl: &str,
+        fix: &str,
+        builds: &[vendor::GemBuildEntry],
+    ) -> Vec<PatchEvent> {
+        gem_build_events(event, &gem_build_reports(purl, fix, builds, None, false))
+    }
+
+    /// A copy that holds upstream's own gem for a locked platform is
+    /// reported as hosted mode reports such a pin. The patched build is
+    /// the gem's event under its own patch, and the only one `summary`
+    /// counts. The tree of upstream's gem is the advisory event with no
+    /// patch, which says why it is there. The run's one line names both,
+    /// and telemetry takes the tree of upstream's gem as about no patch.
+    #[test]
+    fn a_tree_of_upstreams_gem_is_an_uncounted_event_and_a_line() {
+        const GEM: &str = "pkg:gem/nokogiri@1.18.10?platform=ruby";
+        let mut mixed = nokogiri_builds();
+        mixed[1].uuid.clear();
+        let record = |event: PatchEvent, reports: &[PinReport]| {
+            let mut env = Envelope::new(Command::Vendor);
+            for event in gem_build_events(&event, reports) {
+                record_gem_build_event(&mut env, event);
+            }
+            env
+        };
+        let lines = |env: &Envelope, dry_run: bool| {
+            format_vendored_gem_build_lines(&gem_build_reports_of(env), dry_run)
+        };
+
+        // A first vendor.
+        let fresh = gem_build_reports(GEM, "source", &mixed, None, true);
+        let env = record(PatchEvent::new(PatchAction::Applied, GEM), &fresh);
+        assert_eq!(
+            serde_json::to_value(&env.events).unwrap(),
+            serde_json::json!([
+                {
+                    "action": "applied",
+                    "purl": "pkg:gem/nokogiri@1.18.10?platform=arm64-darwin",
+                    "uuid": "darwin",
+                    "details": {
+                        "gemFix": "source", "platform": "arm64-darwin", "newlyPatched": true
+                    }
+                },
+                {
+                    "action": "skipped",
+                    "purl": "pkg:gem/nokogiri@1.18.10?platform=x86_64-linux-gnu",
+                    "reason": "the patch registry serves upstream's own gem for \
+                               x86_64-linux-gnu: no patched build yet",
+                    "errorCode": "gem_upstream_build_kept",
+                    "details": { "gemFix": "source", "platform": "x86_64-linux-gnu" }
+                }
+            ])
+        );
+        assert_eq!((env.summary.applied, env.summary.skipped), (1, 0));
+        assert_eq!(vendored_packages(&env), 1);
+        const KEPT: &str = "nokogiri 1.18.10: patched for arm64-darwin; upstream gem kept for \
+                            x86_64-linux-gnu (no patched build yet)";
+        assert_eq!(lines(&env, false), [KEPT]);
+        let uuids = HashMap::from([(GEM.to_string(), "source".to_string())]);
+        let told: Vec<String> = vendor_outcomes(&env, &uuids)
+            .into_iter()
+            .map(|outcome| outcome.uuid)
+            .collect();
+        assert_eq!(
+            told,
+            ["darwin"],
+            "the tree of upstream's gem names no patch"
+        );
+
+        // A dry run of it, and a later run that finds the copy in step.
+        let env = record(PatchEvent::new(PatchAction::Verified, GEM), &fresh);
+        assert_eq!(
+            lines(&env, true),
+            [
+                "nokogiri 1.18.10: would be patched for arm64-darwin; upstream gem kept for \
+              x86_64-linux-gnu (no patched build yet)"
+            ]
+        );
+        let in_step = gem_build_reports(GEM, "source", &mixed, Some(&mixed), false);
+        let already =
+            PatchEvent::new(PatchAction::Skipped, GEM).with_reason("already_vendored", "in sync");
+        let env = record(already.clone(), &in_step);
+        assert_eq!((env.summary.applied, env.summary.skipped), (0, 1));
+        assert_eq!(lines(&env, false), [KEPT]);
+
+        // The linux build is published: the run that takes it says so.
+        let both = nokogiri_builds();
+        let gained = gem_build_reports(GEM, "source", &both, Some(&mixed), true);
+        let env = record(PatchEvent::new(PatchAction::Applied, GEM), &gained);
+        assert_eq!(env.summary.applied, 2);
+        assert_eq!(
+            env.events[1].details,
+            Some(serde_json::json!({
+                "gemFix": "source", "platform": "x86_64-linux-gnu", "newlyPatched": true
+            }))
+        );
+        assert_eq!(
+            env.events[0].details.as_ref().unwrap().get("newlyPatched"),
+            None
+        );
+        assert_eq!(
+            lines(&env, false),
+            [
+                "nokogiri 1.18.10: now also patched for x86_64-linux-gnu; already patched for \
+              arm64-darwin"
+            ]
+        );
+        // And it is withdrawn again.
+        let withdrawn = gem_build_reports(GEM, "source", &mixed, Some(&both), true);
+        let env = record(PatchEvent::new(PatchAction::Applied, GEM), &withdrawn);
+        assert_eq!(env.summary.applied, 1);
+        assert_eq!(
+            env.events[1].reason.as_deref(),
+            Some(
+                "the patch registry serves upstream's own gem for x86_64-linux-gnu: its patched \
+                 build was withdrawn"
+            )
+        );
+        assert_eq!(
+            lines(&env, false),
+            [
+                "nokogiri 1.18.10: patched for arm64-darwin; upstream gem back for \
+              x86_64-linux-gnu (its patched build was withdrawn)"
+            ]
+        );
+
+        // A gem whose every tree is a patched build says no line, as
+        // before, in step or freshly vendored.
+        let all = gem_build_reports(GEM, "source", &both, Some(&both), false);
+        assert!(lines(&record(already, &all), false).is_empty());
+        let all = gem_build_reports(GEM, "source", &both, None, true);
+        let env = record(PatchEvent::new(PatchAction::Applied, GEM), &all);
+        assert!(lines(&env, false).is_empty());
+
+        // `vendor --check`: a copy that fails its check fails for every
+        // tree, the one of upstream's gem included.
+        let checked = gem_build_reports(GEM, "source", &mixed, None, false);
+        let failed =
+            PatchEvent::new(PatchAction::Failed, GEM).with_error("vendor_check_failed", "x");
+        let env = record(failed, &checked);
+        assert_eq!(env.summary.failed, 2);
+        assert_eq!(env.events[1].uuid, None);
+        let verified = PatchEvent::new(PatchAction::Verified, GEM);
+        let env = record(verified, &checked);
+        assert_eq!((env.summary.verified, env.events.len()), (1, 2));
+    }
+
+    /// The advisory event of a tree of upstream's gem is in no count of
+    /// `summary`, so it takes nothing out of the tally: a package that was
+    /// skipped beside a gem in step that holds such a tree is still said.
+    #[test]
+    fn tally_keeps_a_real_skip_beside_a_gem_with_a_tree_of_upstreams_gem() {
+        const GEM: &str = "pkg:gem/nokogiri@1.18.10?platform=ruby";
+        let mut mixed = nokogiri_builds();
+        mixed[1].uuid.clear();
+        let mut env = Envelope::new(Command::Vendor);
+        let already =
+            PatchEvent::new(PatchAction::Skipped, GEM).with_reason("already_vendored", "in sync");
+        let in_step = gem_build_reports(GEM, "source", &mixed, Some(&mixed), false);
+        for event in gem_build_events(&already, &in_step) {
+            record_gem_build_event(&mut env, event);
+        }
+        env.record(
+            PatchEvent::new(PatchAction::Skipped, "pkg:gem/rack@3.1.8")
+                .with_reason("vendor_prebuilt_platform_pending", "left as it is"),
+        );
+        assert_eq!(env.summary.skipped, 2, "{:?}", env.events);
+        let counted = VendorTally::from_envelope(&env, false, 0);
+        assert_eq!(counted, tally(0, 1, 0, 1, 0));
+        assert_eq!(
+            format_vendor_summary(false, &counted),
+            "Vendored 0 packages; 1 already vendored; 1 skipped."
+        );
+    }
+
     /// The outcome of a gem vendored as platform gems becomes one event
     /// per platform gem: that gem's purl, its own patch, and details that
     /// name the gem's patch and the platform beside whatever the outcome
@@ -8937,7 +9307,7 @@ mod ui_format_tests {
         )
         .with_reason("already_vendored", "in sync")
         .with_details(serde_json::json!({ "kept": true }));
-        let events = gem_build_events(
+        let events = build_events(
             &outcome,
             "pkg:gem/nokogiri@1.18.10?platform=ruby",
             "source",
@@ -8975,7 +9345,7 @@ mod ui_format_tests {
     fn tally_counts_a_gem_vendored_as_platform_gems_once() {
         let builds = |env: &mut Envelope, event: &PatchEvent| {
             let purl = "pkg:gem/nokogiri@1.18.10?platform=ruby";
-            for event in gem_build_events(event, purl, "source", &nokogiri_builds()) {
+            for event in build_events(event, purl, "source", &nokogiri_builds()) {
                 env.record(event);
             }
         };
@@ -9019,7 +9389,7 @@ mod ui_format_tests {
         // Two gems vendored as platform gems are two packages.
         let mut two = Envelope::new(Command::Vendor);
         builds(&mut two, &event(PatchAction::Applied));
-        for event in gem_build_events(
+        for event in build_events(
             &PatchEvent::new(PatchAction::Applied, "pkg:gem/ffi@1.17.0"),
             "pkg:gem/ffi@1.17.0",
             "another",
@@ -9059,16 +9429,19 @@ mod ui_format_tests {
         let purl = "pkg:gem/nokogiri@1.19.3?platform=ruby";
         for line in [
             "nokogiri@1.19.3 is not vendored: no patched build yet for arm64-darwin \
-             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs every \
-             locked platform; `scan --mode hosted` can patch the others now.",
+             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs a gem, patched \
+             or upstream's own, for every locked platform; `scan --mode hosted` can patch the \
+             others now.",
             "nokogiri@1.19.3 is not vendored: no patched build yet for arm64-darwin \
-             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs every \
-             locked platform; the gem stays hosted.",
+             (aarch64-linux-gnu and x86_64-linux-gnu have one). Vendored mode needs a gem, patched \
+             or upstream's own, for every locked platform; the gem stays hosted.",
             "nokogiri@1.19.3 was not brought up to date: no patched build yet for java. \
-             Vendored mode needs every locked platform; its vendored copy stays in force as \
+             Vendored mode needs a gem, patched or upstream's own, for every locked platform; its \
+             vendored copy stays in force as \
              it is.",
-            "nokogiri@1.19.3 is not vendored: the patch registry does not list java. Vendored \
-             mode needs every locked platform, and a re-run does not change what the registry \
+            "nokogiri@1.19.3 is not vendored: the patch registry does not list java. Vendored mode \
+             needs a gem, patched or upstream's own, for every locked platform, and a re-run does \
+             not change what the registry \
              lists: this is settled once the lockfile no longer names java (`bundle lock \
              --remove-platform java`), or the registry lists a gem for every locked platform.",
             "nokogiri@1.19.3 is not vendored: the patch service lists no builds for it right \
@@ -9095,7 +9468,7 @@ mod ui_format_tests {
                 .with_reason("already_vendored", "in sync"),
         );
         let since = env.events.len();
-        for event in gem_build_events(
+        for event in build_events(
             &PatchEvent::new(PatchAction::Applied, gem),
             gem,
             "source",

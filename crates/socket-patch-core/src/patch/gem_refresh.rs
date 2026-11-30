@@ -213,7 +213,7 @@ fn inspect(bytes: Vec<u8>, wanted: &Wanted) -> Result<Archive, String> {
 }
 
 /// A `.gem`'s `metadata.gz` member, gunzipped: the gemspec as YAML.
-fn gem_metadata(gem_bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn gem_metadata(gem_bytes: &[u8]) -> Option<Vec<u8>> {
     use std::io::Read as _;
     let mut archive = tar::Archive::new(gem_bytes);
     for entry in archive.entries().ok()? {
@@ -233,11 +233,11 @@ fn gem_metadata(gem_bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// What a gemspec's YAML says that the refresh acts on.
 #[derive(Debug, PartialEq, Eq)]
-struct SpecFacts {
+pub(crate) struct SpecFacts {
     /// `<name>-<version>`, plus `-<platform>` for a platform gem.
-    full_name: String,
+    pub(crate) full_name: String,
     /// `extensions` lists at least one build script.
-    native: bool,
+    pub(crate) native: bool,
 }
 
 /// A top-level `key:` line of a gemspec's YAML and the rest of that line.
@@ -265,7 +265,7 @@ fn unquote(value: &str) -> &str {
 /// top-level keys of one mapping, each followed by its indented block or
 /// its sequence items. `None` when the name or version cannot be read, or
 /// the platform is not a plain string.
-fn parse_metadata(yaml: &str) -> Option<SpecFacts> {
+pub(crate) fn parse_metadata(yaml: &str) -> Option<SpecFacts> {
     let lines: Vec<&str> = yaml.lines().collect();
     let (mut name, mut version, mut platform, mut native) = (None, None, None, false);
     let mut i = 0;

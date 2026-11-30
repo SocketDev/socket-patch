@@ -121,6 +121,31 @@ pub(crate) struct PreviewRow {
     /// rows, which are then reported once per platform gem, as the wet
     /// run reports them.
     pub(crate) gem_builds: Vec<GemBuildEntry>,
+    /// gem: the trees the ledger records for the gem, which say which of
+    /// [`Self::gem_builds`] the wet run would put in place of another.
+    pub(crate) gem_recorded: Option<Vec<GemBuildEntry>>,
+}
+
+impl PreviewRow {
+    /// What the wet run would report of each tree of [`Self::gem_builds`]
+    /// (`crate::commands::vendor::gem_build_reports`). `gem_recorded` is
+    /// what the ledger holds for the gem.
+    fn gem_reports(&self) -> Vec<socket_patch_core::hosted::engine::PinReport> {
+        // A copy in step holds the trees the ledger records: the wet run
+        // writes none of them.
+        let in_step = matches!(self.verdict, PreviewVerdict::AlreadyVendored);
+        let builds = match (in_step, self.gem_recorded.as_deref()) {
+            (true, Some(recorded)) => recorded,
+            _ => self.gem_builds.as_slice(),
+        };
+        crate::commands::vendor::gem_build_reports(
+            &self.purl,
+            &self.uuid,
+            builds,
+            self.gem_recorded.as_deref(),
+            !in_step,
+        )
+    }
 }
 
 /// The vendored dry-run preview, purl-sorted (see [`classify_vendor`]).
@@ -202,14 +227,13 @@ impl VendorPreview {
                 }
             };
             let event = event.with_uuid(row.uuid.as_str());
-            let events = match row.gem_builds.as_slice() {
+            let events = match row.gem_reports().as_slice() {
                 [] => vec![event],
-                builds => {
-                    crate::commands::vendor::gem_build_events(&event, &row.purl, &row.uuid, builds)
-                }
+                reports => crate::commands::vendor::gem_build_events(&event, reports),
             };
             for event in events {
-                env.record(tag_mode(event, Some("vendored")));
+                let event = tag_mode(event, Some("vendored"));
+                crate::commands::vendor::record_gem_build_event(env, event);
             }
             env.warnings.extend(
                 row.warnings.iter().map(|w| {
@@ -258,10 +282,13 @@ impl VendorPreview {
                 PreviewVerdict::WouldVendor | PreviewVerdict::WouldRevendor { .. }
             )
         };
+        // A gem already vendored for its patch is asked about too: its
+        // copy follows the builds the patch registry lists.
+        let in_sync = |row: &PreviewRow| matches!(row.verdict, PreviewVerdict::AlreadyVendored);
         let candidates: Vec<&str> = self
             .rows
             .iter()
-            .filter(|row| would_vendor(row))
+            .filter(|row| would_vendor(row) || in_sync(row))
             .map(|row| row.purl.as_str())
             .collect();
         let platform_gems: HashSet<String> =
@@ -276,9 +303,13 @@ impl VendorPreview {
         let service = common.vendor_service_config(Some(client.clone()), use_public_proxy);
         let state = load_state(&common.cwd).await.unwrap_or_default();
         for row in &mut self.rows {
-            if !would_vendor(row) || !platform_gems.contains(&row.purl) {
+            let vendored = in_sync(row);
+            if !(would_vendor(row) || vendored) || !platform_gems.contains(&row.purl) {
                 continue;
             }
+            row.gem_recorded = lookup_entry(&state.entries, &row.purl)
+                .filter(|entry| entry.ecosystem == "gem" && !entry.gem_builds.is_empty())
+                .map(|entry| entry.gem_builds.clone());
             let asked = socket_patch_core::vendor::gem::preview_locked_builds(
                 &common.cwd,
                 &row.purl,
@@ -290,9 +321,25 @@ impl VendorPreview {
             let (code, detail) = match asked {
                 None => continue,
                 Some(LockedBuildsPreview::Vendor(builds)) => {
+                    // The wet run vendors the copy again with these.
+                    if vendored {
+                        row.verdict = PreviewVerdict::WouldVendor;
+                    }
                     row.gem_builds = builds;
                     continue;
                 }
+                // A patched build the list names is not served yet: the
+                // wet run skips the gem and leaves its intact copy in
+                // force as it is (`wired_copy_failed`).
+                Some(LockedBuildsPreview::Refused { code, detail })
+                    if vendored && code == VENDOR_PREBUILT_PLATFORM_PENDING =>
+                {
+                    let detail = format!("{detail}; its vendored copy stays in force as it is.");
+                    (code, detail)
+                }
+                // What the wet run leaves a vendored copy with is the
+                // copy as it is.
+                Some(LockedBuildsPreview::Refused { .. }) if vendored => continue,
                 Some(LockedBuildsPreview::Refused { code, detail }) => (code, detail),
             };
             // As the vendor loop settles the backend's refusal: an older
@@ -315,6 +362,14 @@ impl VendorPreview {
             // The symlink advisories are for rows the wet run writes.
             row.warnings.clear();
         }
+    }
+
+    /// The lines of the gems the wet run would vendor as platform gems
+    /// with upstream's own gem for a locked platform, as its vendor step
+    /// prints them (`format_vendored_gem_build_lines`).
+    fn gem_build_lines(&self) -> Vec<String> {
+        let reports: Vec<_> = self.rows.iter().flat_map(PreviewRow::gem_reports).collect();
+        crate::commands::gem_build_lines::format_vendored_gem_build_lines(&reports, true)
     }
 
     /// The uuids of the rows the wet run would vendor or already holds:
@@ -357,6 +412,11 @@ impl VendorPreview {
     /// --dry-run` so the two cannot drift. Callers gate it on `--silent`.
     pub(crate) fn print_human(&self) {
         println!("{}", self.dry_run_line());
+        let stdout_width =
+            crate::ui::attended(crate::ui::Stream::Stdout).then(crate::ui::stdout_width);
+        for line in self.gem_build_lines() {
+            println!("{}", crate::ui::wrap_line(&line, stdout_width));
+        }
         for row in &self.rows {
             if matches!(row.verdict, PreviewVerdict::AlreadyVendored) {
                 eprintln!(
@@ -532,6 +592,7 @@ async fn preview_vendor_with(
                 warnings,
                 hosted: false,
                 gem_builds: Vec::new(),
+                gem_recorded: None,
             }
         })
         .collect();

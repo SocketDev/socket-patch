@@ -360,10 +360,29 @@ pub struct GemBuildEntry {
     /// `Gem::Platform#to_s` as `Gemfile.lock` spells it.
     pub platform: String,
     /// The patch of this platform gem: the one the tree was unpacked from.
+    /// Absent for a tree of upstream's own gem ([`Self::is_upstream`]): a
+    /// locked platform that had no patched build when the gem was
+    /// vendored. Such a tree is the gem the patch registry lists for the
+    /// platform, unchanged, with the gemspec that gem carries. It records
+    /// no patch, no gemspec digest and no files: nothing in it is patched,
+    /// the copy's file inventory vouches for every byte of it as it does
+    /// for a patched tree, and its gem digest is what a restore fetches
+    /// it again by.
+    ///
+    /// Older readers: one that requires a patch of every tree (the first
+    /// to record `gemBuilds`) fails on the entry. One that knows no
+    /// `gemBuilds` ignores the key and judges the trees it finds on disk
+    /// by the files of the gem's patch and the copy's inventory, under
+    /// which a tree that ships none of the patched files passes: it
+    /// would take a tree of upstream's gem for a patched one whenever that
+    /// gem ships none of them. A project vendored this way must not be
+    /// attested by a CLI that does not read this entry.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uuid: String,
-    /// The sha512 (SRI) of the patched platform `.gem` the tree was
-    /// unpacked from, as the patch service stated it and the download was
-    /// verified against.
+    /// The digest (SRI) of the platform `.gem` the tree was unpacked
+    /// from, which the download was verified against: the sha512 the
+    /// patch service states for a patched build, the sha256 the patch
+    /// registry lists for upstream's gem.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub gem_integrity: String,
     /// The sha512 (SRI) of the stub gemspec the tree holds, likewise.
@@ -381,6 +400,12 @@ pub struct GemBuildEntry {
 }
 
 impl GemBuildEntry {
+    /// Whether this is a tree of upstream's own gem, which no patch
+    /// stands behind ([`Self::uuid`]).
+    pub fn is_upstream(&self) -> bool {
+        self.uuid.is_empty()
+    }
+
     /// The purl of this platform gem of the gem `base_purl`:
     /// `pkg:gem/<name>@<version>?platform=<platform>`.
     pub fn purl(&self, base_purl: &str) -> String {
@@ -404,19 +429,18 @@ impl VendorEntry {
 
     /// gem: the files the tree of `platform` is verified against: those of
     /// that platform's own patch where the ledger records them
-    /// ([`GemBuildEntry::files`]), else `fallback`, the gem patch's.
+    /// ([`GemBuildEntry::files`]), else `fallback`, the gem patch's. None
+    /// for a tree of upstream's own gem, which holds no patched file.
     pub fn gem_tree_files(
         &self,
         platform: &str,
         fallback: &HashMap<String, PatchFileInfo>,
     ) -> HashMap<String, PatchFileInfo> {
-        self.gem_builds
-            .iter()
-            .find(|built| built.platform == platform && !built.files.is_empty())
-            .map_or_else(
-                || fallback.clone(),
-                |built| built.files.clone().into_iter().collect(),
-            )
+        match self.gem_builds.iter().find(|b| b.platform == platform) {
+            Some(built) if built.is_upstream() => HashMap::new(),
+            Some(built) if !built.files.is_empty() => built.files.clone().into_iter().collect(),
+            _ => fallback.clone(),
+        }
     }
 
     /// gem: the platforms of a copy vendored as precompiled platform gems

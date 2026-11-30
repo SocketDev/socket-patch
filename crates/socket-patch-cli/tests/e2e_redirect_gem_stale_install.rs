@@ -4364,7 +4364,8 @@ async fn refused_platform_gem_is_counted_as_left_to_patch() {
             _ => (
                 format!(
                     "{DEP}@{DEP_VERSION} is not vendored: the patch registry does not list \
-                     {OTHER_PLATFORM}. Vendored mode needs every locked platform, and a re-run \
+                     {OTHER_PLATFORM}. Vendored mode needs a gem, patched or upstream's own, for \
+                     every locked platform, and a re-run \
                      does not change what the registry lists: this is settled once the \
                      lockfile no longer names {OTHER_PLATFORM} (`bundle lock --remove-platform \
                      {OTHER_PLATFORM}`), or the registry lists a gem for every locked platform."

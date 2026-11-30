@@ -213,8 +213,14 @@ jobs:
           - {os: macos-latest, ruby: '3.4', nokogiri: '1.18.10', install: precompiled, cli: build, args: '--scenarios vendored', note: vendored}
           - {os: ubuntu-latest, ruby: 'jruby-9.4', nokogiri: '1.18.10', install: java, args: '--scenarios vendored', note: vendored}
           # The same with a locked platform that has no patched build at
-          # first: nothing is vendored until the service has it.
-          - {os: ubuntu-latest, ruby: '3.4', nokogiri: '1.18.10', install: precompiled, args: '--scenarios vendored --add-platform aarch64-linux-gnu --pass-through others', note: 'vendored, a platform passed through'}
+          # first: the scan commits upstream's own gem for it, which the
+          # stand-in's registry serves, beside the patched build of the
+          # other, and the next scan takes the patched build once the
+          # service has it. `own` is the runner's platform: the frozen
+          # install loads upstream's nokogiri from the committed tree, then
+          # the patched one.
+          - {os: ubuntu-latest, ruby: '3.4', nokogiri: '1.18.10', install: precompiled, args: '--scenarios vendored --add-platform aarch64-linux-gnu --pass-through others', note: 'vendored, another platform passed through'}
+          - {os: ubuntu-latest, ruby: '3.4', nokogiri: '1.18.10', install: precompiled, args: '--scenarios vendored --add-platform aarch64-linux-gnu --pass-through own', note: 'vendored, own platform passed through'}
     needs: static-cli
     runs-on: ${{ vars.DISABLE_DEPOT_RUNNERS != 'true' && matrix.os == 'ubuntu-latest' && 'depot-ubuntu-24.04-4' || matrix.os }}
     timeout-minutes: 60

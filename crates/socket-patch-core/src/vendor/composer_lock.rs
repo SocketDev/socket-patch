@@ -4252,7 +4252,7 @@ mod tests {
         let err = super::super::redownload::restore(root, &entry, &record, &cfg)
             .await
             .unwrap_err();
-        assert!(err.contains("no complete file inventory"), "{err}");
+        assert!(err.detail().contains("no complete file inventory"), "{err}");
     }
 
     #[tokio::test]

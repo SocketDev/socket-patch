@@ -70,13 +70,89 @@ pub(super) fn ledger_blocks_restore(entry: &VendorEntry) -> Option<String> {
     None
 }
 
+/// Why [`restore`] did not restore an entry's artifact, each with what to
+/// say of it (`<code>: <detail>` where the backend names a code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreError {
+    /// gem: the copy cannot be restored AS IT WAS VENDORED because the
+    /// list of the gem's fix names another build for a platform than the
+    /// entry records (`vendor_prebuilt_replaced`). Nothing is wrong with
+    /// the service or the download: a run that vendors takes the copy
+    /// from the list as it is now, which comes with the refusal so that
+    /// the run does not ask for it again.
+    ListMoved(String, super::gem::FixList),
+    /// Every other reason.
+    Failed(String),
+}
+
+impl RestoreError {
+    /// What to say of it.
+    pub fn detail(&self) -> &str {
+        match self {
+            RestoreError::ListMoved(detail, _) | RestoreError::Failed(detail) => detail,
+        }
+    }
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail())
+    }
+}
+
+impl From<String> for RestoreError {
+    fn from(detail: String) -> Self {
+        RestoreError::Failed(detail)
+    }
+}
+
+impl From<&str> for RestoreError {
+    fn from(detail: &str) -> Self {
+        RestoreError::Failed(detail.to_string())
+    }
+}
+
+/// The list of its gem's fix that [`restore`] of `entry` would be refused
+/// over because it moved ([`RestoreError::ListMoved`]): what a dry run
+/// asks in place of the restore. ONE request, nothing downloaded or
+/// written. `None` when the restore would not be refused for that, for
+/// every entry that is not a gem vendored as platform gems, and offline.
+pub async fn restore_refused_over(
+    entry: &VendorEntry,
+    record: &PatchRecord,
+    service: &VendorServiceConfig,
+) -> Option<super::gem::FixList> {
+    if !super::gem::follows_list(entry, &record.uuid)
+        || super::common::service_offline_conflict(Some(service)).is_some()
+    {
+        return None;
+    }
+    let (name, version) = parse_gem_purl(&entry.base_purl)?;
+    super::gem::recorded_list_moved(service, &record.uuid, &name, &version, &entry.gem_builds).await
+}
+
 /// Restore only the recorded artifact. Project wiring and ledger are never written.
 pub async fn restore(
     root: &Path,
     entry: &VendorEntry,
     record: &PatchRecord,
     service: &VendorServiceConfig,
-) -> Result<Vec<VendorWarning>, String> {
+) -> Result<Vec<VendorWarning>, RestoreError> {
+    let restored = restore_with_list(root, entry, record, service).await;
+    restored.map(|(warnings, _)| warnings)
+}
+
+/// [`restore`], which also hands back the list of the gem's fix it read
+/// for a gem vendored as platform gems (`None` for every other entry). A
+/// run that goes on to the gem's backend hands it that list, so the copy
+/// is restored and then judged by one answer.
+pub async fn restore_with_list(
+    root: &Path,
+    entry: &VendorEntry,
+    record: &PatchRecord,
+    service: &VendorServiceConfig,
+) -> Result<(Vec<VendorWarning>, Option<super::gem::FixList>), RestoreError> {
+    let mut gem_list = None;
     let ecosystem = super::ecosystem_dir_for_purl(&entry.base_purl);
     if ecosystem != Some(layout::ledger_ecosystem(&entry.ecosystem)) {
         return Err("ledger package identity does not match its artifact ecosystem".into());
@@ -87,16 +163,17 @@ pub async fn restore(
         return Err(format!(
             "vendor_dir_symlink_unsupported: {}",
             super::path::vendor_dir_symlink_detail(&link)
-        ));
+        )
+        .into());
     }
     if let Some(outcome) = super::common::service_offline_conflict(Some(service)) {
-        return Err(detail(outcome));
+        return Err(detail(outcome).into());
     }
     // A JVM tree belongs to its build root: repairing from a subproject
     // would restore it where the real build never looks (#428).
     if entry.ecosystem == layout::LEDGER_ECOSYSTEM {
         if let Some(detail) = super::maven_repo::not_build_root(root) {
-            return Err(format!("vendor_jvm_shape_unsupported: {detail}"));
+            return Err(format!("vendor_jvm_shape_unsupported: {detail}").into());
         }
     }
     let artifact = match super::verify::checked_artifact_path(root, entry, record) {
@@ -114,13 +191,13 @@ pub async fn restore(
                 &record.uuid,
             )?)
         }
-        Err(reason) => return Err(reason),
+        Err(reason) => return Err(reason.into()),
     };
     if crate::utils::containment::linked_level(root, &root.join(&entry.artifact.path)).is_some() {
         return Err("vendor_path_unsafe: artifact path contains a symlink".into());
     }
     if let Some(detail) = ledger_blocks_restore(entry) {
-        return Err(detail);
+        return Err(detail.into());
     }
     let file_shaped = !super::verify::is_vlt_dir_entry(entry)
         && super::verify::artifact_is_file_shaped(&entry.artifact.path);
@@ -255,41 +332,54 @@ pub async fn restore(
                 // A gem vendored as platform gems is restored tree by tree,
                 // each from the patch the gem's fix names for its platform
                 // today, which must be the one the ledger records, and
-                // against the digests recorded with it.
-                let copied = match entry.gem_builds.as_slice() {
-                    [] => {
-                        super::gem::gem_service_copy(
-                            Some(service),
-                            record,
-                            &name,
-                            &stage,
-                            uuid_dir,
-                            true,
-                            &mut warnings,
-                        )
-                        .await
-                    }
+                // against the digests recorded with it. The fix's list is
+                // read once, here: a refusal over it hands it on.
+                match entry.gem_builds.as_slice() {
+                    [] => super::gem::gem_service_copy(
+                        Some(service),
+                        record,
+                        &name,
+                        &stage,
+                        uuid_dir,
+                        true,
+                        &mut warnings,
+                    )
+                    .await
+                    .map_err(|outcome| detail(*outcome))?,
                     builds => {
+                        let fix = record.uuid.as_str();
+                        let list = super::gem::restore_list(service, fix, &name, &version)
+                            .await
+                            .map_err(|outcome| detail(*outcome))?;
                         let trees = super::gem::PlatformTrees {
                             gem: &format!("{name}@{version}"),
-                            from: super::gem::BuildsFrom::Recorded(builds),
+                            from: super::gem::BuildsFrom::Recorded(builds, &list),
                             standing: super::gem::Standing::Wired,
+                            held: Vec::new(),
                         };
-                        super::gem::gem_platform_service_copy(
+                        let copied = super::gem::gem_platform_service_copy(
                             Some(service),
                             record,
                             &name,
                             &trees,
+                            None,
                             &stage,
                             uuid_dir,
                             true,
                             &mut warnings,
                         )
-                        .await
-                        .map(|_| ())
+                        .await;
+                        if let Err(outcome) = copied {
+                            let moved = super::gem::is_list_moved(&outcome);
+                            let detail = detail(*outcome);
+                            return Err(match moved {
+                                true => RestoreError::ListMoved(detail, list),
+                                false => RestoreError::Failed(detail),
+                            });
+                        }
+                        gem_list = Some(list);
                     }
-                };
-                copied.map_err(|outcome| detail(*outcome))?;
+                }
             }
             "npm" => {
                 let (name, version) = super::npm_common::parse_npm_purl(&entry.base_purl)
@@ -338,12 +428,7 @@ pub async fn restore(
                     return Err("server module does not carry the patched files".into());
                 }
             }
-            _ => {
-                return Err(format!(
-                    "unsupported artifact ecosystem {}",
-                    entry.ecosystem
-                ))
-            }
+            _ => return Err(format!("unsupported artifact ecosystem {}", entry.ecosystem).into()),
         }
         {
             let inventory = entry
@@ -399,6 +484,22 @@ pub async fn restore(
                 warnings.push(warning);
             }
         }
+        // A gem vendored as platform gems is finished as on every path
+        // that places its trees, before they are moved in: the uuid dir's
+        // metadata (a write that fails is a warning), then git's word on
+        // the commit. Refused, the copy is as it was.
+        if entry.ecosystem == "gem" && !file_shaped && !entry.gem_tree_platforms().is_empty() {
+            let copy_rel = entry.artifact.path.replace('\\', "/");
+            let placing = super::gem::CopyStep::Placing(&stage);
+            let finished =
+                super::gem::finish_platform_copy(root, &copy_rel, placing, false, &mut warnings);
+            if let Err(refusal) = finished.await {
+                if let Some(real_uuid_dir) = artifact.parent() {
+                    super::gem::remove_metadata_alone(real_uuid_dir).await;
+                }
+                return Err(detail(refusal).into());
+            }
+        }
         let swapped = if file_shaped {
             let result = tokio::fs::rename(&stage, &artifact).await;
             if result.is_ok() {
@@ -413,7 +514,7 @@ pub async fn restore(
                 let _ =
                     super::vlt_lock::keep_vlt_links(entry, &temporary.path().join(rel), root).await;
             }
-            return Err(error.to_string());
+            return Err(error.to_string().into());
         }
     }
     restore_npm_uuid_metadata(entry, root)
@@ -428,11 +529,9 @@ pub async fn restore(
                 .map_err(|e| e.to_string())?;
         }
     }
-    // Likewise a gem vendored as platform gems: only the artifact dir was
-    // swapped in from the stage, and without the uuid dir's own metadata a
-    // `*.so` / `*.bundle` rule drops the compiled binaries from the commit.
-    let archive = super::gem::bazel::is_archive(entry);
-    if entry.ecosystem == "gem" && (archive || !entry.gem_tree_platforms().is_empty()) {
+    // Likewise a gem committed as its archive: only the artifact was
+    // swapped in from the stage.
+    if entry.ecosystem == "gem" && super::gem::bazel::is_archive(entry) {
         if let Some(rel) = super::path::vendor_uuid_dir_rel("gem", &entry.uuid) {
             super::gem::restore_uuid_metadata(&root.join(rel))
                 .await
@@ -445,7 +544,7 @@ pub async fn restore(
     if entry.flavor.as_deref() == Some(super::maven_repo::HUB_FLAVOR) {
         super::maven_repo::restore_hub_files(root, entry).await?;
     }
-    Ok(warnings)
+    Ok((warnings, gem_list))
 }
 
 /// Rewrite an npm-family entry's `<uuid>/.gitignore` and
@@ -1057,7 +1156,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.starts_with("vendor_dir_symlink_unsupported"),
+            error.detail().starts_with("vendor_dir_symlink_unsupported"),
             "{error}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1082,9 +1181,11 @@ mod tests {
         let error = restore(root.path(), &entry, &record(), &cfg)
             .await
             .unwrap_err();
-        assert!(error.contains("no archive SHA-256"), "{error}");
+        assert!(error.detail().contains("no archive SHA-256"), "{error}");
         assert!(
-            error.contains(super::super::common::REVERT_ALL_AND_REVENDOR),
+            error
+                .detail()
+                .contains(super::super::common::REVERT_ALL_AND_REVENDOR),
             "the refusal names the remedy that records a new fingerprint: {error}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1116,6 +1217,7 @@ mod tests {
         assert!(restore(root.path(), &entry, &record(), &cfg)
             .await
             .unwrap_err()
+            .detail()
             .contains("recorded SHA-256"));
         assert_eq!(tree_snapshot(root.path()), before);
         server.reset().await;
@@ -1149,6 +1251,7 @@ mod tests {
         )
         .await
         .unwrap_err()
+        .detail()
         .contains("hash_mismatch"));
         assert!(!root.path().join(&entry.artifact.path).exists());
     }
@@ -1214,13 +1317,16 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.contains("no complete file inventory"), "{error}");
         assert!(
-            error.contains("re-run the vendoring command"),
+            error.detail().contains("no complete file inventory"),
+            "{error}"
+        );
+        assert!(
+            error.detail().contains("re-run the vendoring command"),
             "the refusal names the remedy that rebuilds the copy: {error}"
         );
         assert!(
-            !error.contains("--revert"),
+            !error.detail().contains("--revert"),
             "no revert is needed for a dir copy: {error}"
         );
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -1234,6 +1340,7 @@ mod tests {
         )
         .await
         .unwrap_err()
+        .detail()
         .contains("identity"));
         assert_eq!(tree_snapshot(root.path()), before);
     }
@@ -1301,7 +1408,7 @@ mod tests {
             let error = restore(root.path(), &entry, &record(), &cfg)
                 .await
                 .unwrap_err();
-            assert!(error.contains(expected), "{status}: {error}");
+            assert!(error.detail().contains(expected), "{status}: {error}");
             assert_eq!(tree_snapshot(root.path()), before, "{status}");
         }
     }
