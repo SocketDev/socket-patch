@@ -3,7 +3,7 @@
 //!
 //! Each test proves the CLI_CONTRACT "Vendor command contract" pypi row end
 //! to end for one Python tool against the REAL tool baked into
-//! `socket-patch-test-pypi:latest` (Poetry 2.x, PDM 2.29.2, pipenv 2026.x;
+//! `socket-patch-test-pypi:latest` (Poetry 2.x, PDM 2.29.7, pipenv 2026.x;
 //! Python 3.11), with state carried across containers via a bind-mounted host
 //! tempdir (see `docker_vendor_common/mod.rs`):
 //!
