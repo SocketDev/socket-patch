@@ -14,13 +14,15 @@
 # are unaffected.
 FROM socket-patch-test-base:latest
 
+# PDM 2.29.2 writes lock format 4.5.1, covered by the native compatibility
+# matrix. Update this pin when the rewriter supports a newer format.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       python3 \
       python3-pip \
       python3-venv \
  && rm -rf /var/lib/apt/lists/* \
- && pip3 install --break-system-packages --no-cache-dir uv poetry pdm hatch pipenv \
+ && pip3 install --break-system-packages --no-cache-dir uv poetry pdm==2.29.2 hatch pipenv \
  && python3 --version \
  && pip3 --version \
  && uv --version \
