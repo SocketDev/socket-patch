@@ -2,7 +2,7 @@
 
 Last run: 2026-11-30, main `cfc870f`, release 5.1.0, newest Bundler 4.1.1. Tested so far: Bundler 1.17.3, 2.2.15 to 4.1.1 on Ruby 3.1.6 to 3.3.6.
 
-Harness: rubygems.org is reachable, the Socket patch API is not. Use the repo's stand-in, `tests/nokogiri/patch_service.rb`: `PatchService.new(name, version, platforms, uuid, ghsa, workdir, mark)` (for the versions the lock resolved) appends `mark` to `lib/<name>.rb` of the real gems and serves the API, the index and the artifacts for ONE gem (org `nokogiri-e2e`). An empty platform list gives a ruby-platform patch; vendored mode then also needs a `gem-stub-gemspec` artifact (add it to `package_result`, serve the gem's `spec.to_ruby`). For several gems, put one loopback server in front of several instances (subclass, override `url` with the front's): send a path that holds a uuid to that instance's `respond`, merge `batch` (by the body's `components`) and `package` (by `uuids`), answer `by-package/<purl>`, serve `…/patches/blob/<git-sha256>`. Pass `--api-url <mock> --patch-server-url <mock> --api-token fake --org nokogiri-e2e` to every command. Rubies: `/opt/rbenv/versions` (3.1.6, 3.2.6, 3.3.6); `gem install bundler -v <v>` (2.2.x runs on 3.1.6), then select it with `BUNDLER_VERSION`. A Rails app: `gem install rails -v 8.0.2` into a scratch `GEM_HOME`, then `rails new app --skip-git --skip-bundle --skip-javascript --skip-hotwire --skip-docker` (10 min). The release: `npm install @socketsecurity/socket-patch@5.1.0`. Agent cells: the stand-in's patch view has no file contents, so add `blobContent` / `beforeBlobContent` (base64) to its `files` entry or the scan stores no blobs. Without a mock, hand-write `.socket/manifest.json` (key `pkg:gem/<name>@<version>?platform=ruby`, as the service does) and `.socket/blobs/<git-sha256>`, then `apply --offline`. `vex` writes with `--output`.
+Harness: rubygems.org is reachable, the Socket patch API is not. Use the repo's stand-in, `tests/nokogiri/patch_service.rb`: `PatchService.new(name, version, platforms, uuid, ghsa, workdir, mark)` (for the versions the lock resolved) appends `mark` to `lib/<name>.rb` of the real gems and serves the API, the index and the artifacts for ONE gem (org `nokogiri-e2e`). An empty platform list gives a ruby-platform patch; vendored mode then also needs a `gem-stub-gemspec` artifact (add it to `package_result`, serve the gem's `spec.to_ruby`). For several gems, put one loopback server in front of several instances (subclass, override `url`) and route by uuid, by purl (`by-package`), by the `components` of `batch` and the `uuids` of `package`; serve `…/patches/blob/<git-sha256>` too. Pass `--api-url <mock> --patch-server-url <mock> --api-token fake --org nokogiri-e2e` to every command. Rubies: `/opt/rbenv/versions` (3.1.6, 3.2.6, 3.3.6); `gem install bundler -v <v>` (2.2.x runs on 3.1.6), then select it with `BUNDLER_VERSION`. A Rails app: `gem install rails -v 8.0.2` into a scratch `GEM_HOME`, then `rails new app --skip-git --skip-bundle --skip-javascript --skip-hotwire --skip-docker` (10 min). The release: `npm install @socketsecurity/socket-patch@5.1.0`. Agent cells: add `blobContent` / `beforeBlobContent` (base64) to the `files` entry of the stand-in's patch view, or the scan stores no blobs. Without a mock, hand-write `.socket/manifest.json` (key `pkg:gem/<name>@<version>?platform=ruby`) and `.socket/blobs/<git-sha256>`, then `apply --offline`. `vex` writes with `--output`.
 
 ## Coverage matrix
 
@@ -42,14 +42,13 @@ Harness: rubygems.org is reachable, the Socket patch API is not. Use the repo's 
 
 1. Precompiled platform gems: PRs #2226 / #2257 change hosted and vendored mode for them; re-run the nokogiri, ffi and sqlite3 cells after either merges, and the `vex` product form in agent mode (#2243: `pkg:gem/<name>@<version>` only).
 2. Gem libraries, the rest: `rake release` / `rake install`, a gemspec with `Dir[...]` globs.
-3. Agent cells again through the mock with `blobContent` and `?platform=ruby` records (earlier agent cells used hand-written, mostly unqualified records): rollback, remove, `vex`, a native rebuild, a platform gem, a CI cache of `vendor/bundle` restored after a rollback. Optional groups in vendored mode.
+3. Agent cells again through the mock with `blobContent` and `?platform=ruby` records: rollback, remove, `vex`, a native rebuild, a platform gem, a CI cache of `vendor/bundle` restored after a rollback. Optional groups in vendored mode.
 4. Re-check when fixed: #2269, #2283, #2284, #2285, #2313, #2325, #2326, #2338, #2354, #2376. A mirror whose index has hex checksums (gemstash, or rewrite `info/*`): the hosted unwind, vendored mode, the agent native rebuild, credentials in the URL.
 5. Agent native rebuild, the rest: a private source, sass-embedded; real nokogiri with `--use-system-libraries` (#2136).
 6. Re-run the repros of fixes not re-run yet: #2106, #2185, #2129, #2151, #2162, #2087, #2092 (4.1 `prune`), #2117.
-7. The terminal UI rework (#2153): read the gem messages of `rollback` and `vex` as a first-time user (`get` by name, `list` and `show` read well, 11-29).
-8. The Rails 8 app with thruster and the default Bundler 4 platform list, hosted, on Ruby 3.2 (only 3.3.6 so far).
-9. Ruby 3.4, 4.0 and 2.7 as soon as one appears under `/opt` (ruby-build can't download: cache.ruby-lang.org is blocked). Bundler 4.1 `CONTENT ADDRESSES`.
-10. Second machine, the rest: a restored CI `vendor/bundle` cache, a shared gem home there. A gem home shared by two Rubies. Agent mode with other explicit roots (#2313): `BUNDLE_PATH` outside the project, a global-config `path`, `--standalone`.
+7. The Rails 8 app with thruster and the default Bundler 4 platform list, hosted, on Ruby 3.2 (only 3.3.6 so far).
+8. Ruby 3.4, 4.0 and 2.7 as soon as one appears under `/opt` (ruby-build can't download: cache.ruby-lang.org is blocked). Bundler 4.1 `CONTENT ADDRESSES`.
+9. A shared gem home on a second machine; a gem home shared by two Rubies. Agent mode with other explicit roots (#2313): `BUNDLE_PATH` outside the project, a global-config `path`.
 
 ## Known non-bugs
 
@@ -57,5 +56,4 @@ The full list is in `known-non-bugs/bundler.md` on this branch. Search it with `
 
 - "the patched gem's gemspec differs from the installed one" after a hosted scan: a mock gem rebuilt with `gem build`. Repack with the original `metadata.gz`.
 - `vex` / `list` report no patches on a hosted project whose patch URLs are on loopback: pass `--patch-server-url`.
-- `vex` exits 2 asking for a product when the project has no git origin or gemspec: pass `--product`.
 - `scan --mode agent` storing no blobs was a mock artifact (a patch view without `blobContent`); with it the blobs are kept in `.socket/blobs/`.
