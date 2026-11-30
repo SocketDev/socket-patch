@@ -118,3 +118,4 @@ One line per ruled-out finding. Moved here from state/pnpm.md when it was compac
 - Vendored flow-style `onlyBuiltDependencies: [x]` / `allowBuilds: {x: true}` gets the documented `vendor_pnpm_build_approval_lost` warning, and adding the named key by hand works on 10.34.9 / 12.23.0 (run 52).
 - Agent `scan --offline` exits with status `error` and zero counts: offline scan has no API to consult; use `apply --offline` with a staged manifest (run 53).
 - A test patch that prepends a marker above a bin's `#!` line breaks the bin (`SyntaxError`): a test-fixture artifact; stage markers after the shebang (run 53).
+- pnpm 10.34.9 doesn't write `dependenciesMeta` (injected) to pnpm-lock.yaml, so any fresh `--frozen-lockfile` install of an injected workspace dep fails `ERR_PNPM_OUTDATED_LOCKFILE`, with or without socket-patch (control 2026-11-30); 11.29 / 12.23 are fine.
