@@ -46,7 +46,6 @@ Full list: `known-non-bugs/pnpm.md` (search it with `git grep`). Most likely to 
 - `pnpm install --fix-lockfile` / `dedupe` / `--resolution-only` drop trustLockfile-path hosted pins on 11/12 (upstream re-resolution); the registry route keeps them.
 - pnpm 12.0.0–12.12.1 record `tarball:` for every scoped-registry package; 12.13+ don't.
 - Vendored refuses a user override that references the patched package (`vendor_override_conflict`).
-- Hosted pins next to a `bundledDependencies` copy: only `vex` omits the bundled copy.
 - Mock setup: rollback / vex need `SOCKET_PATCH_SERVER_URL`; pnpm 12 needs proxy env stripped for a localhost registry.
 - Peer-suffixed hosted snapshot refused by the hosted → vendored takeover ("not supported yet").
 - Agent `apply` skips a package pnpm `patchedDependencies` already patches (`user_patch_conflict`, remedy `--allow-patch-conflicts`).
