@@ -186,6 +186,33 @@ The registry's version documents are dated by the upstream release of the
 version, or carry no date when it is unknown, so pnpm's default one-day
 `minimumReleaseAge` does not hold back a freshly published patch.
 
+### Build approvals on the route
+
+pnpm reads a build decision for a routed release from `allowBuilds` in
+`pnpm-workspace.yaml` alone, and which key approves it depends on the major.
+Measured with a routed package that has a `postinstall` script, a frozen
+install from an empty store each time:
+
+| `allowBuilds` | pnpm 11.20.0, 11.29.0 | pnpm 12.0.0, 12.25.1 |
+| --- | --- | --- |
+| `pkg: true` | installs, script runs | `ERR_PNPM_IGNORED_BUILDS` |
+| `'pkg@<version>': true` | installs, script runs | `ERR_PNPM_IGNORED_BUILDS` |
+| `pkg: true` and `'pkg@socket-<id>:<version>': true` | `ERR_PNPM_INVALID_VERSION_UNION` | installs, script runs |
+| `'pkg@socket-<id>:<version>': true` alone | `ERR_PNPM_INVALID_VERSION_UNION` | installs, script runs |
+| `pkg: false` | installs, script skipped | installs, script skipped |
+| no entry | `ERR_PNPM_IGNORED_BUILDS` | `ERR_PNPM_IGNORED_BUILDS` |
+
+`onlyBuiltDependencies` in the workspace file, and `pnpm.allowBuilds` or
+`pnpm.onlyBuiltDependencies` in package.json, decide nothing on any of the
+four (11.29.0 and 12.25.1 measured): the install fails as with no entry.
+
+So an approval is repeated under the id only where the pins package.json
+commits prove pnpm 12 or newer, nothing is added where they prove pnpm 11,
+and a project whose approval no committed pin places stays on
+`trustLockfile`, which installs and runs the script on both majors (11.29.0
+and 12.25.1 measured). The pnpm that last installed `node_modules` is not
+proof here: a key written for it fails every install on the other major.
+
 ### A routed lock without its workspace file
 
 A routed lock needs the `pnpm-workspace.yaml` that declares its registries. Measured with

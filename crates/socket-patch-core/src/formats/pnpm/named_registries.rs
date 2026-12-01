@@ -34,6 +34,27 @@
 //! the file and its line endings stay as they are; a shape a splice cannot
 //! extend safely is refused with its reason.
 //!
+//! A third map follows the route where pnpm needs it. pnpm 12 matches an
+//! `allowBuilds` approval against the id it installs a package as, and a
+//! routed release is installed as `<name>@socket-<id>:<version>`: a `true`
+//! under the package's name (or `<name>@<version>`) stops applying, and
+//! every install fails with ERR_PNPM_IGNORED_BUILDS. So an approval the
+//! user holds for a routed release is repeated under that id, in the
+//! user's own `allowBuilds` map:
+//!
+//! ```yaml
+//! allowBuilds:
+//!   <name>: true
+//!   '<name>@socket-58f14d5a:<version>': true
+//! ```
+//!
+//! Such an entry is ours by its key, the id of a release on a registry of
+//! ours, and leaves with the route. pnpm 11 matches the name and refuses a
+//! file that holds such a key (ERR_PNPM_INVALID_VERSION_UNION), so the
+//! caller asks for one only where the project's pnpm is known to be 12 or
+//! newer ([`super::routed_build_keys`]). A denial (`false`) keeps applying
+//! by name on every release and is never repeated.
+//!
 //! Pure text in, answers out; the callers own the reads and writes.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,6 +74,9 @@ pub(crate) const NAMED_REGISTRIES: &str = "namedRegistries";
 
 /// The pnpm-workspace.yaml key of the override map.
 pub(crate) const OVERRIDES: &str = "overrides";
+
+/// The pnpm-workspace.yaml key of the build approval map.
+pub(crate) const ALLOW_BUILDS: &str = "allowBuilds";
 
 /// What every registry name of ours starts with (a lock key search
 /// prefix).
@@ -228,6 +252,13 @@ impl HostedOverride {
     pub(crate) fn value(&self) -> String {
         format!("{}:{}", self.alias, self.version)
     }
+
+    /// The id pnpm installs the routed release as,
+    /// `name@<alias>:<version>`: its lock key, and the `allowBuilds` key
+    /// pnpm 12 matches its build approval by.
+    pub(crate) fn build_key(&self) -> String {
+        format!("{}@{}", self.name, self.value())
+    }
 }
 
 /// Which registries of a project are hosted mode's.
@@ -297,6 +328,19 @@ impl Owned {
         })
     }
 
+    /// The release an `allowBuilds` key names when it is the id of one on
+    /// a registry of ours (`name@<alias>:<version>`,
+    /// [`HostedOverride::build_key`]).
+    pub(crate) fn build(&self, key: &str) -> Option<HostedOverride> {
+        let at = key.rfind('@').filter(|&at| at > 0)?;
+        let (alias, version) = key[at + 1..].split_once(':')?;
+        (self.alias(alias) && !version.is_empty()).then(|| HostedOverride {
+            name: key[..at].to_string(),
+            version: version.to_string(),
+            alias: alias.to_string(),
+        })
+    }
+
     /// The name of the registry of the patch `uuid`: `socket-` and the
     /// first eight hex digits of the UUID, lengthened four digits at a
     /// time while another patch of the project (`others`, by UUID) starts
@@ -318,22 +362,26 @@ impl Owned {
     }
 }
 
-/// Which of the two maps an entry is in.
+/// Which of the three maps an entry is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MapKind {
     /// `namedRegistries`: alias → registry address.
     Registry,
     /// `overrides`: `name@version` → `<alias>:version`.
     Override,
+    /// `allowBuilds`: `name@<alias>:<version>` → `true`, the user's
+    /// approval repeated under the id of the routed release.
+    Build,
 }
 
 impl MapKind {
-    const BOTH: [MapKind; 2] = [MapKind::Registry, MapKind::Override];
+    const ALL: [MapKind; 3] = [MapKind::Registry, MapKind::Override, MapKind::Build];
 
     fn key(self) -> &'static str {
         match self {
             MapKind::Registry => NAMED_REGISTRIES,
             MapKind::Override => OVERRIDES,
+            MapKind::Build => ALLOW_BUILDS,
         }
     }
 
@@ -342,6 +390,7 @@ impl MapKind {
         match self {
             MapKind::Registry => owned.alias(key),
             MapKind::Override => owned.route(key, value).is_some(),
+            MapKind::Build => owned.build(key).is_some(),
         }
     }
 
@@ -350,13 +399,14 @@ impl MapKind {
         match self {
             MapKind::Registry => format!("{pad}{key}: {value}"),
             MapKind::Override => format!("{pad}'{key}': '{value}'"),
+            MapKind::Build => format!("{pad}'{key}': {value}"),
         }
     }
 
     /// The value as hosted mode spells it after a key that stays.
     fn value(self, value: &str) -> String {
         match self {
-            MapKind::Registry => value.to_string(),
+            MapKind::Registry | MapKind::Build => value.to_string(),
             MapKind::Override => format!("'{value}'"),
         }
     }
@@ -370,6 +420,9 @@ pub(crate) struct Wanted {
     pub(crate) registries: BTreeMap<String, String>,
     /// `name@version` → `<alias>:version`.
     pub(crate) overrides: BTreeMap<String, String>,
+    /// `name@<alias>:<version>` → `true`: the build approvals repeated
+    /// under the ids of routed releases.
+    pub(crate) builds: BTreeMap<String, String>,
 }
 
 impl Wanted {
@@ -378,15 +431,31 @@ impl Wanted {
         self.overrides.insert(pin.key(), pin.value());
     }
 
+    /// Repeat the user's build approval of a routed release under its id.
+    pub(crate) fn approve(&mut self, pin: &HostedOverride) {
+        self.builds.insert(pin.build_key(), "true".to_string());
+    }
+
     fn map(&self, kind: MapKind) -> &BTreeMap<String, String> {
         match kind {
             MapKind::Registry => &self.registries,
             MapKind::Override => &self.overrides,
+            MapKind::Build => &self.builds,
+        }
+    }
+
+    fn map_mut(&mut self, kind: MapKind) -> &mut BTreeMap<String, String> {
+        match kind {
+            MapKind::Registry => &mut self.registries,
+            MapKind::Override => &mut self.overrides,
+            MapKind::Build => &mut self.builds,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.registries.is_empty() && self.overrides.is_empty()
+        MapKind::ALL
+            .into_iter()
+            .all(|kind| self.map(kind).is_empty())
     }
 }
 
@@ -578,9 +647,9 @@ pub(crate) fn routes(text: &str, owned: &Owned) -> Vec<(HostedOverride, String)>
         .collect()
 }
 
-/// Whether the file holds an entry of ours in either map.
+/// Whether the file holds an entry of ours in any of the maps.
 pub(crate) fn holds_ours(text: &str, owned: &Owned) -> bool {
-    MapKind::BOTH.into_iter().any(|kind| {
+    MapKind::ALL.into_iter().any(|kind| {
         entries_of(text, kind)
             .iter()
             .any(|(key, value)| kind.ours(owned, key, value))
@@ -622,12 +691,100 @@ pub(crate) fn competing_override(
         .map(|e| format!("overrides `{}` itself", e.key))
 }
 
+/// What a pnpm-workspace.yaml's `allowBuilds` says of the install scripts
+/// of one release ([`build_decision`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildDecision {
+    /// No entry of the user's decides it.
+    Undecided,
+    /// Every entry that decides it says `true`.
+    Approved,
+    /// Every entry that decides it says `false`.
+    Denied,
+}
+
+/// Whether an `allowBuilds` key decides the build of `name@version` by the
+/// registry package: the name alone, or the name with exact versions
+/// joined by `||` (`name@1.0.0 || 1.0.1`), this one among them.
+fn decides_build(key: &str, name: &str, version: &str) -> bool {
+    key == name
+        || key
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('@'))
+            .is_some_and(|versions| versions.split("||").any(|v| v.trim() == version))
+}
+
+/// Whether the lines under a top-level `map` key mention `name`: all that
+/// can be told of a map this reader cannot follow.
+fn unread_map_names(lines: &[String], map: &str, name: &str) -> bool {
+    let mut inside = false;
+    lines.iter().any(|line| {
+        if let Some((key, _)) = top_level_key(line) {
+            inside = key == map;
+        }
+        inside && line.contains(name)
+    })
+}
+
+/// The user's decision on the install scripts of `name@version` in `text`
+/// (a pnpm-workspace.yaml): what its `allowBuilds` entries keyed by the
+/// registry package say. An entry of ours (`owned`) is no decision of the
+/// user's. `Err` completes "pnpm-workspace.yaml …" when the decision
+/// cannot be told: a map this reader cannot follow that mentions the
+/// package, a value that is neither `true` nor `false`, or entries that
+/// disagree.
+pub(crate) fn build_decision(
+    text: &str,
+    owned: &Owned,
+    name: &str,
+    version: &str,
+) -> Result<BuildDecision, String> {
+    let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    let section = match locate(&lines, ALLOW_BUILDS) {
+        Located::Absent => return Ok(BuildDecision::Undecided),
+        Located::Unsupported(why) => {
+            return if unread_map_names(&lines, ALLOW_BUILDS, name) {
+                Err(why)
+            } else {
+                Ok(BuildDecision::Undecided)
+            };
+        }
+        Located::Block(section) => section,
+    };
+    let mut decision = BuildDecision::Undecided;
+    let deciding = section
+        .entries
+        .iter()
+        .filter(|e| owned.build(&e.key).is_none() && decides_build(&e.key, name, version));
+    for entry in deciding {
+        let this = match entry.value.as_str() {
+            "true" => BuildDecision::Approved,
+            "false" => BuildDecision::Denied,
+            _ => {
+                return Err(format!(
+                    "decides the install script of {name} with a value that is neither \
+                     `true` nor `false` (`{}` in `{ALLOW_BUILDS}`)",
+                    entry.key
+                ))
+            }
+        };
+        if decision != BuildDecision::Undecided && decision != this {
+            return Err(format!(
+                "both approves and denies the install script of {name}@{version} in \
+                 `{ALLOW_BUILDS}`"
+            ));
+        }
+        decision = this;
+    }
+    Ok(decision)
+}
+
 /// The lines of the maps holding `wanted`: each map's key, then one entry
 /// per line.
 pub(crate) fn section_lines(wanted: &Wanted) -> Vec<String> {
     let pad = " ".repeat(ENTRY_INDENT);
     let mut out = Vec::new();
-    for kind in MapKind::BOTH {
+    for kind in MapKind::ALL {
         let map = wanted.map(kind);
         if map.is_empty() {
             continue;
@@ -639,7 +796,7 @@ pub(crate) fn section_lines(wanted: &Wanted) -> Vec<String> {
 }
 
 fn added(wanted: &Wanted) -> Vec<Change> {
-    MapKind::BOTH
+    MapKind::ALL
         .into_iter()
         .flat_map(|kind| {
             wanted.map(kind).iter().map(move |(key, value)| Change {
@@ -711,7 +868,10 @@ pub(crate) fn plan(existing: Option<&str>, wanted: &Wanted, owned: &Owned) -> Pl
 }
 
 /// [`plan`] for a file that has keys. With `readable_only`, a map this
-/// reader cannot follow is left alone instead of refusing the file.
+/// reader cannot follow is left alone instead of refusing the file. The
+/// user's `allowBuilds` in a shape hosted mode never writes holds nothing
+/// of ours, so it is left alone either way while no approval is wanted
+/// there.
 fn edit_maps(
     lines: &mut Vec<String>,
     eol: &str,
@@ -720,10 +880,11 @@ fn edit_maps(
     readable_only: bool,
 ) -> Result<Vec<Change>, String> {
     let mut changes = Vec::new();
-    for kind in MapKind::BOTH {
-        match edit_map(lines, eol, kind, wanted.map(kind), owned) {
+    for kind in MapKind::ALL {
+        let map = wanted.map(kind);
+        match edit_map(lines, eol, kind, map, owned) {
             Ok(edits) => changes.extend(edits),
-            Err(_) if readable_only => {}
+            Err(_) if readable_only || (kind == MapKind::Build && map.is_empty()) => {}
             Err(why) => return Err(why),
         }
     }
@@ -858,11 +1019,11 @@ pub(crate) enum Unwound {
 /// Take out the entries of ours the governed locks no longer need: the
 /// inverse of [`plan`], from the file's bytes alone. `routed` are the
 /// releases those locks still key by a registry of ours: the override of
-/// each stays as it is, and so does the registry each one's key names. A
-/// registry no lock key names serves nothing any more and goes, with no
-/// patch service to ask. A file left as hosted mode created it is deleted,
-/// and the `packages` scaffold spliced into a file with no keys goes with
-/// the maps.
+/// each stays as it is, and so do the registry each one's key names and
+/// the build approval under its id. A registry no lock key names serves
+/// nothing any more and goes, with no patch service to ask. A file left as
+/// hosted mode created it is deleted, and the `packages` scaffold spliced
+/// into a file with no keys goes with the maps.
 pub(crate) fn unwind(text: &str, owned: &Owned, routed: &[HostedOverride]) -> Unwound {
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     let pad = " ".repeat(ENTRY_INDENT);
@@ -873,6 +1034,9 @@ pub(crate) fn unwind(text: &str, owned: &Owned, routed: &[HostedOverride]) -> Un
                 .any(|pin| pin.name == ours.name && pin.version == ours.version)
         }),
         MapKind::Registry => routed.iter().any(|pin| pin.alias == entry.key),
+        MapKind::Build => owned
+            .build(&entry.key)
+            .is_some_and(|ours| routed.contains(&ours)),
     };
     // What stays of ours, as the file spells it; and the lines hosted mode
     // wrote, while every map of ours goes whole and is spelled as it writes
@@ -882,7 +1046,7 @@ pub(crate) fn unwind(text: &str, owned: &Owned, routed: &[HostedOverride]) -> Un
     let mut drops_any = false;
     let mut written: Option<Vec<&str>> = Some(PACKAGES_SCAFFOLD.to_vec());
     let mut follows = None;
-    for kind in MapKind::BOTH {
+    for kind in MapKind::ALL {
         let Located::Block(section) = locate(&lines, kind.key()) else {
             continue;
         };
@@ -896,14 +1060,17 @@ pub(crate) fn unwind(text: &str, owned: &Owned, routed: &[HostedOverride]) -> Un
         }
         for entry in &ours {
             if stays(kind, entry) {
-                let map = match kind {
-                    MapKind::Registry => &mut kept.registries,
-                    MapKind::Override => &mut kept.overrides,
-                };
-                map.insert(entry.key.clone(), entry.value.clone());
+                kept.map_mut(kind)
+                    .insert(entry.key.clone(), entry.value.clone());
             } else {
                 drops_any = true;
             }
+        }
+        if kind == MapKind::Build {
+            // An approval sits beside the user's own, in a map of theirs:
+            // no file hosted mode created holds one.
+            written = None;
+            continue;
         }
         let whole = ours.len() == section.entries.len()
             && !ours.iter().any(|entry| stays(kind, entry))
@@ -1959,6 +2126,305 @@ mod tests {
         assert_eq!(
             unwound(&user, &[]),
             rewritten("packages:\n  - '.'\ntrustLockfile: false\n")
+        );
+    }
+
+    /// The `allowBuilds` line of a routed release's approval.
+    fn build_line(name: &str, uuid: &str) -> String {
+        format!("  '{name}@{}:1.0.0': true", alias(uuid))
+    }
+
+    /// [`wanted`] with each release's build approval repeated under its id.
+    fn wanted_approved(packages: &[(&str, &str)]) -> Wanted {
+        let mut want = wanted(packages);
+        for (name, uuid) in packages {
+            want.approve(&route(name, uuid));
+        }
+        want
+    }
+
+    /// An `allowBuilds` key is ours when it is the id of a release on a
+    /// registry of ours; the keys pnpm matches a registry package by are
+    /// the user's.
+    #[test]
+    fn a_build_key_is_ours_by_the_registry_it_names() {
+        let owned = owned(None);
+        assert_eq!(
+            owned.build(&route("leaf", LEAF).build_key()),
+            Some(route("leaf", LEAF))
+        );
+        assert_eq!(
+            route("leaf", LEAF).build_key(),
+            format!("leaf@{}:1.0.0", alias(LEAF))
+        );
+        assert_eq!(
+            owned.build(&format!("@scope/pkg@{}:1.0.0", alias(SCOPED))),
+            Some(route("@scope/pkg", SCOPED))
+        );
+        for theirs in [
+            "leaf",
+            "leaf@1.0.0",
+            "leaf@1.0.0 || 1.0.1",
+            "@scope/pkg",
+            "leaf@corp:1.0.0",
+            "leaf@file:vendor/leaf-1.0.0.tgz",
+            "leaf@socket-1111111:1.0.0",
+            "@socket-11111111:1.0.0",
+            "leaf@socket-11111111:",
+        ] {
+            assert_eq!(owned.build(theirs), None, "{theirs}");
+        }
+        // A registry the user declares under a name of our shape is theirs,
+        // and so is a key that names it.
+        let name = alias(LEAF);
+        let taken = format!("namedRegistries:\n  {name}: https://npm.corp.example/\n");
+        assert_eq!(
+            super::Owned::of(Some(&taken), &|origin| origin == ORIGIN)
+                .build(&format!("leaf@{name}:1.0.0")),
+            None
+        );
+    }
+
+    /// What the user's `allowBuilds` says of a release: by the package's
+    /// name, or by the name with exact versions.
+    #[test]
+    fn the_users_build_decision_is_read_by_name_and_version() {
+        let decision =
+            |text: &str, name: &str| build_decision(text, &owned(Some(text)), name, "1.0.0");
+        for (text, name, want) in [
+            ("packages:\n  - '.'\n", "leaf", BuildDecision::Undecided),
+            (
+                "allowBuilds:\n  leaf: true\n",
+                "leaf",
+                BuildDecision::Approved,
+            ),
+            (
+                "allowBuilds:\n  leaf: false\n",
+                "leaf",
+                BuildDecision::Denied,
+            ),
+            (
+                "allowBuilds:\n  'leaf@1.0.0': true\n",
+                "leaf",
+                BuildDecision::Approved,
+            ),
+            (
+                "allowBuilds:\n  'leaf@0.9.0 || 1.0.0': true # reviewed\n",
+                "leaf",
+                BuildDecision::Approved,
+            ),
+            (
+                "allowBuilds:\n  \"@scope/pkg\": true\n",
+                "@scope/pkg",
+                BuildDecision::Approved,
+            ),
+            (
+                "allowBuilds:\r\n  leaf: true\r\n",
+                "leaf",
+                BuildDecision::Approved,
+            ),
+            // Another package, another version, a longer name.
+            (
+                "allowBuilds:\n  mid: true\n",
+                "leaf",
+                BuildDecision::Undecided,
+            ),
+            (
+                "allowBuilds:\n  'leaf@2.0.0': true\n",
+                "leaf",
+                BuildDecision::Undecided,
+            ),
+            (
+                "allowBuilds:\n  leaflet: true\n",
+                "leaf",
+                BuildDecision::Undecided,
+            ),
+            // Two entries that agree.
+            (
+                "allowBuilds:\n  leaf: true\n  'leaf@1.0.0': true\n",
+                "leaf",
+                BuildDecision::Approved,
+            ),
+            // A map this reader cannot follow that does not mention it.
+            (
+                "allowBuilds: {mid: true}\n",
+                "leaf",
+                BuildDecision::Undecided,
+            ),
+            (
+                "allowBuilds: {}\noverrides:\n  leaf: 1.0.0\n",
+                "leaf",
+                BuildDecision::Undecided,
+            ),
+        ] {
+            assert_eq!(decision(text, name), Ok(want), "{text:?}");
+        }
+        // The approval hosted mode repeated is no decision of the user's.
+        let ours = format!("allowBuilds:\n{}\n", build_line("leaf", LEAF));
+        assert_eq!(decision(&ours, "leaf"), Ok(BuildDecision::Undecided));
+        for (text, why) in [
+            ("allowBuilds: {leaf: true}\n", "on one line"),
+            ("allowBuilds:\n  leaf:\n    - true\n", "not a one-line"),
+            (
+                "allowBuilds:\n  mid: true\nallowBuilds:\n  leaf: true\n",
+                "more than once",
+            ),
+            (
+                "allowBuilds:\n  leaf: maybe\n",
+                "neither `true` nor `false`",
+            ),
+            ("allowBuilds:\n  leaf: True\n", "neither `true` nor `false`"),
+            (
+                "allowBuilds:\n  leaf: true\n  'leaf@1.0.0': false\n",
+                "both approves and denies",
+            ),
+        ] {
+            let said = decision(text, "leaf").expect_err(text);
+            assert!(said.contains(why), "{text:?}: {said}");
+        }
+    }
+
+    /// An approval is repeated under the id of its routed release, after
+    /// the user's own entries, and the user's lines stay byte for byte.
+    #[test]
+    fn an_approval_is_repeated_under_the_routed_id() {
+        let maps = format!(
+            "namedRegistries:\n{}\noverrides:\n{}",
+            registry_line("leaf", LEAF),
+            override_line("leaf", LEAF)
+        );
+        let approval = build_line("leaf", LEAF);
+        let want = wanted_approved(&[("leaf", LEAF)]);
+        for (existing, edited_text) in [
+            // The map first, last, and between other keys.
+            (
+                "allowBuilds:\n  leaf: true\n  mid: false\n".to_string(),
+                format!("allowBuilds:\n  leaf: true\n  mid: false\n{approval}\n{maps}\n"),
+            ),
+            (
+                "packages:\n  - '.'\nallowBuilds:\n  leaf: true # reviewed\n".to_string(),
+                format!(
+                    "packages:\n  - '.'\nallowBuilds:\n  leaf: true # reviewed\n{approval}\n{maps}\n"
+                ),
+            ),
+            (
+                "allowBuilds:\n    leaf: true\ntrustLockfile: false\n".to_string(),
+                format!(
+                    "allowBuilds:\n    leaf: true\n  {approval}\ntrustLockfile: false\n{maps}\n"
+                ),
+            ),
+            // No final newline: the lines added end the file the same way.
+            (
+                "allowBuilds:\n  leaf: true".to_string(),
+                format!("allowBuilds:\n  leaf: true\n{approval}\n{maps}"),
+            ),
+        ] {
+            assert_eq!(edited(&existing, &want), edited_text, "{existing:?}");
+            // What the run wrote is in sync, and unwinds to what it found.
+            assert_eq!(planned(Some(&edited_text), &want), Plan::InSync);
+            assert_eq!(unwound(&edited_text, &[]), rewritten(&existing));
+        }
+        // CRLF stays CRLF.
+        let crlf = "allowBuilds:\r\n  leaf: true\r\n";
+        let text = edited(crlf, &want);
+        assert_eq!(
+            text,
+            format!("allowBuilds:\n  leaf: true\n{approval}\n{maps}\n").replace('\n', "\r\n")
+        );
+        assert_eq!(unwound(&text, &[]), rewritten(crlf));
+        // The edit is named.
+        match planned(Some("allowBuilds:\n  leaf: true\n"), &want) {
+            Plan::Edit(_, changes) => assert!(changes.contains(&Change {
+                map: MapKind::Build,
+                key: route("leaf", LEAF).build_key(),
+                from: None,
+                to: Some("true".to_string()),
+            })),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An approval that is no longer wanted goes: the user's decision
+    /// changed, the release left the route, or a newer patch took its
+    /// registry's place.
+    #[test]
+    fn an_approval_follows_what_is_wanted() {
+        let routed = format!(
+            "allowBuilds:\n  leaf: true\n{}\nnamedRegistries:\n{}\noverrides:\n{}\n",
+            build_line("leaf", LEAF),
+            registry_line("leaf", LEAF),
+            override_line("leaf", LEAF)
+        );
+        // Routed still, approved no more.
+        assert_eq!(
+            edited(&routed, &wanted(&[("leaf", LEAF)])),
+            format!(
+                "allowBuilds:\n  leaf: true\nnamedRegistries:\n{}\noverrides:\n{}\n",
+                registry_line("leaf", LEAF),
+                override_line("leaf", LEAF)
+            )
+        );
+        // The patch `MID` replaces the patch `LEAF` of the same release.
+        assert_eq!(
+            edited(&routed, &wanted_approved(&[("leaf", MID)])),
+            format!(
+                "allowBuilds:\n  leaf: true\n{}\nnamedRegistries:\n{}\noverrides:\n{}\n",
+                build_line("leaf", MID),
+                registry_line("leaf", MID),
+                override_line("leaf", MID)
+            )
+        );
+        // A map left holding nothing loses its key.
+        let alone = format!(
+            "packages:\n  - '.'\nallowBuilds:\n{}\n",
+            build_line("leaf", LEAF)
+        );
+        assert!(holds_ours(&alone, &owned(Some(&alone))));
+        assert_eq!(unwound(&alone, &[]), rewritten("packages:\n  - '.'\n"));
+        // The approval of a release the locks still route stays, with its
+        // registry and its override.
+        assert_eq!(unwound(&routed, &[route("leaf", LEAF)]), Unwound::Unchanged);
+        // One the locks route through another registry does not.
+        assert_eq!(
+            unwound(&routed, &[route("leaf", MID)]),
+            rewritten(&format!(
+                "allowBuilds:\n  leaf: true\noverrides:\n{}\n",
+                override_line("leaf", LEAF)
+            ))
+        );
+    }
+
+    /// The user's `allowBuilds` in a shape hosted mode never writes holds
+    /// nothing of ours: it refuses a file only when an approval is wanted
+    /// there.
+    #[test]
+    fn an_unreadable_allow_builds_matters_only_when_an_approval_is_wanted() {
+        let flow = "allowBuilds: {leaf: true}\n";
+        match planned(Some(flow), &wanted(&[("leaf", LEAF)])) {
+            Plan::Edit(text, _) => assert!(text.starts_with(flow), "{text}"),
+            other => panic!("{other:?}"),
+        }
+        match planned(Some(flow), &wanted_approved(&[("leaf", LEAF)])) {
+            Plan::Unsupported(why) => assert!(why.contains("`allowBuilds` on one line"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A file hosted mode created never holds an approval, so one that
+    /// does is the user's file and is rewritten, not deleted.
+    #[test]
+    fn a_created_file_the_user_added_an_approval_to_is_not_deleted() {
+        let created = match planned(None, &wanted(&[("leaf", LEAF)])) {
+            Plan::Create(text, _) => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(unwound(&created, &[]), Unwound::Delete);
+        let approved = format!("{created}allowBuilds:\n  leaf: true\n");
+        let text = edited(&approved, &wanted_approved(&[("leaf", LEAF)]));
+        assert_eq!(text, format!("{approved}{}\n", build_line("leaf", LEAF)));
+        assert_eq!(
+            unwound(&text, &[]),
+            rewritten("packages:\n  - '.'\nallowBuilds:\n  leaf: true\n")
         );
     }
 }

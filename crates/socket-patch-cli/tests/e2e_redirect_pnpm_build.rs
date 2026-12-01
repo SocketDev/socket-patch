@@ -1502,9 +1502,18 @@ fn route_pnpm(cache: &Path, cwd: &Path, pm: &str, args: &[&str]) -> Output {
 /// The reference result of the route patches; each of `addressed` carries
 /// its registry address, the others none.
 fn route_reference(server: &MockServer, addressed: &[&str]) -> serde_json::Value {
-    let packages = route_packages();
+    route_reference_of(server, &route_packages(), &ROUTE_PATCHES, addressed)
+}
+
+/// [`route_reference`] for `patches` of `packages`.
+fn route_reference_of(
+    server: &MockServer,
+    packages: &[RoutePackage],
+    patches: &[RoutePatch],
+    addressed: &[&str],
+) -> serde_json::Value {
     let mut results = serde_json::Map::new();
-    for patch in &ROUTE_PATCHES {
+    for patch in patches {
         let package = packages.iter().find(|p| p.name == patch.name).unwrap();
         let url = format!("{}{}", server.uri(), patch.tarball_path());
         let sri = format!("sha512-{}", sha512_sri_b64(&route_tgz(package, true)));
@@ -1531,8 +1540,17 @@ fn route_reference(server: &MockServer, addressed: &[&str]) -> serde_json::Value
 /// the same directory the document of the patched package, with the
 /// package's own dependency fields; any other name there is a 404.
 async fn mount_route_patch_server(server: &MockServer) {
-    let packages = route_packages();
-    let listed: Vec<serde_json::Value> = ROUTE_PATCHES
+    mount_patch_server_of(server, &route_packages(), &ROUTE_PATCHES).await;
+}
+
+/// [`mount_route_patch_server`] for `patches` of `packages`, every one
+/// granted with its registry address.
+async fn mount_patch_server_of(
+    server: &MockServer,
+    packages: &[RoutePackage],
+    patches: &[RoutePatch],
+) {
+    let listed: Vec<serde_json::Value> = patches
         .iter()
         .map(|patch| {
             serde_json::json!({
@@ -1555,13 +1573,13 @@ async fn mount_route_patch_server(server: &MockServer) {
         .await;
     Mock::given(method("POST"))
         .and(path(format!("/v0/orgs/{ORG}/patches/package")))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(route_reference(server, &["leaf", "peer-user"])),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json({
+            let addressed: Vec<&str> = patches.iter().map(|patch| patch.name).collect();
+            route_reference_of(server, packages, patches, &addressed)
+        }))
         .mount(server)
         .await;
-    for patch in &ROUTE_PATCHES {
+    for patch in patches {
         let package = packages.iter().find(|p| p.name == patch.name).unwrap();
         let patched = route_tgz(package, true);
         Mock::given(method("GET"))
@@ -2053,6 +2071,251 @@ async fn pnpm12_registry_route_survives_resolution_and_cleans_up() {
 #[ignore = "wall-bound real-pnpm installs (~90s); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm11_registry_route_survives_resolution_and_cleans_up() {
     registry_route_survives_resolution_and_cleans_up(PNPM_TERTIARY, "pnpm11-route").await;
+}
+
+/// The package of the build-approval legs: its `postinstall` script leaves
+/// a file beside its `index.js`.
+const BUILT: &str = "built";
+const BUILT_FILE: &str = "built.txt";
+
+fn built_package() -> RoutePackage {
+    let script = format!("node -e \"require('fs').writeFileSync('{BUILT_FILE}','ran')\"");
+    RoutePackage {
+        name: BUILT,
+        fields: serde_json::json!({"scripts": {"postinstall": script}}),
+    }
+}
+
+const BUILT_PATCH: RoutePatch = RoutePatch {
+    name: BUILT,
+    uuid: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    token: "b0117b01-17b0-417b-8011-7b0117b0117b",
+};
+
+/// A ROUTED PACKAGE KEEPS THE INSTALL SCRIPT THE PROJECT APPROVED, against
+/// a real pnpm (#2372).
+///
+/// The project approves the `postinstall` script of `built` by name
+/// (`allowBuilds: {built: true}`). pnpm 12 matches that approval against
+/// the id it installs a package as, which the registry route changes, and
+/// pnpm 11 matches the name and refuses a file that holds the id's key. So
+/// with `engines` (the pnpm range package.json commits) and `keyed`
+/// (whether the scan must repeat the approval under the routed id):
+///
+/// * the scan routes the package, and writes the id's key or not;
+/// * a fresh checkout frozen-installs from an empty store with no flags,
+///   lands the patched bytes and RUNS the script;
+/// * a re-scan changes nothing;
+/// * `rollback` leaves the workspace file and the lock as they were, and
+///   the upstream package installs and builds again.
+///
+/// With `engines` `None` nothing committed says which pnpm installs the
+/// project, so the scan must leave it off the route (`routed` false), on
+/// `trustLockfile`, where the same install still runs the script.
+async fn routed_package_keeps_its_approved_install_script(
+    pm: &str,
+    tag: &str,
+    engines: Option<&str>,
+    keyed: bool,
+) {
+    if !has_corepack_pm(pm) {
+        println!("SKIP {tag}: `corepack {pm}` unavailable");
+        return;
+    }
+    let routed = engines.is_some();
+    let packages = [built_package()];
+    let registry = MockServer::start().await;
+    mount_registry_package(&registry, &packages[0], &[ROUTE_VERSION], ROUTE_VERSION).await;
+    let server = MockServer::start().await;
+    mount_patch_server_of(&server, &packages, &[BUILT_PATCH]).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("pnpm-cache");
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let mut manifest = serde_json::json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": {BUILT: ROUTE_VERSION},
+    });
+    if let Some(range) = engines {
+        manifest["engines"] = serde_json::json!({"pnpm": range});
+    }
+    std::fs::write(proj.join("package.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        proj.join(".npmrc"),
+        format!("registry={}/\n", registry.uri()),
+    )
+    .unwrap();
+    let approved = format!("allowBuilds:\n  {BUILT}: true\n");
+    let ws_path = proj.join("pnpm-workspace.yaml");
+    std::fs::write(&ws_path, &approved).unwrap();
+    let lock_path = proj.join("pnpm-lock.yaml");
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let store = |label: &str| format!("--store-dir={}", tmp.path().join(label).display());
+    let chatter = |out: &Output| {
+        format!(
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    // The files a checkout holds, installed frozen from an empty store:
+    // the script must have run, on bytes that are the patch's or not.
+    let frozen_install = |label: &str, patched: bool| {
+        let fresh = tmp.path().join(format!("fresh-{label}"));
+        std::fs::create_dir_all(&fresh).unwrap();
+        for file in [
+            "package.json",
+            "pnpm-lock.yaml",
+            ".npmrc",
+            "pnpm-workspace.yaml",
+        ] {
+            std::fs::copy(proj.join(file), fresh.join(file)).unwrap();
+        }
+        let out = route_pnpm(
+            &cache,
+            &fresh,
+            pm,
+            &[
+                "install",
+                "--frozen-lockfile",
+                &store(&format!("store-{label}")),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{tag} {label}: the frozen install must succeed.\n{}",
+            chatter(&out)
+        );
+        let installed = fresh.join("node_modules").join(BUILT);
+        assert_eq!(
+            std::fs::read_to_string(installed.join(BUILT_FILE))
+                .ok()
+                .as_deref(),
+            Some("ran"),
+            "{tag} {label}: the approved install script must run.\n{}",
+            chatter(&out)
+        );
+        let index = std::fs::read_to_string(installed.join("index.js")).unwrap();
+        assert_eq!(
+            index.starts_with(MARKER),
+            patched,
+            "{tag} {label}:\n{index}"
+        );
+    };
+
+    let install = route_pnpm(&cache, &proj, pm, &["install", &store("store-fixture")]);
+    if !install.status.success() {
+        assert!(
+            !pnpm_required(),
+            "fixture install failed:\n{}",
+            chatter(&install)
+        );
+        println!("SKIP {tag}: fixture install failed:\n{}", chatter(&install));
+        return;
+    }
+    let lock_before = read(&lock_path);
+    frozen_install("upstream", false);
+
+    let scan = || {
+        let (code, stdout, stderr) = run_hosted(HostedDriver::Scan, &proj, &server.uri(), &[]);
+        assert_eq!(
+            code, 0,
+            "{tag}: scan failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        parse_envelope(&stdout)
+    };
+    let env = scan();
+    let key = format!("{BUILT}@{}", BUILT_PATCH.routed_version());
+    let workspace = read(&ws_path);
+    let want = if routed {
+        let approval = if keyed {
+            format!("  '{key}': true\n")
+        } else {
+            String::new()
+        };
+        format!(
+            "{approved}{approval}namedRegistries:\n{}overrides:\n{}",
+            BUILT_PATCH.registry_line(&server),
+            BUILT_PATCH.override_line()
+        )
+    } else {
+        format!("{approved}trustLockfile: true\n")
+    };
+    assert_eq!(workspace, want, "{tag}: the scan's workspace file.\n{env}");
+    let lock = read(&lock_path);
+    assert_eq!(
+        lock.contains(&format!("\n  {key}:\n    resolution: ")),
+        routed,
+        "{tag}:\n{lock}"
+    );
+    if !routed {
+        assert!(
+            env.to_string()
+                .contains("approves the install script of built@1.0.0"),
+            "{tag}: the warning says what keeps the project off the route.\n{env}"
+        );
+    }
+    frozen_install("patched", true);
+
+    // A re-scan changes nothing.
+    scan();
+    assert_eq!(read(&ws_path), workspace, "{tag}: the re-scan");
+    assert_eq!(read(&lock_path), lock, "{tag}: the re-scan");
+
+    // Rolled back: the user's file as it was, and the upstream package
+    // installs and builds as before the scan.
+    let unwind = vec![
+        ("SOCKET_PATCH_SERVER_URL".to_string(), server.uri()),
+        ("SOCKET_NPM_REGISTRY".to_string(), registry.uri()),
+    ];
+    let args = [
+        "rollback",
+        "--yes",
+        "--json",
+        "--cwd",
+        proj.to_str().unwrap(),
+    ];
+    let (code, stdout, stderr) = run_socket_env(&proj, &args, &unwind);
+    assert_eq!(code, 0, "{tag}: rollback failed: {stdout}\n{stderr}");
+    assert_eq!(read(&lock_path), lock_before, "{tag}: rollback");
+    let left = read(&ws_path);
+    if routed {
+        assert_eq!(left, approved, "{tag}: rollback");
+    } else {
+        // The trust key is a line no record says the scan wrote.
+        assert!(
+            left.starts_with(&approved) && !left.contains(&key),
+            "{tag}:\n{left}"
+        );
+    }
+    frozen_install("rolled-back", false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "wall-bound real-pnpm installs (~60s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm12_routed_package_keeps_its_approved_install_script() {
+    let pm = PNPM_NAMED_REGISTRY;
+    routed_package_keeps_its_approved_install_script(pm, "pnpm12-build", Some(">=12"), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "wall-bound real-pnpm installs (~60s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm11_routed_package_keeps_its_approved_install_script() {
+    let pm = PNPM_TERTIARY;
+    routed_package_keeps_its_approved_install_script(pm, "pnpm11-build", Some("^11.20.0"), false)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "wall-bound real-pnpm installs (~60s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm12_unpinned_project_with_an_approved_install_script_stays_on_trust() {
+    let pm = PNPM_NAMED_REGISTRY;
+    routed_package_keeps_its_approved_install_script(pm, "pnpm12-build-unpinned", None, false)
+        .await;
 }
 
 /// A HOSTED PATCH OVER A VENDORED DEPENDENCY against a real pnpm (#2263).

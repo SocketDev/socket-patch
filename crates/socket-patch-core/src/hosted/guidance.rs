@@ -31,6 +31,13 @@ pub const REDIRECT_PNPM_WORKSPACE_REGISTRY_EDIT_KIND: &str =
 /// entry (`key`, `<name>@<version>`), with the actions of the kind above.
 pub const REDIRECT_PNPM_WORKSPACE_OVERRIDE_EDIT_KIND: &str = "redirect_pnpm_workspace_override";
 
+/// `FileEdit.kind` recorded when the hosted flow repeats the user's build
+/// approval of a routed release under the id pnpm 12 matches it by, one
+/// edit per `allowBuilds` entry of pnpm-workspace.yaml (`key`,
+/// `<name>@socket-<id>:<version>`), with the actions of the kinds above.
+pub const REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND: &str =
+    "redirect_pnpm_workspace_allow_build";
+
 /// `FileEdit.kind` recorded when the hosted flow moves a release of a pnpm
 /// lock to or from the key pnpm writes for one resolved through a named
 /// registry, one edit per release (`key`, `<name>@<version>`): `original`
@@ -50,6 +57,9 @@ pub enum RegistryEntryKind {
     Registry,
     /// An `overrides` entry of pnpm-workspace.yaml routing a release.
     Override,
+    /// An `allowBuilds` entry of pnpm-workspace.yaml: the user's build
+    /// approval repeated under the id of a routed release.
+    AllowBuild,
     /// A pnpm lock's record of such an override (its `overrides:` section).
     LockOverride,
     /// A lock key (and the references to it) spelled through the registry.
@@ -62,6 +72,7 @@ impl RegistryEntryKind {
         match self {
             RegistryEntryKind::Registry => "registry",
             RegistryEntryKind::Override => "override",
+            RegistryEntryKind::AllowBuild => "allowBuild",
             RegistryEntryKind::LockOverride => "lockOverride",
             RegistryEntryKind::LockKey => "lockKey",
         }
@@ -74,12 +85,12 @@ pub struct RegistryEntry {
     /// Root-relative file the entry was in.
     pub file: String,
     pub kind: RegistryEntryKind,
-    /// The registry's name, or the release (`name@version`) of an override
-    /// or a lock key.
+    /// The registry's name, the release (`name@version`) of an override or
+    /// a lock key, or the id an approval is keyed by.
     pub key: String,
     /// What the entry held: the registry's address, the override's value,
-    /// the lock key as it was spelled. An address carries its grant's
-    /// token, so a report shows [`Self::shown_value`].
+    /// the approval's, the lock key as it was spelled. An address carries
+    /// its grant's token, so a report shows [`Self::shown_value`].
     pub value: String,
 }
 
@@ -90,6 +101,7 @@ impl RegistryEntry {
         match self.kind {
             RegistryEntryKind::Registry => None,
             RegistryEntryKind::Override
+            | RegistryEntryKind::AllowBuild
             | RegistryEntryKind::LockOverride
             | RegistryEntryKind::LockKey => Some(&self.value),
         }
@@ -106,6 +118,7 @@ impl RegistryEntry {
             RegistryEntryKind::Override | RegistryEntryKind::LockOverride => {
                 format!("overrides entry `{key}` of {file}")
             }
+            RegistryEntryKind::AllowBuild => format!("allowBuilds entry `{key}` of {file}"),
             RegistryEntryKind::LockKey => format!("lock key `{value}` of {file}"),
         }
     }
@@ -142,6 +155,9 @@ pub fn pnpm_registry_entries_removed(
             }
             (REDIRECT_PNPM_WORKSPACE_OVERRIDE_EDIT_KIND, "removed") => {
                 out.push(entry(RegistryEntryKind::Override, original));
+            }
+            (REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND, "removed") => {
+                out.push(entry(RegistryEntryKind::AllowBuild, original));
             }
             (REDIRECT_PNPM_LOCK_OVERRIDE_EDIT_KIND, "removed") => {
                 out.push(entry(RegistryEntryKind::LockOverride, original));
@@ -497,6 +513,34 @@ pub fn pnpm_registry_blocked_note(why: &[String]) -> String {
         "Per-package registry verification was not set up because {}; the \
          hosted patches rely on `trustLockfile` instead",
         why.join(", and ")
+    )
+}
+
+/// The clause for routed releases (`name@version`, sorted) whose install
+/// script pnpm-workspace.yaml approves, in a project whose committed pnpm
+/// pins do not say which of the two keys its pnpm matches the approval by
+/// ([`crate::formats::pnpm::routed_build_keys`]).
+pub fn pnpm_registry_build_approval_reason(packages: &[String]) -> String {
+    format!(
+        "pnpm-workspace.yaml approves the install script of {} (`allowBuilds`) and \
+         package.json does not pin pnpm to 12 or later, or to 11 (`packageManager`, \
+         `devEngines.packageManager` or `engines.pnpm`): pnpm 12 applies the approval to \
+         a routed package only under a key that pnpm 11 refuses",
+        named_packages(packages)
+    )
+}
+
+/// The note of a run that repeats a build approval for routed releases
+/// (`releases`, `name@version`, sorted) under the key pnpm 12 matches it
+/// by: why the workspace file's `allowBuilds` gained a line.
+pub fn pnpm_registry_build_approval_note(releases: &[String], dry_run: bool) -> String {
+    let was = if dry_run { "would be" } else { "was" };
+    format!(
+        "{PNPM_WORKSPACE_REL} approves the install script of {} by name, which pnpm 12 \
+         does not apply to a package routed through a registry: the approval {was} \
+         repeated in `allowBuilds` under the routed package's own key \
+         (`<name>@socket-<id>:<version>`)",
+        named_packages(releases)
     )
 }
 
