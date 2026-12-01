@@ -221,6 +221,11 @@ project with a peer-dependent package and a transitive leaf, both patched,
 each leg checks that `pnpm install --lockfile-only` leaves the scan's lock
 byte for byte; that a fresh checkout frozen-installs the patched bytes from an
 empty store with no flags, asking each patch's own registry for its package;
+that the `pnpm install` the scan asks for, run over a `node_modules` that
+holds the upstream packages, links the patched entries and keeps the upstream
+ones in the store, where `vex` attests both patches from the linked copies and
+refuses a linked copy that is put back on the upstream bytes (see "The install
+over an existing `node_modules`" below; not on Windows);
 that `pnpm add`, `pnpm update`, `pnpm dedupe` and `pnpm install
 --fix-lockfile` keep both packages routed and patched; and that after each
 cleanup (a
@@ -304,6 +309,36 @@ neither mode creates the file when every pnpm pin of the project (the
 `devEngines.packageManager`, `engines.pnpm`) names 9.0–10.4, which read neither
 setting from it. With no pin, or any pin that may be a later pnpm, the file is
 created as before.
+
+### The install over an existing `node_modules`
+
+On the registry route, and in vendored mode on every pnpm, the patched
+release has another lock key than the upstream one, so pnpm installs it as
+another entry of its virtual store. Measured with pnpm 12.25.1 and 11.29.0
+(both modes) and 10.34.9, 9.15.9 and 8.15.9 (vendored): `pnpm install` over a
+`node_modules` that holds the upstream package links the project (the
+importer, the hoist directory, each dependent's entry) to
+`node_modules/.pnpm/<name>@socket-<id>+<version>` or `<name>@file+…` (`file+…`
+on pnpm 8), and leaves `node_modules/.pnpm/<name>@<version>` in the store with the upstream
+bytes and nothing linking to it. pnpm 7–11 remove such an entry after 7 days,
+pnpm 12 on `pnpm prune`. With `trustLockfile` the lock key stays, and pnpm
+keeps the one entry.
+
+`vex` and `apply --check` judge the copies the install links, and skip an
+entry that no link reaches (see "npm: which `node_modules` trees are crawled"
+in [ecosystems](../ecosystems.md) for the links that are read and for the
+layouts where every entry is still judged, Windows among them). There the
+upstream entry reads as an unpatched copy until it is gone: `vex` omits a
+hosted patch as `not_applied`, or warns `vendored_tree_out_of_sync` for a
+vendored one. A clean `node_modules` has no such entry.
+
+The registry-route legs above and the vendored capstone
+(`e2e_vendor_pnpm_build`, on each pnpm of its matrix from 9 up) run that
+install in a second checkout and end in `vex`, with the linked copy patched
+and then put back on the upstream bytes. Hand-built stores of the same
+shapes cover the rule offline: `crawlers::npm_crawler` (`test_pnpm_store_*`),
+`e2e_vex_redirect`, `e2e_vex_vendor` and the `rollback` suite, which restores
+an unlinked entry.
 
 ## Run locally
 

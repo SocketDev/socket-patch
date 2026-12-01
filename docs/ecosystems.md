@@ -786,7 +786,52 @@ while after `pnpm remove` or an upgrade (pnpm 7–11 for up to 7 days, pnpm
 12 until `pnpm prune`). Scans skip such an entry when the current
 lockfile pnpm writes in the store (`node_modules/.pnpm/lock.yaml`) no
 longer lists its package, so a vendored scan does not fail on a package
-the install dropped. `rollback` still reaches it. A recorded virtual store outside the project is not
+the install dropped. `rollback` still reaches it.
+
+pnpm keeps an entry the same way when an install takes a package from
+another source under the same name and version. The `pnpm install` that a
+scan asks for, run over an existing `node_modules`, links the project to a
+new entry: `node_modules/.pnpm/<name>@socket-<id>+<version>` after a
+hosted scan that routes the release through the registry of its patch
+(pnpm 11.20 and later), `<name>@file+…` after a vendored scan (`file+…`
+on pnpm 8 and earlier). The upstream `<name>@<version>` entry stays in the
+store with nothing linking to it. `vex` and `apply --check` judge the
+copies the install loads, so they skip a pnpm store entry that no link
+reaches, as they skip one in Bun's store, which Bun never prunes. A link
+reaches an entry from:
+
+- the `node_modules` of an importer: the project root, and every
+  workspace member named by the lockfile pnpm writes in the store or by
+  `pnpm-lock.yaml`;
+- the store's hoist directory, `node_modules/.pnpm/node_modules`;
+- the `node_modules` of an entry that is itself reached (a transitive
+  dependency has no other link);
+- any other `node_modules` in which the crawl found a copy of the package
+  being checked.
+
+A copy that a link reaches is always judged, whatever its entry is named:
+an unpatched one still omits the patch (`not_applied`) or warns
+(`vendored_tree_out_of_sync`). Where the links cannot all be read, every
+entry is judged, as before:
+
+- on Windows, where pnpm links directories with junctions;
+- under `node-linker=hoisted` or `shamefully-hoist` (a `publicHoistPattern`
+  of `*`), or a store layout other than the one pnpm 6 to 12 write;
+- when `virtualStoreDir` moved the virtual store, or the install record
+  (`node_modules/.modules.yaml`) or the lockfile in the store is missing
+  or unreadable;
+- when the store, a `node_modules`, a `@scope` directory, a link or
+  `pnpm-lock.yaml` cannot be read;
+- when one of the two lockfiles names a workspace member that is not a
+  directory, or lists its importers in a layout pnpm does not write;
+- when an importer's `node_modules` or the hoist directory holds a
+  package as a real directory, which the isolated linker never writes;
+- when no link reaches the store at all.
+
+`rollback` and `remove` restore an unlinked entry too: a later install
+that resolves back to it links it as it is.
+
+A recorded virtual store outside the project is not
 listed: other projects on the machine load the same files, so patching it
 in place would patch them as well. For pnpm's global virtual store
 (`enableGlobalVirtualStore`, `<store>/v<N>/links` under the pnpm store
