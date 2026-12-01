@@ -124,6 +124,34 @@ async fn foreign_gem_in_a_gem_env_home_leaves_the_human_run_clean() {
     assert_eq!(std::fs::read(&home_file).unwrap(), RACK.before());
 }
 
+/// A record an earlier release wrote for another project's gem survives
+/// `scan --sync`: the copy is on disk and may hold the patch, so the prune
+/// counts the gem as installed and `rollback` can still restore it.
+#[tokio::test]
+async fn sync_keeps_a_record_for_a_foreign_gem() {
+    let (project, home_file) = project_beside(&RACK, &["colorize (1.1.0)"]);
+    super::scan_fixture::seed_manifest(project.root(), &[(&RACK.record(), RACK.uuid)]);
+    let mock = MockServer::start().await;
+    RACK.mount(&mock).await;
+
+    let api_url = mock.uri();
+    let mut args = vec!["--sync", "--json"];
+    args.extend(api_args(&api_url));
+    let (code, stdout, stderr) = project.run(&["scan"], &args);
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(
+        project.manifest_purls(),
+        vec![RACK.record()],
+        "the record must not be pruned.\nenvelope: {env}"
+    );
+    assert!(
+        !batch_queried(&mock, &RACK.purl()).await,
+        "the foreign gem is still no candidate"
+    );
+    assert_eq!(std::fs::read(&home_file).unwrap(), RACK.before());
+}
+
 /// A fresh clone before `bundle install`: the lock lists `rack`, the path
 /// holds nothing yet, and the `gem env` home has the same version. The
 /// home copy is not the project's, so the gem is lockfile-only, as when no
