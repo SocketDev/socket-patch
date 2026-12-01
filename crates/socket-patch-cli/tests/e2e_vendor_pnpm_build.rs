@@ -586,6 +586,12 @@ async fn run_pnpm_capstone(pm: &str, driver: VendorDriver) {
         code, 0,
         "vex failed ({pm}).\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    // No install has run since vendoring: the copy the project links is
+    // still the upstream one, and vex says so.
+    assert!(
+        stderr.contains(TREE_OUT_OF_SYNC),
+        "{pm}: the installed tree still holds the upstream package:\n{stderr}"
+    );
     let vex_doc: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&vex_path).unwrap()).unwrap();
     let vex_stmts = vex_doc["statements"].as_array().unwrap();
@@ -668,6 +674,15 @@ async fn run_pnpm_capstone(pm: &str, driver: VendorDriver) {
         );
     }
     eprintln!("VENDOR OK ({pm}, {driver:?})");
+
+    assert_in_place_install_verifies(
+        tmp.path(),
+        &proj,
+        pm,
+        &store,
+        (pkg_before.as_slice(), lock_before.as_slice()),
+        (orig.as_slice(), patched.as_slice()),
+    );
 
     // 4. FRESH-CHECKOUT PROOF: committable files only, EMPTY store,
     //    spike-proven `--frozen-lockfile --offline`.
@@ -833,6 +848,163 @@ async fn run_pnpm_capstone(pm: &str, driver: VendorDriver) {
         "revert must delete the pnpm-workspace.yaml vendoring created"
     );
     eprintln!("REVERT OK ({pm})");
+}
+
+// ── the in-place install ───────────────────────────────────────────────
+
+/// What `vex` says of a vendored package whose installed copy does not
+/// hold the artifact's bytes (`vendored_tree_out_of_sync`).
+const TREE_OUT_OF_SYNC: &str = "the installed tree does not match its vendored artifact";
+
+/// The install `vendor` asks for, run over a `node_modules` that already
+/// holds the upstream package (a developer's checkout, a CI job that
+/// restores `node_modules` from a cache). pnpm links the project to the
+/// entry of the vendored tarball and keeps the upstream entry in the
+/// store with nothing linking to it. `vex` judges the copy the install
+/// links: no `vendored_tree_out_of_sync` warning while that copy is
+/// patched, and the warning again once it holds the upstream bytes.
+///
+/// Runs in `tmp/warm`, a second checkout installed from `before` (the
+/// pre-vendor `package.json` and `pnpm-lock.yaml`) and the fixture's
+/// `store`, with `proj`'s vendored files copied over it, so `proj` stays
+/// as vendoring left it. `bytes` are the upstream and the patched
+/// `index.js`.
+fn assert_in_place_install_verifies(
+    tmp: &Path,
+    proj: &Path,
+    pm: &str,
+    store: &Path,
+    before: (&[u8], &[u8]),
+    bytes: (&[u8], &[u8]),
+) {
+    // pnpm links directories with junctions on Windows, which vex's check
+    // of the store's links does not follow: it judges every entry there.
+    if cfg!(windows) {
+        return;
+    }
+    let (pkg_before, lock_before) = before;
+    let (orig, patched) = bytes;
+    let warm = tmp.join("warm");
+    std::fs::create_dir_all(&warm).unwrap();
+    std::fs::write(warm.join("package.json"), pkg_before).unwrap();
+    std::fs::write(warm.join("pnpm-lock.yaml"), lock_before).unwrap();
+    let install = |flag: Option<&str>, what: &str| {
+        let mut args = vec![
+            "install",
+            "--offline",
+            "--store-dir",
+            store.to_str().unwrap(),
+        ];
+        args.extend(flag);
+        let out = corepack(&warm, pm, &args);
+        assert!(
+            out.status.success(),
+            "{what} failed ({pm}).\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    };
+    install(Some("--frozen-lockfile"), "the upstream install");
+    let installed = warm.join("node_modules").join(DEP);
+    assert_eq!(
+        std::fs::read(installed.join("index.js")).unwrap(),
+        orig,
+        "{pm}: the first install holds the upstream package"
+    );
+
+    // Written anew, not copied with their modification times: pnpm 10.0
+    // takes files no newer than its last install for unchanged and skips
+    // the install ("Already up to date").
+    for file in ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"] {
+        if let Ok(bytes) = std::fs::read(proj.join(file)) {
+            std::fs::write(warm.join(file), bytes).unwrap();
+        }
+    }
+    common::fs_tree::copy_tree(&proj.join(".socket"), &warm.join(".socket"));
+    // pnpm 9.0.0-9.0.4 refuse the vendored lock frozen (see the fresh
+    // checkout below), which is how pnpm installs where `CI` is set.
+    install(
+        absolutizes_file_overrides(pm).then_some("--no-frozen-lockfile"),
+        "the in-place install",
+    );
+
+    // The project links another entry now, and the upstream one is still
+    // in the store: without it this leg would prove nothing.
+    let entries = std::fs::canonicalize(warm.join("node_modules/.pnpm")).unwrap();
+    let linked = std::fs::canonicalize(&installed).unwrap();
+    let linked_entry = linked
+        .strip_prefix(&entries)
+        .unwrap_or_else(|_| panic!("{pm}: {linked:?} is outside the virtual store"))
+        .components()
+        .next()
+        .unwrap()
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned();
+    let upstream_entry = format!("{DEP}@{DEP_VERSION}");
+    assert_ne!(
+        linked_entry, upstream_entry,
+        "{pm}: the in-place install links the vendored tarball's entry"
+    );
+    let stale = entries
+        .join(&upstream_entry)
+        .join("node_modules")
+        .join(DEP)
+        .join("index.js");
+    assert_eq!(
+        std::fs::read(&stale).ok().as_deref(),
+        Some(orig),
+        "{pm}: pnpm keeps the upstream entry it no longer links"
+    );
+    assert_eq!(
+        std::fs::read(linked.join("index.js")).unwrap(),
+        patched,
+        "{pm}: the linked copy is the vendored one"
+    );
+
+    let vex_warnings = |what: &str| {
+        let vex_path = warm.join("out.vex.json");
+        let (code, stdout, stderr) = run_socket(
+            &warm,
+            &[
+                "vex",
+                "--cwd",
+                warm.to_str().unwrap(),
+                "--output",
+                vex_path.to_str().unwrap(),
+                "--product",
+                "pkg:npm/app@1.0.0",
+            ],
+        );
+        assert_eq!(
+            code, 0,
+            "vex failed, {what} ({pm}).\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&vex_path).unwrap()).unwrap();
+        assert_eq!(
+            doc["statements"].as_array().map(Vec::len),
+            Some(1),
+            "{what} ({pm}): {doc}"
+        );
+        stderr
+    };
+    let stderr = vex_warnings("after the in-place install");
+    assert!(
+        !stderr.contains(TREE_OUT_OF_SYNC),
+        "{pm}: the linked copy is patched, and nothing links the upstream entry:\n{stderr}"
+    );
+
+    // The linked copy back on the upstream bytes (a new file: pnpm's are
+    // hard links into its store).
+    std::fs::remove_file(linked.join("index.js")).unwrap();
+    std::fs::write(linked.join("index.js"), orig).unwrap();
+    let stderr = vex_warnings("with an unpatched linked copy");
+    assert!(
+        stderr.contains(TREE_OUT_OF_SYNC),
+        "{pm}: an unpatched copy the install links must still warn:\n{stderr}"
+    );
+    eprintln!("IN-PLACE INSTALL OK ({pm})");
 }
 
 // ── manifest-less VEX (lockfile discovery) ─────────────────────────────

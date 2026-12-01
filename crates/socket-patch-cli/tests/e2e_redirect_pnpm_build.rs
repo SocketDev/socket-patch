@@ -1867,42 +1867,135 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
             patch.name
         );
     }
-    let (code, stdout, stderr) = run_socket(
-        &fresh,
-        &[
-            "vex",
-            "--product",
-            "pkg:npm/app@1.0.0",
-            "--api-url",
-            &server.uri(),
-            "--org",
-            ORG,
-            "--api-token",
-            "fake",
-            "--patch-server-url",
-            &server.uri(),
-        ],
-    );
-    assert_eq!(code, 0, "{tag}: verified VEX failed: {stdout}\n{stderr}");
-    let vex: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    let attested: Vec<(&str, &str)> = vex["statements"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|statement| {
-            Some((
-                statement["vulnerability"]["name"].as_str()?,
-                statement["status"].as_str()?,
-            ))
-        })
-        .collect();
+    // The advisories `vex` attests in `dir`, each with its status.
+    let vex_statements = |dir: &Path, when: &str| -> Vec<(String, String)> {
+        let (code, stdout, stderr) = run_socket(
+            dir,
+            &[
+                "vex",
+                "--product",
+                "pkg:npm/app@1.0.0",
+                "--api-url",
+                &server.uri(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--patch-server-url",
+                &server.uri(),
+            ],
+        );
+        assert_eq!(
+            code, 0,
+            "{tag} {when}: verified VEX failed: {stdout}\n{stderr}"
+        );
+        let vex: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        vex["statements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|statement| {
+                Some((
+                    statement["vulnerability"]["name"].as_str()?.to_string(),
+                    statement["status"].as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    };
+    let not_affected = |patch: &RoutePatch| (patch.advisory(), "not_affected".to_string());
+    let attested = vex_statements(&fresh, "a fresh checkout");
     for patch in &ROUTE_PATCHES {
         assert!(
-            attested.contains(&(patch.advisory().as_str(), "not_affected")),
-            "{tag}: {} must be attested from the routed lock: {vex}",
+            attested.contains(&not_affected(patch)),
+            "{tag}: {} must be attested from the routed lock: {attested:?}",
             patch.name
         );
     }
+
+    // ── the install the scan asks for, over an installed tree ──
+    // A second checkout that holds the upstream packages (a developer's
+    // `node_modules`, a CI job that restores it from a cache), then the
+    // scan's two files and a plain `pnpm install`. pnpm links the project
+    // to the entries of the patches' registries and keeps the upstream
+    // entries in the store with nothing linking to them. `vex` judges the
+    // copies the install links: both patches attest, and a linked copy
+    // put back on the upstream bytes is refused again.
+    //
+    // pnpm links directories with junctions on Windows, which vex's check
+    // of the store's links does not follow: it judges every entry there.
+    if !cfg!(windows) {
+        let warm = tmp.path().join("warm");
+        std::fs::create_dir_all(&warm).unwrap();
+        for file in ["package.json", ".npmrc"] {
+            std::fs::copy(proj.join(file), warm.join(file)).unwrap();
+        }
+        std::fs::write(warm.join("pnpm-lock.yaml"), &lock_before).unwrap();
+        let install = |flags: &[&str], what: &str| {
+            let flag = store("store-warm");
+            let mut args = vec!["install"];
+            args.extend_from_slice(flags);
+            args.push(&flag);
+            let out = route_pnpm(&cache, &warm, pm, &args);
+            assert!(out.status.success(), "{tag} {what}:\n{}", chatter(&out));
+        };
+        install(&["--frozen-lockfile"], "the upstream install");
+        // Written anew, as a scan would: a copy that kept the files'
+        // modification times could read as unchanged to pnpm.
+        for file in ["pnpm-lock.yaml", "pnpm-workspace.yaml"] {
+            std::fs::write(warm.join(file), std::fs::read(proj.join(file)).unwrap()).unwrap();
+        }
+        install(&[], "the in-place install");
+        assert_eq!(
+            read(&warm.join("pnpm-lock.yaml")),
+            read(&lock_path),
+            "{tag}: the in-place install keeps the scan's lock"
+        );
+        // Both entries of the leaf are in the store, or this leg would
+        // prove nothing; the project is linked to the patched ones.
+        let entries = warm.join("node_modules/.pnpm");
+        for entry in [
+            "leaf@1.0.0".to_string(),
+            format!("leaf@{}+1.0.0", leaf.alias()),
+        ] {
+            assert!(
+                entries.join(&entry).is_dir(),
+                "{tag}: {entry} must be in the store after the in-place install"
+            );
+        }
+        for (through, name) in [("peer-user", "peer-user"), ("mid", "leaf")] {
+            assert!(
+                installed_index(&warm, through, name).starts_with(MARKER),
+                "{tag}: the in-place install links the patched {name}"
+            );
+        }
+        let attested = vex_statements(&warm, "the in-place install");
+        for patch in &ROUTE_PATCHES {
+            assert!(
+                attested.contains(&not_affected(patch)),
+                "{tag}: {} must be attested after the in-place install: {attested:?}",
+                patch.name
+            );
+        }
+
+        // The leaf the install links, back on the upstream bytes (a new
+        // file: pnpm's are hard links into its store).
+        let linked_leaf = warm
+            .join("node_modules/mid")
+            .canonicalize()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("leaf/index.js");
+        std::fs::remove_file(&linked_leaf).unwrap();
+        std::fs::write(&linked_leaf, route_index("leaf", false)).unwrap();
+        let attested = vex_statements(&warm, "an unpatched linked leaf");
+        assert!(
+            !attested.iter().any(|(name, _)| *name == leaf.advisory())
+                && attested.contains(&not_affected(peer_user)),
+            "{tag}: an unpatched copy the install links must not be attested: {attested:?}"
+        );
+    }
+
     for (step, args) in [
         ("add", vec!["add", "extra@1.0.0"]),
         ("update", vec!["update"]),
