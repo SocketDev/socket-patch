@@ -1178,7 +1178,9 @@ pub(crate) fn selection_pairs(selected: &[PatchSearchResult]) -> Vec<(&str, &str
 /// Every refusal the vendored download phase raises before it fetches a
 /// view: [`vendor_refusals`] over the selection, plus a hosted gem the
 /// takeover would refuse (#775, [`gem_takeover_refusals_for`]), refused
-/// here with the takeover's code instead of after its fetch. The download
+/// here with the takeover's code instead of after its fetch (unless its
+/// pin is the selected patch: the vendor loop then judges, with the view,
+/// whether the gem already holds it). The download
 /// phase only runs online (`--offline` refuses `get` and `scan` before it),
 /// so the gem's dry-run restore may resolve the registry entry. `prior` is
 /// scan's npm crawl, when the caller has it (the installed-copy lookup
@@ -1231,6 +1233,21 @@ pub(crate) async fn vendored_download_refusals(
     )
     .await;
     for (purl, (code, detail)) in gem {
+        // A gem refused for its declaration whose pin is the selected
+        // patch may hold that patch in every installed copy, which only
+        // the patch view can tell: its view is fetched, and the vendor
+        // loop raises this refusal or the skip of a gem already patched
+        // in hosted mode (#2395).
+        let pinned_at_selection = socket_patch_core::vendor::gem::refusal_names_another_mode(code)
+            && selected.iter().any(|sr| {
+                sr.purl == purl
+                    && pins
+                        .iter()
+                        .any(|pin| pin.uuid == sr.uuid && PurlKey::same(&pin.purl, &purl))
+            });
+        if pinned_at_selection {
+            continue;
+        }
         refusals
             .entry(purl)
             .or_insert(VendorRefusal { code, detail });

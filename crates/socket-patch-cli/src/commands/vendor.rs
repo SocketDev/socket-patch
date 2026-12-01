@@ -208,8 +208,9 @@ async fn keep_older_vendored_patch(
 }
 
 /// The mode in which the gem `candidate` already holds `record`, the
-/// patch the run selected for it, for a gem the vendored backend refused
-/// for its native extension: `hosted` when the lock still pins that patch
+/// patch the run selected for it, for a gem vendored mode refused for
+/// its native extension or its declaration: `hosted` when the lock still
+/// pins that patch
 /// (`live_pin`, the candidate's hosted pin unless this run restored its
 /// upstream entry), `agent` when the manifest records it. Either way
 /// every installed copy of the gem must hold the patch, as `vex` and
@@ -270,10 +271,11 @@ async fn gem_patch_held_in(
     }
 }
 
-/// A backend refusal as the run reports it: a gem refused for its native
-/// extension that already holds the selected patch in hosted or agent
-/// mode is the skip [`vendor::gem::GEM_PATCHED_IN_OTHER_MODE`] (#2269);
-/// every other refusal is itself.
+/// A gem refusal as the run reports it: a gem refused for its native
+/// extension or for its Gemfile declaration, which already holds the
+/// selected patch in hosted or agent mode, is the skip
+/// [`vendor::gem::GEM_PATCHED_IN_OTHER_MODE`] (#2269, #2395); every other
+/// refusal is itself.
 async fn settle_gem_refusal(
     common: &GlobalArgs,
     candidate: &str,
@@ -282,7 +284,7 @@ async fn settle_gem_refusal(
     code: &'static str,
     detail: String,
 ) -> (&'static str, String) {
-    if code != vendor::gem::NATIVE_EXTENSIONS_UNSUPPORTED {
+    if !vendor::gem::refusal_names_another_mode(code) {
         return (code, detail);
     }
     match gem_patch_held_in(common, candidate, record, live_pin).await {
@@ -292,7 +294,7 @@ async fn settle_gem_refusal(
                 .map_or(&*purl, |(name, _)| name);
             (
                 vendor::gem::GEM_PATCHED_IN_OTHER_MODE,
-                vendor::gem::patched_in_other_mode_detail(name, mode, &record.uuid),
+                vendor::gem::patched_in_other_mode_detail(code, name, mode, &record.uuid),
             )
         }
         None => (code, detail),
@@ -4061,6 +4063,21 @@ pub(crate) async fn vendor_records_reusing(
                     let refusal =
                         gem_takeover_refusal(&common.cwd, candidate, pin, &restore_opts).await;
                     if let Some((code, detail)) = refusal {
+                        // The pin is still live here: a gem that holds
+                        // the selected patch through it is a skip (#2395).
+                        let (code, detail) =
+                            settle_gem_refusal(common, candidate, record, live_pin, code, detail)
+                                .await;
+                        if refusal_is_benign(code) {
+                            if !common.silent && !common.json {
+                                eprintln!("Skipping {}: {detail}", normalize_purl(candidate));
+                            }
+                            env.record(
+                                PatchEvent::new(PatchAction::Skipped, candidate.clone())
+                                    .with_reason(code, detail),
+                            );
+                            continue;
+                        }
                         has_errors = true;
                         env.record(
                             PatchEvent::new(PatchAction::Failed, candidate.clone())
