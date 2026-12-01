@@ -228,7 +228,7 @@ async fn cleanup_dir<F: Fn(&str) -> bool>(
         if scope == Scope::Shared
             && !used
             && !(is_valid_blob_hash(&file_name_str)
-                && blob_file_is_intact(&path, &file_name_str, metadata.len()).await)
+                && blob_file_is_intact(&path, &file_name_str).await)
         {
             continue;
         }
