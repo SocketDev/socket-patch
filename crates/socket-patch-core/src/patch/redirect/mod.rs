@@ -532,6 +532,21 @@ pub struct RewriteResult {
         serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
     )]
     pub confirmed_bazel_maven_uuids: std::collections::BTreeSet<String>,
+    /// Gem patch uuids whose pin is whole, written by this run or already
+    /// in place: the manifest gives the gem the patch registry as its one
+    /// source and the lock resolves it from there ([`gem_pair_agrees`]; a
+    /// `source … do` block of an earlier release on a lock that cannot
+    /// follow it counts too, and is reported by
+    /// `redirect_gem_frozen_install`). Hosted confirmation of a gem keys
+    /// off this set, never off substring presence: a lock keeps the patch
+    /// registry's `remote:` line after the manifest stops naming that
+    /// source, and bundler then installs the upstream gem (#2303).
+    /// Serialized (and printed) only when non-empty, like the Gradle sets.
+    #[cfg_attr(
+        test,
+        serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
+    )]
+    pub confirmed_gem_uuids: std::collections::BTreeSet<String>,
 }
 
 /// The derived `Debug` shape, with the Gradle sets shown only when
@@ -581,6 +596,7 @@ impl std::fmt::Debug for RewriteResult {
                 "confirmed_bazel_maven_uuids",
                 &self.confirmed_bazel_maven_uuids,
             ),
+            ("confirmed_gem_uuids", &self.confirmed_gem_uuids),
         ] {
             if !set.is_empty() {
                 d.field(name, set);
@@ -991,6 +1007,7 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
         confirmed_sbt_uuids,
         refused_sbt_uuids,
         confirmed_bazel_maven_uuids,
+        confirmed_gem_uuids,
     } = delta;
     result.files.extend(files);
     result.binary_files.extend(binary_files);
@@ -1053,6 +1070,7 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
     result
         .confirmed_bazel_maven_uuids
         .extend(confirmed_bazel_maven_uuids);
+    result.confirmed_gem_uuids.extend(confirmed_gem_uuids);
 }
 
 /// [`rewrite_groups_serial`], with the groups run concurrently under
@@ -7974,6 +7992,28 @@ fn gem_source_option_detail(dep: &DepOverride, what: &str, socket_vendored: bool
     }
 }
 
+/// The detail for a gem whose lock still resolves it from this patch's
+/// registry while the manifest stopped giving it that source (`what` says
+/// how): half of an earlier run's pin. Bundler takes a gem from the source
+/// its declaration names, so nothing installs the patch, and the lock has
+/// to follow the manifest before the gem can be redirected again (#2303).
+fn gem_orphaned_lock_pin_detail(
+    dep: &DepOverride,
+    what: &str,
+    (gemfile_name, lock_name): (&str, &str),
+) -> String {
+    format!(
+        "{lock_name} still resolves {name} {version} from the Socket patch registry, but \
+         {what}; bundler takes a gem from the source its declaration names, so a frozen \
+         install fails and an ordinary `bundle install` rewrites {lock_name} and installs the \
+         unpatched gem — {name} is NOT patched, and nothing was changed for it. Run `bundle \
+         install` once without frozen mode so {lock_name} follows {gemfile_name}, then re-run \
+         the hosted scan",
+        name = dep.name,
+        version = dep.version,
+    )
+}
+
 /// The `redirect_gem_unrecognized_declaration` detail: why the declaration
 /// cannot take a `source:` option, and what the user can do about it.
 fn gem_uneditable_detail(dep: &DepOverride, manifest: &str, why: &str) -> String {
@@ -8397,6 +8437,19 @@ fn plan_gem_redirect(
         .dependencies
         .as_ref()
         .and_then(|deps| deps.entries.iter().find(|entry| entry.name == name));
+    // Half of an earlier run's pin: the lock still resolves the version
+    // from a section of the patch registry alone, whatever the manifest
+    // says now (#2303). A section that lists other remotes beside it
+    // (bundler < 2.2 keeps every source in one) does not say which of them
+    // serves this gem, so it is not read that way.
+    let orphaned_lock_pin = || {
+        model.gem_sections().any(|section| {
+            let own =
+                |remote: &&str| own_url.is_match(remote) || own_url.is_match(&format!("{remote}/"));
+            section.specs.iter().any(|s| s.locks(name, &dep.version))
+                && matches!(section.remotes.as_slice(), [remote] if own(remote))
+        })
+    };
     // The Socket URL an earlier run left for THIS dep, before any refresh
     // below: the remote a merged lock section attributes to it (#1688).
     let prior_url: Option<String>;
@@ -8508,6 +8561,19 @@ fn plan_gem_redirect(
                 ));
             };
             let entry_text = gem_dependency_entry(lock, entry.line_no);
+            if entry.pinned && orphaned_lock_pin() {
+                return Err(refuse(
+                    "redirect_gem_source_option",
+                    gem_orphaned_lock_pin_detail(
+                        dep,
+                        &format!(
+                            "the `gem \"{name}\"` declaration in {gemfile_name} no longer \
+                             names that source"
+                        ),
+                        (gemfile_name, lock_name),
+                    ),
+                ));
+            }
             if entry.pinned {
                 return Err(refuse(
                     "redirect_gem_source_option",
@@ -8577,6 +8643,20 @@ fn plan_gem_redirect(
         // literal line replaces a `gem` call out of sight: next to it,
         // the line's `source:` option gives the gem two sources and
         // bundler refuses the manifest.
+        if orphaned_lock_pin() {
+            return Err(refuse(
+                "redirect_gem_declaration_not_visible",
+                gem_orphaned_lock_pin_detail(
+                    dep,
+                    &format!(
+                        "{gemfile_name} has no `gem \"{name}\"` declaration the rewriter can \
+                         see (the line was removed, or it is declared in an `eval_gemfile`d \
+                         file, a loop or a gemspec)"
+                    ),
+                    (gemfile_name, lock_name),
+                ),
+            ));
+        }
         return Err(refuse(
             "redirect_gem_declaration_not_visible",
             format!(
@@ -9235,8 +9315,14 @@ fn rewrite_gem(
                 if let Some(detail) = against(&held, name, version, &checksums, lock_name, said) {
                     let code = crate::bazel::ruby::PINNED.into();
                     result.warnings.push(RewriteWarning { code, detail });
+                    // The pin that stays is this patch's only when the plan
+                    // had nothing left to change in the pair.
+                    if plan.prior && !plan.gemfile_changed && !plan.lock_changed {
+                        result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
+                    }
                     continue;
                 }
+                result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
                 if plan.gemfile_changed {
                     gemfile = Some(plan.gemfile);
                     gemfile_changed = true;
@@ -24035,6 +24121,57 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    /// #2303: what is left of a hosted pin is told apart from a declaration
+    /// out of sight by the lock alone, so only a section of the patch
+    /// registry and nothing else reads as one. A section that lists the
+    /// registry among other remotes (bundler < 2.2 keeps every source in
+    /// one, and the registry may be there for another gem) does not say
+    /// which remote serves the gem, and keeps the out-of-sight remedy.
+    #[test]
+    fn gem_orphaned_lock_pin_is_read_only_from_a_section_of_the_patch_registry_alone() {
+        let gemfile = "source \"https://rubygems.org\"\neval_gemfile \"Gemfile.common\"\n";
+        let lock = |remotes: &str, bundler: &str| {
+            format!(
+                "GEM\n{remotes}  specs:\n    rack (3.1.8)\n\nPLATFORMS\n  ruby\n\n\
+                 DEPENDENCIES\n  rack (= 3.1.8)!\n\nBUNDLED WITH\n   {bundler}\n"
+            )
+        };
+        let orphaned = "is NOT patched";
+        for (remotes, bundler, told) in [
+            // An earlier grant's address of the same registry.
+            (
+                "  remote: https://patch.test/gem/old-tok/uuid/\n",
+                "4.0.17",
+                true,
+            ),
+            (
+                "  remote: https://rubygems.org/\n  remote: https://patch.test/gem/tok/uuid/\n",
+                "2.1.4",
+                false,
+            ),
+            ("  remote: https://gems.example/\n", "4.0.17", false),
+        ] {
+            let mut files = BTreeMap::new();
+            files.insert("Gemfile".to_string(), gemfile.to_string());
+            files.insert("Gemfile.lock".to_string(), lock(remotes, bundler));
+            let r = rewrite_registry_redirect(&files, &[gem_override("rack", "3.1.8")]);
+            assert!(r.files.is_empty() && r.confirmed_gem_uuids.is_empty());
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_gem_declaration_not_visible"],
+                "{remotes}: {:?}",
+                r.warnings
+            );
+            let detail = &r.warnings[0].detail;
+            assert_eq!(detail.contains(orphaned), told, "{remotes}: {detail}");
+            assert_eq!(
+                detail.contains("`--mode agent`"),
+                !told,
+                "{remotes}: {detail}"
+            );
+        }
     }
 
     /// The CHECKSUMS pin is gated on the Gemfile source redirect being in

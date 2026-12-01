@@ -4960,6 +4960,8 @@ it warns `patched_ref_unattributable`, naming the gem and what the Gemfile says 
 writes no statement for it. To patch the gem again, run `bundle install` once without frozen
 mode so the lock follows the Gemfile, then re-run `socket-patch scan` (or `vendor`): a hosted
 scan skips a gem whose lock entry is still pinned to a source (`redirect_gem_source_option`).
+That scan reports the gem as skipped (`redirect_unconfirmed`), not as patched, its warning names
+this state and the same way back, and its `--vex` writes no statement for the gem.
 `rollback` and `remove` still see and unwind a hosted lock section left this way.
 
 ## Ruby gems: gems already installed

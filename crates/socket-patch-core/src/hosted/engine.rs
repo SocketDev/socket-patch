@@ -6131,6 +6131,14 @@ fn confirm(
             if purl.starts_with("pkg:golang/") {
                 return ProbeStep::Decided(rewrite.confirmed_golang_uuids.contains(uuid));
             }
+            // A gem pin is the manifest's source AND the lock section that
+            // resolves the gem from it. The patch registry's `remote:` line
+            // outlives a manifest that stopped naming the source, and
+            // bundler then installs the upstream gem, so the gem rewriter's
+            // own report decides (#2303).
+            if purl.starts_with("pkg:gem/") {
+                return ProbeStep::Decided(rewrite.confirmed_gem_uuids.contains(uuid));
+            }
             // A Gradle build: the hosted Gradle planner decides (a snippet
             // pasted into a build script pins nothing it can check). A
             // pom.xml beside it must pin the patch as well.
