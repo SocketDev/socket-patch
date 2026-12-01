@@ -902,7 +902,8 @@ fn orphaned_pnpm_store_entry_sync(
 ///   every install rewrites with the importers it has linked so far),
 ///   and, when those leave some entry unreached, the members of the
 ///   project's `pnpm-lock.yaml`: a member can sit where the crawl does
-///   not look.
+///   not look. One that is not there (a checkout of part of the
+///   workspace) links nothing.
 ///
 /// A stale link pnpm left behind still counts: the runtime resolves
 /// through it.
@@ -922,9 +923,9 @@ fn orphaned_pnpm_store_entry_sync(
 ///   `node-linker=hoisted`, `shamefully-hoist`, another layout version);
 /// - without a current lockfile, or when it or `pnpm-lock.yaml` cannot be
 ///   read, lays its importers out in a way pnpm does not write, or names
-///   a member that is no directory;
-/// - when the store, a `node_modules` dir, a scope dir or a link cannot be
-///   read;
+///   a member that is there and is no directory;
+/// - when the store, a `node_modules` dir, a scope dir, a link or the type
+///   of a child of the store cannot be read;
 /// - when the `node_modules` of the project or of a member a lockfile
 ///   names, or the hoist dir, holds a package as a real dir, which the
 ///   isolated linker never writes there;
@@ -979,16 +980,18 @@ fn live_pnpm_store_entries_sync(store_path: &Path, roots: &[PathBuf]) -> Option<
         .ok()
         .filter(|text| is_pnpm_lock_text(text))?;
     let entries = pnpm_store_entry_names(list_dir_sync(&store))?;
-    // The `node_modules` of each member a lock names. A member that is no
-    // directory may be a key read wrong, whose links would go unread.
+    // The `node_modules` of each member a lock names.
     let members = |lock: &str| -> Option<Vec<(PathBuf, LinkDir)>> {
         let mut dirs = Vec::new();
         for member in lock_text_member_importers_exact(lock)? {
             let member = root.join(member);
-            if !is_dir_sync(&member) {
-                return None;
+            match std::fs::metadata(&member) {
+                Ok(metadata) if metadata.is_dir() => {
+                    dirs.push((member.join("node_modules"), LinkDir::Importer));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return None,
             }
-            dirs.push((member.join("node_modules"), LinkDir::Importer));
         }
         Some(dirs)
     };
@@ -1017,18 +1020,19 @@ fn live_pnpm_store_entries_sync(store_path: &Path, roots: &[PathBuf]) -> Option<
 
 /// The names of the entry dirs of a pnpm store, from its listing: every
 /// real dir but the hidden metadata and the `node_modules` hoist dir.
-/// `None` when the listing is cut short: an entry left out would read as
-/// one nothing links.
+/// `None` when the listing is cut short or the type of a child that is
+/// not hidden cannot be read: an entry left out would read as one nothing
+/// links.
 fn pnpm_store_entry_names(listing: Listing) -> Option<HashSet<OsString>> {
     if !listing.complete {
         return None;
     }
     let mut entries = HashSet::new();
     for child in listing.entries {
-        if child.name_str.starts_with('.') || child.name_str == "node_modules" {
+        if child.name_str.starts_with('.') {
             continue;
         }
-        if child.file_type.is_some_and(|ft| ft.is_dir()) {
+        if child.file_type?.is_dir() && child.name_str != "node_modules" {
             entries.insert(child.name);
         }
     }
@@ -8588,6 +8592,68 @@ mod tests {
         );
     }
 
+    /// #2353: a member the lockfiles name that is not there links nothing.
+    /// A checkout of part of a workspace (a container image that copies
+    /// some members) installs frozen with both lockfiles still naming the
+    /// rest, and the entry nothing links is an orphan there all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_store_a_member_that_is_not_there_links_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root: PathBuf = tmp.path().components().collect();
+        let (nm, stale, routed) = pnpm_hosted_route_orphan(&root);
+        let lock = pnpm_lock_of(&["packages/gone", "apps/gone/too"]);
+        std::fs::write(nm.join(".pnpm/lock.yaml"), &lock).unwrap();
+        std::fs::write(root.join("pnpm-lock.yaml"), &lock).unwrap();
+
+        assert_eq!(
+            live_copies(&root, &[&nm.join("minimist"), &stale, &routed]).await,
+            vec![nm.join("minimist"), routed]
+        );
+    }
+
+    /// #2353: the entries of a store are its real dirs, read from a whole
+    /// listing with the type of every child that is not hidden. A child
+    /// whose type cannot be read may be an entry, and a listing cut short
+    /// may lack one: neither names the entries.
+    #[test]
+    fn test_pnpm_store_entry_names_need_the_type_of_every_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("file"), "").unwrap();
+        let type_of = |path: &Path| std::fs::symlink_metadata(path).unwrap().file_type();
+        let (dir, file) = (type_of(tmp.path()), type_of(&tmp.path().join("file")));
+        let names = |children: &[(&str, Option<FileType>)], complete: bool| {
+            pnpm_store_entry_names(Listing {
+                entries: children
+                    .iter()
+                    .map(|(name, file_type)| ListedEntry {
+                        name: OsString::from(name),
+                        name_str: name.to_string(),
+                        file_type: *file_type,
+                    })
+                    .collect(),
+                complete,
+            })
+        };
+        let store = [
+            ("a@1.0.0", Some(dir)),
+            ("lock.yaml", Some(file)),
+            ("node_modules", Some(dir)),
+            (".hidden", None),
+        ];
+        assert_eq!(
+            names(&store, true),
+            Some(HashSet::from([OsString::from("a@1.0.0")]))
+        );
+        assert_eq!(names(&store, false), None);
+        for unread in ["b@1.0.0", "node_modules"] {
+            let mut store = store.to_vec();
+            store.retain(|(name, _)| *name != unread);
+            store.push((unread, None));
+            assert_eq!(names(&store, true), None, "{unread}");
+        }
+    }
+
     /// #2353: wherever the walk cannot be sure it read every link, nothing
     /// is dropped. Each case changes one thing about the store of
     /// [`pnpm_hosted_route_orphan`], whose orphan is dropped as it stands.
@@ -8647,11 +8713,12 @@ mod tests {
                 };
                 Box::new(change)
             }),
-            ("a current lockfile naming a member that is no directory", {
+            ("a current lockfile naming a member that is a file", {
                 let change: Change = |root| {
+                    std::fs::write(root.join("member"), "").unwrap();
                     std::fs::write(
                         root.join("node_modules/.pnpm/lock.yaml"),
-                        pnpm_lock_of(&["packages/gone"]),
+                        pnpm_lock_of(&["member"]),
                     )
                     .unwrap()
                 };
@@ -8670,13 +8737,10 @@ mod tests {
                     |root| std::fs::create_dir(root.join("pnpm-lock.yaml")).unwrap();
                 Box::new(change)
             }),
-            ("a pnpm-lock.yaml naming a member that is no directory", {
+            ("a pnpm-lock.yaml naming a member that is a file", {
                 let change: Change = |root| {
-                    std::fs::write(
-                        root.join("pnpm-lock.yaml"),
-                        pnpm_lock_of(&["packages/gone"]),
-                    )
-                    .unwrap()
+                    std::fs::write(root.join("member"), "").unwrap();
+                    std::fs::write(root.join("pnpm-lock.yaml"), pnpm_lock_of(&["member"])).unwrap()
                 };
                 Box::new(change)
             }),
