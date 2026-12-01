@@ -619,6 +619,134 @@ async fn gem_hosted_redirect_fresh_checkout_stays_quiet() {
     );
 }
 
+/// #2303: a hosted pin is the `source:` option on the Gemfile declaration
+/// and the gem's own `GEM` section in the lock. When the Gemfile loses the
+/// option while the lock keeps the section (a merge that took the other
+/// side of the Gemfile, a `git checkout` of that one file), Bundler takes
+/// the gem from the default source again: a frozen install fails and an
+/// ordinary one installs the upstream gem. The re-scan must report the gem
+/// as skipped, not as patched, say what happened and how to get the patch
+/// back, write nothing, and its `--vex` must not attest the gem.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_rescan_over_a_gemfile_that_lost_its_source_is_not_reported_patched() {
+    let server = MockServer::start().await;
+    mount_api(&server, None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let gemfile = format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n");
+    std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+    std::fs::write(
+        proj.join("Gemfile.lock"),
+        format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    {DEP} ({DEP_VERSION})\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  {DEP} (= {DEP_VERSION})\n\n\
+             BUNDLED WITH\n   2.6.9\n"
+        ),
+    )
+    .unwrap();
+    // No gems installed: a fresh checkout, as CI has before `bundle install`.
+
+    let (code, stdout, stderr) = hosted_scan_json(&proj, &server.uri());
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(hosted_pinned(&env), 1, "envelope: {env}");
+    let pinned_gemfile = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+    let pinned_lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(pinned_gemfile.contains("source: \""), "{pinned_gemfile}");
+    assert!(pinned_lock.contains(&format!("{DEP} (= {DEP_VERSION})!")));
+
+    // The pair intact: the re-scan still counts the pin, and its `--vex`
+    // attests it.
+    let vex_path = proj.join("out.vex.json");
+    let vex_scan = || {
+        let _ = std::fs::remove_file(&vex_path);
+        let (code, stdout, stderr) = common::run_with_env(
+            &proj,
+            &[
+                "scan",
+                "--mode",
+                "hosted",
+                "--json",
+                "--yes",
+                "--cwd",
+                proj.to_str().unwrap(),
+                "--api-url",
+                &server.uri(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--vex",
+                vex_path.to_str().unwrap(),
+                "--vex-product",
+                "pkg:gem/app@1.0.0",
+            ],
+            &[],
+        );
+        let env = common::parse_json_envelope(&stdout);
+        (code, env, stderr, std::fs::read_to_string(&vex_path).ok())
+    };
+    let (code, env, stderr, doc) = vex_scan();
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(hosted_pinned(&env), 1, "envelope: {env}");
+    assert!(doc.is_some_and(|doc| doc.contains(PURL)), "{env}");
+
+    // The Gemfile goes back to what it was; the lock keeps the section.
+    std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+    let (code, env, stderr, doc) = vex_scan();
+    assert_eq!(
+        hosted_pinned(&env),
+        0,
+        "nothing installs the patch, so it is not a pin: {env}\nstderr:\n{stderr}"
+    );
+    let skipped: Vec<&serde_json::Value> = env["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["action"] == "skipped" && e["errorCode"] == "redirect_unconfirmed")
+        .collect();
+    assert_eq!(skipped.len(), 1, "envelope: {env}");
+    assert_eq!(skipped[0]["purl"], PURL, "envelope: {env}");
+    let warning: Vec<&str> = env["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .filter(|w| w["code"] == "redirect_gem_source_option")
+        .filter_map(|w| w["detail"].as_str())
+        .collect();
+    let [detail] = warning.as_slice() else {
+        panic!("one refusal for the gem: {env}");
+    };
+    assert!(
+        detail.contains("still resolves")
+            && detail.contains("is NOT patched")
+            && detail.contains("run `bundle install` once without frozen mode"),
+        "the refusal says what happened and the way back: {detail}"
+    );
+    assert!(
+        !detail.contains(TOKEN),
+        "no grant token in the text: {detail}"
+    );
+    assert!(
+        !doc.is_some_and(|doc| doc.contains(PURL)),
+        "a gem no install takes from the patch source is never attested: {env}"
+    );
+    // Nothing to attest fails the `--vex` run, as for any other gem the
+    // run could not pin.
+    assert_ne!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+        gemfile,
+        "the Gemfile must stay byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        pinned_lock,
+        "the lock must stay byte-identical"
+    );
+}
+
 /// #1055: the installed copy is a version the project's lock doesn't
 /// resolve (another project put it in the gem home; here the lock resolves
 /// 2.0.0 under `~> 2.0` while only 1.0.0 is installed). Hosted mode must
