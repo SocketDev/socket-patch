@@ -2058,6 +2058,17 @@ async fn vex_attests_a_routed_pin_only_while_the_workspace_file_routes_it() {
         write_project(root, &[KEPT.routed()], workspace.as_deref(), &routed_lock);
         let (code, doc) = scan_hosted(root, &server, &[]);
         assert_eq!(code, Some(0), "{case}: {doc}");
+        // The run put a reference of this patch back into the project's
+        // files, so it reports the pin as changed: the file it rewrote is
+        // one to commit.
+        let pin_changed: Vec<&Value> = doc["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["purl"] == KEPT.purl().as_str())
+            .map(|event| &event["details"]["pinChanged"])
+            .collect();
+        assert_eq!(pin_changed, [&json!(true)], "{case}: {doc}");
         let declared = read(root, "pnpm-workspace.yaml").unwrap_or_default();
         assert!(
             declared.contains(&registry) && declared.contains(&route),
