@@ -917,6 +917,14 @@ pub(crate) async fn retain_bundler_loaded_gem_copies(
     options: &CrawlerOptions,
 ) {
     let is_gem = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
+    // The gem named `bundler` itself, whatever its version or qualifiers:
+    // `bundler-audit` and `bundler-2fa` are other gems.
+    let is_bundler = |purl: &str| {
+        strip_purl_qualifiers(purl)
+            .strip_prefix("pkg:gem/")
+            .and_then(|coordinate| coordinate.rsplit_once('@'))
+            .is_some_and(|(name, _)| name == "bundler")
+    };
     if options.global || options.global_prefix.is_some() || !copies.keys().any(|p| is_gem(p)) {
         return;
     }
@@ -938,12 +946,19 @@ pub(crate) async fn retain_bundler_loaded_gem_copies(
     if unused.is_empty() {
         return;
     }
-    use socket_patch_core::crawlers::ruby_crawler::{is_bundler_copy, is_default_gem_copy};
-    for (_, paths) in copies.iter_mut().filter(|(purl, _)| is_gem(purl)) {
+    for (purl, paths) in copies.iter_mut().filter(|(purl, _)| is_gem(purl)) {
+        // Bundler is never installed into a project's `path`: the one that
+        // runs is loaded from the gem home it was installed into, with its
+        // spec outside `specifications/default/`. Which version runs is not
+        // decided here (the lock's `BUNDLED WITH`, `BUNDLER_VERSION` and
+        // Bundler's own switch to the locked version all have a say), so
+        // every installed version stays.
+        if is_bundler(purl) {
+            continue;
+        }
         paths.retain(|path| {
             !unused.iter().any(|home| path.starts_with(home))
-                || is_default_gem_copy(path)
-                || is_bundler_copy(path)
+                || socket_patch_core::crawlers::ruby_crawler::is_default_gem_copy(path)
         });
     }
     copies.retain(|_, paths| !paths.is_empty());

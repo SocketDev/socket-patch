@@ -835,9 +835,9 @@ impl RubyCrawler {
     /// The `gem env` homes Bundler never loads this project's gems from.
     /// [`Self::get_gem_paths`] keeps them for default gems, but under an
     /// explicit or deployment `path` Bundler fetches every other gem into
-    /// that path, so a copy there that is neither a default gem nor
-    /// Bundler ([`is_default_gem_copy`], [`is_bundler_copy`]) is not one
-    /// the project runs: `apply` does not write it (#2313), and the
+    /// that path, so a copy there that is neither a default gem
+    /// ([`is_default_gem_copy`]) nor Bundler itself is not one the
+    /// project runs: `apply` does not write it (#2313), and the
     /// read-only verifiers (`vex`, `apply --check`) do not judge it
     /// (#1098). Empty in global /
     /// `--global-prefix` mode and whenever Bundler uses system gems. A
@@ -1523,22 +1523,6 @@ pub fn is_default_gem_copy(copy: &Path) -> bool {
         .join("default")
         .join(spec)
         .is_file()
-}
-
-/// Whether the installed gem dir `copy` (`<home>/gems/<name>-<version>`)
-/// is Bundler itself. Bundler is never installed into a project's `path`:
-/// the one that runs is loaded from the gem home it was installed into
-/// (`gem install bundler`, `gem update bundler`), where its spec sits
-/// outside `specifications/default/`. So a copy of it in a `gem env` home
-/// is one the project loads under any `path`, like a default gem. Which
-/// version runs is not decided here (the lock's `BUNDLED WITH`,
-/// `BUNDLER_VERSION` and Bundler's own switch to the locked version all
-/// have a say), so every installed version counts.
-pub fn is_bundler_copy(copy: &Path) -> bool {
-    copy.file_name()
-        .and_then(OsStr::to_str)
-        .and_then(|leaf| leaf.strip_prefix("bundler-"))
-        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// `copies` (the installed-looking dirs of ONE gem version, as
@@ -5273,18 +5257,6 @@ mod tests {
         assert!(is_default_gem_copy(&json));
         assert!(!is_default_gem_copy(&rack));
         assert!(!is_default_gem_copy(Path::new("json-2.7.2")));
-    }
-
-    /// Bundler is told by its gem dir's name, whatever its version; a gem
-    /// whose name only starts with `bundler-` is another gem.
-    #[test]
-    fn is_bundler_copy_matches_bundler_alone() {
-        let gems = Path::new("/home/gems");
-        assert!(is_bundler_copy(&gems.join("bundler-2.6.9")));
-        assert!(is_bundler_copy(&gems.join("bundler-4.0.0.beta1")));
-        assert!(!is_bundler_copy(&gems.join("bundler-audit-0.9.2")));
-        assert!(!is_bundler_copy(&gems.join("bundler")));
-        assert!(!is_bundler_copy(&gems.join("rack-3.1.8")));
     }
 
     /// #1109: with no tier setting `path`, `path.system` or
