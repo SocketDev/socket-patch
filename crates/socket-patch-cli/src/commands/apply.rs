@@ -16,8 +16,11 @@ use socket_patch_core::patch::gem_ext;
 use socket_patch_core::patch::redirect::golang_local::{
     apply_go_redirect, reconcile_go_redirects, verify_go_redirect_state,
 };
-use socket_patch_core::patch::sidecars::{maven as maven_sidecars, SidecarAdvisoryCode};
+use socket_patch_core::patch::sidecars::{
+    maven as maven_sidecars, nuget_signing, SidecarAdvisoryCode, SidecarRecord,
+};
 use socket_patch_core::telemetry::{track_patch_applied, track_patch_apply_failed, TelemetryAuth};
+use socket_patch_core::utils::nuget_output_copies::{self, PatchedPackage};
 use socket_patch_core::utils::purl::parse_golang_purl;
 use socket_patch_core::utils::purl::{normalize_purl, strip_purl_qualifiers};
 use socket_patch_core::utils::purl_key::PurlKey;
@@ -1987,6 +1990,7 @@ pub(crate) async fn run_locked(
             caveats,
             targeted,
             show_summary,
+            nuget,
         }) => {
             let patched_count = results
                 .iter()
@@ -2083,6 +2087,23 @@ pub(crate) async fn run_locked(
                 run_warnings.extend(warnings.iter().cloned());
                 cache_warnings.extend(warnings);
             }
+            // A NuGet package is patched where NuGet restored it, but a
+            // built project runs the copy in its build output, which stays
+            // unpatched until the project is built again (#2198).
+            // Read-only, and a package an earlier run patched counts too.
+            // A global run has no project to search.
+            let stale_output = nuget_output_copies::audit(
+                args.common.read_scope(),
+                &args.common.cwd,
+                nuget.patched.clone(),
+            )
+            .await;
+            run_warnings.extend(
+                stale_output
+                    .warnings(nuget_output_copies::Direction::Applied)
+                    .into_iter()
+                    .map(|(code, detail)| RunWarning { code, detail }),
+            );
 
             // Run-level advisories + best-effort fallback-home skips on the
             // human path: one gated stderr line each. `--silent` is
@@ -2130,20 +2151,18 @@ pub(crate) async fn run_locked(
                     }
                 }
                 // A package's sidecar advisory (the PyPI `RECORD`, a gem
-                // `--redownload`, `go mod verify`, a signed NuGet package,
-                // a Gradle cache copy) is `sidecars[]` under `--json`; a
+                // `--redownload`, `go mod verify`, a signed NuGet package or
+                // assembly, a Gradle cache copy) is `sidecars[]` under `--json`; a
                 // person reads it here, each distinct one once. An
                 // error-severity record is its package's failure and is
                 // printed with it.
                 let mut advised = HashSet::new();
                 for result in &results {
                     use socket_patch_core::patch::sidecars::SidecarSeverity;
-                    let Some(record) = &result.sidecar else {
-                        continue;
-                    };
-                    let gradle = record
-                        .advisory
+                    let gradle = result
+                        .sidecar
                         .as_ref()
+                        .and_then(|record| record.advisory.as_ref())
                         .is_some_and(|a| a.code == SidecarAdvisoryCode::GradleRefreshReverts);
                     let extra = if gradle {
                         maven_sidecars::gradle_extra_records(
@@ -2153,8 +2172,13 @@ pub(crate) async fn run_locked(
                     } else {
                         Vec::new()
                     };
-                    for advisory in std::iter::once(record)
+                    // A NuGet package's signature advisory stands beside
+                    // its record, or alone when the package has none.
+                    for advisory in result
+                        .sidecar
+                        .iter()
                         .chain(&extra)
+                        .chain(nuget.signatures_of(result))
                         .filter_map(|r| r.advisory.as_ref())
                     {
                         let label = match advisory.severity {
@@ -2287,6 +2311,9 @@ pub(crate) async fn run_locked(
                             ));
                         }
                     }
+                    // A NuGet package's signature advisory: a record of
+                    // its own, after the package's.
+                    env.sidecars.extend(nuget.signatures_of(result).cloned());
                 }
                 // Manifest entries that targeted in-scope ecosystems but
                 // had no installed package on disk — emit one Skipped
@@ -2725,6 +2752,57 @@ struct ApplyOutcome {
     /// the empty-scope no-op or the sources-unavailable bail, which print
     /// their own one-line outcome).
     show_summary: bool,
+    /// What the run's NuGet packages need said beside their results.
+    nuget: NugetNotes,
+}
+
+/// What an in-place NuGet apply reports beside its results (#2198).
+#[derive(Default)]
+struct NugetNotes {
+    /// The `nuget_assembly_signature_invalidated` record of a package whose
+    /// signed assemblies this run replaced, under the result's package key
+    /// and path. It is a record of its own: the package's sidecar record
+    /// (the `.nupkg.metadata` deletion and its advisory) keeps its shape.
+    signatures: Vec<(String, String, SidecarRecord)>,
+    /// The packages the run left patched, with the files that are patched
+    /// now, for the build-output check.
+    patched: Vec<PatchedPackage>,
+}
+
+impl NugetNotes {
+    /// The signature records of `result`'s copy.
+    fn signatures_of<'a>(
+        &'a self,
+        result: &'a ApplyResult,
+    ) -> impl Iterator<Item = &'a SidecarRecord> {
+        self.signatures
+            .iter()
+            .filter(|(purl, path, _)| *purl == result.package_key && *path == result.package_path)
+            .map(|(_, _, record)| record)
+    }
+
+    /// Note the package of `result`, a NuGet apply over the record's
+    /// `files`: its files that hold the patch now, written by this run or
+    /// found patched. A dry run's would-write file is not there yet.
+    fn note_patched(&mut self, result: &ApplyResult, files: &HashMap<String, PatchFileInfo>) {
+        if !result.success {
+            return;
+        }
+        let mut package = PatchedPackage::new(&result.package_key, Path::new(&result.package_path));
+        for (key, info) in files {
+            let patched = result.files_patched.contains(key)
+                || result
+                    .files_verified
+                    .iter()
+                    .any(|v| v.file == *key && v.status == VerifyStatus::AlreadyPatched);
+            if patched {
+                package.track(key, &info.before_hash, &info.after_hash);
+            }
+        }
+        if !package.is_empty() {
+            self.patched.push(package);
+        }
+    }
 }
 
 /// Run-warning code for the `--offline` sources-unavailable bail.
@@ -3310,6 +3388,7 @@ async fn apply_patches_inner(
                 caveats: GemCaveats::default(),
                 targeted: target_manifest_purls.len(),
                 show_summary: false,
+                nuget: NugetNotes::default(),
             })
         }
     };
@@ -3353,6 +3432,7 @@ async fn apply_patches_inner(
             caveats: GemCaveats::default(),
             targeted: 0,
             show_summary: false,
+            nuget: NugetNotes::default(),
         });
     }
 
@@ -3426,6 +3506,7 @@ async fn apply_patches_inner(
     let mut fallback_skips: Vec<FallbackHomeSkip> = Vec::new();
     let mut unreported: Vec<(String, ApplyFailureCause)> = Vec::new();
     let mut caveats = GemCaveats::default();
+    let mut nuget = NugetNotes::default();
     let mut go_pristine_mods: HashMap<String, PathBuf> = HashMap::new();
 
     // Multi-copy aware: npm nests genuine duplicates of one `name@version`
@@ -3512,6 +3593,7 @@ async fn apply_patches_inner(
             caveats: GemCaveats::default(),
             targeted: target_manifest_purls.len(),
             show_summary: true,
+            nuget: NugetNotes::default(),
         });
     }
 
@@ -4139,7 +4221,15 @@ async fn apply_patches_inner(
                             r
                         }
                         None => {
-                            apply_package_patch(
+                            // NuGet: which of the assemblies about to be
+                            // replaced are signed, read before the write.
+                            let is_nuget = Ecosystem::from_purl(purl) == Some(Ecosystem::Nuget);
+                            let signed = if is_nuget && !args.common.dry_run {
+                                Some(nuget_signing::snapshot(pkg_path, patch.files.keys()).await)
+                            } else {
+                                None
+                            };
+                            let result = apply_package_patch(
                                 args.common.read_scope(),
                                 purl,
                                 pkg_path,
@@ -4148,7 +4238,26 @@ async fn apply_patches_inner(
                                 args.common.dry_run,
                                 policy,
                             )
-                            .await
+                            .await;
+                            if is_nuget && result.success {
+                                if let Some(signed) = signed {
+                                    let record = nuget_signing::signature_record(
+                                        purl,
+                                        signed,
+                                        &result.files_patched,
+                                    )
+                                    .await;
+                                    nuget.signatures.extend(record.map(|record| {
+                                        (
+                                            result.package_key.clone(),
+                                            result.package_path.clone(),
+                                            record,
+                                        )
+                                    }));
+                                }
+                                nuget.note_patched(&result, &patch.files);
+                            }
+                            result
                         }
                     };
 
@@ -4242,6 +4351,7 @@ async fn apply_patches_inner(
         caveats,
         targeted: target_manifest_purls.len(),
         show_summary: true,
+        nuget,
     })
 }
 

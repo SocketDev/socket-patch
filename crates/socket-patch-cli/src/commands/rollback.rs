@@ -4106,6 +4106,20 @@ pub(crate) async fn rollback_patches_inner(
         );
     }
 
+    // A NuGet package's copies in this project's build output still hold
+    // the patched file until the project is built again: the mirror of
+    // apply's check (#2198). Read-only; a package an earlier run restored
+    // counts too, and a global run has no project to search.
+    let stale_output = socket_patch_core::utils::nuget_output_copies::audit(
+        common.read_scope(),
+        &common.cwd,
+        restored_nuget_packages(&results, manifest),
+    )
+    .await;
+    warnings.extend(
+        stale_output.warnings(socket_patch_core::utils::nuget_output_copies::Direction::RolledBack),
+    );
+
     superseded_left.sort();
     superseded_left.dedup();
     Ok(RollbackOutcome {
@@ -4118,6 +4132,42 @@ pub(crate) async fn rollback_patches_inner(
         warnings,
         superseded: superseded_left,
     })
+}
+
+/// The NuGet packages of `results` with the files that hold their original
+/// bytes now, restored by this run or found that way, for the build-output
+/// check: a copy still holding a file's patched bytes is stale. A dry run's
+/// would-restore file is not there yet.
+fn restored_nuget_packages(
+    results: &[RollbackResult],
+    manifest: &PatchManifest,
+) -> Vec<socket_patch_core::utils::nuget_output_copies::PatchedPackage> {
+    use socket_patch_core::patch::rollback::VerifyRollbackStatus;
+    use socket_patch_core::utils::nuget_output_copies::PatchedPackage;
+    let mut packages = Vec::new();
+    for result in results {
+        if !result.success || Ecosystem::from_purl(&result.package_key) != Some(Ecosystem::Nuget) {
+            continue;
+        }
+        let Some(record) = manifest.patches.get(&result.package_key) else {
+            continue;
+        };
+        let mut package = PatchedPackage::new(&result.package_key, Path::new(&result.package_path));
+        for (key, info) in &record.files {
+            let restored = result.files_rolled_back.contains(key)
+                || result
+                    .files_verified
+                    .iter()
+                    .any(|v| v.file == *key && v.status == VerifyRollbackStatus::AlreadyOriginal);
+            if restored {
+                package.track(key, &info.after_hash, &info.before_hash);
+            }
+        }
+        if !package.is_empty() {
+            packages.push(package);
+        }
+    }
+    packages
 }
 
 /// One copy `rollback_patches_inner` restores.
