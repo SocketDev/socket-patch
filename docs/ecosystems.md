@@ -5126,40 +5126,53 @@ A shared gem home also holds gem versions this project doesn't use: the gems Rub
 mode warns `redirect_gem_version_not_locked`, vendored mode reports a `skipped` event with
 `vendor_gem_version_not_locked` and doesn't download its patch. The run exits 0.
 
-Agent mode (`apply`, and the apply step of `scan --mode agent`) patches installed gems in place,
-and follows the same principle. It writes the copies Bundler loads for the project and no other:
+Agent mode (`apply`, and the apply step of `scan --mode agent` and `get`) patches installed gems
+in place, and follows the same principle. It writes the copies Bundler loads for the project and
+no other:
 
 - With a Bundler `path` (`bundle config set --local path vendor/gems`, `BUNDLE_PATH`) or
   deployment mode, Bundler installs the project's gems into that path, and `apply` patches them
   there. A copy of the same gem version in a shared gem home is left alone: Bundler never loads it
-  for this project, and another project may. The exception is a default gem, one that ships with
-  Ruby (`json`, `rexml`, ...). Bundler loads it from Ruby's own gem home under any path, so
-  `apply` patches it there. That stops once `vendor/bundle`, the default path, holds the
-  project's gems: `apply` then looks only there, and a default gem is not patched.
+  for this project, and another project may. Two kinds of gem are the exception, because Bundler
+  loads them from the gem home they are installed in under any path, so `apply` patches them
+  there: a default gem, one Ruby ships as part of itself (`json`, `uri`, `set`), and Bundler
+  (every installed version of it). A bundled gem (`rexml`, `rake`) is an ordinary gem that Ruby
+  merely ships along, and follows the ordinary rule. The exception stops once `vendor/bundle`,
+  the default path, holds the project's gems: `apply` then looks only there, and neither a
+  default gem nor Bundler is patched.
 - With no `path`, Bundler installs into the shared gem homes and loads the project's gems from
   them, so `apply` patches them there. Another project that uses the same gem version then runs
   the patched code too. Set a `path` (the `bundle config` line above) to keep the patch inside the
   project.
 
-An agent-mode scan selects patches by the same rule. A gem that is only in a shared gem home,
-and that `Gemfile.lock` doesn't list, is another project's: the scan doesn't report it, and
-downloads and records no patch for it. A gem the lock does list is the project's even before it
-is installed, so the scan records its patch.
+An agent-mode scan, and `get` by package name or by advisory, select patches by the same rule. A
+gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
+it, the scan reports it as not installed yet and records nothing, as it does when no gem home
+holds it. If the lock doesn't list it, it is another project's: the scan doesn't report it, a
+name finds no package, and an advisory skips that version as not installed.
 
 On a fresh clone with a `path`, run `bundle install` before `apply`. Before it the path holds no
-gem, so `apply` patches nothing and reports the gems as not installed (`0 of 1 targeted patch
-applied, 0 already patched, 1 not found on disk`). It exits 0 when `Gemfile.lock` lists them.
-With no lock that does, a run that matched no installed package at all exits 1, as it does for
-any package that is not installed.
+gem, so `apply` patches nothing and reports the gems `Gemfile.lock` lists as not installed (`0 of
+1 targeted patch applied, 0 already patched, 1 not found on disk`), with exit 0. A recorded patch
+for a gem that no lock lists and no gem home holds makes a run that matched nothing exit 1, as
+for any package that is not installed.
 
-Releases up to 5.1.0 patched a copy in a shared gem home under a `path` as well. `rollback` and
-`remove` still restore such a copy when they find it. Once `vendor/bundle` holds the project's
-gems they look only there too: `rollback` then keeps the patch recorded and warns that the shared
-copy is still patched, naming the command that restores it (`socket-patch rollback <purl> -g`).
-A manifest written by such a release may still record a patch for a gem of another project:
-`apply` now reports it as not installed, and `socket-patch rollback <purl>` restores that copy
-and removes the record. `apply --global` patches the gems in the shared gem homes whatever the
-project's Bundler settings are.
+Releases up to 5.1.0 patched a copy in a shared gem home under a `path` as well, and their scans
+recorded patches for other projects' gems. `apply` skips such a record with a warning that names
+the copy and the command to run (`1 not applicable` in the summary, exit 0):
+
+```
+socket-patch rollback pkg:gem/rack@2.2.8
+```
+
+It removes the patch from the manifest and restores the copy if it still holds the patch. A copy
+that doesn't hold it is left as it is, whatever it holds, since it is another project's. Another
+project that patched the same copy with the same patch, with no `path` of its own, can't be told
+apart: its copy is restored too, and its own `apply` patches it again. Once `vendor/bundle` holds
+the project's gems, `rollback` and `remove` look only there: `rollback` then keeps the patch
+recorded and warns that the shared copy is still patched, naming the command that restores it
+(`socket-patch rollback <purl> -g`). `apply --global` patches the gems in the shared gem homes
+whatever the project's Bundler settings are.
 
 ## Ruby gems: gems vendored mode refuses
 
