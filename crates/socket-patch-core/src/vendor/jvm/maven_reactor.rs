@@ -1666,36 +1666,45 @@ impl Reactor {
 
     /// The versions `module` declares for `g:a`'s main jar itself: the
     /// `<version>` of each `<dependencies>` entry in the nearest pom on
-    /// its chain that has one, as `module` interpolates it (`None`: it
-    /// cannot). Maven reads a declared version before any
-    /// `<dependencyManagement>`, so no pin reaches such a module. Empty
-    /// when no entry carries a version: the management decides.
+    /// its chain that declares it (a module's entry replaces the one it
+    /// would inherit), as `module` interpolates it (`None`: it cannot).
+    /// Maven reads a declared version before any `<dependencyManagement>`,
+    /// so no pin reaches such a module. Empty when those entries carry no
+    /// version, or no pom declares it: the management decides.
     fn own_versions(&self, module: &str, g: &str, a: &str) -> Vec<Option<String>> {
         self.chain(module)
-            .map(|p| {
+            .find_map(|p| {
                 let doc = &self.poms[p].doc;
-                self.keyed_declarations(p, g, a)
-                    .iter()
-                    .filter(|(dep, _)| {
-                        doc.section_of(*dep) == "dependencies" && doc.is_main_jar(*dep)
-                    })
-                    .filter_map(|(dep, _)| doc.child(*dep, "version"))
-                    .map(|version| self.interpolate(module, &doc.text_of(version)))
-                    .collect::<Vec<_>>()
+                let entries: Vec<usize> = self
+                    .keyed_declarations(p, g, a)
+                    .into_iter()
+                    .map(|(dep, _)| dep)
+                    .filter(|&dep| doc.section_of(dep) == "dependencies" && doc.is_main_jar(dep))
+                    .collect();
+                (!entries.is_empty()).then(|| {
+                    entries
+                        .into_iter()
+                        .filter_map(|dep| doc.child(dep, "version"))
+                        .map(|version| self.interpolate(module, &doc.text_of(version)))
+                        .collect()
+                })
             })
-            .find(|versions| !versions.is_empty())
             .unwrap_or_default()
     }
 
-    /// Whether `module` declares `g:a`'s main jar itself as a hard
-    /// requirement on `base` and nothing else (`[1.0]`): it builds that
-    /// version whatever a pin says.
+    /// Whether `module` builds `base` whatever a pin says: every version
+    /// it declares for `g:a`'s main jar itself is a hard requirement on
+    /// `base` (`[1.0]`), or it declares none and the nearest management
+    /// on its chain, which a pin above it does not override, is one.
     fn requires_base(&self, module: &str, g: &str, a: &str, base: &str) -> bool {
         let own = self.own_versions(module, g, a);
-        !own.is_empty()
-            && own
-                .iter()
-                .all(|v| v.as_deref().is_some_and(|v| requires_exactly(v, base)))
+        if own.is_empty() {
+            return self
+                .managed_version(module, g, a)
+                .is_some_and(|v| requires_exactly(&v, base));
+        }
+        own.iter()
+            .all(|v| v.as_deref().is_some_and(|v| requires_exactly(v, base)))
     }
 }
 
@@ -6325,6 +6334,14 @@ mod tests {
             why.contains("a/pom.xml resolves it unpatched, and 1 more"),
             "{why}"
         );
+        // A version-less entry of its own replaces the one a module would
+        // inherit, and reads the pin.
+        files.insert("b/pom.xml".to_string(), declaring("b", &versionless));
+        let read = |p: &str| files.get(p).cloned();
+        let why = unwired_modules(&read, &lister(&files), &patch().coords(), &base)
+            .unwrap()
+            .expect("a inherits");
+        assert!(why.ends_with("a/pom.xml resolves it unpatched"), "{why}");
     }
 
     /// #2378: no pin reaches a module that requires the base version
@@ -6369,6 +6386,50 @@ mod tests {
         assert!(text(&pinned, "pom.xml").contains(PIN_TAG));
         let again = run_selecting(&pinned, &alone);
         assert!(again.writes.is_empty(), "{:?}", pom_rels(&again));
+
+        // The same requirement in the module's own management, nearer
+        // than any pin above it: nothing to wire either.
+        let managing = inheriting("a").replace(
+            "</project>",
+            &format!(
+                "  <dependencyManagement><dependencies>{}</dependencies>\
+                 </dependencyManagement>\n</project>",
+                dep("[1.10.0]")
+            ),
+        );
+        files.insert("a/pom.xml".to_string(), managing.into_bytes());
+        let plan = run_selecting(&files, &alone);
+        assert!(!text(&applied(&files, &plan), "pom.xml").contains(SV));
+        let refusal = left_unwired(&files, &plan).expect("refused");
+        assert!(
+            refusal.detail.contains("(reason: range: a/pom.xml:"),
+            "{}",
+            refusal.detail
+        );
+
+        // A module that declares the artifact with no version replaces
+        // the requirement it would inherit: the pin is what it reads, so
+        // it has its say, and the sibling that inherits has none.
+        let requiring = PARENT_OF_TWO.replace(
+            "</project>",
+            &format!(
+                "  <dependencies>{}</dependencies>\n</project>",
+                dep("[1.10.0]")
+            ),
+        );
+        let versionless = dep("").replace("<version></version>", "");
+        let redeclaring = String::from_utf8(declaring("a", &versionless)).unwrap();
+        let files = fs(&[
+            ("pom.xml", &requiring),
+            ("a/pom.xml", &redeclaring),
+            ("b/pom.xml", &inheriting("b")),
+        ]);
+        let inherits = answering(&files, &[("b/pom.xml", Ok("1.10.0"))]);
+        let plan = run_selecting(&files, &inherits);
+        assert!(!text(&applied(&files, &plan), "pom.xml").contains(SV));
+        let plan = run_selecting(&files, &both);
+        assert!(text(&applied(&files, &plan), "pom.xml").contains(PIN_TAG));
+        assert!(left_unwired(&files, &plan).is_none());
     }
 
     /// A declaration that names the base version is rewritten whatever
