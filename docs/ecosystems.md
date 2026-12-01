@@ -5309,8 +5309,9 @@ no other:
 An agent-mode scan, and `get` by package name or by advisory, select patches by the same rule. A
 gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
 it, the scan reports it as not installed yet and records nothing, as it does when no gem home
-holds it. If the lock doesn't list it, it is another project's: the scan doesn't report it, a
-name finds no package, and an advisory skips that version as not installed.
+holds it. Otherwise the scan doesn't report it, a name finds no package, and an advisory skips
+that version as not installed. (`get --save-only` only records a patch, so it still finds the gem
+by name.)
 
 On a fresh clone with a `path`, run `bundle install` before `apply`. Before it the path holds no
 gem, so `apply` patches nothing and reports the gems `Gemfile.lock` lists as not installed (`0 of
@@ -5319,8 +5320,9 @@ for a gem that no lock lists and no gem home holds makes a run that matched noth
 for any package that is not installed.
 
 Releases up to 5.1.0 patched a copy in a shared gem home under a `path` as well, and their scans
-recorded patches for other projects' gems. `apply` skips such a record with a warning that names
-the copy and the command to run (`1 not applicable` in the summary, exit 0):
+recorded patches for other projects' gems. When `Gemfile.lock` doesn't list the gem, `apply`
+skips such a record with a warning that names the copy and the command to run (`1 not applicable`
+in the summary, exit 0):
 
 ```
 socket-patch rollback pkg:gem/rack@2.2.8
@@ -5329,11 +5331,19 @@ socket-patch rollback pkg:gem/rack@2.2.8
 It removes the patch from the manifest and restores the copy if it still holds the patch. A copy
 that doesn't hold it is left as it is, whatever it holds, since it is another project's. Another
 project that patched the same copy with the same patch, with no `path` of its own, can't be told
-apart: its copy is restored too, and its own `apply` patches it again. Once `vendor/bundle` holds
-the project's gems, `rollback` and `remove` look only there: `rollback` then keeps the patch
-recorded and warns that the shared copy is still patched, naming the command that restores it
-(`socket-patch rollback <purl> -g`). `apply --global` patches the gems in the shared gem homes
-whatever the project's Bundler settings are.
+apart: its copy is restored too, and its own `apply` patches it again. A project with no
+`Gemfile.lock` can't tell `apply` that the gem is not its own, so there the record is reported
+as not installed, like any other, and the same command removes it.
+
+A shared copy that such a release patched beside the project's own copy of the same gem stays
+patched after the upgrade, and `apply` doesn't mention it. To restore it, run
+`socket-patch rollback <purl> --preserve-state`, which restores both copies and keeps the patch
+recorded, and then `socket-patch apply`, which patches the project's copy alone.
+
+Once `vendor/bundle` holds the project's gems, `rollback` and `remove` look only there:
+`rollback` then keeps the patch recorded and warns that the shared copy is still patched, naming
+the command that restores it (`socket-patch rollback <purl> -g`). `apply --global` patches the
+gems in the shared gem homes whatever the project's Bundler settings are.
 
 ## Ruby gems: gems vendored mode refuses
 
