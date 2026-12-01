@@ -69,6 +69,31 @@ pub(crate) fn reinstall_remedy(purl: &str) -> String {
     }
 }
 
+/// The human line of the sidecar advisory `advisory` of the package
+/// `package_key`, without its `Warning: ` / `Note: ` label: what `apply`,
+/// `rollback` and `remove` print, so the three word it alike. An advisory
+/// about a PyPI `RECORD` that was not brought in line is about that one
+/// package (which rows, and why) and names it, `<purl>: <message>`, the
+/// purl in its display form (`1.0+cpu`, not the manifest key's
+/// `1.0%2Bcpu`). Any other says the same of every package of its kind and
+/// is the bare message, so a caller that prints each distinct line once
+/// prints it once for all of them.
+pub(crate) fn sidecar_advisory_line(
+    package_key: &str,
+    advisory: &socket_patch_core::patch::sidecars::SidecarAdvisory,
+) -> String {
+    use socket_patch_core::patch::sidecars::SidecarAdvisoryCode;
+    if advisory.code == SidecarAdvisoryCode::PypiRecordStale {
+        format!(
+            "{}: {}",
+            socket_patch_core::utils::purl::normalize_purl(package_key),
+            advisory.message
+        )
+    } else {
+        advisory.message.clone()
+    }
+}
+
 /// The flags that pick WHICH tree a run acts on, as a pasteable suffix
 /// (leading space, empty for a default run): `--cwd`, `--manifest-path`,
 /// `-g` / `--global-prefix` and `--ecosystems`, each only when it differs
@@ -642,6 +667,41 @@ mod tests {
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         let map: HashMap<&str, &str> = pairs.iter().copied().collect();
         move |k| map.get(k).map(|v| v.to_string())
+    }
+
+    /// A `RECORD` advisory names its package by the purl's display form,
+    /// whichever command prints it; any other advisory is the bare
+    /// message.
+    #[test]
+    fn a_sidecar_advisory_line_names_the_package_by_its_display_purl() {
+        use socket_patch_core::patch::sidecars::{
+            SidecarAdvisory, SidecarAdvisoryCode, SidecarSeverity,
+        };
+        let advisory = |code, message: &str| SidecarAdvisory {
+            code,
+            severity: SidecarSeverity::Warning,
+            message: message.to_string(),
+        };
+        let stale = advisory(
+            SidecarAdvisoryCode::PypiRecordStale,
+            "PyPI: RECORD was not rewritten: it could not be written.",
+        );
+        assert_eq!(
+            sidecar_advisory_line(
+                "pkg:pypi/foo@1.0%2Bcpu?artifact_id=py3-none-any-whl",
+                &stale
+            ),
+            "pkg:pypi/foo@1.0+cpu?artifact_id=py3-none-any-whl: PyPI: RECORD was not \
+             rewritten: it could not be written."
+        );
+        let generic = advisory(
+            SidecarAdvisoryCode::GemBundleInstallReverts,
+            "Ruby gem: `bundle install --redownload` will revert these patches.",
+        );
+        assert_eq!(
+            sidecar_advisory_line("pkg:gem/rails@7.1.0", &generic),
+            generic.message
+        );
     }
 
     #[test]

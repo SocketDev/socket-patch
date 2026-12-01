@@ -972,6 +972,82 @@ fn pypi_remove_says_when_record_could_not_be_put_back() {
     }
 }
 
+/// `apply`, `rollback` and `remove` name the package of a `RECORD`
+/// warning the same way: by its purl in display form. The manifest key of
+/// a release with a local version carries the `+` percent-encoded
+/// (`1.0%2Bcpu`); all three print `1.0+cpu`.
+#[test]
+fn pypi_record_warnings_name_the_package_alike_in_apply_rollback_and_remove() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    let site_packages = cwd.join("site-packages");
+    let dist_info = site_packages.join("foo-1.0+cpu.dist-info");
+    std::fs::create_dir_all(&dist_info).unwrap();
+    std::fs::create_dir_all(site_packages.join("foo")).unwrap();
+    std::fs::write(
+        dist_info.join("METADATA"),
+        "Metadata-Version: 2.1\nName: foo\nVersion: 1.0+cpu\n",
+    )
+    .unwrap();
+    std::fs::write(dist_info.join("INSTALLER"), "pip\n").unwrap();
+    // A row somebody else wrote: left by the apply, and still wrong about
+    // the file once the rollback restored it. Both warn.
+    std::fs::write(
+        dist_info.join("RECORD"),
+        format!("{}\r\n", record_row("foo/mod.py", b"other bytes\n")),
+    )
+    .unwrap();
+    let module = site_packages.join("foo").join("mod.py");
+    let purl = "pkg:pypi/foo@1.0%2Bcpu";
+    let socket_dir = cwd.join(".socket");
+    let stage = || {
+        std::fs::write(&module, RECORD_ORIGINAL).unwrap();
+        write_minimal_manifest(
+            &socket_dir,
+            purl,
+            "20000001-0000-4001-8001-00000000000b",
+            &[PatchEntry {
+                file_name: "package/foo/mod.py",
+                before_hash: &git_sha256(RECORD_ORIGINAL),
+                after_hash: &git_sha256(RECORD_PATCHED),
+            }],
+        );
+        for blob in [RECORD_ORIGINAL, RECORD_PATCHED] {
+            write_blob(&socket_dir, &git_sha256(blob), blob);
+        }
+    };
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend([
+            "--offline",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--global-prefix",
+            site_packages.to_str().unwrap(),
+        ]);
+        let (code, stdout, stderr) = run_with_env(cwd, &all, &[]);
+        assert_eq!(code, 0, "{args:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        stderr
+    };
+    let named = "Warning: pkg:pypi/foo@1.0+cpu: PyPI: ";
+
+    stage();
+    let stderr = run(&["apply"]);
+    assert_eq!(stderr.matches(named).count(), 1, "apply:\n{stderr}");
+    let stderr = run(&["rollback", "--yes"]);
+    assert_eq!(stderr.matches(named).count(), 1, "rollback:\n{stderr}");
+    assert!(!stderr.contains("%2B"), "rollback:\n{stderr}");
+
+    stage();
+    run(&["apply", "--silent"]);
+    let stderr = run(&["remove", purl, "--yes"]);
+    assert_eq!(stderr.matches(named).count(), 1, "remove:\n{stderr}");
+    assert!(
+        !stderr.contains("Warning: pkg:pypi/foo@1.0%2Bcpu"),
+        "remove:\n{stderr}"
+    );
+}
+
 /// The exit status of a run a crash failpoint stopped.
 const KILLED: i32 = 86;
 

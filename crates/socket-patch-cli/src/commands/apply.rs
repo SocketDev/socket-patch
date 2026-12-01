@@ -2165,15 +2165,7 @@ pub(crate) async fn run_locked(
                             SidecarSeverity::Warning => "Warning",
                             SidecarSeverity::Error => continue,
                         };
-                        let line = if advisory.code == SidecarAdvisoryCode::PypiRecordStale {
-                            format!(
-                                "{}: {}",
-                                normalize_purl(&result.package_key),
-                                advisory.message
-                            )
-                        } else {
-                            advisory.message.clone()
-                        };
+                        let line = crate::ui::sidecar_advisory_line(&result.package_key, advisory);
                         if advised.insert(line.clone()) {
                             eprintln!("{label}: {line}");
                         }
