@@ -2345,7 +2345,7 @@ async fn run_eject(
             Ok(Some(patch)) => {
                 let (purl, record) =
                     socket_patch_core::manifest::records::record_from_patch_response(&patch);
-                if pin.purl.starts_with("pkg:gem/") {
+                if Ecosystem::from_purl(&pin.purl) == Some(Ecosystem::Gem) {
                     if !PurlKey::same(&purl, &pin.purl) || record.uuid != pin.uuid {
                         fetch_failures.push((
                             pin.purl.clone(),
@@ -2379,7 +2379,8 @@ async fn run_eject(
     let gem_pins: Vec<&HostedPin> = pins
         .iter()
         .filter(|pin| {
-            pin.purl.starts_with("pkg:gem/") && gem_anchors.contains_key(pin.purl.as_str())
+            Ecosystem::from_purl(&pin.purl) == Some(Ecosystem::Gem)
+                && gem_anchors.contains_key(pin.purl.as_str())
         })
         .collect();
     let gem_lock = {
@@ -2428,7 +2429,10 @@ async fn run_eject(
         }
     }
     let mut eject_groups: HashMap<String, Vec<String>> = HashMap::new();
-    for purl in records.keys().filter(|purl| purl.starts_with("pkg:gem/")) {
+    for purl in records
+        .keys()
+        .filter(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
+    {
         eject_groups
             .entry(strip_purl_qualifiers(purl).to_string())
             .or_default()
@@ -3603,7 +3607,7 @@ impl GemUnits {
         use socket_patch_core::hosted::gem_fixes::GemLock;
         let gems: Vec<&String> = variant_groups
             .keys()
-            .filter(|base| base.starts_with("pkg:gem/"))
+            .filter(|base| Ecosystem::from_purl(base) == Some(Ecosystem::Gem))
             .collect();
         if gems.is_empty() {
             return GemUnits::default();

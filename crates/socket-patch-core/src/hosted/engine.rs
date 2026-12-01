@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::types::PackageVendorResult;
 use crate::constants::npm_family::VLT_HIDDEN_LOCK_REL;
 use crate::crawlers::maven_selection::MavenSelection;
+use crate::crawlers::Ecosystem;
 use crate::formats::cargo::source_replacement::CratesIoSource;
 use crate::formats::governing_locks::PYPI_REQUIREMENTS;
 use crate::formats::pnpm::RegistryRoutePins;
@@ -411,7 +412,7 @@ pub fn missing_gem_sources(references: &HashMap<String, PackageVendorResult>) ->
             reference
                 .purl
                 .as_deref()
-                .is_some_and(|purl| purl.starts_with("pkg:gem/"))
+                .is_some_and(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
         })
         .filter_map(|reference| reference.rebuilt_from_uuid.clone())
         .filter(|source| {

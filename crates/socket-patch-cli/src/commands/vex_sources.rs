@@ -81,6 +81,7 @@ use socket_patch_core::api::client::{
     build_proxy_fallback_client, get_api_client_with_overrides, hold_back_debug,
     is_fallback_candidate, ApiClient,
 };
+use socket_patch_core::crawlers::Ecosystem;
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
 use socket_patch_core::patch::redirect::RedirectState;
 use socket_patch_core::utils::concurrent::{api_concurrency, ordered_concurrent};
@@ -651,7 +652,7 @@ pub(crate) async fn plan(
     for reference in std::mem::take(&mut discovery.refs) {
         let embedded = gem_fixes.values().any(|uuid| uuid == &reference.uuid);
         if reference.mode != WiringMode::Hosted
-            || !reference.purl.starts_with("pkg:gem/")
+            || Ecosystem::from_purl(&reference.purl) != Some(Ecosystem::Gem)
             || embedded
             || conflicts.contains_key(&reference.purl)
         {
