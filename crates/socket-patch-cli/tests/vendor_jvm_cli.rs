@@ -1316,6 +1316,155 @@ fn gradle_vendor_533_unpatched_classifier_copy_withholds_vex() {
     assert!(!vex.exists(), "{env}");
 }
 
+const CLASS: &str = "org/example/Foo.class";
+const CLASS_FOR_9: &str = "META-INF/versions/9/org/example/Foo.class";
+const MULTI_RELEASE: &[u8] = b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n";
+
+/// Make `foo`'s patch one of a class: the upstream jar in the local
+/// repository holds [`CLASS`] and a copy of it for Java 9 under
+/// `META-INF/versions/9/`, with `manifest` as its manifest, and the record
+/// changes [`CLASS`] (and the copy for Java 9 as well when `listed`).
+fn class_patch(root: &Path, manifest: &[u8], listed: bool) {
+    const OLD: &[u8] = b"class Foo, vulnerable\n";
+    const OLD_FOR_9: &[u8] = b"class Foo for Java 9, vulnerable\n";
+    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in [
+        ("META-INF/MANIFEST.MF", manifest),
+        (CLASS, OLD),
+        (CLASS_FOR_9, OLD_FOR_9),
+    ] {
+        zw.start_file(name, opts).unwrap();
+        zw.write_all(bytes).unwrap();
+    }
+    write(
+        root,
+        "m2/org/example/foo/1.0/foo-1.0.jar",
+        &zw.finish().unwrap().into_inner(),
+    );
+    let mut files = serde_json::Map::new();
+    let patched = [(CLASS, OLD), (CLASS_FOR_9, OLD_FOR_9)];
+    for (name, before) in patched.into_iter().take(if listed { 2 } else { 1 }) {
+        let after = [before, b"FIXED\n"].concat();
+        write(
+            root,
+            &format!("proj/.socket/blobs/{}", git_sha256(&after)),
+            &after,
+        );
+        files.insert(
+            name.to_string(),
+            serde_json::json!({
+                "beforeHash": git_sha256(before),
+                "afterHash": git_sha256(&after),
+            }),
+        );
+    }
+    let path = root.join("proj/.socket/manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["patches"][purl("foo")]["files"] = files.into();
+    std::fs::write(path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+}
+
+/// A patch that changes a class of a multi-release jar and not the copy of
+/// that class under `META-INF/versions/9/`: a Java 9 or later runtime loads
+/// the copy, so the build stays unpatched there. In a Maven reactor and in
+/// a Gradle build alike the jar is vendored all the same, with a degraded
+/// warning that names the jar, the class and the copy, on the first run
+/// and on an in-sync one; `vendor --check` passes, since the artifact
+/// holds every file of the patch; and `vex` does not attest the package,
+/// with or without `--no-verify`. A revert restores every byte.
+#[test]
+fn multi_release_unpatched_copy_degrades_vendor_and_withholds_vex() {
+    const SAID: &str = "reason: multi_release_unpatched_copy: foo-1.0.jar carries an unpatched \
+                        copy of org/example/Foo.class at \
+                        META-INF/versions/9/org/example/Foo.class";
+    for shape in [Shape::Reactor, Shape::Gradle] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root, shape, &[("foo", FOO_UUID)]);
+        class_patch(root, MULTI_RELEASE, false);
+        let pristine = snapshot(root);
+        for run in ["first", "in sync"] {
+            let env = ok(root, &["vendor"]);
+            assert!(env.to_string().contains(SAID), "{run}: {env}");
+        }
+        ok(root, &["vendor", "--check"]);
+        let vex = root.join("vex.json");
+        for no_verify in [false, true] {
+            let mut args = vec![
+                "vex",
+                "-O",
+                vex.to_str().unwrap(),
+                "--product",
+                "pkg:generic/x@1",
+            ];
+            args.extend(no_verify.then_some("--no-verify"));
+            let (_, env) = socket(root, &args);
+            assert_eq!(
+                events(&env),
+                [(
+                    purl("foo"),
+                    "skipped".to_string(),
+                    "multi_release_unpatched_copy".to_string()
+                )],
+                "no_verify={no_verify}: {env}"
+            );
+            assert!(
+                env.to_string().contains(
+                    "carries an unpatched copy of org/example/Foo.class at \
+                     META-INF/versions/9/org/example/Foo.class"
+                ),
+                "{env}"
+            );
+            assert!(!vex.exists(), "{env}");
+        }
+        ok(root, &["vendor", "--revert"]);
+        assert_eq!(snapshot(root), pristine);
+    }
+}
+
+/// The same jar is vendored with nothing to say, and attested, when no
+/// runtime loads the copy for Java 9 (the manifest does not make the jar a
+/// multi-release one) or when the patch changes that copy too.
+#[test]
+fn multi_release_copy_that_is_inert_or_patched_attests() {
+    for (what, manifest, listed) in [
+        (
+            "not a multi-release jar",
+            &b"Manifest-Version: 1.0\r\n\r\n"[..],
+            false,
+        ),
+        ("the patch lists the copy", MULTI_RELEASE, true),
+    ] {
+        for shape in [Shape::Reactor, Shape::Gradle] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            fixture(root, shape, &[("foo", FOO_UUID)]);
+            class_patch(root, manifest, listed);
+            let env = ok(root, &["vendor"]);
+            assert!(
+                !env.to_string().contains("multi_release_unpatched_copy"),
+                "{what}: {env}"
+            );
+            let vex = root.join("vex.json");
+            ok(
+                root,
+                &[
+                    "vex",
+                    "-O",
+                    vex.to_str().unwrap(),
+                    "--product",
+                    "pkg:generic/x@1",
+                ],
+            );
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&vex).unwrap()).unwrap();
+            assert_eq!(doc["statements"][0]["status"], "not_affected", "{what}");
+        }
+    }
+}
+
 /// #513 / #459: a reactor `${prop}` version that can't be pinned with
 /// certainty (undefined in the checkout, or raised by a profile) is left
 /// as is with a warning, and `vex` does not attest the package the build

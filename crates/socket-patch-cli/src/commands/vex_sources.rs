@@ -916,6 +916,25 @@ pub(crate) async fn plan(
         match basis {
             Basis::Installed => {}
             Basis::Vendored(entry) => {
+                // The committed jar may hold a class the patch changes again
+                // per Java release, without the patch (#2199): a runtime of
+                // that release loads that copy, whatever the wiring says. A
+                // gate like the liveness ones, for every JVM layout alike:
+                // `--no-verify` does not bypass it.
+                let copies = socket_patch_core::vendor::vendored_jar_versioned_copies;
+                if let Some(what) = copies(root, &entry, &record) {
+                    const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
+                    plan.gated.push(failed(&cand.key, CODE));
+                    plan.notes.push(PlanNote {
+                        code: CODE,
+                        detail: format!(
+                            "{}: {what}; no statement is emitted until the patch changes that \
+                             copy as well (vendoring it again does not).",
+                            cand.key
+                        ),
+                    });
+                    continue;
+                }
                 let found = cand.discovered.iter();
                 let found = found.filter(|r| r.mode == WiringMode::Vendored);
                 let pins = found.map(|r| r.source_file.to_string_lossy().replace('\\', "/"));

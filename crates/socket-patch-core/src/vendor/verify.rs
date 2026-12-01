@@ -88,6 +88,30 @@ pub(crate) fn checked_artifact_path(
     Ok(project_root.join(norm))
 }
 
+/// What the vendored jar of `entry` still holds, under
+/// `META-INF/versions/<n>/`, of the members `record` changes, without the
+/// patch ([`crate::patch::multi_release`]): the clause `vex` withholds the
+/// statement with. `None` for a clean jar, for an artifact that is no jar,
+/// and for one that cannot be located or opened, which
+/// [`verify_vendored_patch_record`] reports under its own tags.
+///
+/// Kept apart from that function on purpose. It answers "does the artifact
+/// hold the patch's files", which `vendor --check` and `repair` read as the
+/// artifact's health; a jar with such a copy holds every file of the patch
+/// and is not corrupt. Blocking.
+pub fn vendored_jar_versioned_copies(
+    project_root: &Path,
+    entry: &VendorEntry,
+    record: &PatchRecord,
+) -> Option<String> {
+    let artifact = checked_artifact_path(project_root, entry, record).ok()?;
+    if artifact.extension().is_none_or(|ext| ext != "jar") {
+        return None;
+    }
+    let found = crate::patch::multi_release::check_file(&artifact, &record.files)?;
+    (!found.copies.is_empty()).then(|| found.describe(&entry.artifact.path))
+}
+
 /// `Ok(())` iff every `record.files` entry hashes to its `afterHash` inside
 /// the vendored artifact named by `entry`. The error is a stable routing tag
 /// (see module docs) compatible with `vex::verify::FailedPatch.reason`.
