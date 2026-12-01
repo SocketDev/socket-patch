@@ -778,6 +778,27 @@ struct FileOp {
     skipped: Option<String>,
 }
 
+/// Box the future `make` returns, built in this (non-async) frame so that
+/// the caller's poll frame holds only the pointer.
+///
+/// A debug build keeps room in an `async fn`'s poll frame for every future
+/// it awaits inline, in every branch, and `Box::pin(big(..))` written there
+/// builds the future in that frame first. The patch engines sit deep in the
+/// call chain of `apply`, `rollback` and `remove`, and the whole chain has
+/// to fit the stack of the thread it runs on (2 MiB for a test's). Here the
+/// temporary is in a frame that is gone before anything is polled: never
+/// inlined, or it would be the caller's again.
+#[inline(never)]
+pub(crate) fn boxed<'a, T, F, Fut>(
+    make: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 /// The sibling name an original is kept under during a [`PackageWrite`].
 const SAVED_PREFIX: &str = ".socket-orig-";
 
@@ -2121,13 +2142,15 @@ async fn apply_package_patch_at(
         // package: its files are patched, but it is not usable as patched.
         if !dry_run && is_pypi {
             // A `RECORD` that cannot be repaired never fails the package.
-            let (sidecar, warning) = crate::patch::sidecars::pypi_record::recheck(
-                package_key,
-                pkg_path,
-                &already_patched,
-                sources,
-                false,
-            )
+            let (sidecar, warning) = boxed(|| {
+                crate::patch::sidecars::pypi_record::recheck(
+                    package_key,
+                    pkg_path,
+                    &already_patched,
+                    sources,
+                    false,
+                )
+            })
             .await;
             result.sidecar = sidecar;
             bytecode_warnings.extend(warning);
@@ -2136,13 +2159,15 @@ async fn apply_package_patch_at(
                 .iter()
                 .map(|(file, _)| file.clone())
                 .collect();
-            result.sidecar = crate::patch::sidecars::recheck(
-                package_key,
-                pkg_path,
-                &keys,
-                false,
-                "sidecar fixup failed (the files are already patched)",
-            )
+            result.sidecar = boxed(|| {
+                crate::patch::sidecars::recheck(
+                    package_key,
+                    pkg_path,
+                    &keys,
+                    false,
+                    "sidecar fixup failed (the files are already patched)",
+                )
+            })
             .await;
             if let Some(why) = result.sidecar.as_ref().and_then(|s| s.fixup_failure()) {
                 let why = why.to_string();
@@ -2200,12 +2225,14 @@ async fn apply_package_patch_at(
     } else {
         None
     };
-    let mut pypi_pre = crate::patch::sidecars::pypi_record::snapshot(
-        package_key,
-        pkg_path,
-        &to_write,
-        &already_patched,
-    )
+    let mut pypi_pre = boxed(|| {
+        crate::patch::sidecars::pypi_record::snapshot(
+            package_key,
+            pkg_path,
+            &to_write,
+            &already_patched,
+        )
+    })
     .await;
 
     // Advisory notes from writes that committed but could not keep an
@@ -2356,15 +2383,17 @@ async fn apply_package_patch_at(
     // fails nothing (see `sidecars::pypi_record`).
     let mut record_plan = None;
     if let Some(pre) = &pypi_pre {
-        let mut plan = crate::patch::sidecars::pypi_record::plan(
-            package_key,
-            pkg_path,
-            &fixup_files,
-            pre,
-            Some(sources),
-        )
+        let mut plan = boxed(|| {
+            crate::patch::sidecars::pypi_record::plan(
+                package_key,
+                pkg_path,
+                &fixup_files,
+                pre,
+                Some(sources),
+            )
+        })
         .await;
-        write = plan.stage(write, &mut warnings).await;
+        write = boxed(|| plan.stage(write, &mut warnings)).await;
         record_plan = Some(plan);
     }
 
@@ -2391,7 +2420,10 @@ async fn apply_package_patch_at(
         use crate::patch::sidecars::{
             dispatch_fixup_with, dispatch_rollback_fixup, fixup_failed_record, maven,
         };
-        match dispatch_fixup_with(package_key, pkg_path, &fixup_files, maven_pre.as_ref()).await {
+        let fixed =
+            boxed(|| dispatch_fixup_with(package_key, pkg_path, &fixup_files, maven_pre.as_ref()))
+                .await;
+        match fixed {
             Ok(record) => result.sidecar = record,
             Err(e) => {
                 let not_restored = undo_package(write).await;

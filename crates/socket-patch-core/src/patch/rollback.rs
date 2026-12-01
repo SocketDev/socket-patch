@@ -714,16 +714,19 @@ async fn rollback_package_patch_at(
         if !dry_run && pypi_pre_applies {
             // A `RECORD` that cannot be put back never fails the package;
             // the warning of its write rides `error` beside `success`.
-            let (sidecar, warning) = crate::patch::sidecars::pypi_record::recheck(
-                package_key,
-                pkg_path,
-                &already_original,
-                &crate::patch::apply::PatchSources {
-                    blobs_path,
-                    mem_blobs: None,
-                },
-                true,
-            )
+            let sources = crate::patch::apply::PatchSources {
+                blobs_path,
+                mem_blobs: None,
+            };
+            let (sidecar, warning) = crate::patch::apply::boxed(|| {
+                crate::patch::sidecars::pypi_record::recheck(
+                    package_key,
+                    pkg_path,
+                    &already_original,
+                    &sources,
+                    true,
+                )
+            })
             .await;
             result.sidecar = sidecar;
             result.error = warning;
@@ -733,13 +736,15 @@ async fn rollback_package_patch_at(
                 .iter()
                 .map(|v| v.file.clone())
                 .collect();
-            result.sidecar = crate::patch::sidecars::recheck(
-                package_key,
-                pkg_path,
-                &keys,
-                true,
-                "sidecar resync failed (the files are already restored)",
-            )
+            result.sidecar = crate::patch::apply::boxed(|| {
+                crate::patch::sidecars::recheck(
+                    package_key,
+                    pkg_path,
+                    &keys,
+                    true,
+                    "sidecar resync failed (the files are already restored)",
+                )
+            })
             .await;
             if let Some(why) = result.sidecar.as_ref().and_then(|s| s.fixup_failure()) {
                 result.error = Some(why.to_string());
@@ -808,12 +813,14 @@ async fn rollback_package_patch_at(
             .filter(|v| v.status != VerifyRollbackStatus::AlreadyOriginal)
             .map(|v| v.file.clone())
             .collect();
-        crate::patch::sidecars::pypi_record::snapshot(
-            package_key,
-            pkg_path,
-            &to_restore,
-            &already_original,
-        )
+        crate::patch::apply::boxed(|| {
+            crate::patch::sidecars::pypi_record::snapshot(
+                package_key,
+                pkg_path,
+                &to_restore,
+                &already_original,
+            )
+        })
         .await
     };
     let mut write = PackageWrite::new();
@@ -931,18 +938,21 @@ async fn rollback_package_patch_at(
     // fails nothing (see `sidecars::pypi_record`).
     let mut record_plan = None;
     if let Some(pre) = &pypi_pre {
-        let mut plan = crate::patch::sidecars::pypi_record::plan(
-            package_key,
-            pkg_path,
-            &resync_files,
-            pre,
-            Some(&crate::patch::apply::PatchSources {
-                blobs_path,
-                mem_blobs: None,
-            }),
-        )
+        let sources = crate::patch::apply::PatchSources {
+            blobs_path,
+            mem_blobs: None,
+        };
+        let mut plan = crate::patch::apply::boxed(|| {
+            crate::patch::sidecars::pypi_record::plan(
+                package_key,
+                pkg_path,
+                &resync_files,
+                pre,
+                Some(&sources),
+            )
+        })
         .await;
-        write = plan.stage(write, &mut warnings).await;
+        write = crate::patch::apply::boxed(|| plan.stage(write, &mut warnings)).await;
         record_plan = Some(plan);
     }
 
@@ -970,7 +980,11 @@ async fn rollback_package_patch_at(
         use crate::patch::sidecars::{
             dispatch_fixup_with, dispatch_rollback_fixup, fixup_failed_record,
         };
-        match dispatch_rollback_fixup(package_key, pkg_path, &resync_files).await {
+        let resynced = crate::patch::apply::boxed(|| {
+            dispatch_rollback_fixup(package_key, pkg_path, &resync_files)
+        })
+        .await;
+        match resynced {
             Ok(record) => result.sidecar = record,
             Err(e) => {
                 let not_restored = crate::patch::apply::undo_package(write).await;
