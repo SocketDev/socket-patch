@@ -174,6 +174,12 @@ impl<R: Read + Seek> Jar<R> {
         if name.ends_with('/') {
             return None;
         }
+        self.name_index().get(name.as_bytes()).copied()
+    }
+
+    /// Entry indices by raw name, read from the central directory on first
+    /// use.
+    fn name_index(&mut self) -> &std::collections::HashMap<Vec<u8>, usize> {
         if self.names.is_none() {
             let mut names = std::collections::HashMap::new();
             for index in 0..self.zip.len() {
@@ -183,7 +189,17 @@ impl<R: Read + Seek> Jar<R> {
             }
             self.names = Some(names);
         }
-        self.names.as_ref()?.get(name.as_bytes()).copied()
+        self.names.as_ref().expect("built above")
+    }
+
+    /// The raw name of every member with its place in the central directory
+    /// (of two entries with one name, the last one's), in no order. Read
+    /// from the directory alone: nothing is inflated.
+    pub(crate) fn member_names(&mut self) -> impl Iterator<Item = (&[u8], usize)> {
+        self.name_index()
+            .iter()
+            .filter(|(name, _)| name.last() != Some(&b'/'))
+            .map(|(name, index)| (name.as_slice(), *index))
     }
 
     fn over_budget(&self) -> JarError {
