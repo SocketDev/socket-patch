@@ -1361,9 +1361,10 @@ pub async fn find_manifest_package_copies_reusing(
                 with_store_peer_variant_copies(common.read_scope(), std::mem::take(paths)).await;
         }
     }
-    // A Bun store entry nothing links any more (Bun never prunes `.bun`)
-    // is no copy the install loads, so the check skips it (#599). Rollback
-    // and remove, which resolve without this, still restore it.
+    // A Bun or pnpm store entry nothing links any more (Bun never prunes
+    // `.bun`; pnpm keeps the entry an in-place install replaced) is no
+    // copy the install loads, so the check skips it (#599, #2353).
+    // Rollback and remove, which resolve without this, still restore it.
     retain_live_store_copies(
         copies
             .iter_mut()

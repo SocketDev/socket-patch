@@ -115,7 +115,7 @@ pub(crate) async fn hosted_consumed_copies(
                 },
             );
         }
-        // An orphaned Bun store entry is no consumed copy; the
+        // An orphaned Bun or pnpm store entry is no consumed copy; the
         // installed lookup dropped its own, this drops the ones the alias
         // and identity fallbacks' variant expansion added.
         socket_patch_core::crawlers::npm_crawler::retain_live_store_copies(

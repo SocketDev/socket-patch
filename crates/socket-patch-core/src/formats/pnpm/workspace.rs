@@ -246,6 +246,63 @@ pub(crate) fn lock_text_member_importers(text: &str) -> Vec<String> {
     members
 }
 
+/// The importers besides the root `.` that a pnpm lock names, for a caller
+/// that must not miss one: `None` when an `importers` section is not laid
+/// out the way pnpm writes it, so that a key may be misread. pnpm writes
+/// the section as a block, its keys at two spaces, plain or in quotes
+/// (`'@apps/web':`); a key that holds an escape, a flow mapping and any
+/// other indentation are not read. Every document counts (the env
+/// document of pnpm 11 and later names the root alone), and a lock
+/// without the section, which pnpm 6 to 8 write for a project that is no
+/// workspace, names no member.
+pub(crate) fn lock_text_member_importers_exact(text: &str) -> Option<Vec<String>> {
+    let mut members = Vec::new();
+    for (span, _) in super::grammar::documents(text) {
+        // Inside an `importers` section, and whether its first key is
+        // still to come.
+        let (mut in_importers, mut first) = (false, false);
+        for line in strip_bom(&text[span]).split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let content = line.trim_start_matches(' ');
+            if content.is_empty() || content.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - content.len();
+            if content.starts_with('\t') {
+                if in_importers {
+                    return None;
+                }
+            } else if indent == 0 {
+                in_importers = false;
+                if let Some((key, value)) = top_level_key(line) {
+                    if key == "importers" {
+                        match value {
+                            "" => (in_importers, first) = (true, true),
+                            "{}" => {}
+                            _ => return None,
+                        }
+                    }
+                }
+            } else if in_importers {
+                if indent < 2 || (first && indent != 2) {
+                    return None;
+                }
+                first = false;
+                if indent == 2 {
+                    let (key, written, _) = super::lines::parse_key_line(line, 2)?;
+                    if written.starts_with('"') && key.contains('\\') {
+                        return None;
+                    }
+                    if key != "." {
+                        members.push(key.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Some(members)
+}
+
 /// Insert `block` at line `at` of `lines` (a file split at `\n`), ending
 /// its lines as the file ends its own (`eol`, the file's
 /// [`terminator`](crate::utils::line_endings::terminator)): in a CRLF file
@@ -738,6 +795,68 @@ mod tests {
         assert_eq!(
             lock_text_member_importers(&commented),
             ["apps/web", "packages/ui"]
+        );
+    }
+
+    /// The exact reader names every member pnpm writes, quoted keys
+    /// included, and answers `None` for a section it may misread.
+    #[test]
+    fn exact_member_importers_refuse_a_section_they_may_misread() {
+        let lock = |importers: &str| {
+            format!(
+                "lockfileVersion: '9.0'\n\nimporters:\n{importers}\npackages:\n\n  \
+                 a@1.0.0:\n    resolution: {{}}\n"
+            )
+        };
+        let exact = |importers: &str| lock_text_member_importers_exact(&lock(importers));
+        let named = |members: &[&str]| Some(members.iter().map(|m| m.to_string()).collect());
+        assert_eq!(
+            exact(
+                "\n  .:\n    dependencies:\n      a:\n        specifier: 1.0.0\n\n  \
+                 apps/web: {}\n\n  '@apps/web':\n    dependencies: {}\n\n  \
+                 \"@apps/api\": {}\n  # apps/old: {}\n# kept\n  ../shared: {}\n"
+            ),
+            named(&["apps/web", "@apps/web", "@apps/api", "../shared"])
+        );
+        // CRLF, the env document of pnpm 11 and later, and no section.
+        assert_eq!(
+            lock_text_member_importers_exact(
+                "---\nlockfileVersion: '9.0'\r\nimporters:\r\n  .:\r\n    \
+                 configDependencies: {}\r\n---\nlockfileVersion: '9.0'\r\nimporters:\r\n  \
+                 '.': {}\r\n  'packages/a': {}\r\n"
+            ),
+            named(&["packages/a"])
+        );
+        assert_eq!(
+            lock_text_member_importers_exact("lockfileVersion: '6.0'\n\ndependencies: {}\n"),
+            named(&[])
+        );
+        assert_eq!(
+            lock_text_member_importers_exact("lockfileVersion: '9.0'\nimporters: {}\n"),
+            named(&[])
+        );
+        for misread in [
+            // An escape in a quoted key.
+            "\n  'it''s': {}\n",
+            "\n  \"a\\\\b\": {}\n",
+            "\n  \"a\\\"b\": {}\n",
+            // Keys at another indentation.
+            "\n    .: {}\n    packages/a: {}\n",
+            "\n .: {}\n",
+            "\n  .: {}\n packages/a: {}\n",
+            "\n\t.: {}\n",
+            // A line that is no key.
+            "\n  .: {}\n  ? complex\n",
+            "\n  - .\n",
+        ] {
+            assert_eq!(exact(misread), None, "{misread:?}");
+        }
+        // A flow mapping.
+        assert_eq!(
+            lock_text_member_importers_exact(
+                "lockfileVersion: '9.0'\nimporters: {.: {}, packages/a: {}}\n"
+            ),
+            None
         );
     }
 
