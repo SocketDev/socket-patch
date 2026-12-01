@@ -250,11 +250,13 @@ pub(crate) fn lock_text_member_importers(text: &str) -> Vec<String> {
 /// that must not miss one: `None` when an `importers` section is not laid
 /// out the way pnpm writes it, so that a key may be misread. pnpm writes
 /// the section as a block, its keys at two spaces, plain or in quotes
-/// (`'@apps/web':`); a key that holds an escape, a flow mapping and any
-/// other indentation are not read. Every document counts (the env
-/// document of pnpm 11 and later names the root alone), and a lock
-/// without the section, which pnpm 6 to 8 write for a project that is no
-/// workspace, names no member.
+/// (`'@apps/web':`), up to the next top-level key; a key that holds an
+/// escape, a flow mapping, any other indentation and a section that a
+/// line at column 0 which is no such key cuts short (a merge conflict
+/// marker) are not read. Every document counts (the env document of pnpm
+/// 11 and later names the root alone), and a lock without the section,
+/// which pnpm 6 to 8 write for a project that is no workspace, names no
+/// member.
 pub(crate) fn lock_text_member_importers_exact(text: &str) -> Option<Vec<String>> {
     let mut members = Vec::new();
     for (span, _) in super::grammar::documents(text) {
@@ -273,8 +275,15 @@ pub(crate) fn lock_text_member_importers_exact(text: &str) -> Option<Vec<String>
                     return None;
                 }
             } else if indent == 0 {
+                // pnpm's top-level keys are plain words; anything else at
+                // column 0 is no end of the section pnpm wrote.
+                let key = top_level_key(line)
+                    .filter(|(key, _)| key.bytes().all(|b| b.is_ascii_alphanumeric()));
+                if in_importers && key.is_none() {
+                    return None;
+                }
                 in_importers = false;
-                if let Some((key, value)) = top_level_key(line) {
+                if let Some((key, value)) = key {
                     if key == "importers" {
                         match value {
                             "" => (in_importers, first) = (true, true),
@@ -848,9 +857,23 @@ mod tests {
             // A line that is no key.
             "\n  .: {}\n  ? complex\n",
             "\n  - .\n",
+            // A line at column 0 that is no top-level key: the markers
+            // of a merge conflict, which would cut the section short.
+            "\n  .: {}\n<<<<<<< HEAD\n  packages/a: {}\n=======\n  packages/b: {}\n>>>>>>> theirs\n",
+            "\n  .: {}\n=======\n  packages/b: {}\n",
+            "\n  .: {}\n>>>>>>> theirs: with a colon\n  packages/b: {}\n",
+            "\n  .: {}\n...\n",
         ] {
             assert_eq!(exact(misread), None, "{misread:?}");
         }
+        // Outside the section such a line cuts nothing short.
+        assert_eq!(
+            lock_text_member_importers_exact(
+                "<<<<<<< HEAD\nlockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  \
+                 packages/a: {}\n\npackages:\n\n  a@1.0.0:\n    resolution: {}\n"
+            ),
+            named(&["packages/a"])
+        );
         // A flow mapping.
         assert_eq!(
             lock_text_member_importers_exact(
