@@ -7662,18 +7662,23 @@ mod tests {
         // The lock keeps the patch registry's section; the Gemfile line
         // loses its option, names another source, or is gone.
         // The first and the last are told what happened and the way back.
-        let remedy = "Run `bundle install` once without frozen mode";
+        let remedy = "run `bundle install` once without frozen mode";
         for (orphaned, code, told) in [
-            (gemfile.clone(), "redirect_gem_source_option", true),
+            (
+                gemfile.clone(),
+                "redirect_gem_source_option",
+                Some("rails is NOT patched"),
+            ),
             (
                 gemfile.replace("\"7.0.0\"", "\"7.0.0\", source: \"https://gems.example/\""),
                 "redirect_gem_source_option",
-                false,
+                None,
             ),
+            // No declaration in sight: it may be gone, or out of sight.
             (
                 "source \"https://rubygems.org\"\n".to_string(),
                 "redirect_gem_declaration_not_visible",
-                true,
+                Some("rails is not counted as patched"),
             ),
         ] {
             let mut orphan = pinned.clone();
@@ -7685,11 +7690,13 @@ mod tests {
             assert_eq!(warning.code, code, "{orphaned}: {warning:?}");
             assert_eq!(
                 warning.detail.contains("from the Socket patch registry")
-                    && warning.detail.contains("rails is NOT patched")
                     && warning.detail.contains(remedy),
-                told,
+                told.is_some(),
                 "{orphaned}: {warning:?}"
             );
+            if let Some(told) = told {
+                assert!(warning.detail.contains(told), "{orphaned}: {warning:?}");
+            }
             // The address of the patch registry carries the grant token.
             assert!(!warning.detail.contains(FIXTURE_TOKEN), "{warning:?}");
             assert!(rewrite.files.is_empty(), "{:?}", rewrite.files.keys());

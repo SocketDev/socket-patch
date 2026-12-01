@@ -721,7 +721,7 @@ async fn gem_hosted_rescan_over_a_gemfile_that_lost_its_source_is_not_reported_p
     assert!(
         detail.contains("still resolves")
             && detail.contains("is NOT patched")
-            && detail.contains("Run `bundle install` once without frozen mode"),
+            && detail.contains("run `bundle install` once without frozen mode"),
         "the refusal says what happened and the way back: {detail}"
     );
     assert!(

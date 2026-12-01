@@ -7993,25 +7993,46 @@ fn gem_source_option_detail(dep: &DepOverride, what: &str, socket_vendored: bool
 }
 
 /// The detail for a gem whose lock still resolves it from this patch's
-/// registry while the manifest stopped giving it that source (`what` says
-/// how): half of an earlier run's pin. Bundler takes a gem from the source
-/// its declaration names, so nothing installs the patch, and the lock has
-/// to follow the manifest before the gem can be redirected again (#2303).
+/// registry while the manifest stopped giving it that source: half of an
+/// earlier run's pin. Bundler takes a gem from the source its declaration
+/// names, so nothing installs the patch, and the lock has to follow the
+/// manifest before the gem can be redirected again (#2303). `declared`
+/// says the rewriter can see the declaration; where it cannot, the
+/// declaration may be out of sight with the source still on it, so the
+/// text says what is known and keeps the out-of-sight remedy beside it.
 fn gem_orphaned_lock_pin_detail(
     dep: &DepOverride,
-    what: &str,
+    declared: bool,
     (gemfile_name, lock_name): (&str, &str),
 ) -> String {
-    format!(
-        "{lock_name} still resolves {name} {version} from the Socket patch registry, but \
-         {what}; bundler takes a gem from the source its declaration names, so a frozen \
-         install fails and an ordinary `bundle install` rewrites {lock_name} and installs the \
-         unpatched gem — {name} is NOT patched, and nothing was changed for it. Run `bundle \
-         install` once without frozen mode so {lock_name} follows {gemfile_name}, then re-run \
-         the hosted scan",
-        name = dep.name,
-        version = dep.version,
-    )
+    let (name, version) = (&dep.name, &dep.version);
+    let relock = format!(
+        "run `bundle install` once without frozen mode so {lock_name} follows {gemfile_name}, \
+         then re-run the hosted scan"
+    );
+    let unpatched = format!(
+        "a frozen install fails and an ordinary `bundle install` rewrites {lock_name} and \
+         installs the unpatched gem"
+    );
+    if declared {
+        format!(
+            "{lock_name} still resolves {name} {version} from the Socket patch registry, but \
+             the `gem \"{name}\"` declaration in {gemfile_name} no longer names that source; \
+             bundler takes a gem from the source its declaration names, so {unpatched} — \
+             {name} is NOT patched, and nothing was changed for it. To patch it again, {relock}"
+        )
+    } else {
+        format!(
+            "{lock_name} still resolves {name} {version} from the Socket patch registry, but \
+             {gemfile_name} has no `gem \"{name}\"` declaration the rewriter can see, so it \
+             cannot tell whether one still names that source (bundler takes a gem from the \
+             source its declaration names; if none does, {unpatched}) — {name} is not counted \
+             as patched, and nothing was changed for it. If the declaration was removed, \
+             {relock}; if it is declared out of sight (an `eval_gemfile`d file, a loop, a \
+             gemspec), declare it with a literal `gem \"{name}\"` line in {gemfile_name}, in \
+             place of any other `gem` call that declares it, or patch it with `--mode agent`"
+        )
+    }
 }
 
 /// The `redirect_gem_unrecognized_declaration` detail: why the declaration
@@ -8305,7 +8326,7 @@ pub(crate) fn gem_pair_agrees(
     dep: &DepOverride,
     index_url: &str,
 ) -> Result<(), String> {
-    use crate::formats::gem::{declarations, same_remote};
+    use crate::formats::gem::declarations;
     let decls = declarations::declarations(manifest);
     let options: Vec<Option<&str>> = decls
         .of(&dep.name)
@@ -8329,6 +8350,14 @@ pub(crate) fn gem_pair_agrees(
     if !wired {
         return Err("the manifest does not give it the patch registry as its one source".into());
     }
+    gem_lock_agrees(lock, dep, index_url)
+}
+
+/// The lock half of [`gem_pair_agrees`]: the lock resolves `dep` from the
+/// one `GEM` section that names the remote `index_url`, with a
+/// source-pinned `DEPENDENCIES` entry.
+fn gem_lock_agrees(lock: &str, dep: &DepOverride, index_url: &str) -> Result<(), String> {
+    use crate::formats::gem::same_remote;
     let model = crate::formats::gem::parse(lock);
     let spec = format!("{} ({})", dep.name, dep.version);
     // The sections holding a build of the version: its ruby-platform entry,
@@ -8361,6 +8390,57 @@ pub(crate) fn gem_pair_agrees(
         return Err("its DEPENDENCIES entry is not source-pinned (`!`)".into());
     }
     Ok(())
+}
+
+/// Whether the pair as it stands pins `dep` on `index_url`: the manifest's
+/// one declaration of the gem takes it from that source and the lock
+/// resolves it from there ([`gem_lock_agrees`]). The source is the
+/// declaration's own `source:` option, the block as socket-patch 5.0 / 5.1
+/// wrote it ([`gem_pair_agrees`]), or that block in whatever spelling the
+/// project's formatter left it in (single quotes, another indent), which
+/// the planner does not edit and refuses.
+///
+/// This is what confirms a gem the planner refused: a pin that stands is
+/// no less a pin for a plan that cannot be made over it (a lock with no
+/// `BUNDLED WITH`, a reformatted block). The address has to be the one
+/// this run was granted, so what is left of a pin in the lock alone
+/// (#2303) never passes.
+fn gem_pin_stands(manifest: &str, lock: &str, dep: &DepOverride, index_url: &str) -> bool {
+    use crate::formats::gem::declarations;
+    use crate::formats::gem::ruby::{block_stack, BlockSource};
+    let decls = declarations::declarations(manifest);
+    let mine: Vec<&declarations::Declaration> = decls.of(&dep.name).collect();
+    let [decl] = mine.as_slice() else {
+        return false;
+    };
+    if gem_lock_agrees(lock, dep, index_url).is_err() {
+        return false;
+    }
+    if gem_pair_agrees(manifest, lock, dep, index_url).is_ok() {
+        return true;
+    }
+    // A plain declaration inside one `source "<index_url>" do` block.
+    if decl.problem.is_some()
+        || decl.source_selecting().is_some()
+        || decl.dynamic(manifest).is_some()
+    {
+        return false;
+    }
+    let line_start = manifest[..decl.start].rfind('\n').map_or(0, |i| i + 1);
+    let frames = block_stack(manifest, line_start);
+    let mut sources = frames.iter().filter(|frame| frame.source.is_some());
+    let (Some(frame), None) = (sources.next(), sources.next()) else {
+        return false;
+    };
+    static SOURCE_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^[ \t]*source[ \t]*\(?[ \t]*["']([^"']*)["'][ \t]*\)?[ \t]*(?:do\b|\{)"#)
+            .expect("static source-block regex is valid")
+    });
+    let statement = manifest[frame.line..].lines().next().unwrap_or_default();
+    frame.source == Some(BlockSource::Source)
+        && SOURCE_BLOCK_RE
+            .captures(statement)
+            .is_some_and(|block| &block[1] == index_url)
 }
 
 /// Plan the redirect of `dep` over the manifest pair (see [`GemPlan`]): the
@@ -8443,12 +8523,17 @@ fn plan_gem_redirect(
     // (bundler < 2.2 keeps every source in one) does not say which of them
     // serves this gem, so it is not read that way.
     let orphaned_lock_pin = || {
-        model.gem_sections().any(|section| {
-            let own =
-                |remote: &&str| own_url.is_match(remote) || own_url.is_match(&format!("{remote}/"));
-            section.specs.iter().any(|s| s.locks(name, &dep.version))
-                && matches!(section.remotes.as_slice(), [remote] if own(remote))
-        })
+        // Vendored mode plans a `file:` source of the checkout through
+        // here ([`plan_gem_source`]): no patch registry, no hosted scan.
+        let registry = index_url.starts_with("https://") || index_url.starts_with("http://");
+        registry
+            && model.gem_sections().any(|section| {
+                let own = |remote: &&str| {
+                    own_url.is_match(remote) || own_url.is_match(&format!("{remote}/"))
+                };
+                section.specs.iter().any(|s| s.locks(name, &dep.version))
+                    && matches!(section.remotes.as_slice(), [remote] if own(remote))
+            })
     };
     // The Socket URL an earlier run left for THIS dep, before any refresh
     // below: the remote a merged lock section attributes to it (#1688).
@@ -8564,14 +8649,7 @@ fn plan_gem_redirect(
             if entry.pinned && orphaned_lock_pin() {
                 return Err(refuse(
                     "redirect_gem_source_option",
-                    gem_orphaned_lock_pin_detail(
-                        dep,
-                        &format!(
-                            "the `gem \"{name}\"` declaration in {gemfile_name} no longer \
-                             names that source"
-                        ),
-                        (gemfile_name, lock_name),
-                    ),
+                    gem_orphaned_lock_pin_detail(dep, true, (gemfile_name, lock_name)),
                 ));
             }
             if entry.pinned {
@@ -8646,15 +8724,7 @@ fn plan_gem_redirect(
         if orphaned_lock_pin() {
             return Err(refuse(
                 "redirect_gem_declaration_not_visible",
-                gem_orphaned_lock_pin_detail(
-                    dep,
-                    &format!(
-                        "{gemfile_name} has no `gem \"{name}\"` declaration the rewriter can \
-                         see (the line was removed, or it is declared in an `eval_gemfile`d \
-                         file, a loop or a gemspec)"
-                    ),
-                    (gemfile_name, lock_name),
-                ),
+                gem_orphaned_lock_pin_detail(dep, false, (gemfile_name, lock_name)),
             ));
         }
         return Err(refuse(
@@ -9294,6 +9364,9 @@ fn rewrite_gem(
         let Some(lk) = lock.as_deref() else {
             continue;
         };
+        let stands = |gemfile: Option<&str>, lock: &str| {
+            gemfile.is_some_and(|gemfile| gem_pin_stands(gemfile, lock, dep, &ov.index_url))
+        };
         match plan_gem_redirect(
             files,
             dep,
@@ -9315,9 +9388,9 @@ fn rewrite_gem(
                 if let Some(detail) = against(&held, name, version, &checksums, lock_name, said) {
                     let code = crate::bazel::ruby::PINNED.into();
                     result.warnings.push(RewriteWarning { code, detail });
-                    // The pin that stays is this patch's only when the plan
-                    // had nothing left to change in the pair.
-                    if plan.prior && !plan.gemfile_changed && !plan.lock_changed {
+                    // The pin that stays counts only where it is this
+                    // patch's, at the address this run was granted.
+                    if stands(gemfile.as_deref(), lk) {
                         result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
                     }
                     continue;
@@ -9338,7 +9411,14 @@ fn rewrite_gem(
                     unchecked.push(dep.name.as_str());
                 }
             }
-            Err(warning) => result.warnings.push(warning),
+            Err(warning) => {
+                // A plan that cannot be made changes nothing, so a pin that
+                // stands in the pair stays one.
+                if stands(gemfile.as_deref(), lk) {
+                    result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
+                }
+                result.warnings.push(warning);
+            }
         }
     }
 
@@ -24138,7 +24218,7 @@ mod tests {
                  DEPENDENCIES\n  rack (= 3.1.8)!\n\nBUNDLED WITH\n   {bundler}\n"
             )
         };
-        let orphaned = "is NOT patched";
+        let orphaned = "is not counted as patched";
         for (remotes, bundler, told) in [
             // An earlier grant's address of the same registry.
             (
@@ -24166,12 +24246,135 @@ mod tests {
             );
             let detail = &r.warnings[0].detail;
             assert_eq!(detail.contains(orphaned), told, "{remotes}: {detail}");
-            assert_eq!(
-                detail.contains("`--mode agent`"),
-                !told,
-                "{remotes}: {detail}"
-            );
+            // The declaration may be out of sight with its source on it,
+            // so that way on is named in either text.
+            assert!(detail.contains("`--mode agent`"), "{remotes}: {detail}");
         }
+    }
+
+    /// A pin that stands is confirmed although no plan can be made over
+    /// it (#2303 took the confirmation of a gem from the patch registry's
+    /// address occurring in the lock and gave it to the rewriter's report):
+    /// a 5.0 / 5.1 block in the spelling a formatter left it in, which the
+    /// planner refuses. The same pair under another grant's address is not
+    /// this run's pin, and neither is a block of another call or one of
+    /// two declarations.
+    #[test]
+    fn gem_pin_that_stands_is_confirmed_when_its_plan_is_refused() {
+        let lock = "GEM\n  remote: https://patch.test/gem/tok/uuid/\n  specs:\n    \
+                    rails (7.0.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n\n\
+                    PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rails (= 7.0.0)!\n\n\
+                    BUNDLED WITH\n   2.5.23\n";
+        let gemfile = "source 'https://rubygems.org'\n\
+                       source 'https://patch.test/gem/tok/uuid/' do\n    \
+                       gem 'rails', '7.0.0', require: false\nend\n";
+        let refused = |gemfile: &str, dep: DepOverride| {
+            let (_, _, r) = gem_redirect(gemfile, lock, dep);
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_gem_source_option"],
+                "{gemfile}: {:?}",
+                r.warnings
+            );
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{gemfile}");
+            r.confirmed_gem_uuids.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(refused(gemfile, gem_override("rails", "7.0.0")), ["uuid"]);
+        // The pair of an earlier grant: the address is not the one this
+        // run was given, and the refused plan refreshed nothing.
+        let mut other = gem_override("rails", "7.0.0");
+        other.token = "tok-two".into();
+        if let Some(r) = other.registry_override.as_mut() {
+            r.index_url = "https://patch.test/gem/tok-two/uuid/".into();
+        }
+        assert!(refused(gemfile, other).is_empty());
+        let path_block = gemfile.replace("source 'https://patch.test", "path 'https://patch.test");
+        assert!(refused(&path_block, gem_override("rails", "7.0.0")).is_empty());
+        let twice = format!("{gemfile}gem 'rails'\n");
+        let (_, _, r) = gem_redirect(&twice, lock, gem_override("rails", "7.0.0"));
+        assert!(
+            !r.warnings.is_empty() && r.files.is_empty(),
+            "{:?}",
+            r.warnings
+        );
+        assert!(r.confirmed_gem_uuids.is_empty(), "{:?}", r.warnings);
+    }
+
+    /// A gem that a rules_ruby hub holds to another sha256 is left as it
+    /// is. The pin an earlier run wrote stays and is confirmed where it is
+    /// whole at this run's address; a gem with no pin, or with one under an
+    /// earlier grant's address (which the run does not refresh), is not.
+    #[test]
+    fn gem_held_by_a_bazel_hub_is_confirmed_only_by_the_pin_that_stands() {
+        use crate::bazel::ruby::{KEY, PINNED};
+        let gemfile = "source \"https://rubygems.org\"\ngem \"rails\", \"7.0.0\"\n";
+        let lock = format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.0.0)\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rails (= 7.0.0)\n\nCHECKSUMS\n  \
+             rails (7.0.0) sha256={}\n\nBUNDLED WITH\n   2.6.9\n",
+            "2".repeat(64)
+        );
+        let dep = gem_override("rails", "7.0.0");
+        let mut files = BTreeMap::new();
+        files.insert("Gemfile".to_string(), gemfile.to_string());
+        files.insert("Gemfile.lock".to_string(), lock);
+        let held = format!(
+            "[[\"ruby.bundle_fetch\", {{\"rails-7.0.0\": \"{}\"}}]]",
+            "2".repeat(64)
+        );
+        let run = |files: &BTreeMap<String, String>| {
+            let r = rewrite_registry_redirect(files, std::slice::from_ref(&dep));
+            let left = warning_codes(&r).contains(&PINNED);
+            (left, r.files.is_empty(), !r.confirmed_gem_uuids.is_empty())
+        };
+        // No pin yet: left alone, nothing to confirm.
+        let mut unpinned = files.clone();
+        unpinned.insert(KEY.to_string(), held.clone());
+        assert_eq!(run(&unpinned), (true, true, false));
+        // The pin of an earlier run, whole at this address.
+        let first = rewrite_registry_redirect(&files, std::slice::from_ref(&dep));
+        assert!(
+            first.confirmed_gem_uuids.contains("uuid"),
+            "{:?}",
+            first.warnings
+        );
+        gem_carry(&mut files, &first);
+        files.insert(KEY.to_string(), held);
+        assert_eq!(run(&files), (true, true, true));
+        // The same pin under an earlier grant's address.
+        for file in ["Gemfile", "Gemfile.lock"] {
+            let moved = files[file].replace("/gem/tok/uuid/", "/gem/old-tok/uuid/");
+            files.insert(file.to_string(), moved);
+        }
+        assert_eq!(run(&files), (true, true, false));
+    }
+
+    /// Vendored mode plans a `file:` source of the checkout for a gem that
+    /// a Bazel hub reads, through the same planner. A lock that kept that
+    /// section under a Gemfile that lost the option is refused in the
+    /// words of a source-pinned entry, never as a patch registry's or with
+    /// a hosted scan as the way on.
+    #[test]
+    fn gem_file_source_plan_never_speaks_of_the_patch_registry() {
+        let source = "file:.socket/vendor/gem/uuid/";
+        let gemfile = "source \"https://rubygems.org\"\ngem \"rails\", \"7.0.0\"\n";
+        let lock = format!(
+            "GEM\n  remote: {source}\n  specs:\n    rails (7.0.0)\n\nGEM\n  remote: \
+             https://rubygems.org/\n  specs:\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  \
+             rails (= 7.0.0)!\n\nBUNDLED WITH\n   2.6.9\n"
+        );
+        let dep = gem_override("rails", "7.0.0");
+        let Err(refusal) = plan_gem_source(gemfile, &lock, &dep, source, &"f".repeat(64)) else {
+            panic!("a source-pinned entry is refused");
+        };
+        assert_eq!(refusal.code, "redirect_gem_source_option");
+        assert!(
+            refusal.detail.contains("pins rails to a source of its own")
+                && !refusal.detail.contains("patch registry")
+                && !refusal.detail.contains("hosted scan"),
+            "{}",
+            refusal.detail
+        );
     }
 
     /// The CHECKSUMS pin is gated on the Gemfile source redirect being in
