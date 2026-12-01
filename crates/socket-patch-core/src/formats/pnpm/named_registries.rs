@@ -400,10 +400,14 @@ impl MapKind {
         match self {
             MapKind::Registry => owned.alias(&entry.key),
             MapKind::Override => owned.route(&entry.key, &entry.value).is_some(),
+            // As hosted mode writes it, to the letter: a line of ours the
+            // user edited (another spelling of the value, the comment
+            // gone) is theirs.
             MapKind::Build => {
                 owned.build(&entry.key).is_some()
                     && entry.note.starts_with(BUILD_NOTE)
-                    && entry.boolean() == Some(true)
+                    && entry.value == "true"
+                    && !entry.quoted
             }
         }
     }
@@ -777,15 +781,42 @@ fn unread_build_lines(lines: &[String], name: &str) -> (bool, bool) {
         if !inside {
             continue;
         }
-        for token in text.split(|c: char| c.is_whitespace() || "{}[],:'\"".contains(c)) {
-            names |= token == name
+        let tokens = |text: &str| -> Vec<String> {
+            text.split(|c: char| c.is_whitespace() || "{}[],:'\"".contains(c))
+                .map(str::to_string)
+                .collect()
+        };
+        names |= tokens(text).iter().any(|token| {
+            token == name
                 || token
                     .strip_prefix(name)
-                    .is_some_and(|rest| rest.starts_with('@'));
-            aliased |= token.starts_with('*') || token == "<<";
-        }
+                    .is_some_and(|rest| rest.starts_with('@'))
+        });
+        // An alias or a merge key is a plain scalar: `'*-prebuilt'` in
+        // quotes is a package pattern.
+        aliased |= tokens(&outside_quotes(text))
+            .iter()
+            .any(|token| token.starts_with('*') || token == "<<");
     }
     (names, aliased)
+}
+
+/// `text` without what its quotes enclose.
+fn outside_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if matches!(c, '\'' | '"') => {
+                quote = Some(c);
+                out.push(' ');
+            }
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 /// The user's decision on the install scripts of `name@version` in `text`
@@ -999,23 +1030,36 @@ fn edit_map(
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut removed: Vec<usize> = Vec::new();
     let mut last_kept = section.header;
+    // An approval pnpm or the user wrote under a wanted id already is the
+    // one that is wanted. It stays theirs, and a line of ours under the
+    // same key, before it or after, goes: two entries of one key are a
+    // duplicate pnpm refuses.
+    let theirs: BTreeSet<&str> = section
+        .entries
+        .iter()
+        .filter(|entry| {
+            kind == MapKind::Build
+                && wanted.contains_key(&entry.key)
+                && entry.boolean() == Some(true)
+                && !kind.ours(owned, entry)
+        })
+        .map(|entry| entry.key.as_str())
+        .collect();
     for entry in &section.entries {
         if !kind.ours(owned, entry) {
-            // The user's own entry under a key we want: two entries of one
-            // key are a duplicate pnpm refuses. An approval pnpm or the
-            // user wrote under the id already is what is wanted, and stays
-            // theirs.
-            if wanted.contains_key(&entry.key) {
-                if kind == MapKind::Build && entry.boolean() == Some(true) {
-                    seen.insert(entry.key.as_str());
-                } else {
-                    return Err(format!("already sets `{}` in `{}`", entry.key, kind.key()));
-                }
+            // The user's own entry under a key we want, that is not what
+            // is wanted: a second entry of the key would be a duplicate.
+            if theirs.contains(entry.key.as_str()) {
+                seen.insert(entry.key.as_str());
+            } else if wanted.contains_key(&entry.key) {
+                return Err(format!("already sets `{}` in `{}`", entry.key, kind.key()));
             }
             last_kept = entry.line;
             continue;
         }
-        let want = wanted.get(&entry.key);
+        let want = wanted
+            .get(&entry.key)
+            .filter(|_| !theirs.contains(entry.key.as_str()));
         // A second entry of one key is a duplicate key pnpm refuses.
         let duplicate = !seen.insert(entry.key.as_str());
         if duplicate || want.is_none() {
@@ -2317,6 +2361,12 @@ mod tests {
                 "leaf",
                 BuildDecision::Undecided,
             ),
+            // A quoted `*` is a package pattern, no alias.
+            (
+                "allowBuilds:\n  '*-prebuilt': false\n  leaf: true\n",
+                "leaf",
+                BuildDecision::Approved,
+            ),
             // Two entries that agree.
             (
                 "allowBuilds:\n  leaf: true\n  'leaf@1.0.0': true\n",
@@ -2531,6 +2581,25 @@ mod tests {
             assert_eq!(unwound(&routed, &[]), rewritten(&map));
             assert!(!holds_ours(&map, &owned(Some(&map))));
         }
+        // A line of ours beside the user's under one key, in either order,
+        // goes: the user's is the approval.
+        let ours = build_line("leaf", LEAF);
+        for pair in [format!("{ours}\n{theirs}"), format!("{theirs}\n{ours}")] {
+            let text = format!("allowBuilds:\n  leaf: true\n{pair}\n{maps}");
+            assert_eq!(
+                edited(&text, &wanted_approved(&[("leaf", LEAF)])),
+                format!("allowBuilds:\n  leaf: true\n{theirs}\n{maps}"),
+                "{pair:?}"
+            );
+        }
+        // A line of ours whose value the user respelled is theirs as it
+        // is: nothing rewrites it, so its comment stays.
+        let respelled = ours.replace("true #", "True #");
+        let text = format!("allowBuilds:\n  leaf: true\n{respelled}\n{maps}");
+        assert_eq!(
+            planned(Some(&text), &wanted_approved(&[("leaf", LEAF)])),
+            Plan::InSync
+        );
         // A denial under the id, and a line of ours the user turned into
         // one, are the user's too: an approval beside it is refused.
         for denied in [

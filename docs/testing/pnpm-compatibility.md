@@ -207,8 +207,11 @@ install from an empty store each time:
 `pnpm.onlyBuiltDependencies` in package.json, decide nothing on any of the
 four (11.29.0 and 12.25.1 measured): the install fails as with no entry. A
 key under the id whose registry the file no longer declares, in a project that
-is not routed, changes nothing on pnpm 12.25.1, and a comment after an entry
-is read as YAML reads it.
+is not routed, changes nothing on pnpm 12.25.1. A comment after an entry is
+read as YAML reads it, and pnpm 12.25.1 keeps it when it rewrites the file:
+after `pnpm add` of a package with an unapproved script and
+`pnpm approve-builds --all`, which adds the package's entry and sorts the map,
+the line the scan added still ends in its comment.
 
 So an approval is repeated under the id only where the pins package.json
 commits prove pnpm 12 or newer, nothing is added where they prove pnpm 11,

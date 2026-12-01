@@ -57,6 +57,9 @@ pub enum RegistryEntryKind {
     Registry,
     /// An `overrides` entry of pnpm-workspace.yaml routing a release.
     Override,
+    /// An `allowBuilds` entry of pnpm-workspace.yaml: the user's build
+    /// approval, repeated by hosted mode under the id of a routed release.
+    AllowBuild,
     /// A pnpm lock's record of such an override (its `overrides:` section).
     LockOverride,
     /// A lock key (and the references to it) spelled through the registry.
@@ -69,6 +72,7 @@ impl RegistryEntryKind {
         match self {
             RegistryEntryKind::Registry => "registry",
             RegistryEntryKind::Override => "override",
+            RegistryEntryKind::AllowBuild => "allowBuild",
             RegistryEntryKind::LockOverride => "lockOverride",
             RegistryEntryKind::LockKey => "lockKey",
         }
@@ -81,12 +85,12 @@ pub struct RegistryEntry {
     /// Root-relative file the entry was in.
     pub file: String,
     pub kind: RegistryEntryKind,
-    /// The registry's name, or the release (`name@version`) of an override
-    /// or a lock key.
+    /// The registry's name, the release (`name@version`) of an override or
+    /// a lock key, or the id an approval is keyed by.
     pub key: String,
     /// What the entry held: the registry's address, the override's value,
-    /// the lock key as it was spelled. An address carries its grant's
-    /// token, so a report shows [`Self::shown_value`].
+    /// the approval's, the lock key as it was spelled. An address carries
+    /// its grant's token, so a report shows [`Self::shown_value`].
     pub value: String,
 }
 
@@ -97,8 +101,23 @@ impl RegistryEntry {
         match self.kind {
             RegistryEntryKind::Registry => None,
             RegistryEntryKind::Override
+            | RegistryEntryKind::AllowBuild
             | RegistryEntryKind::LockOverride
             | RegistryEntryKind::LockKey => Some(&self.value),
+        }
+    }
+
+    /// Why a run took the entry out, as the end of a sentence about it. An
+    /// approval goes with its release's route, and also while the release
+    /// stays routed: when the user's own approval is gone, or the
+    /// project's pnpm matches approvals by name.
+    pub fn why_removed(&self) -> &'static str {
+        match self.kind {
+            RegistryEntryKind::AllowBuild => "the registry route no longer needs it",
+            RegistryEntryKind::Registry
+            | RegistryEntryKind::Override
+            | RegistryEntryKind::LockOverride
+            | RegistryEntryKind::LockKey => "no lockfile uses it any more",
         }
     }
 
@@ -113,6 +132,7 @@ impl RegistryEntry {
             RegistryEntryKind::Override | RegistryEntryKind::LockOverride => {
                 format!("overrides entry `{key}` of {file}")
             }
+            RegistryEntryKind::AllowBuild => format!("allowBuilds entry `{key}` of {file}"),
             RegistryEntryKind::LockKey => format!("lock key `{value}` of {file}"),
         }
     }
@@ -122,9 +142,6 @@ impl RegistryEntry {
 /// order: what a run reports as cleaned up. An entry that was added, or
 /// rewritten in place (a registry's address under a new grant, an override
 /// repointed at the registry of the patch that replaces another), is none.
-/// Neither is a build approval the route repeated: it goes with its
-/// release's override, or because the user's own approval is gone, and is
-/// reported as the file edit it is.
 pub fn pnpm_registry_entries_removed(
     edits: &[crate::patch::redirect::FileEdit],
 ) -> Vec<RegistryEntry> {
@@ -152,6 +169,9 @@ pub fn pnpm_registry_entries_removed(
             }
             (REDIRECT_PNPM_WORKSPACE_OVERRIDE_EDIT_KIND, "removed") => {
                 out.push(entry(RegistryEntryKind::Override, original));
+            }
+            (REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND, "removed") => {
+                out.push(entry(RegistryEntryKind::AllowBuild, original));
             }
             (REDIRECT_PNPM_LOCK_OVERRIDE_EDIT_KIND, "removed") => {
                 out.push(entry(RegistryEntryKind::LockOverride, original));
