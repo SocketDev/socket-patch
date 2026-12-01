@@ -2939,6 +2939,24 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
                     run_warnings.extend(codes.iter().map(|c| (c.to_string(), detail.clone())));
                 }
             }
+            // A restored package's sidecar advisory (a PyPI `RECORD` whose
+            // rows could not be put back) is `sidecars[]` under `--json`; a
+            // person reads it here, each distinct one once, as after an
+            // apply. An error-severity record is its package's failure and
+            // is printed with it.
+            let mut sidecar_notes = HashSet::new();
+            for advisory in results
+                .iter()
+                .filter_map(|r| r.sidecar.as_ref())
+                .filter_map(|record| record.advisory.as_ref())
+            {
+                use socket_patch_core::patch::sidecars::SidecarSeverity;
+                if advisory.severity == SidecarSeverity::Warning
+                    && sidecar_notes.insert(advisory.message.as_str())
+                {
+                    human_warnings.push(("sidecar_advisory".into(), advisory.message.clone()));
+                }
+            }
 
             // ── status / exit ────────────────────────────────────────────
             // Not-installed entries never flip the exit code (see
