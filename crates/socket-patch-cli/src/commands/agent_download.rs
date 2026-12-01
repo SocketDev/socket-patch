@@ -1193,6 +1193,30 @@ pub(crate) async fn vendored_download_refusals(
     ledger: LedgerLoad<'_>,
     prior: Option<&crate::ecosystem_dispatch::NpmCrawlSnapshot>,
 ) -> VendorRefusals {
+    vendored_download_refusals_and_deferred(params, selected, ledger, prior)
+        .await
+        .0
+}
+
+/// The gem takeover refusals [`vendored_download_refusals`] leaves to the
+/// patch view, keyed by the selected purl: the refusal, and the hosted
+/// pin that already holds the selected patch.
+pub(crate) type ViewJudgedRefusals = HashMap<
+    String,
+    (
+        VendorRefusal,
+        socket_patch_core::patch::redirect::upstream::HostedPin,
+    ),
+>;
+
+/// [`vendored_download_refusals`], with the refusals it left to the patch
+/// view: `get <uuid>` holds that view already and settles them itself.
+pub(crate) async fn vendored_download_refusals_and_deferred(
+    params: &DownloadParams,
+    selected: &[PatchSearchResult],
+    ledger: LedgerLoad<'_>,
+    prior: Option<&crate::ecosystem_dispatch::NpmCrawlSnapshot>,
+) -> (VendorRefusals, ViewJudgedRefusals) {
     let cwd = params.cwd.as_path();
     let origins = crate::commands::hosted_unwind::patch_server_origins_of(
         params.patch_server_url.as_deref(),
@@ -1251,19 +1275,27 @@ pub(crate) async fn vendored_download_refusals(
         })
         .map(|(purl, _)| purl.clone())
         .collect();
-    let judged_by_view = match pinned_at_selection.is_empty() {
+    let installed_at_selection = match pinned_at_selection.is_empty() {
         true => std::collections::HashSet::new(),
         false => installed(pinned_at_selection).await,
     };
+    let mut judged_by_view = ViewJudgedRefusals::new();
     for (purl, (code, detail)) in gem {
-        if judged_by_view.contains(&purl) {
-            continue;
+        let refusal = VendorRefusal { code, detail };
+        let pin = installed_at_selection
+            .contains(&purl)
+            .then(|| pins.iter().find(|pin| PurlKey::same(&pin.purl, &purl)))
+            .flatten();
+        match pin {
+            Some(pin) => {
+                judged_by_view.insert(purl, (refusal, pin.clone()));
+            }
+            None => {
+                refusals.entry(purl).or_insert(refusal);
+            }
         }
-        refusals
-            .entry(purl)
-            .or_insert(VendorRefusal { code, detail });
     }
-    refusals
+    (refusals, judged_by_view)
 }
 
 /// The project's hosted pins: the purls whose vendored run is a hosted →

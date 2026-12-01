@@ -6419,9 +6419,28 @@ async fn vendored_scan_still_refuses_a_grouped_gem_that_is_not_patched() {
         );
         assert_ne!(code, 0, "{case}: {env}");
         assert_eq!(read_pair(&proj), pair_before, "{case}");
+        let scan_views = view_requests(&server).await - views_before;
+        // `get <uuid>` raises the refusal before its engine, in the one
+        // shape it has for a refused patch, whether or not a copy is
+        // installed.
+        if case.starts_with("hosted pin") && case != "hosted pin of an earlier patch" {
+            let (code, stdout, stderr) = unwind_run(
+                &proj,
+                &uri,
+                &["get", UUID, "--mode", "vendored", "--yes", "--json"],
+            );
+            let env = common::parse_json_envelope(&stdout);
+            assert_eq!(code, 1, "{case}: get: {env}\nstderr:\n{stderr}");
+            assert_eq!(env["status"], "error", "{case}: get: {env}");
+            assert_eq!(
+                env["error"]["code"], DECLARATION_NOT_EDITABLE,
+                "{case}: get: {env}"
+            );
+            assert_eq!(read_pair(&proj), pair_before, "{case}: get");
+        }
         if case == "hosted pin, gem not installed" {
             // Nothing to judge by the patch view: refused before any fetch.
-            assert_eq!(view_requests(&server).await, views_before, "{case}");
+            assert_eq!(scan_views, 0, "{case}");
         } else {
             assert_eq!(installed_lib(&gem_dir), left, "{case}");
         }

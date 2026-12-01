@@ -5124,8 +5124,10 @@ hosted pin or the agent-mode patch stays exactly as it was. The gem is refused a
 exits 1, when it holds no patch, when it holds a different one from the patch the scan selects
 (after the patch service published a newer one, say), or when an installed copy doesn't hold the
 patch yet (a hosted pin whose gem was not reinstalled). Patch the gem again in the mode it is in,
-as the refusal says, and the next vendored scan skips it. A `--dry-run` doesn't read the installed
-copies: it still lists a gem declared inside a block as `would-refuse`.
+as the refusal says, and the next vendored scan skips it. The gem must be installed for the skip:
+on a checkout with no copy of it (before `bundle install`), the scan refuses it as before. A
+`--dry-run` doesn't read the installed copies: it still lists a hosted gem declared inside a block
+as `would-refuse`.
 
 ## Ruby gems: native extensions
 

@@ -276,7 +276,7 @@ async fn gem_patch_held_in(
 /// selected patch in hosted or agent mode, is the skip
 /// [`vendor::gem::GEM_PATCHED_IN_OTHER_MODE`] (#2269, #2395); every other
 /// refusal is itself.
-async fn settle_gem_refusal(
+pub(crate) async fn settle_gem_refusal(
     common: &GlobalArgs,
     candidate: &str,
     record: &PatchRecord,
