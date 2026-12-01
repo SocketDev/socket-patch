@@ -690,6 +690,17 @@ pub(crate) fn routes(text: &str, owned: &Owned) -> Vec<(HostedOverride, String)>
         .collect()
 }
 
+/// Whether `text` (a pnpm-workspace.yaml) sets its registry map or its
+/// override map in a shape this reader cannot follow ([`locate`]): what
+/// the file routes then cannot be told, and [`routes`] and [`declared`]
+/// read such a map as empty.
+pub(crate) fn routes_unreadable(text: &str) -> bool {
+    let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    [MapKind::Registry, MapKind::Override]
+        .into_iter()
+        .any(|kind| matches!(locate(&lines, kind.key()), Located::Unsupported(_)))
+}
+
 /// Whether the file holds an entry of ours in any of the maps.
 pub(crate) fn holds_ours(text: &str, owned: &Owned) -> bool {
     MapKind::ALL.into_iter().any(|kind| {
