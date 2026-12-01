@@ -1064,6 +1064,13 @@ keeps it in line with the files it patches, and `rollback` / `remove` put it bac
   without them; that includes the `RECORD` of a patch that replaces `RECORD` itself, for which
   nothing in the `.dist-info` is removed or rewritten. A killed run that no run of the package
   follows leaves its leftovers.
+  The price of removing them at once: two projects that share an interpreter each hold their
+  own lock, so a run in one can sweep the `RECORD` stage a run in the other has just written
+  for the same distribution and not yet renamed. That run's files are patched (or restored) all
+  the same; its `RECORD` rows stay as they were, it reports `pypi_record_stale` with the reason
+  (`RECORD was not rewritten: it could not be written (…)`, or `could not be put back` from a
+  rollback), and the rows are then brought in line as after an interrupted run (above): by the
+  next `rollback`, and by the next `apply` as far as the stored blobs allow.
 - **Reporting** (`sidecars[]`, joined to the package's event by `purl`, `ecosystem: "pypi"`):
   - `files: [{path: "<name>-<version>.dist-info/RECORD", action: "rewritten"}]` (the path is
     relative to site-packages) when rows were rewritten, appended or removed, as cargo's
