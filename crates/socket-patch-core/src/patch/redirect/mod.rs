@@ -199,61 +199,51 @@ pub struct RegistryOverrideIdentifiers {
     /// `gradle/verification-metadata.xml`.
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     pub maven_module_sha256: Option<String>,
-    /// sha256 hex of the patched ruby-platform gem (`<name>-<version>.gem`),
-    /// the value Bundler records in the lock's `CHECKSUMS`.
+    /// sha256 hex of the patched gem this patch's registry serves for it
+    /// (`<name>-<version>.gem`, or `<name>-<version>-<platform>.gem` for the
+    /// patch of a platform gem): the value Bundler records in the lock's
+    /// `CHECKSUMS`.
     pub gem_checksum_sha256: Option<String>,
-    /// The patch's built prebuilds: one entry per platform the patch
-    /// registry also serves a patched `<name>-<version>-<platform>.gem`
-    /// for. Empty (or absent) when it serves the ruby gem alone. The gem
-    /// rewriter moves a lock's platform entries only when every one of
-    /// them is listed here.
-    #[serde(default, deserialize_with = "lenient_gem_platforms")]
-    #[cfg_attr(test, serde(skip_serializing_if = "Vec::is_empty"))]
-    pub gem_platforms: Vec<GemPlatformChecksum>,
+    /// The gem platform this patch is a patch of, as its package URL names
+    /// it (`?platform=x86_64-linux-gnu`): `None` for the ruby-platform
+    /// gem. Each platform gem of a fix has a patch of its own, and a lock
+    /// entry `name (version-<platform>)` is only ever pinned to the patch
+    /// of that platform.
+    ///
+    /// Not a field of the patch API's override: the hosted engine sets it
+    /// from the granted package URL ([`crate::hosted::engine::build_candidates`]),
+    /// whatever a response carries here.
+    #[serde(default)]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub gem_platform: Option<String>,
+    /// The uuid of the patch this one was built from (`rebuiltFromUuid` of
+    /// the package reference): the ruby-platform gem's patch, for the patch
+    /// of a platform gem. `None` for a patch that is itself a source. The
+    /// patches of one fix are one family ([`gem_family`]), and any member's
+    /// registry lists and serves every member.
+    ///
+    /// Set by the hosted engine like [`Self::gem_platform`].
+    #[serde(default)]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub gem_rebuilt_from_uuid: Option<String>,
 }
 
-/// `gemPlatforms` as the patch API may send it, read so that the field can
-/// never fail the response it rides in: one reference response answers for
-/// every package of a batch, and a strict reading of this optional list
-/// would cost all of them their grant. `null`, or anything that is no list,
-/// is no prebuild. An entry without a `platform` or a `gemChecksumSha256`
-/// string (missing, `null`, empty, another type) is dropped: that platform
-/// has no prebuild, so a lock that names it keeps the skip. What an entry
-/// that IS two strings holds is checked later, per grant ([`grant::check`]).
-fn lenient_gem_platforms<'de, D>(deserializer: D) -> Result<Vec<GemPlatformChecksum>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Value::deserialize(deserializer)?;
-    let text = |entry: &Value, key: &str| {
-        let text = entry.get(key)?.as_str()?;
-        (!text.is_empty()).then(|| text.to_string())
-    };
-    Ok(value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            Some(GemPlatformChecksum {
-                platform: text(entry, "platform")?,
-                gem_checksum_sha256: text(entry, "gemChecksumSha256")?,
-            })
-        })
-        .collect())
+/// The family of the gem patch `dep`: the uuid of the patch it was built
+/// from, or its own when it is a source. Patches with one family are the
+/// builds of one fix, and the registry of any of them serves them all.
+pub fn gem_family(dep: &DepOverride) -> &str {
+    dep.registry_override
+        .as_ref()
+        .and_then(|ov| ov.identifiers.gem_rebuilt_from_uuid.as_deref())
+        .unwrap_or(&dep.patch_uuid)
 }
 
-/// One prebuild of a gem patch: a patched platform gem that is a drop-in
-/// for the upstream one (same file name, same gemspec metadata, no
-/// `extensions`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-#[serde(rename_all = "camelCase")]
-pub struct GemPlatformChecksum {
-    /// `Gem::Platform#to_s` as the gem's file name and `Gemfile.lock` spell
-    /// it (`x86_64-linux-gnu`, `arm64-darwin`, `java`). Never `ruby`.
-    pub platform: String,
-    /// sha256 hex of that platform's `.gem`.
-    pub gem_checksum_sha256: String,
+/// The gem platform the patch `dep` is a patch of: `None` for the
+/// ruby-platform gem ([`RegistryOverrideIdentifiers::gem_platform`]).
+pub fn gem_platform(dep: &DepOverride) -> Option<&str> {
+    dep.registry_override
+        .as_ref()
+        .and_then(|ov| ov.identifiers.gem_platform.as_deref())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -410,6 +400,46 @@ pub struct RewriteResult {
         serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
     )]
     pub refused_yarn_classic_uuids: std::collections::BTreeSet<String>,
+    /// Patch uuids of every gem the Bundler lock names as platform builds:
+    /// each platform gem of a fix has a patch of its own, the lock holds
+    /// the registry of one of them (the fix's source patch) and pins each
+    /// build to its own patch by sha256. So the gem rewriter alone decides
+    /// them: the registry URL in a file proves nothing about one build's
+    /// patch.
+    // Unserialized when empty, like the yarn berry sets above.
+    #[cfg_attr(
+        test,
+        serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
+    )]
+    pub gem_family_uuids: std::collections::BTreeSet<String>,
+    /// The [`Self::gem_family_uuids`] whose build the lock pins to them,
+    /// written by this run or already in place: one per locked build.
+    #[cfg_attr(
+        test,
+        serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
+    )]
+    pub confirmed_gem_uuids: std::collections::BTreeSet<String>,
+    /// For each of [`Self::confirmed_gem_uuids`]: the uuid of the patch
+    /// whose registry the lock names as the gem's one source (the registry
+    /// of any patch of a fix serves every build of it). That is the fix's
+    /// source patch, or the patch of one locked build where the source is
+    /// not available. Lockfile discovery reads that one uuid for the gem.
+    #[cfg_attr(
+        test,
+        serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")
+    )]
+    pub gem_anchor_uuids: std::collections::BTreeMap<String, String>,
+    /// Gem patch uuids the lock has no build for: a patch of a platform it
+    /// does not name, the ruby gem's patch beside a lock of platform
+    /// builds only (its registry may still be the gem's source), a patch
+    /// of a platform gem beside a lock of the ruby gem only. Nothing in
+    /// the project is theirs to pin, so they are neither confirmed nor
+    /// reported as left unpinned.
+    #[cfg_attr(
+        test,
+        serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
+    )]
+    pub gem_idle_uuids: std::collections::BTreeSet<String>,
     pub python_lock_uuids: std::collections::BTreeSet<String>,
     pub confirmed_python_lock_uuids: std::collections::BTreeSet<String>,
     pub refused_python_lock_uuids: std::collections::BTreeSet<String>,
@@ -991,6 +1021,10 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
         confirmed_sbt_uuids,
         refused_sbt_uuids,
         confirmed_bazel_maven_uuids,
+        gem_family_uuids,
+        confirmed_gem_uuids,
+        gem_anchor_uuids,
+        gem_idle_uuids,
     } = delta;
     result.files.extend(files);
     result.binary_files.extend(binary_files);
@@ -1053,6 +1087,10 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
     result
         .confirmed_bazel_maven_uuids
         .extend(confirmed_bazel_maven_uuids);
+    result.gem_family_uuids.extend(gem_family_uuids);
+    result.confirmed_gem_uuids.extend(confirmed_gem_uuids);
+    result.gem_anchor_uuids.extend(gem_anchor_uuids);
+    result.gem_idle_uuids.extend(gem_idle_uuids);
 }
 
 /// [`rewrite_groups_serial`], with the groups run concurrently under
@@ -8146,15 +8184,23 @@ pub fn grant_token_path_segment(url: &str, patch_uuid: &str) -> Option<String> {
 /// level, so the idempotency guard never silently degrades into the
 /// nesting-corruption failure mode when a caller forgets the token.
 pub(crate) fn gem_index_url_pattern(dep: &DepOverride, index_url: &str) -> String {
+    gem_index_url_pattern_of(dep, index_url, true)
+}
+
+/// [`gem_index_url_pattern`], with the patch uuid a wildcard only when
+/// `any_patch`: without it the pattern is the registry of this one patch,
+/// under any grant token.
+fn gem_index_url_pattern_of(dep: &DepOverride, index_url: &str, any_patch: bool) -> String {
     let mut url_pat = regex::escape(index_url);
     let derived_token = grant_token_path_segment(index_url, &dep.patch_uuid);
     let rotating = [
         Some(dep.token.as_str()),
         derived_token.as_deref(),
-        Some(dep.patch_uuid.as_str()),
+        any_patch.then_some(dep.patch_uuid.as_str()),
     ];
     for rotating in rotating.into_iter().flatten() {
-        if !rotating.is_empty() {
+        // The uuid itself is no token, whatever the caller put in `token`.
+        if !rotating.is_empty() && (any_patch || rotating != dep.patch_uuid) {
             url_pat = url_pat.replace(&regex::escape(&format!("/{rotating}/")), "/[^/\"]+/");
         }
     }
@@ -8924,6 +8970,455 @@ pub(crate) fn gem_pair(files: &BTreeMap<String, String>) -> (&'static str, &'sta
     }
 }
 
+/// Engine-supplied input: what the patch registry of each gem fix lists,
+/// as the JSON of a map from a compact-index document's URL
+/// (`<index>/info/<gem>`, see [`gem_index_info_url`]) to
+/// `{"body": "<the document>"}`, or `{"error": "<why it could not be
+/// read>"}`. A gem locked as platform builds is pinned only to what that
+/// document lists ([`gem_family_pins`]). Absent where no engine read the
+/// registry (the rewriter on its own): nothing is checked against it then.
+pub const GEM_INDEX_KEY: &str = "<socket-patch:gem-index>";
+
+/// The compact-index document a patch registry at `index_url` lists the
+/// builds of `name` in: one `<version>[-<platform>] <deps>|checksum:<sha256>`
+/// line per gem it serves.
+pub fn gem_index_info_url(index_url: &str, name: &str) -> String {
+    format!("{}/info/{name}", index_url.trim_end_matches('/'))
+}
+
+/// The documents of [`GEM_INDEX_KEY`], by URL: `Ok` the text, `Err` why it
+/// could not be read. `None` when the key is absent: the caller read no
+/// registry at all (the rewrite by itself), and nothing is checked against
+/// one. A caller that reads them hands the key in every time, and a gem
+/// whose registry it holds no document for is then never pinned.
+fn gem_index_documents(
+    files: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, Result<String, String>>> {
+    let text = files.get(GEM_INDEX_KEY)?;
+    let Some(Value::Object(documents)) = serde_json::from_str::<Value>(text).ok() else {
+        return Some(BTreeMap::new());
+    };
+    let documents = documents
+        .into_iter()
+        .map(|(url, document)| {
+            let read = match document.get("body").and_then(Value::as_str) {
+                Some(body) => Ok(body.to_string()),
+                None => Err(document
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("it was not read")
+                    .to_string()),
+            };
+            (url, read)
+        })
+        .collect();
+    Some(documents)
+}
+
+/// The sha256 of the `.gem` the patch `dep` serves: its registry override's
+/// checksum, else its artifact's.
+pub fn gem_patch_sha256(dep: &DepOverride) -> Option<String> {
+    registry_override_of_kind(dep, "rubygems-compact-index")
+        .and_then(|ov| ov.identifiers.gem_checksum_sha256.clone())
+        .or_else(|| dep.integrity.sha256.clone())
+}
+
+/// Warning code of a gem locked as platform builds that takes the registry
+/// of one locked build's patch as its source, because the patch its builds
+/// were built from is not available to the run. The gem is moved all the
+/// same; the warning says which registry it is on and what follows.
+pub const GEM_MEMBER_REGISTRY: &str = "redirect_gem_member_registry";
+
+/// The patch whose registry a gem locked as platform builds takes as its
+/// one source. The registry of any patch of a fix lists and serves every
+/// gem of the fix, so any of them works; the choice only decides which URL
+/// the manifest and the lock carry. In order:
+///
+/// 1. the patch whose registry `lock` already takes the gem from, when it
+///    is the fix's source patch or the patch of a build the lock still
+///    names: a pair that works is not rewritten for another URL of the
+///    same fix (so a gem that was moved while the source patch was not
+///    available stays where it is when that patch turns up later);
+/// 2. the fix's source patch (`source`), where the run has it: its
+///    registry is the same whichever platforms the lock names;
+/// 3. the patch of the first build the lock names (`of_builds`: the
+///    lock's order, platforms sorted as Bundler sorts them).
+fn gem_anchor<'a>(
+    lock: &crate::formats::gem::GemfileLock<'_>,
+    source: Option<&'a DepOverride>,
+    of_builds: &[&'a DepOverride],
+) -> &'a DepOverride {
+    let eligible = || source.into_iter().chain(of_builds.iter().copied());
+    let (name, version) = (of_builds[0].name.as_str(), of_builds[0].version.as_str());
+    // The remotes of the `GEM` sections that list the gem at this version.
+    let remotes: Vec<&str> = lock
+        .gem_sections()
+        .filter(|section| {
+            let mut specs = section.specs.iter().filter_map(|line| line.parsed);
+            specs.any(|spec| spec.name == name && spec.version == version)
+        })
+        .flat_map(|section| section.remote_bases())
+        .collect();
+    let in_use = eligible().find(|dep| {
+        let Some(ov) = registry_override_of_kind(dep, "rubygems-compact-index") else {
+            return false;
+        };
+        remotes
+            .iter()
+            .any(|remote| is_own_gem_registry(dep, &ov.index_url, remote))
+    });
+    in_use.or(source).unwrap_or(of_builds[0])
+}
+
+/// Whether `remote` (a lock's `GEM` remote) is the registry of the patch
+/// `dep` itself, under any grant token: see [`gem_registry_matcher`].
+fn is_own_gem_registry(dep: &DepOverride, index_url: &str, remote: &str) -> bool {
+    gem_registry_matcher(dep, index_url, false)
+        .is_some_and(|registry| registry.is_match(&closed_url(remote)))
+}
+
+/// `url` with one trailing slash: the form in which the rotating segments
+/// of a registry URL (`/<token>/`, `/<uuid>/`) are whole path segments also
+/// where one of them ends the URL.
+fn closed_url(url: &str) -> String {
+    format!("{}/", url.trim_end_matches('/'))
+}
+
+/// A matcher of the registry URL of the patch `dep` (`index_url`), for a
+/// URL in the form of [`closed_url`]: the same recognition the manifest
+/// wiring uses ([`gem_index_url_pattern`]), which asks nothing of the
+/// URL's shape (a registry behind a patch mirror is recognised like any
+/// other). The grant token is a wildcard, since it rotates between runs.
+/// With `any_patch` the patch uuid is one too (the registry of any patch of
+/// the gem at that address); without it the matcher tells the registries
+/// of one fix's patches apart.
+fn gem_registry_matcher(
+    dep: &DepOverride,
+    index_url: &str,
+    any_patch: bool,
+) -> Option<regex::Regex> {
+    let index_url = closed_url(index_url);
+    let pattern = gem_index_url_pattern_of(dep, &index_url, any_patch);
+    regex::Regex::new(&format!("^{pattern}$")).ok()
+}
+
+/// How a gem locked as platform builds is pinned ([`gem_family_pins`]).
+struct GemFamilyPins<'a> {
+    /// The patch whose registry becomes the gem's one source
+    /// ([`gem_anchor`]): the fix's source patch where the run has it. Its
+    /// registry stays the same whichever platforms the lock names, so the
+    /// manifest's `source:` URL does not change when one is added.
+    anchor: &'a DepOverride,
+    /// The platform of the anchor and the fix's uuid, when the anchor is
+    /// the patch of a locked build because the fix's source patch is not
+    /// available to the run: said once, as
+    /// [`GEM_MEMBER_REGISTRY`].
+    member_anchor: Option<(&'a str, &'a str)>,
+    /// `(token, sha256)` per build the lock names, each from the patch of
+    /// that build.
+    checksums: Vec<(String, String)>,
+    /// The uuid of the patch of each of those builds, in the same order.
+    members: Vec<&'a str>,
+}
+
+/// The pins of a gem the lock names as platform builds (`builds`), from the
+/// patches handed in for that gem version (`group`): one patch per locked
+/// build, all of one fix ([`gem_family`]), and the patch whose registry
+/// the gem takes as its source ([`gem_anchor`]). `Err` is the `redirect_gem_platform_unsupported` warning of a gem
+/// that cannot be moved (`redirect_gem_missing_sha256` for a patch that
+/// states no sha256 for its gem), with nothing planned for it:
+///
+/// * a locked build has no patch here (none is published for it yet, or
+///   this run could not use it), or its patch states no sha256;
+/// * no one fix has a patch for every locked build. Among several that do,
+///   the fix of the ruby-platform gem's patch is taken (the one the
+///   selection rules rank first), else the first handed in;
+/// * the fix's registry, where the engine read it
+///   (`index_documents`, see [`GEM_INDEX_KEY`]), does not list a locked
+///   build with the sha256 its patch states, or could not be read;
+/// * `merged`: a bundler before 2.2 wrote the lock.
+fn gem_family_pins<'a>(
+    group: &[&'a DepOverride],
+    lock: &crate::formats::gem::GemfileLock<'_>,
+    builds: &crate::formats::gem::LockedBuilds<'_>,
+    merged: bool,
+    lock_name: &str,
+    index_documents: Option<&BTreeMap<String, Result<String, String>>>,
+) -> Result<GemFamilyPins<'a>, RewriteWarning> {
+    let (name, version) = (group[0].name.as_str(), group[0].version.as_str());
+    // Every build the lock names, the ruby-platform one first.
+    let ids = builds.ids(name, version);
+    let entry = |id: &crate::patch::gem_source::GemId| format!("`{} ({})`", id.name, id.token());
+    let entries = |ids: &[&crate::patch::gem_source::GemId]| {
+        ids.iter()
+            .map(|id| entry(id))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let skipped = |why: String| RewriteWarning {
+        code: "redirect_gem_platform_unsupported".into(),
+        detail: format!(
+            "{lock_name} locks platform-specific builds of {name} {version} ({}), and {why}; \
+             redirect skipped",
+            entries(
+                &ids.iter()
+                    .filter(|id| id.platform.is_some())
+                    .collect::<Vec<_>>()
+            ),
+        ),
+    };
+    // Bundler < 2.2 lists every source in one GEM section, where only a
+    // ruby-platform entry has been proven to converge.
+    if merged {
+        return Err(skipped(
+            "its bundler (< 2.2) lists every gem source in one GEM section, where socket-patch \
+             redirects only a ruby platform gem"
+                .to_string(),
+        ));
+    }
+    // The patches of each locked build, in the order handed in.
+    let of = |id: &crate::patch::gem_source::GemId| -> Vec<&'a DepOverride> {
+        group
+            .iter()
+            .copied()
+            .filter(|dep| gem_platform(dep) == id.platform.as_deref())
+            .collect()
+    };
+    let patched: Vec<Vec<&'a DepOverride>> = ids.iter().map(of).collect();
+    let missing: Vec<&crate::patch::gem_source::GemId> = ids
+        .iter()
+        .zip(&patched)
+        .filter(|(_, patches)| patches.is_empty())
+        .map(|(id, _)| id)
+        .collect();
+    if !missing.is_empty() {
+        let have: Vec<&crate::patch::gem_source::GemId> = ids
+            .iter()
+            .zip(&patched)
+            .filter(|(_, patches)| !patches.is_empty())
+            .map(|(id, _)| id)
+            .collect();
+        let has_ruby_patch = group.iter().any(|dep| gem_platform(dep).is_none());
+        let available = match (have.is_empty(), has_ruby_patch) {
+            (false, _) => format!("one is available for {}", entries(&have)),
+            (true, true) => "one is available for the ruby platform gem only".to_string(),
+            (true, false) => "none is available for a build this lock names".to_string(),
+        };
+        return Err(skipped(format!(
+            "no patch is available for {} ({available}); every locked build needs a patch of \
+             the same fix, or a machine of that platform could not install the gem",
+            entries(&missing),
+        )));
+    }
+    // The fixes that have a patch for every locked build.
+    let mut families: Vec<&str> = Vec::new();
+    for dep in group {
+        let family = gem_family(dep);
+        let complete = patched
+            .iter()
+            .all(|patches| patches.iter().any(|dep| gem_family(dep) == family));
+        if complete && !families.contains(&family) {
+            families.push(family);
+        }
+    }
+    let preferred = group
+        .iter()
+        .find(|dep| gem_platform(dep).is_none())
+        .map(|dep| gem_family(dep))
+        .filter(|family| families.contains(family));
+    let Some(family) = preferred.or(families.first().copied()) else {
+        // Which builds each fix patches, in the order the fixes come.
+        let mut by_fix: Vec<(&str, Vec<&crate::patch::gem_source::GemId>)> = Vec::new();
+        for (id, patches) in ids.iter().zip(&patched) {
+            for dep in patches {
+                let family = gem_family(dep);
+                match by_fix.iter_mut().find(|(fix, _)| *fix == family) {
+                    Some((_, ids)) => ids.push(id),
+                    None => by_fix.push((family, vec![id])),
+                }
+            }
+        }
+        let fixes: Vec<String> = by_fix
+            .iter()
+            .map(|(fix, ids)| format!("{} by fix {fix}", entries(ids)))
+            .collect();
+        return Err(skipped(format!(
+            "its builds are patched by different fixes ({}); one fix must have a patch for \
+             every locked build, since the gem takes one patch registry as its source",
+            fixes.join("; "),
+        )));
+    };
+    let mut checksums: Vec<(String, String)> = Vec::with_capacity(ids.len());
+    let mut members: Vec<&'a str> = Vec::with_capacity(ids.len());
+    // The patch of each locked build, in the lock's order.
+    let mut of_builds: Vec<&'a DepOverride> = Vec::with_capacity(ids.len());
+    for (id, patches) in ids.iter().zip(&patched) {
+        let Some(member) = patches
+            .iter()
+            .copied()
+            .find(|dep| gem_family(dep) == family)
+        else {
+            unreachable!("a chosen fix has a patch for every locked build")
+        };
+        let Some(sha256) = gem_patch_sha256(member) else {
+            return Err(RewriteWarning {
+                code: "redirect_gem_missing_sha256".into(),
+                detail: match &id.platform {
+                    None => format!("{name} has no sha256 checksum"),
+                    Some(platform) => {
+                        format!("{name} has no sha256 checksum for its {platform} gem")
+                    }
+                },
+            });
+        };
+        checksums.push((id.token(), sha256));
+        members.push(member.patch_uuid.as_str());
+        of_builds.push(member);
+    }
+    let source = group.iter().copied().find(|dep| dep.patch_uuid == family);
+    let anchor = gem_anchor(lock, source, &of_builds);
+    let member_anchor = match (source, gem_platform(anchor)) {
+        (None, Some(platform)) => Some((platform, family)),
+        _ => None,
+    };
+    // What the registry lists, where the engine read it: the lock is about
+    // to pin each build to a sha256, and a build the registry does not
+    // serve with exactly that one fails `bundle install` on its platform.
+    // `None`: the caller reads no registry. A caller that does must hold
+    // the document of this very registry: one it did not read is no
+    // evidence, and the gem is left where it is.
+    // (An anchor with no registry to name is reported where it is wired.)
+    let registry = registry_override_of_kind(anchor, "rubygems-compact-index");
+    let listed = match (index_documents, registry) {
+        (Some(documents), Some(ov)) => {
+            match documents.get(&gem_index_info_url(&ov.index_url, name)) {
+                Some(read) => Some(read),
+                None => {
+                    return Err(skipped(format!(
+                        "what the patch registry of fix {family} serves was not read, so \
+                         nothing says it serves every locked build"
+                    )));
+                }
+            }
+        }
+        _ => None,
+    };
+    match listed {
+        None => {}
+        Some(Err(why)) => {
+            return Err(skipped(format!(
+                "what the patch registry of fix {family} serves could not be read ({why}), so \
+                 nothing says it serves every locked build"
+            )));
+        }
+        Some(Ok(info)) => {
+            let unserved: Vec<String> = ids
+                .iter()
+                .zip(&checksums)
+                .filter_map(|(id, (token, sha256))| {
+                    match upstream::compact_index_checksum(info, token) {
+                        Some(listed) if listed.eq_ignore_ascii_case(sha256) => None,
+                        Some(_) => Some(format!("{} with another sha256", entry(id))),
+                        None => Some(format!("no {}", entry(id))),
+                    }
+                })
+                .collect();
+            if !unserved.is_empty() {
+                return Err(skipped(format!(
+                    "the patch registry of fix {family} does not serve what the lock would pin \
+                     (it lists {}); a build may have been withdrawn or not be published yet",
+                    unserved.join(", "),
+                )));
+            }
+        }
+    }
+    Ok(GemFamilyPins {
+        anchor,
+        member_anchor,
+        checksums,
+        members,
+    })
+}
+
+/// Whether `lock` already resolves a build of the gem `group` patches from
+/// a Socket patch registry: a `GEM` section that lists the gem at that
+/// version and whose remote is the registry of one of those patches, under
+/// any grant token and any patch uuid (both rotate). True for a lock an
+/// earlier run moved, whichever patch of the gem it moved it to.
+fn gem_already_hosted(lock: &crate::formats::gem::GemfileLock<'_>, group: &[&DepOverride]) -> bool {
+    let (name, version) = (group[0].name.as_str(), group[0].version.as_str());
+    let registries: Vec<regex::Regex> = group
+        .iter()
+        .filter_map(|dep| {
+            let ov = registry_override_of_kind(dep, "rubygems-compact-index")?;
+            gem_registry_matcher(dep, &ov.index_url, true)
+        })
+        .collect();
+    lock.gem_sections().any(|section| {
+        let lists = section
+            .specs
+            .iter()
+            .filter_map(|line| line.parsed)
+            .any(|spec| spec.name == name && spec.version == version);
+        lists
+            && section.remote_bases().any(|remote| {
+                let remote = closed_url(remote);
+                registries.iter().any(|registry| registry.is_match(&remote))
+            })
+    })
+}
+
+/// The gem patches by gem version, in the order they come: the one
+/// grouping of the gem rewriter and of the index lookup that precedes it
+/// ([`gem_index_urls`]), so that the registry that is read is the registry
+/// that is pinned.
+fn gem_groups<'a>(gems: impl Iterator<Item = &'a DepOverride>) -> Vec<Vec<&'a DepOverride>> {
+    let mut groups: Vec<Vec<&'a DepOverride>> = Vec::new();
+    for dep in gems.filter(|dep| dep.ecosystem == "gem") {
+        let same = |group: &&mut Vec<&'a DepOverride>| {
+            group[0].name == dep.name && group[0].version == dep.version
+        };
+        match groups.iter_mut().find(same) {
+            Some(group) => group.push(dep),
+            None => groups.push(vec![dep]),
+        }
+    }
+    groups
+}
+
+/// The compact-index documents the gem rewriter checks a lock of platform
+/// builds against ([`gem_index_documents`]), sorted: `<index>/info/<gem>`
+/// of the registry each such gem among `overrides` is about to take as its
+/// source ([`gem_anchor`]). None for a gem the rewriter will leave alone
+/// (a locked build with no patch, builds of different fixes), and none for
+/// a gem locked as its ruby-platform gem alone.
+pub fn gem_index_urls(files: &BTreeMap<String, String>, overrides: &[&DepOverride]) -> Vec<String> {
+    let (_, lock_name) = gem_pair(files);
+    let Some(lock) = files.get(lock_name) else {
+        return Vec::new();
+    };
+    // Read as the rewriter reads it.
+    let parsed = crate::formats::gem::parse(lock);
+    let merged = matches!(lock_layout(lock), Some(LockLayout::Merged(_)));
+    let groups = gem_groups(overrides.iter().copied());
+    let mut urls: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for group in &groups {
+        let (name, version) = (group[0].name.as_str(), group[0].version.as_str());
+        let builds = parsed.locked_builds(name, version);
+        if builds.platforms.is_empty() {
+            continue;
+        }
+        // The rewriter's own choice, before any registry is read.
+        let Ok(pins) = gem_family_pins(group, &parsed, &builds, merged, lock_name, None) else {
+            continue;
+        };
+        if let Some(ov) = registry_override_of_kind(pins.anchor, "rubygems-compact-index") {
+            urls.insert(gem_index_info_url(&ov.index_url, name));
+        }
+    }
+    urls.into_iter().collect()
+}
+
 fn rewrite_gem(
     files: &BTreeMap<String, String>,
     overrides: &[DepOverride],
@@ -9008,7 +9503,96 @@ fn rewrite_gem(
     // What the calls of a rules_ruby hub hold the gems of this lock to,
     // read once for every gem (`bazel::ruby`).
     let held = crate::bazel::ruby::handed_over(files);
-    for dep in &gem {
+    // The patches by gem version, in the order they were handed in. Each
+    // platform gem of a fix has a patch of its own, so one gem version can
+    // come with several: the lock says which of them it has a build for.
+    let groups = gem_groups(gem.iter().copied());
+    let index_documents = gem_index_documents(files);
+    for group in &groups {
+        let uuids = || group.iter().map(|dep| dep.patch_uuid.clone());
+        let ruby_patch = group
+            .iter()
+            .copied()
+            .find(|dep| gem_platform(dep).is_none());
+        let (name, version) = (group[0].name.as_str(), group[0].version.as_str());
+        let builds = handed_in
+            .as_ref()
+            .map(|parsed| parsed.locked_builds(name, version));
+        // Platform-specific builds (`name (version-arm64-darwin)` among the
+        // specs or the CHECKSUMS entries): bundler installs the build of
+        // the machine it runs on, so the redirect holds only when ONE fix
+        // has a patch for EVERY build the lock names. The registry of that
+        // fix's source patch then becomes the gem's source (it lists and
+        // serves every build of the fix), and each entry is pinned to the
+        // sha256 of its own patch. With one build missing, a machine of
+        // that platform would be sent to a registry that has no gem for
+        // it: the gem is skipped whole.
+        let family = match &builds {
+            Some(builds) if !builds.platforms.is_empty() => {
+                // Every patch of the gem is decided here: none is confirmed
+                // by its registry URL standing in a file.
+                result.gem_family_uuids.extend(uuids());
+                // A patch of a gem the lock does not name has nothing to
+                // pin here, whatever becomes of the others: a platform the
+                // lock does not list, and the ruby gem where the lock has
+                // no ruby-platform entry (its patch can only lend the fix
+                // its registry).
+                let named = |dep: &&&DepOverride| match gem_platform(dep) {
+                    Some(platform) => builds.platforms.contains(platform),
+                    None => builds.ruby,
+                };
+                let unnamed = group.iter().filter(|dep| !named(dep));
+                result
+                    .gem_idle_uuids
+                    .extend(unnamed.map(|dep| dep.patch_uuid.clone()));
+                let merged = matches!(layout, Some(LockLayout::Merged(_)));
+                let Some(parsed) = handed_in.as_ref() else {
+                    continue;
+                };
+                let read = index_documents.as_ref();
+                match gem_family_pins(group, parsed, builds, merged, lock_name, read) {
+                    Ok(family) => Some(family),
+                    Err(mut warning) => {
+                        // A lock an earlier run moved stays as it is, and
+                        // the reader is told how to take the gem back.
+                        let hosted = handed_in
+                            .as_ref()
+                            .is_some_and(|parsed| gem_already_hosted(parsed, group));
+                        if hosted && warning.code == "redirect_gem_platform_unsupported" {
+                            warning.detail.push_str(&format!(
+                                ". {lock_name} already takes {name} from a Socket patch \
+                                 registry and is left as it is: run `socket-patch rollback \
+                                 pkg:gem/{name}@{version}` to put the gem back on its \
+                                 upstream registry, or scan again once every locked build \
+                                 has a patch of one fix"
+                            ));
+                        }
+                        result.warnings.push(warning);
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
+        // The patch whose registry becomes the gem's source: the source
+        // patch of the fix for a gem locked as platform builds, else the
+        // ruby gem's own patch. A patch of a platform gem never moves the
+        // ruby-platform entry: its registry serves no such gem.
+        let dep: &DepOverride = match (&family, ruby_patch) {
+            (Some(family), _) => family.anchor,
+            (None, Some(dep)) => dep,
+            (None, None) if builds.as_ref().is_some_and(|builds| builds.ruby) => {
+                result.gem_idle_uuids.extend(uuids());
+                continue;
+            }
+            (None, None) => group[0],
+        };
+        if family.is_none() {
+            let others = group.iter().filter(|other| !std::ptr::eq(**other, dep));
+            result
+                .gem_idle_uuids
+                .extend(others.map(|other| other.patch_uuid.clone()));
+        }
         let Some(ov) = registry_override_of_kind(dep, "rubygems-compact-index") else {
             result.warnings.push(RewriteWarning {
                 code: "redirect_gem_missing_override".into(),
@@ -9029,24 +9613,22 @@ fn rewrite_gem(
             });
             continue;
         }
-        let sha256 = ov
-            .identifiers
-            .gem_checksum_sha256
-            .clone()
-            .or_else(|| dep.integrity.sha256.clone());
-        // A lock that names only platform builds pins no ruby-platform gem:
-        // its prebuilds' sha256 (checked below) are all the redirect needs.
-        let platform_only = handed_in.as_ref().is_some_and(|parsed| {
-            let builds = parsed.locked_builds(&dep.name, &dep.version);
-            !builds.platforms.is_empty() && !builds.ruby
-        });
-        if sha256.is_none() && !platform_only {
-            result.warnings.push(RewriteWarning {
-                code: "redirect_gem_missing_sha256".into(),
-                detail: format!("{} has no sha256 checksum", dep.name),
-            });
-            continue;
-        }
+        // What `CHECKSUMS` pins for the gem: one `(token, sha256)` per
+        // build the lock names. The ruby gem's sha256 under
+        // `name (version)`, unless the lock names platform builds.
+        let checksums: Vec<(String, String)> = match &family {
+            Some(family) => family.checksums.clone(),
+            None => match gem_patch_sha256(dep) {
+                Some(sha256) => vec![(dep.version.clone(), sha256)],
+                None => {
+                    result.warnings.push(RewriteWarning {
+                        code: "redirect_gem_missing_sha256".into(),
+                        detail: format!("{} has no sha256 checksum", dep.name),
+                    });
+                    continue;
+                }
+            },
+        };
         // Neither manifest nor lock in the chosen spelling: nothing to pin.
         // Say so once (parity with `redirect_npm_no_lockfile`) instead of
         // silently dropping the dep from the redirected count. A lock-only
@@ -9083,94 +9665,6 @@ fn rewrite_gem(
             });
             continue;
         };
-
-        // What `CHECKSUMS` pins for the gem: the ruby gem's sha256 under
-        // `name (version)`, unless the lock names platform builds.
-        let mut checksums: Vec<(String, String)> = sha256
-            .iter()
-            .map(|sha| (dep.version.clone(), sha.clone()))
-            .collect();
-        // Platform-specific builds (`name (version-arm64-darwin)` among the
-        // specs or the CHECKSUMS entries): bundler installs the build of
-        // the machine it runs on, so the redirect holds only when the patch
-        // registry serves a patched build ("prebuild") for EVERY platform
-        // the lock names. Each entry is then pinned to its own prebuild.
-        // With one missing, a machine of that platform would be sent to a
-        // registry that has no gem for it (or keep the upstream build under
-        // the ruby gem's sha256): skip the dep entirely.
-        if let Some(parsed) = &handed_in {
-            let builds = parsed.locked_builds(&dep.name, &dep.version);
-            if !builds.platforms.is_empty() {
-                let prebuilt = |platform: &str| {
-                    ov.identifiers
-                        .gem_platforms
-                        .iter()
-                        .find(|prebuild| prebuild.platform == platform)
-                };
-                // Every build the lock names, the ruby-platform one first.
-                let ids = builds.ids(&dep.name, &dep.version);
-                let entry = |id: &crate::patch::gem_source::GemId| {
-                    format!("`{} ({})`", id.name, id.token())
-                };
-                let platform_builds = || ids.iter().filter(|id| id.platform.is_some());
-                let missing: Vec<String> = platform_builds()
-                    .filter(|id| id.platform.as_deref().and_then(prebuilt).is_none())
-                    .map(entry)
-                    .collect();
-                // Bundler < 2.2 lists every source in one GEM section, where
-                // only a ruby-platform entry has been proven to converge.
-                let merged = matches!(layout, Some(LockLayout::Merged(_)));
-                if !missing.is_empty() || merged {
-                    let why = if !missing.is_empty() {
-                        let served: Vec<&str> = ov
-                            .identifiers
-                            .gem_platforms
-                            .iter()
-                            .map(|prebuild| prebuild.platform.as_str())
-                            .collect();
-                        format!(
-                            "the patch has no patched build for {} (the patch registry serves \
-                             the ruby platform gem{})",
-                            missing.join(", "),
-                            if served.is_empty() {
-                                " only".to_string()
-                            } else {
-                                format!(" and patched builds for {}", served.join(", "))
-                            }
-                        )
-                    } else {
-                        "its bundler (< 2.2) lists every gem source in one GEM section, where \
-                         socket-patch redirects only a ruby platform gem"
-                            .to_string()
-                    };
-                    result.warnings.push(RewriteWarning {
-                        code: "redirect_gem_platform_unsupported".into(),
-                        detail: format!(
-                            "{lock_name} locks platform-specific builds of {} {} ({}), and \
-                             {why}; redirect skipped",
-                            dep.name,
-                            dep.version,
-                            platform_builds().map(entry).collect::<Vec<_>>().join(", "),
-                        ),
-                    });
-                    continue;
-                }
-                // Each build's entry takes its own archive's sha256. The
-                // ruby gem's is among them only where the lock has that
-                // entry beside the platform builds (the registry serves it
-                // too).
-                checksums = ids
-                    .iter()
-                    .filter_map(|id| {
-                        let sha256 = match id.platform.as_deref() {
-                            Some(platform) => prebuilt(platform)?.gem_checksum_sha256.clone(),
-                            None => sha256.clone()?,
-                        };
-                        Some((id.token(), sha256))
-                    })
-                    .collect();
-            }
-        }
 
         // The lock is what bundler resolves from: a gem it lists under a
         // `GIT` / `PATH` / `PLUGIN SOURCE` section is served from there
@@ -9250,6 +9744,41 @@ fn rewrite_gem(
                 mixed_state |= plan.mixed;
                 if plan.unchecked {
                     unchecked.push(dep.name.as_str());
+                }
+                // Each locked build is pinned to its own patch. On a lock
+                // that stays MIXED the builds still resolve upstream: none
+                // of them is pinned. The patches that pin no build (the
+                // source patch of a lock with no ruby-platform entry, a
+                // patch of another fix) only lent the fix its registry.
+                if let Some(family) = family.filter(|_| !plan.mixed) {
+                    let pinned: Vec<String> =
+                        family.members.iter().map(|uuid| uuid.to_string()).collect();
+                    let lent = uuids().filter(|uuid| !pinned.contains(uuid));
+                    result.gem_idle_uuids.extend(lent);
+                    for uuid in &pinned {
+                        result
+                            .gem_anchor_uuids
+                            .insert(uuid.clone(), dep.patch_uuid.clone());
+                    }
+                    result.confirmed_gem_uuids.extend(pinned);
+                    // The source patch is not available: the gem is on the
+                    // registry of one build's patch, and the reader is told.
+                    if let Some((platform, fix)) = family.member_anchor {
+                        result.warnings.push(RewriteWarning {
+                            code: GEM_MEMBER_REGISTRY.into(),
+                            detail: format!(
+                                "{lock_name} takes {name} {version} from the patch registry of \
+                                 its `{platform}` gem's patch ({anchor}): the patch its builds \
+                                 were built from ({fix}) is not available to this run, and every \
+                                 patch registry of a fix serves every build of it. The `source:` \
+                                 in {gemfile_name} names that registry, so the line changes if \
+                                 `{platform}` leaves {lock_name}",
+                                name = dep.name,
+                                version = dep.version,
+                                anchor = dep.patch_uuid,
+                            ),
+                        });
+                    }
                 }
             }
             Err(warning) => result.warnings.push(warning),
@@ -23080,9 +23609,10 @@ mod tests {
     }
 
     /// Platform-specific CHECKSUMS siblings (`rails (7.0.0-arm64-darwin)`)
-    /// mean bundler resolves a platform gem the patch registry does not
-    /// serve — the bare-platform pin would leave the platform line at the
-    /// upstream sha (or duplicate the bare line). Fail closed: skip the dep.
+    /// mean bundler resolves a platform gem, and the ruby gem's patch alone
+    /// has no gem for it: the bare-platform pin would leave the platform
+    /// line at the upstream sha (or duplicate the bare line). Fail closed:
+    /// skip the dep.
     #[test]
     fn gem_platform_checksums_fail_closed() {
         let mut files = BTreeMap::new();
@@ -23112,23 +23642,70 @@ mod tests {
             "skip must warn: {:?}",
             r.warnings
         );
+        assert!(r.confirmed_gem_uuids.is_empty());
     }
 
-    /// [`gem_override`] with a prebuild (`(platform, sha256)`) per platform.
-    fn gem_override_prebuilt(name: &str, version: &str, prebuilds: &[(&str, &str)]) -> DepOverride {
+    /// The uuid of [`gem_build_patch`]'s patch of `platform`.
+    fn build_uuid(platform: &str) -> String {
+        format!("uuid-{platform}")
+    }
+
+    /// The patch of one platform gem: a patch of its own (uuid, registry
+    /// and artifact), built from the patch `source` (the fix's source).
+    fn gem_build_patch(
+        name: &str,
+        version: &str,
+        platform: &str,
+        sha256: &str,
+        source: &str,
+    ) -> DepOverride {
+        let uuid = build_uuid(platform);
         let mut dep = gem_override(name, version);
-        dep.registry_override
+        dep.patch_uuid = uuid.clone();
+        dep.token = format!("tok-{platform}");
+        dep.artifact_url = format!("https://patch.test/{name}-{version}-{platform}.gem");
+        let ov = dep
+            .registry_override
             .as_mut()
-            .expect("gem_override always carries a registry override")
-            .identifiers
-            .gem_platforms = prebuilds
-            .iter()
-            .map(|(platform, sha)| GemPlatformChecksum {
-                platform: platform.to_string(),
-                gem_checksum_sha256: sha.to_string(),
-            })
-            .collect();
+            .expect("gem_override always carries a registry override");
+        ov.index_url = format!("https://patch.test/gem/tok-{platform}/{uuid}/");
+        ov.identifiers.gem_checksum_sha256 = Some(sha256.to_string());
+        ov.identifiers.gem_platform = Some(platform.to_string());
+        ov.identifiers.gem_rebuilt_from_uuid = Some(source.to_string());
         dep
+    }
+
+    /// The patches of one fix of a gem: the ruby gem's patch
+    /// ([`gem_override`], the fix's source, whose registry is
+    /// [`GEM_TEST_URL`]) and one patch per platform gem
+    /// (`(platform, sha256)`), each built from it.
+    fn gem_fix(name: &str, version: &str, builds: &[(&str, &str)]) -> Vec<DepOverride> {
+        let source = gem_override(name, version);
+        let mut fix: Vec<DepOverride> = builds
+            .iter()
+            .map(|(platform, sha)| gem_build_patch(name, version, platform, sha, "uuid"))
+            .collect();
+        fix.insert(0, source);
+        fix
+    }
+
+    /// [`gem_redirect`] for the patches of one gem.
+    fn gem_redirect_fix(
+        gemfile: &str,
+        lock: &str,
+        deps: &[DepOverride],
+    ) -> (String, String, RewriteResult) {
+        let files = BTreeMap::from([
+            ("Gemfile".to_string(), gemfile.to_string()),
+            ("Gemfile.lock".to_string(), lock.to_string()),
+        ]);
+        let r = rewrite_registry_redirect(&files, deps);
+        let out = |name: &str| r.files.get(name).unwrap_or(&files[name]).clone();
+        (out("Gemfile"), out("Gemfile.lock"), r)
+    }
+
+    fn uuid_set(uuids: &[&str]) -> std::collections::BTreeSet<String> {
+        uuids.iter().map(|uuid| uuid.to_string()).collect()
     }
 
     const NOKOGIRI_GEMFILE: &str =
@@ -23213,25 +23790,27 @@ mod tests {
         out
     }
 
-    /// A gem bundler locks as precompiled platform builds, with a prebuild
-    /// for every one of them.
-    /// Each entry moves, block and sub-lines verbatim, into the patch
-    /// registry's `GEM` section; `DEPENDENCIES` is pinned; each `CHECKSUMS`
-    /// entry takes its own prebuild's sha256. The Gemfile edit is the one
-    /// a ruby gem gets, and a second scan changes nothing.
+    /// A gem bundler locks as precompiled platform builds, with a patch of
+    /// one fix for every one of them. Each entry moves, block and sub-lines
+    /// verbatim, into the `GEM` section of the fix's source patch's
+    /// registry; `DEPENDENCIES` is pinned; each `CHECKSUMS` entry takes the
+    /// sha256 of its own patch. The Gemfile edit is the one a ruby gem
+    /// gets, each build's own patch is confirmed, the source patch (no
+    /// build of this lock is its gem) is not, and a second scan changes
+    /// nothing.
     #[test]
-    fn gem_platform_builds_move_to_the_patch_registry_with_their_prebuilds() {
+    fn gem_platform_builds_move_to_the_registry_of_their_fix() {
         let (arm, linux) = ("a".repeat(64), "b".repeat(64));
         let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
-        let dep = gem_override_prebuilt(
+        let fix = gem_fix(
             "nokogiri",
             "1.18.10",
             &[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)],
         );
-        let (gemfile, lock, r) = gem_redirect(
+        let (gemfile, lock, r) = gem_redirect_fix(
             NOKOGIRI_GEMFILE,
             &nokogiri_lock(&platforms, false, true),
-            dep.clone(),
+            &fix,
         );
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert_eq!(
@@ -23286,9 +23865,20 @@ mod tests {
                 ),
             ]
         );
+        let builds = uuid_set(&["uuid-arm64-darwin", "uuid-x86_64-linux-gnu"]);
+        assert_eq!(r.confirmed_gem_uuids, builds);
+        assert_eq!(
+            r.gem_idle_uuids,
+            uuid_set(&["uuid"]),
+            "the source lends its registry"
+        );
+        assert_eq!(r.gem_family_uuids.len(), 3);
+        // No other patch's registry is written anywhere.
+        assert!(!gemfile.contains("uuid-") && !lock.contains("uuid-"));
 
-        // The pair the scan left is the pair it wants: nothing to do.
-        let (_, _, again) = gem_redirect(&gemfile, &lock, dep);
+        // The pair the scan left is the pair it wants: nothing to do, and
+        // the same builds are confirmed.
+        let (_, _, again) = gem_redirect_fix(&gemfile, &lock, &fix);
         assert!(
             again.files.is_empty() && again.edits.is_empty() && again.warnings.is_empty(),
             "a second scan is a no-op: files={:?} edits={:?} warnings={:?}",
@@ -23296,6 +23886,7 @@ mod tests {
             again.edits,
             again.warnings
         );
+        assert_eq!(again.confirmed_gem_uuids, builds);
     }
 
     /// A lock with no `CHECKSUMS` section (bundler 2.2–2.5, or checksums
@@ -23304,7 +23895,7 @@ mod tests {
     #[test]
     fn gem_platform_builds_move_in_a_lock_without_checksums() {
         let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
-        let dep = gem_override_prebuilt(
+        let fix = gem_fix(
             "nokogiri",
             "1.18.10",
             &[
@@ -23312,10 +23903,10 @@ mod tests {
                 ("x86_64-linux-gnu", &"b".repeat(64)),
             ],
         );
-        let (gemfile, lock, r) = gem_redirect(
+        let (gemfile, lock, r) = gem_redirect_fix(
             NOKOGIRI_GEMFILE,
             &nokogiri_lock(&platforms, false, false),
-            dep.clone(),
+            &fix,
         );
         assert_eq!(lock, nokogiri_lock_hosted(&platforms, false, None));
         let codes: Vec<&str> = r.warnings.iter().map(|w| w.code.as_str()).collect();
@@ -23325,7 +23916,8 @@ mod tests {
             "{:?}",
             r.warnings
         );
-        let (_, _, again) = gem_redirect(&gemfile, &lock, dep);
+        assert_eq!(r.confirmed_gem_uuids.len(), 2);
+        let (_, _, again) = gem_redirect_fix(&gemfile, &lock, &fix);
         assert!(
             again.files.is_empty() && again.edits.is_empty(),
             "a second scan changes nothing: {:?}",
@@ -23335,15 +23927,16 @@ mod tests {
 
     /// A ruby-platform `name (version)` entry beside the platform builds
     /// (a lock whose PLATFORMS include `ruby`) moves with them, pinned to
-    /// the ruby gem's own sha256: the registry serves that gem too.
+    /// the sha256 of the ruby gem's own patch, the fix's source: that
+    /// patch is then confirmed too.
     #[test]
     fn gem_ruby_entry_beside_platform_builds_moves_with_them() {
         let arm = "a".repeat(64);
-        let dep = gem_override_prebuilt("nokogiri", "1.18.10", &[("arm64-darwin", &arm)]);
-        let (gemfile, lock, r) = gem_redirect(
+        let fix = gem_fix("nokogiri", "1.18.10", &[("arm64-darwin", &arm)]);
+        let (gemfile, lock, r) = gem_redirect_fix(
             NOKOGIRI_GEMFILE,
             &nokogiri_lock(&["arm64-darwin"], true, true),
-            dep.clone(),
+            &fix,
         );
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert_eq!(
@@ -23354,30 +23947,35 @@ mod tests {
                 Some(&[("1.18.10", &"f".repeat(64)), ("1.18.10-arm64-darwin", &arm)])
             )
         );
-        let (_, _, again) = gem_redirect(&gemfile, &lock, dep);
+        assert_eq!(
+            r.confirmed_gem_uuids,
+            uuid_set(&["uuid", "uuid-arm64-darwin"])
+        );
+        assert!(r.gem_idle_uuids.is_empty());
+        let (_, _, again) = gem_redirect_fix(&gemfile, &lock, &fix);
         assert!(again.files.is_empty() && again.edits.is_empty());
     }
 
-    /// One locked platform with no prebuild keeps the whole gem where it
-    /// is: a machine of that platform would be sent to a registry that has
-    /// no gem for it. The warning names the missing build and what the
-    /// registry does serve.
+    /// One locked platform with no patch keeps the whole gem where it is:
+    /// a machine of that platform would be sent to a registry that has no
+    /// gem for it. The warning names the locked builds, the one with no
+    /// patch and the ones that have one, and nothing is confirmed.
     #[test]
-    fn gem_platform_without_a_prebuild_skips_the_gem_and_names_it() {
+    fn gem_platform_without_a_patch_skips_the_gem_and_names_it() {
         let lock = nokogiri_lock(&["arm64-darwin", "x86_64-linux-gnu"], false, true);
-        for (prebuilds, served) in [
+        for (builds, available) in [
             (
                 vec![("arm64-darwin", "a".repeat(64))],
-                "the ruby platform gem and patched builds for arm64-darwin",
+                "(one is available for `nokogiri (1.18.10-arm64-darwin)`)",
             ),
-            (vec![], "the ruby platform gem only"),
+            (vec![], "(one is available for the ruby platform gem only)"),
         ] {
-            let prebuilds: Vec<(&str, &str)> = prebuilds
+            let builds: Vec<(&str, &str)> = builds
                 .iter()
                 .map(|(platform, sha)| (*platform, sha.as_str()))
                 .collect();
-            let dep = gem_override_prebuilt("nokogiri", "1.18.10", &prebuilds);
-            let (gemfile, after, r) = gem_redirect(NOKOGIRI_GEMFILE, &lock, dep);
+            let fix = gem_fix("nokogiri", "1.18.10", &builds);
+            let (gemfile, after, r) = gem_redirect_fix(NOKOGIRI_GEMFILE, &lock, &fix);
             assert!(
                 r.files.is_empty() && r.edits.is_empty(),
                 "nothing is written: {:?}",
@@ -23391,41 +23989,58 @@ mod tests {
                 panic!("one warning: {:?}", r.warnings);
             };
             assert_eq!(warning.code, "redirect_gem_platform_unsupported");
-            assert!(warning.detail.contains(served), "{}", warning.detail);
             assert!(
-                warning
-                    .detail
-                    .contains("no patched build for `nokogiri (1.18.10-x86_64-linux-gnu)`")
-                    == !prebuilds.is_empty(),
+                warning.detail.starts_with(
+                    "Gemfile.lock locks platform-specific builds of nokogiri 1.18.10 \
+                     (`nokogiri (1.18.10-arm64-darwin)`, `nokogiri (1.18.10-x86_64-linux-gnu)`), \
+                     and no patch is available for "
+                ),
                 "{}",
                 warning.detail
             );
+            assert!(warning.detail.contains(available), "{}", warning.detail);
+            assert!(
+                warning.detail.ends_with("; redirect skipped"),
+                "{}",
+                warning.detail
+            );
+            let missing_only_linux = warning
+                .detail
+                .contains("no patch is available for `nokogiri (1.18.10-x86_64-linux-gnu)` (");
+            assert_eq!(missing_only_linux, !builds.is_empty(), "{}", warning.detail);
+            assert!(r.confirmed_gem_uuids.is_empty());
+            // Every patch of the gem was decided here. A patch of a locked
+            // build is reported as left unpinned; the ruby gem's patch has
+            // no entry in this lock and nothing to pin, moved or not.
+            assert_eq!(r.gem_family_uuids.len(), fix.len());
+            assert_eq!(r.gem_idle_uuids, uuid_set(&["uuid"]));
         }
     }
 
-    /// A lock that names only platform builds needs no ruby-platform
-    /// sha256: a grant whose prebuilds cover every locked platform but that
-    /// carries no `gemChecksumSha256` (nor a tarball sha256) still moves the
-    /// builds. A lock with the ruby entry beside them still needs it.
+    /// A lock that names only platform builds needs no sha256 of the ruby
+    /// gem: a source patch that states none still lends its registry, and
+    /// the builds move. A lock with the ruby entry beside them needs it and
+    /// says so, as does a platform build whose patch states none.
     #[test]
     fn gem_platform_only_lock_needs_no_ruby_checksum() {
         let (arm, linux) = ("a".repeat(64), "b".repeat(64));
         let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
-        let mut dep = gem_override_prebuilt(
+        let mut fix = gem_fix(
             "nokogiri",
             "1.18.10",
             &[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)],
         );
-        dep.registry_override
+        fix[0]
+            .registry_override
             .as_mut()
             .expect("gem_override always carries a registry override")
             .identifiers
             .gem_checksum_sha256 = None;
-        dep.integrity.sha256 = None;
-        let (_, lock, r) = gem_redirect(
+        fix[0].integrity.sha256 = None;
+        let (_, lock, r) = gem_redirect_fix(
             NOKOGIRI_GEMFILE,
             &nokogiri_lock(&platforms, false, true),
-            dep.clone(),
+            &fix,
         );
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert_eq!(
@@ -23440,17 +24055,34 @@ mod tests {
             )
         );
         let with_ruby = nokogiri_lock(&platforms, true, true);
-        let (_, after, r) = gem_redirect(NOKOGIRI_GEMFILE, &with_ruby, dep);
+        let (_, after, r) = gem_redirect_fix(NOKOGIRI_GEMFILE, &with_ruby, &fix);
         assert_eq!(after, with_ruby);
         assert_eq!(warning_codes(&r), ["redirect_gem_missing_sha256"]);
+
+        let mut fix = gem_fix("nokogiri", "1.18.10", &[("arm64-darwin", &arm)]);
+        fix[1]
+            .registry_override
+            .as_mut()
+            .unwrap()
+            .identifiers
+            .gem_checksum_sha256 = None;
+        let only_arm = nokogiri_lock(&["arm64-darwin"], false, true);
+        let (_, after, r) = gem_redirect_fix(NOKOGIRI_GEMFILE, &only_arm, &fix);
+        assert_eq!(after, only_arm);
+        assert_eq!(warning_codes(&r), ["redirect_gem_missing_sha256"]);
+        assert!(
+            r.warnings[0].detail.contains("arm64-darwin"),
+            "{}",
+            r.warnings[0].detail
+        );
     }
 
     /// A platform build named only under `CHECKSUMS` counts as locked: with
-    /// its prebuild, the ruby entry moves and BOTH entries are re-pinned,
-    /// each to its own archive (never the platform line left on the
+    /// its patch, the ruby entry moves and BOTH entries are re-pinned, each
+    /// to its own patch's gem (never the platform line left on the
     /// upstream sha256).
     #[test]
-    fn gem_platform_checksum_entry_is_pinned_to_its_prebuild() {
+    fn gem_platform_checksum_entry_is_pinned_to_its_patch() {
         let arm = "a".repeat(64);
         let files = BTreeMap::from([
             (
@@ -23466,8 +24098,8 @@ mod tests {
                 )),
             ),
         ]);
-        let dep = gem_override_prebuilt("rails", "7.0.0", &[("arm64-darwin", &arm)]);
-        let r = rewrite_registry_redirect(&files, &[dep]);
+        let fix = gem_fix("rails", "7.0.0", &[("arm64-darwin", &arm)]);
+        let r = rewrite_registry_redirect(&files, &fix);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         let lock = &r.files["Gemfile.lock"];
         assert!(
@@ -23491,16 +24123,16 @@ mod tests {
     fn gem_platform_builds_move_in_a_crlf_lock() {
         let (arm, linux) = ("a".repeat(64), "b".repeat(64));
         let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
-        let dep = gem_override_prebuilt(
+        let fix = gem_fix(
             "nokogiri",
             "1.18.10",
             &[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)],
         );
         let crlf = |text: &str| text.replace('\n', "\r\n");
-        let (gemfile, lock, r) = gem_redirect(
+        let (gemfile, lock, r) = gem_redirect_fix(
             &crlf(NOKOGIRI_GEMFILE),
             &crlf(&nokogiri_lock(&platforms, false, true)),
-            dep.clone(),
+            &fix,
         );
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert_eq!(
@@ -23514,7 +24146,7 @@ mod tests {
                 ])
             ))
         );
-        let (_, _, again) = gem_redirect(&gemfile, &lock, dep);
+        let (_, _, again) = gem_redirect_fix(&gemfile, &lock, &fix);
         assert!(again.files.is_empty() && again.edits.is_empty());
     }
 
@@ -23531,8 +24163,8 @@ mod tests {
                 "  specs:\n    loofah (2.24.1)\n      nokogiri (>= 1.12.0)\n",
             )
             .replace("  nokogiri (= 1.18.10)\n", "  loofah\n");
-        let dep = gem_override_prebuilt("nokogiri", "1.18.10", &[("arm64-darwin", &arm)]);
-        let (gemfile_after, lock_after, r) = gem_redirect(gemfile, &lock, dep);
+        let fix = gem_fix("nokogiri", "1.18.10", &[("arm64-darwin", &arm)]);
+        let (gemfile_after, lock_after, r) = gem_redirect_fix(gemfile, &lock, &fix);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert!(
             gemfile_after.contains(&format!(
@@ -23559,7 +24191,7 @@ mod tests {
 
     /// Bundler < 2.2 lists every source in ONE `GEM` section. Only a
     /// ruby-platform entry is proven to converge there, so a platform build
-    /// keeps the skip even with a prebuild.
+    /// keeps the skip even with a patch.
     #[test]
     fn gem_platform_builds_in_a_merged_lock_are_skipped() {
         let lock =
@@ -23567,8 +24199,8 @@ mod tests {
                     PLATFORMS\n  java\n\nDEPENDENCIES\n  nokogiri (= 1.10.10)\n\n\
                     BUNDLED WITH\n   2.1.4\n";
         let gemfile = "source \"https://rubygems.org\"\n\ngem \"nokogiri\", \"1.10.10\"\n";
-        let dep = gem_override_prebuilt("nokogiri", "1.10.10", &[("java", &"a".repeat(64))]);
-        let (_, _, r) = gem_redirect(gemfile, lock, dep);
+        let fix = gem_fix("nokogiri", "1.10.10", &[("java", &"a".repeat(64))]);
+        let (_, _, r) = gem_redirect_fix(gemfile, lock, &fix);
         assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
         let [warning] = r.warnings.as_slice() else {
             panic!("one warning: {:?}", r.warnings);
@@ -23578,6 +24210,690 @@ mod tests {
             warning.detail.contains("bundler (< 2.2)"),
             "{}",
             warning.detail
+        );
+    }
+
+    /// The patches of two fixes cannot be mixed: the gem takes one patch
+    /// registry as its source, and a registry serves the builds of one fix.
+    /// With no fix that has a patch for every locked build, the gem is
+    /// left alone and the warning says which build belongs to which fix.
+    #[test]
+    fn gem_builds_of_two_fixes_are_skipped_and_named() {
+        let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
+        let lock = nokogiri_lock(&platforms, false, true);
+        let mut fix = gem_fix("nokogiri", "1.18.10", &[("arm64-darwin", &"a".repeat(64))]);
+        // The linux build is of another fix, whose source is not at hand.
+        fix.push(gem_build_patch(
+            "nokogiri",
+            "1.18.10",
+            "x86_64-linux-gnu",
+            &"b".repeat(64),
+            "other-fix",
+        ));
+        let (gemfile, after, r) = gem_redirect_fix(NOKOGIRI_GEMFILE, &lock, &fix);
+        assert_eq!(
+            (gemfile.as_str(), after.as_str()),
+            (NOKOGIRI_GEMFILE, lock.as_str())
+        );
+        assert!(r.files.is_empty() && r.edits.is_empty());
+        let [warning] = r.warnings.as_slice() else {
+            panic!("one warning: {:?}", r.warnings);
+        };
+        assert_eq!(warning.code, "redirect_gem_platform_unsupported");
+        assert!(
+            warning.detail.contains(
+                "its builds are patched by different fixes (`nokogiri (1.18.10-arm64-darwin)` \
+                 by fix uuid; `nokogiri (1.18.10-x86_64-linux-gnu)` by fix other-fix)"
+            ),
+            "{}",
+            warning.detail
+        );
+        assert!(r.confirmed_gem_uuids.is_empty());
+    }
+
+    /// Where more than one fix has a patch for every locked build, the fix
+    /// of the ruby gem's patch is taken: the one the selection rules rank
+    /// first. Its registry is the source and each build is pinned to its
+    /// patch of that fix; the other fix's patches pin nothing.
+    #[test]
+    fn gem_fix_of_the_ruby_gems_patch_is_preferred() {
+        let (arm, other_arm) = ("a".repeat(64), "c".repeat(64));
+        let lock = nokogiri_lock(&["arm64-darwin"], false, true);
+        // The other fix comes first, with a patch for the locked build.
+        let mut other = gem_build_patch("nokogiri", "1.18.10", "arm64-darwin", &other_arm, "z");
+        other.patch_uuid = "z-arm64-darwin".into();
+        let mut other_source = gem_override("nokogiri", "1.18.10");
+        other_source.patch_uuid = "z".into();
+        other_source.registry_override.as_mut().unwrap().index_url =
+            "https://patch.test/gem/tok-z/z/".into();
+        let mut patches = vec![other, other_source.clone()];
+        patches.extend(gem_fix("nokogiri", "1.18.10", &[("arm64-darwin", &arm)]));
+        // The ruby gem's patch handed in first is the one that was ranked
+        // first.
+        patches.swap(1, 2);
+        let (gemfile, after, r) = gem_redirect_fix(NOKOGIRI_GEMFILE, &lock, &patches);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(gemfile.contains(GEM_TEST_URL), "{gemfile}");
+        assert!(
+            after.contains(&format!("  nokogiri (1.18.10-arm64-darwin) sha256={arm}\n")),
+            "{after}"
+        );
+        assert_eq!(r.confirmed_gem_uuids, uuid_set(&["uuid-arm64-darwin"]));
+        assert_eq!(r.gem_idle_uuids, uuid_set(&["uuid", "z", "z-arm64-darwin"]));
+    }
+
+    /// The registry of a build's own patch, as `gem_build_patch` names it.
+    fn build_registry(platform: &str) -> String {
+        format!("https://patch.test/gem/tok-{platform}/uuid-{platform}/")
+    }
+
+    /// Without the fix's source patch (it is not offered to the run) the
+    /// gem is moved all the same: the registry of any patch of a fix
+    /// serves every build, so the patch of the first locked build lends
+    /// its registry, and a warning says so. Each build is still pinned to
+    /// its own patch's sha256, and the pin they all go by is that patch's.
+    #[test]
+    fn gem_builds_without_their_source_patch_take_a_builds_registry() {
+        let (arm, linux) = ("a".repeat(64), "b".repeat(64));
+        let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
+        let lock = nokogiri_lock(&platforms, false, true);
+        let fix = gem_fix(
+            "nokogiri",
+            "1.18.10",
+            &[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)],
+        );
+        let on_arm = build_registry("arm64-darwin");
+        let (gemfile, moved, r) = gem_redirect_fix(NOKOGIRI_GEMFILE, &lock, &fix[1..]);
+        assert_eq!(warning_codes(&r), [GEM_MEMBER_REGISTRY]);
+        assert_eq!(
+            r.warnings[0].detail,
+            "Gemfile.lock takes nokogiri 1.18.10 from the patch registry of its `arm64-darwin` \
+             gem's patch (uuid-arm64-darwin): the patch its builds were built from (uuid) is not \
+             available to this run, and every patch registry of a fix serves every build of it. \
+             The `source:` in Gemfile names that registry, so the line changes if `arm64-darwin` \
+             leaves Gemfile.lock"
+        );
+        assert!(
+            gemfile.contains(&format!("source: \"{on_arm}\"")),
+            "{gemfile}"
+        );
+        assert!(
+            moved.contains(&format!(
+                "GEM\n  remote: {on_arm}\n  specs:\n    nokogiri (1.18.10-arm64-darwin)\n      \
+                 racc (~> 1.4)\n    nokogiri (1.18.10-x86_64-linux-gnu)\n"
+            )),
+            "{moved}"
+        );
+        for (platform, sha) in [("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)] {
+            assert!(
+                moved.contains(&format!("  nokogiri (1.18.10-{platform}) sha256={sha}\n")),
+                "{moved}"
+            );
+        }
+        let members = ["uuid-arm64-darwin", "uuid-x86_64-linux-gnu"];
+        assert_eq!(r.confirmed_gem_uuids, uuid_set(&members));
+        assert_eq!(
+            r.gem_anchor_uuids,
+            members
+                .iter()
+                .map(|uuid| (uuid.to_string(), "uuid-arm64-darwin".to_string()))
+                .collect()
+        );
+
+        // A re-run is a no-op, and says the same.
+        let (gemfile_again, lock_again, again) = gem_redirect_fix(&gemfile, &moved, &fix[1..]);
+        assert_eq!(
+            (gemfile_again, lock_again),
+            (gemfile.clone(), moved.clone())
+        );
+        assert!(again.edits.is_empty(), "{:?}", again.edits);
+        assert_eq!(warning_codes(&again), [GEM_MEMBER_REGISTRY]);
+
+        // The source patch turns up later: the pair works, so it stays on
+        // the registry it is on. Nothing is written and nothing is said.
+        let (gemfile_later, lock_later, later) = gem_redirect_fix(&gemfile, &moved, &fix);
+        assert_eq!(
+            (gemfile_later, lock_later),
+            (gemfile.clone(), moved.clone())
+        );
+        assert!(later.edits.is_empty(), "{:?}", later.edits);
+        assert!(later.warnings.is_empty(), "{:?}", later.warnings);
+        assert_eq!(later.confirmed_gem_uuids, uuid_set(&members));
+        assert_eq!(later.gem_idle_uuids, uuid_set(&["uuid"]));
+        assert_eq!(
+            later.gem_anchor_uuids["uuid-x86_64-linux-gnu"],
+            "uuid-arm64-darwin"
+        );
+
+        // The platform whose patch lends the registry leaves the lock: the
+        // gem goes to the source patch's registry where the run has it,
+        // else to the registry of the first build still locked.
+        let without_arm = moved
+            .replace(
+                "    nokogiri (1.18.10-arm64-darwin)\n      racc (~> 1.4)\n",
+                "",
+            )
+            .replace("PLATFORMS\n  arm64-darwin\n", "PLATFORMS\n")
+            .replace(
+                &format!("  nokogiri (1.18.10-arm64-darwin) sha256={arm}\n"),
+                "",
+            );
+        assert!(
+            !without_arm.contains("(1.18.10-arm64-darwin)"),
+            "{without_arm}"
+        );
+        let on_linux = build_registry("x86_64-linux-gnu");
+        for (deps, registry, warned) in [
+            (&fix[..], GEM_TEST_URL.to_string(), false),
+            (&fix[2..], on_linux, true),
+        ] {
+            let (gemfile_after, lock_after, r) = gem_redirect_fix(&gemfile, &without_arm, deps);
+            assert_eq!(
+                gemfile_after,
+                gemfile.replace(&on_arm, &registry),
+                "the `source:` follows the registry"
+            );
+            assert_eq!(lock_after, without_arm.replace(&on_arm, &registry));
+            assert_eq!(
+                warning_codes(&r),
+                if warned {
+                    vec![GEM_MEMBER_REGISTRY]
+                } else {
+                    Vec::<&str>::new()
+                }
+            );
+            assert_eq!(r.confirmed_gem_uuids, uuid_set(&["uuid-x86_64-linux-gnu"]));
+        }
+    }
+
+    /// A registry is recognised as a patch's own by the URL the patch
+    /// service handed for it, under any grant token and in any shape: with
+    /// or without the closing slash, behind a patch mirror, and where the
+    /// patch uuid is not the last path segment. Another patch's registry
+    /// at the same address is not it.
+    #[test]
+    fn a_patchs_own_gem_registry_is_recognised_in_any_url_shape() {
+        let arm = gem_build_patch(
+            "nokogiri",
+            "1.18.10",
+            "arm64-darwin",
+            &"a".repeat(64),
+            "uuid",
+        );
+        let own = |index_url: &str, remote: &str| is_own_gem_registry(&arm, index_url, remote);
+        let served = build_registry("arm64-darwin");
+        assert!(own(&served, &served));
+        assert!(own(&served, served.trim_end_matches('/')));
+        assert!(own(
+            &served,
+            "https://patch.test/gem/an-older-grant/uuid-arm64-darwin"
+        ));
+        assert!(!own(&served, &build_registry("x86_64-linux-gnu")));
+        assert!(!own(&served, GEM_TEST_URL));
+        assert!(!own(&served, "https://rubygems.org"));
+        // Behind a mirror the path is the served one, under the mirror's base.
+        let mirrored =
+            "https://repo.example/artifactory/socket/gem/tok-arm64-darwin/uuid-arm64-darwin/";
+        assert!(own(
+            mirrored,
+            "https://repo.example/artifactory/socket/gem/rotated/uuid-arm64-darwin"
+        ));
+        assert!(!own(mirrored, &served), "another host is another registry");
+        // A registry whose address does not end in the patch uuid.
+        let nested = "https://repo.example/gems/tok-arm64-darwin/uuid-arm64-darwin/index/";
+        assert!(own(
+            nested,
+            "https://repo.example/gems/rotated/uuid-arm64-darwin/index"
+        ));
+        assert!(!own(
+            nested,
+            "https://repo.example/gems/rotated/uuid-x86_64-linux-gnu/index"
+        ));
+    }
+
+    /// The patches of [`gem_fix`] with every registry at an address that
+    /// does not end in the patch uuid (`…/<token>/<uuid>/index/`).
+    fn gem_fix_nested(builds: &[(&str, &str)]) -> Vec<DepOverride> {
+        let mut fix = gem_fix("nokogiri", "1.18.10", builds);
+        for dep in &mut fix {
+            let (token, uuid) = (dep.token.clone(), dep.patch_uuid.clone());
+            let ov = dep.registry_override.as_mut().expect("a gem registry");
+            ov.index_url = format!("https://repo.example/gems/{token}/{uuid}/index/");
+        }
+        fix
+    }
+
+    /// A gem moved to a build's registry stays there when the source patch
+    /// turns up, whatever the registry's address looks like: the rule reads
+    /// the patch's own URL, not the position of the uuid in it.
+    #[test]
+    fn gem_on_a_builds_registry_stays_whatever_the_url_shape() {
+        let (arm, linux) = ("a".repeat(64), "b".repeat(64));
+        let lock = nokogiri_lock(&["arm64-darwin", "x86_64-linux-gnu"], false, true);
+        let fix = gem_fix_nested(&[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)]);
+        let (gemfile, moved, first) = gem_redirect_fix(NOKOGIRI_GEMFILE, &lock, &fix[1..]);
+        assert_eq!(warning_codes(&first), [GEM_MEMBER_REGISTRY]);
+        let on_arm = "https://repo.example/gems/tok-arm64-darwin/uuid-arm64-darwin/index/";
+        assert!(moved.contains(&format!("  remote: {on_arm}\n")), "{moved}");
+
+        let (gemfile_later, lock_later, later) = gem_redirect_fix(&gemfile, &moved, &fix);
+        assert_eq!((gemfile_later, lock_later), (gemfile, moved));
+        assert!(later.edits.is_empty(), "{:?}", later.edits);
+        assert!(later.warnings.is_empty(), "{:?}", later.warnings);
+        assert_eq!(
+            later.gem_anchor_uuids["uuid-x86_64-linux-gnu"],
+            "uuid-arm64-darwin"
+        );
+    }
+
+    /// A lock an earlier run moved is recognised as moved also when the
+    /// patch it was moved to is no longer among the run's patches (an
+    /// older fix): the registry is a patch registry of this gem under any
+    /// grant token and any patch uuid, and the skip says the lock is left
+    /// as it is.
+    #[test]
+    fn gem_lock_on_an_older_patchs_registry_is_known_as_hosted() {
+        let (arm, linux) = ("a".repeat(64), "b".repeat(64));
+        let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
+        let fix = gem_fix("nokogiri", "1.18.10", &[("arm64-darwin", &arm)]);
+        let pins = [
+            ("1.18.10-arm64-darwin", arm.as_str()),
+            ("1.18.10-x86_64-linux-gnu", linux.as_str()),
+        ];
+        let older = "https://patch.test/gem/an-older-grant/an-older-patch/";
+        let lock =
+            nokogiri_lock_hosted(&platforms, false, Some(&pins)).replace(GEM_TEST_URL, older);
+        let gemfile =
+            NOKOGIRI_GEMFILE.replace("\"1.18.10\"", &format!("\"1.18.10\", source: \"{older}\""));
+        let (_, _, r) = gem_redirect_fix(&gemfile, &lock, &fix);
+        assert_eq!(warning_codes(&r), ["redirect_gem_platform_unsupported"]);
+        assert!(
+            r.warnings[0]
+                .detail
+                .contains("already takes nokogiri from a Socket patch registry"),
+            "{}",
+            r.warnings[0].detail
+        );
+        assert!(r.files.is_empty() && r.edits.is_empty());
+    }
+
+    /// The registry that is read is the registry that is pinned: the index
+    /// lookup and the rewriter decide the gem's registry with one function
+    /// over one grouping. Where the caller reads registries and holds no
+    /// document for the one the rewriter is about to pin (it read another,
+    /// or none), the gem is left alone: an unread registry is no evidence.
+    #[test]
+    fn gem_registry_that_was_not_read_is_never_pinned() {
+        let (arm, linux) = ("a".repeat(64), "b".repeat(64));
+        let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
+        let fix = gem_fix(
+            "nokogiri",
+            "1.18.10",
+            &[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)],
+        );
+        let lock = nokogiri_lock(&platforms, false, true);
+        let files = |documents: Option<Value>| {
+            let mut files = BTreeMap::from([
+                ("Gemfile".to_string(), NOKOGIRI_GEMFILE.to_string()),
+                ("Gemfile.lock".to_string(), lock.clone()),
+            ]);
+            if let Some(documents) = documents {
+                files.insert(GEM_INDEX_KEY.to_string(), documents.to_string());
+            }
+            files
+        };
+        let body = format!(
+            "---\n1.18.10-arm64-darwin racc:~> 1.4|checksum:{arm}\n\
+             1.18.10-x86_64-linux-gnu racc:~> 1.4|checksum:{linux}\n"
+        );
+        let of_source = gem_index_info_url(GEM_TEST_URL, "nokogiri");
+        let of_arm = gem_index_info_url(&build_registry("arm64-darwin"), "nokogiri");
+
+        // The lookup names the registry the rewriter takes: the source
+        // patch's with the whole fix, the first build's without it.
+        let whole: Vec<&DepOverride> = fix.iter().collect();
+        assert_eq!(gem_index_urls(&files(None), &whole), [of_source.clone()]);
+        assert_eq!(gem_index_urls(&files(None), &whole[1..]), [of_arm.clone()]);
+
+        // Read and pinned agree: the gem moves.
+        let read_arm = json!({ of_arm.clone(): { "body": body } });
+        let moved = rewrite_registry_redirect(&files(Some(read_arm)), &fix[1..]);
+        assert_eq!(warning_codes(&moved), [GEM_MEMBER_REGISTRY]);
+        assert_eq!(moved.confirmed_gem_uuids.len(), 2);
+
+        // The document of another registry of the fix, and no document.
+        for documents in [json!({ of_source.clone(): { "body": body } }), json!({})] {
+            let r = rewrite_registry_redirect(&files(Some(documents)), &fix[1..]);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
+            assert!(r.confirmed_gem_uuids.is_empty());
+            assert_eq!(warning_codes(&r), ["redirect_gem_platform_unsupported"]);
+            assert!(
+                r.warnings[0].detail.contains(
+                    "what the patch registry of fix uuid serves was not read, so nothing says \
+                     it serves every locked build; redirect skipped"
+                ),
+                "{}",
+                r.warnings[0].detail
+            );
+        }
+
+        // The rewrite by itself (no caller that reads registries) pins.
+        let alone = rewrite_registry_redirect(&files(None), &fix[1..]);
+        assert_eq!(alone.confirmed_gem_uuids.len(), 2);
+    }
+
+    /// Where the engine read what the fix's registry lists
+    /// ([`GEM_INDEX_KEY`]), the lock is pinned only to what it lists: every
+    /// locked build, each with the sha256 its own patch states. A build the
+    /// registry does not list (not published yet, withdrawn), one listed
+    /// with another sha256, and a registry that could not be read each
+    /// leave the gem alone.
+    #[test]
+    fn gem_registry_must_list_every_locked_build() {
+        let (arm, linux) = ("a".repeat(64), "b".repeat(64));
+        let platforms = ["arm64-darwin", "x86_64-linux-gnu"];
+        let fix = gem_fix(
+            "nokogiri",
+            "1.18.10",
+            &[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)],
+        );
+        let lock = nokogiri_lock(&platforms, false, true);
+        let url = gem_index_info_url(GEM_TEST_URL, "nokogiri");
+        assert_eq!(url, "https://patch.test/gem/tok/uuid/info/nokogiri");
+        let run = |document: Value| {
+            let files = BTreeMap::from([
+                ("Gemfile".to_string(), NOKOGIRI_GEMFILE.to_string()),
+                ("Gemfile.lock".to_string(), lock.clone()),
+                (
+                    GEM_INDEX_KEY.to_string(),
+                    json!({ url.clone(): document }).to_string(),
+                ),
+            ]);
+            rewrite_registry_redirect(&files, &fix)
+        };
+        let listing = |arm: &str, linux: Option<&str>| {
+            let mut body = format!(
+                "---\n1.18.10 mini_portile2:~> 2.8.2,racc:~> 1.4|checksum:{},ruby:>= 3.1.0\n\
+                 1.18.10-arm64-darwin racc:~> 1.4|checksum:{arm}\n",
+                "f".repeat(64)
+            );
+            if let Some(linux) = linux {
+                body.push_str(&format!(
+                    "1.18.10-x86_64-linux-gnu racc:~> 1.4|checksum:{linux},ruby:< 3.5.dev&>= \
+                     3.1,rubygems:>= 3.3.22\n"
+                ));
+            }
+            json!({ "body": body })
+        };
+
+        let moved = run(listing(&arm, Some(&linux)));
+        assert!(moved.warnings.is_empty(), "{:?}", moved.warnings);
+        assert_eq!(moved.confirmed_gem_uuids.len(), 2);
+        assert!(
+            !moved.files.contains_key(GEM_INDEX_KEY),
+            "the engine's input is never a written file"
+        );
+
+        for (document, why) in [
+            (
+                listing(&arm, None),
+                "it lists no `nokogiri (1.18.10-x86_64-linux-gnu)`",
+            ),
+            (
+                listing(&arm, Some(&"d".repeat(64))),
+                "it lists `nokogiri (1.18.10-x86_64-linux-gnu)` with another sha256",
+            ),
+            (
+                json!({ "error": "HTTP 410 Gone" }),
+                "could not be read (HTTP 410 Gone)",
+            ),
+            (json!({}), "could not be read (it was not read)"),
+        ] {
+            let r = run(document);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{why}");
+            assert!(r.confirmed_gem_uuids.is_empty(), "{why}");
+            let [warning] = r.warnings.as_slice() else {
+                panic!("one warning: {:?}", r.warnings);
+            };
+            assert_eq!(warning.code, "redirect_gem_platform_unsupported");
+            assert!(warning.detail.contains(why), "{}", warning.detail);
+        }
+    }
+
+    /// A lock that gains a platform later moves the new entry into the
+    /// section the gem already has: the source is the fix's source patch's
+    /// registry whichever builds the lock names, so the manifest line does
+    /// not change and the lock gains the one entry.
+    #[test]
+    fn gem_lock_gaining_a_platform_keeps_the_manifest_line() {
+        let (arm, linux) = ("a".repeat(64), "b".repeat(64));
+        let fix = gem_fix(
+            "nokogiri",
+            "1.18.10",
+            &[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)],
+        );
+        // First, a lock of the linux build alone; the patch of the other
+        // platform is on offer and has nothing to pin.
+        let (gemfile, lock, first) = gem_redirect_fix(
+            NOKOGIRI_GEMFILE,
+            &nokogiri_lock(&["x86_64-linux-gnu"], false, true),
+            &fix,
+        );
+        assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+        assert_eq!(
+            first.confirmed_gem_uuids,
+            uuid_set(&["uuid-x86_64-linux-gnu"])
+        );
+        assert_eq!(
+            first.gem_idle_uuids,
+            uuid_set(&["uuid", "uuid-arm64-darwin"])
+        );
+        // Then the lock gains the darwin build, as `bundle lock
+        // --add-platform` resolves it from the gem's one source: under the
+        // patch registry's section, with what the registry lists for it.
+        let gained = lock
+            .replace(
+                "  specs:\n    nokogiri (1.18.10-x86_64-linux-gnu)\n",
+                "  specs:\n    nokogiri (1.18.10-arm64-darwin)\n      racc (~> 1.4)\n    \
+                 nokogiri (1.18.10-x86_64-linux-gnu)\n",
+            )
+            .replace("PLATFORMS\n", "PLATFORMS\n  arm64-darwin\n")
+            .replace(
+                "CHECKSUMS\n",
+                &format!("CHECKSUMS\n  nokogiri (1.18.10-arm64-darwin) sha256={arm}\n"),
+            );
+        assert_ne!(gained, lock);
+        let (gemfile_again, lock_again, second) = gem_redirect_fix(&gemfile, &gained, &fix);
+        assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+        assert_eq!(gemfile_again, gemfile, "the manifest line is the same");
+        assert_eq!(lock_again, gained, "the lock already holds the entry");
+        assert_eq!(
+            second.confirmed_gem_uuids,
+            uuid_set(&["uuid-arm64-darwin", "uuid-x86_64-linux-gnu"])
+        );
+    }
+
+    /// A pair an earlier development build wired, when one patch listed
+    /// the patched gem of every platform: every platform entry sits under
+    /// the registry of the ruby gem's patch, pinned to the sha256 that
+    /// patch listed for it. That patch is the source patch of today's fix,
+    /// so the pair is the one a scan writes today but for the checksums.
+    fn nokogiri_pair_of_an_earlier_build(arm: &str, linux: &str) -> (String, String) {
+        let gemfile = NOKOGIRI_GEMFILE.replace(
+            "\"1.18.10\"",
+            &format!("\"1.18.10\", source: \"{GEM_TEST_URL}\""),
+        );
+        let lock = nokogiri_lock_hosted(
+            &["arm64-darwin", "x86_64-linux-gnu"],
+            false,
+            Some(&[
+                ("1.18.10-arm64-darwin", arm),
+                ("1.18.10-x86_64-linux-gnu", linux),
+            ]),
+        );
+        (gemfile, lock)
+    }
+
+    /// Such a pair converges on the next scan: with a patch for every
+    /// locked build, the manifest line stays, each `CHECKSUMS` entry takes
+    /// the sha256 of its own patch (unchanged when the patched gem is the
+    /// same archive), and each build is recorded under its own patch.
+    #[test]
+    fn gem_pair_of_an_earlier_build_converges() {
+        let (old_arm, old_linux) = ("c".repeat(64), "d".repeat(64));
+        let (gemfile, lock) = nokogiri_pair_of_an_earlier_build(&old_arm, &old_linux);
+        // The same archives: nothing is written.
+        let same = gem_fix(
+            "nokogiri",
+            "1.18.10",
+            &[("arm64-darwin", &old_arm), ("x86_64-linux-gnu", &old_linux)],
+        );
+        let (gemfile_after, lock_after, r) = gem_redirect_fix(&gemfile, &lock, &same);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(r.edits.is_empty(), "{:?}", r.edits);
+        assert_eq!((gemfile_after, lock_after), (gemfile.clone(), lock.clone()));
+        assert_eq!(
+            r.confirmed_gem_uuids,
+            uuid_set(&["uuid-arm64-darwin", "uuid-x86_64-linux-gnu"])
+        );
+        // Rebuilt archives: the checksums follow, and nothing else moves.
+        let (arm, linux) = ("a".repeat(64), "b".repeat(64));
+        let rebuilt = gem_fix(
+            "nokogiri",
+            "1.18.10",
+            &[("arm64-darwin", &arm), ("x86_64-linux-gnu", &linux)],
+        );
+        let (gemfile_after, lock_after, r) = gem_redirect_fix(&gemfile, &lock, &rebuilt);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(gemfile_after, gemfile, "the manifest line is the same");
+        assert_eq!(
+            lock_after,
+            lock.replace(&old_arm, &arm).replace(&old_linux, &linux),
+            "only the two checksums change"
+        );
+        assert_eq!(
+            r.confirmed_gem_uuids,
+            uuid_set(&["uuid-arm64-darwin", "uuid-x86_64-linux-gnu"])
+        );
+    }
+
+    /// Such a pair is left exactly as it is while a locked build has no
+    /// patch (the fix lists the ruby gem's patch alone, or one platform's
+    /// is missing): the warning names the builds and says how to take the
+    /// gem back to its upstream registry.
+    #[test]
+    fn gem_pair_of_an_earlier_build_is_kept_and_the_way_back_named() {
+        let (old_arm, old_linux) = ("c".repeat(64), "d".repeat(64));
+        let (gemfile, lock) = nokogiri_pair_of_an_earlier_build(&old_arm, &old_linux);
+        let fix = gem_fix("nokogiri", "1.18.10", &[("arm64-darwin", &old_arm)]);
+        for (deps, missing) in [
+            (
+                &fix[..1],
+                "no patch is available for `nokogiri (1.18.10-arm64-darwin)`, `nokogiri \
+                 (1.18.10-x86_64-linux-gnu)` (one is available for the ruby platform gem only)",
+            ),
+            (
+                &fix[..],
+                "no patch is available for `nokogiri (1.18.10-x86_64-linux-gnu)` (one is \
+                 available for `nokogiri (1.18.10-arm64-darwin)`)",
+            ),
+        ] {
+            let (gemfile_after, lock_after, r) = gem_redirect_fix(&gemfile, &lock, deps);
+            assert_eq!(
+                (gemfile_after, lock_after),
+                (gemfile.clone(), lock.clone()),
+                "neither file changes"
+            );
+            assert!(r.edits.is_empty(), "{:?}", r.edits);
+            assert!(r.confirmed_gem_uuids.is_empty(), "no build is attested");
+            let [warning] = r.warnings.as_slice() else {
+                panic!("one warning: {:?}", r.warnings);
+            };
+            assert_eq!(warning.code, "redirect_gem_platform_unsupported");
+            assert!(warning.detail.contains(missing), "{}", warning.detail);
+            assert!(
+                warning.detail.ends_with(
+                    "redirect skipped. Gemfile.lock already takes nokogiri from a Socket patch \
+                     registry and is left as it is: run `socket-patch rollback \
+                     pkg:gem/nokogiri@1.18.10` to put the gem back on its upstream registry, or \
+                     scan again once every locked build has a patch of one fix"
+                ),
+                "{}",
+                warning.detail
+            );
+        }
+        // A lock that was never moved gets no such advice.
+        let upstream = nokogiri_lock(&["arm64-darwin", "x86_64-linux-gnu"], false, true);
+        let (_, _, r) = gem_redirect_fix(NOKOGIRI_GEMFILE, &upstream, &fix);
+        assert!(
+            r.warnings[0].detail.ends_with("redirect skipped"),
+            "{}",
+            r.warnings[0].detail
+        );
+    }
+
+    /// A patch only ever pins the gem it is a patch of. Beside a lock of
+    /// the ruby gem alone, the patches of platform gems have nothing to
+    /// pin: the ruby gem's patch moves it as before, by its own registry.
+    /// And a platform gem's patch never moves a ruby-platform entry: its
+    /// registry serves no such gem.
+    #[test]
+    fn gem_patches_of_builds_the_lock_does_not_name_pin_nothing() {
+        let gemfile = "source \"https://rubygems.org\"\n\ngem \"rails\", \"7.0.0\"\n";
+        let lock = gem_lock(&format!("  rails (7.0.0) sha256={}", "2".repeat(64)));
+        let fix = gem_fix("rails", "7.0.0", &[("java", &"a".repeat(64))]);
+        let (gemfile_after, lock_after, r) = gem_redirect_fix(gemfile, &lock, &fix);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(gemfile_after.contains(GEM_TEST_URL), "{gemfile_after}");
+        assert!(
+            lock_after.contains(&format!("  rails (7.0.0) sha256={}\n", "f".repeat(64))),
+            "{lock_after}"
+        );
+        assert_eq!(r.gem_idle_uuids, uuid_set(&["uuid-java"]));
+        assert!(
+            r.gem_family_uuids.is_empty() && r.confirmed_gem_uuids.is_empty(),
+            "a gem locked as its ruby gem alone is confirmed by its registry URL, as before"
+        );
+
+        let (gemfile_after, lock_after, r) = gem_redirect_fix(gemfile, &lock, &fix[1..]);
+        assert_eq!(
+            (gemfile_after.as_str(), lock_after.as_str()),
+            (gemfile, lock.as_str())
+        );
+        assert!(
+            r.warnings.is_empty() && r.edits.is_empty(),
+            "{:?}",
+            r.warnings
+        );
+        assert_eq!(r.gem_idle_uuids, uuid_set(&["uuid-java"]));
+    }
+
+    /// A patch reference that still carries the fields the patch service
+    /// once listed a patch's platform builds in is read as the ruby gem's
+    /// patch alone: the lock's platform builds have no patch, and the gem
+    /// is left where it is.
+    #[test]
+    fn gem_retired_platform_fields_are_ignored() {
+        let (arm, linux) = ("a".repeat(64), "b".repeat(64));
+        let mut dep = serde_json::to_value(gem_override("nokogiri", "1.18.10")).unwrap();
+        dep["registryOverride"]["identifiers"]["gemPlatforms"] = json!([
+            { "platform": "arm64-darwin", "gemChecksumSha256": arm },
+            { "platform": "x86_64-linux-gnu", "gemChecksumSha256": linux },
+        ]);
+        let dep: DepOverride = serde_json::from_value(dep).expect("the retired field is read past");
+        let lock = nokogiri_lock(&["arm64-darwin", "x86_64-linux-gnu"], false, true);
+        let (gemfile, after, r) = gem_redirect(NOKOGIRI_GEMFILE, &lock, dep);
+        assert_eq!(
+            (gemfile.as_str(), after.as_str()),
+            (NOKOGIRI_GEMFILE, lock.as_str())
+        );
+        assert_eq!(warning_codes(&r), ["redirect_gem_platform_unsupported"]);
+        assert!(
+            r.warnings[0]
+                .detail
+                .contains("(one is available for the ruby platform gem only)"),
+            "{}",
+            r.warnings[0].detail
         );
     }
 
@@ -30370,7 +31686,9 @@ packages:
 
         let mut gem_no_override = gem_override("rails", "7.0.0");
         gem_no_override.registry_override = None;
-        let mut gem_no_sha = gem_override("rails", "7.0.0");
+        // Another gem: of two patches of one gem version, only the first
+        // is that gem's.
+        let mut gem_no_sha = gem_override("rack", "3.1.8");
         gem_no_sha
             .registry_override
             .as_mut()
