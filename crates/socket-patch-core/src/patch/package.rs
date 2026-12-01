@@ -135,10 +135,15 @@ fn budget_of(bytes: &[u8]) -> Budget {
 /// [`ArchiveError::TooLarge`]; `None` when it is within them all. For the
 /// message of a caller that holds only a reader's routing tag.
 pub(crate) fn limit_exceeded(bytes: &[u8]) -> Option<String> {
-    match read_archive_from_reader(bytes, &budget_of(bytes), false, false) {
-        Err(ArchiveError::TooLarge(why)) => Some(why),
+    let limit = |read: Option<ArchiveError>| match read {
+        Some(ArchiveError::TooLarge(why)) => Some(why),
         _ => None,
-    }
+    };
+    // The decoder first: a member's header says how much the tarball
+    // unpacks to. Then the check for a second entry, which reads on where
+    // the decoder ends and can meet a limit there that the decoder does not.
+    limit(read_archive_from_reader(bytes, &budget_of(bytes), false, false).err())
+        .or_else(|| limit(shadowed_member(bytes, &[]).err()))
 }
 
 /// [`read_archive_bytes_to_map`] that additionally refuses any archive an
@@ -611,9 +616,9 @@ fn members_of_tar<R: Read>(
 
         // The header-declared size is attacker-controlled. Reject a
         // member that does not fit in what is left of the archive's budget
-        // *before* allocating, so a single u64::MAX claim can't OOM the
-        // process via `Vec::with_capacity`: what a header may claim is
-        // bounded by the budget, and so by the archive's own size.
+        // *before* reading it: what a header may claim is bounded by the
+        // budget, and so by the archive's own size. The buffer is then
+        // grown as the content arrives ([`read_member`]).
         let size = entry.size();
         let unpacked = entry.raw_file_position();
         if size > budget.bytes().saturating_sub(unpacked) {
@@ -622,11 +627,7 @@ fn members_of_tar<R: Read>(
             ));
         }
 
-        // `size` is within the budget (512 MiB at most), so the cast to
-        // `usize` is safe on all targets we support.
-        let mut bytes = Vec::with_capacity(size as usize);
-        entry.read_to_end(&mut bytes)?;
-        out.insert(normalized, bytes);
+        out.insert(normalized, read_member(&mut entry, size)?);
     }
 
     Ok(out)
@@ -857,6 +858,47 @@ mod tests {
 
     /// Write a `.tar.gz` whose single regular-file entry carries `long_name`
     /// via a GNU `././@LongLink` (typeflag `L`) pseudo-entry. This is the only
+/// What is reserved for a member before any of its content is read.
+const MEMBER_FIRST_RESERVE: usize = 128 * 1024;
+
+/// Up to `size` bytes of a member, from `entry`; fewer when the input ends
+/// first, which the walk then finds at the next header.
+///
+/// The size comes from the member's header, its author's claim, and is
+/// within what is left of the archive's budget: up to 512 MiB, for an
+/// archive of five megabytes. So the buffer is not reserved in one piece on
+/// that claim. It starts at [`MEMBER_FIRST_RESERVE`] and doubles as the
+/// content arrives, up to `size` and never past it, and a reservation the
+/// machine cannot make is [`ArchiveError::TooLarge`], where
+/// `Vec::with_capacity` aborts the process.
+fn read_member(entry: &mut impl Read, size: u64) -> Result<Vec<u8>, ArchiveError> {
+    use crate::patch::archive_limits::no_memory_for;
+    let no_memory = || ArchiveError::TooLarge(no_memory_for(size));
+    let wanted = usize::try_from(size).map_err(|_| no_memory())?;
+    let mut bytes: Vec<u8> = Vec::new();
+    while bytes.len() < wanted {
+        let held = bytes.len();
+        let more = (wanted - held).min(held.max(MEMBER_FIRST_RESERVE));
+        bytes.try_reserve_exact(more).map_err(|_| no_memory())?;
+        bytes.resize(held + more, 0);
+        let mut filled = held;
+        while filled < bytes.len() {
+            match entry.read(&mut bytes[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let ended = filled < bytes.len();
+        bytes.truncate(filled);
+        if ended {
+            break;
+        }
+    }
+    Ok(bytes)
+}
+
     /// way to smuggle bytes a plain ustar name field can't hold — notably an
     /// embedded NUL (the ustar name field is NUL-terminated).
     fn write_gnu_longname_archive(path: &Path, long_name: &[u8], data: &[u8]) {
@@ -1550,3 +1592,51 @@ mod tests {
         );
     }
 }
+    /// A limit that only the check for a second entry meets, in the part of
+    /// a tarball the decoder does not read, is named like any other: here a
+    /// second gzip member of 80 MiB of zeros after a whole package.
+    #[test]
+    fn a_limit_met_past_the_first_gzip_member_is_named() {
+        let files = vec!["package/index.js".to_string()];
+        let package = raw_tar_gz(&[
+            ("package/package.json", FILE, b"{}"),
+            ("package/index.js", FILE, b"patched"),
+        ]);
+        let tgz = [package, gzip(&vec![0u8; 80 * MIB])].concat();
+        assert!(tgz.len() < 128 * 1024, "{}", tgz.len());
+
+        // The decoder ends at the first member, within every limit.
+        assert_eq!(read_archive_bytes_to_map(&tgz).unwrap().len(), 2);
+        let why = too_large(shadowed_member(&tgz, &files));
+        assert!(
+            why.starts_with("it unpacks to more than 64 MiB, over 100 times its own size (")
+                && why.ends_with(" KiB) and the 64 MiB every archive may use"),
+            "{why}"
+        );
+        assert_eq!(limit_exceeded(&tgz), Some(why));
+    }
+
+    /// The size in a member's header is its author's claim. Before any of
+    /// the content is read it reserves 128 KiB at most, however much the
+    /// archive's budget would allow it, and the buffer then grows with what
+    /// arrives, up to the declared size and never past it.
+    #[test]
+    fn a_members_declared_size_alone_reserves_little() {
+        // 400 MiB claimed, ten bytes there.
+        let bytes = read_member(&mut &b"ten bytes!"[..], 400 * MIB as u64).unwrap();
+        assert_eq!(bytes, b"ten bytes!");
+        assert!(
+            bytes.capacity() <= 128 * 1024,
+            "{} bytes reserved for ten",
+            bytes.capacity()
+        );
+
+        let content = noise(3 * MIB + 17);
+        let bytes = read_member(&mut &content[..], content.len() as u64).unwrap();
+        assert_eq!(bytes, content);
+        assert_eq!(bytes.capacity(), content.len());
+        // No more than the declared size is taken from a longer input.
+        let bytes = read_member(&mut &content[..], 1000).unwrap();
+        assert_eq!(bytes, content[..1000]);
+    }
+

@@ -199,6 +199,25 @@ impl Budget {
     }
 }
 
+/// The error text of an archive with a member there is no memory to hold:
+/// a limit of the machine, met before any of the archive's own.
+pub(crate) fn no_memory_for(member_bytes: u64) -> String {
+    format!(
+        "it holds a member of {}, more than there is memory for",
+        size(member_bytes)
+    )
+}
+
+/// The error text of an archive of `archive_len` bytes on disk that is not
+/// read at all, being larger than the `max` bytes an archive is read up to.
+pub(crate) fn larger_on_disk(archive_len: u64, max: u64) -> String {
+    format!(
+        "it is {} on disk, over the {} a committed artifact is read up to",
+        size(archive_len),
+        size(max)
+    )
+}
+
 /// `bytes` rounded up to whole KiB below 1 MiB and to whole MiB above, so a
 /// size just past a limit never prints as the limit.
 fn size(bytes: u64) -> String {
@@ -365,6 +384,15 @@ mod tests {
             middling.exceeded(Unpacked::Declared(300 * MIB)),
             "it unpacks to 300 MiB, over 100 times its own size (2 MiB) and the 64 MiB every \
              archive may use"
+        );
+
+        assert_eq!(
+            no_memory_for(300 * MIB),
+            "it holds a member of 300 MiB, more than there is memory for"
+        );
+        assert_eq!(
+            larger_on_disk(512 * MIB + 1, 512 * MIB),
+            "it is 513 MiB on disk, over the 512 MiB a committed artifact is read up to"
         );
     }
 

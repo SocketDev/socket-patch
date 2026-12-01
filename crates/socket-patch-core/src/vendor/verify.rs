@@ -116,15 +116,17 @@ pub async fn verify_vendored_patch_record(
         let members = tokio::task::spawn_blocking(move || {
             let (file, meta) = crate::utils::fs::open_regular_file_sync(&artifact)
                 .map_err(|_| "vendor_artifact_unreadable")?;
+            // Larger on disk than an artifact is read up to: too large,
+            // like one past a limit of its reader, and not read at all.
             if meta.len() > MAX_HEALTH_HASH_BYTES {
-                return Err("vendor_artifact_unreadable".into());
+                return Err(ARTIFACT_TOO_LARGE.into());
             }
             let mut bytes = Vec::new();
             file.take(MAX_HEALTH_HASH_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|_| "vendor_artifact_unreadable")?;
             if bytes.len() as u64 > MAX_HEALTH_HASH_BYTES {
-                return Err("vendor_artifact_unreadable".into());
+                return Err(ARTIFACT_TOO_LARGE.into());
             }
             super::pypi_distribution::read_members(&bytes, &name).map_err(unread_tag)
         })
@@ -198,14 +200,14 @@ pub async fn verify_vendored_patch_record(
             let (file, meta) = crate::utils::fs::open_regular_file_sync(&artifact)
                 .map_err(|_| "vendor_artifact_unreadable".to_string())?;
             if meta.len() > MAX_HEALTH_HASH_BYTES {
-                return Err("vendor_artifact_unreadable".to_string());
+                return Err(ARTIFACT_TOO_LARGE.to_string());
             }
             let mut bytes = Vec::new();
             file.take(MAX_HEALTH_HASH_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|_| "vendor_artifact_unreadable".to_string())?;
             if bytes.len() as u64 > MAX_HEALTH_HASH_BYTES {
-                return Err("vendor_artifact_unreadable".to_string());
+                return Err(ARTIFACT_TOO_LARGE.to_string());
             }
             match crate::patch::package::shadowed_member(&bytes, &patched_files) {
                 Ok(None) => {}
@@ -1223,12 +1225,15 @@ pub async fn describe_artifact_failure(
         ArtifactHealth::Corrupt { reason }
             if reason == ARTIFACT_TOO_LARGE && !path.ends_with(".jar") =>
         {
-            // Which limit, from the reader that met it.
+            // Which limit: its size on disk, or the one its reader met.
             let (artifact, name) = (project_root.join(path), path.clone());
             let limit = tokio::task::spawn_blocking(move || {
                 let (file, metadata) = crate::utils::fs::open_regular_file_sync(&artifact).ok()?;
                 if metadata.len() > MAX_HEALTH_HASH_BYTES {
-                    return None;
+                    return Some(crate::patch::archive_limits::larger_on_disk(
+                        metadata.len(),
+                        MAX_HEALTH_HASH_BYTES,
+                    ));
                 }
                 let mut bytes = Vec::new();
                 file.take(MAX_HEALTH_HASH_BYTES)
@@ -3113,13 +3118,13 @@ mod tests {
         assert!(err.contains("exceeds 10000 files"), "got: {err}");
     }
 
-    /// A committed artifact grown past the 512 MiB health-hash cap whose
-    /// TAIL is still a valid wheel (zip readers resolve the archive offset
-    /// past leading garbage) verifies member-wise but must classify
-    /// Corrupt/unreadable: the ledger-sha cross-check cannot vouch for
-    /// bytes it refuses to hash.
+    /// A committed artifact grown past the 512 MiB an artifact is read up
+    /// to, whose TAIL is still a valid wheel (zip readers resolve the
+    /// archive offset past leading garbage), is not read at all: it is too
+    /// large, and the check says how large it is on disk. It was "cannot be
+    /// read", which named no limit.
     #[tokio::test]
-    async fn oversize_artifact_with_valid_zip_tail_is_corrupt_unreadable() {
+    async fn oversize_artifact_with_valid_zip_tail_is_too_large() {
         use std::io::{Seek, SeekFrom};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -3144,21 +3149,103 @@ mod tests {
         let mut ent = entry("pypi", UUID, &rel);
         ent.artifact.sha256 = "0".repeat(64);
 
-        // Precondition: the zip reader tolerates the prefix, so member
-        // verification alone would bless the artifact…
-        assert!(
-            verify_vendored_patch_record(root, &ent, &rec)
-                .await
-                .is_err(),
-            "member verification also refuses oversized archives"
-        );
-        // …and only the whole-file arm catches it: file_sha256_hex bails
-        // on the size cap, so the recorded sha is unverifiable.
         assert_eq!(
-            check_vendored_artifact(root, &ent, &rec).await,
+            verify_vendored_patch_record(root, &ent, &rec).await,
+            Err("vendor_artifact_too_large".to_string())
+        );
+        let health = check_vendored_artifact(root, &ent, &rec).await;
+        assert_eq!(
+            health,
             ArtifactHealth::Corrupt {
-                reason: "vendor_artifact_unreadable".to_string()
+                reason: "vendor_artifact_too_large".to_string()
             }
+        );
+        assert_eq!(
+            describe_artifact_failure(root, &ent, &health)
+                .await
+                .unwrap(),
+            format!(
+                "committed artifact {rel} is past the limits archives are read within: it is \
+                 513 MiB on disk, over the 512 MiB a committed artifact is read up to \
+                 (vendor_artifact_too_large), so its contents were not checked; run \
+                 `socket-patch repair` to restore it, then commit it"
+            )
+        );
+    }
+
+    /// The same for a committed npm tarball: one byte more on disk than an
+    /// artifact is read up to.
+    #[tokio::test]
+    async fn a_committed_tarball_larger_on_disk_than_is_read_is_too_large() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rel = format!(".socket/vendor/npm/{UUID}/x-1.0.0.tgz");
+        let tgz = root.join(&rel);
+        std::fs::create_dir_all(tgz.parent().unwrap()).unwrap();
+        // Sparse: nothing of it is read.
+        std::fs::File::create(&tgz)
+            .unwrap()
+            .set_len(MAX_HEALTH_HASH_BYTES + 1)
+            .unwrap();
+        let rec = record(UUID, "package/index.js");
+        let mut ent = entry("npm", UUID, &rel);
+        ent.artifact.sha256 = "ab".repeat(32);
+
+        assert_eq!(
+            verify_vendored_patch_record(root, &ent, &rec).await,
+            Err("vendor_artifact_too_large".to_string())
+        );
+        let health = check_vendored_artifact(root, &ent, &rec).await;
+        let why = describe_artifact_failure(root, &ent, &health)
+            .await
+            .unwrap();
+        assert!(
+            why.contains(
+                "is past the limits archives are read within: it is 513 MiB on disk, over the \
+                 512 MiB a committed artifact is read up to (vendor_artifact_too_large)"
+            ),
+            "{why}"
+        );
+    }
+
+    /// A limit met only where the check for a second entry reads, past the
+    /// first gzip member of a committed npm tarball, is named by
+    /// `vendor --check` like one the decoder meets.
+    #[tokio::test]
+    async fn a_limit_met_past_the_first_gzip_member_of_a_committed_tarball_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rel = format!(".socket/vendor/npm/{UUID}/x-1.0.0.tgz");
+        let tgz = root.join(&rel);
+        std::fs::create_dir_all(tgz.parent().unwrap()).unwrap();
+        write_tgz(&tgz, "package/index.js", PATCHED);
+        // A second gzip member: 80 MiB of zeros in some 80 KiB.
+        let mut member = GzEncoder::new(
+            std::fs::OpenOptions::new().append(true).open(&tgz).unwrap(),
+            flate2::Compression::new(6),
+        );
+        member.write_all(&vec![0u8; 80 * 1024 * 1024]).unwrap();
+        member.finish().unwrap();
+        let rec = record(UUID, "package/index.js");
+        let mut ent = entry("npm", UUID, &rel);
+        ent.artifact.sha256 = "ab".repeat(32);
+
+        let health = check_vendored_artifact(root, &ent, &rec).await;
+        assert_eq!(
+            health,
+            ArtifactHealth::Corrupt {
+                reason: "vendor_artifact_too_large".to_string()
+            }
+        );
+        let why = describe_artifact_failure(root, &ent, &health)
+            .await
+            .unwrap();
+        assert!(
+            why.contains(
+                "is past the limits archives are read within: it unpacks to more than 64 MiB, \
+                 over 100 times its own size ("
+            ),
+            "{why}"
         );
     }
 }
