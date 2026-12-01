@@ -1701,7 +1701,7 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
 
   | Signature | Where it is checked |
   |---|---|
-  | Strong name | .NET 5+ and .NET Core never validate it. .NET Framework skips validation by default for a fully signed assembly that a full-trust application loads from its own directory (the strong-name bypass); it validates where the bypass is turned off (`AllowStrongNameBypass`, `bypassTrustedAppStrongNames`), in partial trust, and when an assembly is added to the Global Assembly Cache. |
+  | Strong name | .NET 5+ and .NET Core never validate it. .NET Framework skips validation by default for a fully signed assembly that a full-trust application loads from its own directory (the strong-name bypass); it validates where the bypass is turned off (`AllowStrongNameBypass`, `bypassTrustedAppStrongNames`) or does not apply (partial trust, a delay-signed assembly, one loaded from outside the application directory), and it checks an assembly's integrity when it is added to the Global Assembly Cache. |
   | Authenticode | Where a policy or a tool verifies publisher signatures: App Control for Business (WDAC) signer rules, AppLocker publisher rules, `signtool verify`. |
 
   The check compares the original file with the patched one; it does not verify a

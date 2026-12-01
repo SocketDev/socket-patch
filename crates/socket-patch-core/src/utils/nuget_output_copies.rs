@@ -380,7 +380,7 @@ impl Audit {
             ),
             Direction::RolledBack => (
                 "patched",
-                "The rollback restored the package, not what was built from it.",
+                "The package was restored, not what was built from it.",
             ),
         };
         let mut detail = format!(
@@ -445,7 +445,7 @@ mod tests {
     impl Project {
         fn new() -> Self {
             let tmp = tempfile::tempdir().unwrap();
-            let root = tmp.path().canonicalize().unwrap().join("app");
+            let root = tmp.path().join("app");
             let project = Self { _tmp: tmp, root };
             project.write("app.csproj", b"<Project/>");
             project.write(
@@ -745,7 +745,7 @@ mod tests {
             rolled_back[0].1.contains("still hold the patched file: ")
                 && rolled_back[0]
                     .1
-                    .contains("The rollback restored the package, not what was built from it."),
+                    .contains("The package was restored, not what was built from it."),
             "{}",
             rolled_back[0].1
         );

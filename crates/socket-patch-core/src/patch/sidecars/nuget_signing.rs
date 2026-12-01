@@ -227,11 +227,21 @@ fn content_digest(bytes: &[u8], uncovered: &[Uncovered<'_>]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// What signs a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Signatures {
+    strong_name: Option<Signature>,
+    authenticode: Option<Signature>,
+    /// The signed flag over an all-zero signature (public signing): no
+    /// strong-name signature, but not the delay-signed shape either.
+    blank_strong_name: bool,
+}
+
 /// The strong-name and Authenticode signatures of `bytes`, `None` each
 /// when the file is not signed that way (or is not a PE image at all).
-fn signatures_of(bytes: &[u8]) -> (Option<Signature>, Option<Signature>) {
+fn signatures_of(bytes: &[u8]) -> Signatures {
     let Some(pe) = read_pe(bytes) else {
-        return (None, None);
+        return Signatures::default();
     };
     let empty = 0..0;
     let certificate = pe.certificate.as_ref().unwrap_or(&empty);
@@ -249,24 +259,28 @@ fn signatures_of(bytes: &[u8]) -> (Option<Signature>, Option<Signature>) {
             ],
         ),
     });
-    let strong_name = pe
+    // All zeros: public signing, which reserves the blob unsigned.
+    let signed_blob = pe
         .strong_name
         .as_ref()
-        // All zeros: public signing, which reserves the blob unsigned.
-        .filter(|blob| bytes[(*blob).clone()].iter().any(|byte| *byte != 0))
-        .map(|blob| Signature {
-            blob: Sha256::digest(&bytes[blob.clone()]).into(),
-            content: content_digest(
-                bytes,
-                &[
-                    Uncovered::Field(&pe.checksum),
-                    Uncovered::Field(&pe.certificate_entry),
-                    Uncovered::Table(certificate),
-                    Uncovered::Field(blob),
-                ],
-            ),
-        });
-    (strong_name, authenticode)
+        .filter(|blob| bytes[(*blob).clone()].iter().any(|byte| *byte != 0));
+    let strong_name = signed_blob.map(|blob| Signature {
+        blob: Sha256::digest(&bytes[blob.clone()]).into(),
+        content: content_digest(
+            bytes,
+            &[
+                Uncovered::Field(&pe.checksum),
+                Uncovered::Field(&pe.certificate_entry),
+                Uncovered::Table(certificate),
+                Uncovered::Field(blob),
+            ],
+        ),
+    });
+    Signatures {
+        strong_name,
+        authenticode,
+        blank_strong_name: pe.strong_name.is_some() && signed_blob.is_none(),
+    }
 }
 
 /// Read `path` whole when it is a regular file of a plausible size.
@@ -336,13 +350,15 @@ pub async fn snapshot<'a>(
         files: targets
             .into_iter()
             .filter_map(|(key, path)| {
-                let (strong_name, authenticode) = signatures_of(&read_assembly(&path)?);
-                (strong_name.is_some() || authenticode.is_some()).then_some(SignedFile {
-                    key,
-                    path,
-                    strong_name,
-                    authenticode,
-                })
+                let signed = signatures_of(&read_assembly(&path)?);
+                (signed.strong_name.is_some() || signed.authenticode.is_some()).then_some(
+                    SignedFile {
+                        key,
+                        path,
+                        strong_name: signed.strong_name,
+                        authenticode: signed.authenticode,
+                    },
+                )
             })
             .collect(),
     })
@@ -366,6 +382,9 @@ enum Change {
     Stale,
     /// The patched file carries no signature of that kind.
     Removed,
+    /// The patched file has the strong-name signed flag over an all-zero
+    /// signature (public signing): not signed, and not delay-signed.
+    Blank,
 }
 
 /// What the write did to one signature: `None` when the original had
@@ -390,11 +409,15 @@ fn invalidated(before: &Snapshot, written: &[String]) -> Vec<Invalidated> {
         .iter()
         .filter(|file| written.contains(&file.key))
         .filter_map(|file| {
-            let (strong_name, authenticode) = signatures_of(&read_assembly(&file.path)?);
+            let patched = signatures_of(&read_assembly(&file.path)?);
+            let strong_name = match change(file.strong_name, patched.strong_name) {
+                Some(Change::Removed) if patched.blank_strong_name => Some(Change::Blank),
+                other => other,
+            };
             let found = Invalidated {
                 file: normalize_file_path(&file.key).to_string(),
-                strong_name: change(file.strong_name, strong_name),
-                authenticode: change(file.authenticode, authenticode),
+                strong_name,
+                authenticode: change(file.authenticode, patched.authenticode),
             };
             (found.strong_name.is_some() || found.authenticode.is_some()).then_some(found)
         })
@@ -445,11 +468,11 @@ fn message(found: &[Invalidated]) -> String {
     );
     if strong_name {
         text.push_str(
-            " Strong-name signatures are never validated by .NET 5+ or .NET Core; .NET \
-             Framework checks one when an assembly is added to the Global Assembly Cache, and \
-             on load only where its strong-name bypass does not apply (the bypass, on by \
-             default, covers fully signed assemblies that a full-trust application loads from \
-             its own directory).",
+            " Strong-name signatures are never validated by .NET 5+ or .NET Core. .NET \
+             Framework validates one on load only where its strong-name bypass does not apply \
+             (the bypass, on by default, covers fully signed assemblies that a full-trust \
+             application loads from its own directory), and checks an assembly's integrity \
+             when it is added to the Global Assembly Cache.",
         );
         if found.iter().any(|f| f.strong_name == Some(Change::Removed)) {
             text.push_str(
@@ -610,8 +633,9 @@ mod tests {
             assert_eq!(&image[pe.certificate.clone().unwrap()], CERTIFICATE);
             assert_eq!(pe.certificate_entry.len(), 8);
             assert_eq!(pe.checksum.len(), 4);
-            let (strong_name, authenticode) = signatures_of(&image);
-            assert!(strong_name.is_some() && authenticode.is_some());
+            let signed = signatures_of(&image);
+            assert!(signed.strong_name.is_some() && signed.authenticode.is_some());
+            assert!(!signed.blank_strong_name);
         }
     }
 
@@ -622,12 +646,12 @@ mod tests {
     fn public_signed_delay_signed_and_unsigned_are_not_strong_name_signed() {
         let zeros = [0u8; 128];
         let cases = [
-            ("public signed", 0x9, Some(&zeros[..])),
-            ("delay signed", 0x1, Some(BLOB)),
-            ("unsigned", 0x1, None),
-            ("flag over no blob", 0x9, None),
+            ("public signed", 0x9, Some(&zeros[..]), true),
+            ("delay signed", 0x1, Some(BLOB), false),
+            ("unsigned", 0x1, None, false),
+            ("flag over no blob", 0x9, None, false),
         ];
-        for (name, flags, strong_name) in cases {
+        for (name, flags, strong_name, blank) in cases {
             let image = assembly(&Assembly {
                 flags,
                 strong_name,
@@ -635,7 +659,11 @@ mod tests {
                 ..Assembly::default()
             });
             assert!(read_pe(&image).is_some(), "{name}: still a PE image");
-            assert_eq!(signatures_of(&image), (None, None), "{name}");
+            let expected = Signatures {
+                blank_strong_name: blank,
+                ..Signatures::default()
+            };
+            assert_eq!(signatures_of(&image), expected, "{name}");
         }
     }
 
@@ -650,7 +678,7 @@ mod tests {
             &[0u8; 4096],
         ] {
             assert!(read_pe(bytes).is_none());
-            assert_eq!(signatures_of(bytes), (None, None));
+            assert_eq!(signatures_of(bytes), Signatures::default());
         }
     }
 
@@ -725,14 +753,21 @@ mod tests {
     #[test]
     fn the_signed_content_leaves_out_what_no_signature_covers() {
         let image = signed(b"code");
-        let (strong_name, authenticode) = signatures_of(&image);
+        let Signatures {
+            strong_name,
+            authenticode,
+            ..
+        } = signatures_of(&image);
         let pe = read_pe(&image).unwrap();
 
         // The checksum and the certificate table are outside both.
         let mut other = image.clone();
         other[pe.checksum.clone()].fill(0x11);
         other[pe.certificate.clone().unwrap()].fill(0x22);
-        let (strong_name_2, authenticode_2) = signatures_of(&other);
+        let (strong_name_2, authenticode_2) = {
+            let signed = signatures_of(&other);
+            (signed.strong_name, signed.authenticode)
+        };
         assert_eq!(strong_name.unwrap().content, strong_name_2.unwrap().content);
         assert_eq!(
             authenticode.unwrap().content,
@@ -743,7 +778,10 @@ mod tests {
         // The strong-name blob is inside what Authenticode covers.
         let mut resigned = image.clone();
         resigned[pe.strong_name.clone().unwrap()].fill(0x33);
-        let (strong_name_3, authenticode_3) = signatures_of(&resigned);
+        let (strong_name_3, authenticode_3) = {
+            let signed = signatures_of(&resigned);
+            (signed.strong_name, signed.authenticode)
+        };
         assert_eq!(strong_name.unwrap().content, strong_name_3.unwrap().content);
         assert_ne!(
             authenticode.unwrap().content,
@@ -785,12 +823,13 @@ mod tests {
             "NuGet: the patch replaced lib/net6.0/Lib.dll, which was strong-name and \
              Authenticode signed; the patched file carries no valid signature of either kind, \
              because a signature only fits the bytes it was made for. Strong-name signatures \
-             are never validated by .NET 5+ or .NET Core; .NET Framework checks one when an \
-             assembly is added to the Global Assembly Cache, and on load only where its \
-             strong-name bypass does not apply (the bypass, on by default, covers fully signed \
-             assemblies that a full-trust application loads from its own directory). An \
-             Authenticode signature matters where a policy or a tool verifies publisher \
-             signatures, such as App Control for Business or AppLocker publisher rules."
+             are never validated by .NET 5+ or .NET Core. .NET Framework validates one on load \
+             only where its strong-name bypass does not apply (the bypass, on by default, \
+             covers fully signed assemblies that a full-trust application loads from its own \
+             directory), and checks an assembly's integrity when it is added to the Global \
+             Assembly Cache. An Authenticode signature matters where a policy or a tool \
+             verifies publisher signatures, such as App Control for Business or AppLocker \
+             publisher rules."
         );
     }
 
@@ -842,6 +881,13 @@ mod tests {
             .message
             .starts_with("NuGet: the patch replaced lib/net6.0/Lib.dll, which was strong-name signed; the patched file carries no valid signature of that kind"));
         assert!(!advisory.message.contains("Authenticode"));
+        // The signed flag is still set: the runtime does not read this
+        // file as delay-signed, so the message must not say it does.
+        assert!(
+            !advisory.message.contains("delay-signed"),
+            "{}",
+            advisory.message
+        );
     }
 
     /// A patched file with other signature bytes was signed again: whether

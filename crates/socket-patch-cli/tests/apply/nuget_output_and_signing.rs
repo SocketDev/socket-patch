@@ -342,8 +342,8 @@ fn rollback_names_output_copies_that_still_hold_the_patch() {
         stale_details(&env),
         [format!(
             "{PURL}: 1 copy of Newtonsoft.Json.dll under this project's bin and publish \
-             directories still holds the patched file: {}. The rollback restored the package, \
-             not what was built from it. `dotnet build` (or `dotnet publish`) copies the \
+             directories still holds the patched file: {}. The package was restored, not what \
+             was built from it. `dotnet build` (or `dotnet publish`) copies the \
              package's file into the output it writes, one configuration per run: rebuild or \
              republish each output listed, or delete it. Output written to another directory \
              was not searched.",
