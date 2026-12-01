@@ -4324,9 +4324,10 @@ statement. One case keeps its older name: a vendored jar that `vex` cannot open 
 refused by verification as `vendor_artifact_unreadable` or
 `vendor_artifact_too_large`, and that reason is the one reported; only a run that does
 not verify (`--no-verify`) omits it under `multi_release_unpatched_copy`. A vendored
-jar that is missing is the same case: `vendor_artifact_missing` (or the wiring check
-of a layout whose wiring needs the jar, `vendor_unwired`) is the reason reported
-when verification runs, and `--no-verify` omits it under
+jar that is missing, or whose tree lacks another of its files, is the same case.
+Where the layout's wiring check reads the tree (Gradle), the entry is `vendor_unwired`
+with or without verification, as before. Otherwise verification reports
+`vendor_artifact_missing`, and `--no-verify` omits the entry under
 `multi_release_unpatched_copy`, where it used to write the statement.
 
 | Mode | Where | What happens |

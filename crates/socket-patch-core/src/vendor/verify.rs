@@ -120,20 +120,31 @@ pub async fn vendored_jar_versioned_copies(
     entry: &VendorEntry,
     record: &PatchRecord,
 ) -> Option<VendoredJarCopies> {
-    let artifact = checked_artifact_path(project_root, entry, record).ok()?;
+    use crate::patch::multi_release::{check_file_off_thread, Finding};
+    let clause = |found: &Finding| {
+        let what = found.describe(&entry.artifact.path);
+        format!("{what}; {}", found.no_statement())
+    };
+    let artifact = match checked_artifact_path(project_root, entry, record) {
+        Ok(artifact) => artifact,
+        // A JVM tree that lacks one of its files, the jar among them, has
+        // no path to hand out: its jar was not checked either.
+        Err(tag) if tag == "vendor_artifact_missing" && entry.artifact.path.ends_with(".jar") => {
+            let unchecked = Finding {
+                copies: Vec::new(),
+                unchecked: Some("a file of its vendored tree is missing".to_string()),
+            };
+            return Some(VendoredJarCopies::Unchecked(clause(&unchecked)));
+        }
+        Err(_) => return None,
+    };
     if artifact.extension().is_none_or(|ext| ext != "jar") {
         return None;
     }
-    let files = record.files.clone();
-    let found = crate::patch::multi_release::check_file_off_thread(artifact, files).await?;
-    let what = format!(
-        "{}; {}",
-        found.describe(&entry.artifact.path),
-        found.no_statement()
-    );
+    let found = check_file_off_thread(artifact, record.files.clone()).await?;
     Some(match found.copies.is_empty() {
-        true => VendoredJarCopies::Unchecked(what),
-        false => VendoredJarCopies::Found(what),
+        true => VendoredJarCopies::Unchecked(clause(&found)),
+        false => VendoredJarCopies::Found(clause(&found)),
     })
 }
 
