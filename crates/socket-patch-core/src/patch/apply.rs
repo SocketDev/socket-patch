@@ -810,6 +810,17 @@ const SAVED_PREFIX: &str = ".socket-orig-";
 const OPTIONAL_STAGE_PREFIX: &str = ".socket-optional-stage-";
 const OPTIONAL_SAVED_PREFIX: &str = ".socket-optional-orig-";
 
+/// The prefixes of the sibling names a change of a [`PackageWrite`] goes
+/// by, `(stage, set-aside original)`: every file the write puts beside an
+/// optional change carries a name of the optional pair.
+fn side_prefixes(optional: bool) -> (&'static str, &'static str) {
+    if optional {
+        (OPTIONAL_STAGE_PREFIX, OPTIONAL_SAVED_PREFIX)
+    } else {
+        (".socket-stage-", SAVED_PREFIX)
+    }
+}
+
 /// The sibling name an original is left under when [`PackageWrite::undo`]
 /// could not put it back. [`sweep_stale_stages`] never removes it: it is
 /// the only copy of what the file held.
@@ -965,17 +976,33 @@ fn is_stale_stage(entry: &std::fs::DirEntry, older_than: std::time::Duration) ->
 /// inode back (bytes, mode, owner, times and its other links). Where the
 /// filesystem has no hard links, or refuses this one (Linux's
 /// `protected_hardlinks` for another user's file), a private copy with the
-/// same mode and owner stands in.
-fn save_original(dest: &Path, saved: &Path) -> std::io::Result<()> {
-    use crate::utils::fs::{stage_blocking, StageAttrs, StageSync};
+/// same mode and owner stands in ([`copy_original`]), staged under
+/// `stage_prefix` until it is renamed to `saved`.
+fn save_original(dest: &Path, saved: &Path, stage_prefix: &str) -> std::io::Result<()> {
     if std::fs::hard_link(dest, saved).is_ok() {
         return Ok(());
     }
+    let copy = copy_original(dest, stage_prefix)?;
+    std::fs::rename(copy.stage(), saved).inspect_err(|_| copy.discard())
+}
+
+/// A private copy of the entry at `dest`, with its mode and owner, staged
+/// beside it as `<stage_prefix><file name>-<uuid>`. A run killed before
+/// the copy gets its final name leaves it under that one, so the prefix is
+/// that of the change's own stage: whatever removes the leftover stages of
+/// the change removes this one with them.
+fn copy_original(dest: &Path, stage_prefix: &str) -> std::io::Result<crate::utils::fs::Staged> {
+    use crate::utils::fs::{stage_blocking_as, StageAttrs, StageSync};
     let meta = std::fs::metadata(dest)?;
     let bytes = crate::utils::fs::read_regular_to_bytes_sync(dest)?;
     // Synced like any stage: after an undo this copy IS the file.
-    let copy = stage_blocking(dest, &bytes, &StageAttrs::of(&meta), StageSync::Batched)?;
-    std::fs::rename(copy.stage(), saved).inspect_err(|_| copy.discard())
+    stage_blocking_as(
+        dest,
+        stage_prefix,
+        &bytes,
+        &StageAttrs::of(&meta),
+        StageSync::Batched,
+    )
 }
 
 impl PackageWrite {
@@ -1111,11 +1138,7 @@ impl PackageWrite {
         if crate::utils::group_commit::capture_write(&dest, content, existing.is_some()) {
             return Ok(None);
         }
-        let prefix = if optional {
-            OPTIONAL_STAGE_PREFIX
-        } else {
-            ".socket-stage-"
-        };
+        let (prefix, _) = side_prefixes(optional);
         let staged = stage_blocking_as(&dest, prefix, content, &attrs, StageSync::Batched)?;
         let warning = staged.owner_error.as_ref().map(|e| {
             let (uid, gid) = attrs.owner.unwrap_or_default();
@@ -1217,13 +1240,9 @@ impl PackageWrite {
         for index in 0..self.ops.len() {
             let op = &mut self.ops[index];
             if op.staged.is_some() && op.existed {
-                let prefix = if op.optional {
-                    OPTIONAL_SAVED_PREFIX
-                } else {
-                    SAVED_PREFIX
-                };
-                let saved = crate::utils::fs::stage_path(&op.dest, prefix);
-                if let Err(source) = save_original(&op.dest, &saved) {
+                let (stage_prefix, saved_prefix) = side_prefixes(op.optional);
+                let saved = crate::utils::fs::stage_path(&op.dest, saved_prefix);
+                if let Err(source) = save_original(&op.dest, &saved, stage_prefix) {
                     if op.optional {
                         op.skipped = Some(source.to_string());
                         continue;
@@ -5345,11 +5364,44 @@ mod tests {
         let saved = dir.path().join("saved");
         std::fs::write(&saved, b"in the way").unwrap();
 
-        save_original(&dest, &saved).unwrap();
+        save_original(&dest, &saved, side_prefixes(false).0).unwrap();
         assert_eq!(std::fs::read(&saved).unwrap(), b"old");
         let mode = std::fs::metadata(&saved).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o750);
         assert_eq!(names_in(dir.path()), ["a.js", "saved"]);
+    }
+
+    /// The copy that stands in for a hard link of an optional change's
+    /// original is staged under the change's own stage name. A run killed
+    /// before the copy gets its final name leaves it there, and the sweep
+    /// of an interrupted optional change removes it at once: under a
+    /// package file's stage name it would sit in the directory (a PyPI
+    /// `.dist-info`) for good, since nothing sweeps that directory for
+    /// package stages. A package file's copy keeps the package name, which
+    /// that sweep never takes.
+    #[tokio::test]
+    async fn the_copy_of_an_optional_changes_original_is_swept_with_its_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("RECORD");
+        std::fs::write(&dest, b"rows").unwrap();
+        let stage_name = |copy: &crate::utils::fs::Staged| {
+            let name = copy.stage().file_name().unwrap();
+            name.to_string_lossy().into_owned()
+        };
+
+        // What a kill between the copy and its rename leaves.
+        let copy = copy_original(&dest, side_prefixes(true).0).unwrap();
+        let name = stage_name(&copy);
+        assert!(name.starts_with(".socket-optional-stage-RECORD-"), "{name}");
+        assert_eq!(std::fs::read(copy.stage()).unwrap(), b"rows");
+        sweep_optional_leftovers(dir.path(), "RECORD").await;
+        assert_eq!(names_in(dir.path()), ["RECORD"]);
+
+        let copy = copy_original(&dest, side_prefixes(false).0).unwrap();
+        let name = stage_name(&copy);
+        assert!(name.starts_with(".socket-stage-RECORD-"), "{name}");
+        sweep_optional_leftovers(dir.path(), "RECORD").await;
+        assert_eq!(names_in(dir.path()), [name.as_str(), "RECORD"]);
     }
 
     /// The store fan-out merge: a failed copy fails the whole result with the
