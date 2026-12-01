@@ -1654,6 +1654,53 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   and a tripwire fails the build if the base version still resolves. See
   [Gradle](#gradle) for the rules and refusals; `redirect_gradle_manual_snippet` now
   appears only beside a refusal.
+* **Other copies of a patched class (Maven, every mode).** A patch replaces a class in
+  one jar. The JVM can load the same class from other places, and only one of them is
+  checked:
+  * **Multi-release jars: checked.** A jar whose manifest says `Multi-Release: true`
+    may hold a class once more per Java release, under `META-INF/versions/<n>/`, and a
+    Java runtime of release `<n>` or later loads that copy instead of the base one
+    (`log4j-api` and `h2` ship such jars). When a patch changes `a/B.class` and the jar
+    also holds `META-INF/versions/9/a/B.class`, that copy must be one the patch lists,
+    or hold the patched bytes. Otherwise the patched class is in the jar while Java 9
+    and later still run the old code, and socket-patch says so under one code in every
+    mode, `multi_release_unpatched_copy`, naming the jar, the class and the copy:
+    * agent mode: the jar is patched and stays patched, and `apply` reports the patch
+      as incomplete and exits 1 (`apply --check` reports the same as drift);
+    * vendored mode: the jar is vendored, with a `vendor_jvm_degraded` warning
+      (`reason: multi_release_unpatched_copy`), exit 0;
+    * hosted mode: nothing is said when the pin is written, because the jar is not
+      read then; `vex` reads the jar once a build has downloaded it;
+    * `vex` writes no statement for the package in any mode, since a statement would
+      say the vulnerable code cannot run.
+
+    Nothing is undone or refused: the base class is patched, which is what a Java 8
+    runtime loads. Running the command again does not clear it. It takes a patch that
+    lists the versioned copy, and the patch service is expected to publish patches
+    that do; this check is how the CLI notices one that does not. The rules are the
+    JDK's: the copies count only with `Multi-Release: true` in the main section of
+    the manifest (any letter case; any other value, or no such attribute, and the
+    entries under `META-INF/versions/` are never read), only under exactly
+    `META-INF/versions/<n>/` with a plain decimal `<n>`, and never for a name under
+    `META-INF/`. `<n>` counts from 8: the specification starts at 9, but JDK 17 and
+    later also load a copy under `META-INF/versions/8/`. A manifest that cannot be
+    read, in a jar that holds such a copy, is reported the same way (the copy may be
+    live). A record that replaces the jar file whole lists no classes, so nothing is
+    looked for in its jar.
+  * **Jars nested in an application archive: not detected.** A Spring Boot executable
+    jar keeps its dependencies under `BOOT-INF/lib/`, and a war under `WEB-INF/lib/`.
+    socket-patch patches the dependency your build resolves (in the local repository,
+    the Gradle cache or the vendored tree), so an archive built after the patch
+    holds the patched jar. An archive built before it, or one you only download,
+    still holds the old jar, and nothing here reads inside such archives or reports
+    them. Rebuild the application after patching.
+  * **Shaded, relocated or repackaged copies: not detected.** An uber jar or a
+    library that shades another one holds a copy of its classes, often under a
+    renamed package (`com.example.shaded.org.apache…`). That copy belongs to another
+    artifact with other coordinates, and a patch for the original does not reach it,
+    nor is it reported. When the shading happens in your own build (the Maven Shade
+    or Gradle Shadow plugin), the plugin takes the jar the build resolves, so a build
+    that runs after the patch shades the patched jar.
 * **NuGet locked mode (hosted + vendored).** With a `packages.lock.json` and
   `dotnet restore --locked-mode`, the rewritten `contentHash` pins the patched `.nupkg` —
   a tampered or wrong package fails restore with `NU1403`. Without a lockfile there is no
@@ -2082,6 +2129,13 @@ Guards:
   to come from the unpatched jar fails that copy (`gradle_transform_copy_stale`); one
   that cannot be matched is reported (`gradle_transform_copy_unverified`). Run
   `gradle --stop`, delete the named directories, and apply again.
+- **Multi-release jars.** A patched class that the jar also holds under
+  `META-INF/versions/<n>/`, without the patch, is what Java `<n>` and later load. The
+  jar is patched and left patched, and the patch is reported as incomplete
+  (`multi_release_unpatched_copy`, exit 1), in `~/.m2` as in the Gradle cache. Applying
+  again does not change it; it takes a patch that lists the versioned copy. See
+  **Other copies of a patched class** under
+  [Maven & NuGet caveats](#maven--nuget-caveats).
 - On Windows a jar held open by a daemon is reported as `gradle_jar_locked_by_daemon`.
   Run `gradle --stop` and retry.
 
@@ -2165,7 +2219,10 @@ Classifier jars a build declares are vendored too, and a derived `maven-metadata
 keeps ranges on the vendored version. Existing pgp-only verification entries, and the
 classifier jars the tree serves, get a checksum. Refusals use `vendor_jvm_shape_unsupported` /
 `vendor_jvm_upstream_unavailable`, and partial wiring uses `vendor_jvm_degraded`
-(VEX withheld). Each detail starts with `reason: <reason>:`. The tree root owns a
+(VEX withheld). Each detail starts with `reason: <reason>:`. One such reason is not
+about wiring: `multi_release_unpatched_copy`, for a vendored jar that holds a patched
+class again under `META-INF/versions/<n>/` without the patch (in a Maven, sbt or
+scala-cli build as well). The tree root owns a
 `.gitignore` (`!*`) so a `*.jar` rule (GitHub's stock Java.gitignore) cannot drop the
 vendored jars from the commit; a rule that ignores `.socket/` itself is refused
 (`vendor_artifact_gitignored`) before anything is written.
@@ -2183,7 +2240,11 @@ to come from the unpatched jar, or an older one that does not match the patched 
 withholds the statement (`vex_gradle_unpatched_copy`). A derived-cache walk cut short
 on a very large cache warns `vex_gradle_derived_cache_unchecked` and does not
 withhold; a derived-cache check that does not finish at all withholds the statement
-(`vex_gradle_derived_cache_check_failed`).
+(`vex_gradle_derived_cache_check_failed`). A multi-release jar that holds a patched
+class again under `META-INF/versions/<n>/`, without the patch, withholds it too
+(`multi_release_unpatched_copy`), whichever mode put the jar there: the installed
+jar in agent mode, the downloaded suffixed jar of a hosted pin, the committed jar of
+a vendored tree.
 
 ## Scala build tools: sbt, Mill, scala-cli
 
