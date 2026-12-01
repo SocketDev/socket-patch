@@ -426,29 +426,13 @@ fn invalidated(before: &Snapshot, written: &[String]) -> Vec<Invalidated> {
     found
 }
 
-/// The advisory text for `found` (not empty).
-fn message(found: &[Invalidated]) -> String {
-    let strong_name = found.iter().any(|f| f.strong_name.is_some());
-    let authenticode = found.iter().any(|f| f.authenticode.is_some());
-    let both = strong_name && authenticode;
-    // "and" only when every file had both signatures.
-    let every_file_both = found
-        .iter()
-        .all(|f| f.strong_name.is_some() && f.authenticode.is_some());
-    let kinds = match (both, every_file_both) {
-        (true, true) => "strong-name and Authenticode",
-        (true, false) => "strong-name or Authenticode",
-        (false, _) if strong_name => "strong-name",
-        (false, _) => "Authenticode",
-    };
-    let listed: Vec<&str> = found
-        .iter()
-        .take(MAX_LISTED)
-        .map(|f| f.file.as_str())
-        .collect();
-    let subject = match found {
-        [one] => one.file.clone(),
+/// `files` as the subject of a sentence: the one file, or a count with
+/// the first [`MAX_LISTED`] names.
+fn subject(files: &[&str]) -> String {
+    match files {
+        [one] => (*one).to_string(),
         many => {
+            let listed = &many[..many.len().min(MAX_LISTED)];
             let more = many.len() - listed.len();
             let tail = if more > 0 {
                 format!(", +{more} more")
@@ -457,15 +441,59 @@ fn message(found: &[Invalidated]) -> String {
             };
             format!("{} assemblies ({}{tail})", many.len(), listed.join(", "))
         }
+    }
+}
+
+/// The advisory text for `found` (not empty).
+///
+/// When every file lost the same kinds of signature the sentence is about
+/// them all. Otherwise each kind names the files that lost it: a file
+/// whose other signature was signed again is not judged, and must not be
+/// said to have lost both.
+fn message(found: &[Invalidated]) -> String {
+    let lost_strong_name: Vec<&str> = found
+        .iter()
+        .filter(|f| f.strong_name.is_some())
+        .map(|f| f.file.as_str())
+        .collect();
+    let lost_authenticode: Vec<&str> = found
+        .iter()
+        .filter(|f| f.authenticode.is_some())
+        .map(|f| f.file.as_str())
+        .collect();
+    let strong_name = !lost_strong_name.is_empty();
+    let authenticode = !lost_authenticode.is_empty();
+    let all: Vec<&str> = found.iter().map(|f| f.file.as_str()).collect();
+    let uniform = (!strong_name || lost_strong_name.len() == all.len())
+        && (!authenticode || lost_authenticode.len() == all.len());
+    let carry = |files: &[&str]| if files.len() == 1 { "carries" } else { "carry" };
+    let mut text = if uniform {
+        let one = all.len() == 1;
+        let both = strong_name && authenticode;
+        let kinds = match (strong_name, authenticode) {
+            (true, true) => "strong-name and Authenticode",
+            (true, false) => "strong-name",
+            _ => "Authenticode",
+        };
+        format!(
+            "NuGet: the patch replaced {}, which {} {kinds} signed; the patched {} no valid \
+             signature of {}, because a signature only fits the bytes it was made for.",
+            subject(&all),
+            if one { "was" } else { "were" },
+            if one { "file carries" } else { "files carry" },
+            if both { "either kind" } else { "that kind" },
+        )
+    } else {
+        format!(
+            "NuGet: the patch replaced signed assemblies, and a signature only fits the bytes \
+             it was made for: {} {} no valid strong-name signature, and {} {} no valid \
+             Authenticode signature.",
+            subject(&lost_strong_name),
+            carry(&lost_strong_name),
+            subject(&lost_authenticode),
+            carry(&lost_authenticode),
+        )
     };
-    let one = found.len() == 1;
-    let mut text = format!(
-        "NuGet: the patch replaced {subject}, which {} {kinds} signed; the patched {} no valid \
-         signature of {}, because a signature only fits the bytes it was made for.",
-        if one { "was" } else { "were" },
-        if one { "file carries" } else { "files carry" },
-        if both { "either kind" } else { "that kind" },
-    );
     if strong_name {
         text.push_str(
             " Strong-name signatures are never validated by .NET 5+ or .NET Core. .NET \
@@ -1000,6 +1028,59 @@ mod tests {
             .is_none());
     }
 
+    /// With several files the message must not claim a signature was lost
+    /// on a file where it was not judged. `A.dll` keeps its original
+    /// strong-name signature over new code and was signed again with
+    /// Authenticode (not judged); `B.dll` was signed again with a strong
+    /// name (not judged) and lost its Authenticode signature.
+    #[tokio::test]
+    async fn files_that_lost_different_signatures_are_worded_per_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        tokio::fs::create_dir_all(&lib).await.unwrap();
+        let keys = [
+            "package/lib/A.dll".to_string(),
+            "package/lib/B.dll".to_string(),
+        ];
+        for name in ["A.dll", "B.dll"] {
+            tokio::fs::write(lib.join(name), signed(b"vulnerable code"))
+                .await
+                .unwrap();
+        }
+        let before = snapshot(dir.path(), &keys).await;
+        let a = assembly(&Assembly {
+            flags: 0x9,
+            strong_name: Some(BLOB),
+            certificate: Some(&[0x88; 64]),
+            body: b"patched code!!!",
+            ..Assembly::default()
+        });
+        let b = assembly(&Assembly {
+            flags: 0x9,
+            strong_name: Some(&[0x77; 128]),
+            body: b"patched code!!!",
+            ..Assembly::default()
+        });
+        tokio::fs::write(lib.join("A.dll"), a).await.unwrap();
+        tokio::fs::write(lib.join("B.dll"), b).await.unwrap();
+        let message = signature_record("pkg:nuget/lib@1.0.0", before, &keys)
+            .await
+            .expect("each file lost one signature")
+            .advisory
+            .unwrap()
+            .message;
+        assert!(
+            message.starts_with(
+                "NuGet: the patch replaced signed assemblies, and a signature only fits the \
+                 bytes it was made for: lib/A.dll carries no valid strong-name signature, and \
+                 lib/B.dll carries no valid Authenticode signature. Strong-name signatures are \
+                 never validated"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("either kind"), "{message}");
+    }
+
     #[test]
     fn the_message_counts_and_caps_the_files_it_lists() {
         let found: Vec<Invalidated> = (0..5)
@@ -1009,12 +1090,14 @@ mod tests {
                 authenticode: (i == 0).then_some(Change::Stale),
             })
             .collect();
+        // File 0 lost both, the others the strong name only: per kind.
         let text = message(&found);
         assert!(
             text.starts_with(
-                "NuGet: the patch replaced 5 assemblies (lib/net0/Lib.dll, lib/net1/Lib.dll, \
-                 lib/net2/Lib.dll, +2 more), which were strong-name or Authenticode signed; \
-                 the patched files carry no valid signature of either kind"
+                "NuGet: the patch replaced signed assemblies, and a signature only fits the \
+                 bytes it was made for: 5 assemblies (lib/net0/Lib.dll, lib/net1/Lib.dll, \
+                 lib/net2/Lib.dll, +2 more) carry no valid strong-name signature, and \
+                 lib/net0/Lib.dll carries no valid Authenticode signature. Strong-name"
             ),
             "{text}"
         );
