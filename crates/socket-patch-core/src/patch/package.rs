@@ -241,10 +241,12 @@ pub(crate) fn read_archive_bytes_to_map_any_root(
 /// | is in what a header declares as content, by a size or behind a checksum with U+0085 before its digits | the second | the second (checksum: it fails) |
 /// | is in the content of a file whose header has a link name, or a newline and text after the NUL where one would be | the second | the first |
 ///
-/// pnpm 11.27.0 installs the second entry of the last row too (the size),
-/// installs no patched file whose own header has an empty name behind a
-/// PAX header that names it, and with Yarn 1 puts a file elsewhere whose
-/// header has a path prefix under the GNU magic.
+/// pnpm 11.27.0 was given the tarballs of the last two rows: it installs
+/// the second entry behind such a size, fails on such a checksum, and
+/// installs the first where a file has a link name. It installs no
+/// patched file whose own header has an empty name behind a PAX header
+/// that names it, and with Yarn 1 puts a file elsewhere whose header has
+/// a path prefix under the GNU magic.
 ///
 /// Listing such shapes does not end, so the check states what a tarball
 /// must be instead, and anything else is not canonical. The shape is what
