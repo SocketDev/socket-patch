@@ -160,7 +160,14 @@ neither does a root a conflicting declaration rules out; the poms below them
 are still placed. A parent that resolves the base version itself above a
 module that resolves another takes no pin either (`pin_would_move_module`):
 Maven's management always reaches the children, so there is no pin that
-patches the parent and leaves the child alone. `vex` attests the patch only
+patches the parent and leaves the child alone. Maven reads the version a
+module declares itself before any management, so no pin reaches a module that
+declares the artifact with a version of its own. One that requires the base
+version as a hard range (`[1.0]`) builds that version whatever the
+repositories list: it has no say in where a pin goes, a plan with nothing
+else to wire is refused (`nothing_wired`, with the `range` reason), and beside
+modules that are wired `vendor --check` names the declaration
+(`vendor_jvm_unattested`). `vex` attests the patch only
 when every module that resolves the base version is reached by its wiring. When no
 module of the build selects the base version the patch is skipped before
 anything is downloaded (`vendor_maven_version_not_selected`, exit 0, naming
