@@ -22,32 +22,44 @@
 //!
 //! An installed copy says which wheel it came from. An installer writes
 //! the wheel's `WHEEL` metadata into `<name>-<version>.dist-info`, and its
-//! `Tag:` lines are the tags of the wheel's file name. Two rules follow,
-//! and every reader that picks records for a copy shares them (`apply`,
-//! `apply --check`, `scan`, `get`, `rollback`, `vex`, `vendor`):
+//! `Tag:` lines are the tags of the wheel's file name. The record made
+//! from that wheel is the copy's own, and is matched as any record is, by
+//! its first file: a local change to another of its files is the mismatch
+//! policy's to judge.
 //!
-//! - the record made from the copy's own wheel is the copy's only record,
-//!   when it matches the copy ([`own_wheel_record`]). The sdist's record
-//!   of the same release, and any other record, is not applied to that
-//!   copy or judged on it. This is what `gem_ext` does for a platform
-//!   gem's copy and the ruby-platform record;
-//! - a platform wheel's record that the copy's metadata does not name as
-//!   its own is the copy's only when every file it replaces is the
-//!   copy's, not one ([`another_wheels_record`]). No flag relaxes this:
-//!   `--force` consents to overwriting local changes to the distribution
-//!   a patch was made for, not to writing one wheel's compiled files into
-//!   another's install.
+//! A record made from another artifact is the copy's only when every file
+//! it lists is ([`anothers_record`]): each file it replaces holds one side
+//! of the record, and each file it adds is absent or holds the patch. That
+//! is asked of
+//!
+//! - every other record of a release that has a record of the copy's own
+//!   wheel (the sdist's, another wheel's), and
+//! - a platform wheel's record on any copy that does not name that wheel.
+//!
+//! So a record that says the same as the copy's own (a pure wheel's and
+//! its sdist's, replacing the same module) is still the copy's, as it
+//! always was, and one that cannot be applied to the copy is not tried
+//! there. No flag relaxes this: `--force` consents to overwriting local
+//! changes to the distribution a patch was made for, not to writing one
+//! artifact's files into another's install.
+//!
+//! Every reader that picks records for a copy shares the rule: `apply`,
+//! and through
+//! [`select_installed_variants`](crate::patch::apply::select_installed_variants)
+//! `apply --check`, `scan`, `get`, `rollback` and `vex`. `vendor` commits
+//! one artifact per package, so there the copy's own record is the only
+//! one vendored ([`own_wheel_record`]).
 //!
 //! A copy with no `WHEEL` metadata (an `.egg-info` install), or one whose
-//! tags cannot be read, names no wheel: no record is its own, and a
-//! platform wheel's record has to match it file by file.
+//! tags cannot be read, names no wheel. No record is its own, and only a
+//! platform wheel's record is asked for every file.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use crate::crawlers::Ecosystem;
 use crate::manifest::schema::PatchFileInfo;
-use crate::patch::apply::{verify_file_patch, VerifyStatus};
+use crate::patch::apply::{mark_new_file_collision, verify_file_patch, VerifyStatus};
 use crate::patch::conda_copy::metadata_dir;
 use crate::utils::fs::read_regular_to_string;
 use crate::utils::purl::{parse_pypi_purl, purl_qualifier, strip_purl_qualifiers};
@@ -138,9 +150,6 @@ async fn installed_wheel(purl: &str, site_packages: &Path) -> Option<InstalledWh
 /// made from the wheel the copy in `site_packages` came from: the record
 /// that is the copy's own. `None`: the copy names no wheel, or no record
 /// was made from the one it names.
-///
-/// Every reader that picks records for a copy asks this: when the copy's
-/// own record matches it, that record alone is the copy's.
 pub async fn own_wheel_record<'k>(
     site_packages: &Path,
     keys: impl IntoIterator<Item = &'k str>,
@@ -151,36 +160,63 @@ pub async fn own_wheel_record<'k>(
     keys.find(|key| wheel.is_named_by(key))
 }
 
-/// Whether the record `key`, with `files`, is another wheel's than the
-/// copy in `site_packages`: it was made from a platform wheel, the copy's
-/// metadata does not name that wheel as the one it came from, and some
-/// file the record replaces holds neither side of the record there.
+/// Why the record `key`, with `files`, is another artifact's than the copy
+/// in `site_packages`: the first of its files, by name, that the copy
+/// does not hold as the record expects, and how it differs. `None` for a
+/// record that may be the copy's, which is then matched as any record is.
 ///
-/// A file the record adds says nothing, as for any other record.
-pub async fn another_wheels_record(
+/// `release` holds the purls of the release's records, `key` among them
+/// or not. The record is asked for every file when the copy's metadata
+/// does not name it as its own and either
+///
+/// - another record of `release` is the copy's own, or
+/// - the record was made from a platform wheel.
+///
+/// A replaced file must hold one side of the record. An added file must
+/// be absent or hold the patch: one that is there with other content is a
+/// file the artifact the record was made from does not have at that path.
+pub async fn anothers_record<'f>(
     site_packages: &Path,
     key: &str,
-    files: &HashMap<String, PatchFileInfo>,
-) -> bool {
-    if Ecosystem::from_purl(key) != Some(Ecosystem::Pypi) || !names_platform_wheel(key) {
-        return false;
+    release: impl IntoIterator<Item = &str>,
+    files: &'f HashMap<String, PatchFileInfo>,
+) -> Option<(&'f str, VerifyStatus)> {
+    if Ecosystem::from_purl(key) != Some(Ecosystem::Pypi) {
+        return None;
     }
-    if installed_wheel(key, site_packages)
-        .await
-        .is_some_and(|wheel| wheel.is_named_by(key))
-    {
-        return false;
+    let platform_wheel = names_platform_wheel(key);
+    let others: Vec<&str> = release.into_iter().filter(|other| *other != key).collect();
+    // The common case, one record of a pure wheel or an sdist: nothing
+    // to read.
+    if !platform_wheel && others.is_empty() {
+        return None;
     }
-    for (name, info) in files {
-        if info.before_hash.is_empty() {
-            continue;
+    let wheel = installed_wheel(key, site_packages).await;
+    if wheel.as_ref().is_some_and(|wheel| wheel.is_named_by(key)) {
+        return None;
+    }
+    let another_is_own = wheel
+        .as_ref()
+        .is_some_and(|wheel| others.iter().any(|other| wheel.is_named_by(other)));
+    if !platform_wheel && !another_is_own {
+        return None;
+    }
+    let mut names: Vec<&String> = files.keys().collect();
+    names.sort();
+    for name in names {
+        let info = &files[name];
+        let mut verify = verify_file_patch(site_packages, name, info).await;
+        // A file the record adds that is there with other content: the
+        // verifier calls it writable, and the engine a mismatch.
+        mark_new_file_collision(&mut verify, info);
+        if !matches!(
+            verify.status,
+            VerifyStatus::Ready | VerifyStatus::AlreadyPatched
+        ) {
+            return Some((name, verify.status));
         }
-        let status = verify_file_patch(site_packages, name, info).await.status;
-        if !matches!(status, VerifyStatus::Ready | VerifyStatus::AlreadyPatched) {
-            return true;
-        }
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -299,64 +335,127 @@ mod tests {
         );
     }
 
+    /// A file the record adds, with the patched content `after`.
+    fn added(path: &str, after: &str) -> (String, PatchFileInfo) {
+        let info = PatchFileInfo {
+            before_hash: String::new(),
+            after_hash: after.repeat(64),
+        };
+        (path.to_string(), info)
+    }
+
+    /// A file the record replaces, expecting content the copy does not hold.
+    fn other_build(path: &str) -> (String, PatchFileInfo) {
+        let info = PatchFileInfo {
+            before_hash: "b".repeat(64),
+            after_hash: "c".repeat(64),
+        };
+        (path.to_string(), info)
+    }
+
     /// The records the patch service has for `urllib3` 2.2.2, on an
     /// install of its wheel: the wheel's record replaces a module, and the
     /// sdist's (its sources are under `src/`) adds every file it lists, so
     /// it has no file to be matched by and matched any copy.
     #[tokio::test]
-    async fn a_wheels_install_selects_the_wheels_record_alone() {
+    async fn a_wheels_install_does_not_select_an_sdist_record_it_cannot_take() {
         use crate::patch::apply::{select_installed_variants, select_installed_variants_any};
-        let added = HashMap::from([(
-            "urllib3/response.py".to_string(),
-            PatchFileInfo {
-                before_hash: String::new(),
-                after_hash: "e".repeat(64),
-            },
-        )]);
+        let sdist = HashMap::from([added("urllib3/response.py", "e")]);
 
         let dir = site("urllib3", "2.2.2", Some("Tag: py3-none-any\n"));
         let wheel =
             HashMap::from([replaced(dir.path(), "urllib3/response.py", b"upstream\n").await]);
-        let variants = [(SDIST, &added), (PURE, &wheel)];
+        let variants = [(SDIST, &sdist), (PURE, &wheel)];
         assert_eq!(select_installed_variants(dir.path(), &variants).await, [1]);
         let copies = [dir.path().to_path_buf()];
         assert_eq!(select_installed_variants_any(&copies, &variants).await, [1]);
-        // With no record of the wheel, the sdist's is the copy's as before.
+        assert_eq!(
+            anothers_record(dir.path(), SDIST, [SDIST, PURE], &sdist).await,
+            Some(("urllib3/response.py", VerifyStatus::HashMismatch))
+        );
+        // With no record of the wheel, the sdist's is matched as before.
         assert_eq!(
             select_installed_variants(dir.path(), &variants[..1]).await,
             [0]
         );
+        assert_eq!(
+            anothers_record(dir.path(), SDIST, [SDIST], &sdist).await,
+            None
+        );
 
-        // A copy that names no wheel takes every record that matches it.
+        // A copy that names no wheel is matched as before too.
         let untold = site("urllib3", "2.2.2", None);
         let wheel =
             HashMap::from([replaced(untold.path(), "urllib3/response.py", b"upstream\n").await]);
-        let variants = [(SDIST, &added), (PURE, &wheel)];
+        let variants = [(SDIST, &sdist), (PURE, &wheel)];
         assert_eq!(
             select_installed_variants(untold.path(), &variants).await,
             [0, 1]
         );
 
-        // The copy's own record is alone only when it matches the copy.
+        // The sdist's record stays out when the copy's own record does not
+        // match the copy (a file edited after the install): the copy still
+        // says which wheel it came from.
         let edited = site("urllib3", "2.2.2", Some("Tag: py3-none-any\n"));
-        let mut wheel =
+        let wheel =
             HashMap::from([replaced(edited.path(), "urllib3/response.py", b"upstream\n").await]);
         std::fs::write(edited.path().join("urllib3/response.py"), b"edited\n").unwrap();
-        wheel
-            .values_mut()
-            .for_each(|info| info.after_hash = "f".repeat(64));
-        let variants = [(SDIST, &added), (PURE, &wheel)];
+        let variants = [(SDIST, &sdist), (PURE, &wheel)];
+        assert!(select_installed_variants(edited.path(), &variants)
+            .await
+            .is_empty());
+    }
+
+    /// An sdist record that lists a file only the sdist has.
+    #[tokio::test]
+    async fn a_file_the_wheel_lacks_keeps_the_sdists_record_from_a_wheels_install() {
+        use crate::patch::apply::select_installed_variants;
+        let dir = site("requests", "2.31.0", Some("Tag: py3-none-any\n"));
+        let wheel_key = "pkg:pypi/requests@2.31.0?artifact_id=py3-none-any-whl";
+        let sdist_key = "pkg:pypi/requests@2.31.0?artifact_id=tar-gz";
+        let module = replaced(dir.path(), "requests/utils.py", b"upstream\n").await;
+        let wheel = HashMap::from([module.clone()]);
+        let sdist = HashMap::from([module, other_build("setup.py")]);
         assert_eq!(
-            select_installed_variants(edited.path(), &variants).await,
-            [0]
+            anothers_record(dir.path(), sdist_key, [sdist_key, wheel_key], &sdist).await,
+            Some(("setup.py", VerifyStatus::NotFound))
+        );
+        let variants = [(sdist_key, &sdist), (wheel_key, &wheel)];
+        assert_eq!(select_installed_variants(dir.path(), &variants).await, [1]);
+    }
+
+    /// A wheel's record and its sdist's that say the same are both the
+    /// copy's, as they were before: nothing of the second is another
+    /// artifact's.
+    #[tokio::test]
+    async fn a_record_that_says_the_same_as_the_copys_own_is_still_selected() {
+        use crate::patch::apply::select_installed_variants;
+        let dir = site(
+            "urllib3",
+            "1.20",
+            Some("Tag: py2-none-any\nTag: py3-none-any\n"),
+        );
+        let wheel_key = "pkg:pypi/urllib3@1.20?artifact_id=py2-py3-none-any-whl";
+        let sdist_key = "pkg:pypi/urllib3@1.20?artifact_id=tar-gz";
+        let files = HashMap::from([
+            replaced(dir.path(), "urllib3/response.py", b"upstream\n").await,
+            added("urllib3/_new.py", "d"),
+        ]);
+        assert_eq!(
+            anothers_record(dir.path(), sdist_key, [sdist_key, wheel_key], &files).await,
+            None
+        );
+        let variants = [(sdist_key, &files), (wheel_key, &files)];
+        assert_eq!(
+            select_installed_variants(dir.path(), &variants).await,
+            [0, 1]
         );
     }
 
-    /// Two platform wheels' records that share a Python file: the copy
-    /// takes the one made from its own wheel, and the other is not
-    /// matched by the shared file.
+    /// Two platform wheels' records that share a Python file: the other
+    /// platform's is not matched by the shared file.
     #[tokio::test]
-    async fn a_platform_wheels_install_selects_its_own_wheels_record() {
+    async fn a_platform_wheels_install_does_not_select_another_platforms_record() {
         use crate::patch::apply::{select_installed_variants, select_installed_variants_any};
         let dir = site(
             "pillow",
@@ -365,15 +464,8 @@ mod tests {
         );
         let shared = replaced(dir.path(), "PIL/Image.py", b"shared module\n").await;
         let own_build = replaced(dir.path(), "PIL/_imaging.so", b"macos build\n").await;
-        let other_build = (
-            "PIL/_imaging.so".to_string(),
-            PatchFileInfo {
-                before_hash: "b".repeat(64),
-                after_hash: "c".repeat(64),
-            },
-        );
         let macos = HashMap::from([shared.clone(), own_build]);
-        let linux = HashMap::from([shared.clone(), other_build]);
+        let linux = HashMap::from([shared.clone(), other_build("PIL/_imaging.so")]);
         let variants = [(LINUX, &linux), (MACOS, &macos)];
         assert_eq!(select_installed_variants(dir.path(), &variants).await, [1]);
         let copies = [dir.path().to_path_buf()];
@@ -382,11 +474,14 @@ mod tests {
         assert!(select_installed_variants(dir.path(), &variants[..1])
             .await
             .is_empty());
-        // Records of the two wheels that replace the shared file alone are
-        // the same patch: the copy still takes its own.
+        // Records of the two wheels that replace the shared file alone
+        // say the same, and both are the copy's.
         let shared_only = HashMap::from([shared]);
         let variants = [(LINUX, &shared_only), (MACOS, &shared_only)];
-        assert_eq!(select_installed_variants(dir.path(), &variants).await, [1]);
+        assert_eq!(
+            select_installed_variants(dir.path(), &variants).await,
+            [0, 1]
+        );
     }
 
     #[tokio::test]
@@ -403,103 +498,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_platform_wheels_record_is_anothers_unless_every_replaced_file_is_the_copys() {
+    async fn a_platform_wheels_record_is_anothers_unless_every_file_is_the_copys() {
         let dir = site(
             "pillow",
             "12.3.0",
             Some("Tag: cp313-cp313-macosx_11_0_arm64\n"),
         );
         let shared = replaced(dir.path(), "PIL/Image.py", b"shared module\n").await;
-        let extension = replaced(dir.path(), "PIL/_imaging.so", b"macos build\n").await;
-        let other_build = (
-            "PIL/_imaging.so".to_string(),
-            PatchFileInfo {
-                before_hash: "b".repeat(64),
-                after_hash: "c".repeat(64),
-            },
-        );
-        let added = (
-            "PIL/_new.py".to_string(),
-            PatchFileInfo {
-                before_hash: String::new(),
-                after_hash: "d".repeat(64),
-            },
-        );
+        replaced(dir.path(), "PIL/_imaging.so", b"macos build\n").await;
+        let extension = other_build("PIL/_imaging.so");
 
         // The Linux wheel's record: its Python file is the copy's, its
-        // extension module is not.
-        let linux_files = HashMap::from([shared.clone(), other_build.clone(), added.clone()]);
-        assert!(another_wheels_record(dir.path(), LINUX, &linux_files).await);
+        // extension module is not. The first file by name that differs
+        // says so, whatever order the record's map yields.
+        let linux = HashMap::from([shared.clone(), extension.clone(), added("PIL/_new.py", "d")]);
+        assert_eq!(
+            anothers_record(dir.path(), LINUX, [LINUX], &linux).await,
+            Some(("PIL/_imaging.so", VerifyStatus::HashMismatch))
+        );
         // A record of that wheel which replaces shared files alone could
         // have been made from the copy's own wheel.
-        let shared_only = HashMap::from([shared.clone(), added.clone()]);
-        assert!(!another_wheels_record(dir.path(), LINUX, &shared_only).await);
+        let shared_only = HashMap::from([shared.clone(), added("PIL/_new.py", "d")]);
+        assert_eq!(
+            anothers_record(dir.path(), LINUX, [LINUX], &shared_only).await,
+            None
+        );
         // A file the copy does not hold.
-        let missing = HashMap::from([(
-            "PIL/_imaging.cpython-313-x86_64-linux-gnu.so".to_string(),
-            other_build.1.clone(),
-        )]);
-        assert!(another_wheels_record(dir.path(), LINUX, &missing).await);
+        let missing = HashMap::from([
+            shared.clone(),
+            other_build("PIL/_imaging.cpython-313-x86_64-linux-gnu.so"),
+        ]);
+        assert_eq!(
+            anothers_record(dir.path(), LINUX, [LINUX], &missing).await,
+            Some((
+                "PIL/_imaging.cpython-313-x86_64-linux-gnu.so",
+                VerifyStatus::NotFound
+            ))
+        );
+        // A file it adds that the copy holds with other content.
+        let adds_existing = HashMap::from([shared.clone(), added("PIL/_imaging.so", "d")]);
+        assert_eq!(
+            anothers_record(dir.path(), LINUX, [LINUX], &adds_existing).await,
+            Some(("PIL/_imaging.so", VerifyStatus::HashMismatch))
+        );
 
         // The copy's own wheel is asked no further file: a local change
         // to one is the mismatch policy's to judge.
-        let own_files = HashMap::from([shared.clone(), other_build.clone()]);
-        assert!(!another_wheels_record(dir.path(), MACOS, &own_files).await);
-        let _ = extension;
+        let own = HashMap::from([shared, extension]);
+        assert_eq!(
+            anothers_record(dir.path(), MACOS, [MACOS, LINUX], &own).await,
+            None
+        );
     }
 
     #[tokio::test]
-    async fn a_platform_wheels_record_is_checked_file_by_file_on_a_copy_that_names_no_wheel() {
+    async fn a_platform_wheels_record_is_asked_every_file_on_a_copy_that_names_no_wheel() {
         let dir = site("pillow", "12.3.0", None);
         let shared = replaced(dir.path(), "PIL/Image.py", b"shared module\n").await;
-        let other_build = (
-            "PIL/_imaging.so".to_string(),
-            PatchFileInfo {
-                before_hash: "b".repeat(64),
-                after_hash: "c".repeat(64),
-            },
+        let linux = HashMap::from([shared.clone(), other_build("PIL/_imaging.so")]);
+        assert_eq!(
+            anothers_record(dir.path(), LINUX, [LINUX], &linux).await,
+            Some(("PIL/_imaging.so", VerifyStatus::NotFound))
         );
-        assert!(
-            another_wheels_record(
-                dir.path(),
-                LINUX,
-                &HashMap::from([shared.clone(), other_build])
-            )
-            .await
+        assert_eq!(
+            anothers_record(dir.path(), LINUX, [LINUX], &HashMap::from([shared])).await,
+            None
         );
-        assert!(!another_wheels_record(dir.path(), LINUX, &HashMap::from([shared])).await);
     }
 
     #[tokio::test]
-    async fn only_a_platform_wheels_record_is_checked_file_by_file() {
+    async fn a_record_is_asked_every_file_only_with_a_reason_to_doubt_it() {
         let dir = site(
             "urllib3",
             "2.2.2",
             Some("Tag: py2-none-any\nTag: py3-none-any\n"),
         );
-        let differs = HashMap::from([(
-            "urllib3/response.py".to_string(),
-            PatchFileInfo {
-                before_hash: "b".repeat(64),
-                after_hash: "c".repeat(64),
-            },
-        )]);
-        // A pure wheel's record, an sdist's and an unqualified one are
-        // matched as before, by their representative file.
-        for key in [PURE, SDIST, "pkg:pypi/urllib3@2.2.2"] {
-            assert!(
-                !another_wheels_record(dir.path(), key, &differs).await,
+        let differs = HashMap::from([other_build("urllib3/response.py")]);
+        // No record of the release is the copy's own (the wheel it names
+        // is `py2.py3-none-any`), and none is a platform wheel's: a pure
+        // wheel's record, an sdist's and an unqualified one are matched
+        // as before, by their first file.
+        let release = [PURE, SDIST, "pkg:pypi/urllib3@2.2.2"];
+        for key in release {
+            assert_eq!(
+                anothers_record(dir.path(), key, release, &differs).await,
+                None,
                 "{key}"
             );
         }
         // And a gem's record is never a wheel's.
-        assert!(
-            !another_wheels_record(
-                dir.path(),
-                "pkg:gem/nokogiri@1.19.3?artifact_id=cp313-cp313-linux-whl",
-                &differs
-            )
-            .await
+        let gem = "pkg:gem/nokogiri@1.19.3?artifact_id=cp313-cp313-linux-whl";
+        assert_eq!(
+            anothers_record(dir.path(), gem, [gem], &differs).await,
+            None
         );
     }
 }

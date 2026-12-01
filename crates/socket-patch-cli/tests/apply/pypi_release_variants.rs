@@ -1,8 +1,8 @@
 //! Agent mode over a PyPI release that has more than one patch record:
 //! one for each artifact of the release a patch was made from (a wheel, a
 //! wheel per platform, the sdist). The installed copy says which wheel it
-//! came from in its `WHEEL` metadata, and takes that wheel's record alone
-//! (#2194).
+//! came from in its `WHEEL` metadata, and a record made from another
+//! artifact is the copy's only when every file it lists is (#2194).
 //!
 //! The record shapes are the patch service's. For `urllib3` 2.2.2 it
 //! serves a record made from the wheel (it replaces `urllib3/response.py`)
@@ -165,6 +165,27 @@ fn event_of<'e>(env: &'e Value, purl: &str) -> (&'e str, Option<&'e str>) {
     )
 }
 
+/// Asserts that `env` reports the installed copy of `base` as one no
+/// record matches (`no_matching_variant`, keyed by the base purl), naming
+/// `file` as the one that holds neither side, and that nothing was applied.
+fn assert_no_matching_variant(env: &Value, base: &str, file: &str) {
+    assert_eq!(
+        event_of(env, base),
+        ("failed", Some("no_matching_variant")),
+        "{env}"
+    );
+    let events = env["events"].as_array().unwrap();
+    let failure = events.iter().find(|event| event["purl"] == base).unwrap();
+    assert!(
+        failure["error"].as_str().unwrap_or("").contains(file),
+        "the failure names {file}: {env}"
+    );
+    assert!(
+        events.iter().all(|event| event["action"] != "applied"),
+        "nothing is applied: {env}"
+    );
+}
+
 const URLLIB3_WHEEL: &str = "pkg:pypi/urllib3@2.2.2?artifact_id=py3-none-any-whl";
 const URLLIB3_SDIST: &str = "pkg:pypi/urllib3@2.2.2?artifact_id=tar-gz";
 const UUID_WHEEL: &str = "21940001-0000-4000-8000-000000000001";
@@ -247,7 +268,7 @@ fn a_wheels_install_takes_the_wheels_record_and_not_the_sdists() {
 }
 
 #[test]
-fn force_applies_the_wheels_record_alone() {
+fn force_does_not_apply_the_sdists_record_to_a_wheels_install() {
     let project = urllib3_with_wheel_and_sdist_records();
 
     // `--force` asks no file of a record; it does not make the sdist's
@@ -330,6 +351,59 @@ fn an_sdist_record_alone_still_patches_a_wheels_install() {
     assert_eq!(project.installed("idna/core.py"), RESPONSE_PATCHED);
 }
 
+#[test]
+fn records_that_say_the_same_are_both_the_copys_as_before() {
+    // A wheel's record and its sdist's that replace the same module with
+    // the same content: the second finds the file patched, as it always
+    // did, and neither is reported as not installed.
+    let mut project = Project::new("urllib3", "1.20", Some(&["py2-none-any", "py3-none-any"]));
+    project.install("urllib3/response.py", RESPONSE);
+    let wheel = "pkg:pypi/urllib3@1.20?artifact_id=py2-py3-none-any-whl";
+    let sdist = "pkg:pypi/urllib3@1.20?artifact_id=tar-gz";
+    for (purl, uuid) in [(wheel, UUID_WHEEL), (sdist, UUID_SDIST)] {
+        project.record(
+            purl,
+            uuid,
+            &[Replaces {
+                path: "urllib3/response.py",
+                before: Some(RESPONSE),
+                after: RESPONSE_PATCHED,
+            }],
+        );
+    }
+
+    let (code, env) = project.json(&["apply"]);
+    assert_eq!(code, 0, "apply exits 0: {env}");
+    let mut outcomes = [event_of(&env, wheel), event_of(&env, sdist)];
+    outcomes.sort();
+    assert_eq!(
+        outcomes,
+        [("applied", None), ("skipped", Some("already_patched"))],
+        "{env}"
+    );
+    assert_eq!(project.installed("urllib3/response.py"), RESPONSE_PATCHED);
+    let (code, _, stderr) = project.run(&["apply", "--check"]);
+    assert_eq!(code, 0, "apply --check: {stderr}");
+}
+
+#[test]
+fn an_edited_wheels_install_is_not_handed_to_the_sdists_record() {
+    // The copy's own record does not match it (a module edited after the
+    // install). The copy still says which wheel it came from, so the
+    // sdist's record is not tried in its place: the run fails once, for
+    // the edited file, and writes nothing.
+    let project = urllib3_with_wheel_and_sdist_records();
+    let edited = b"def read(): return 'edited locally'\n";
+    project.install("urllib3/response.py", edited);
+
+    let (code, env) = project.json(&["apply"]);
+    assert_eq!(code, 1, "apply exits 1: {env}");
+    assert_no_matching_variant(&env, "pkg:pypi/urllib3@2.2.2", "urllib3/response.py");
+    assert_eq!(project.installed("urllib3/response.py"), edited);
+    assert_eq!(project.installed("urllib3/__init__.py"), INIT);
+}
+
+const PILLOW: &str = "pkg:pypi/pillow@12.3.0";
 const PILLOW_MACOS: &str = "pkg:pypi/pillow@12.3.0?artifact_id=cp313-cp313-macosx_11_0_arm64-whl";
 const PILLOW_LINUX: &str =
     "pkg:pypi/pillow@12.3.0?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl";
@@ -431,8 +505,11 @@ fn another_platforms_record_is_never_written_to_a_wheels_install() {
     ] {
         let mut project = pillow_on_macos();
         linux_record(&mut project);
-        let (_, env) = project.json(args);
-        assert_ne!(event_of(&env, PILLOW_LINUX).0, "applied", "{args:?}: {env}");
+        let (code, env) = project.json(args);
+        assert_eq!(code, 1, "{args:?} exits 1: {env}");
+        // The copy is installed and no record is its own: the failure
+        // names the file that says so.
+        assert_no_matching_variant(&env, PILLOW, EXTENSION);
         assert_eq!(project.installed(EXTENSION), MACOS_SO, "{args:?}: {env}");
         assert_eq!(project.installed("PIL/Image.py"), IMAGE, "{args:?}: {env}");
     }
@@ -445,8 +522,9 @@ fn a_platform_wheels_record_is_matched_file_by_file_where_the_copy_names_no_whee
     project.install("PIL/Image.py", IMAGE);
     project.install(EXTENSION, MACOS_SO);
     linux_record(&mut project);
-    let (_, env) = project.json(&["apply"]);
-    assert_ne!(event_of(&env, PILLOW_LINUX).0, "applied", "{env}");
+    let (code, env) = project.json(&["apply"]);
+    assert_eq!(code, 1, "apply exits 1: {env}");
+    assert_no_matching_variant(&env, PILLOW, EXTENSION);
     assert_eq!(project.installed(EXTENSION), MACOS_SO, "{env}");
     assert_eq!(project.installed("PIL/Image.py"), IMAGE, "{env}");
 

@@ -50,9 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::args::{apply_env_toggles, GlobalArgs};
-use crate::commands::apply::{
-    own_wheel_variant, representative_file, result_to_event, variant_matches_installed,
-};
+use crate::commands::apply::{representative_file, result_to_event, variant_matches_installed};
 use crate::commands::lock_cli::acquire_or_emit;
 use crate::commands::vendor_orphans::{
     orphan_label, orphan_removal_failed, orphan_removed_event, orphan_still_wired,
@@ -3425,17 +3423,23 @@ impl<'a> CandidateGates<'a> {
         let ledger_answers_probe =
             lookup_entry(&ledger.entries, candidate).is_some_and(|e| e.uuid == record.uuid);
         let mut superseded = false;
-        if probe_applicable && !self.force && !ledger_answers_probe {
+        // A PyPI copy says which wheel it was installed from, and one
+        // artifact is vendored for a package: the record made from that
+        // wheel, not the sdist's or another wheel's beside it. This asks
+        // no file, so `--force` does not skip it.
+        if probe_applicable && !ledger_answers_probe {
             if let StagedSource::Installed(dir) = group.staged {
-                // A PyPI copy takes the record of the wheel it was
-                // installed from alone, as `apply` does: the sdist's
-                // record of the same release is not vendored beside it.
-                if own_wheel_variant(dir, &group.candidates, self.records, false)
+                let candidates = group.candidates.iter().map(String::as_str);
+                if socket_patch_core::patch::pypi_wheel::own_wheel_record(dir, candidates)
                     .await
                     .is_some_and(|own| own != candidate)
                 {
                     return CandidateVerdict::Skip;
                 }
+            }
+        }
+        if probe_applicable && !self.force && !ledger_answers_probe {
+            if let StagedSource::Installed(dir) = group.staged {
                 if let Some((file, info)) = representative_file(&record.files) {
                     if !variant_matches_installed(Some(
                         &verify_file_patch(dir, file, info).await.status,
@@ -6735,13 +6739,13 @@ mod variant_probe_tests {
     /// probe, was admitted beside the wheel's, and then failed in the
     /// backend ("prebuilt wheel ... does not carry the patched files at
     /// their recorded paths"). The copy's `WHEEL` names the wheel it came
-    /// from, and that wheel's record alone is vendored (#2194). A copy
-    /// that names no wheel is probed as before.
+    /// from, and that wheel's record alone is vendored (#2194), under
+    /// `--force` too. A copy that names no wheel is probed as before.
     #[tokio::test]
     async fn a_wheels_install_vendors_its_wheels_record_and_not_the_sdists() {
         const OWN: &str = "pkg:pypi/foo@1.0.0?artifact_id=py3-none-any-whl";
         const SOURCE: &str = "pkg:pypi/foo@1.0.0?artifact_id=tar-gz";
-        for names_its_wheel in [true, false] {
+        for (names_its_wheel, force) in [(true, false), (true, true), (false, false)] {
             let tmp = tempfile::tempdir().unwrap();
             let site = tmp.path().join("site-packages");
             let metadata = site.join("foo-1.0.0.dist-info");
@@ -6786,7 +6790,7 @@ mod variant_probe_tests {
                 &records,
                 &sources,
                 false,
-                false,
+                force,
                 &mut env,
                 None,
                 load_state(&common.cwd).await,
@@ -6796,15 +6800,15 @@ mod variant_probe_tests {
             let acted_on = |purl: &str| env.events.iter().any(|e| e.purl.as_deref() == Some(purl));
             assert!(
                 acted_on(OWN),
-                "names its wheel: {names_its_wheel}: the wheel's record reaches the backend; \
-                 events: {:?}",
+                "names its wheel: {names_its_wheel}, --force: {force}: the wheel's record reaches \
+                 the backend;                  events: {:?}",
                 env.events
             );
             assert_eq!(
                 acted_on(SOURCE),
                 !names_its_wheel,
-                "names its wheel: {names_its_wheel}: the sdist's record is left out exactly \
-                 when the copy says which wheel it came from; events: {:?}",
+                "names its wheel: {names_its_wheel}, --force: {force}: the sdist's record is left \
+                 out exactly                  when the copy says which wheel it came from; events: {:?}",
                 env.events
             );
         }

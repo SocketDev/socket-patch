@@ -2744,8 +2744,8 @@ async fn run_get_vendored(
 mod tests {
     use super::*;
     use crate::commands::agent_download::{
-        base64_decode, files_with_both_hashes, format_record_skip, format_save_line,
-        nested_apply_args_from_params, severity_rank, write_blob_entry, APPLY_FAILED,
+        base64_decode, format_record_skip, format_save_line, nested_apply_args_from_params,
+        severity_rank, write_blob_entry, APPLY_FAILED,
     };
     use socket_patch_core::crawlers::CrawlerOptions;
     use socket_patch_core::manifest::records::record_from_patch_response;
@@ -4090,7 +4090,7 @@ mod tests {
         assert_eq!(base64_decode("cGF0Y2hlZAo").unwrap(), b"patched\n");
     }
 
-    // --- files_for_manifest / files_with_both_hashes ---------------------
+    // --- files_for_manifest ----------------------------------------------
     // The download/scan/vendor record builder: a net-new file (afterHash, NO
     // beforeHash) that the patch ADDS must be retained in the manifest
     // record, not silently dropped. E.g. the whole-crate cargo export for
@@ -4145,12 +4145,6 @@ mod tests {
         // New files record an empty-string beforeHash sentinel.
         assert_eq!(added.before_hash, "");
         assert_eq!(added.after_hash, "a".repeat(64));
-
-        // The both-hashes rule (used only for installed-variant matching)
-        // drops the added file.
-        let strict = files_with_both_hashes(&patch);
-        assert_eq!(strict.len(), 1);
-        assert!(!strict.contains_key("lib/rubygems_plugin.rb"));
     }
 
     #[test]
@@ -4169,9 +4163,6 @@ mod tests {
         let kept = files_for_manifest(&patch);
         assert_eq!(kept.len(), 9, "all whole-crate-export files must be kept");
         assert!(kept.values().all(|f| f.before_hash.is_empty()));
-
-        // Guardrail precondition: the both-hashes rule yields an empty map.
-        assert!(files_with_both_hashes(&patch).is_empty());
     }
 
     #[test]
