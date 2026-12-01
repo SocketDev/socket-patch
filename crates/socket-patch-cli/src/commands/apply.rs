@@ -2151,18 +2151,20 @@ pub(crate) async fn run_locked(
                     }
                 }
                 // A package's sidecar advisory (the PyPI `RECORD`, a gem
-                // `--redownload`, `go mod verify`, a signed NuGet package or
-                // assembly, a Gradle cache copy) is `sidecars[]` under `--json`; a
+                // `--redownload`, `go mod verify`, a signed NuGet package,
+                // a Gradle cache copy) is `sidecars[]` under `--json`; a
                 // person reads it here, each distinct one once. An
                 // error-severity record is its package's failure and is
                 // printed with it.
                 let mut advised = HashSet::new();
                 for result in &results {
                     use socket_patch_core::patch::sidecars::SidecarSeverity;
-                    let gradle = result
-                        .sidecar
+                    let Some(record) = &result.sidecar else {
+                        continue;
+                    };
+                    let gradle = record
+                        .advisory
                         .as_ref()
-                        .and_then(|record| record.advisory.as_ref())
                         .is_some_and(|a| a.code == SidecarAdvisoryCode::GradleRefreshReverts);
                     let extra = if gradle {
                         maven_sidecars::gradle_extra_records(
@@ -2172,13 +2174,8 @@ pub(crate) async fn run_locked(
                     } else {
                         Vec::new()
                     };
-                    // A NuGet package's signature advisory stands beside
-                    // its record, or alone when the package has none.
-                    for advisory in result
-                        .sidecar
-                        .iter()
+                    for advisory in std::iter::once(record)
                         .chain(&extra)
-                        .chain(nuget.signatures_of(result))
                         .filter_map(|r| r.advisory.as_ref())
                     {
                         let label = match advisory.severity {
@@ -2189,6 +2186,23 @@ pub(crate) async fn run_locked(
                         if advised.insert(advisory.message.clone()) {
                             eprintln!("{label}: {}", advisory.message);
                         }
+                    }
+                }
+                // A NuGet package's signature advisory names its package:
+                // its message lists package-relative files, which two
+                // packages can share. Each distinct one once.
+                let mut signature_notes = HashSet::new();
+                for (purl, _, record) in &nuget.signatures {
+                    let Some(advisory) = &record.advisory else {
+                        continue;
+                    };
+                    let message = advisory
+                        .message
+                        .strip_prefix("NuGet: ")
+                        .unwrap_or(&advisory.message);
+                    let line = format!("Note: {}: {message}", normalize_purl(purl));
+                    if signature_notes.insert(line.clone()) {
+                        eprintln!("{line}");
                     }
                 }
             }

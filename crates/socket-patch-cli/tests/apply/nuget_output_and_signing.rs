@@ -14,8 +14,8 @@
 //!   a stand-in for the patch API). It never changes a status or an exit
 //!   code, and a global run does not raise it.
 //! * `nuget_assembly_signature_invalidated` is a `sidecars[]` record of its
-//!   own beside the package's (a `Note:` line for a person), on the run
-//!   that writes the assembly.
+//!   own beside the package's (a `Note:` line naming the package for a
+//!   person), on the run that writes the assembly.
 
 use std::path::{Path, PathBuf};
 
@@ -278,19 +278,21 @@ fn a_person_reads_both_advisories_on_stderr() {
          directories still holds the unpatched file: {}.",
         shown("bin/Debug/net8.0/Newtonsoft.Json.dll")
     );
-    let note = "Note: NuGet: the patch replaced lib/net6.0/Newtonsoft.Json.dll, which was \
-                strong-name and Authenticode signed";
+    let note = format!(
+        "Note: {PURL}: the patch replaced lib/net6.0/Newtonsoft.Json.dll, which was strong-name \
+         and Authenticode signed"
+    );
 
     let (code, stdout, stderr) = project.run(&["apply"]);
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(stderr.matches(&warning).count(), 1, "stderr:\n{stderr}");
-    assert_eq!(stderr.matches(note).count(), 1, "stderr:\n{stderr}");
+    assert_eq!(stderr.matches(&note).count(), 1, "stderr:\n{stderr}");
 
     std::fs::write(project.assembly(), &project.original).unwrap();
     let (code, _, stderr) = project.run(&["apply", "--silent"]);
     assert_eq!(code, 0, "stderr:\n{stderr}");
     assert!(
-        !stderr.contains("bin and publish directories") && !stderr.contains("Note: NuGet"),
+        !stderr.contains("bin and publish directories") && !stderr.contains("the patch replaced"),
         "--silent mutes both:\n{stderr}"
     );
     assert_eq!(std::fs::read(project.assembly()).unwrap(), project.patched);
@@ -416,6 +418,72 @@ fn apply_over_an_earlier_patch_names_output_that_still_holds_it() {
         ],
         "{env}"
     );
+}
+
+/// Two packages whose patched assemblies have the same package-relative
+/// path get one `Note:` line each, naming its package: the message alone
+/// does not say which package it is about.
+#[test]
+fn each_package_gets_its_own_signature_note() {
+    let project = Project::new();
+    const OTHER: &str = "pkg:nuget/Acme.Lib@2.0.0";
+    project.write("pkgs/acme.lib/2.0.0/acme.lib.nuspec", b"<package/>");
+    project.write(
+        "pkgs/acme.lib/2.0.0/lib/net6.0/Newtonsoft.Json.dll",
+        &project.original,
+    );
+    let packages = project.packages();
+    project.write(
+        "obj/project.assets.json",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 3,
+            "targets": {},
+            "libraries": {
+                "Newtonsoft.Json/13.0.3": { "type": "package", "path": "newtonsoft.json/13.0.3" },
+                "Acme.Lib/2.0.0": { "type": "package", "path": "acme.lib/2.0.0" }
+            },
+            "packageFolders": { packages.to_str().unwrap(): {} }
+        }))
+        .unwrap()
+        .as_bytes(),
+    );
+    let (before, after) = (git_sha256(&project.original), git_sha256(&project.patched));
+    let record = |uuid: &str| {
+        serde_json::json!({
+            "uuid": uuid,
+            "exportedAt": "2026-01-01T00:00:00Z",
+            "files": {
+                "package/lib/net6.0/Newtonsoft.Json.dll": {
+                    "beforeHash": before, "afterHash": after
+                }
+            },
+            "vulnerabilities": {},
+            "description": "synthetic test patch",
+            "license": "MIT",
+            "tier": "free"
+        })
+    };
+    project.write(
+        ".socket/manifest.json",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "patches": {
+                PURL: record("20000008-0000-4008-8008-000000000008"),
+                OTHER: record("20000009-0000-4009-8009-000000000009")
+            }
+        }))
+        .unwrap()
+        .as_bytes(),
+    );
+
+    let (code, stdout, stderr) = project.run(&["apply"]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    for purl in [PURL, OTHER] {
+        let note = format!(
+            "Note: {purl}: the patch replaced lib/net6.0/Newtonsoft.Json.dll, which was \
+             strong-name and Authenticode signed"
+        );
+        assert_eq!(stderr.matches(&note).count(), 1, "stderr:\n{stderr}");
+    }
 }
 
 /// The patch API stand-in of the replacement test: it serves exactly one
