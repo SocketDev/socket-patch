@@ -483,18 +483,17 @@ async fn multi_release_copies(
     if jars.is_empty() {
         return Vec::new();
     }
-    let files = record.files.clone();
     // Off the async workers: a jar's directory is parsed, and its manifest
-    // and the copies in question are inflated.
-    crate::utils::fs::run_blocking(move || {
-        jars.iter()
-            .filter_map(|jar| {
-                let found = crate::patch::multi_release::check_file(jar, &files)?;
-                Some(found.describe(&jar.display().to_string()))
-            })
-            .collect()
-    })
-    .await
+    // and the copies in question are inflated. A check that does not finish
+    // is a jar that was not checked, as it is to `apply`.
+    let mut found = Vec::new();
+    for jar in jars {
+        let shown = jar.display().to_string();
+        let checked =
+            crate::patch::multi_release::check_file_off_thread(jar, record.files.clone()).await;
+        found.extend(checked.map(|finding| finding.describe(&shown)));
+    }
+    found
 }
 
 /// What one pass over an installed copy's record files proves: the

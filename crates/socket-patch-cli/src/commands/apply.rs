@@ -4935,15 +4935,16 @@ async fn check_versioned_copies(
     files: &HashMap<String, PatchFileInfo>,
     args: &ApplyArgs,
 ) {
-    use socket_patch_core::patch::multi_release::{check_file, UNPATCHED_COPY};
+    use socket_patch_core::patch::multi_release::{check_file_off_thread, UNPATCHED_COPY};
     if !result.success {
         return;
     }
     let jar = PathBuf::from(&result.package_path).join(jar_leaf);
     let shown = jar.display().to_string();
-    let files = files.clone();
-    let probe = move || check_file(&jar, &files);
-    let Some(found) = tokio::task::spawn_blocking(probe).await.ok().flatten() else {
+    // A check that does not finish comes back as a jar that could not be
+    // checked, never as a clean one: `apply --check` and `vex` ask the same
+    // helper and get the same answer.
+    let Some(found) = check_file_off_thread(jar, files.clone()).await else {
         return;
     };
     let base = match args.common.dry_run {

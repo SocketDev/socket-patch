@@ -71,7 +71,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::jar_manifest::{self, MANIFEST};
 use super::jar_members::Jar;
@@ -334,7 +335,8 @@ fn unopened(why: impl std::fmt::Display) -> Option<Finding> {
     })
 }
 
-/// [`check_jar`] over the jar bytes `jar`.
+/// [`check_jar`] over the jar bytes `jar`. Blocking: an async caller asks
+/// [`check_bytes_off_thread`].
 pub fn check_bytes(jar: &[u8], files: &HashMap<String, PatchFileInfo>) -> Option<Finding> {
     match Jar::of_bytes(jar) {
         Ok(mut jar) => check_jar(&mut jar, files),
@@ -342,8 +344,43 @@ pub fn check_bytes(jar: &[u8], files: &HashMap<String, PatchFileInfo>) -> Option
     }
 }
 
+/// `check` on the blocking pool: it parses a jar's directory and inflates
+/// its manifest and the copies in question, which is no work for an async
+/// worker.
+///
+/// A check that does not finish (its task panicked, or the runtime dropped
+/// it) is a finding: nothing it would have found is known, and a jar that
+/// is not checked is not taken for patched. Every caller gets the same
+/// answer for it, whichever command asks.
+async fn off_thread(check: impl FnOnce() -> Option<Finding> + Send + 'static) -> Option<Finding> {
+    match tokio::task::spawn_blocking(check).await {
+        Ok(found) => found,
+        Err(e) => Some(Finding {
+            copies: Vec::new(),
+            unchecked: Some(format!("the check did not finish ({e})")),
+        }),
+    }
+}
+
+/// [`check_file`] off the async workers.
+pub async fn check_file_off_thread(
+    path: PathBuf,
+    files: HashMap<String, PatchFileInfo>,
+) -> Option<Finding> {
+    off_thread(move || check_file(&path, &files)).await
+}
+
+/// [`check_bytes`] off the async workers, over bytes the caller keeps.
+pub async fn check_bytes_off_thread(
+    jar: Arc<Vec<u8>>,
+    files: HashMap<String, PatchFileInfo>,
+) -> Option<Finding> {
+    off_thread(move || check_bytes(&jar, &files)).await
+}
+
 /// [`check_jar`] over the jar file at `path`, read in place (the jar is
-/// not held in memory). Blocking.
+/// not held in memory). Blocking: an async caller asks
+/// [`check_file_off_thread`].
 pub fn check_file(path: &Path, files: &HashMap<String, PatchFileInfo>) -> Option<Finding> {
     // The guarded opener: a FIFO at the path fails instead of blocking.
     let (file, metadata) = match crate::utils::fs::open_regular_file_sync(path) {
@@ -729,6 +766,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = check_file(&dir.path().join("absent.jar"), &record()).unwrap();
         assert!(missing.copies.is_empty() && missing.unchecked.is_some());
+    }
+
+    /// A check that dies has found nothing, and that is not "nothing to
+    /// find": it comes back as a jar that could not be checked, to `apply`
+    /// as to `apply --check` and `vex`. One that finishes is passed on as
+    /// it is.
+    #[tokio::test]
+    async fn a_check_that_does_not_finish_is_not_clean() {
+        let died = off_thread(|| panic!("the zip reader gave up"))
+            .await
+            .expect("a finding");
+        assert!(died.copies.is_empty());
+        let why = died.unchecked.clone().expect("not judged");
+        assert!(why.starts_with("the check did not finish ("), "{why}");
+        assert!(
+            died.describe("b-1.0.jar").starts_with(
+                "b-1.0.jar could not be checked for unpatched copies of the patched members \
+                 under META-INF/versions (the check did not finish ("
+            ),
+            "{}",
+            died.describe("b-1.0.jar")
+        );
+        assert_eq!(off_thread(|| None).await, None);
+
+        // Over a file and over bytes, off the async workers.
+        let bytes = patched(MULTI_RELEASE, &[(V9, OLD)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b-1.0.jar");
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = check_bytes(&bytes, &record());
+        assert!(expected.is_some());
+        assert_eq!(check_file_off_thread(path, record()).await, expected);
+        let shared = Arc::new(bytes);
+        assert_eq!(
+            check_bytes_off_thread(Arc::clone(&shared), record()).await,
+            expected
+        );
+        assert_eq!(Arc::strong_count(&shared), 1);
     }
 
     #[test]

@@ -98,8 +98,8 @@ pub(crate) fn checked_artifact_path(
 /// Kept apart from that function on purpose. It answers "does the artifact
 /// hold the patch's files", which `vendor --check` and `repair` read as the
 /// artifact's health; a jar with such a copy holds every file of the patch
-/// and is not corrupt. Blocking.
-pub fn vendored_jar_versioned_copies(
+/// and is not corrupt. The jar is read on the blocking pool.
+pub async fn vendored_jar_versioned_copies(
     project_root: &Path,
     entry: &VendorEntry,
     record: &PatchRecord,
@@ -108,7 +108,8 @@ pub fn vendored_jar_versioned_copies(
     if artifact.extension().is_none_or(|ext| ext != "jar") {
         return None;
     }
-    let found = crate::patch::multi_release::check_file(&artifact, &record.files)?;
+    let files = record.files.clone();
+    let found = crate::patch::multi_release::check_file_off_thread(artifact, files).await?;
     (!found.copies.is_empty()).then(|| found.describe(&entry.artifact.path))
 }
 

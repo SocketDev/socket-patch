@@ -922,7 +922,7 @@ pub(crate) async fn plan(
                 // gate like the liveness ones, for every JVM layout alike:
                 // `--no-verify` does not bypass it.
                 let copies = socket_patch_core::vendor::vendored_jar_versioned_copies;
-                if let Some(what) = copies(root, &entry, &record) {
+                if let Some(what) = copies(root, &entry, &record).await {
                     const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
                     plan.gated.push(failed(&cand.key, CODE));
                     plan.notes.push(PlanNote {

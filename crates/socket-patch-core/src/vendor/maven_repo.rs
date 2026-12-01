@@ -489,10 +489,14 @@ async fn vendor_hub(
         },
     };
     // A dry run that has no committed jar holds no bytes to look at.
-    if !jar.is_empty() {
+    let jar = if jar.is_empty() {
+        jar
+    } else {
         let leaf = jar_path.file_name().unwrap_or_default().to_string_lossy();
-        warnings.extend(multi_release_warning(&leaf, &jar, &record.files));
-    }
+        let (jar, warning) = multi_release_warning(&leaf, jar, &record.files).await;
+        warnings.extend(warning);
+        jar
+    };
     let result = already_patched_result(purl, &jar_path, &record.files);
     let entry = VendorEntry {
         flavor: Some(HUB_FLAVOR.to_string()),
@@ -519,20 +523,29 @@ async fn vendor_hub(
 /// would leave the build with nothing of the patch); the warning says what
 /// is missing, and `vex` does not attest the package. A jar that cannot be
 /// checked is reported the same way, as a classifier jar is.
-fn multi_release_warning(
+///
+/// The jar is parsed on the blocking pool and handed back with the warning.
+async fn multi_release_warning(
     leaf: &str,
-    jar: &[u8],
+    jar: Vec<u8>,
     files: &std::collections::HashMap<String, crate::manifest::schema::PatchFileInfo>,
-) -> Option<VendorWarning> {
-    let found = crate::patch::multi_release::check_bytes(jar, files)?;
-    Some(VendorWarning::new(
-        super::jvm::gradle::DEGRADED,
-        format!(
-            "reason: multi_release_unpatched_copy: {}. The patch has to change that copy too; \
-             vendoring again does not",
-            found.describe(leaf)
-        ),
-    ))
+) -> (Vec<u8>, Option<VendorWarning>) {
+    use crate::patch::multi_release::check_bytes_off_thread;
+    let shared = std::sync::Arc::new(jar);
+    let found = check_bytes_off_thread(std::sync::Arc::clone(&shared), files.clone()).await;
+    // The check is over, and with it its hold on the bytes.
+    let jar = std::sync::Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
+    let warning = found.map(|found| {
+        VendorWarning::new(
+            super::jvm::gradle::DEGRADED,
+            format!(
+                "reason: multi_release_unpatched_copy: {}. The patch has to change that copy \
+                 too; vendoring again does not",
+                found.describe(leaf)
+            ),
+        )
+    });
+    (jar, warning)
 }
 
 /// The ledger entry for a vendored jar: `wiring` is the pom.xml record on a
@@ -1766,11 +1779,10 @@ async fn vendor_maven_jvm(
     }
     // A class the patch changes may be in the jar again per Java release,
     // unpatched (#2199). Whatever the build's shape, the jar is the same.
-    warnings.extend(multi_release_warning(
-        &layout::file_name(&artifact_id, &version, None, "jar"),
-        &jar_bytes,
-        &record.files,
-    ));
+    let leaf = layout::file_name(&artifact_id, &version, None, "jar");
+    let (bytes, warning) = multi_release_warning(&leaf, jar_bytes, &record.files).await;
+    jar_bytes = bytes;
+    warnings.extend(warning);
     if online && was_committed {
         pom_bytes = match acquire_jvm_artifact(&local, &gav, None, "pom", service).await {
             Ok(bytes) => bytes,
@@ -5734,8 +5746,8 @@ mod tests {
     /// `META-INF/versions/<n>/`, unpatched, is a degraded vendoring under
     /// its own reason; one that cannot be read to tell is too; a jar with
     /// no such copy says nothing.
-    #[test]
-    fn a_multi_release_copy_of_a_patched_class_is_a_degraded_warning() {
+    #[tokio::test]
+    async fn a_multi_release_copy_of_a_patched_class_is_a_degraded_warning() {
         use crate::hash::git_sha256::compute_git_sha256_from_bytes as git;
         use crate::patch::jar_members::testing::jar;
         const MANIFEST: &[u8] = b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n";
@@ -5751,7 +5763,9 @@ mod tests {
             ("a/B.class", b"fixed"),
             ("META-INF/versions/9/a/B.class", b"old"),
         ]);
-        let warning = multi_release_warning("lib-1.0.jar", &flagged, &files).unwrap();
+        let (kept, warning) = multi_release_warning("lib-1.0.jar", flagged.clone(), &files).await;
+        assert_eq!(kept, flagged, "the jar comes back as it went in");
+        let warning = warning.unwrap();
         assert_eq!(warning.code, super::super::jvm::gradle::DEGRADED);
         assert_eq!(
             warning.detail,
@@ -5765,7 +5779,8 @@ mod tests {
             "reason: {}: ",
             crate::patch::multi_release::UNPATCHED_COPY
         )));
-        let unread = multi_release_warning("lib-1.0.jar", b"not a jar", &files).unwrap();
+        let (_, unread) = multi_release_warning("lib-1.0.jar", b"not a jar".to_vec(), &files).await;
+        let unread = unread.unwrap();
         assert!(
             unread.detail.starts_with(
                 "reason: multi_release_unpatched_copy: lib-1.0.jar could not be checked for \
@@ -5779,7 +5794,8 @@ mod tests {
             ("a/B.class", b"fixed"),
             ("META-INF/versions/9/a/C.class", b"other"),
         ]);
-        assert!(multi_release_warning("lib-1.0.jar", &clean, &files).is_none());
+        let (_, none) = multi_release_warning("lib-1.0.jar", clean, &files).await;
+        assert!(none.is_none());
     }
 
     // ── #973: single-module poms through the planner ──
