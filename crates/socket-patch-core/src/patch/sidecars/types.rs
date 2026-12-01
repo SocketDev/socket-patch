@@ -194,14 +194,14 @@ mod tests {
             advisory: Some(SidecarAdvisory {
                 code: SidecarAdvisoryCode::PypiRecordStale,
                 severity: SidecarSeverity::Warning,
-                message: "PyPI: run `pip check`...".to_string(),
+                message: "PyPI: RECORD was not rewritten...".to_string(),
             }),
         };
         let v: serde_json::Value = serde_json::to_value(&r).unwrap();
         let adv = v.get("advisory").expect("advisory should be present");
         assert_eq!(adv["code"], "pypi_record_stale");
         assert_eq!(adv["severity"], "warning");
-        assert_eq!(adv["message"], "PyPI: run `pip check`...");
+        assert_eq!(adv["message"], "PyPI: RECORD was not rewritten...");
     }
 
     #[test]

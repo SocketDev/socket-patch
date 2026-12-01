@@ -225,7 +225,11 @@ fn sidecar_advisory_is_printed_in_human_output() {
         args.extend_from_slice(extra);
         run_with_env(cwd, &args, &[])
     };
-    let advisories = |stderr: &str| stderr.matches("PyPI: run `pip check`").count();
+    let advisories = |stderr: &str| {
+        stderr
+            .matches("RECORD was not rewritten: the distribution has no .dist-info/RECORD.")
+            .count()
+    };
 
     let (code, stdout, stderr) = apply(&[]);
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
@@ -238,7 +242,9 @@ fn sidecar_advisory_is_printed_in_human_output() {
         assert_eq!(
             stderr
                 .matches(&format!(
-                    "Warning: pkg:pypi/{name}@2.28.0: PyPI: run `pip check`"
+                    "Warning: pkg:pypi/{name}@2.28.0: PyPI: `pip install --force-reinstall` or \
+                     `uv pip install --reinstall` will revert these patches. RECORD was not \
+                     rewritten: the distribution has no .dist-info/RECORD.\n"
                 ))
                 .count(),
             1,
@@ -334,18 +340,14 @@ fn pypi_apply_emits_pypi_record_stale_advisory() {
         advisory["severity"], "warning",
         "severity contract: pypi advisory is severity=warning"
     );
-    // The advisory message is the operator-facing remediation guidance —
-    // a bare non-empty check would accept any garbage string. Pin the
-    // stable, load-bearing tokens the production constant carries: the
-    // `pip check` instruction and the `.dist-info/RECORD` it points at.
+    // The advisory message is the operator-facing guidance: what undoes
+    // the patch, and why `RECORD` was not rewritten. It names no tool for
+    // checking `RECORD` (`pip check` compares requirements, not hashes).
     let msg = advisory["message"].as_str().unwrap_or("");
-    assert!(
-        msg.contains("pip check") && msg.contains("RECORD"),
-        "pypi advisory.message must guide the operator to `pip check` the .dist-info/RECORD; got {msg:?}"
-    );
-    assert!(
-        msg.contains("the distribution has no .dist-info/RECORD"),
-        "the advisory says why RECORD was not rewritten; got {msg:?}"
+    assert_eq!(
+        msg,
+        "PyPI: `pip install --force-reinstall` or `uv pip install --reinstall` will revert \
+         these patches. RECORD was not rewritten: the distribution has no .dist-info/RECORD."
     );
     assert!(
         !dist_info.join("RECORD").exists(),
@@ -1443,7 +1445,6 @@ fn pixi_project_apply_needs_no_activation_and_names_pixi() {
             && stderr.contains("`socket-patch apply`"),
         "stderr:\n{stderr}"
     );
-    assert!(!stderr.contains("pip check"), "stderr:\n{stderr}");
 
     // The second run finds the same copy, already patched.
     let (code, stdout, stderr) = run_with_env(cwd, &["apply", "--cwd", cwd.to_str().unwrap()], &[]);

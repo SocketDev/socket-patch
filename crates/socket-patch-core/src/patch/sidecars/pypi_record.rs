@@ -1322,7 +1322,8 @@ mod tests {
             assert!(payload.files.is_empty(), "{case}: {:?}", payload.files);
             let message = stale(&payload);
             assert!(
-                message.contains("pip check") && message.contains("were left as they are"),
+                message.starts_with("PyPI: `pip install --force-reinstall` or")
+                    && message.contains("were left as they are"),
                 "{case}: {message}"
             );
             assert_eq!(site.record(), record, "{case}");

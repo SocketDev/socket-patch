@@ -3,8 +3,9 @@
 //!
 //! Patching a file inside a package directory leaves the ecosystem's
 //! own checksum metadata pointing at the pre-patch hash. The next
-//! `cargo build`, `pip check`, or `nuget restore` then either fails
-//! ("checksum changed") or flags the install as tampered. This
+//! `cargo build` or `nuget restore` then either fails ("checksum
+//! changed") or flags the install as tampered, and a tool that compares
+//! a Python install with its `RECORD` reports the files as modified. This
 //! module owns the post-apply rewrites that keep those sidecars
 //! consistent with what we just wrote to disk.
 //!
@@ -105,8 +106,12 @@ fn advisory_only_payload(
 /// [`pypi_record`] for when they do): a reinstall by whatever installed it
 /// reverts the patch. pixi reinstalls everything
 /// in its environments, conda packages and PyPI wheels alike, and usually
-/// ships no `pip` to check with. A conda environment may hold packages pip
-/// installed beside conda's, so both reinstalls are named.
+/// ships no `pip` to reinstall with. A conda environment may hold packages
+/// pip installed beside conda's, so both reinstalls are named.
+///
+/// No command is named for checking `RECORD`: `pip check` and
+/// `uv pip check` compare requirements and never read its hashes, so they
+/// report nothing broken over a `RECORD` that is.
 pub(super) fn pypi_advisory_message(pkg_path: &Path) -> &'static str {
     use crate::crawlers::pixi_env::{conda_prefix_of, is_pixi_prefix};
     match conda_prefix_of(pkg_path) {
@@ -124,9 +129,8 @@ pub(super) fn pypi_advisory_message(pkg_path: &Path) -> &'static str {
              environment, will revert these patches."
         }
         None => {
-            "PyPI: run `pip check` (or `uv pip check`) to verify \
-             .dist-info/RECORD consistency. `pip install --force-reinstall` \
-             or `uv pip install --reinstall` will revert these patches."
+            "PyPI: `pip install --force-reinstall` or `uv pip install --reinstall` will \
+             revert these patches."
         }
     }
 }
@@ -430,7 +434,15 @@ mod tests {
         let advisory = record.advisory.expect("pypi must carry an advisory");
         assert_eq!(advisory.code, SidecarAdvisoryCode::PypiRecordStale);
         assert_eq!(advisory.severity, SidecarSeverity::Warning);
-        assert!(advisory.message.contains("pip"));
+        // What undoes the patch, then why `RECORD` was left. No tool is
+        // named for checking `RECORD`: `pip check` and `uv pip check`
+        // compare requirements, not file hashes.
+        assert_eq!(
+            advisory.message,
+            "PyPI: `pip install --force-reinstall` or `uv pip install --reinstall` will revert \
+             these patches. RECORD was not rewritten: the distribution has no \
+             .dist-info/RECORD."
+        );
     }
 
     /// A package in a conda prefix was installed by pixi or conda, which
@@ -460,32 +472,33 @@ mod tests {
         std::fs::write(pixi.join("conda-meta").join("pixi"), "{}").unwrap();
         let advisory = message_in(&pixi).await;
         assert_eq!(advisory.code, SidecarAdvisoryCode::PypiRecordStale);
-        assert!(
-            advisory.message.contains("`pixi reinstall`")
-                && advisory.message.contains("`socket-patch apply`")
-                && !advisory.message.contains("pip check"),
-            "{}",
-            advisory.message
+        assert_eq!(
+            advisory.message,
+            "PyPI: pixi installed these packages, and its records of them (conda-meta, \
+             .dist-info/RECORD) still describe the unpatched files. `pixi reinstall`, or an \
+             environment pixi rebuilds, will revert these patches; run `socket-patch apply` \
+             after it."
         );
 
         let conda = d.path().join("miniconda3").join("envs").join("science");
         std::fs::create_dir_all(conda.join("conda-meta")).unwrap();
         let advisory = message_in(&conda).await;
-        assert!(
-            advisory
-                .message
-                .contains("`conda install --force-reinstall`")
-                && advisory.message.contains("`pip install --force-reinstall`")
-                && !advisory.message.contains("pixi")
-                && !advisory.message.contains("pip check"),
-            "{}",
-            advisory.message
+        assert_eq!(
+            advisory.message,
+            "PyPI: these packages are in a conda environment, whose records of them \
+             (conda-meta, .dist-info/RECORD) still describe the unpatched files. Reinstalling \
+             one (`conda install --force-reinstall`, or `pip install --force-reinstall` for a \
+             package pip installed there), or recreating the environment, will revert these \
+             patches."
         );
 
         let venv = d.path().join(".venv");
         let advisory = message_in(&venv).await;
         assert!(
-            advisory.message.contains("pip check"),
+            advisory.message.starts_with(
+                "PyPI: `pip install --force-reinstall` or `uv pip install --reinstall` will \
+                 revert these patches. "
+            ),
             "{}",
             advisory.message
         );
