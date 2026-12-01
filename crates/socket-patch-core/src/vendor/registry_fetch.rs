@@ -18,9 +18,10 @@ use super::lock_inventory::LockIntegrity;
 /// scope, but lock-recorded `resolved` URLs already carry custom hosts).
 pub const DEFAULT_NPM_REGISTRY: &str = "https://registry.npmjs.org";
 
-/// Whole-package caps — wider than `patch/package.rs`'s patch-archive caps
-/// because these are full upstream packages, but still bounded so a
-/// poisoned lockfile cannot turn the fetch into a disk/memory bomb.
+/// Whole-package caps for the fetches and the extractors here, which unpack
+/// to disk — bounded so a poisoned lockfile cannot turn the fetch into a
+/// disk/memory bomb. The readers that decode a package into memory have
+/// their own (`patch::archive_limits`).
 pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 // `pub(crate)`: `common::read_zip_members` is the in-memory twin of
 // [`extract_zip`] and must refuse exactly the same archives, so it reads the
@@ -1268,9 +1269,51 @@ fn walk_tar_gz(
     skip_file_name: Option<&str>,
     strict: bool,
 ) -> Result<(), String> {
-    use std::io::Read as _;
-    let gz = flate2::read::GzDecoder::new(bytes).take(MAX_TOTAL_DECOMPRESSED_BYTES);
-    let mut archive = tar::Archive::new(gz);
+    let max_inflated = MAX_TOTAL_DECOMPRESSED_BYTES;
+    walk_tar_gz_within(
+        bytes,
+        dest,
+        strip_first,
+        skip_file_name,
+        strict,
+        max_inflated,
+    )
+}
+
+/// [`walk_tar_gz`] of a tarball that may unpack to `max_inflated` bytes.
+fn walk_tar_gz_within(
+    bytes: &[u8],
+    dest: &Path,
+    strip_first: bool,
+    skip_file_name: Option<&str>,
+    strict: bool,
+    max_inflated: u64,
+) -> Result<(), String> {
+    use crate::patch::archive_limits::{ArchiveLimits, Bounded};
+    // The first byte past the cap fails the read. `Read::take` ends the
+    // input there instead, and the tar parser takes an end of input between
+    // two entries for the end of the archive: the tree was then extracted
+    // without the entries past the cap, and without an error.
+    let budget = ArchiveLimits::inflated_only(max_inflated).budget(bytes.len() as u64);
+    let mut inflated = Bounded::new(flate2::read::GzDecoder::new(bytes), &budget);
+    let walked = walk_tar(&mut inflated, dest, strip_first, skip_file_name, strict);
+    if inflated.over() {
+        return Err(format!(
+            "tarball decompresses past the {max_inflated}-byte cap"
+        ));
+    }
+    walked
+}
+
+/// [`walk_tar_gz`] over the tar stream `inflated`.
+fn walk_tar(
+    inflated: impl std::io::Read,
+    dest: &Path,
+    strip_first: bool,
+    skip_file_name: Option<&str>,
+    strict: bool,
+) -> Result<(), String> {
+    let mut archive = tar::Archive::new(inflated);
     let mut out = EntrySink::new(dest).skipping(skip_file_name);
     let mut count = 0usize;
     for entry in archive
@@ -1444,6 +1487,48 @@ mod tests {
             "sha512-{}",
             base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes))
         )
+    }
+
+    /// Wherever the cap falls in a tarball, the extraction either writes
+    /// every file or fails. A cap between two entries used to end it with
+    /// the files before the cap written and no error: a tree short of the
+    /// rest, taken for the whole package.
+    #[test]
+    fn a_tarball_past_the_unpacked_cap_fails_instead_of_extracting_short() {
+        let first = [1u8; 700];
+        let second = [2u8; 300];
+        let tgz = make_tgz(&[
+            ("pkg/first.bin", &first, false),
+            ("pkg/second.bin", &second, false),
+        ]);
+        // Three blocks for the first file (its header and 700 bytes), two
+        // for the second, and one block of the end-of-archive marker: all
+        // the extractor reads.
+        let (second_entry, consumed) = (3 * 512, 6 * 512);
+        let around_each_block = (0..=consumed + 1024)
+            .step_by(512)
+            .flat_map(|block: u64| [block.saturating_sub(1), block, block + 1]);
+        for cap in around_each_block {
+            let tmp = tempfile::tempdir().unwrap();
+            let extracted = walk_tar_gz_within(&tgz, tmp.path(), true, None, true, cap);
+            if cap >= consumed {
+                assert_eq!(extracted, Ok(()), "cap {cap}");
+                assert_eq!(std::fs::read(tmp.path().join("first.bin")).unwrap(), first);
+                assert_eq!(
+                    std::fs::read(tmp.path().join("second.bin")).unwrap(),
+                    second
+                );
+            } else {
+                assert_eq!(
+                    extracted,
+                    Err(format!("tarball decompresses past the {cap}-byte cap")),
+                    "cap {cap}"
+                );
+            }
+        }
+        // The cap that was silent: exactly where the second entry starts.
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(walk_tar_gz_within(&tgz, tmp.path(), true, None, true, second_entry).is_err());
     }
 
     #[test]

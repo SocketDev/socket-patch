@@ -97,6 +97,18 @@ impl ArchiveLimits {
         ratio_floor_bytes: 64 * MIB,
     };
 
+    /// One limit on the inflated bytes and no other: for an extractor with
+    /// its own entry count, which unpacks to disk and has no use for the
+    /// ratio.
+    pub(crate) const fn inflated_only(max_inflated_bytes: u64) -> Self {
+        Self {
+            max_entries: usize::MAX,
+            max_inflated_bytes,
+            max_inflate_ratio: 1,
+            ratio_floor_bytes: max_inflated_bytes,
+        }
+    }
+
     /// What one read of an archive of `archive_len` bytes may inflate.
     pub(crate) fn budget(&self, archive_len: u64) -> Budget {
         let by_ratio = archive_len.saturating_mul(self.max_inflate_ratio);
@@ -297,6 +309,11 @@ mod tests {
         assert_eq!(limits.budget(655 * KIB).bytes(), 64 * MIB);
         assert_eq!(limits.budget(MIB).bytes(), 100 * MIB);
         assert_eq!(limits.budget(6 * MIB).bytes(), 512 * MIB);
+
+        // An extractor's single limit is the same for an archive of any size.
+        let extractor = ArchiveLimits::inflated_only(4000);
+        assert_eq!(extractor.budget(0).bytes(), 4000);
+        assert_eq!(extractor.budget(u64::MAX).bytes(), 4000);
     }
 
     #[test]
