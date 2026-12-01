@@ -1239,12 +1239,22 @@ six.py,sha256=TOOfQi7n…BBrM,34549                   six.py,sha256=njH3cchi…b
   cannot be written. None of these fails the patch.
 - A copy conda built is recorded in the environment's `conda-meta`, which
   socket-patch does not rewrite, so its `RECORD` is left alone too and the warning
-  names conda's (or pixi's) reinstall. A wheel pip or uv installed into a conda
-  environment is rewritten like any other.
-- An environment patched by a release from before this rewrite keeps its stale
-  `RECORD`: re-running `apply` over files that are already patched does not change
-  it. `socket-patch rollback` followed by `socket-patch apply` (or a reinstall of
-  the package followed by `apply`) brings it in line.
+  names conda's (or pixi's) reinstall. A wheel pip or uv installed into a conda or
+  pixi environment is rewritten like any other, and `apply` then prints a note
+  (`pypi_reinstall_reverts` in `--json`) that `pixi reinstall`, or a reinstall with
+  conda or pip, restores the upstream files. In a plain virtualenv a `RECORD`
+  brought in line prints nothing.
+- A run that is killed partway is finished by the next one, `RECORD` included:
+  `apply` (or `rollback`) run again patches (or restores) the remaining files and
+  brings the rows of all of them in line, and a run that finds nothing left to
+  write still repairs `RECORD`.
+- An environment patched by a release from before this rewrite has a `RECORD` that
+  still describes the unpatched files. `apply` there warns on every run, because it
+  cannot tell those rows from rows somebody else wrote: it keeps no copy of the
+  files as they were. `socket-patch rollback --preserve-state` followed by
+  `socket-patch apply` (or a reinstall of the package followed by `apply`) brings
+  `RECORD` in line. Without `--preserve-state` the rollback also drops the patch
+  from the manifest, and `apply` would have nothing to apply.
 
 Reinstalling the package (`pip install --force-reinstall`, `uv pip install
 --reinstall`, `uv sync --reinstall`) still restores the upstream files, as before:

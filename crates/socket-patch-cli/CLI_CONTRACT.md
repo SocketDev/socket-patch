@@ -996,46 +996,76 @@ keeps it in line with the files it patches, and `rollback` / `remove` put it bac
   terminator is kept.
 - **Rollback** writes the restored file's hash and size back into the row and removes the row of a
   file it deletes. An apply followed by a rollback leaves `RECORD` byte for byte what it was.
-- **Only rows that describe the bytes the run replaces are touched.** Each file is read before the
-  write (before the restore, on rollback), and a row is rewritten only when its hash and size are
-  that file's. A row that already describes the new bytes is left alone (nothing is written and
-  nothing reported when every row does). A row with another hash or size, another algorithm
-  (`sha384=`, `md5=`), no hash, a second row for the same path, and a file that was there with no
-  row are somebody else's state and stay as they are. So a newer patch applied over an older one
-  rewrites the row the older apply wrote, and its rollback returns the installer's row.
+- **Only rows that describe the bytes the patch replaced are touched.** A row is rewritten only
+  when its hash and size are those of the file on the other side of the change. For a file the
+  run writes, that is the file as it is read before the write (before the restore, on rollback).
+  For a file an earlier run already brought to its target (see "Interrupted runs" below), it is
+  what the patch record says: the stored blob named by `beforeHash` on apply (no file at all, for
+  a file the patch adds) and by `afterHash` on rollback. A row that already describes the file is
+  left alone (nothing is written and nothing reported when every row does). A row with another
+  hash or size, another algorithm (`sha384=`, `md5=`), no hash, a second row for the same path,
+  and a file that was there with no row are somebody else's state and stay as they are. So a newer
+  patch applied over an older one rewrites the row the older apply wrote, and its rollback returns
+  the installer's row.
+- **One write with the files.** The new `RECORD` is staged with the patched files and renamed
+  right behind them: it gets the same stage, flush and rename, keeps its mode and owner (an owner
+  that cannot be kept is the package's `ownership_not_restored` warning, as for any file), and
+  costs no extra flush of the device.
 - **Never a failure.** A `RECORD` that cannot be rewritten does not fail or undo the patch (or the
   rollback): the files are in their target state and the run's status and exit code are what they
   would be without a `RECORD`. Left exactly as it is: a distribution with no `.dist-info/RECORD`
-  (an `.egg-info` install, a distro package), a `RECORD` (or a `.dist-info`) that is a symbolic
-  link or not a regular file (it is never read or replaced through a link), one that is not UTF-8
-  CSV or is larger than 16 MiB, one the patch itself replaces, one that cannot be written, and the
-  `RECORD` of a copy conda built (its record is the environment's `conda-meta`, which is not
-  rewritten either; see "Agent-mode apply to a conda build").
+  (an `.egg-info` install, a distro package; a release that has both a `.dist-info` and a
+  leftover `.egg-info` is read by its `.dist-info`), a `RECORD` (or a `.dist-info`) that is a
+  symbolic link or not a regular file (it is never read or replaced through a link), one that is
+  not UTF-8 CSV or is larger than 16 MiB, one the patch itself replaces, one that cannot be
+  written, and the `RECORD` of a copy conda built (its record is the environment's `conda-meta`,
+  which is not rewritten either; see "Agent-mode apply to a conda build").
+- **Interrupted runs.** A run killed partway through a package leaves some files changed and
+  `RECORD` as it was: the renames run back to back, `RECORD` last. The next run of the same
+  command finishes the package and brings every row in line, the rows of the files the killed
+  run had already changed included; a run that finds every file at its target writes no file and
+  still repairs `RECORD`. The same repairs a `RECORD` left stale by a release without this
+  rewrite. It needs the blob of the other side in `.socket/blobs`: `rollback` has the patched
+  blobs when the machine applied the patch, while `apply` downloads no before-blobs, so there the
+  row of a *replaced* file that an earlier run patched can usually not be checked (the row of an
+  *added* file needs no blob, and is always appended). A row that cannot be checked is left as it
+  is and reported (below), by every run until it is in line; `socket-patch rollback
+  --preserve-state` followed by `socket-patch apply` rewrites it (the rollback downloads the
+  before-blobs, restores the files, finds the rows right again and keeps the patch in the
+  manifest; the apply rewrites them), as does reinstalling the package and applying again. A
+  plain `rollback` drops the patch from the manifest, so an `apply` after it has nothing to
+  apply.
+  A stage or set-aside copy the killed run left in the `.dist-info` (`.socket-stage-RECORD-<uuid>`,
+  `.socket-orig-RECORD-<uuid>`) is removed by the next `apply`, `rollback` or `remove` of the
+  package, whatever its age: an uninstall would leave it, and the `.dist-info` directory with
+  it, behind. (Leftovers beside the patched files wait ten minutes, in case another run's write
+  is about to rename them; a `RECORD` stage that goes missing only costs that run its `RECORD`
+  rewrite, which it reports.) A killed run that no run of the package follows leaves them.
 - **Reporting** (`sidecars[]`, joined to the package's event by `purl`, `ecosystem: "pypi"`):
-  `files: [{path: "<name>-<version>.dist-info/RECORD", action: "rewritten"}]` (the path is relative
-  to site-packages) when rows were rewritten, appended or removed, as cargo's
-  `.cargo-checksum.json` rewrite is reported. The `pypi_record_stale` advisory (severity
-  `warning`) is emitted by `apply` only when some row of a patched file was left as it was, and
-  its message ends with the reason; it rides beside `files` when other rows were rewritten, and
-  alone (`files: []`) when none was. `rollback` reports it only when rows that describe the
-  patched files could not be written back. `remove` puts the rows back as `rollback` does; its
-  envelope carries no `sidecars[]` (for any ecosystem). Without `--json`, `apply` and `rollback` print the
-  advisory as a `Warning:` line on stderr, each distinct one once and muted by `--silent` (see
-  "`sidecars[]` and failure"); a `RECORD` brought in line prints nothing.
-- **Not rewritten by a run that writes no file.** `apply` over files that are already patched, and
-  `rollback` over files that are already original, leave `RECORD` alone: without the bytes a file
-  held before, a row that disagrees with it cannot be told from one somebody else wrote. Two
-  states are therefore not repaired by running the same command again, and neither is reported:
-  - *Rows of the release's bytes over patched files*: an environment patched by a release without
-    this rewrite, or an `apply` killed between its last rename and the `RECORD` write.
-    `socket-patch rollback` followed by `socket-patch apply` brings it in line (the rollback
-    leaves the rows, which are right again, and the apply rewrites them).
-  - *Rows of the patched bytes over restored files*: a `rollback` killed between its last rename
-    and the `RECORD` write (the manifest still records the patch). `socket-patch apply` followed
-    by `socket-patch rollback` brings it in line (the apply finds the rows describing what it
-    writes, and the rollback puts them back).
-
-  Reinstalling the package (then `apply`, to patch it again) repairs either.
+  - `files: [{path: "<name>-<version>.dist-info/RECORD", action: "rewritten"}]` (the path is
+    relative to site-packages) when rows were rewritten, appended or removed, as cargo's
+    `.cargo-checksum.json` rewrite is reported.
+  - `apply` that writes files adds the `pypi_record_stale` advisory (severity `warning`) when some
+    row of a patched file was left as it was; its message ends with the reason. It rides beside
+    `files` when other rows were rewritten, and alone (`files: []`) when none was.
+  - `apply` that finds every file already patched reports the same advisory only for a row that
+    is wrong about its file (a sha256 or size the patched file does not have) and could not be
+    repaired, and nothing for a `RECORD` it has nothing to say about (none, a copy conda built,
+    a row with no sha256).
+  - `rollback` reports it when rows that describe the patched files could not be written back,
+    and when a row is wrong about a restored file (a sha256 or size it does not have, or a row
+    for a file the rollback deleted): the row never described the patched file, or the patched
+    blob is not stored to check it against.
+  - With every row in line after an `apply` that wrote files, a copy in a pixi or conda prefix
+    (a wheel uv or pip installed there) carries the advisory `pypi_reinstall_reverts` (severity
+    `info`): what pixi or conda can do to undo the patch. A copy anywhere else carries no
+    advisory, and no run that writes nothing does.
+  - `remove` puts the rows back as `rollback` does; its envelope carries no `sidecars[]` (for any
+    ecosystem).
+- **Human output** (stderr, muted by `--silent`; see "`sidecars[]` and failure"). A
+  `pypi_record_stale` advisory is one line per package, `Warning: <purl>: <message>`, from
+  `apply`, `rollback` and `remove`. The `pypi_reinstall_reverts` note is `Note: <message>`, once
+  for all the packages it is about. A `RECORD` brought in line prints nothing.
 - A dry run and `apply --check` never write `RECORD`. `.pyc` rows are not touched (the bytecode of
   a patched module is deleted, and Python compiles it again on import).
 
@@ -2465,9 +2495,9 @@ command's integration tests check its output.
 
 **`details.mode`.** An event about a vendored-mode or hosted-mode patch carries `details.mode: "vendored" | "hosted"` (`list`; v5.0 also `remove`'s vendored/hosted legs and `repair`'s vendored phase); an agent-mode (manifest) event carries none. `repair`'s download carrier names its artifact kind `details.downloadMode` (`"diff"` / `"file"`; v5.0, MAJOR: was `details.mode`).
 
-**`sidecars[]` value tags (v5.0).** `files[].action` (`rewritten` / `deleted`) and `advisory.severity` (`info` / `warning` / `error`) follow the envelope's camelCase enum convention; `advisory.code` is a routing tag and stays snake_case (`pypi_record_stale`, `sidecar_fixup_failed`, …).
+**`sidecars[]` value tags (v5.0).** `files[].action` (`rewritten` / `deleted`) and `advisory.severity` (`info` / `warning` / `error`) follow the envelope's camelCase enum convention; `advisory.code` is a routing tag and stays snake_case (`pypi_record_stale`, `pypi_reinstall_reverts`, `sidecar_fixup_failed`, …).
 
-**`sidecars[]` and failure.** A sidecar that cannot be brought in line with the files (`sidecar_fixup_failed`, severity `error`: cargo's `.cargo-checksum.json`, NuGet's `.nupkg.metadata`, the Maven / Coursier checksum files) fails its package: the event is `failed` (`apply_failed` / `rollback_failed`, its `error` starting `sidecar fixup failed` / `sidecar resync failed`), the run is `partialFailure` and exits 1, and the files the run had written are put back, so an apply leaves the package unpatched and a rollback leaves it patched (the manifest record is kept). Patched sources under a checksum file that describes other bytes are a crate cargo refuses to build, so the package is never left that way. A run that finds every file already at its target writes none, but still checks those sidecars and repairs them (a run killed after its last rename never reached them): the repair is a `sidecars[]` record beside the `skipped` / `already_patched` event, an in-sync sidecar is not rewritten and gets no record, and one that cannot be repaired fails the package with the files left as they are (`sidecar fixup failed (the files are already patched)`). The `~/.m2` `.sha1` / `.md5` files are not part of that re-check (only the bytes they described before the write tell whether they are the CLI's to rewrite), and neither is a PyPI `.dist-info/RECORD`, for the same reason. A PyPI `RECORD` is also never a failure: one that cannot be brought in line keeps the package patched (or rolled back) and is reported as the `warning` advisory `pypi_record_stale`, never as `sidecar_fixup_failed` (see "PyPI `.dist-info/RECORD` in agent mode"). Without `--json`, `apply` prints each distinct `info` / `warning` advisory once on stderr (`Note: <message>` / `Warning: <message>`, muted by `--silent`); an `error` one is its package's `Failed to patch` line.
+**`sidecars[]` and failure.** A sidecar that cannot be brought in line with the files (`sidecar_fixup_failed`, severity `error`: cargo's `.cargo-checksum.json`, NuGet's `.nupkg.metadata`, the Maven / Coursier checksum files) fails its package: the event is `failed` (`apply_failed` / `rollback_failed`, its `error` starting `sidecar fixup failed` / `sidecar resync failed`), the run is `partialFailure` and exits 1, and the files the run had written are put back, so an apply leaves the package unpatched and a rollback leaves it patched (the manifest record is kept). Patched sources under a checksum file that describes other bytes are a crate cargo refuses to build, so the package is never left that way. A run that finds every file already at its target writes none, but still checks those sidecars and repairs them (a run killed after its last rename never reached them): the repair is a `sidecars[]` record beside the `skipped` / `already_patched` event, an in-sync sidecar is not rewritten and gets no record, and one that cannot be repaired fails the package with the files left as they are (`sidecar fixup failed (the files are already patched)`). The `~/.m2` `.sha1` / `.md5` files are not part of that re-check (only the bytes they described before the write tell whether they are the CLI's to rewrite). A PyPI `.dist-info/RECORD` is re-checked too, against the stored blobs of the patch, and is never a failure: one that cannot be brought in line keeps the package patched (or rolled back) and is reported as the `warning` advisory `pypi_record_stale`, never as `sidecar_fixup_failed` (see "PyPI `.dist-info/RECORD` in agent mode"). Without `--json`, `apply` prints each distinct `info` / `warning` advisory once on stderr (`Note: <message>` / `Warning: <message>`, muted by `--silent`), except `pypi_record_stale`, which is about one package and is printed once for each, naming it (`Warning: <purl>: <message>`); an `error` one is its package's `Failed to patch` line.
 
 ### `PatchEvent` shape
 
