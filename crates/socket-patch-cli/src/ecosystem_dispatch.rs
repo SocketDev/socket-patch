@@ -990,22 +990,6 @@ async fn dispatch_find_with_npm_links(
     prior: Option<&NpmCrawlSnapshot>,
     links: NpmLinks,
 ) -> HashMap<String, Vec<PathBuf>> {
-    dispatch_find_with_npm_roots(partitioned, options, silent, variant_merge, prior, links)
-        .await
-        .0
-}
-
-/// [`dispatch_find_with_npm_links`], with the npm `node_modules` roots it
-/// searched: `None` when no npm purl was asked for, or the roots could
-/// not be found.
-async fn dispatch_find_with_npm_roots(
-    partitioned: &HashMap<Ecosystem, Vec<String>>,
-    options: &CrawlerOptions,
-    silent: bool,
-    variant_merge: MergeFn,
-    prior: Option<&NpmCrawlSnapshot>,
-    links: NpmLinks,
-) -> (HashMap<String, Vec<PathBuf>>, Option<Vec<PathBuf>>) {
     let mut wanted: HashMap<PurlKey, Vec<String>> = HashMap::new();
     for purl in partitioned.get(&Ecosystem::Npm).into_iter().flatten() {
         wanted
@@ -1030,7 +1014,7 @@ async fn dispatch_find_with_npm_roots(
     )
     .await;
     let Some(roots) = npm_roots else {
-        return (found, None);
+        return found;
     };
     if links == NpmLinks::ForUnresolved {
         let resolved = |purl: &String| found.get(purl).is_some_and(|paths| !paths.is_empty());
@@ -1039,12 +1023,11 @@ async fn dispatch_find_with_npm_roots(
             !purls.is_empty()
         });
         if wanted.is_empty() {
-            return (found, Some(roots));
+            return found;
         }
     }
     // A failed enumeration only loses the extra links; the copies stand.
-    let link_roots = roots.clone();
-    let links = tokio::task::spawn_blocking(move || npm_links_to(&wanted, &link_roots))
+    let links = tokio::task::spawn_blocking(move || npm_links_to(&wanted, &roots))
         .await
         .unwrap_or_default();
     for (purl, link) in links {
@@ -1053,7 +1036,7 @@ async fn dispatch_find_with_npm_roots(
             paths.push(link);
         }
     }
-    (found, Some(roots))
+    found
 }
 
 /// Every package link directly in one of `roots` (scoped ones one level
@@ -1372,7 +1355,7 @@ pub(crate) async fn find_manifest_package_copies_judged(
 ) -> (HashMap<String, Vec<PathBuf>>, LiveStoreEntries) {
     let partitioned = partition_purls(purls, common.ecosystems.as_deref());
     let crawler_options = common.crawler_options();
-    let (mut copies, npm_roots) = dispatch_find_with_npm_roots(
+    let mut copies = dispatch_find_with_npm_links(
         &partitioned,
         &crawler_options,
         quiet,
@@ -1396,9 +1379,9 @@ pub(crate) async fn find_manifest_package_copies_judged(
     // A Bun or pnpm store entry nothing links any more (Bun never prunes
     // `.bun`; pnpm keeps the entry an in-place install replaced) is no
     // copy the install loads, so the check skips it (#599, #2353). A pnpm
-    // entry is judged by the links of every `node_modules` searched above.
+    // entry is judged by every link below the scanned project.
     // Rollback and remove, which resolve without this, still restore it.
-    let mut live = LiveStoreEntries::new(npm_roots);
+    let mut live = LiveStoreEntries::new((!common.is_global()).then(|| common.cwd.clone()));
     live.retain_live_copies(
         copies
             .iter_mut()

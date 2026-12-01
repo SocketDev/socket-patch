@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::FileType;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -876,101 +877,95 @@ fn orphaned_pnpm_store_entry_sync(
 }
 
 /// The `.pnpm` store entries an install can still load, by name (#2353);
-/// `None` when the walk cannot tell, and every entry must be kept. pnpm
+/// `None` when that cannot be told, and every entry must be kept. pnpm
 /// keeps an entry it no longer uses (see
 /// [`orphaned_pnpm_store_entry_sync`]), and an in-place `pnpm install`
 /// that takes a package from another source under the same name and
 /// version (a hosted patch routed through its own registry, a vendored
-/// `file:` tarball) writes a new entry, re-links every dependent to it
-/// and leaves the old `<name>@<version>` dir behind. The current lockfile
+/// `file:` tarball) writes a new entry, links the project to it and
+/// leaves the old `<name>@<version>` dir behind. The current lockfile
 /// still lists that name and version, so a check of each installed copy
 /// (`vex`) judges an entry by the links instead, as for Bun (see
 /// [`live_bun_store_entries_sync`]); rollback and remove still restore
 /// the orphan.
 ///
-/// An entry is live when a link reaches it from a `node_modules` whose
-/// packages node can load, from pnpm's hoist dir `.pnpm/node_modules`
-/// (every store package resolves through it), or from a live entry's
-/// `node_modules`. Those `node_modules` are:
+/// The links read are all the links there are, not the ones pnpm should
+/// have written: every symbolic link below `tree`, whatever its directory
+/// is named (see [`links_below_sync`]; `sweeps` holds the trees read so
+/// far). An entry is live when a link that sits outside the store's
+/// entries resolves into it, or a link inside a live entry does. So an
+/// entry left out is one that only other left-out entries link, and no
+/// path that starts outside them leads into it. Such chains are what a
+/// hosted scan leaves: a dependent that names the patched package as a
+/// peer gets a new entry of its own
+/// (`<dependent>_<name>@socket-<id>+<version>`), and its old entry keeps
+/// its link to the old one (measured on pnpm 11.29.0 and 12.25.1).
 ///
-/// - `roots`, every one the crawl searched: the project's own, each
-///   workspace member's, and any other below the project. A directory
-///   that left the workspace keeps the links of its last install, and
-///   node run from there still loads what they reach, whatever the
-///   lockfiles say;
-/// - the members the current lockfile names (`.pnpm/lock.yaml`, which
-///   every install rewrites with the importers it has linked so far),
-///   and, when those leave some entry unreached, the members of the
-///   project's `pnpm-lock.yaml`: a member can sit where the crawl does
-///   not look. One that is not there (a checkout of part of the
-///   workspace) links nothing.
-///
-/// A stale link pnpm left behind still counts: the runtime resolves
-/// through it.
-///
-/// A link the walk misses would hide a copy the install loads, so the
-/// walk keeps every entry wherever it cannot be sure it read them all:
+/// `tree` is the outer of the directory `scanned` and the directory that
+/// holds the store's `node_modules`. Node looks a package up in the
+/// `node_modules` of every directory above the one it starts in, so each
+/// `node_modules` of a directory above `tree` is read the same way. A
+/// link anywhere else is not read, so every entry is kept wherever pnpm
+/// may have written one there, or the links cannot all be read or
+/// followed:
 ///
 /// - on Windows, where pnpm links directories with junctions;
-/// - when the store's own `node_modules` is not among `roots` as the real
-///   directory of its project: it was not searched (a run from inside a
-///   member), or the crawl reached it through a link (a git worktree that
-///   shares another checkout's install), and then the lockfiles beside
-///   the store describe a project that is not the crawled one;
+/// - when neither of the two directories holds the other (a
+///   `node_modules` that is a link to another checkout's, a global
+///   install);
 /// - when the store is not the one `node_modules/.modules.yaml` records,
 ///   or the record is not of the isolated linker over a flat store (see
 ///   [`Layout::is_isolated`](crate::formats::pnpm::modules_yaml::Layout::is_isolated):
-///   `node-linker=hoisted`, `shamefully-hoist`, another layout version);
-/// - without a current lockfile, or when it or `pnpm-lock.yaml` cannot be
-///   read, lays its importers out in a way pnpm does not write, or names
-///   a member that is there and is no directory;
-/// - when the store, a `node_modules` dir, a scope dir, a link or the type
-///   of a child of the store cannot be read;
-/// - when the `node_modules` of the project or of a member a lockfile
-///   names, or the hoist dir, holds a package as a real dir, which the
-///   isolated linker never writes there;
-/// - when no link reaches any entry.
-fn live_pnpm_store_entries_sync(store_path: &Path, roots: &[PathBuf]) -> Option<HashSet<OsString>> {
+///   `node-linker=hoisted` and `pnp`, whose loaders name store paths
+///   without a link, `shamefully-hoist`, another layout version);
+/// - without the lockfile pnpm writes in the store, or when it or
+///   `pnpm-lock.yaml` cannot be read or lays its importers out in a way
+///   pnpm does not write;
+/// - when a workspace member one of the two lockfiles names is not a
+///   directory inside the directory that holds the store's
+///   `node_modules`. pnpm links each member's dependencies below the
+///   member, so a member outside has links the sweep does not read, and
+///   members that are not found there show that this directory is not
+///   the workspace's root (a `modulesDir` of more than one level puts the
+///   store below it);
+/// - when a directory that is read, the type of one of its children or
+///   the target of a link cannot be read, or one of the trees holds more
+///   than [`LINK_SWEEP_DIR_BUDGET`] directories;
+/// - when a link resolves to a directory outside the trees read (a
+///   `link:` dependency on another checkout): what its `node_modules`
+///   links is not read;
+/// - when a link resolves into the store by a path that is spelled
+///   another way than the store's (macOS reaches a volume under
+///   `/System/Volumes/Data` as well), or to a child of the store that
+///   could be an entry and is not one of those listed, so that its entry
+///   cannot be named;
+/// - when no link reaches any entry (`symlink=false`).
+fn live_pnpm_store_entries_sync(
+    store_path: &Path,
+    scanned: &Path,
+    sweeps: &mut HashMap<PathBuf, Option<Arc<Vec<SweptLink>>>>,
+) -> Option<HashSet<OsString>> {
     use crate::constants::npm_family::PNPM_LOCK;
     use crate::formats::pnpm::grammar::is_pnpm_lock_text;
     use crate::formats::pnpm::modules_yaml::Layout;
     use crate::formats::pnpm::workspace::lock_text_member_importers_exact;
     use crate::utils::fs::read_regular_to_string_sync;
+    use crate::utils::relpath::normalize_lexically;
 
     if cfg!(windows) {
         return None;
     }
     let store = std::fs::canonicalize(store_path).ok()?;
     let nm = store.parent()?;
-    let root = nm.parent()?;
-    // The crawl's roots by their real paths. The store's `node_modules`
-    // must be one of them, and each spelling of it the real directory
-    // right under its project: `root` is then the project the crawl
-    // searched, whose members the lockfiles name.
-    let mut searched: Vec<PathBuf> = Vec::new();
-    let mut is_root = false;
-    for dir in roots {
-        let real = match std::fs::canonicalize(dir) {
-            Ok(real) => real,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
-        };
-        if real != nm {
-            searched.push(real);
-            continue;
-        }
-        let project = match dir.parent() {
-            Some(project) if !project.as_os_str().is_empty() => project,
-            _ => Path::new("."),
-        };
-        if std::fs::canonicalize(project).ok()?.join(dir.file_name()?) != nm {
-            return None;
-        }
-        is_root = true;
-    }
-    if !is_root {
+    let project = nm.parent()?;
+    let scanned = std::fs::canonicalize(scanned).ok()?;
+    let tree = if project.starts_with(&scanned) {
+        scanned.as_path()
+    } else if scanned.starts_with(project) {
+        project
+    } else {
         return None;
-    }
+    };
     let record = read_regular_to_string_sync(&nm.join(PNPM_MODULES_YAML)).ok()?;
     let layout = Layout::parse(&record).filter(Layout::is_isolated)?;
     if std::fs::canonicalize(nm.join(layout.virtual_store_dir?)).ok()? != store {
@@ -979,43 +974,122 @@ fn live_pnpm_store_entries_sync(store_path: &Path, roots: &[PathBuf]) -> Option<
     let current = read_regular_to_string_sync(&store.join("lock.yaml"))
         .ok()
         .filter(|text| is_pnpm_lock_text(text))?;
-    let entries = pnpm_store_entry_names(list_dir_sync(&store))?;
-    // The `node_modules` of each member a lock names.
-    let members = |lock: &str| -> Option<Vec<(PathBuf, LinkDir)>> {
-        let mut dirs = Vec::new();
+    let wanted = match read_regular_to_string_sync(&project.join(PNPM_LOCK)) {
+        Ok(wanted) => Some(wanted),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    for lock in [Some(&current), wanted.as_ref()].into_iter().flatten() {
         for member in lock_text_member_importers_exact(lock)? {
-            let member = root.join(member);
-            match std::fs::metadata(&member) {
-                Ok(metadata) if metadata.is_dir() => {
-                    dirs.push((member.join("node_modules"), LinkDir::Importer));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                _ => return None,
+            let member = Path::new(&member);
+            if member.is_absolute() {
+                return None;
+            }
+            // A member that climbs out of `project` does not normalize.
+            let member = std::fs::canonicalize(project.join(normalize_lexically(member)?)).ok()?;
+            if !member.starts_with(project) || !std::fs::metadata(&member).ok()?.is_dir() {
+                return None;
             }
         }
-        Some(dirs)
-    };
-
-    let mut walk = PnpmStoreWalk {
-        store: &store,
-        entries: &entries,
-        live: HashSet::new(),
-    };
-    let mut seeds = vec![
-        (store.join("node_modules"), LinkDir::Importer),
-        (nm.to_path_buf(), LinkDir::Importer),
-    ];
-    seeds.extend(members(&current)?);
-    seeds.extend(searched.into_iter().map(|dir| (dir, LinkDir::Searched)));
-    walk.reach(seeds)?;
-    if walk.live.len() < entries.len() {
-        match read_regular_to_string_sync(&root.join(PNPM_LOCK)) {
-            Ok(wanted) => walk.reach(members(&wanted)?)?,
+    }
+    let entries = pnpm_store_entry_names(list_dir_sync(&store))?;
+    // Node climbs past `tree`: the `node_modules` above it are read too.
+    let mut trees = vec![tree.to_path_buf()];
+    for above in tree.ancestors().skip(1) {
+        match std::fs::canonicalize(above.join("node_modules")) {
+            Ok(nm) if nm.is_dir() => trees.push(nm),
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
     }
-    (!walk.live.is_empty()).then_some(walk.live)
+    let mut swept = Vec::with_capacity(trees.len());
+    for tree in &trees {
+        let links = sweeps
+            .entry(tree.clone())
+            .or_insert_with(|| links_below_sync(tree).map(Arc::new));
+        swept.push(links.clone()?);
+    }
+    let links = || swept.iter().flat_map(|links| links.iter());
+
+    // A link that leads out of the trees read: a directory behind it is
+    // not read, and a path spelled another way than `store` may still lie
+    // in it. The directories found to be no part of the store are checked
+    // once.
+    let store_id = same_file::Handle::from_path(&store).ok()?;
+    let mut elsewhere: HashSet<&Path> = HashSet::new();
+    for link in links() {
+        if trees.iter().any(|tree| link.target.starts_with(tree)) {
+            continue;
+        }
+        if link.target.is_dir() {
+            return None;
+        }
+        for dir in link.target.ancestors() {
+            if !elsewhere.insert(dir) {
+                break;
+            }
+            if same_file::Handle::from_path(dir).is_ok_and(|id| id == store_id) {
+                return None;
+            }
+        }
+    }
+
+    // The entry of this store that a real path lies in.
+    let entry_of = |path: &Path| -> Option<&OsStr> {
+        match path.strip_prefix(&store).ok()?.components().next()? {
+            std::path::Component::Normal(name) => entries.get(name).map(OsString::as_os_str),
+            _ => None,
+        }
+    };
+    // Whether a real path lies in a child of this store that could be an
+    // entry and is not one of the listed ones: a file, or an entry spelled
+    // another way than it is listed (not every file system that folds
+    // case gives the one spelling back).
+    let in_unlisted_child = |path: &Path| {
+        let child = path.strip_prefix(&store).ok();
+        match child.and_then(|rest| rest.components().next()) {
+            Some(std::path::Component::Normal(name)) => {
+                is_pnpm_store_entry_name(name) && !entries.contains(name)
+            }
+            _ => false,
+        }
+    };
+    let mut live: HashSet<&OsStr> = HashSet::new();
+    let mut frontier: Vec<&OsStr> = Vec::new();
+    // The entries each entry's own links resolve into.
+    let mut linked: HashMap<&OsStr, Vec<&OsStr>> = HashMap::new();
+    for link in links() {
+        let Some(target) = entry_of(&link.target) else {
+            if in_unlisted_child(&link.target) {
+                return None;
+            }
+            continue;
+        };
+        match entry_of(&link.path) {
+            Some(source) if source == target => {}
+            Some(source) => linked.entry(source).or_default().push(target),
+            None => {
+                if live.insert(target) {
+                    frontier.push(target);
+                }
+            }
+        }
+    }
+    while let Some(entry) = frontier.pop() {
+        for target in linked.remove(entry).into_iter().flatten() {
+            if live.insert(target) {
+                frontier.push(target);
+            }
+        }
+    }
+    (!live.is_empty()).then(|| live.into_iter().map(OsStr::to_os_string).collect())
+}
+
+/// Whether a child of a pnpm store named `name` can be an entry dir: not
+/// the hidden metadata, and not the `node_modules` hoist dir.
+fn is_pnpm_store_entry_name(name: &OsStr) -> bool {
+    !name.as_encoded_bytes().starts_with(b".") && name != "node_modules"
 }
 
 /// The names of the entry dirs of a pnpm store, from its listing: every
@@ -1032,141 +1106,76 @@ fn pnpm_store_entry_names(listing: Listing) -> Option<HashSet<OsString>> {
         if child.name_str.starts_with('.') {
             continue;
         }
-        if child.file_type?.is_dir() && child.name_str != "node_modules" {
+        if child.file_type?.is_dir() && is_pnpm_store_entry_name(&child.name) {
             entries.insert(child.name);
         }
     }
     Some(entries)
 }
 
-/// A dir whose package links [`PnpmStoreWalk`] reads.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LinkDir {
-    /// A `node_modules` pnpm itself links: the project's, a member's that
-    /// a lockfile names, the hoist dir. It holds links alone.
-    Importer,
-    /// Another `node_modules` the crawl searched, which may hold packages
-    /// of its own beside links into the store.
-    Searched,
-    /// The `node_modules` of a store entry: the entry's own package and
-    /// links to its dependencies.
-    Entry,
+/// A symbolic link [`links_below_sync`] found.
+struct SweptLink {
+    /// Where the link is: a path below the swept tree, through real
+    /// directories alone.
+    path: PathBuf,
+    /// The real path it resolves to.
+    target: PathBuf,
 }
 
-/// The walk of [`live_pnpm_store_entries_sync`] over one store.
-struct PnpmStoreWalk<'a> {
-    /// The store's real path.
-    store: &'a Path,
-    /// The names of the store's entry dirs.
-    entries: &'a HashSet<OsString>,
-    /// The entries reached so far.
-    live: HashSet<OsString>,
+/// How many directories [`links_below_sync`] reads before it gives up: a
+/// tree this large is no single project (a home directory, a disk), and
+/// the caller keeps every store entry instead of waiting on it.
+const LINK_SWEEP_DIR_BUDGET: usize = 1_000_000;
+
+/// [`links_below_within_sync`] under [`LINK_SWEEP_DIR_BUDGET`].
+fn links_below_sync(tree: &Path) -> Option<Vec<SweptLink>> {
+    links_below_within_sync(tree, LINK_SWEEP_DIR_BUDGET)
 }
 
-impl PnpmStoreWalk<'_> {
-    /// Add to `live` every entry reachable through links from the `seeds`
-    /// dirs, following each reached entry's own `node_modules` links, one
-    /// frontier at a time and each frontier's dirs in parallel. A seed
-    /// that does not exist links nothing. `None` when a dir or a link
-    /// cannot be read.
-    fn reach(&mut self, seeds: Vec<(PathBuf, LinkDir)>) -> Option<()> {
-        let mut frontier: Vec<(PathBuf, LinkDir)> = Vec::new();
-        for (seed, kind) in seeds {
-            match std::fs::canonicalize(seed) {
-                Ok(nm) => frontier.push((nm, kind)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return None,
-            }
-        }
-        while !frontier.is_empty() {
-            let reads = par_map(frontier, |(nm, kind)| self.link_targets(&nm, kind));
-            frontier = Vec::new();
-            for targets in reads {
-                for entry in targets? {
-                    if !self.live.contains(&entry) {
-                        let nm = self.store.join(&entry).join("node_modules");
-                        frontier.push((nm, LinkDir::Entry));
-                        self.live.insert(entry);
-                    }
-                }
-            }
-        }
-        Some(())
-    }
-
-    /// The entries the package links of the `node_modules` dir `nm` point
-    /// into (scoped ones under `@scope/`). `nm` is real: a seed was
-    /// canonicalized, and an entry's own `node_modules` must be a real
-    /// dir of the store. An entry's dir that does not exist links nothing.
-    /// `None` when the dir, a scope dir or a link cannot be read, or when
-    /// a [`LinkDir::Importer`] holds a package as a real dir.
-    fn link_targets(&self, nm: &Path, kind: LinkDir) -> Option<Vec<OsString>> {
-        if kind == LinkDir::Entry {
-            match std::fs::symlink_metadata(nm) {
-                Ok(metadata) if metadata.is_dir() => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-                _ => return None,
-            }
-        }
-        let mut targets = Vec::new();
-        let mut dirs = vec![(nm.to_path_buf(), false)];
-        while let Some((dir, scope)) = dirs.pop() {
+/// Every symbolic link below the real directory `tree` that resolves,
+/// with the real path it resolves to. No directory is skipped by name
+/// (hidden ones, `vendor`, `dist`, a package's own `node_modules`: a
+/// loader can start in any of them), and a link is listed, never
+/// followed: what lies behind it is either in the tree, and read there,
+/// or outside it. A link whose target does not exist leads nowhere and is
+/// left out.
+///
+/// `None` when the answer would not be complete: a directory, the type of
+/// a child or the target of a link cannot be read, or the tree holds more
+/// than `budget` directories, itself included. Each level of the tree is
+/// read in parallel.
+fn links_below_within_sync(tree: &Path, mut budget: usize) -> Option<Vec<SweptLink>> {
+    let mut links = Vec::new();
+    let mut frontier = vec![tree.to_path_buf()];
+    while !frontier.is_empty() {
+        budget = budget.checked_sub(frontier.len())?;
+        let reads = par_map(frontier, |dir| {
+            let mut links = Vec::new();
+            let mut dirs = Vec::new();
             for child in std::fs::read_dir(&dir).ok()? {
                 let child = child.ok()?;
-                let name = child.file_name();
                 let file_type = child.file_type().ok()?;
-                if name.as_encoded_bytes().starts_with(b".") {
-                    continue;
-                }
-                if file_type.is_symlink() {
-                    targets.extend(self.link_target(&dir.join(name))?);
-                } else if file_type.is_dir() {
-                    if !scope && name.as_encoded_bytes().starts_with(b"@") {
-                        dirs.push((dir.join(name), true));
-                    } else if kind == LinkDir::Importer {
-                        return None;
+                if file_type.is_dir() {
+                    dirs.push(child.path());
+                } else if file_type.is_symlink() {
+                    let path = child.path();
+                    match std::fs::canonicalize(&path) {
+                        Ok(target) => links.push(SweptLink { path, target }),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return None,
                     }
                 }
             }
-        }
-        Some(targets)
-    }
-
-    /// The entry the link at `link` points into: `Some(None)` for a link
-    /// to anywhere else (a workspace member, a dir that is gone), `None`
-    /// when it cannot be resolved. The link's own target is read first
-    /// and resolved lexically (pnpm writes relative targets, and `link`
-    /// sits in a real dir, so each `..` climbs a real dir); one that does
-    /// not land in an entry dir that way (an absolute target, a link to a
-    /// link) is canonicalized instead.
-    fn link_target(&self, link: &Path) -> Option<Option<OsString>> {
-        let lexical = std::fs::read_link(link)
-            .ok()
-            .and_then(|target| {
-                Some(crate::utils::relpath::normalize_lexically_keeping_escapes(
-                    &link.parent()?.join(target),
-                ))
-            })
-            .and_then(|path| self.entry_of(&path));
-        if lexical.is_some() {
-            return Some(lexical);
-        }
-        match std::fs::canonicalize(link) {
-            Ok(real) => Some(self.entry_of(&real)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-            Err(_) => None,
+            Some((links, dirs))
+        });
+        frontier = Vec::new();
+        for read in reads {
+            let (found, dirs) = read?;
+            links.extend(found);
+            frontier.extend(dirs);
         }
     }
-
-    /// The entry dir of the store that `path` lies in.
-    fn entry_of(&self, path: &Path) -> Option<OsString> {
-        match path.strip_prefix(self.store).ok()?.components().next()? {
-            std::path::Component::Normal(name) => {
-                self.entries.contains(name).then(|| name.to_os_string())
-            }
-            _ => None,
-        }
-    }
+    Some(links)
 }
 
 /// What [`live_bun_store_entries_sync`] found, by index into the
@@ -1373,88 +1382,124 @@ const WORKSPACE_GLOB_DIR_BUDGET: usize = 20_000;
 /// [`live_pnpm_store_entries_sync`]), so a check of the live install
 /// (`vex`, `apply --check`) drops the copies in it. Never for an
 /// operation that restores copies. Each store is judged once, by the
-/// same links whichever copies are asked about, so a later lookup over
-/// the same tree keeps every copy an earlier one kept.
+/// same links whichever copies are asked about.
+///
+/// A pnpm store is judged only for a package version whose copies sit in
+/// two or more of its entries, which is what an in-place install that
+/// changed the package's source leaves. Any other copy is kept as it is,
+/// and the project is not read for it.
 #[derive(Default)]
 pub struct LiveStoreEntries {
-    /// The `node_modules` dirs the crawl searched: a link in any of them
-    /// keeps a pnpm entry live. `None` when they are not known, and no
-    /// pnpm entry is dropped.
-    roots: Option<Vec<PathBuf>>,
+    /// The directory the crawl scanned: the links below it decide which
+    /// pnpm entries are live. `None` when there is none (a global
+    /// install), and no pnpm entry is dropped.
+    scanned: Option<PathBuf>,
     /// The stores judged so far, by real path: the names of their live
-    /// entries, or `None` where the walk could not tell.
+    /// entries, or `None` where that could not be told.
     stores: HashMap<PathBuf, Option<HashSet<OsString>>>,
+    /// The trees whose links were read so far (see [`links_below_sync`]),
+    /// so that several pnpm stores below one scanned directory share one
+    /// read of it.
+    sweeps: HashMap<PathBuf, Option<Arc<Vec<SweptLink>>>>,
 }
 
 impl LiveStoreEntries {
-    /// For the tree a crawl searched through `roots` (what
-    /// [`NpmCrawler::get_node_modules_paths`] returned for it).
-    pub fn new(roots: Option<Vec<PathBuf>>) -> Self {
+    /// For a crawl of the project at `scanned` (the crawl's `cwd`); `None`
+    /// for one that scans no project directory.
+    pub fn new(scanned: Option<PathBuf>) -> Self {
         Self {
-            roots,
-            stores: HashMap::new(),
+            scanned,
+            ..Self::default()
         }
     }
 
-    /// Drop from each list every copy that sits in an orphaned store
-    /// entry. Each store is walked once, however many lists and calls
-    /// name it.
+    /// Drop from each list, the copies of one package version, every copy
+    /// that sits in an orphaned store entry. Each store is judged once,
+    /// however many lists and calls name it.
     pub async fn retain_live_copies<'a>(
         &mut self,
         lists: impl IntoIterator<Item = &'a mut Vec<PathBuf>>,
     ) {
         let lists: Vec<&mut Vec<PathBuf>> = lists.into_iter().collect();
-        let paths: Vec<PathBuf> = lists.iter().flat_map(|list| list.iter().cloned()).collect();
-        if paths.is_empty() {
+        let copies: Vec<Vec<PathBuf>> = lists.iter().map(|list| list.to_vec()).collect();
+        if copies.iter().all(Vec::is_empty) {
             return;
         }
         let mut judged = std::mem::take(self);
         let (orphans, judged) = run_walk(move || {
-            let orphans = judged.orphaned_copies_sync(&paths);
+            let orphans: Vec<HashSet<PathBuf>> = copies
+                .iter()
+                .map(|copies| judged.orphaned_copies_sync(copies))
+                .collect();
             (orphans, judged)
         })
         .await;
         *self = judged;
-        if orphans.is_empty() {
-            return;
-        }
-        for list in lists {
-            list.retain(|path| !orphans.contains(path));
+        for (list, orphans) in lists.into_iter().zip(orphans) {
+            if !orphans.is_empty() {
+                list.retain(|path| !orphans.contains(path));
+            }
         }
     }
 
-    /// Paths among `paths` that are copies inside an orphaned `.bun` or
-    /// `.pnpm` store entry, judged by where each canonicalizes, or, when
-    /// that is out of every store (a Bun global store entry's shared dir,
-    /// #635), by the `.bun` entry the path itself names.
+    /// Paths among `paths`, the copies of one package version, that are
+    /// copies inside an orphaned `.bun` or `.pnpm` store entry, judged by
+    /// where each canonicalizes, or, when that is out of every store (a
+    /// Bun global store entry's shared dir, #635), by the `.bun` entry the
+    /// path itself names.
     fn orphaned_copies_sync(&mut self, paths: &[PathBuf]) -> HashSet<PathBuf> {
+        let located: Vec<(&PathBuf, StoreLayout, PathBuf, OsString)> = paths
+            .iter()
+            .filter_map(|path| {
+                let real = std::fs::canonicalize(path).ok()?;
+                let (layout, store, entry) = unpruned_store_entry_of(&real).or_else(|| {
+                    let (layout, store, entry) = unpruned_store_entry_of(
+                        &crate::utils::relpath::normalize_lexically_keeping_escapes(path),
+                    )?;
+                    if layout != StoreLayout::Bun {
+                        return None;
+                    }
+                    Some((layout, std::fs::canonicalize(store).ok()?, entry))
+                })?;
+                Some((path, layout, store, entry))
+            })
+            .collect();
+        // The pnpm stores that hold these copies in more than one entry.
+        let mut first: HashMap<&Path, &OsStr> = HashMap::new();
+        let mut split: HashSet<&Path> = HashSet::new();
+        for (_, layout, store, entry) in &located {
+            if *layout == StoreLayout::Pnpm
+                && *first.entry(store.as_path()).or_insert(entry.as_os_str()) != entry.as_os_str()
+            {
+                split.insert(store.as_path());
+            }
+        }
         let mut orphans = HashSet::new();
-        for path in paths {
-            let Ok(real) = std::fs::canonicalize(path) else {
+        for (path, layout, store, entry) in &located {
+            // Only an entry dir is judged: a copy that the hoist dir or a
+            // hidden child of the store holds is in no entry.
+            if *layout == StoreLayout::Pnpm
+                && !(split.contains(store.as_path()) && is_pnpm_store_entry_name(entry))
+            {
                 continue;
-            };
-            let Some((layout, store, entry)) = unpruned_store_entry_of(&real).or_else(|| {
-                let (layout, store, entry) = unpruned_store_entry_of(
-                    &crate::utils::relpath::normalize_lexically_keeping_escapes(path),
-                )?;
-                if layout != StoreLayout::Bun {
-                    return None;
+            }
+            let live = match self.stores.get(store) {
+                Some(live) => live,
+                None => {
+                    let live = if *layout == StoreLayout::Pnpm {
+                        self.scanned.as_deref().and_then(|scanned| {
+                            live_pnpm_store_entries_sync(store, scanned, &mut self.sweeps)
+                        })
+                    } else {
+                        let candidates = pnpm_shaped_store_candidates_sync(store, StoreLayout::Bun);
+                        live_bun_store_entries_sync(store, &candidates)
+                            .map(|live| live.into_names(&candidates))
+                    };
+                    self.stores.entry(store.clone()).or_insert(live)
                 }
-                Some((layout, std::fs::canonicalize(store).ok()?, entry))
-            }) else {
-                continue;
             };
-            let roots = self.roots.as_deref();
-            let live = self.stores.entry(store).or_insert_with_key(|store| {
-                if layout == StoreLayout::Pnpm {
-                    return live_pnpm_store_entries_sync(store, roots?);
-                }
-                let candidates = pnpm_shaped_store_candidates_sync(store, StoreLayout::Bun);
-                live_bun_store_entries_sync(store, &candidates)
-                    .map(|live| live.into_names(&candidates))
-            });
-            if live.as_ref().is_some_and(|live| !live.contains(&entry)) {
-                orphans.insert(path.clone());
+            if live.as_ref().is_some_and(|live| !live.contains(entry)) {
+                orphans.insert((*path).clone());
             }
         }
         orphans
@@ -8173,41 +8218,78 @@ mod tests {
         dir
     }
 
-    /// The copies of `copies` that `vex`'s live-copy filter keeps, for a
-    /// crawl of the project at `root`.
-    async fn live_copies(root: &Path, copies: &[&PathBuf]) -> Vec<PathBuf> {
-        let options = CrawlerOptions {
-            cwd: root.to_path_buf(),
-            global: false,
-            global_prefix: None,
-        };
-        let roots = NpmCrawler::new()
-            .get_node_modules_paths(&options)
-            .await
-            .unwrap();
-        let mut copies: Vec<PathBuf> = copies.iter().map(|path| (*path).clone()).collect();
-        LiveStoreEntries::new(Some(roots))
-            .retain_live_copies([&mut copies])
-            .await;
-        copies
+    /// A fresh temp dir, its path, and a project directory two levels
+    /// below it (`ws/app`), so that a test owns the directories above the
+    /// project.
+    fn pnpm_project_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base: PathBuf = tmp.path().components().collect();
+        let root = base.join("ws/app");
+        std::fs::create_dir_all(&root).unwrap();
+        (tmp, base, root)
     }
+
+    /// A link at `link` to the absolute path `target`, in a directory made
+    /// for it. Returns `link`.
+    #[cfg(unix)]
+    fn abs_link(target: &Path, link: &Path) -> PathBuf {
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
+        link.to_path_buf()
+    }
+
+    /// What `vex`'s live-copy filter keeps of each list of `lists` (the
+    /// copies of one package version each) for a crawl of the directory
+    /// `scanned`, and the judgement it made.
+    async fn judge_lists(
+        scanned: &Path,
+        lists: &[&[&PathBuf]],
+    ) -> (Vec<Vec<PathBuf>>, LiveStoreEntries) {
+        let mut lists: Vec<Vec<PathBuf>> = lists
+            .iter()
+            .map(|copies| copies.iter().map(|path| (*path).clone()).collect())
+            .collect();
+        let mut live = LiveStoreEntries::new(Some(scanned.to_path_buf()));
+        live.retain_live_copies(lists.iter_mut()).await;
+        (lists, live)
+    }
+
+    /// [`judge_lists`] for the copies of one package version.
+    async fn live_copies(scanned: &Path, copies: &[&PathBuf]) -> Vec<PathBuf> {
+        judge_lists(scanned, &[copies]).await.0.remove(0)
+    }
+
+    /// The trees `live` read the links of that lie below `base`, sorted.
+    #[cfg(unix)]
+    fn swept_below(live: &LiveStoreEntries, base: &Path) -> Vec<PathBuf> {
+        let base = std::fs::canonicalize(base).unwrap();
+        let mut trees: Vec<PathBuf> = live
+            .sweeps
+            .keys()
+            .filter(|tree| tree.starts_with(&base))
+            .cloned()
+            .collect();
+        trees.sort();
+        trees
+    }
+
+    /// The upstream copy a hosted scan leaves behind, below the project.
+    const LEFTOVER: &str = "node_modules/.pnpm/minimist@1.2.2/node_modules/minimist";
+    /// The entry of the registry of the patch of `minimist@1.2.2`.
+    const ROUTED_ENTRY: &str = "minimist@socket-642d7f02+1.2.2";
 
     /// The store a hosted scan and the in-place `pnpm install` it asks for
     /// leave (real pnpm 12.25.1 and 11.29.0): the importer links the entry
     /// of the patch's registry, and the upstream `minimist@1.2.2` entry
     /// stays behind with nothing linking to it. Returns `node_modules`,
-    /// the orphaned copy and the linked one.
-    fn pnpm_hosted_route_orphan(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    /// the leftover copy and the linked one.
+    fn pnpm_hosted_route_leftover(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let (nm, store) = pnpm_install(root, &[]);
         let stale = pnpm_entry(&store, "minimist@1.2.2", "minimist", "1.2.2");
-        let routed = pnpm_entry(
-            &store,
-            "minimist@socket-642d7f02+1.2.2",
-            "minimist",
-            "1.2.2",
-        );
+        assert_eq!(stale, root.join(LEFTOVER));
+        let routed = pnpm_entry(&store, ROUTED_ENTRY, "minimist", "1.2.2");
         rel_link(
-            ".pnpm/minimist@socket-642d7f02+1.2.2/node_modules/minimist",
+            &format!(".pnpm/{ROUTED_ENTRY}/node_modules/minimist"),
             &nm.join("minimist"),
         );
         (nm, stale, routed)
@@ -8217,23 +8299,24 @@ mod tests {
     /// release through the registry of its patch, so the in-place install
     /// writes `minimist@socket-<id>+1.2.2`, links the importer to it and
     /// leaves the upstream `minimist@1.2.2` entry behind (a one-package
-    /// project has no hoist dir). The orphan is no installed copy for
-    /// `vex`, whatever it holds; the resolver still finds it, so rollback
-    /// restores it, and the scan still lists the package once.
+    /// project has no hoist dir). The leftover is no installed copy for
+    /// `vex`, whatever it holds, and the entry the importer links stays
+    /// one; the resolver still finds the leftover, so rollback restores
+    /// it, and the scan still lists the package once.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_pnpm_store_entry_a_hosted_route_orphans_is_not_a_live_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
-        let (nm, stale, routed) = pnpm_hosted_route_orphan(&root);
+    async fn test_pnpm_store_entry_a_hosted_route_leaves_behind_is_not_a_live_copy() {
+        let (_tmp, _, root) = pnpm_project_dir();
+        let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);
 
         assert_eq!(
             live_copies(&root, &[&nm.join("minimist"), &stale, &routed]).await,
             vec![nm.join("minimist"), routed.clone()]
         );
-        // The orphan alone is dropped too: the walk needs no live copy in
-        // the list to find the importer's link.
-        assert_eq!(live_copies(&root, &[&stale]).await, Vec::<PathBuf>::new());
+        assert_eq!(
+            live_copies(&root, &[&stale, &routed]).await,
+            vec![routed.clone()]
+        );
 
         let purls = vec!["pkg:npm/minimist@1.2.2".to_string()];
         let found = NpmCrawler::new().find_by_purls(&nm, &purls).await.unwrap();
@@ -8263,9 +8346,8 @@ mod tests {
     /// leaves the upstream entry behind the same way.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_pnpm_store_entry_a_vendored_tarball_orphans_is_not_a_live_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
+    async fn test_pnpm_store_entry_a_vendored_tarball_leaves_behind_is_not_a_live_copy() {
+        let (_tmp, _, root) = pnpm_project_dir();
         let (nm, store) = pnpm_install(&root, &[]);
         let stale = pnpm_entry(&store, "minimist@1.2.2", "minimist", "1.2.2");
         let entry =
@@ -8282,74 +8364,18 @@ mod tests {
         );
     }
 
-    /// #2353 over the store of #1197: a removed package, an upgraded-away
-    /// version and the vendored entry of an old version stay in the store
-    /// with nothing linking to them, beside the entries the importer links
-    /// (a scoped one through its `@scope` dir) and one the hoist dir
-    /// links. The filter drops exactly the unlinked ones.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_pnpm_store_entries_an_upgrade_orphans_are_not_live_copies() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
-        let (nm, store) = pnpm_install(&root, &[]);
-        let number = pnpm_entry(&store, "is-number@7.0.0", "is-number", "7.0.0");
-        rel_link(
-            ".pnpm/is-number@7.0.0/node_modules/is-number",
-            &nm.join("is-number"),
-        );
-        let scoped = pnpm_entry(
-            &store,
-            "@s+lp@file+.socket+vendor+npm+u+s-lp-1.0.0.tgz",
-            "@s/lp",
-            "1.0.0",
-        );
-        rel_link(
-            "../.pnpm/@s+lp@file+.socket+vendor+npm+u+s-lp-1.0.0.tgz/node_modules/@s/lp",
-            &nm.join("@s/lp"),
-        );
-        let hoisted = pnpm_entry(&store, "ms@2.1.2", "ms", "2.1.2");
-        rel_link(
-            "../ms@2.1.2/node_modules/ms",
-            &store.join("node_modules/ms"),
-        );
-        let removed = pnpm_entry(&store, "left-pad@1.3.0", "left-pad", "1.3.0");
-        let old = pnpm_entry(&store, "@s+lp@0.9.0", "@s/lp", "0.9.0");
-        let old_vendored = pnpm_entry(
-            &store,
-            "ms@file+.socket+vendor+npm+v+ms-2.1.3.tgz",
-            "ms",
-            "2.1.3",
-        );
-
-        assert_eq!(
-            live_copies(
-                &root,
-                &[&removed, &number, &old, &scoped, &old_vendored, &hoisted]
-            )
-            .await,
-            vec![number, scoped, hoisted]
-        );
-    }
-
     /// #2353: a linked entry is an installed copy whatever its name. Before
     /// the in-place install the importer still links the upstream
     /// `minimist@1.2.2` entry, so that copy is the one `vex` must judge,
     /// and an entry of the patch's registry that nothing links (a later
-    /// rollback's leftover) is the orphan.
+    /// rollback's leftover) is the one left out.
     #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_the_importer_links_stays_a_live_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
+        let (_tmp, _, root) = pnpm_project_dir();
         let (nm, store) = pnpm_install(&root, &[]);
         let upstream = pnpm_entry(&store, "minimist@1.2.2", "minimist", "1.2.2");
-        let routed = pnpm_entry(
-            &store,
-            "minimist@socket-642d7f02+1.2.2",
-            "minimist",
-            "1.2.2",
-        );
+        let routed = pnpm_entry(&store, ROUTED_ENTRY, "minimist", "1.2.2");
         rel_link(
             ".pnpm/minimist@1.2.2/node_modules/minimist",
             &nm.join("minimist"),
@@ -8367,10 +8393,10 @@ mod tests {
     /// Each routed `minimist` entry is linked from one place only: 1.2.2
     /// from member `a` (and the hoist dir), 1.2.5 from member `b` alone,
     /// 0.0.8 from `mkdirp`'s entry alone. The three upstream entries are
-    /// left behind. Returns the root's store, and the routed and the stale
-    /// copy of each version in that order.
+    /// left behind. Returns the root's store, and the routed and the
+    /// leftover copy of each version in that order.
     #[cfg(unix)]
-    fn pnpm_workspace_route_orphans(root: &Path) -> (PathBuf, [PathBuf; 3], [PathBuf; 3]) {
+    fn pnpm_workspace_route_leftovers(root: &Path) -> (PathBuf, [PathBuf; 3], [PathBuf; 3]) {
         let (nm, store) = pnpm_install(root, &["packages/a", "packages/b"]);
         let entry = |entry: &str, version: &str| pnpm_entry(&store, entry, "minimist", version);
         let routed = [
@@ -8410,21 +8436,33 @@ mod tests {
         (store, routed, stale)
     }
 
-    /// #2353: in a workspace an entry may be linked from one member alone.
-    /// The members are importers like the root (the current lockfile names
-    /// them), so the entry only member `b` links stays live, and the three
-    /// upstream entries nothing links are dropped. A member the current
-    /// lockfile does not name (an install that did not finish) is still
-    /// read when `pnpm-lock.yaml` names it.
+    /// What the filter keeps of the leftover and the routed copy of each
+    /// version of [`pnpm_workspace_route_leftovers`], one list a version.
+    #[cfg(unix)]
+    async fn live_route_pairs(
+        scanned: &Path,
+        routed: &[PathBuf; 3],
+        stale: &[PathBuf; 3],
+    ) -> Vec<Vec<PathBuf>> {
+        let pairs: Vec<[&PathBuf; 2]> = stale.iter().zip(routed).map(|(s, r)| [s, r]).collect();
+        let lists: Vec<&[&PathBuf]> = pairs.iter().map(|pair| pair.as_slice()).collect();
+        judge_lists(scanned, &lists).await.0
+    }
+
+    /// #2353: in a workspace an entry may be linked from one member alone,
+    /// or from another entry alone. Every link below the project is read,
+    /// so the entry only member `b` links and the one only `mkdirp`'s
+    /// entry links stay live, and the three upstream entries nothing links
+    /// are left out. It makes no difference which of the two lockfiles
+    /// names a member.
     #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_only_a_workspace_member_links_is_a_live_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
-        let (store, routed, stale) = pnpm_workspace_route_orphans(&root);
-        let all: Vec<&PathBuf> = routed.iter().chain(&stale).collect();
+        let (_tmp, _, root) = pnpm_project_dir();
+        let (store, routed, stale) = pnpm_workspace_route_leftovers(&root);
+        let kept: Vec<Vec<PathBuf>> = routed.iter().map(|copy| vec![copy.clone()]).collect();
 
-        assert_eq!(live_copies(&root, &all).await, routed.to_vec());
+        assert_eq!(live_route_pairs(&root, &routed, &stale).await, kept);
 
         std::fs::write(store.join("lock.yaml"), pnpm_lock_of(&["packages/a"])).unwrap();
         std::fs::write(
@@ -8432,73 +8470,32 @@ mod tests {
             pnpm_lock_of(&["packages/a", "packages/b"]),
         )
         .unwrap();
-        assert_eq!(live_copies(&root, &all).await, routed.to_vec());
+        assert_eq!(live_route_pairs(&root, &routed, &stale).await, kept);
     }
 
-    /// #2353: a member's `node_modules` is read because a lockfile names
-    /// the member, wherever it sits: below `vendor/` the crawl does not
-    /// search, so the lockfile is the only word of it. The entry such a
-    /// member alone links stays live when the lockfile in the store names
-    /// the member, and when only `pnpm-lock.yaml` does; pnpm quotes a key
-    /// that YAML cannot take plain (`'@apps/vendor/web':`), and it is read
-    /// all the same. A `node_modules` that is neither searched nor named
-    /// is not read, and its entry is an orphan. The copies are named by
-    /// their store paths, so only the member's link vouches for one.
+    /// #2353: a transitive dependency has no link but the one in its
+    /// dependent's entry. `minimist@socket-8cccd65b+0.0.8` is reached only
+    /// through `mkdirp@0.5.1/node_modules/minimist`, and stays live for as
+    /// long as that entry is; once nothing links `mkdirp`'s entry either,
+    /// neither copy of `minimist@0.0.8` is one the install loads.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_pnpm_store_entry_a_member_only_a_lockfile_names_links_is_a_live_copy() {
-        for (key, member) in [
-            ("vendor/b", "vendor/b"),
-            ("'@apps/vendor/web'", "@apps/vendor/web"),
-            ("\"@apps/vendor/web\"", "@apps/vendor/web"),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            let root: PathBuf = tmp.path().components().collect();
-            let (nm, store) = pnpm_install(&root, &[key]);
-            let used = pnpm_entry(&store, "is-number@7.0.0", "is-number", "7.0.0");
-            rel_link(
-                ".pnpm/is-number@7.0.0/node_modules/is-number",
-                &nm.join("is-number"),
-            );
-            let member_only = pnpm_entry(&store, "left-pad@1.3.0", "left-pad", "1.3.0");
-            let orphan = pnpm_entry(&store, "left-pad@1.2.0", "left-pad", "1.2.0");
-            write_pkg(&root.join(member), "member", "1.0.0");
-            let member_nm = root.join(member).join("node_modules");
-            let up = "../".repeat(member.split('/').count() + 1);
-            rel_link(
-                &format!("{up}node_modules/.pnpm/left-pad@1.3.0/node_modules/left-pad"),
-                &member_nm.join("left-pad"),
-            );
-            let options = CrawlerOptions {
-                cwd: root.clone(),
-                global: false,
-                global_prefix: None,
-            };
-            let searched = NpmCrawler::new()
-                .get_node_modules_paths(&options)
-                .await
-                .unwrap();
-            assert_eq!(searched, vec![nm.clone()], "{key}");
-            let copies = [&used, &member_only, &orphan];
-            let live = vec![used.clone(), member_only.clone()];
+    async fn test_pnpm_store_entry_only_a_live_entry_links_is_a_live_copy() {
+        let (_tmp, _, root) = pnpm_project_dir();
+        let (_, routed, stale) = pnpm_workspace_route_leftovers(&root);
+        let [_, _, transitive] = &routed;
+        let [_, _, stale_transitive] = &stale;
 
-            assert_eq!(live_copies(&root, &copies).await, live, "{key}");
+        assert_eq!(
+            live_copies(&root, &[stale_transitive, transitive]).await,
+            vec![transitive.clone()]
+        );
 
-            std::fs::write(store.join("lock.yaml"), pnpm_lock_of(&[])).unwrap();
-            std::fs::write(root.join("pnpm-lock.yaml"), pnpm_lock_of(&[key])).unwrap();
-            assert_eq!(
-                live_copies(&root, &copies).await,
-                live,
-                "{key}: pnpm-lock.yaml"
-            );
-
-            std::fs::write(root.join("pnpm-lock.yaml"), pnpm_lock_of(&[])).unwrap();
-            assert_eq!(
-                live_copies(&root, &copies).await,
-                vec![used],
-                "{key}: no lockfile"
-            );
-        }
+        std::fs::remove_file(root.join("node_modules/mkdirp")).unwrap();
+        assert_eq!(
+            live_copies(&root, &[stale_transitive, transitive]).await,
+            Vec::<PathBuf>::new()
+        );
     }
 
     /// #2353: a `node_modules` that no lockfile names still loads what it
@@ -8508,14 +8505,12 @@ mod tests {
     /// entry, and neither lockfile names `packages/b`. Yet
     /// `packages/b/node_modules/mkdirp` still links `mkdirp@0.5.1`, whose
     /// `minimist` link still points at the upstream entry, and node run
-    /// from `packages/b` loads that copy. It stays live for as long as the
-    /// crawl finds that `node_modules`, however the copies are named;
-    /// without it, the upstream entry and `mkdirp`'s are orphans.
+    /// from `packages/b` loads that copy. It stays live for as long as
+    /// that link is there; without it, the upstream entry is left out.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_pnpm_store_entry_a_node_modules_no_lockfile_names_reaches_is_a_live_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
+    async fn test_pnpm_store_entry_a_former_member_reaches_is_a_live_copy() {
+        let (_tmp, _, root) = pnpm_project_dir();
         let (_, store) = pnpm_install(&root, &["packages/a"]);
         std::fs::write(root.join("pnpm-lock.yaml"), pnpm_lock_of(&["packages/a"])).unwrap();
         let upstream = pnpm_entry(&store, "minimist@0.0.8", "minimist", "0.0.8");
@@ -8525,7 +8520,7 @@ mod tests {
             "minimist",
             "0.0.8",
         );
-        let mkdirp = pnpm_entry(&store, "mkdirp@0.5.1", "mkdirp", "0.5.1");
+        pnpm_entry(&store, "mkdirp@0.5.1", "mkdirp", "0.5.1");
         rel_link(
             "../../minimist@0.0.8/node_modules/minimist",
             &store.join("mkdirp@0.5.1/node_modules/minimist"),
@@ -8547,103 +8542,587 @@ mod tests {
         );
 
         // Named by their store paths: no copy's own path leads to an entry.
-        let copies = [&upstream, &routed, &mkdirp];
         assert_eq!(
-            live_copies(&root, &copies).await,
-            vec![upstream.clone(), routed.clone(), mkdirp.clone()]
+            live_copies(&root, &[&upstream, &routed]).await,
+            vec![upstream.clone(), routed.clone()]
         );
 
         std::fs::remove_dir_all(root.join("packages/b/node_modules")).unwrap();
-        assert_eq!(live_copies(&root, &copies).await, vec![routed]);
+        assert_eq!(
+            live_copies(&root, &[&upstream, &routed]).await,
+            vec![routed]
+        );
     }
 
-    /// #2353: a `node_modules` the crawl reaches through a link (a git
-    /// worktree that shares the main checkout's install) belongs to a
-    /// project elsewhere, and the members the lockfile in its store names
-    /// are that project's, not the crawled one's. Every entry is kept, so
-    /// the one only the crawled project's member links stays a copy. So
-    /// is every entry of a store whose own `node_modules` the crawl did
-    /// not search (a run from inside a member). From the main checkout,
-    /// which the worktree is no part of, the member's entry is an orphan.
+    /// #2353: when the patched package is a peer dependency of another
+    /// package, a hosted scan gives the dependent a new entry as well, and
+    /// the dependent's old entry keeps its link to the old `minimist` entry
+    /// (real pnpm 12.25.1 and 11.29.0). Neither old entry is linked from
+    /// outside the store's entries, so both are left out: a link inside an
+    /// entry nothing reaches keeps nothing. One link to the old dependent
+    /// from outside brings both back.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_pnpm_store_the_crawl_reaches_through_a_link_keeps_every_entry() {
-        let tmp = tempfile::tempdir().unwrap();
-        let base: PathBuf = tmp.path().components().collect();
-        let main = base.join("main");
-        let (main_nm, store) = pnpm_install(&main, &["packages/a"]);
-        let used = pnpm_entry(&store, "is-number@7.0.0", "is-number", "7.0.0");
+    async fn test_pnpm_store_entries_only_each_other_links_are_not_live_copies() {
+        const OLD: &str = "needs-minimist@file+needs-minimist-1.0.0.tgz_minimist@1.2.2";
+        const NEW: &str =
+            "needs-minimist@file+needs-minimist-1.0.0.tgz_minimist@socket-642d7f02+1.2.2";
+        let (_tmp, _, root) = pnpm_project_dir();
+        let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);
+        let store = nm.join(".pnpm");
+        let dependent = |entry: &str, peer_entry: &str| {
+            let dir = pnpm_entry(&store, entry, "needs-minimist", "1.0.0");
+            rel_link(
+                &format!("../../{peer_entry}/node_modules/minimist"),
+                &store.join(entry).join("node_modules/minimist"),
+            );
+            dir
+        };
+        let old_dependent = dependent(OLD, "minimist@1.2.2");
+        let new_dependent = dependent(NEW, ROUTED_ENTRY);
         rel_link(
-            ".pnpm/is-number@7.0.0/node_modules/is-number",
-            &main_nm.join("is-number"),
+            &format!(".pnpm/{NEW}/node_modules/needs-minimist"),
+            &nm.join("needs-minimist"),
         );
-        let member_only = pnpm_entry(&store, "left-pad@1.3.0", "left-pad", "1.3.0");
-        let orphan = pnpm_entry(&store, "left-pad@1.2.0", "left-pad", "1.2.0");
-        write_pkg(&main.join("packages/a"), "a", "1.0.0");
-        // The worktree: the main checkout's install, its own member links.
-        let worktree = base.join("worktree");
-        write_pkg(&worktree.join("packages/a"), "a", "1.0.0");
-        rel_link("../main/node_modules", &worktree.join("node_modules"));
+        let lists: [&[&PathBuf]; 2] = [&[&stale, &routed], &[&old_dependent, &new_dependent]];
+
+        assert_eq!(
+            judge_lists(&root, &lists).await.0,
+            vec![vec![routed.clone()], vec![new_dependent.clone()]]
+        );
+
+        abs_link(
+            &old_dependent,
+            &root.join("tools/node_modules/needs-minimist"),
+        );
+        assert_eq!(
+            judge_lists(&root, &lists).await.0,
+            vec![vec![stale, routed], vec![old_dependent, new_dependent]]
+        );
+    }
+
+    /// #2353: every link there is counts, wherever it sits and whatever it
+    /// points at inside the entry: node, or any other loader, started from
+    /// that path loads the leftover copy. Each case adds one link to the
+    /// store of [`pnpm_hosted_route_leftover`], whose leftover is left out
+    /// as it stands, and the leftover is a live copy for as long as that
+    /// link is there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_store_entry_any_link_reaches_is_a_live_copy() {
+        // Adds the link; returns the path that takes it away again.
+        type AddLink = Box<dyn Fn(&Path) -> PathBuf>;
+        let to_the_package = |at: &'static str| -> AddLink {
+            Box::new(move |root: &Path| abs_link(&root.join(LEFTOVER), &root.join(at)))
+        };
+        let cases: Vec<(&str, AddLink)> = vec![
+            ("vendor/", to_the_package("vendor/x")),
+            ("dist/", to_the_package("dist/x")),
+            ("build/", to_the_package("build/x")),
+            ("a hidden directory", to_the_package(".cache/tool/x")),
+            (
+                "a former member's node_modules",
+                to_the_package("packages/gone/node_modules/minimist"),
+            ),
+            (
+                "the hoist directory",
+                to_the_package("node_modules/.pnpm/node_modules/minimist"),
+            ),
+            ("a scoped link", to_the_package("node_modules/@s/pkg")),
+            (
+                "a real package's node_modules in a live entry",
+                Box::new(|root: &Path| {
+                    let nested = format!(
+                        "node_modules/.pnpm/{ROUTED_ENTRY}/node_modules/minimist/node_modules/old"
+                    );
+                    abs_link(&root.join(LEFTOVER), &root.join(nested))
+                }),
+            ),
+            (
+                "a real package's node_modules in a member",
+                Box::new(|root: &Path| {
+                    std::fs::write(
+                        root.join("node_modules/.pnpm/lock.yaml"),
+                        pnpm_lock_of(&["packages/a"]),
+                    )
+                    .unwrap();
+                    let real = root.join("packages/a/node_modules/real");
+                    write_pkg(&real, "real", "1.0.0");
+                    abs_link(&root.join(LEFTOVER), &real.join("node_modules/minimist"))
+                }),
+            ),
+            (
+                "a nested project's node_modules",
+                Box::new(|root: &Path| {
+                    let (nm, _) = pnpm_install(&root.join("apps/web"), &[]);
+                    abs_link(&root.join(LEFTOVER), &nm.join("minimist"))
+                }),
+            ),
+            (
+                "the node_modules of the directory above the project",
+                Box::new(|root: &Path| {
+                    let above = root.parent().unwrap().join("node_modules/@up/minimist");
+                    abs_link(&root.join(LEFTOVER), &above)
+                }),
+            ),
+            (
+                "a real package's node_modules two directories above the project",
+                Box::new(|root: &Path| {
+                    let real = root.ancestors().nth(2).unwrap().join("node_modules/real");
+                    write_pkg(&real, "real", "1.0.0");
+                    abs_link(&root.join(LEFTOVER), &real.join("node_modules/minimist"))
+                }),
+            ),
+            (
+                "a link that is a child of the store",
+                Box::new(|root: &Path| {
+                    let store = root.join("node_modules/.pnpm");
+                    abs_link(&store.join("minimist@1.2.2"), &store.join("alias"))
+                }),
+            ),
+            (
+                "a link to the entry's node_modules",
+                Box::new(|root: &Path| {
+                    abs_link(
+                        root.join(LEFTOVER).parent().unwrap(),
+                        &root.join("vendor/modules"),
+                    )
+                }),
+            ),
+            (
+                "a link to a file of the package",
+                Box::new(|root: &Path| {
+                    abs_link(
+                        &root.join(LEFTOVER).join("package.json"),
+                        &root.join("vendor/minimist.json"),
+                    )
+                }),
+            ),
+            (
+                "a chain of two links, the second outside the project",
+                Box::new(|root: &Path| {
+                    let hop = root.ancestors().nth(2).unwrap().join("hop");
+                    abs_link(&root.join(LEFTOVER), &hop);
+                    abs_link(&hop, &root.join("tools/x"))
+                }),
+            ),
+            (
+                "a chain through the link of an entry nothing reaches",
+                Box::new(|root: &Path| {
+                    let store = root.join("node_modules/.pnpm");
+                    pnpm_entry(&store, "dep@0.9.0", "dep", "0.9.0");
+                    let inner = store.join("dep@0.9.0/node_modules/minimist");
+                    rel_link("../../minimist@1.2.2/node_modules/minimist", &inner);
+                    abs_link(&inner, &root.join("vendor/x"))
+                }),
+            ),
+        ];
+        for (case, add_link) in cases {
+            let (_tmp, _, root) = pnpm_project_dir();
+            let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
+            let copies = [&stale, &routed];
+            assert_eq!(
+                live_copies(&root, &copies).await,
+                vec![routed.clone()],
+                "{case}: before the link"
+            );
+            let link = add_link(&root);
+            assert_eq!(
+                live_copies(&root, &copies).await,
+                vec![stale.clone(), routed.clone()],
+                "{case}"
+            );
+            // The link kept it, not a store that could no longer be judged.
+            std::fs::remove_file(&link).unwrap();
+            assert_eq!(
+                live_copies(&root, &copies).await,
+                vec![routed.clone()],
+                "{case}: without the link"
+            );
+        }
+    }
+
+    /// #2353: a link may spell an entry in another case than the store
+    /// lists it. On a file system that folds case the link resolves, and
+    /// the entry is a live copy (`canonicalize` gives the listed spelling
+    /// back on macOS; where it does not, the entry cannot be named and
+    /// every entry is kept). Where case is kept, the link leads nowhere.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_store_entry_a_link_in_another_case_reaches_is_a_live_copy() {
+        let (_tmp, _, root) = pnpm_project_dir();
+        let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
+        let link = root.join("vendor/x");
         rel_link(
-            "../../../node_modules/.pnpm/left-pad@1.3.0/node_modules/left-pad",
-            &worktree.join("packages/a/node_modules/left-pad"),
+            "../node_modules/.PNPM/Minimist@1.2.2/node_modules/minimist",
+            &link,
         );
-        let copies = [&used, &member_only, &orphan];
-        let all = vec![used.clone(), member_only.clone(), orphan.clone()];
+        let kept = live_copies(&root, &[&stale, &routed]).await;
+        if link.join("package.json").is_file() {
+            assert_eq!(kept, vec![stale, routed], "the file system folds case");
+        } else {
+            assert_eq!(kept, vec![routed], "the link leads nowhere");
+        }
+    }
 
-        assert_eq!(live_copies(&main, &copies).await, vec![used.clone()]);
-        assert_eq!(live_copies(&worktree, &copies).await, all);
+    /// #2353: what does not reach the leftover entry does not keep it, and
+    /// does not stop the store from being judged. Each case changes one
+    /// thing about the store of [`pnpm_hosted_route_leftover`], and the
+    /// leftover is left out all the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_store_entry_no_link_reaches_from_outside_is_not_a_live_copy() {
+        type Change = Box<dyn Fn(&Path)>;
+        let member = |key: &'static str, dir: &'static str, wanted: bool| -> Change {
+            Box::new(move |root: &Path| {
+                write_pkg(&root.join(dir), "member", "1.0.0");
+                let lock = if wanted {
+                    root.join("pnpm-lock.yaml")
+                } else {
+                    root.join("node_modules/.pnpm/lock.yaml")
+                };
+                std::fs::write(lock, pnpm_lock_of(&[key])).unwrap();
+            })
+        };
+        let real_dir = |at: &'static str, name: &'static str| -> Change {
+            Box::new(move |root: &Path| write_pkg(&root.join(at), name, "1.3.0"))
+        };
+        let cases: Vec<(&str, Change)> = vec![
+            (
+                "a link inside an entry nothing reaches",
+                Box::new(|root: &Path| {
+                    let store = root.join("node_modules/.pnpm");
+                    pnpm_entry(&store, "dep@0.9.0", "dep", "0.9.0");
+                    rel_link(
+                        "../../minimist@1.2.2/node_modules/minimist",
+                        &store.join("dep@0.9.0/node_modules/minimist"),
+                    );
+                }),
+            ),
+            (
+                "links inside the leftover entry to itself",
+                Box::new(|root: &Path| {
+                    let package = root.join(LEFTOVER);
+                    rel_link(".", &package.join("self"));
+                    rel_link(
+                        "../minimist/package.json",
+                        &package.join("../.bin/minimist"),
+                    );
+                    rel_link("../..", &package.join("node_modules/up"));
+                }),
+            ),
+            (
+                "a link whose target is not there",
+                Box::new(|root: &Path| {
+                    abs_link(&root.join(LEFTOVER).join("gone"), &root.join("vendor/x"));
+                    rel_link("nowhere", &root.join("dist/x"));
+                }),
+            ),
+            (
+                "a link to a file outside the project",
+                Box::new(|root: &Path| {
+                    let file = root.ancestors().nth(2).unwrap().join("file");
+                    std::fs::write(&file, "").unwrap();
+                    abs_link(&file, &root.join("tools/file"));
+                }),
+            ),
+            (
+                "a link to a directory inside the project",
+                Box::new(|root: &Path| {
+                    abs_link(root, &root.join("packages/a/node_modules/root"));
+                    abs_link(&root.join("node_modules"), &root.join("vendor/modules"));
+                }),
+            ),
+            (
+                "a package as a real directory of the importer",
+                real_dir("node_modules/left-pad", "left-pad"),
+            ),
+            (
+                "a package as a real directory of an importer's scope",
+                real_dir("node_modules/@s/lp", "@s/lp"),
+            ),
+            (
+                "a linked entry whose node_modules is a link",
+                Box::new(|root: &Path| {
+                    let entry = root.join("node_modules/.pnpm").join(ROUTED_ENTRY);
+                    std::fs::rename(entry.join("node_modules"), entry.join("moved")).unwrap();
+                    rel_link("moved", &entry.join("node_modules"));
+                }),
+            ),
+            (
+                "a member the lockfile in the store names",
+                member("packages/a", "packages/a", false),
+            ),
+            (
+                "a member pnpm-lock.yaml names",
+                member("packages/a", "packages/a", true),
+            ),
+            (
+                "a member under a key in single quotes",
+                member("'@apps/vendor/web'", "@apps/vendor/web", false),
+            ),
+            (
+                "a member under a key in double quotes",
+                member("\"@apps/vendor/web\"", "@apps/vendor/web", true),
+            ),
+            (
+                "a member that is a link to a directory inside the project",
+                Box::new(|root: &Path| {
+                    write_pkg(&root.join("real/member"), "member", "1.0.0");
+                    abs_link(&root.join("real/member"), &root.join("packages/linked"));
+                    std::fs::write(
+                        root.join("node_modules/.pnpm/lock.yaml"),
+                        pnpm_lock_of(&["packages/linked"]),
+                    )
+                    .unwrap();
+                }),
+            ),
+            (
+                "an empty node_modules above the project",
+                Box::new(|root: &Path| {
+                    std::fs::create_dir_all(root.parent().unwrap().join("node_modules/.bin"))
+                        .unwrap();
+                    std::fs::write(root.ancestors().nth(2).unwrap().join("node_modules"), "")
+                        .unwrap();
+                }),
+            ),
+        ];
+        for (case, change) in cases {
+            let (_tmp, _, root) = pnpm_project_dir();
+            let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
+            change(&root);
+            assert_eq!(
+                live_copies(&root, &[&stale, &routed]).await,
+                vec![routed],
+                "{case}"
+            );
+        }
+    }
+
+    /// #2353: a pnpm store is judged for a package version only when its
+    /// copies sit in two or more entries of the store, which is what an
+    /// in-place install that changed the package's source leaves. A
+    /// removed package and an upgraded-away version (#1197) hold their
+    /// version in one entry: each is kept though nothing links it, and
+    /// the project is not read for them. Where one version does sit in
+    /// two entries, the others are still kept as they are.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_store_is_judged_only_for_a_version_in_two_of_its_entries() {
+        let (_tmp, _, root) = pnpm_project_dir();
+        let (nm, store) = pnpm_install(&root, &[]);
+        let linked = pnpm_entry(&store, "is-number@7.0.0", "is-number", "7.0.0");
+        let link = nm.join("is-number");
+        rel_link(".pnpm/is-number@7.0.0/node_modules/is-number", &link);
+        let removed = pnpm_entry(&store, "left-pad@1.3.0", "left-pad", "1.3.0");
+        let upgraded = pnpm_entry(&store, "is-number@6.0.0", "is-number", "6.0.0");
+
+        let lists: [&[&PathBuf]; 3] = [&[&removed], &[&upgraded], &[&linked, &link]];
+        let (kept, live) = judge_lists(&root, &lists).await;
         assert_eq!(
-            live_copies(&worktree.join("packages/a"), &copies).await,
-            all
+            kept,
+            vec![
+                vec![removed.clone()],
+                vec![upgraded.clone()],
+                vec![linked.clone(), link.clone()]
+            ]
+        );
+        assert!(
+            live.stores.is_empty() && live.sweeps.is_empty(),
+            "no store is judged and no tree is read"
+        );
+
+        // Two peer variants of one version, both linked, are both kept;
+        // they are judged, so the project is read for them.
+        let peers = [
+            pnpm_entry(&store, "dep@1.0.0_peer@1.0.0", "dep", "1.0.0"),
+            pnpm_entry(&store, "dep@1.0.0_peer@2.0.0", "dep", "1.0.0"),
+        ];
+        rel_link(
+            ".pnpm/dep@1.0.0_peer@1.0.0/node_modules/dep",
+            &nm.join("dep"),
+        );
+        rel_link(
+            "../dep@1.0.0_peer@2.0.0/node_modules/dep",
+            &store.join("node_modules/dep"),
+        );
+        let (kept, live) = judge_lists(&root, &[&[&peers[0], &peers[1]], &[&removed]]).await;
+        assert_eq!(kept, vec![peers.to_vec(), vec![removed.clone()]]);
+        assert_eq!(
+            swept_below(&live, &root),
+            vec![std::fs::canonicalize(&root).unwrap()]
+        );
+
+        // The leftover of an in-place install is left out, and the store's
+        // judgement is not turned on the versions that sit in one entry.
+        let stale = pnpm_entry(&store, "minimist@1.2.2", "minimist", "1.2.2");
+        let routed = pnpm_entry(&store, ROUTED_ENTRY, "minimist", "1.2.2");
+        rel_link(
+            &format!(".pnpm/{ROUTED_ENTRY}/node_modules/minimist"),
+            &nm.join("minimist"),
+        );
+        let lists: [&[&PathBuf]; 3] = [&[&removed], &[&stale, &routed], &[&upgraded]];
+        let (kept, live) = judge_lists(&root, &lists).await;
+        assert_eq!(kept, vec![vec![removed], vec![routed], vec![upgraded]]);
+        assert_eq!(live.stores.len(), 1);
+    }
+
+    /// #2353: a copy that sits in the store but in none of its entry dirs
+    /// is never left out. Every package of the store resolves through the
+    /// hoist dir `.pnpm/node_modules`, so a package that is a real
+    /// directory there loads without any link, and a hidden child of the
+    /// store is not judged at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_store_copy_in_none_of_its_entries_is_always_a_live_copy() {
+        let (_tmp, _, root) = pnpm_project_dir();
+        let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);
+        let hoisted = nm.join(".pnpm/node_modules/minimist");
+        write_pkg(&hoisted, "minimist", "1.2.2");
+        let hidden = nm.join(".pnpm/.staging/node_modules/minimist");
+        write_pkg(&hidden, "minimist", "1.2.2");
+        let through = abs_link(&hoisted, &root.join("vendor/hoisted"));
+
+        assert_eq!(
+            live_copies(&root, &[&stale, &hoisted, &hidden, &through, &routed]).await,
+            vec![hoisted.clone(), hidden.clone(), through, routed]
+        );
+        // Also when no entry but the leftover's holds a copy of the list.
+        assert_eq!(
+            live_copies(&root, &[&stale, &hoisted, &hidden]).await,
+            vec![hoisted, hidden]
         );
     }
 
-    /// #2353: a transitive dependency has no link but the one in its
-    /// dependent's entry. `minimist@socket-8cccd65b+0.0.8` is reached only
-    /// through `mkdirp@0.5.1/node_modules/minimist`, and stays live for as
-    /// long as that entry is; once nothing links `mkdirp`'s entry either,
-    /// both are orphans.
+    /// #2353: the links are read below the outer of the scanned directory
+    /// and the project that holds the store. A run from inside a workspace
+    /// member reads the whole project, and a run from a directory above
+    /// the project reads everything below that directory, so a link in
+    /// another checkout there counts. The same link is out of reach of a
+    /// scan of the project alone.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_pnpm_store_entry_only_a_live_entry_links_is_a_live_copy() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
-        let (store, routed, stale) = pnpm_workspace_route_orphans(&root);
-        let mkdirp = store.join("mkdirp@0.5.1/node_modules/mkdirp");
-        let [_, _, transitive] = &routed;
-        let [_, _, stale_transitive] = &stale;
+    async fn test_pnpm_store_is_judged_by_the_links_below_the_outer_directory() {
+        let (_tmp, base, root) = pnpm_project_dir();
+        let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);
+        std::fs::write(nm.join(".pnpm/lock.yaml"), pnpm_lock_of(&["packages/a"])).unwrap();
+        let member = root.join("packages/a");
+        write_pkg(&member, "a", "1.0.0");
+        let copies: [&PathBuf; 2] = [&stale, &routed];
+        let both = vec![stale.clone(), routed.clone()];
 
+        let (kept, live) = judge_lists(&member, &[&copies]).await;
+        assert_eq!(kept, vec![vec![routed.clone()]]);
         assert_eq!(
-            live_copies(&root, &[stale_transitive, transitive, &mkdirp]).await,
-            vec![transitive.clone(), mkdirp.clone()]
+            swept_below(&live, &base),
+            vec![std::fs::canonicalize(&root).unwrap()]
+        );
+        let link = abs_link(&stale, &root.join("vendor/x"));
+        assert_eq!(live_copies(&member, &copies).await, both);
+        std::fs::remove_file(link).unwrap();
+
+        let (kept, live) = judge_lists(&base, &[&copies]).await;
+        assert_eq!(kept, vec![vec![routed.clone()]]);
+        assert_eq!(
+            swept_below(&live, &base),
+            vec![std::fs::canonicalize(&base).unwrap()]
+        );
+        abs_link(&stale, &base.join("other/checkout/dist/x"));
+        assert_eq!(live_copies(&base, &copies).await, both);
+        assert_eq!(live_copies(&root, &copies).await, vec![routed.clone()]);
+        assert_eq!(live_copies(&member, &copies).await, vec![routed]);
+    }
+
+    /// #2353: several pnpm stores below one scanned directory are judged
+    /// from one read of its links, and a link in one project's
+    /// `node_modules` keeps an entry of the other's store.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_stores_below_one_scanned_directory_share_one_sweep() {
+        let (_tmp, base, root) = pnpm_project_dir();
+        let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
+        let nested = root.join("apps/web");
+        let (nested_nm, nested_stale, nested_routed) = pnpm_hosted_route_leftover(&nested);
+        let lists: [&[&PathBuf]; 2] = [&[&stale, &routed], &[&nested_stale, &nested_routed]];
+
+        let (kept, live) = judge_lists(&root, &lists).await;
+        assert_eq!(
+            kept,
+            vec![vec![routed.clone()], vec![nested_routed.clone()]]
+        );
+        assert_eq!(live.stores.len(), 2);
+        assert_eq!(
+            swept_below(&live, &base),
+            vec![std::fs::canonicalize(&root).unwrap()]
         );
 
-        std::fs::remove_file(root.join("node_modules/mkdirp")).unwrap();
+        abs_link(&stale, &nested_nm.join("old-minimist"));
         assert_eq!(
-            live_copies(&root, &[stale_transitive, transitive, &mkdirp]).await,
-            Vec::<PathBuf>::new()
+            judge_lists(&root, &lists).await.0,
+            vec![vec![stale, routed], vec![nested_routed]]
         );
     }
 
-    /// #2353: a member the lockfiles name that is not there links nothing.
-    /// A checkout of part of a workspace (a container image that copies
-    /// some members) installs frozen with both lockfiles still naming the
-    /// rest, and the entry nothing links is an orphan there all the same.
+    /// #2353: the sweep lists every link below a tree, in whatever
+    /// directory, with the real path it resolves to, and follows none: a
+    /// link behind a link to a directory outside the tree is not read. A
+    /// link whose target is not there is left out. One directory more than
+    /// the budget, and there is no answer.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn test_pnpm_store_a_member_that_is_not_there_links_nothing() {
+    #[test]
+    fn test_links_below_lists_every_link_and_follows_none() {
         let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
-        let (nm, stale, routed) = pnpm_hosted_route_orphan(&root);
-        let lock = pnpm_lock_of(&["packages/gone", "apps/gone/too"]);
-        std::fs::write(nm.join(".pnpm/lock.yaml"), &lock).unwrap();
-        std::fs::write(root.join("pnpm-lock.yaml"), &lock).unwrap();
-
-        assert_eq!(
-            live_copies(&root, &[&nm.join("minimist"), &stale, &routed]).await,
-            vec![nm.join("minimist"), routed]
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (tree, outside) = (base.join("tree"), base.join("outside"));
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("file"), "").unwrap();
+        abs_link(&outside.join("file"), &outside.join("deep/unread"));
+        // Ten directories, the tree itself among them.
+        for dir in [
+            "vendor",
+            "dist/a/b",
+            ".hidden",
+            "node_modules/pkg/node_modules/@s",
+        ] {
+            std::fs::create_dir_all(tree.join(dir)).unwrap();
+        }
+        std::fs::write(tree.join("file"), "").unwrap();
+        let mut expected = vec![
+            (tree.join(".hidden/up"), tree.clone()),
+            (tree.join("chain"), outside.clone()),
+            (tree.join("dist/a/b/file"), tree.join("file")),
+            (
+                tree.join("node_modules/pkg/node_modules/@s/x"),
+                tree.join("vendor"),
+            ),
+            (tree.join("vendor/dir"), outside.clone()),
+        ];
+        abs_link(&tree, &tree.join(".hidden/up"));
+        abs_link(&tree.join("vendor/dir"), &tree.join("chain"));
+        abs_link(&tree.join("file"), &tree.join("dist/a/b/file"));
+        abs_link(
+            &tree.join("vendor"),
+            &tree.join("node_modules/pkg/node_modules/@s/x"),
         );
+        abs_link(&outside, &tree.join("vendor/dir"));
+        rel_link("nowhere", &tree.join("dangling"));
+
+        let found = |budget: usize| {
+            let mut links: Vec<(PathBuf, PathBuf)> = links_below_within_sync(&tree, budget)?
+                .into_iter()
+                .map(|link| (link.path, link.target))
+                .collect();
+            links.sort();
+            Some(links)
+        };
+        expected.sort();
+        assert_eq!(found(10), Some(expected.clone()));
+        assert_eq!(found(9), None);
+        assert_eq!(
+            links_below_sync(&tree).map(|links| links.len()),
+            Some(expected.len())
+        );
+        assert!(links_below_sync(&tree.join("missing")).is_none());
     }
 
     /// #2353: the entries of a store are its real dirs, read from a whole
@@ -8688,143 +9167,227 @@ mod tests {
         }
     }
 
-    /// #2353: wherever the walk cannot be sure it read every link, nothing
-    /// is dropped. Each case changes one thing about the store of
-    /// [`pnpm_hosted_route_orphan`], whose orphan is dropped as it stands.
+    /// #2353: wherever a link that reaches an entry may have gone unread,
+    /// nothing is left out. Each case changes one thing about the store of
+    /// [`pnpm_hosted_route_leftover`], whose leftover is left out as it
+    /// stands.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_pnpm_store_the_walk_cannot_read_keeps_every_entry() {
+    async fn test_pnpm_store_that_cannot_be_judged_keeps_every_entry() {
         use std::os::unix::fs::PermissionsExt;
 
-        type Change = fn(&Path);
-        type Case = (&'static str, Box<dyn Fn(&Path)>);
-        let record = |from: &'static str, to: &'static str| {
-            move |root: &Path| {
+        type Change = Box<dyn Fn(&Path)>;
+        let record = |from: &'static str, to: &'static str| -> Change {
+            Box::new(move |root: &Path| {
                 let path = root.join("node_modules/.modules.yaml");
                 let text = std::fs::read_to_string(&path).unwrap();
                 assert!(text.contains(from), "{from}");
                 std::fs::write(path, text.replace(from, to)).unwrap();
-            }
+            })
         };
-        let hoisted_linker = record(r#""nodeLinker":"isolated""#, r#""nodeLinker":"hoisted""#);
-        let shamefully_hoisted = record(
-            r#""publicHoistPattern":[]"#,
-            r#""publicHoistPattern":["*"]"#,
-        );
-        let other_layout = record(r#""layoutVersion":5"#, r#""layoutVersion":4"#);
-        let relocated_store = record(
-            r#""virtualStoreDir":".pnpm""#,
-            r#""virtualStoreDir":"../.store""#,
-        );
-        let cases: Vec<Case> = vec![
-            ("no install record", {
-                let change: Change =
-                    |root| std::fs::remove_file(root.join("node_modules/.modules.yaml")).unwrap();
-                Box::new(change)
-            }),
-            ("an install record that does not parse", {
-                let change: Change = |root| {
+        // `lock` in place of the lockfile in the store, or of
+        // `pnpm-lock.yaml`.
+        fn write_lock(root: &Path, wanted: bool, lock: &str) {
+            let path = if wanted {
+                root.join("pnpm-lock.yaml")
+            } else {
+                root.join("node_modules/.pnpm/lock.yaml")
+            };
+            std::fs::write(path, lock).unwrap();
+        }
+        // The directory `ws/x`, beside the project.
+        fn beside(root: &Path) -> PathBuf {
+            let dir = root.parent().unwrap().join("x");
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+        let misplaced_importers = |wanted: bool| -> Change {
+            Box::new(move |root: &Path| {
+                let lock = pnpm_lock_of(&[]).replace("\n  .:\n", "\n    .:\n");
+                assert!(lock.contains("\n    .:\n"));
+                write_lock(root, wanted, &lock);
+            })
+        };
+        let member_missing = |wanted: bool| -> Change {
+            Box::new(move |root: &Path| write_lock(root, wanted, &pnpm_lock_of(&["packages/gone"])))
+        };
+        let member_a_file = |wanted: bool| -> Change {
+            Box::new(move |root: &Path| {
+                std::fs::write(root.join("member"), "").unwrap();
+                write_lock(root, wanted, &pnpm_lock_of(&["member"]));
+            })
+        };
+        let member_climbing_out = |wanted: bool| -> Change {
+            Box::new(move |root: &Path| {
+                beside(root);
+                write_lock(root, wanted, &pnpm_lock_of(&["../x"]));
+            })
+        };
+        let mut cases: Vec<(&str, Change)> = vec![
+            (
+                "no install record",
+                Box::new(|root: &Path| {
+                    std::fs::remove_file(root.join("node_modules/.modules.yaml")).unwrap()
+                }),
+            ),
+            (
+                "an install record that does not parse",
+                Box::new(|root: &Path| {
                     std::fs::write(root.join("node_modules/.modules.yaml"), "{ not json").unwrap()
-                };
-                Box::new(change)
-            }),
-            ("node-linker=hoisted", Box::new(hoisted_linker)),
-            ("shamefully-hoist", Box::new(shamefully_hoisted)),
-            ("another layout version", Box::new(other_layout)),
+                }),
+            ),
+            (
+                "node-linker=hoisted",
+                record(r#""nodeLinker":"isolated""#, r#""nodeLinker":"hoisted""#),
+            ),
+            (
+                "shamefully-hoist",
+                record(
+                    r#""publicHoistPattern":[]"#,
+                    r#""publicHoistPattern":["*"]"#,
+                ),
+            ),
+            (
+                "another layout version",
+                record(r#""layoutVersion":5"#, r#""layoutVersion":4"#),
+            ),
             (
                 "a record of another virtual store",
-                Box::new(relocated_store),
+                record(
+                    r#""virtualStoreDir":".pnpm""#,
+                    r#""virtualStoreDir":"../.store""#,
+                ),
             ),
-            ("no current lockfile", {
-                let change: Change =
-                    |root| std::fs::remove_file(root.join("node_modules/.pnpm/lock.yaml")).unwrap();
-                Box::new(change)
-            }),
-            ("a current lockfile that is no pnpm lock", {
-                let change: Change = |root| {
-                    std::fs::write(root.join("node_modules/.pnpm/lock.yaml"), "not: a lock\n")
-                        .unwrap()
-                };
-                Box::new(change)
-            }),
-            ("a current lockfile naming a member that is a file", {
-                let change: Change = |root| {
-                    std::fs::write(root.join("member"), "").unwrap();
-                    std::fs::write(
-                        root.join("node_modules/.pnpm/lock.yaml"),
-                        pnpm_lock_of(&["member"]),
-                    )
-                    .unwrap()
-                };
-                Box::new(change)
-            }),
-            ("a current lockfile laid out as pnpm does not write it", {
-                let change: Change = |root| {
-                    let lock = pnpm_lock_of(&[]).replace("\n  .:\n", "\n    .:\n");
-                    assert!(lock.contains("\n    .:\n"));
-                    std::fs::write(root.join("node_modules/.pnpm/lock.yaml"), lock).unwrap()
-                };
-                Box::new(change)
-            }),
-            ("a pnpm-lock.yaml that cannot be read", {
-                let change: Change =
-                    |root| std::fs::create_dir(root.join("pnpm-lock.yaml")).unwrap();
-                Box::new(change)
-            }),
-            ("a pnpm-lock.yaml naming a member that is a file", {
-                let change: Change = |root| {
-                    std::fs::write(root.join("member"), "").unwrap();
-                    std::fs::write(root.join("pnpm-lock.yaml"), pnpm_lock_of(&["member"])).unwrap()
-                };
-                Box::new(change)
-            }),
-            ("no link into the store", {
-                let change: Change =
-                    |root| std::fs::remove_file(root.join("node_modules/minimist")).unwrap();
-                Box::new(change)
-            }),
-            ("a package as a real dir of the importer", {
-                let change: Change =
-                    |root| write_pkg(&root.join("node_modules/left-pad"), "left-pad", "1.3.0");
-                Box::new(change)
-            }),
-            ("a package as a real dir of an importer's scope", {
-                let change: Change =
-                    |root| write_pkg(&root.join("node_modules/@s/lp"), "@s/lp", "1.0.0");
-                Box::new(change)
-            }),
-            ("a package as a real dir of the hoist dir", {
-                let change: Change = |root| {
-                    write_pkg(
-                        &root.join("node_modules/.pnpm/node_modules/left-pad"),
-                        "left-pad",
-                        "1.3.0",
-                    )
-                };
-                Box::new(change)
-            }),
-            ("a live entry whose node_modules is a link", {
-                let change: Change = |root| {
-                    let entry = root.join("node_modules/.pnpm/minimist@socket-642d7f02+1.2.2");
-                    std::fs::rename(entry.join("node_modules"), entry.join("moved")).unwrap();
-                    std::os::unix::fs::symlink("moved", entry.join("node_modules")).unwrap();
-                };
-                Box::new(change)
-            }),
-            ("a link that loops", {
-                let change: Change = |root| {
-                    std::os::unix::fs::symlink("loop", root.join("node_modules/loop")).unwrap()
-                };
-                Box::new(change)
-            }),
+            (
+                "no lockfile in the store",
+                Box::new(|root: &Path| {
+                    std::fs::remove_file(root.join("node_modules/.pnpm/lock.yaml")).unwrap()
+                }),
+            ),
+            (
+                "a lockfile in the store that is no pnpm lock",
+                Box::new(|root: &Path| write_lock(root, false, "not: a lock\n")),
+            ),
+            (
+                "a lockfile in the store laid out as pnpm does not write it",
+                misplaced_importers(false),
+            ),
+            (
+                "a pnpm-lock.yaml laid out as pnpm does not write it",
+                misplaced_importers(true),
+            ),
+            (
+                "a pnpm-lock.yaml that cannot be read",
+                Box::new(|root: &Path| std::fs::create_dir(root.join("pnpm-lock.yaml")).unwrap()),
+            ),
+            (
+                "a member of the lockfile in the store that climbs out",
+                member_climbing_out(false),
+            ),
+            (
+                "a member of pnpm-lock.yaml that climbs out",
+                member_climbing_out(true),
+            ),
+            (
+                "a member named by an absolute path",
+                Box::new(|root: &Path| {
+                    let member = beside(root);
+                    let member = member.to_str().unwrap();
+                    let lock = pnpm_lock_of(&[member]);
+                    assert_eq!(
+                        crate::formats::pnpm::workspace::lock_text_member_importers_exact(&lock),
+                        Some(vec![member.to_string()])
+                    );
+                    write_lock(root, false, &lock);
+                }),
+            ),
+            (
+                "a member of the lockfile in the store that is not on disk",
+                member_missing(false),
+            ),
+            (
+                "a member of pnpm-lock.yaml that is not on disk",
+                member_missing(true),
+            ),
+            (
+                "a member of the lockfile in the store that is a file",
+                member_a_file(false),
+            ),
+            (
+                "a member of pnpm-lock.yaml that is a file",
+                member_a_file(true),
+            ),
+            (
+                "a member that is a link to a directory outside the project",
+                Box::new(|root: &Path| {
+                    abs_link(&beside(root), &root.join("packages/out"));
+                    write_lock(root, false, &pnpm_lock_of(&["packages/out"]));
+                }),
+            ),
+            (
+                "a link to a directory outside the trees read",
+                Box::new(|root: &Path| {
+                    abs_link(&beside(root), &root.join("node_modules/linked"));
+                }),
+            ),
+            (
+                "a link in a node_modules above the project to a directory beside it",
+                Box::new(|root: &Path| {
+                    let above = root.parent().unwrap().join("node_modules/linked");
+                    abs_link(&beside(root), &above);
+                }),
+            ),
+            (
+                "a link that loops",
+                Box::new(|root: &Path| rel_link("loop", &root.join("vendor/loop"))),
+            ),
+            (
+                "a link through a file",
+                Box::new(|root: &Path| {
+                    std::fs::write(root.join("file"), "").unwrap();
+                    rel_link("../file/child", &root.join("vendor/x"));
+                }),
+            ),
+            (
+                "a link into the store that names none of its entries",
+                Box::new(|root: &Path| {
+                    abs_link(
+                        &root.join("node_modules/.pnpm/lock.yaml"),
+                        &root.join("vendor/lock.yaml"),
+                    );
+                }),
+            ),
+            (
+                "no link into the store",
+                Box::new(|root: &Path| {
+                    std::fs::remove_file(root.join("node_modules/minimist")).unwrap()
+                }),
+            ),
         ];
+        // macOS reaches every volume under `/System/Volumes/Data` as well,
+        // and `canonicalize` keeps that spelling.
+        #[cfg(target_os = "macos")]
+        cases.push((
+            "a link into the leftover entry spelled through /System/Volumes/Data",
+            Box::new(|root: &Path| {
+                let real = std::fs::canonicalize(root.join(LEFTOVER)).unwrap();
+                let spelled = Path::new("/System/Volumes/Data")
+                    .join(real.strip_prefix("/").unwrap())
+                    .join("package.json");
+                assert!(spelled.is_file(), "{spelled:?}");
+                abs_link(&spelled, &root.join("vendor/minimist.json"));
+            }),
+        ));
         for (case, change) in cases {
-            let tmp = tempfile::tempdir().unwrap();
-            let root: PathBuf = tmp.path().components().collect();
-            let (nm, stale, routed) = pnpm_hosted_route_orphan(&root);
-            let copies = [&nm.join("minimist"), &stale, &routed];
-            assert_eq!(live_copies(&root, &copies[1..]).await, vec![routed.clone()]);
+            let (_tmp, _, root) = pnpm_project_dir();
+            let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);
+            assert_eq!(
+                live_copies(&root, &[&stale, &routed]).await,
+                vec![routed.clone()],
+                "{case}: before the change"
+            );
             change(&root);
+            let copies = [&stale, &routed, &nm.join("minimist")];
             let kept: Vec<PathBuf> = copies
                 .iter()
                 .filter(|copy| copy.exists())
@@ -8837,29 +9400,103 @@ mod tests {
             );
         }
 
-        // A dir the walk may not read: an unreadable `node_modules` of the
-        // linked entry (not as root, which reads it all the same).
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
-        let (_, stale, routed) = pnpm_hosted_route_orphan(&root);
-        let unreadable = routed.parent().unwrap();
-        std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let readable = std::fs::read_dir(unreadable).is_ok();
-        let kept = live_copies(&root, &[&stale]).await;
-        std::fs::set_permissions(unreadable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if !readable {
-            assert_eq!(kept, vec![stale], "an unreadable node_modules");
+        // A scanned directory that neither holds the project nor lies in
+        // it, and a crawl that scans no project directory (`--global`).
+        let (_tmp, base, root) = pnpm_project_dir();
+        let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
+        let copies: [&PathBuf; 2] = [&stale, &routed];
+        let both = vec![stale.clone(), routed.clone()];
+        let other = base.join("ws/other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(live_copies(&other, &copies).await, both);
+        assert_eq!(live_copies(&base.join("missing"), &copies).await, both);
+        let mut global = both.clone();
+        LiveStoreEntries::new(None)
+            .retain_live_copies([&mut global])
+            .await;
+        assert_eq!(global, both);
+
+        // Directories that cannot be read (not as root, which reads them
+        // all the same): one below the project, one in a `node_modules`
+        // above it, and one that the target of a link lies behind.
+        for (case, locked, link) in [
+            (
+                "an unreadable directory below the project",
+                "ws/app/dist/private",
+                None,
+            ),
+            (
+                "an unreadable directory in a node_modules above the project",
+                "ws/node_modules/private",
+                None,
+            ),
+            (
+                "a link whose target lies behind an unreadable directory",
+                "locked",
+                Some("ws/app/vendor/x"),
+            ),
+        ] {
+            let (_tmp, base, root) = pnpm_project_dir();
+            let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
+            let locked = base.join(locked);
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::write(locked.join("file"), "").unwrap();
+            if let Some(link) = link {
+                abs_link(&locked.join("file"), &base.join(link));
+            }
+            assert_eq!(
+                live_copies(&root, &[&stale, &routed]).await,
+                vec![routed.clone()],
+                "{case}: while it can be read"
+            );
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = std::fs::read_dir(&locked).is_err();
+            let kept = live_copies(&root, &[&stale, &routed]).await;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if unreadable {
+                assert_eq!(kept, vec![stale, routed], "{case}");
+            }
         }
     }
 
+    /// #2353: a `node_modules` that is a link to another checkout's (a git
+    /// worktree that shares the main checkout's install) belongs to a
+    /// project elsewhere. Its store is in neither the scanned worktree nor
+    /// a directory that holds it, so every entry is kept there, and the
+    /// leftover that only the worktree's member links stays a copy. From
+    /// the main checkout, which the worktree is no part of, nothing links
+    /// the leftover.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_store_of_another_checkout_keeps_every_entry() {
+        let (_tmp, base, main) = pnpm_project_dir();
+        let (_, stale, routed) = pnpm_hosted_route_leftover(&main);
+        // The worktree: the main checkout's install, its own member links.
+        let worktree = base.join("ws/worktree");
+        write_pkg(&worktree.join("packages/a"), "a", "1.0.0");
+        rel_link("../app/node_modules", &worktree.join("node_modules"));
+        rel_link(
+            "../../../node_modules/.pnpm/minimist@1.2.2/node_modules/minimist",
+            &worktree.join("packages/a/node_modules/minimist"),
+        );
+        let copies: [&PathBuf; 2] = [&stale, &routed];
+        let both = vec![stale.clone(), routed.clone()];
+
+        assert_eq!(live_copies(&main, &copies).await, vec![routed.clone()]);
+        assert_eq!(live_copies(&worktree, &copies).await, both);
+        assert_eq!(
+            live_copies(&worktree.join("packages/a"), &copies).await,
+            both
+        );
+    }
+
     /// #2353: pnpm links directories with junctions on Windows, which the
-    /// walk does not follow, so nothing is dropped there.
+    /// sweep does not read, so nothing is left out there.
     #[cfg(windows)]
     #[tokio::test]
-    async fn test_pnpm_store_orphans_are_kept_on_windows() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root: PathBuf = tmp.path().components().collect();
-        let (nm, stale, routed) = pnpm_hosted_route_orphan(&root);
+    async fn test_pnpm_store_leftovers_are_kept_on_windows() {
+        let (_tmp, _, root) = pnpm_project_dir();
+        let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);
         assert_eq!(
             live_copies(&root, &[&nm.join("minimist"), &stale, &routed]).await,
             vec![nm.join("minimist"), stale, routed]

@@ -468,7 +468,9 @@ mod tests {
         )]);
         VARIANT_INPUTS
             .scope(std::cell::RefCell::new(Vec::new()), async {
-                let mut live = LiveStoreEntries::default();
+                // The judgement `vex` hands over: the installed lookup's,
+                // made for the scanned directory.
+                let mut live = LiveStoreEntries::new(Some(common.cwd.clone()));
                 let mut found =
                     hosted_consumed_copies(common, &hosted, installed, None, &mut live).await;
                 let paths = found.remove(&purl).unwrap().paths;
