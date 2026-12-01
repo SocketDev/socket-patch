@@ -811,10 +811,9 @@ For pnpm the rule is narrow:
   `node_modules` when the scan started inside it (a run from a workspace
   member reads the whole project). No directory is skipped by name, so a
   link in `vendor/`, `dist/`, a hidden directory, a package's own
-  `node_modules` or a directory that left the workspace counts. Node also
-  looks a package up in the `node_modules` of every directory above the
-  one it starts in, so each `node_modules` above that directory is read
-  the same way. A link is resolved, never followed.
+  `node_modules` or a directory that left the workspace counts. A link is
+  resolved, never followed. Nothing above that directory is read: pnpm
+  writes no link there into a store below it.
 - An entry is judged when a link that sits outside the store's entries
   resolves into it (into its package, a file of it, or the entry itself),
   or when a link inside a judged entry does. The store's hoist directory,
@@ -833,8 +832,15 @@ A copy in a judged entry is always hashed, whatever the entry is named: an
 unpatched one still omits the patch (`not_applied`) or warns
 (`vendored_tree_out_of_sync`). So is a copy that sits in the store but in
 none of its entries (a package that is a real directory of the hoist
-directory). Only links are read: a script or a setting that spells out
-the path of a store entry is not.
+directory).
+
+Only links are read. A file that spells out the path of a store entry is
+not, and neither is `NODE_PATH`. pnpm writes such a path into the
+launchers of a package's commands (`node_modules/.bin`), and the install
+that changes the entry rewrites them: after it, no file outside the
+left-out entries names one of them (measured on pnpm 11.29.0 and 12.25.1,
+hosted and vendored, for a patched package that ships a command and has a
+dependent).
 
 Wherever a link into an entry may have gone unread, every entry is
 judged, as before:
@@ -861,15 +867,13 @@ judged, as before:
   and later put the store in `<modulesDir>/.pnpm` and each member's links
   in `<member>/<modulesDir>`, so no member is below the directory that
   holds the store;
-- when a directory that is read, the type of one of its children or the
-  target of a link cannot be read (a link whose target is not there is
-  left out), or one tree holds more than 1,000,000 directories;
-- when a link resolves to a directory outside what was read: what the
-  `node_modules` of that directory links is not read. A `link:`
-  dependency on another checkout is such a link. So are a pnpm
-  workspace's links to its members, for a project that sits in that
-  workspace's checkout without being a member of it and is scanned from
-  its own directory;
+- when a directory below the one that is read, the type of one of its
+  children or the target of a link cannot be read (a link whose target is
+  not there is left out), or it holds more than 1,000,000 directories;
+- when a link resolves to a directory outside the one that is read: what
+  the `node_modules` of that directory links is not read. A `link:`
+  dependency on another checkout is such a link, and so is a
+  convenience link to a build tool's output elsewhere on the disk;
 - when a link resolves into the store by a path that names none of its
   entries: the store's own path spelled another way (macOS reaches a
   volume under `/System/Volumes/Data` as well), or a child of the store

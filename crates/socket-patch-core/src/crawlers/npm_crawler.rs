@@ -902,10 +902,9 @@ fn orphaned_pnpm_store_entry_sync(
 /// its link to the old one (measured on pnpm 11.29.0 and 12.25.1).
 ///
 /// `tree` is the outer of the directory `scanned` and the directory that
-/// holds the store's `node_modules`. Node looks a package up in the
-/// `node_modules` of every directory above the one it starts in, so each
-/// `node_modules` of a directory above `tree` is read the same way. A
-/// link anywhere else is not read, so every entry is kept wherever pnpm
+/// holds the store's `node_modules`. A link outside it is not read (one
+/// in a `node_modules` above it, which pnpm does not write into this
+/// store, or in another checkout), so every entry is kept wherever pnpm
 /// may have written one there, or the links cannot all be read or
 /// followed:
 ///
@@ -928,12 +927,12 @@ fn orphaned_pnpm_store_entry_sync(
 ///   members that are not found there show that this directory is not
 ///   the workspace's root (a `modulesDir` of more than one level puts the
 ///   store below it);
-/// - when a directory that is read, the type of one of its children or
-///   the target of a link cannot be read, or one of the trees holds more
-///   than [`LINK_SWEEP_DIR_BUDGET`] directories;
-/// - when a link resolves to a directory outside the trees read (a
-///   `link:` dependency on another checkout): what its `node_modules`
-///   links is not read;
+/// - when a directory below `tree`, the type of one of its children or
+///   the target of a link cannot be read, or `tree` holds more than
+///   [`LINK_SWEEP_DIR_BUDGET`] directories;
+/// - when a link resolves to a directory outside `tree` (a `link:`
+///   dependency on another checkout, a former workspace member): what
+///   its `node_modules` links is not read;
 /// - when a link resolves into the store by a path that is spelled
 ///   another way than the store's (macOS reaches a volume under
 ///   `/System/Volumes/Data` as well), or to a child of the store that
@@ -993,33 +992,18 @@ fn live_pnpm_store_entries_sync(
         }
     }
     let entries = pnpm_store_entry_names(list_dir_sync(&store))?;
-    // Node climbs past `tree`: the `node_modules` above it are read too.
-    let mut trees = vec![tree.to_path_buf()];
-    for above in tree.ancestors().skip(1) {
-        match std::fs::canonicalize(above.join("node_modules")) {
-            Ok(nm) if nm.is_dir() => trees.push(nm),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
-    }
-    let mut swept = Vec::with_capacity(trees.len());
-    for tree in &trees {
-        let links = sweeps
-            .entry(tree.clone())
-            .or_insert_with(|| links_below_sync(tree).map(Arc::new));
-        swept.push(links.clone()?);
-    }
-    let links = || swept.iter().flat_map(|links| links.iter());
+    let links = sweeps
+        .entry(tree.to_path_buf())
+        .or_insert_with(|| links_below_sync(tree).map(Arc::new))
+        .clone()?;
 
-    // A link that leads out of the trees read: a directory behind it is
-    // not read, and a path spelled another way than `store` may still lie
-    // in it. The directories found to be no part of the store are checked
-    // once.
+    // A link that leads out of `tree`: a directory behind it is not read,
+    // and a path spelled another way than `store` may still lie in it.
+    // The directories found to be no part of the store are checked once.
     let store_id = same_file::Handle::from_path(&store).ok()?;
     let mut elsewhere: HashSet<&Path> = HashSet::new();
-    for link in links() {
-        if trees.iter().any(|tree| link.target.starts_with(tree)) {
+    for link in links.iter() {
+        if link.target.starts_with(tree) {
             continue;
         }
         if link.target.is_dir() {
@@ -1059,7 +1043,7 @@ fn live_pnpm_store_entries_sync(
     let mut frontier: Vec<&OsStr> = Vec::new();
     // The entries each entry's own links resolve into.
     let mut linked: HashMap<&OsStr, Vec<&OsStr>> = HashMap::new();
-    for link in links() {
+    for link in links.iter() {
         let Some(target) = entry_of(&link.target) else {
             if in_unlisted_child(&link.target) {
                 return None;
@@ -1377,9 +1361,10 @@ fn expand_workspace_pattern_sync(root: &Path, pattern: &str) -> Option<Vec<PathB
 const WORKSPACE_GLOB_DIR_BUDGET: usize = 20_000;
 
 /// Which entries of the Bun and pnpm stores of a crawled tree the install
-/// can still load (#599, #2353): an entry no link reaches is one nothing
-/// can load (see [`live_bun_store_entries_sync`] and
-/// [`live_pnpm_store_entries_sync`]), so a check of the live install
+/// still links (#599, #2353): an entry no link leads to is no installed
+/// copy (see [`live_bun_store_entries_sync`] and
+/// [`live_pnpm_store_entries_sync`]; a path to an entry that a file
+/// spells out is not read), so a check of the live install
 /// (`vex`, `apply --check`) drops the copies in it. Never for an
 /// operation that restores copies. Each store is judged once, by the
 /// same links whichever copies are asked about.
@@ -8659,21 +8644,6 @@ mod tests {
                 }),
             ),
             (
-                "the node_modules of the directory above the project",
-                Box::new(|root: &Path| {
-                    let above = root.parent().unwrap().join("node_modules/@up/minimist");
-                    abs_link(&root.join(LEFTOVER), &above)
-                }),
-            ),
-            (
-                "a real package's node_modules two directories above the project",
-                Box::new(|root: &Path| {
-                    let real = root.ancestors().nth(2).unwrap().join("node_modules/real");
-                    write_pkg(&real, "real", "1.0.0");
-                    abs_link(&root.join(LEFTOVER), &real.join("node_modules/minimist"))
-                }),
-            ),
-            (
                 "a link that is a child of the store",
                 Box::new(|root: &Path| {
                     let store = root.join("node_modules/.pnpm");
@@ -8877,13 +8847,15 @@ mod tests {
                     .unwrap();
                 }),
             ),
+            // Nothing above the scanned directory is read: pnpm writes no
+            // link there into a store below it.
             (
-                "an empty node_modules above the project",
+                "a link in the node_modules of a directory above the project",
                 Box::new(|root: &Path| {
-                    std::fs::create_dir_all(root.parent().unwrap().join("node_modules/.bin"))
-                        .unwrap();
-                    std::fs::write(root.ancestors().nth(2).unwrap().join("node_modules"), "")
-                        .unwrap();
+                    let above = root.parent().unwrap().join("node_modules");
+                    abs_link(&root.join(LEFTOVER), &above.join("@up/minimist"));
+                    abs_link(root.parent().unwrap(), &above.join("out"));
+                    std::fs::create_dir_all(above.join("private")).unwrap();
                 }),
             ),
         ];
@@ -9325,16 +9297,9 @@ mod tests {
                 }),
             ),
             (
-                "a link to a directory outside the trees read",
+                "a link to a directory outside the project",
                 Box::new(|root: &Path| {
                     abs_link(&beside(root), &root.join("node_modules/linked"));
-                }),
-            ),
-            (
-                "a link in a node_modules above the project to a directory beside it",
-                Box::new(|root: &Path| {
-                    let above = root.parent().unwrap().join("node_modules/linked");
-                    abs_link(&beside(root), &above);
                 }),
             ),
             (
@@ -9417,17 +9382,12 @@ mod tests {
         assert_eq!(global, both);
 
         // Directories that cannot be read (not as root, which reads them
-        // all the same): one below the project, one in a `node_modules`
-        // above it, and one that the target of a link lies behind.
+        // all the same): one below the project, and one that the target
+        // of a link lies behind.
         for (case, locked, link) in [
             (
                 "an unreadable directory below the project",
                 "ws/app/dist/private",
-                None,
-            ),
-            (
-                "an unreadable directory in a node_modules above the project",
-                "ws/node_modules/private",
                 None,
             ),
             (
