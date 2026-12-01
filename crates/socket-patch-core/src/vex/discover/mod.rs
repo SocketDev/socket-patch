@@ -985,7 +985,9 @@ pub struct Discovery {
     /// Vendored wiring an extractor rejects as [`DIAG_REF_INVALID`] although
     /// the next relock consumes it: cargo's `[patch]` at this copy while
     /// `Cargo.lock` builds another generation's copy (tagged for another
-    /// uuid, or untagged). Not attested, but still wiring: the prune GC must
+    /// uuid, or untagged), or although a rewire completes it: a pnpm lock
+    /// entry whose override the project's settings no longer declare. Not
+    /// attested, but still wiring: the prune GC must
     /// keep such an entry ([`Discovery::vendor_entry_in_use`]). Wiring
     /// dropped as [`DIAG_REF_UNATTRIBUTABLE`] needs no record here: the GC
     /// keeps it through the diagnostic itself. Sorted, deduped.
@@ -1799,6 +1801,22 @@ impl Discovery {
                 && d.detail.contains(shadowed.purl.as_str())
         });
         Some((shadowed, diag))
+    }
+
+    /// Why an extractor withheld the vendored wiring of patch `uuid`
+    /// although the files still wire it ([`Discovery::withheld`]): the
+    /// [`DIAG_REF_INVALID`] diagnostic of the withholding file that names
+    /// the patch. Lets a reader of a dead claim say what is missing instead
+    /// of saying nothing wires the artifact.
+    pub fn vendored_withheld(&self, uuid: &str) -> Option<&Diag> {
+        self.withheld
+            .iter()
+            .filter(|w| w.uuid == uuid && w.mode == WiringMode::Vendored)
+            .find_map(|w| {
+                self.diagnostics.iter().find(|d| {
+                    d.code == DIAG_REF_INVALID && d.file == w.file && d.detail.contains(uuid)
+                })
+            })
     }
 
     /// Whether any lock discovery read resolves `purl` (any spelling) at

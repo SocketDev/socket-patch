@@ -528,6 +528,21 @@ impl<'t> PnpmLock<'t> {
             .any(|p| pnpm_registry_key(p.key) == Some((name, version)))
     }
 
+    /// The `(key, value)` entries of the project documents' `overrides:`
+    /// sections: the overrides the lock was resolved with, which pnpm
+    /// compares with the ones its settings declare before it installs the
+    /// lock. The env lockfile document resolves pnpm's own dependencies and
+    /// is not read. Empty for a lock that records none.
+    pub(crate) fn overrides(&self) -> Vec<(String, String)> {
+        grammar::documents(self.text)
+            .into_iter()
+            .filter(|(_, kind)| *kind == PnpmDocument::Project)
+            .flat_map(|(span, _)| {
+                crate::vendor::pnpm_lock::override_section_entries(&self.text[span])
+            })
+            .collect()
+    }
+
     /// Every packages entry whose flat resolution names a `tarball:`, in
     /// lock order.
     pub(crate) fn wired_refs(&self) -> impl Iterator<Item = PnpmTarballRef<'_>> {

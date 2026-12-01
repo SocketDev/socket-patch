@@ -2375,13 +2375,14 @@ fn ws_overrides_section(lines: &[String]) -> Option<(usize, usize, usize)> {
     Some((start, end, indent))
 }
 
-/// The `(key, value)` entries of a pnpm-workspace.yaml's block-style
-/// `overrides:` section, values as YAML reads them ([`ws_override_value`]).
+/// The `(key, value)` entries of the block-style top-level `overrides:`
+/// section of a pnpm-workspace.yaml, or of one document of a pnpm lock
+/// (the same shape), values as YAML reads them ([`ws_override_value`]).
 /// Empty for a missing or flow-style section: VEX discovery asks which
 /// packages the map routes, and a shape the surgery cannot read routes none
 /// it can vouch for.
-pub(crate) fn workspace_override_entries(ws_text: &str) -> Vec<(String, String)> {
-    let lines = split_lines(ws_text);
+pub(crate) fn override_section_entries(text: &str) -> Vec<(String, String)> {
+    let lines = split_lines(text);
     let Some((start, end, indent)) = ws_overrides_section(&lines) else {
         return Vec::new();
     };

@@ -238,6 +238,24 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   which pnpm applies through `overrides` without a lock; `vex` attests such a
   vendored pin only while the override map that pnpm reads still routes the
   package to its artifact, and omits it otherwise (`vex_lock_not_read`).
+  **A vendored override has to stay declared.** pnpm installs a lock only
+  when the lock's `overrides:` equal the ones its settings declare: with a
+  vendored override missing from the file pnpm reads, a frozen install fails
+  (`ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`) and a plain `pnpm install` takes the
+  package from the registry again. pnpm 9 and older read `pnpm.overrides` in
+  `package.json`, pnpm 10 reads either file, pnpm 11 and newer read
+  `overrides:` in `pnpm-workspace.yaml` alone; the pnpm is the one
+  `node_modules/.modules.yaml` records, else the `packageManager` pin, else
+  what the lock's format implies, and when none says, either file counts.
+  So a `pnpm-workspace.yaml` left out of the commit, a `package.json` put
+  back by a merge, or a move from pnpm 9 to 11 leaves the lock wired and
+  the patch uninstallable. `vendor --check` then fails the package (`wiring
+  incomplete`, naming the file) and `vex` omits it (`patched_ref_invalid`,
+  `vendor_unwired`). Re-running `socket-patch vendor` declares the override
+  again; on pnpm 9 and older it leaves `package.json` alone while
+  `pnpm-workspace.yaml` already carries the override, and the message then
+  gives the entry to add. A Rush lock, and a lock entry that records no
+  override, are not checked this way.
   **One mode for a package and its dependency.** pnpm 12.23 and newer refuse
   a lock in which a package fetched from a hosted patch depends on a local
   file (`ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`), on every install, frozen or
