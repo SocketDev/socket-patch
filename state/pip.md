@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled pip / requirements.txt bug-hunt routine (label pm:pip).
 
-Last run: 2026-11-30, main `cfc870f`, release v5.1.0, newest pip 26.3 (CPython 3.8–3.14 covered). Open bughunt issues: #2357, #2329, #2302, #2272, #977 (needs-human). Harness: mock2.py from entry 20261029T021000Z plus a `/patches/blob/<gitsha>` route and a `/mirror/<path>` prefix (HEAD too) served by a second mock instance on another port (entry 20261129).
+Last run: 2026-12-01, main `1b3f422`, release v5.1.0, newest pip 26.3 (CPython 3.8–3.14 covered). Open bughunt issues: #2357, #2329, #2302, #2272, #977 (needs-human). Harness: mock2.py from entry 20261029T021000Z plus a `/patches/blob/<gitsha>` route and a `/mirror/<path>` prefix (HEAD too) served by a second mock instance on another port (entry 20261129). Wheels: append `SAFE = True` and recompute RECORD (entry 20261201).
 
 ## Coverage matrix
 
@@ -8,10 +8,10 @@ Cells dated before 2026-11-11 count as untested for the release (see INSTRUCTION
 
 | Workflow | agent | hosted | vendored |
 | --- | --- | --- | --- |
-| Common path: scan → install → vex → rollback/revert → reinstall | pass (26.3/py3.13, 2026-11-26) | pass (26.3/py3.12, 20.3.4/py3.8, 2026-11-26) | pass (26.3/py3.12, 20.3.4/py3.8, 2026-11-26) |
+| Common path: scan → install → vex → rollback/revert → reinstall | pass (26.3/py3.13, 2026-11-26) | pass (26.3/py3.12 2026-12-01; 20.3.4/py3.8, 2026-11-26) | pass (26.3/py3.12, 20.3.4/py3.8, 2026-11-26) |
 | Plain `pip install -r` after rollback / revert (#1953) | n/a | pass: reinstall advisory (2026-11-26) | pass: advisory (2026-11-26) |
 | CRLF + marker + mixed-case name | pass (26.3/py3.12, 20.3.4/py3.8, 2026-11-27) | pass (20.3.4, 2026-11-26; restore normalises name) | pass (20.3.4, 2026-11-26) |
-| pip-compile hashed pins, `--require-hashes` | pass (old) | pass (26.3 + mirror, 2026-11-26) | pass (24.0/25.0.1, 2026-10-29) |
+| pip-compile hashed pins, `--require-hashes` | pass (old) | pass (26.3 + mirror, 2026-11-26; 26.3, 23.3.2, 20.3.4 hashed continuations 2026-12-01) | pass (24.0/25.0.1, 2026-10-29) |
 | `-r` / `-c` includes | n/a | root file only (documented); hashed `-c` constraints + unhashed root pass (26.3/23.3.2/20.3.4, 2026-11-29) | pass (2026-10-29); hashed `-c` constraints (root, inside an include, `PIP_CONSTRAINT`, hosted → vendored eject) → fail #2357 (pip ≥ 26.1, 2026-11-30) |
 | `${VAR}` in requirement lines + pylock (#1873) | n/a | pass (refuses) | pass: fixed, six refused, not attested (2026-11-26) |
 | Out-of-root `-r` include (#1851) | n/a | root-only (documented), eject refused (2026-11-27) | pass: refused, fixed (26.3, 2026-11-27) |
@@ -31,12 +31,14 @@ Cells dated before 2026-11-11 count as untested for the release (see INSTRUCTION
 | Mirror: vendored root + `-r` include → hosted takeover with mirror; follow the printed remedy for the include pin | n/a | pass: root pin moved to mirror, include kept vendored; remedy (revert, move pin, re-scan) works; install / vex / rollback (26.3, 2026-11-29). Totals miscount → #2304 | pass |
 | `-g` with hosted / vendored | pass (24.0, 2026-11-27) | refused exit 2 (documented, 2026-11-29) | refused exit 2 (2026-11-29) |
 | pip 26.3 `--uploaded-prior-to` with hosted URL pins | n/a | pass (2026-11-28) | n/a |
+| Hosted `--json` `details.pinChanged` (new since v5.1.0, #2307) | n/a | pass (26.3/py3.12, 2026-12-01): fresh / dry-run true, re-run false, partial rollback → only that package true, edited `#sha256` or old UUID → true, CRLF / name-case rewrite → false, vendored → hosted takeover true, `get` true/false; pylock re-exported upstream beside hosted requirements.txt → null (documented: contested, unattributable) | n/a |
 | macOS / Windows | blocked (probe workflows off by maintainer decision) | blocked | blocked |
 
 ## Backlog
 
 1. #2357, #2272, #2302, #2329: re-verify once fixed (#2357 variants commented 2026-11-30: include `-c`, `PIP_CONSTRAINT`, eject).
-2. pip 26.1+ hashed-constraint layout in other shapes: `pip lock` from such a tree, and `pip install --require-hashes` with the hosted pin on pip 20.3 / 23.x (baseline fails there).
+2. pip 26.1+ hashed-constraint layout: `pip lock` from such a tree. (`--require-hashes` with hosted root pins on pip 20.3.4 / 23.3.2 passed 2026-12-01.)
+2b. `pinChanged` with the patch mirror (mirror ↔ patch-server takeover) and over a hosted pylock-only project; needs the two-instance mock.
 3. #2201 / #2194 (enhancements, agent-mode RECORD / variant selection): don't re-file; check `pip check` / `pip uninstall` after an agent apply once they land.
 4. Maintainer questions still open (details in history): hosted rollback restoring an unpinned root as `==X`; `vendor --revert` vs `rollback` on a one-sided `state.json` merge; residual probe reading only `*.txt` / `*.lock`.
 5. Friction (not filed): vendored `--user` vex warns `vendored_tree_out_of_sync` about a shadowed system (apt) copy even though the user-site copy is patched. With the mirror set, a pin elsewhere on the mirror host gets "which this run was not given as a patch mirror … set --patch-mirror-url" though it was. After a vendored rollback refused on a `pip lock` pylock and the pylock is re-exported, the second rollback says "the vendor line for requirements.txt:1 changed since vendoring; left untouched", though the first attempt had already restored it. A vendored re-scan over a `pip lock` pylock warns "pylock.toml do not contain this package version" (the entry has no `version`).
