@@ -131,6 +131,24 @@ pub(super) fn pypi_advisory_message(pkg_path: &Path) -> &'static str {
     }
 }
 
+/// What to tell the operator after an in-place patch of a Python package
+/// in a pixi or conda prefix whose `RECORD` was brought in line: what
+/// [`pypi_advisory_message`] says there about a reinstall, without the
+/// part about the records. `None` for any other copy: a virtualenv gets
+/// no note once its `RECORD` describes the patched files.
+pub(super) fn pypi_reinstall_note(pkg_path: &Path) -> Option<&'static str> {
+    use crate::crawlers::pixi_env::{conda_prefix_of, is_pixi_prefix};
+    let prefix = conda_prefix_of(pkg_path)?;
+    Some(if is_pixi_prefix(prefix) {
+        "PyPI: pixi installed these packages. `pixi reinstall`, or an environment pixi \
+         rebuilds, will revert these patches; run `socket-patch apply` after it."
+    } else {
+        "PyPI: these packages are in a conda environment. Reinstalling one (`conda install \
+         --force-reinstall`, or `pip install --force-reinstall` for a package pip installed \
+         there), or recreating the environment, will revert these patches."
+    })
+}
+
 /// Uniform `Error`-severity record for a fixup/resync that raised.
 /// Both apply's and rollback's best-effort boundaries convert a
 /// [`SidecarError`] into this shape (empty `files`, advisory code

@@ -755,7 +755,9 @@ impl Plan {
     /// appended, with the `pypi_record_stale` advisory beside it (or
     /// alone) when some row was left as it was. `failed` is why the
     /// committed write could not rename the staged `RECORD`
-    /// ([`PackageWrite::optional_failure`]).
+    /// ([`PackageWrite::optional_failure`]). With every row in line, a
+    /// copy in a conda or pixi prefix gets the note that a reinstall
+    /// reverts the patch; any other copy gets nothing.
     pub(crate) fn applied(
         self,
         package_key: &str,
@@ -808,7 +810,13 @@ impl Plan {
         };
         let advisory = match (run, &left) {
             (Run::Applied, Some(left)) => Some(after_apply(left)),
-            (Run::Applied, None) => None,
+            (Run::Applied, None) => {
+                super::pypi_reinstall_note(pkg_path).map(|message| SidecarAdvisory {
+                    code: SidecarAdvisoryCode::PypiReinstallReverts,
+                    severity: SidecarSeverity::Info,
+                    message: message.to_string(),
+                })
+            }
             // Nothing was written this run: only what is wrong is said,
             // not what an earlier apply already said and left alone.
             (Run::AlreadyApplied, Some(left @ Left::Unwritable(_))) => Some(after_apply(left)),
@@ -1499,7 +1507,8 @@ mod tests {
 
     /// A copy conda built keeps its `RECORD` (its record is `conda-meta`,
     /// which is not rewritten) and the advisory it always had; a wheel pip
-    /// installed into the same prefix is a PyPI install and is rewritten.
+    /// installed into the same prefix is a PyPI install and is rewritten,
+    /// with the note that a reinstall there reverts the patch.
     #[tokio::test]
     async fn a_conda_build_keeps_its_record_and_a_pip_install_beside_it_does_not() {
         for (installer, conda_built) in [("conda", true), ("pip", false)] {
@@ -1539,7 +1548,9 @@ mod tests {
                     rewritten(&payload),
                     [(RECORD_REL, SidecarFileAction::Rewritten)]
                 );
-                assert!(payload.advisory.is_none());
+                let note = payload.advisory.expect("the reinstall note");
+                assert_eq!(note.code, SidecarAdvisoryCode::PypiReinstallReverts);
+                assert_eq!(note.severity, SidecarSeverity::Info);
                 assert_eq!(site.verify_hashed_rows(), 1);
                 let payload = site
                     .roll_back(&[("demo/mod.py", Some(ORIGINAL))])
@@ -1548,6 +1559,83 @@ mod tests {
                 assert!(payload.advisory.is_none(), "a rollback needs no note");
                 assert_eq!(site.record(), record);
             }
+        }
+    }
+
+    /// What a clean rewrite says about reinstalls, word for word: nothing
+    /// in a virtualenv; in a pixi or conda prefix, what the advisory said
+    /// there before `RECORD` was rewritten, without the part about the
+    /// records. It is an `info` note under its own code, not the
+    /// `pypi_record_stale` warning: nothing is stale.
+    #[tokio::test]
+    async fn a_clean_rewrite_keeps_the_reinstall_note_of_a_pixi_or_conda_prefix() {
+        let in_prefix = |marker: Option<&str>| {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = match marker {
+                None => tmp.path().join(".venv/lib/python3.13/site-packages"),
+                Some(marker) => {
+                    let prefix = tmp.path().join("env");
+                    std::fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+                    if marker == "pixi" {
+                        std::fs::write(prefix.join("conda-meta").join("pixi"), "{}").unwrap();
+                    }
+                    prefix.join("lib").join("python3.13").join("site-packages")
+                }
+            };
+            let site = Site::at(tmp, root);
+            // A wheel uv installed for pixi, or pip into a conda env.
+            site.put(&format!("{DIST_INFO}/INSTALLER"), b"uv-pixi\n");
+            site.put("demo/mod.py", ORIGINAL);
+            site.set_record(&format!("{}\n", row("demo/mod.py", ORIGINAL)));
+            site
+        };
+        let cases = [
+            (None, None),
+            (
+                Some("pixi"),
+                Some(
+                    "PyPI: pixi installed these packages. `pixi reinstall`, or an environment \
+                     pixi rebuilds, will revert these patches; run `socket-patch apply` after it.",
+                ),
+            ),
+            (
+                Some("conda"),
+                Some(
+                    "PyPI: these packages are in a conda environment. Reinstalling one (`conda \
+                     install --force-reinstall`, or `pip install --force-reinstall` for a \
+                     package pip installed there), or recreating the environment, will revert \
+                     these patches.",
+                ),
+            ),
+        ];
+        for (marker, note) in cases {
+            let site = in_prefix(marker);
+            let payload = site.apply(&[("demo/mod.py", PATCHED)]).await.unwrap();
+            assert_eq!(
+                rewritten(&payload),
+                [(RECORD_REL, SidecarFileAction::Rewritten)],
+                "{marker:?}"
+            );
+            assert_eq!(
+                payload.advisory.as_ref().map(|a| a.message.as_str()),
+                note,
+                "{marker:?}"
+            );
+            if let Some(advisory) = &payload.advisory {
+                assert_eq!(advisory.code, SidecarAdvisoryCode::PypiReinstallReverts);
+                assert_eq!(advisory.severity, SidecarSeverity::Info);
+            }
+
+            // A row left as it was is the warning, which says the same
+            // about reinstalls: one advisory, not two.
+            let site = in_prefix(marker);
+            site.set_record(&format!("{}\n", row("demo/mod.py", b"other bytes\n")));
+            let payload = site.apply(&[("demo/mod.py", PATCHED)]).await.unwrap();
+            assert_eq!(
+                payload.advisory.as_ref().map(|a| a.code),
+                Some(SidecarAdvisoryCode::PypiRecordStale),
+                "{marker:?}"
+            );
         }
     }
 

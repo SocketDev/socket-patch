@@ -105,6 +105,9 @@ pub struct SidecarAdvisory {
 ///   left describing other bytes (no `RECORD`, a row that was not about
 ///   the pre-patch file, a copy conda built, a failed write): tools that
 ///   verify an install against it report those files as modified.
+/// * `PypiReinstallReverts` — a patched copy in a conda or pixi prefix
+///   whose `RECORD` is in line: a reinstall by pixi, conda or pip restores
+///   the upstream files, and with them the unpatched code.
 /// * `GemBundleInstallReverts` — `bundle install --redownload`
 ///   will overwrite patched gem files with the cached `.gem`.
 /// * `GoModVerifyFails` — `go mod verify` will report a hash
@@ -129,6 +132,7 @@ pub struct SidecarAdvisory {
 #[serde(rename_all = "snake_case")]
 pub enum SidecarAdvisoryCode {
     PypiRecordStale,
+    PypiReinstallReverts,
     GemBundleInstallReverts,
     GoModVerifyFails,
     NugetSignedPackageTampered,
@@ -216,6 +220,10 @@ mod tests {
     fn advisory_code_tags_are_snake_case() {
         let cases = [
             (SidecarAdvisoryCode::PypiRecordStale, "pypi_record_stale"),
+            (
+                SidecarAdvisoryCode::PypiReinstallReverts,
+                "pypi_reinstall_reverts",
+            ),
             (
                 SidecarAdvisoryCode::GemBundleInstallReverts,
                 "gem_bundle_install_reverts",
