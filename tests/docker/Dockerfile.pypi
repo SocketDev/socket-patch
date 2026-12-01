@@ -14,13 +14,26 @@
 # are unaffected.
 FROM socket-patch-test-base:latest
 
+# PDM is pinned to 2.29.7, the last release that writes lock format 4.5.1.
+# PDM 2.29.8 writes 4.6.0, which the rewriter refuses (#2398): lift the pin
+# when that format is supported. PDM gets its own venv and its `locked`
+# extra, so its dependencies are the set that release shipped with and not
+# whatever is newest on the day the image is built.
+#
+# uv, poetry, hatch and pipenv are not pinned: the nightly rebuild installs
+# their newest release, which is how a release that breaks a suite shows up.
+# PDM_CHECK_UPDATE keeps PDM from printing an upgrade notice on every command.
+ENV PDM_CHECK_UPDATE=false
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       python3 \
       python3-pip \
       python3-venv \
  && rm -rf /var/lib/apt/lists/* \
- && pip3 install --break-system-packages --no-cache-dir uv poetry pdm hatch pipenv \
+ && pip3 install --break-system-packages --no-cache-dir uv poetry hatch pipenv \
+ && python3 -m venv /opt/pdm \
+ && /opt/pdm/bin/pip install --no-cache-dir 'pdm[locked]==2.29.7' \
+ && ln -s /opt/pdm/bin/pdm /usr/local/bin/pdm \
  && python3 --version \
  && pip3 --version \
  && uv --version \

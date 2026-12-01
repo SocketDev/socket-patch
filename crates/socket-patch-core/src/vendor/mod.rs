@@ -141,7 +141,8 @@ pub use state::{
 };
 pub use verify::{
     artifact_is_file_shaped, check_vendored_artifact, compute_dir_inventory,
-    compute_package_dir_inventory, describe_artifact_failure, file_sha256_hex, ArtifactHealth,
+    compute_package_dir_inventory, describe_artifact_failure, file_sha256_hex,
+    vendored_jar_versioned_copies, ArtifactHealth, VendoredJarCopies,
 };
 // The hosted→vendored takeover refuses a berry project the backend would
 // refuse BEFORE it reverts the hosted redirect.

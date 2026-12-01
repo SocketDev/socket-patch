@@ -2498,6 +2498,35 @@ mod tests {
         let u = &out.unattested[0];
         assert_eq!(u.kind, UnattestedKind::MavenReactorRoot);
         assert!(u.detail.contains("b/pom.xml"), "{}", u.detail);
+
+        // Neither is one that requires the base version as a hard range
+        // by a pin of its own or of its parent (#2378): Maven reads the
+        // declared version first.
+        for pinned in ["pom.xml", "b/pom.xml"] {
+            let requiring = format!(
+                "<dependencies>\n{}</dependencies>\n",
+                dep("org.slf4j", "slf4j-api", Some("[1.7.36]"))
+            );
+            let (root, b) = match pinned {
+                "pom.xml" => (reactor_root(&pin), reactor_module("b", &requiring)),
+                _ => (
+                    reactor_root(""),
+                    reactor_module("b", &format!("{requiring}{pin}")),
+                ),
+            };
+            p.write("pom.xml", root);
+            p.write("a/pom.xml", reactor_module("a", ""));
+            p.write("b/pom.xml", b);
+            let out = run(&p).await;
+            assert_eq!(out.unattested.len(), 1, "{pinned}: {:?}", out.unattested);
+            let u = &out.unattested[0];
+            assert_eq!(u.kind, UnattestedKind::MavenReactorRoot, "{pinned}");
+            assert!(
+                u.detail.contains("b/pom.xml:") && u.detail.contains("may still build"),
+                "{pinned}: {}",
+                u.detail
+            );
+        }
     }
 
     /// A `${property}` version wired through the property is a pin of the

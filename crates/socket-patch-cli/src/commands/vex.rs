@@ -1150,6 +1150,29 @@ async fn generate_vex(
         outcome
     };
 
+    // A vendored jar that could not be checked for unpatched versioned
+    // copies at all (`Plan::unchecked_jars`) is not attested: a jar that is
+    // not checked is not taken for patched. Verification refuses a jar it
+    // cannot open, and its own reason is the one reported. What still
+    // comes out applied is omitted here: every such purl of a run that
+    // does not verify, and one whose check died over a jar that verifies.
+    for (purl, what) in &plan.unchecked_jars {
+        const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
+        let Some(at) = outcome.applied.iter().position(|applied| applied == purl) else {
+            continue;
+        };
+        outcome.applied.remove(at);
+        outcome.vendored.retain(|vendored| vendored != purl);
+        outcome
+            .vendored_out_of_sync
+            .retain(|drifted| drifted != purl);
+        outcome.failed.push(FailedPatch {
+            purl: purl.clone(),
+            reason: CODE.to_string(),
+        });
+        note_warning(warnings, common, CODE, format!("{purl}: {what}."));
+    }
+
     // In-run `scan --mode hosted --vex`: the bytes of deps THAT RUN confirmed
     // redirected live on the patch server until the next install, so their
     // verification against the local tree would spuriously fail
@@ -1441,6 +1464,26 @@ async fn generate_vex(
     // channel so they surface as per-purl `skipped` events like any
     // verification failure.
     outcome.failed.extend(plan.gated.iter().cloned());
+
+    // A multi-release jar that holds a patched class again per Java
+    // release, without the patch (#2199): the skip carries the code, this
+    // says which jar and which copy. Only for a purl still omitted for it.
+    // (A vendored jar's is a note of the plan.)
+    //
+    // A hosted pin is judged only where this run read its jar, which is
+    // the gap every installed evidence of a hosted pin has: a pin whose
+    // suffixed jar no local cache holds is attested from the pin (the
+    // lockfile basis above), and so is a pin this very run wrote or
+    // confirmed (`assume_applied`), whatever a cache holds. Neither reads
+    // the jar, so neither sees such a copy; nothing downloads it to look.
+    // The contract and `docs/ecosystems.md` say so.
+    for (purl, what) in std::mem::take(&mut outcome.multi_release_copies) {
+        const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
+        let omitted = |f: &FailedPatch| f.purl == purl && f.reason == CODE;
+        if outcome.failed.iter().any(omitted) {
+            note_warning(warnings, common, CODE, format!("{purl}: {what}."));
+        }
+    }
 
     // Vendored disclosure: the committed artifact verified (the attestation
     // stands — the plan only takes the vendored basis for an artifact a
@@ -2901,6 +2944,11 @@ fn omission_phrase(reason: &str) -> &'static str {
             "another package bundles its own copy, which no Socket wiring reaches (the \
              warning above names it)"
         }
+        socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY => {
+            "its jar holds a patched class again for newer Java releases \
+             (META-INF/versions) without the patch, which those runtimes load, or could not \
+             be checked for such a copy (the warning above says which)"
+        }
         _ => "the patch could not be verified",
     }
 }
@@ -3646,6 +3694,7 @@ mod tests {
             GO_WORKSPACE_OVERRIDE,
             GO_VERSION_NOT_SELECTED,
             GO_INSTALLED_TOOL_STALE,
+            socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY,
         ] {
             assert_ne!(
                 omission_phrase(tag),
@@ -4084,6 +4133,7 @@ mod mirror_refusal_tests {
                     hosted,
                     gated: Vec::new(),
                     notes: Vec::new(),
+                    unchecked_jars: Default::default(),
                 };
                 let mut params = VexEmbedArgs {
                     vex: Some(tmp.path().join(format!("{refused}-{no_verify}.json"))),
@@ -4206,6 +4256,7 @@ mod mirror_refusal_tests {
                 hosted,
                 gated: Vec::new(),
                 notes: Vec::new(),
+                unchecked_jars: Default::default(),
             };
             let mut params = VexEmbedArgs {
                 vex: Some(tmp.path().join(format!("{index}.json"))),
@@ -4385,6 +4436,7 @@ mod unjudged_tests {
                 hosted,
                 gated: Vec::new(),
                 notes: Vec::new(),
+                unchecked_jars: Default::default(),
             };
             let mut params = VexEmbedArgs {
                 vex: Some(tmp.path().join(format!("{no_verify}.json"))),
@@ -4512,6 +4564,7 @@ mod bazel_tests {
             hosted: BTreeMap::from([(purls[2].to_string(), wiring)]),
             gated: Vec::new(),
             notes: Vec::new(),
+            unchecked_jars: Default::default(),
         };
         for (global, no_bazel) in [(false, false), (true, false), (false, true)] {
             let common = GlobalArgs {
