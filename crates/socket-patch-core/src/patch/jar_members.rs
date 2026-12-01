@@ -192,14 +192,45 @@ impl<R: Read + Seek> Jar<R> {
         self.names.as_ref().expect("built above")
     }
 
-    /// The raw name of every member with its place in the central directory
-    /// (of two entries with one name, the last one's), in no order. Read
-    /// from the directory alone: nothing is inflated.
-    pub(crate) fn member_names(&mut self) -> impl Iterator<Item = (&[u8], usize)> {
-        self.name_index()
-            .iter()
-            .filter(|(name, _)| name.last() != Some(&b'/'))
-            .map(|(name, index)| (name.as_slice(), *index))
+    /// Hand `each` the raw name of every member, with its place among the
+    /// names the central directory lists (two entries of one name count
+    /// once), in that order.
+    ///
+    /// The names come from the central directory alone. No local header is
+    /// read and nothing is inflated, so an entry whose own header does not
+    /// parse is listed like any other, and a jar of many thousand entries
+    /// costs no seek per entry. (The lookups by name above go through
+    /// [`Self::name_index`], which does read each entry's header once and
+    /// leaves out an entry it cannot read.)
+    ///
+    /// The zip reader keys its entries by the raw bytes of their names and
+    /// hands a name out decoded. Where the decoded name spells those bytes
+    /// (an ASCII name, or one flagged UTF-8: nearly every name of every
+    /// jar) the reader's lookup by it lands on the same entry, which shows
+    /// the bytes without reading anything. Only a name in another encoding
+    /// is taken from its entry, and such an entry that cannot be read is the
+    /// `Err`: a name that is not known is not passed over.
+    pub(crate) fn member_names(
+        &mut self,
+        mut each: impl FnMut(&[u8], usize),
+    ) -> Result<(), JarError> {
+        for index in 0..self.zip.len() {
+            let decoded = self.zip.name_for_index(index);
+            if let Some(name) = decoded.filter(|name| self.zip.index_for_name(name) == Some(index))
+            {
+                if !name.ends_with('/') {
+                    each(name.as_bytes(), index);
+                }
+                continue;
+            }
+            let entry = self.zip.by_index_raw(index).map_err(|e| {
+                JarError::Unreadable(format!("the name of entry {index} cannot be read ({e})"))
+            })?;
+            if entry.name_raw().last() != Some(&b'/') {
+                each(entry.name_raw(), index);
+            }
+        }
+        Ok(())
     }
 
     fn over_budget(&self) -> JarError {
@@ -937,6 +968,18 @@ pub(crate) mod testing {
         archive
     }
 
+    /// Overwrite the signature of the local header of `name` in `jar`: the
+    /// central directory still lists the entry, and nothing can read it.
+    pub(crate) fn break_local_header(jar: &mut [u8], name: &str) {
+        let at = zip::ZipArchive::new(std::io::Cursor::new(&*jar))
+            .unwrap()
+            .by_name(name)
+            .unwrap()
+            .header_start() as usize;
+        assert_eq!(&jar[at..at + 4], b"PK\x03\x04");
+        jar[at..at + 4].copy_from_slice(b"XXXX");
+    }
+
     /// [`jar_with_modes`] of plain files.
     pub(crate) fn jar(members: &[(&str, &[u8])]) -> Vec<u8> {
         let members: Vec<(&str, &[u8], Option<u32>)> =
@@ -1001,6 +1044,41 @@ mod tests {
         assert!(jar.member_digest(NAME, "SHA-1").unwrap().is_some());
         assert!(Digests::of_bytes(&bytes).unwrap().get(NAME).is_some());
         assert_eq!(jar.member_git_sha256("org/x/absent.class").unwrap(), None);
+    }
+
+    /// The member names are the central directory's, raw: an entry whose
+    /// own header does not parse is listed like any other (the lookup by
+    /// name, which reads that header, does not find it), a UTF-8 name
+    /// written without the UTF-8 flag comes back as its bytes, and a
+    /// directory entry is no member.
+    #[test]
+    fn member_names_are_the_central_directorys() {
+        const NAME: &str = "org/x/\u{dc}n\u{ef}.class";
+        let mut bytes = testing::without_utf8_flag(jar(&[
+            ("a/B.class", b"b"),
+            ("dir/", b""),
+            (NAME, b"code"),
+            ("META-INF/versions/9/a/B.class", b"nine"),
+        ]));
+        testing::break_local_header(&mut bytes, "META-INF/versions/9/a/B.class");
+        let mut jar = Jar::of_bytes(&bytes).unwrap();
+        let mut names = Vec::new();
+        jar.member_names(|name, index| names.push((name.to_vec(), index)))
+            .unwrap();
+        assert_eq!(
+            names,
+            [
+                (b"a/B.class".to_vec(), 0),
+                (NAME.as_bytes().to_vec(), 2),
+                (b"META-INF/versions/9/a/B.class".to_vec(), 3),
+            ]
+        );
+        assert_eq!(
+            jar.member_git_sha256("META-INF/versions/9/a/B.class")
+                .unwrap(),
+            None
+        );
+        assert!(jar.member_git_sha256("a/B.class").unwrap().is_some());
     }
 
     /// A member's git hash is the buffered hash of its bytes, stored,

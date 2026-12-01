@@ -57,10 +57,17 @@
 //!
 //! # Cost
 //!
-//! The names come from the central directory. The manifest is inflated only
-//! when the jar holds a versioned entry that could be such a copy, and then
-//! only those entries are hashed, within the limits of
-//! [`super::jar_members`].
+//! The names come from the central directory alone: no entry is read to
+//! list them. The manifest is inflated only when the jar holds a versioned
+//! entry that could be such a copy, and then only those entries are hashed,
+//! within the limits of [`super::jar_members`]. (Reading a member by name
+//! makes the reader look at each entry's own header once; a jar with no
+//! such copy never gets there.)
+//!
+//! An entry the directory lists and nothing can read (its own header does
+//! not parse) is not passed over: when it is a versioned copy of a patched
+//! member, or the manifest of a jar that holds one, the copy is reported
+//! as one that could not be checked.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
@@ -213,10 +220,10 @@ pub(crate) fn check_jar<R: Read + Seek>(
     }
     let mut candidates: Vec<Candidate<'_>> = Vec::new();
     let mut manifest: Option<(usize, String)> = None;
-    for (raw, index) in jar.member_names() {
+    let names = jar.member_names(|raw, index| {
         // A record names its members in UTF-8, and so does the manifest.
         let Ok(entry) = std::str::from_utf8(raw) else {
-            continue;
+            return;
         };
         if entry.eq_ignore_ascii_case(MANIFEST)
             && manifest.as_ref().is_none_or(|(at, _)| index > *at)
@@ -224,10 +231,10 @@ pub(crate) fn check_jar<R: Read + Seek>(
             manifest = Some((index, entry.to_string()));
         }
         let Some((release, name)) = versioned(entry) else {
-            continue;
+            return;
         };
         if listed.contains(entry) {
-            continue;
+            return;
         }
         let overrides: Vec<&Patched<'_>> = patched
             .get(name)
@@ -242,18 +249,24 @@ pub(crate) fn check_jar<R: Read + Seek>(
                 overrides,
             });
         }
+    });
+    // A name that could not be read may be such a copy's.
+    if let Err(e) = names {
+        return unopened(e);
     }
     if candidates.is_empty() {
         return None;
     }
 
-    // Whether a runtime reads versioned entries of this jar at all.
+    // Whether a runtime reads versioned entries of this jar at all. The
+    // directory lists the manifest: one that cannot be read is not taken
+    // for one that says nothing.
     let multi_release = match &manifest {
         None => Ok(false),
         Some((_, name)) => match jar.member_bytes(name) {
             Ok(Some(bytes)) => jar_manifest::is_multi_release(&bytes)
                 .map_err(|why| format!("its manifest cannot be read: {why}")),
-            Ok(None) => Ok(false),
+            Ok(None) => Err("its manifest cannot be read: its entry does not parse".to_string()),
             Err(e) => Err(format!("its manifest cannot be read: {e}")),
         },
     };
@@ -277,7 +290,13 @@ pub(crate) fn check_jar<R: Read + Seek>(
             {
                 continue
             }
-            Ok(_) => {}
+            Ok(Some(_)) => {}
+            // The directory lists it and the reader cannot find it: its
+            // own header does not parse.
+            Ok(None) => {
+                let path = &candidate.path;
+                unchecked.get_or_insert(format!("{path} cannot be read: its entry does not parse"));
+            }
             Err(e) => {
                 unchecked.get_or_insert(format!("{} cannot be read: {e}", candidate.path));
             }
@@ -662,6 +681,40 @@ mod tests {
             found(&patched(odd_section, &[(V9, OLD)]), &record()).len(),
             1
         );
+    }
+
+    /// The central directory lists a versioned copy whose own header does
+    /// not parse, so nothing can say what it holds: it is reported as a
+    /// copy that could not be checked, never passed over. The same for a
+    /// manifest that is listed and cannot be read.
+    #[test]
+    fn an_entry_the_directory_lists_and_nothing_can_read_is_not_clean() {
+        use crate::patch::jar_members::testing::break_local_header;
+        let mut bytes = patched(MULTI_RELEASE, &[(V9, OLD)]);
+        break_local_header(&mut bytes, V9);
+        let finding = check_bytes(&bytes, &record()).expect("a finding");
+        assert_eq!(
+            finding.copies,
+            [VersionedCopies {
+                member: CLASS.to_string(),
+                paths: vec![V9.to_string()],
+            }]
+        );
+        let why = finding.unchecked.expect("not judged");
+        assert!(why.starts_with(&format!("{V9} cannot be read")), "{why}");
+
+        let mut bytes = patched(MULTI_RELEASE, &[(V9, OLD)]);
+        break_local_header(&mut bytes, MANIFEST);
+        let finding = check_bytes(&bytes, &record()).expect("a finding");
+        assert_eq!(finding.copies.len(), 1);
+        let why = finding.unchecked.expect("not judged");
+        assert!(why.starts_with("its manifest cannot be read"), "{why}");
+
+        // An unreadable entry that is no copy of a patched member, in a jar
+        // with no such copy, is none of this check's business.
+        let mut bytes = patched(MULTI_RELEASE, &[("a/C.class", b"c")]);
+        break_local_header(&mut bytes, "a/C.class");
+        assert_eq!(check_bytes(&bytes, &record()), None);
     }
 
     /// Bytes that are no jar are not taken for a clean one.
