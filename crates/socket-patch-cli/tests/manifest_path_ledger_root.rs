@@ -540,3 +540,151 @@ fn embedded_vex_allows_the_cwd_projects_own_manifest() {
         }
     }
 }
+
+/// What socket-patch itself can leave in the three stores: an unreferenced
+/// blob and the pre-v5 `<uuid>.tar.gz` archives.
+const LEFTOVERS: &[&str] = &[
+    "blobs/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "diffs/33333333-3333-4333-8333-333333333333.tar.gz",
+    "packages/33333333-3333-4333-8333-333333333333.tar.gz",
+];
+
+/// What a project keeps in directories of the same names.
+const USER_FILES: &[&str] = &[
+    "blobs/logo.png",
+    "diffs/review.diff",
+    "packages/README.md",
+    "packages/tsconfig.base.json",
+    "packages/web/package.json",
+];
+
+/// #2301: a manifest outside `.socket/` makes its own directory the
+/// artifact directory: the project root for a bare file name, `state/` for
+/// the contract's `state/patches.json`. That directory is the user's, and
+/// so are the files they keep in its `blobs/`, `diffs/` and `packages/`
+/// (a monorepo's `packages/README.md`). The cleanup every one of these
+/// commands ends with takes socket-patch's own leftovers out and leaves
+/// the rest.
+#[tokio::test]
+async fn cleanup_beside_a_manifest_outside_dot_socket_keeps_the_users_files() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // `scan` asks the patch API what is available: nothing.
+    let api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v0/orgs/test-org/patches/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "packages": [],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(&api)
+        .await;
+    let uri = api.uri();
+    let online = [
+        "--api-url",
+        &uri,
+        "--api-token",
+        "fake-token",
+        "--org",
+        "test-org",
+    ];
+
+    // A record of a package that is not installed, for `remove` to drop.
+    let record = format!(
+        r#"{{"patches":{{"{PURL}":{{"uuid":"{UUID}","exportedAt":"2026-01-01T00:00:00Z",
+        "files":{{"package/index.js":{{"beforeHash":"{before}","afterHash":"{after}"}}}},
+        "vulnerabilities":{{}},"description":"d","license":"MIT","tier":"free"}}}}}}"#,
+        before = "a".repeat(64),
+        after = "b".repeat(64),
+    );
+    let empty = r#"{"patches":{}}"#;
+    let commands: [(&str, &str, Vec<&str>); 6] = [
+        ("repair", empty, vec!["repair", "--offline"]),
+        ("rollback", empty, vec!["rollback", "--offline"]),
+        (
+            "remove",
+            &record,
+            vec!["remove", PURL, "--yes", "--offline"],
+        ),
+        (
+            "scan --prune",
+            empty,
+            [&["scan", "--prune"][..], &online].concat(),
+        ),
+        (
+            "scan --mode agent --prune",
+            empty,
+            [&["scan", "--mode", "agent", "--prune"][..], &online].concat(),
+        ),
+        (
+            "scan --sync --prune",
+            empty,
+            [&["scan", "--sync", "--prune"][..], &online].concat(),
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (manifest, artifact_dir) in [("socket-patches.json", ""), ("state/patches.json", "state")] {
+        for (name, manifest_json, argv) in &commands {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path();
+            // One installed package: a scan that crawls nothing skips its GC.
+            let installed = root.join("node_modules/left-pad");
+            std::fs::create_dir_all(&installed).unwrap();
+            std::fs::write(
+                root.join("package.json"),
+                r#"{"name":"app","version":"0.0.0"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                installed.join("package.json"),
+                r#"{"name":"left-pad","version":"1.3.0"}"#,
+            )
+            .unwrap();
+            let stores = root.join(artifact_dir);
+            for file in LEFTOVERS.iter().chain(USER_FILES) {
+                let file = stores.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"contents").unwrap();
+            }
+            std::fs::write(root.join(manifest), manifest_json).unwrap();
+
+            let out = hermetic::binary_command()
+                .args(argv)
+                .args(["--manifest-path", manifest])
+                .current_dir(root)
+                .output()
+                .expect("run socket-patch");
+            let run = format!("{name} --manifest-path {manifest}");
+            if out.status.code() != Some(0) {
+                failures.push(format!(
+                    "{run}: exit {:?}\n{}{}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let deleted: Vec<&str> = USER_FILES
+                .iter()
+                .copied()
+                .filter(|file| {
+                    std::fs::read(stores.join(file)).ok().as_deref() != Some(&b"contents"[..])
+                })
+                .collect();
+            if !deleted.is_empty() {
+                failures.push(format!("{run}: deleted the user's {deleted:?}"));
+            }
+            // The cleanup did run: what socket-patch can have written is gone.
+            let kept: Vec<&str> = LEFTOVERS
+                .iter()
+                .copied()
+                .filter(|file| stores.join(file).exists())
+                .collect();
+            if !kept.is_empty() {
+                failures.push(format!("{run}: kept the unreferenced {kept:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
