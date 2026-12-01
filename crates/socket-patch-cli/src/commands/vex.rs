@@ -36,7 +36,7 @@ use crate::commands::vex_sources::{
     self, Plan, RunApiClient, Sources, GO_WORKSPACE_OVERRIDE, RECORD_MISMATCH, RECORD_UNAVAILABLE,
     REDIRECT_UNWIRED, VENDOR_UNWIRED, WIRING_CONFLICT,
 };
-use crate::ecosystem_dispatch::{find_manifest_package_copies_reusing, JvmScope};
+use crate::ecosystem_dispatch::{find_manifest_package_copies_judged, JvmScope};
 use crate::json_envelope::{Command, Envelope, EnvelopeError, PatchAction, PatchEvent, RunWarning};
 use crate::ui::plural;
 
@@ -997,8 +997,8 @@ async fn generate_vex(
         if quiet {
             verifying.set("Finding installed packages");
         }
-        let copies =
-            find_manifest_package_copies_reusing(&purls, common, quiet, params.npm_prior.as_ref())
+        let (copies, mut live_stores) =
+            find_manifest_package_copies_judged(&purls, common, quiet, params.npm_prior.as_ref())
                 .await;
         verifying.set("Verifying installed patches");
         // The record check: every copy of each purl; for Maven, every copy
@@ -1017,6 +1017,7 @@ async fn generate_vex(
             &plan.hosted,
             &copies,
             params.npm_prior.as_ref(),
+            &mut live_stores,
         )
         .await;
         let vendor = VendorContext {
