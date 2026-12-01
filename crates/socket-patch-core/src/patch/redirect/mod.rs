@@ -412,8 +412,8 @@ pub struct RewriteResult {
         serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
     )]
     pub gem_family_uuids: std::collections::BTreeSet<String>,
-    /// The [`Self::gem_family_uuids`] whose build the lock pins to them,
-    /// written by this run or already in place: one per locked build.
+    /// Gem patches confirmed by the manifest and lock together. For a
+    /// platform family, this contains the patch of each locked build.
     #[cfg_attr(
         test,
         serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
@@ -562,21 +562,6 @@ pub struct RewriteResult {
         serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
     )]
     pub confirmed_bazel_maven_uuids: std::collections::BTreeSet<String>,
-    /// Gem patch uuids whose pin is whole, written by this run or already
-    /// in place: the manifest gives the gem the patch registry as its one
-    /// source and the lock resolves it from there ([`gem_pair_agrees`]; a
-    /// `source … do` block of an earlier release on a lock that cannot
-    /// follow it counts too, and is reported by
-    /// `redirect_gem_frozen_install`). Hosted confirmation of a gem keys
-    /// off this set, never off substring presence: a lock keeps the patch
-    /// registry's `remote:` line after the manifest stops naming that
-    /// source, and bundler then installs the upstream gem (#2303).
-    /// Serialized (and printed) only when non-empty, like the Gradle sets.
-    #[cfg_attr(
-        test,
-        serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
-    )]
-    pub confirmed_gem_uuids: std::collections::BTreeSet<String>,
 }
 
 /// The derived `Debug` shape, with the Gradle sets shown only when
@@ -9882,12 +9867,14 @@ fn rewrite_gem(
                     result.warnings.push(RewriteWarning { code, detail });
                     // The pin that stays counts only where it is this
                     // patch's, at the address this run was granted.
-                    if stands(gemfile.as_deref(), lk) {
+                    if family.is_none() && stands(gemfile.as_deref(), lk) {
                         result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
                     }
                     continue;
                 }
-                result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
+                if family.is_none() {
+                    result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
+                }
                 if plan.gemfile_changed {
                     gemfile = Some(plan.gemfile);
                     gemfile_changed = true;
@@ -9941,7 +9928,7 @@ fn rewrite_gem(
             Err(warning) => {
                 // A plan that cannot be made changes nothing, so a pin that
                 // stands in the pair stays one.
-                if stands(gemfile.as_deref(), lk) {
+                if family.is_none() && stands(gemfile.as_deref(), lk) {
                     result.confirmed_gem_uuids.insert(dep.patch_uuid.clone());
                 }
                 result.warnings.push(warning);

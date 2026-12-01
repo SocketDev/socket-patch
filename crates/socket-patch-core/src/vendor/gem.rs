@@ -128,7 +128,7 @@ use crate::patch::redirect::gem_line_tail_blocks_edit;
 use crate::utils::fs::{atomic_write_bytes_preserving_mode, read_regular_to_string};
 use crate::utils::line_endings::{self, to_lf, LineEndings};
 use crate::utils::path_spelling::{canonical_path_text, PathNeedle};
-use crate::utils::purl::{build_gem_purl, parse_gem_purl, purl_qualifier};
+use crate::utils::purl::{build_gem_purl, parse_gem_purl};
 
 use super::common::{
     already_patched_result, cleanup_failed_stage, copy_matches_after_hashes, done, failed_result,
