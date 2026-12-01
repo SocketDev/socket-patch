@@ -3342,7 +3342,8 @@ impl OtherProjectCopy {
 }
 
 /// The gems of `unresolved` (the manifest keys with no copy to patch and
-/// no lock entry) that are another project's: `rollback`'s resolver finds
+/// none in the lock inventory) that are another project's: the lock does
+/// not name them as platform builds either, and `rollback`'s resolver finds
 /// a copy of them where this run's (`all_packages`, the copies `apply`
 /// writes) found none, so each sits in a `gem env` home Bundler does not
 /// load the project's gems from. The detail holds for a copy an earlier
@@ -3355,7 +3356,7 @@ async fn other_project_gem_copies(
     if common.is_global() {
         return Vec::new();
     }
-    let candidates: Vec<String> = unresolved
+    let mut candidates: Vec<String> = unresolved
         .iter()
         .filter(|purl| {
             Ecosystem::from_purl(purl) == Some(Ecosystem::Gem)
@@ -3363,6 +3364,20 @@ async fn other_project_gem_copies(
         })
         .cloned()
         .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // The lock names a gem it holds only as precompiled platform builds,
+    // though the lock inventory behind `unresolved` leaves it out: that
+    // gem is the project's, and stays not installed.
+    let ctx = crate::commands::context::ProjectContext::new(common);
+    let platform_only: HashSet<PurlKey> = ctx
+        .gem_platform_only_purls()
+        .await
+        .iter()
+        .map(|purl| PurlKey::new(purl))
+        .collect();
+    candidates.retain(|purl| !platform_only.contains(&PurlKey::new(purl)));
     if candidates.is_empty() {
         return Vec::new();
     }

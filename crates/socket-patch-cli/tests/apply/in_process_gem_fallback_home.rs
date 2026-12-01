@@ -405,6 +405,41 @@ fn gem_with_no_copy_anywhere_and_no_lock_entry_still_fails() {
     );
 }
 
+/// A gem the lock holds only as a precompiled platform build is the
+/// project's, though the lock inventory leaves it out. With the path
+/// still empty and a copy of the version in the `gem env` home, it is not
+/// another project's gem: it stays the not-installed failure it was, and
+/// nothing tells the user to roll back a patch the project needs.
+#[test]
+fn gem_the_lock_holds_as_a_platform_build_is_not_another_projects() {
+    let fx = build_fixture(
+        Store::ExplicitEmpty,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    std::fs::write(
+        fx.project.path().join("Gemfile.lock"),
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.1.0-x86_64-linux)\n\n\
+         PLATFORMS\n  x86_64-linux\n\nDEPENDENCIES\n  rack\n\nBUNDLED WITH\n   2.5.22\n",
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert!(
+        find_skip_event(&env).is_none(),
+        "the gem is the project's.\nenvelope: {env}"
+    );
+    assert!(
+        find_event(&env, "skipped", NOT_INSTALLED).is_some(),
+        "envelope: {env}"
+    );
+    assert_eq!(code, 1, "envelope: {env}\nstderr:\n{stderr}");
+    assert!(!stdout.contains("rollback"), "envelope: {env}");
+    assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
+}
+
 /// The other project's copy beside a gem of this project that is patched:
 /// the run still succeeds, the copy has its skip, and nothing is reported
 /// as having no installed package.

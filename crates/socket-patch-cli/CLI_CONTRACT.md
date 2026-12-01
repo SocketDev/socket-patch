@@ -1576,7 +1576,9 @@ the model is **not uniform** today:
 
   - **in the project's lock**: not installed yet (a fresh clone before `bundle install`). It is
     `package_not_installed` with the lockfile-only detail, a calm skip, exit 0;
-  - **not in the lock, with a copy in a `gem env` home**: another project's gem. Its record (one
+  - **not in the lock, with a copy in a `gem env` home**: another project's gem. (A gem the lock
+    holds only as precompiled platform builds is in the lock: it stays `package_not_installed`,
+    with the result a package that is not installed has.) Its record (one
     an earlier release wrote when it patched that copy, or one a `get` of the exact purl wrote) is
     a `skipped` event with `errorCode: gem_fallback_home_skipped`, whose detail names the copy,
     says why it was left, and gives the command that drops the record
