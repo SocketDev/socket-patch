@@ -6352,7 +6352,9 @@ async fn vendored_scan_skips_a_grouped_gem_that_holds_the_patch_in_agent_mode() 
 /// and the run still fails: an upstream install with no pin and no
 /// record; a hosted pin whose installed copy is still the upstream gem; a
 /// hosted pin with an unpatched copy in the tree of another Ruby; a
-/// hosted pin of an earlier patch than the one the scan selects.
+/// hosted pin of an earlier patch than the one the scan selects; a hosted
+/// pin on a checkout with no gem installed (refused without fetching the
+/// patch view).
 #[tokio::test(flavor = "multi_thread")]
 async fn vendored_scan_still_refuses_a_grouped_gem_that_is_not_patched() {
     for case in [
@@ -6360,6 +6362,7 @@ async fn vendored_scan_still_refuses_a_grouped_gem_that_is_not_patched() {
         "hosted pin over an upstream install",
         "hosted pin, one of two copies unpatched",
         "hosted pin of an earlier patch",
+        "hosted pin, gem not installed",
     ] {
         let server = MockServer::start().await;
         let tmp = tempfile::tempdir().unwrap();
@@ -6391,9 +6394,11 @@ async fn vendored_scan_still_refuses_a_grouped_gem_that_is_not_patched() {
                 server.reset().await;
                 mount_newer_patch(&server).await;
             }
+            "hosted pin, gem not installed" => std::fs::remove_dir_all(&home).unwrap(),
             _ => {}
         }
         let pair_before = read_pair(&proj);
+        let views_before = view_requests(&server).await;
 
         let (code, stdout, stderr) = unwind_run(
             &proj,
@@ -6414,7 +6419,12 @@ async fn vendored_scan_still_refuses_a_grouped_gem_that_is_not_patched() {
         );
         assert_ne!(code, 0, "{case}: {env}");
         assert_eq!(read_pair(&proj), pair_before, "{case}");
-        assert_eq!(installed_lib(&gem_dir), left, "{case}");
+        if case == "hosted pin, gem not installed" {
+            // Nothing to judge by the patch view: refused before any fetch.
+            assert_eq!(view_requests(&server).await, views_before, "{case}");
+        } else {
+            assert_eq!(installed_lib(&gem_dir), left, "{case}");
+        }
         assert!(
             !proj.join(".socket").join("vendor").exists(),
             "{case}: nothing is vendored"
