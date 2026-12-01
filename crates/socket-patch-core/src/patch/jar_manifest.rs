@@ -192,6 +192,51 @@ fn terminated(manifest: &[u8]) -> &[u8] {
     }
 }
 
+/// Whether `manifest` makes its jar a multi-release jar, decided as the JDK
+/// decides it (`java.util.jar.JarFile.checkForSpecialAttributes`, read in
+/// OpenJDK 11, 17, 21 and the current sources, and run on OpenJDK 11, 17,
+/// 21 and 26):
+///
+/// * the bytes `Multi-Release: true` must stand somewhere in the file, in
+///   any letter case, on one line (the JDK searches for them before it
+///   parses anything, so a value wrapped onto a continuation line never
+///   counts);
+/// * and the main section must hold a `Multi-Release` attribute, its name
+///   in any case, whose value is `true` in any case
+///   (`Boolean.parseBoolean`) and nothing more: `true ` with a trailing
+///   space is not. Of two such attributes the last one counts. One in a
+///   per-entry section does not.
+///
+/// A last line with no terminator is one the JDK never reads. Only the
+/// main section is parsed, so nothing a per-entry section holds can make
+/// this fail. `Err` says why the main section could not be read as
+/// `Name: value` lines.
+pub(crate) fn is_multi_release(manifest: &[u8]) -> Result<bool, String> {
+    const ANNOUNCED: &[u8] = b"multi-release: true";
+    if !manifest
+        .windows(ANNOUNCED.len())
+        .any(|window| window.eq_ignore_ascii_case(ANNOUNCED))
+    {
+        return Ok(false);
+    }
+    // The main section: every line before the first blank one.
+    let manifest = terminated(manifest);
+    let mut end = 0;
+    while end < manifest.len() {
+        let (line, next) = line_end(manifest, end);
+        if line == end {
+            break;
+        }
+        end = next;
+    }
+    let main = attributes(&manifest[..end])?;
+    Ok(main
+        .iter()
+        .rev()
+        .find(|attribute| attribute.name.eq_ignore_ascii_case(b"Multi-Release"))
+        .is_some_and(|attribute| attribute.value.eq_ignore_ascii_case(b"true")))
+}
+
 /// The digest attributes of `is` that must be the member's own, when `is`
 /// is `was` as signing again leaves a section: every line of `was` kept in
 /// order, digest attributes added, and, for a member the record `changes`,

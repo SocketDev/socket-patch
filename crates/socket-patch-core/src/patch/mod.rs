@@ -10,6 +10,7 @@ pub(crate) mod gem_source;
 pub(crate) mod jar_manifest;
 pub(crate) mod jar_members;
 pub mod jvm_jar;
+pub mod multi_release;
 pub(crate) mod npm_bin;
 pub mod package;
 pub(crate) mod path_safety;

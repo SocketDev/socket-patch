@@ -1304,6 +1304,151 @@ fn member_record_apply_repair_rollback_is_byte_exact() {
     );
 }
 
+// ── multi-release jars ──────────────────────────────────────────────────
+
+const CLASS: &str = "com/example/Victim.class";
+const CLASS_FOR_9: &str = "META-INF/versions/9/com/example/Victim.class";
+const OLD_CLASS: &[u8] = b"class Victim, vulnerable\n";
+const NEW_CLASS: &[u8] = b"class Victim, fixed\n";
+const OLD_FOR_9: &[u8] = b"class Victim for Java 9, vulnerable\n";
+const NEW_FOR_9: &[u8] = b"class Victim for Java 9, fixed\n";
+const MULTI_RELEASE: &[u8] = b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n";
+
+/// A jar that holds [`CLASS`] and a copy of it for Java 9 under
+/// `META-INF/versions/9/`, with `manifest` as its manifest.
+fn versioned_jar(manifest: &[u8], class: &[u8], for_9: &[u8]) -> Vec<u8> {
+    jar(&[
+        ("META-INF/MANIFEST.MF", manifest),
+        (CLASS, class),
+        (CLASS_FOR_9, for_9),
+    ])
+}
+
+/// A patch that changes a class of a multi-release jar and not the copy of
+/// that class under `META-INF/versions/9/`. The swap goes through and
+/// stays (the base class is patched in `~/.m2` and in the Gradle cache),
+/// and the run fails with `multi_release_unpatched_copy`, naming the jar,
+/// the class and the copy: a Java 9 or later runtime still loads the old
+/// code. A second run, which finds the jars already patched, says the
+/// same, and so does `apply --check`. `vex` does not attest the package and
+/// does not list the jar as one `apply` could patch. A dry run reports it
+/// too. Rollback restores every copy byte for byte.
+#[test]
+fn multi_release_unpatched_copy_fails_apply_and_vex_withholds() {
+    const SAID: &str = "victim-1.0.jar carries an unpatched copy of com/example/Victim.class at \
+                        META-INF/versions/9/com/example/Victim.class";
+    let pristine = versioned_jar(MULTI_RELEASE, OLD_CLASS, OLD_FOR_9);
+    let served = versioned_jar(MULTI_RELEASE, NEW_CLASS, OLD_FOR_9);
+    let f = fx("    mavenLocal()\n    mavenCentral()\n");
+    let m2 = f.m2(&[(JAR, &pristine), (POM, PRISTINE_POM)]);
+    let version = f.gradle(&[(JAR, &pristine), (POM, PRISTINE_POM)]);
+    f.manifest(&[(PURL, &[(CLASS, OLD_CLASS, NEW_CLASS)])]);
+    let before = f.snapshot();
+    let (_rt, server) = service(&served);
+
+    // A dry run says the patch would not take effect, and writes nothing.
+    f.run(&["apply", "--dry-run", "--vendor-url", &server.uri()])
+        .failed()
+        .has("multi_release_unpatched_copy");
+    assert_eq!(std::fs::read(m2.join(JAR)).unwrap(), pristine);
+    assert_eq!(hash_copies(&version, JAR)[0].1, pristine);
+
+    for run in ["first", "already patched"] {
+        let out = f.run(&["apply", "--vendor-url", &server.uri()]);
+        out.failed().has("multi_release_unpatched_copy");
+        let text = out.json.to_string();
+        assert!(text.contains(SAID), "{run}: {text}");
+        let failed: Vec<&serde_json::Value> = out.json["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["action"] == "failed")
+            .collect();
+        // One per copy, `~/.m2` and the Gradle hash directory, each under
+        // the code and none as a plain `apply_failed`.
+        assert_eq!(failed.len(), 2, "{run}: {text}");
+        for event in failed {
+            assert_eq!(
+                event["errorCode"], "multi_release_unpatched_copy",
+                "{run}: {event}"
+            );
+        }
+        assert_eq!(out.json["summary"]["applied"], 0, "{run}: {text}");
+        // The patched class stays where the swap put it.
+        assert_eq!(std::fs::read(m2.join(JAR)).unwrap(), served, "{run}");
+        assert_eq!(hash_copies(&version, JAR)[0].1, served, "{run}");
+    }
+
+    let check = f.run(&["apply", "--check", "--offline"]);
+    check.failed();
+    assert_eq!(
+        check.json["events"][0]["errorCode"], "multi_release_unpatched_copy",
+        "{}",
+        check.json
+    );
+    assert!(check.json.to_string().contains(SAID), "{}", check.json);
+
+    let (out, statements) = f.vex(&[]);
+    assert_eq!(statements, 0, "{}", out.json);
+    out.has("multi_release_unpatched_copy");
+    assert!(out.json.to_string().contains(SAID), "{}", out.json);
+    assert!(
+        !out.warning_codes()
+            .iter()
+            .any(|c| c == "vex_gradle_unpatched_copy"),
+        "{}",
+        out.json
+    );
+
+    f.run(&["rollback", "--offline"]).ok();
+    let after: BTreeMap<String, String> = f
+        .snapshot()
+        .into_iter()
+        .filter(|(k, _)| !k.contains(".socket/jvm-originals"))
+        .collect();
+    assert_eq!(
+        after, before,
+        "rollback must restore every copy byte for byte"
+    );
+}
+
+/// The same patch applies cleanly, and is attested, when the patch changes
+/// the copy for Java 9 as well, and when the jar's manifest does not make
+/// it a multi-release jar (no runtime reads `META-INF/versions/` then).
+#[test]
+fn multi_release_copy_that_is_patched_or_inert_applies_and_attests() {
+    const PLAIN: &[u8] = b"Manifest-Version: 1.0\r\n\r\n";
+    let both: &[(&str, &[u8], &[u8])] = &[
+        (CLASS, OLD_CLASS, NEW_CLASS),
+        (CLASS_FOR_9, OLD_FOR_9, NEW_FOR_9),
+    ];
+    let base_only: &[(&str, &[u8], &[u8])] = &[(CLASS, OLD_CLASS, NEW_CLASS)];
+    for (what, manifest, record, for_9) in [
+        ("the patch lists the copy", MULTI_RELEASE, both, NEW_FOR_9),
+        ("not a multi-release jar", PLAIN, base_only, OLD_FOR_9),
+    ] {
+        let f = fx(CENTRAL);
+        let version = f.gradle(&[(JAR, &versioned_jar(manifest, OLD_CLASS, OLD_FOR_9))]);
+        f.manifest(&[(PURL, record)]);
+        let served = versioned_jar(manifest, NEW_CLASS, for_9);
+        let (_rt, server) = service(&served);
+        let out = f.run(&["apply", "--vendor-url", &server.uri()]);
+        out.ok();
+        assert!(
+            !out.json
+                .to_string()
+                .contains("multi_release_unpatched_copy"),
+            "{what}: {}",
+            out.json
+        );
+        assert_eq!(hash_copies(&version, JAR)[0].1, served, "{what}");
+        f.run(&["apply", "--check", "--offline"]).ok();
+        let (out, statements) = f.vex(&[]);
+        out.ok();
+        assert!(statements > 0, "{what}: {}", out.json);
+    }
+}
+
 // ── global prefix ───────────────────────────────────────────────────────
 
 /// `--global-prefix` naming the Gradle user home (`.gradle`) or its
