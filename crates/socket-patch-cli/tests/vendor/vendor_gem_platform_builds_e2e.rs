@@ -1791,6 +1791,8 @@ async fn a_committed_copy_stays_as_it_is_when_a_rule_would_ignore_what_its_list_
     let (code, env, stderr) = run_json(root, VENDOR, &first.uri());
     assert_eq!(code, 0, "{env:#}\n{stderr}");
     git(root, &["add", "-f", "."]);
+    // No maintenance after the commit: git runs it detached, and its lock
+    // file under `.git` would come and go while the tree is snapshotted.
     git(
         root,
         &[
@@ -1800,6 +1802,10 @@ async fn a_committed_copy_stays_as_it_is_when_a_rule_would_ignore_what_its_list_
             "user.email=test@example.invalid",
             "-c",
             "commit.gpgsign=false",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
             "commit",
             "-q",
             "-m",
