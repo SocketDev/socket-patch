@@ -1226,6 +1226,40 @@ pub(crate) fn representative_file(
         .min_by(|(a, _), (b, _)| a.cmp(b))
 }
 
+/// Of the manifest's records for one PyPI release (`variants`), the one
+/// made from the wheel the copy at `pkg_path` was installed from, when it
+/// matches what is installed there (or under `--force`, which asks no
+/// file). That record alone is then applied to the copy: the sdist's
+/// record of the same release can match a wheel's install too, and cannot
+/// be applied to it (see core's `pypi_wheel`). `None`: the copy names no
+/// wheel, no record was made from the one it names, or that record is for
+/// other bytes; every matching record is applied, as for any other
+/// package.
+pub(crate) async fn own_wheel_variant<'v>(
+    pkg_path: &Path,
+    variants: &'v [String],
+    records: &HashMap<String, PatchRecord>,
+    force: bool,
+) -> Option<&'v String> {
+    if variants.len() < 2 {
+        return None;
+    }
+    let own = socket_patch_core::patch::pypi_wheel::own_wheel_record(
+        pkg_path,
+        variants.iter().map(String::as_str),
+    )
+    .await?;
+    let own = variants.iter().find(|variant| variant.as_str() == own)?;
+    if force {
+        return Some(own);
+    }
+    let status = match representative_file(&records.get(own)?.files) {
+        Some((name, info)) => Some(verify_file_patch(pkg_path, name, info).await.status),
+        None => None,
+    };
+    variant_matches_installed(status.as_ref()).then_some(own)
+}
+
 /// Translate the core engine's per-package [`ApplyResult`] into a single
 /// patch-level [`PatchEvent`] for the unified envelope.
 ///
@@ -3712,6 +3746,16 @@ async fn apply_patches_inner(
                 } else {
                     None
                 };
+                // A PyPI copy takes the record made from the wheel it was
+                // installed from in the same way: the sdist's record of
+                // the same release can match a wheel's install too, and
+                // cannot be applied to it.
+                let only_variant = match only_variant {
+                    Some(own) => Some(own),
+                    None => {
+                        own_wheel_variant(pkg_path, &variants, &manifest.patches, args.force).await
+                    }
+                };
 
                 // A copy conda built is never a platform wheel, and takes
                 // no record at all when it holds compiled code (see
@@ -3748,6 +3792,18 @@ async fn apply_patches_inner(
                         Some(p) => p,
                         None => continue,
                     };
+                    // A platform wheel's record that is not the copy's own
+                    // wheel's is the copy's only when every file it
+                    // replaces is, under any flag (see core's `pypi_wheel`).
+                    if socket_patch_core::patch::pypi_wheel::another_wheels_record(
+                        pkg_path,
+                        variant_purl,
+                        &patch.files,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
 
                     // Check the representative file's status (skip when
                     // --force). A mismatch *or* a missing file means this

@@ -406,7 +406,11 @@ async fn dir_holds_shared_library(dir: &Path) -> bool {
 
 /// The `.dist-info` or `.egg-info` directory of `name` at `version` in
 /// `site_packages`.
-async fn metadata_dir(site_packages: &Path, name: &str, version: &str) -> Option<PathBuf> {
+pub(crate) async fn metadata_dir(
+    site_packages: &Path,
+    name: &str,
+    version: &str,
+) -> Option<PathBuf> {
     let wanted = canonicalize_pypi_name(name);
     for entry in list_dir_entries(site_packages).await {
         let file_name = entry.file_name();

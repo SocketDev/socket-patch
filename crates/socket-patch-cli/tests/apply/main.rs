@@ -37,3 +37,4 @@ mod in_process_npm_multicopy;
 mod in_process_variant_apply_failure;
 mod lockfile_only_skip;
 mod pnpm_global_virtual_store;
+mod pypi_release_variants;

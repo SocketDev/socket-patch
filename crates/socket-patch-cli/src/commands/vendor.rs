@@ -50,7 +50,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::args::{apply_env_toggles, GlobalArgs};
-use crate::commands::apply::{representative_file, result_to_event, variant_matches_installed};
+use crate::commands::apply::{
+    own_wheel_variant, representative_file, result_to_event, variant_matches_installed,
+};
 use crate::commands::lock_cli::acquire_or_emit;
 use crate::commands::vendor_orphans::{
     orphan_label, orphan_removal_failed, orphan_removed_event, orphan_still_wired,
@@ -3425,6 +3427,15 @@ impl<'a> CandidateGates<'a> {
         let mut superseded = false;
         if probe_applicable && !self.force && !ledger_answers_probe {
             if let StagedSource::Installed(dir) = group.staged {
+                // A PyPI copy takes the record of the wheel it was
+                // installed from alone, as `apply` does: the sdist's
+                // record of the same release is not vendored beside it.
+                if own_wheel_variant(dir, &group.candidates, self.records, false)
+                    .await
+                    .is_some_and(|own| own != candidate)
+                {
+                    return CandidateVerdict::Skip;
+                }
                 if let Some((file, info)) = representative_file(&record.files) {
                     if !variant_matches_installed(Some(
                         &verify_file_patch(dir, file, info).await.status,
@@ -6716,6 +6727,87 @@ mod variant_probe_tests {
             "the admitted variant must not be misclassified as not installed: {:?}",
             env.events
         );
+    }
+
+    /// The patch service's records for a release like `urllib3` 2.2.2: the
+    /// wheel's, and the sdist's, whose sources live under `src/`, so every
+    /// file that record lists is one it adds. Such a record has no file to
+    /// probe, was admitted beside the wheel's, and then failed in the
+    /// backend ("prebuilt wheel ... does not carry the patched files at
+    /// their recorded paths"). The copy's `WHEEL` names the wheel it came
+    /// from, and that wheel's record alone is vendored (#2194). A copy
+    /// that names no wheel is probed as before.
+    #[tokio::test]
+    async fn a_wheels_install_vendors_its_wheels_record_and_not_the_sdists() {
+        const OWN: &str = "pkg:pypi/foo@1.0.0?artifact_id=py3-none-any-whl";
+        const SOURCE: &str = "pkg:pypi/foo@1.0.0?artifact_id=tar-gz";
+        for names_its_wheel in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let site = tmp.path().join("site-packages");
+            let metadata = site.join("foo-1.0.0.dist-info");
+            tokio::fs::create_dir_all(&metadata).await.unwrap();
+            tokio::fs::write(metadata.join("METADATA"), "Name: foo\nVersion: 1.0.0\n")
+                .await
+                .unwrap();
+            if names_its_wheel {
+                tokio::fs::write(
+                    metadata.join("WHEEL"),
+                    "Wheel-Version: 1.0\nTag: py3-none-any\n",
+                )
+                .await
+                .unwrap();
+            }
+            tokio::fs::create_dir_all(site.join("foo")).await.unwrap();
+            tokio::fs::write(site.join("foo").join("__init__.py"), b"print('hi')\n")
+                .await
+                .unwrap();
+            let before = compute_git_sha256_from_bytes(b"print('hi')\n");
+            let after = compute_git_sha256_from_bytes(b"patched\n");
+            let sdist_after = compute_git_sha256_from_bytes(b"patched, as the sdist builds it\n");
+
+            let common = dry_run_over(tmp.path(), &site);
+            let sources = PatchSources {
+                blobs_path: tmp.path(),
+                mem_blobs: None,
+            };
+            let mut sdist = record(&[("foo/__init__.py", "", &sdist_after)]);
+            sdist.uuid = UUID_SDIST.to_string();
+            let records = HashMap::from([
+                (
+                    OWN.to_string(),
+                    record(&[("foo/__init__.py", &before, &after)]),
+                ),
+                (SOURCE.to_string(), sdist),
+            ]);
+
+            let mut env = Envelope::new(Command::Vendor);
+            vendor_records(
+                &common,
+                &records,
+                &sources,
+                false,
+                false,
+                &mut env,
+                None,
+                load_state(&common.cwd).await,
+            )
+            .await;
+
+            let acted_on = |purl: &str| env.events.iter().any(|e| e.purl.as_deref() == Some(purl));
+            assert!(
+                acted_on(OWN),
+                "names its wheel: {names_its_wheel}: the wheel's record reaches the backend; \
+                 events: {:?}",
+                env.events
+            );
+            assert_eq!(
+                acted_on(SOURCE),
+                !names_its_wheel,
+                "names its wheel: {names_its_wheel}: the sdist's record is left out exactly \
+                 when the copy says which wheel it came from; events: {:?}",
+                env.events
+            );
+        }
     }
 
     const UUID_SDIST: &str = "3c8e1a5f-7b2d-4e9a-9c1f-5d7b3a9e1c2f";

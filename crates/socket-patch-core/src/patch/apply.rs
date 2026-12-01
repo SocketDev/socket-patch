@@ -447,10 +447,11 @@ pub async fn verify_file_patch(
 /// narrow download filter (scan/get) and the rollback dedupe share this
 /// helper so release selection stays consistent with apply.
 ///
-/// One more rule for gems, which every reader shares through this
-/// function: a platform gem's copy takes the record written for its own
-/// platform alone, when that record matches it
-/// ([`own_platform_alone`]).
+/// One more rule for gems and for PyPI, which every reader shares through
+/// this function: a copy takes the record written for its own artifact
+/// alone, when that record matches it ([`own_record_alone`]). For a gem
+/// that is its platform's record, for a PyPI copy the record of the wheel
+/// it was installed from.
 pub async fn select_installed_variants(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
@@ -461,33 +462,47 @@ pub async fn select_installed_variants(
             matched.push(idx);
         }
     }
-    own_platform_alone(pkg_path, variants, matched).await
+    own_record_alone(pkg_path, variants, matched).await
 }
 
-/// Of the variants `matched` to the gem copy at `pkg_path`, the one written
-/// for the copy's own platform alone, when there is one
+/// Of the variants `matched` to the copy at `pkg_path`, the one written
+/// for the copy's own artifact alone, when there is one. Any other
+/// selection is returned as it is.
+///
+/// For a gem copy that is the record of its own platform
 /// ([`own_platform_record`](crate::patch::gem_ext::own_platform_record)).
 /// The ruby-platform record of the same version can match a platform
 /// gem's copy too (its sources are what the copy's binary was built from;
 /// on a JRuby copy it may take no file at all), and it is not that copy's
 /// record: `apply` does not apply it there, so `apply --check`, `vex` and
-/// `rollback` do not judge it there either. Any other selection is
-/// returned as it is.
-async fn own_platform_alone(
+/// `rollback` do not judge it there either.
+///
+/// For a PyPI copy it is the record of the wheel the copy was installed
+/// from ([`own_wheel_record`](crate::patch::pypi_wheel::own_wheel_record)).
+/// The sdist's record of the same release can match a wheel's install too
+/// (the two hold the same modules, and a record that only adds files
+/// matches any copy), and it is not that copy's record either.
+async fn own_record_alone(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
     matched: Vec<usize>,
 ) -> Vec<usize> {
     use crate::crawlers::types::Ecosystem;
-    let gems = matched.len() > 1
-        && matched
-            .iter()
-            .all(|&idx| Ecosystem::from_purl(variants[idx].0) == Some(Ecosystem::Gem));
-    if !gems {
-        return matched;
-    }
+    let all_of = |ecosystem: Ecosystem| {
+        matched.len() > 1
+            && matched
+                .iter()
+                .all(|&idx| Ecosystem::from_purl(variants[idx].0) == Some(ecosystem))
+    };
     let keys = matched.iter().map(|&idx| variants[idx].0);
-    match crate::patch::gem_ext::own_platform_record(pkg_path, keys).await {
+    let own = if all_of(Ecosystem::Gem) {
+        crate::patch::gem_ext::own_platform_record(pkg_path, keys).await
+    } else if all_of(Ecosystem::Pypi) {
+        crate::patch::pypi_wheel::own_wheel_record(pkg_path, keys).await
+    } else {
+        return matched;
+    };
+    match own {
         Some(own) => matched
             .into_iter()
             .filter(|&idx| variants[idx].0 == own)
@@ -504,12 +519,14 @@ pub async fn select_installed_variants_any(
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
     use crate::crawlers::types::Ecosystem;
-    // Gem copies are selected one by one, so that each takes its own
-    // platform's record alone.
-    if variants
-        .iter()
-        .any(|(key, _)| Ecosystem::from_purl(key) == Some(Ecosystem::Gem))
-    {
+    // Gem and PyPI copies are selected one by one, so that each takes the
+    // record of its own artifact alone.
+    if variants.iter().any(|(key, _)| {
+        matches!(
+            Ecosystem::from_purl(key),
+            Some(Ecosystem::Gem | Ecosystem::Pypi)
+        )
+    }) {
         let mut matched = std::collections::BTreeSet::new();
         for pkg_path in pkg_paths {
             matched.extend(select_installed_variants(pkg_path, variants).await);
@@ -552,6 +569,11 @@ async fn variant_installed_at(
                 return true;
             }
         }
+        return false;
+    }
+    // A platform wheel's record that is not the copy's own wheel's has to
+    // match on every file it replaces (see `pypi_wheel`).
+    if crate::patch::pypi_wheel::another_wheels_record(pkg_path, key, files).await {
         return false;
     }
     // A native gem's copy does not hold every build input of its source
