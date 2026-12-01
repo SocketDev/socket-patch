@@ -1377,7 +1377,9 @@ pixi install && socket-patch apply
   The environment's copies are still patched: `pixi run` imports them.
 - **A conda build is patched only as the PyPI release it repackages.** A patch is
   made from a PyPI release and records the hash of each file it replaces there. A
-  copy conda built (its `INSTALLER` says `conda`, or it has none) takes that patch
+  copy conda built (its `INSTALLER` says `conda`, or it has none; when a release
+  has both a `.dist-info` and an `.egg-info`, either one saying so is enough)
+  takes that patch
   only when all of this holds, and no flag changes it, `--force` and
   `--allow-patch-conflicts` included:
   - the copy holds no compiled code: its `WHEEL` says `Root-Is-Purelib: true`, or,

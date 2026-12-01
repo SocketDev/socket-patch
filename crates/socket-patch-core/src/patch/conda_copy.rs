@@ -97,6 +97,13 @@ impl CondaBuild {
 /// prefix out of the rule. One with no `INSTALLER` (pip and uv always
 /// write one), or whose metadata cannot be found or read at all, is taken
 /// for conda's.
+///
+/// A release can have two metadata directories, a `.dist-info` and an
+/// `.egg-info`, one of them left behind by an earlier install of the same
+/// version. Nothing says which one describes the files that are there, so
+/// the copy is conda's when either says so: a stale `.dist-info` that
+/// names pip does not make a pip install of the build conda's `.egg-info`
+/// describes. The build is then read from the directory that says so.
 pub async fn conda_build(purl: &str, site_packages: &Path) -> Option<CondaBuild> {
     if Ecosystem::from_purl(purl) != Some(Ecosystem::Pypi) {
         return None;
@@ -109,16 +116,24 @@ pub async fn conda_build(purl: &str, site_packages: &Path) -> Option<CondaBuild>
     let Some((name, version)) = parse_pypi_purl(strip_purl_qualifiers(purl)) else {
         return unknown;
     };
-    let Some(metadata) = metadata_dir(site_packages, &name, &version).await else {
+    let candidates = metadata_dirs(site_packages, &name, &version).await;
+    if candidates.is_empty() {
         return unknown;
-    };
-    let installer = read_regular_to_string(&metadata.join("INSTALLER"))
-        .await
-        .ok()
-        .map(|text| text.trim().to_ascii_lowercase());
-    if installer.as_deref().is_some_and(|by| by != "conda") {
-        return None;
     }
+    let mut metadata = None;
+    for dir in candidates {
+        let installer = read_regular_to_string(&dir.join("INSTALLER"))
+            .await
+            .ok()
+            .map(|text| text.trim().to_ascii_lowercase());
+        // No `INSTALLER` is conda's too (pip and uv always write one).
+        if installer.as_deref().is_none_or(|by| by == "conda") {
+            metadata = Some(dir);
+            break;
+        }
+    }
+    // Every metadata directory of the release names another installer.
+    let metadata = metadata?;
     let purelib = read_regular_to_string(&metadata.join("WHEEL"))
         .await
         .ok()
@@ -413,8 +428,17 @@ pub(crate) async fn metadata_dir(
     name: &str,
     version: &str,
 ) -> Option<PathBuf> {
+    metadata_dirs(site_packages, name, version)
+        .await
+        .into_iter()
+        .next()
+}
+
+/// Every `.dist-info` and `.egg-info` directory of `name` at `version` in
+/// `site_packages`, the `.dist-info` ones first.
+async fn metadata_dirs(site_packages: &Path, name: &str, version: &str) -> Vec<PathBuf> {
     let wanted = canonicalize_pypi_name(name);
-    let mut egg_info = None;
+    let (mut dist_infos, mut egg_infos) = (Vec::new(), Vec::new());
     for entry in list_dir_entries(site_packages).await {
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
@@ -437,12 +461,14 @@ pub(crate) async fn metadata_dir(
             canonicalize_pypi_name(&found_name) == wanted && found_version == version
         }) {
             if dist_info {
-                return Some(dir);
+                dist_infos.push(dir);
+            } else {
+                egg_infos.push(dir);
             }
-            egg_info.get_or_insert(dir);
         }
     }
-    egg_info
+    dist_infos.extend(egg_infos);
+    dist_infos
 }
 
 #[cfg(test)]
@@ -544,6 +570,49 @@ mod tests {
             Some(site.join("legacy-2.0-py3.13.egg-info"))
         );
         assert_eq!(metadata_dir(&site, "demo", "2.0").await, None);
+    }
+
+    /// A release with two metadata directories is conda's when either
+    /// says so. A `.dist-info` an earlier `pip install` of the same
+    /// version left behind names pip; the `.egg-info` beside it has no
+    /// `INSTALLER`, which is conda's, and so is the build it describes
+    /// (here a compiled one, which takes no patch). The `.dist-info` stays
+    /// the directory the release is read by.
+    #[tokio::test]
+    async fn a_release_with_two_metadata_directories_is_condas_when_either_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = conda_site(tmp.path());
+        let purl = "pkg:pypi/pysam@0.24.0?artifact_id=py3-none-any-whl";
+        egg_info(&site, "pysam", "0.24.0", "pysam\n");
+        std::fs::create_dir_all(site.join("pysam")).unwrap();
+        std::fs::write(
+            site.join("pysam").join("libchtslib.cpython-313-darwin.so"),
+            "",
+        )
+        .unwrap();
+        dist_info(&site, "pysam", "0.24.0", Some("pip"), Some(true));
+
+        assert_eq!(
+            metadata_dir(&site, "pysam", "0.24.0").await,
+            Some(site.join("pysam-0.24.0.dist-info"))
+        );
+        assert_eq!(compiled(purl, &site).await, Some(Some(true)));
+        let refused = static_refusal(purl, &site).await.expect("conda's build");
+        assert!(refused.contains("it holds extension modules"), "{refused}");
+
+        // conda's own `.dist-info` beside the `.egg-info`: the build is
+        // read from the `.dist-info`, the first that says conda.
+        dist_info(&site, "pysam", "0.24.0", Some("conda"), Some(true));
+        assert_eq!(compiled(purl, &site).await, Some(Some(false)));
+
+        // Both name another installer: not conda's.
+        dist_info(&site, "pysam", "0.24.0", Some("pip"), Some(true));
+        std::fs::write(
+            site.join("pysam-0.24.0-py3.13.egg-info").join("INSTALLER"),
+            "uv\n",
+        )
+        .unwrap();
+        assert_eq!(conda_build(purl, &site).await, None);
     }
 
     #[tokio::test]
