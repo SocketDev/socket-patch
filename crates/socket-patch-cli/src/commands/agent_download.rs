@@ -1209,6 +1209,29 @@ pub(crate) type ViewJudgedRefusals = HashMap<
     ),
 >;
 
+/// A refusal [`vendored_download_refusals`] left to the patch view,
+/// settled with `patch`, that view: the skip of a gem that already holds
+/// the patch through `pin` in every installed copy, or the refusal
+/// itself.
+pub(crate) async fn settle_view_judged_refusal(
+    common: &GlobalArgs,
+    patch: &PatchResponse,
+    refusal: &VendorRefusal,
+    pin: &socket_patch_core::patch::redirect::upstream::HostedPin,
+) -> VendorRefusal {
+    let (_, record) = socket_patch_core::manifest::records::record_from_patch_response(patch);
+    let (code, detail) = crate::commands::vendor::settle_gem_refusal(
+        common,
+        &patch.purl,
+        &record,
+        Some(pin),
+        refusal.code,
+        refusal.detail.clone(),
+    )
+    .await;
+    VendorRefusal { code, detail }
+}
+
 /// [`vendored_download_refusals`], with the refusals it left to the patch
 /// view: `get <uuid>` holds that view already and settles them itself.
 pub(crate) async fn vendored_download_refusals_and_deferred(
