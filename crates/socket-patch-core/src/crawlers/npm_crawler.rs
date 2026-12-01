@@ -9329,20 +9329,27 @@ mod tests {
                 }),
             ),
         ];
-        // macOS reaches every volume under `/System/Volumes/Data` as well,
-        // and `canonicalize` keeps that spelling.
+        // macOS reaches the data volume under `/System/Volumes/Data` as
+        // well, and `canonicalize` keeps that spelling. Only where the
+        // temp dir is on that volume.
         #[cfg(target_os = "macos")]
-        cases.push((
-            "a link into the leftover entry spelled through /System/Volumes/Data",
-            Box::new(|root: &Path| {
-                let real = std::fs::canonicalize(root.join(LEFTOVER)).unwrap();
-                let spelled = Path::new("/System/Volumes/Data")
-                    .join(real.strip_prefix("/").unwrap())
-                    .join("package.json");
-                assert!(spelled.is_file(), "{spelled:?}");
-                abs_link(&spelled, &root.join("vendor/minimist.json"));
-            }),
-        ));
+        {
+            let data = Path::new("/System/Volumes/Data");
+            let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            if data.join(tmp.strip_prefix("/").unwrap()).is_dir() {
+                cases.push((
+                    "a link into the leftover entry spelled through /System/Volumes/Data",
+                    Box::new(move |root: &Path| {
+                        let real = std::fs::canonicalize(root.join(LEFTOVER)).unwrap();
+                        let spelled = data
+                            .join(real.strip_prefix("/").unwrap())
+                            .join("package.json");
+                        assert!(spelled.is_file(), "{spelled:?}");
+                        abs_link(&spelled, &root.join("vendor/minimist.json"));
+                    }),
+                ));
+            }
+        }
         for (case, change) in cases {
             let (_tmp, _, root) = pnpm_project_dir();
             let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);

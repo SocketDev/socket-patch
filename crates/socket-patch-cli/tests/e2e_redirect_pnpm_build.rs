@@ -3856,9 +3856,7 @@ async fn registry_route_in_place_install_is_judged_by_every_link(pm: &str, tag: 
     let routed_leaf = std::collections::BTreeSet::from([format!("leaf@{}+1.0.0", leaf.alias())]);
     let launchers = pnpm_links::files_naming_store_entries(&proj, &store, &routed_leaf);
     assert!(
-        launchers
-            .iter()
-            .any(|file| file.ends_with(".bin/leaf")),
+        launchers.iter().any(|file| file.ends_with(".bin/leaf")),
         "{tag}: a launcher of leaf's command must name the routed entry: {launchers:?}"
     );
     let (code, attested, stderr) = route_vex(&proj, &server);
