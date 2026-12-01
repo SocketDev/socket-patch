@@ -922,13 +922,7 @@ async fn rollback_package_patch_at(
                 let not_restored = crate::patch::apply::undo_package(write).await;
                 // Whatever the failed resync had already rewritten is put
                 // back in line with the patched files. Best-effort.
-                let _ = dispatch_fixup_with(
-                    package_key,
-                    pkg_path,
-                    &resync_files,
-                    crate::patch::sidecars::PreWrite::default(),
-                )
-                .await;
+                let _ = dispatch_fixup_with(package_key, pkg_path, &resync_files, None).await;
                 let message = if not_restored.is_empty() {
                     format!("sidecar resync failed (the restored files were put back): {e}")
                 } else {

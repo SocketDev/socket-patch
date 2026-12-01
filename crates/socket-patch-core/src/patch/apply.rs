@@ -2110,7 +2110,7 @@ async fn apply_package_patch_at(
     // module over a stale row, so its fixup never fails the package.)
     {
         use crate::patch::sidecars::{
-            dispatch_fixup_with, dispatch_rollback_fixup, fixup_failed_record, maven, PreWrite,
+            dispatch_fixup_after, dispatch_rollback_fixup, fixup_failed_record, maven, PreWrite,
         };
         // Include files verified `AlreadyPatched` alongside the ones
         // written this run: a previous apply that stopped partway left
@@ -2133,7 +2133,7 @@ async fn apply_package_patch_at(
             maven: maven_pre.as_ref(),
             pypi: pypi_pre.as_ref(),
         };
-        match dispatch_fixup_with(package_key, pkg_path, &fixup_files, pre).await {
+        match dispatch_fixup_after(package_key, pkg_path, &fixup_files, pre).await {
             Ok(record) => result.sidecar = record,
             Err(e) => {
                 let not_restored = undo_package(write).await;

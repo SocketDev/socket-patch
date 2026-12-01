@@ -169,7 +169,24 @@ pub async fn dispatch_fixup(
     pkg_path: &Path,
     patched: &[String],
 ) -> Result<Option<SidecarRecord>, SidecarError> {
-    dispatch_fixup_with(package_key, pkg_path, patched, PreWrite::default()).await
+    dispatch_fixup_after(package_key, pkg_path, patched, PreWrite::default()).await
+}
+
+/// [`dispatch_fixup`] with the Maven checksum files `maven_pre` captured
+/// BEFORE the write ([`maven::snapshot`]): a checksum file is rewritten only
+/// when it described the pre-patch bytes, which only a pre-write read can
+/// tell. `None` (or a non-Maven package) behaves as [`dispatch_fixup`].
+pub async fn dispatch_fixup_with(
+    package_key: &str,
+    pkg_path: &Path,
+    patched: &[String],
+    maven_pre: Option<&maven::Snapshot>,
+) -> Result<Option<SidecarRecord>, SidecarError> {
+    let pre = PreWrite {
+        maven: maven_pre,
+        pypi: None,
+    };
+    dispatch_fixup_after(package_key, pkg_path, patched, pre).await
 }
 
 /// What only a read made BEFORE the write can tell a fixup: whether a
@@ -189,7 +206,7 @@ pub struct PreWrite<'a> {
 /// checksum file, or a PyPI `RECORD` row, is rewritten only when it
 /// described the pre-patch bytes. Without it (or for another ecosystem)
 /// this behaves as [`dispatch_fixup`], which rewrites neither.
-pub async fn dispatch_fixup_with(
+pub async fn dispatch_fixup_after(
     package_key: &str,
     pkg_path: &Path,
     patched: &[String],

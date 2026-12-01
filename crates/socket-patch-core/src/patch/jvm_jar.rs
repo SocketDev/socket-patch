@@ -756,10 +756,7 @@ async fn swap_copies(
             swap.purl,
             &dir,
             &[swap.jar_leaf.to_string()],
-            sidecars::PreWrite {
-                maven: pre.as_ref(),
-                pypi: None,
-            },
+            pre.as_ref(),
         )
         .await
         {
