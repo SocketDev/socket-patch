@@ -289,6 +289,37 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   eight digits, or the project already has a registry of its own under that
   name, the name takes four more digits at a time until it is free.
 
+  **Install scripts you approved.** pnpm 12 matches an `allowBuilds`
+  approval against the id it installs a package as, and installs a routed
+  release as `picomatch@socket-58f14d5a:2.3.1`. An approval under the name
+  (`picomatch: true`, `'picomatch@2.3.1': true`) would stop applying, and
+  every install would fail with `ERR_PNPM_IGNORED_BUILDS`. pnpm 11 matches
+  the name and refuses a file that holds the id's key, so no set of entries
+  installs on both. The CLI therefore goes by the pnpm your package.json pins
+  (`packageManager`, `devEngines.packageManager` or `engines.pnpm`):
+
+  - pinned to pnpm 12 or later: your approval is repeated under the id, in
+    the same map; your own entry is left as it is. Commit the line with the
+    rest:
+
+    ```yaml
+    allowBuilds:
+      picomatch: true
+      'picomatch@socket-58f14d5a:2.3.1': true # socket-patch: the approval of picomatch, as pnpm 12 reads it
+    ```
+
+  - pinned to pnpm 11: nothing is added, the name still matches.
+  - not pinned, or pinned to a range that admits both (`>=11.20`): the project
+    stays on `trustLockfile`, where the approval keeps applying, and the
+    warning says so. Pin pnpm and re-run the scan to switch over.
+
+  The added line follows your decision (it goes when you remove the approval
+  or turn it into `false`) and leaves with the route. Its comment is what
+  marks it as the CLI's: an entry under the same key without it, such as the
+  one `pnpm approve-builds` writes, is yours and is never changed or
+  removed. A denial (`false`) applies by name on every pnpm and needs
+  nothing.
+
   When a patch is replaced by a newer one for the same release, the new patch
   has a new UUID, so its registry has a new name and a new address. The next
   scan then changes the `namedRegistries` line, the override's value and, in
@@ -310,7 +341,8 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
 
   The route is cleaned up automatically when a patch is no longer needed, so
   nothing of it is left for you to delete. Cleanup is per patch: a patch's
-  registry, its override and the lock's record of that override go together.
+  registry, its override, the approval repeated for it and the lock's record
+  of that override go together.
   They are unused once no lockfile resolves that release through the
   registry: you removed the dependency, upgraded it past the patched release,
   the patch was withdrawn or replaced, you ran `remove`, or the project left
