@@ -435,6 +435,37 @@ fn lockless_project_keeps_the_not_installed_result() {
     assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
 }
 
+/// A lock on disk that bundler may not load is not a lock that was read:
+/// with a `gems.rb` beside the `Gemfile`, which pair loads depends on the
+/// Bundler that runs, so the `Gemfile.lock` here says nothing of the gem.
+/// It keeps the not-installed result, and no `rollback` is advised.
+#[test]
+fn unread_lock_of_a_twin_manifest_keeps_the_not_installed_result() {
+    let fx = build_fixture(
+        Store::ExplicitEmpty,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_without_the_gem(&fx);
+    std::fs::write(
+        fx.project.path().join("gems.rb"),
+        b"source 'https://rubygems.org'\n",
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 1, "envelope: {env}\nstderr:\n{stderr}");
+    assert!(
+        find_event(&env, "skipped", NOT_INSTALLED).is_some(),
+        "envelope: {env}"
+    );
+    assert!(find_other_project_skip(&env).is_none(), "envelope: {env}");
+    assert!(!stdout.contains("rollback"), "envelope: {env}");
+    assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
+}
+
 /// The gem in no gem home at all, and not in the lock: nothing says where
 /// it is, so this stays the all-miss failure of any package that is not
 /// installed.
