@@ -879,6 +879,9 @@ For pnpm the rule is narrow:
   or when a link inside a judged entry does. The store's hoist directory,
   `node_modules/.pnpm/node_modules`, is outside the entries. The entries
   left out are those that only other left-out entries link.
+- An entry is left out only beside a judged entry of the same version.
+  When none of a version's entries is linked, all of them are judged as
+  before.
 
 The last case is real. When the patched package is a peer dependency of
 another package, a hosted scan gives the dependent a new entry as well
@@ -931,15 +934,20 @@ judged, as before:
   in `<member>/<modulesDir>`, so no member is below the directory that
   holds the store;
 - when a directory below the one that is read, the type of one of its
-  children or the target of a link cannot be read (a link whose target is
-  not there is left out), or it holds more than 500,000 directories and
-  links;
+  children or the target of a link cannot be read, or it holds more than
+  500,000 directories and links. A link that leads nowhere is left out:
+  its target is not there, it loops, or its path passes through a file;
 - when a link resolves to a directory outside the one that is read: what
   the `node_modules` of that directory links is not read. A `link:`
   dependency on another checkout is such a link, and so is a
-  convenience link to a build tool's output elsewhere on the disk;
-- when a link resolves into the store by a path that names none of its
-  entries: the store's own path spelled another way (macOS reaches a
+  convenience link to a build tool's output elsewhere on the disk. A
+  link to a file outside is followed one step instead, since node loads
+  the file from where it is: the package links in the `node_modules` of
+  each directory above the file are read as well (a member that left the
+  workspace keeps the links pnpm wrote for it), and every entry is
+  judged when one of those cannot be read;
+- when a link resolves to the store itself, or into it by a path that
+  names none of its entries: the store's own path spelled another way (macOS reaches a
   volume under `/System/Volumes/Data` as well, and a file system that
   folds case need not give one spelling back), or a child of the store
   that is not one of the entries it lists (a name in another case, on a
