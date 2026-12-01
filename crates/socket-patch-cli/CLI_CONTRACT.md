@@ -3704,7 +3704,8 @@ then says so and names the command that takes the wiring out
 file is touched for a gated dep, `.mvn/checksums/checksums.sha256` included. The
 other patches of the run are unaffected. So is the respelling of a
 `.mvn/maven.config` line an earlier release wrote (`redirect_maven_config`,
-`key: "trustedChecksumsDirectory"`): the file decides it, not a dep, so a run
+`key: "trustedChecksumsDirectory"`, or `"repositoryFilterDirectory"` for the
+repository filter's directory line): the file decides it, not a dep, so a run
 that gates every Maven patch makes it all the same.
 
 The gate applies only where a repository is at stake. A dep the rewriter
