@@ -208,8 +208,9 @@ async fn keep_older_vendored_patch(
 }
 
 /// The mode in which the gem `candidate` already holds `record`, the
-/// patch the run selected for it, for a gem the vendored backend refused
-/// for its native extension: `hosted` when the lock still pins that patch
+/// patch the run selected for it, for a gem vendored mode refused for
+/// its native extension or its declaration: `hosted` when the lock still
+/// pins that patch
 /// (`live_pin`, the candidate's hosted pin unless this run restored its
 /// upstream entry), `agent` when the manifest records it. Either way
 /// every installed copy of the gem must hold the patch, as `vex` and
@@ -270,11 +271,12 @@ async fn gem_patch_held_in(
     }
 }
 
-/// A backend refusal as the run reports it: a gem refused for its native
-/// extension that already holds the selected patch in hosted or agent
-/// mode is the skip [`vendor::gem::GEM_PATCHED_IN_OTHER_MODE`] (#2269);
-/// every other refusal is itself.
-async fn settle_gem_refusal(
+/// A gem refusal as the run reports it: a gem refused for its native
+/// extension or for its Gemfile declaration, which already holds the
+/// selected patch in hosted or agent mode, is the skip
+/// [`vendor::gem::GEM_PATCHED_IN_OTHER_MODE`] (#2269, #2395); every other
+/// refusal is itself.
+pub(crate) async fn settle_gem_refusal(
     common: &GlobalArgs,
     candidate: &str,
     record: &PatchRecord,
@@ -282,7 +284,7 @@ async fn settle_gem_refusal(
     code: &'static str,
     detail: String,
 ) -> (&'static str, String) {
-    if code != vendor::gem::NATIVE_EXTENSIONS_UNSUPPORTED {
+    if !vendor::gem::refusal_names_another_mode(code) {
         return (code, detail);
     }
     match gem_patch_held_in(common, candidate, record, live_pin).await {
@@ -292,7 +294,7 @@ async fn settle_gem_refusal(
                 .map_or(&*purl, |(name, _)| name);
             (
                 vendor::gem::GEM_PATCHED_IN_OTHER_MODE,
-                vendor::gem::patched_in_other_mode_detail(name, mode, &record.uuid),
+                vendor::gem::patched_in_other_mode_detail(code, name, mode, &record.uuid),
             )
         }
         None => (code, detail),
@@ -3425,6 +3427,17 @@ impl<'a> CandidateGates<'a> {
         let mut superseded = false;
         if probe_applicable && !self.force && !ledger_answers_probe {
             if let StagedSource::Installed(dir) = group.staged {
+                // A PyPI copy says which wheel it was installed from, and
+                // that wheel's record is the installed variant: the
+                // sdist's or another wheel's beside it is not vendored.
+                // Part of the probe, so `--force` vendors every record.
+                let candidates = group.candidates.iter().map(String::as_str);
+                if socket_patch_core::patch::pypi_wheel::own_wheel_record(dir, candidates)
+                    .await
+                    .is_some_and(|own| own != candidate)
+                {
+                    return CandidateVerdict::Skip;
+                }
                 if let Some((file, info)) = representative_file(&record.files) {
                     if !variant_matches_installed(Some(
                         &verify_file_patch(dir, file, info).await.status,
@@ -4061,6 +4074,21 @@ pub(crate) async fn vendor_records_reusing(
                     let refusal =
                         gem_takeover_refusal(&common.cwd, candidate, pin, &restore_opts).await;
                     if let Some((code, detail)) = refusal {
+                        // The pin is still live here: a gem that holds
+                        // the selected patch through it is a skip (#2395).
+                        let (code, detail) =
+                            settle_gem_refusal(common, candidate, record, live_pin, code, detail)
+                                .await;
+                        if refusal_is_benign(code) {
+                            if !common.silent && !common.json {
+                                eprintln!("Skipping {}: {detail}", normalize_purl(candidate));
+                            }
+                            env.record(
+                                PatchEvent::new(PatchAction::Skipped, candidate.clone())
+                                    .with_reason(code, detail),
+                            );
+                            continue;
+                        }
                         has_errors = true;
                         env.record(
                             PatchEvent::new(PatchAction::Failed, candidate.clone())
@@ -6716,6 +6744,88 @@ mod variant_probe_tests {
             "the admitted variant must not be misclassified as not installed: {:?}",
             env.events
         );
+    }
+
+    /// The patch service's records for a release like `urllib3` 2.2.2: the
+    /// wheel's, and the sdist's, whose sources live under `src/`, so every
+    /// file that record lists is one it adds. Such a record has no file to
+    /// probe, was admitted beside the wheel's, and then failed in the
+    /// backend ("prebuilt wheel ... does not carry the patched files at
+    /// their recorded paths"). The copy's `WHEEL` names the wheel it came
+    /// from, and that wheel's record alone is vendored (#2194). `--force`
+    /// bypasses the probe, this part of it included, and a copy that
+    /// names no wheel is probed as before.
+    #[tokio::test]
+    async fn a_wheels_install_vendors_its_wheels_record_and_not_the_sdists() {
+        const OWN: &str = "pkg:pypi/foo@1.0.0?artifact_id=py3-none-any-whl";
+        const SOURCE: &str = "pkg:pypi/foo@1.0.0?artifact_id=tar-gz";
+        for (names_its_wheel, force) in [(true, false), (true, true), (false, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let site = tmp.path().join("site-packages");
+            let metadata = site.join("foo-1.0.0.dist-info");
+            tokio::fs::create_dir_all(&metadata).await.unwrap();
+            tokio::fs::write(metadata.join("METADATA"), "Name: foo\nVersion: 1.0.0\n")
+                .await
+                .unwrap();
+            if names_its_wheel {
+                tokio::fs::write(
+                    metadata.join("WHEEL"),
+                    "Wheel-Version: 1.0\nTag: py3-none-any\n",
+                )
+                .await
+                .unwrap();
+            }
+            tokio::fs::create_dir_all(site.join("foo")).await.unwrap();
+            tokio::fs::write(site.join("foo").join("__init__.py"), b"print('hi')\n")
+                .await
+                .unwrap();
+            let before = compute_git_sha256_from_bytes(b"print('hi')\n");
+            let after = compute_git_sha256_from_bytes(b"patched\n");
+            let sdist_after = compute_git_sha256_from_bytes(b"patched, as the sdist builds it\n");
+
+            let common = dry_run_over(tmp.path(), &site);
+            let sources = PatchSources {
+                blobs_path: tmp.path(),
+                mem_blobs: None,
+            };
+            let mut sdist = record(&[("foo/__init__.py", "", &sdist_after)]);
+            sdist.uuid = UUID_SDIST.to_string();
+            let records = HashMap::from([
+                (
+                    OWN.to_string(),
+                    record(&[("foo/__init__.py", &before, &after)]),
+                ),
+                (SOURCE.to_string(), sdist),
+            ]);
+
+            let mut env = Envelope::new(Command::Vendor);
+            vendor_records(
+                &common,
+                &records,
+                &sources,
+                false,
+                force,
+                &mut env,
+                None,
+                load_state(&common.cwd).await,
+            )
+            .await;
+
+            let acted_on = |purl: &str| env.events.iter().any(|e| e.purl.as_deref() == Some(purl));
+            let case = format!("names its wheel: {names_its_wheel}, --force: {force}");
+            assert!(
+                acted_on(OWN),
+                "{case}: the wheel's record reaches the backend; events: {:?}",
+                env.events
+            );
+            assert_eq!(
+                acted_on(SOURCE),
+                !names_its_wheel || force,
+                "{case}: the sdist's record is left out exactly when the copy says which \
+                 wheel it came from and the probe runs; events: {:?}",
+                env.events
+            );
+        }
     }
 
     const UUID_SDIST: &str = "3c8e1a5f-7b2d-4e9a-9c1f-5d7b3a9e1c2f";
