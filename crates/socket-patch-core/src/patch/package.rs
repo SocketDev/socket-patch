@@ -223,9 +223,29 @@ pub(crate) fn read_archive_bytes_to_map_any_root(
 /// files: an upstream tarball with a link, a non-ASCII name or a case twin
 /// somewhere else still passes.
 ///
-/// Every entry up to the tar end-of-archive marker is judged or the call
-/// fails: a tarball past a limit is [`ArchiveError::TooLarge`], never one
-/// whose entries beyond the limit went unseen.
+/// # How far it reads
+///
+/// The decoder ends a tarball at the first all-zero block of its first gzip
+/// member. The installers read further, each to a different point (npm
+/// 11.19.1 and Yarn 1.22.19, each given a tarball as a `file:` dependency):
+///
+/// | A second entry for a patched file | npm installs | Yarn 1 installs |
+/// |---|---|---|
+/// | after one zero block | the second | the second |
+/// | after one zero block and a block that is no header | the second | nothing (it fails) |
+/// | in a second gzip member, the first without a marker | the second | the second |
+/// | after the marker (two zero blocks) | the first | the second |
+/// | in a second gzip member, after the marker | the first | the second |
+///
+/// So every entry up to that first zero block is judged or the call fails,
+/// as the decoder would, and then every entry after it is judged too: past
+/// zero blocks and past blocks that are no tar header (npm passes over one
+/// with a warning), to the end of the gzip member, and through each gzip
+/// member that follows. Nothing in that part fails the check for being
+/// unreadable, since padding and trailing bytes are no entries: only an
+/// entry there that lands on a patched file does, or a limit. A tarball
+/// past a limit is [`ArchiveError::TooLarge`] wherever the limit is met,
+/// never one whose entries beyond the limit went unseen.
 pub(crate) fn shadowed_member(
     bytes: &[u8],
     files: &[String],
@@ -239,9 +259,49 @@ fn shadowed_member_within(
     files: &[String],
     budget: &Budget,
 ) -> Result<Option<String>, ArchiveError> {
-    let mut inflated = Bounded::new(GzDecoder::new(bytes), budget);
+    let mut inflated = Bounded::new(GzMembers::first_of(bytes), budget);
     let shadowed = shadowed_in_tar(&mut inflated, files, budget);
     within_budget(shadowed, &inflated, budget)
+}
+
+/// The gzip members of a tarball as one stream: the first alone, as the
+/// decoder reads a tarball, until [`Self::follow_the_rest`], then each
+/// member that follows it. Bytes after a member that do not start another
+/// one end the stream, as they do for a gunzip.
+struct GzMembers<'a> {
+    member: flate2::bufread::GzDecoder<&'a [u8]>,
+    follow: bool,
+}
+
+impl<'a> GzMembers<'a> {
+    fn first_of(bytes: &'a [u8]) -> Self {
+        GzMembers {
+            member: flate2::bufread::GzDecoder::new(bytes),
+            follow: false,
+        }
+    }
+
+    fn follow_the_rest(&mut self) {
+        self.follow = true;
+    }
+}
+
+impl Read for GzMembers<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.member.read(buf)?;
+            if n > 0 || buf.is_empty() || !self.follow {
+                return Ok(n);
+            }
+            // The member has ended: the decoder took its input up to the
+            // end of the member's trailer and no further.
+            let rest: &[u8] = self.member.get_ref();
+            if !rest.starts_with(&[0x1f, 0x8b]) {
+                return Ok(0);
+            }
+            self.member = flate2::bufread::GzDecoder::new(rest);
+        }
+    }
 }
 
 /// The outcome of a walk over `inflated`, unless the walk met the budget:
@@ -268,18 +328,14 @@ fn count_entry(entry_count: &mut usize, budget: &Budget) -> Result<(), ArchiveEr
     Ok(())
 }
 
-/// [`shadowed_member`] over the tar stream `inflated`.
-fn shadowed_in_tar<R: Read>(
-    inflated: R,
-    files: &[String],
-    budget: &Budget,
-) -> Result<Option<String>, ArchiveError> {
-    use tar::EntryType;
+/// How many entries an installer writes onto each patched file.
+struct Writers(HashMap<String, usize>);
 
+impl Writers {
     // Extractors normalize `..` as well as `.` and empty segments, so
     // `package/x/../index.js` lands on `index.js`. A `..` above the start
     // is dropped: what it would reach is outside the package either way.
-    let fold = |path: &str| -> String {
+    fn fold(path: &str) -> String {
         let mut segments: Vec<String> = Vec::new();
         for segment in path.split('/') {
             match segment {
@@ -291,47 +347,112 @@ fn shadowed_in_tar<R: Read>(
             }
         }
         segments.join("/")
-    };
-    let mut writers: HashMap<String, usize> = files
-        .iter()
-        .map(|file| (fold(normalize_file_path(file)), 0))
-        .collect();
-    let mut tar = Archive::new(inflated);
-    let mut entry_count: usize = 0;
-    for entry in tar.entries()? {
-        let entry = entry?;
-        count_entry(&mut entry_count, budget)?;
-        let entry_type = entry.header().entry_type();
+    }
+
+    fn of(files: &[String]) -> Self {
+        Writers(
+            files
+                .iter()
+                .map(|file| (Self::fold(normalize_file_path(file)), 0))
+                .collect(),
+        )
+    }
+
+    /// Count `entry`. `Some` is a patched file it makes unwritable: an
+    /// entry that is not a directory where one of the file's parent
+    /// directories must be.
+    fn judge<R: Read>(&mut self, entry: &tar::Entry<'_, R>) -> std::io::Result<Option<String>> {
+        use tar::EntryType;
         if matches!(
-            entry_type,
+            entry.header().entry_type(),
             EntryType::XGlobalHeader
                 | EntryType::XHeader
                 | EntryType::GNULongName
                 | EntryType::GNULongLink
                 | EntryType::Directory
         ) {
-            continue;
+            return Ok(None);
         }
         let raw = entry.path()?.to_string_lossy().replace('\\', "/");
-        let folded = fold(&raw);
+        let folded = Self::fold(&raw);
         // What is left after the installer drops the first segment.
         let Some((_, installed)) = folded.split_once('/') else {
-            continue;
+            return Ok(None);
         };
-        if let Some(count) = writers.get_mut(installed) {
+        if let Some(count) = self.0.get_mut(installed) {
             *count += 1;
-        } else if let Some(file) = writers.keys().find(|file| {
-            file.strip_prefix(installed)
-                .is_some_and(|rest| rest.starts_with('/'))
-        }) {
-            return Ok(Some(file.clone()));
+            return Ok(None);
+        }
+        Ok(self
+            .0
+            .keys()
+            .find(|file| {
+                file.strip_prefix(installed)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .cloned())
+    }
+
+    /// The first patched file more than one entry is written onto.
+    fn shadowed(self) -> Option<String> {
+        self.0
+            .into_iter()
+            .filter(|(_, count)| *count > 1)
+            .map(|(file, _)| file)
+            .min()
+    }
+}
+
+/// [`shadowed_member`] over the tar stream `inflated` (see there for how
+/// far it reads).
+fn shadowed_in_tar(
+    inflated: &mut Bounded<GzMembers<'_>>,
+    files: &[String],
+    budget: &Budget,
+) -> Result<Option<String>, ArchiveError> {
+    let mut writers = Writers::of(files);
+    let mut entry_count: usize = 0;
+    {
+        // To the first zero block of the first gzip member: what the
+        // decoder reads, so an entry that cannot be read fails the check.
+        let mut tar = Archive::new(&mut *inflated);
+        for entry in tar.entries()? {
+            let entry = entry?;
+            count_entry(&mut entry_count, budget)?;
+            if let Some(file) = writers.judge(&entry)? {
+                return Ok(Some(file));
+            }
         }
     }
-    Ok(writers
-        .into_iter()
-        .filter(|(_, count)| *count > 1)
-        .map(|(file, _)| file)
-        .min())
+    // Then what follows it, to the end of every gzip member. The tar reader
+    // took the stream up to the end of that zero block, so the next reader
+    // starts on a block boundary.
+    inflated.inner_mut().follow_the_rest();
+    loop {
+        let before = inflated.taken();
+        let mut rest = Archive::new(&mut *inflated);
+        rest.set_ignore_zeros(true);
+        let mut ended = true;
+        for entry in rest.entries()? {
+            // A block that is no header: the reader took that block and
+            // stops for good, so another one goes on from the next block.
+            let Ok(entry) = entry else {
+                ended = false;
+                break;
+            };
+            count_entry(&mut entry_count, budget)?;
+            // A name that cannot be read is no patched file's.
+            if let Ok(Some(file)) = writers.judge(&entry) {
+                return Ok(Some(file));
+            }
+        }
+        // A limit that was met is the caller's to report. A reader that
+        // failed without taking a byte would fail the same way again.
+        if ended || inflated.over() || inflated.taken() == before {
+            break;
+        }
+    }
+    Ok(writers.shadowed())
 }
 
 /// Read a source distribution without npm's `package/` prefix convention.
@@ -1073,23 +1194,28 @@ mod tests {
         ];
         let second_entry = raw_tar(&entries[..2]).len() as u64;
         let mut tar_bytes = raw_tar(&entries);
-        // What the tar reader takes: every entry and one block of the
-        // end-of-archive marker.
-        let consumed = tar_bytes.len() as u64 + 512;
+        // What the decoder takes: every entry and one block of the
+        // end-of-archive marker. The check for a second entry reads on to
+        // the end of the stream.
+        let decoded = tar_bytes.len() as u64 + 512;
         tar_bytes.extend([0u8; 1024]);
+        let stream = tar_bytes.len() as u64;
         let tgz = gzip(&tar_bytes);
 
-        for limit in 0..=consumed + 600 {
+        for limit in 0..=stream + 600 {
             let budget = budget(limit);
+            let why = budget.exceeded(Unpacked::Unknown);
             let shadowed = shadowed_member_within(&tgz, &files, &budget);
-            let map = read_archive_from_reader(&tgz[..], &budget, false, true);
-            if limit >= consumed {
+            if limit >= stream {
                 assert_eq!(shadowed.unwrap(), Some("index.js".to_string()), "{limit}");
+            } else {
+                assert_eq!(too_large(shadowed), why, "limit {limit}");
+            }
+            let map = read_archive_from_reader(&tgz[..], &budget, false, true);
+            if limit >= decoded {
                 assert_eq!(map.unwrap()["index.js"], b"original", "{limit}");
                 continue;
             }
-            let why = budget.exceeded(Unpacked::Unknown);
-            assert_eq!(too_large(shadowed), why, "limit {limit}");
             // A member whose header says it does not fit is refused by
             // that header, before it is read.
             let why_map = too_large(map);
@@ -1160,6 +1286,148 @@ mod tests {
                 "{extra:?}"
             );
         }
+    }
+
+    /// The installers read a tarball further than the decoder, which ends
+    /// at the first zero block of the first gzip member (the table on
+    /// [`shadowed_member`]). A second entry for a patched file anywhere in
+    /// what they read is found; what is no entry there fails nothing.
+    #[test]
+    fn a_second_entry_past_the_first_zero_block_or_gzip_member_is_seen() {
+        let files = vec!["package/index.js".to_string()];
+        let package = raw_tar(&[
+            ("package/package.json", FILE, b"{}"),
+            ("package/index.js", FILE, b"patched"),
+        ]);
+        let second = raw_tar(&[("package/index.js", FILE, b"original")]);
+        let other = raw_tar(&[("package/other.js", FILE, b"x")]);
+        let (zero, marker, junk) = ([0u8; 512], [0u8; 1024], [0x41u8; 512]);
+        let whole = [&package[..], &marker].concat();
+        let late = [&second[..], &marker].concat();
+
+        let shadowing: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "after one zero block",
+                gzip(&[&package[..], &zero, &late].concat()),
+            ),
+            (
+                "after one zero block and a block that is no header",
+                gzip(&[&package[..], &zero, &junk, &late].concat()),
+            ),
+            (
+                "after a zero block, a block that is no header and a zero block",
+                gzip(&[&package[..], &zero, &junk, &zero, &late].concat()),
+            ),
+            ("after the marker", gzip(&[&whole[..], &late].concat())),
+            (
+                "after the marker and one more zero block",
+                gzip(&[&whole[..], &zero, &late].concat()),
+            ),
+            (
+                "in a second gzip member, the first without a marker",
+                [gzip(&package), gzip(&late)].concat(),
+            ),
+            (
+                "in a second gzip member, after the marker",
+                [gzip(&whole), gzip(&late)].concat(),
+            ),
+            (
+                "in a third gzip member",
+                [gzip(&whole), gzip(&marker), gzip(&late)].concat(),
+            ),
+            (
+                // The header is read before the member breaks off.
+                "in a second gzip member that is cut short",
+                [gzip(&whole), {
+                    let member = gzip(&[&second[..], &noise(4096)].concat());
+                    member[..member.len() - 512].to_vec()
+                }]
+                .concat(),
+            ),
+        ];
+        for (label, tgz) in &shadowing {
+            assert_eq!(
+                shadowed_member(tgz, &files).unwrap(),
+                Some("index.js".to_string()),
+                "{label}"
+            );
+            // What the decoder hashes is the first entry, which is why the
+            // check has to read on.
+            assert_eq!(
+                read_archive_bytes_to_map(tgz).unwrap()["index.js"],
+                b"patched",
+                "{label}"
+            );
+        }
+
+        let clean: Vec<(&str, Vec<u8>)> = vec![
+            ("two zero blocks, as npm pack writes", gzip(&whole)),
+            ("no marker", gzip(&package)),
+            (
+                "zero padding to a 10 KiB record, as GNU tar writes",
+                gzip(&[&package[..], &vec![0u8; 10240 - package.len()]].concat()),
+            ),
+            (
+                "blocks that are no header after the marker",
+                gzip(&[&whole[..], &junk, &junk].concat()),
+            ),
+            (
+                "less than a block after the marker",
+                gzip(&[&whole[..], &[7u8; 100]].concat()),
+            ),
+            (
+                "bytes after the gzip member that start no other",
+                [gzip(&whole), b"GARBAGE".repeat(16)].concat(),
+            ),
+            (
+                "the start of a gzip member and nothing else",
+                [gzip(&whole), gzip(&late)[..12].to_vec()].concat(),
+            ),
+            (
+                "a second gzip member that holds no tar",
+                [gzip(&whole), gzip(b"not a tar stream")].concat(),
+            ),
+            (
+                "another file after the marker",
+                gzip(&[&whole[..], &other, &marker].concat()),
+            ),
+            (
+                "another file in a second gzip member",
+                [gzip(&whole), gzip(&[&other[..], &marker].concat())].concat(),
+            ),
+        ];
+        for (label, tgz) in &clean {
+            assert_eq!(shadowed_member(tgz, &files).unwrap(), None, "{label}");
+        }
+
+        // The limits hold past the first zero block too: on what is
+        // inflated there, and on the entries counted.
+        let padded = gzip(&[&whole[..], &vec![0u8; 8192]].concat());
+        assert_eq!(
+            shadowed_member_within(&padded, &files, &budget(whole.len() as u64 + 8192)).unwrap(),
+            None
+        );
+        assert_eq!(
+            too_large(shadowed_member_within(
+                &padded,
+                &files,
+                &budget(whole.len() as u64 + 8191)
+            )),
+            "it unpacks to more than 11 KiB, the limit for one archive"
+        );
+        let two_entries = ArchiveLimits {
+            max_entries: 2,
+            ..ArchiveLimits::IN_MEMORY
+        };
+        let tgz = gzip(&[&whole[..], &other, &marker].concat());
+        assert_eq!(
+            too_large(shadowed_member_within(
+                &tgz,
+                &files,
+                &two_entries.budget(tgz.len() as u64)
+            )),
+            "it holds more than 2 entries, the limit for one archive"
+        );
     }
 
     #[test]

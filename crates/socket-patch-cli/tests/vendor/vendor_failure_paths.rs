@@ -1701,3 +1701,85 @@ fn check_sees_a_second_entry_where_the_old_limit_fell() {
         "{env:#}"
     );
 }
+
+/// #2330: the installers read a tarball further than its first zero block
+/// and its first gzip member, where the check for a second entry stopped.
+/// npm 11 takes a `package/index.js` that follows a single zero block, or
+/// that sits in a second gzip member when the first has no end-of-archive
+/// marker; Yarn 1 takes one after the marker too. Each is
+/// `vendor_artifact_non_canonical`; zero padding after the marker, which
+/// packers write, checks clean.
+#[test]
+fn check_sees_a_second_entry_past_the_first_zero_block_and_gzip_member() {
+    let fx = npm_fixture();
+    let (code, env) = vendor_cli(fx.root(), &[]);
+    assert_eq!(code, 0, "{env:#}");
+
+    // The members as a tar stream without its end-of-archive marker.
+    let tar_of = |members: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, bytes) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder.append_data(&mut header, name, *bytes).unwrap();
+        }
+        let mut tar = builder.into_inner().unwrap();
+        tar.truncate(tar.len() - 1024);
+        tar
+    };
+    let gzip = |bytes: &[u8]| -> Vec<u8> {
+        use std::io::Write as _;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    };
+    let package = tar_of(&[
+        (
+            "package/package.json",
+            br#"{"name":"left-pad","version":"1.3.0"}"#,
+        ),
+        ("package/index.js", PATCHED_INDEX),
+    ]);
+    let second = tar_of(&[("package/index.js", ORIG_INDEX)]);
+    let (zero, marker) = ([0u8; 512], [0u8; 1024]);
+
+    replace_committed_tarball(
+        &fx,
+        &gzip(&[&package[..], &vec![0u8; 10240 - package.len()]].concat()),
+    );
+    let (code, env) = vendor_cli(fx.root(), &["--check"]);
+    assert_eq!(code, 0, "zero padding to a 10 KiB record: {env:#}");
+
+    for (label, tgz) in [
+        (
+            "after one zero block",
+            gzip(&[&package[..], &zero, &second, &marker].concat()),
+        ),
+        (
+            "after the marker",
+            gzip(&[&package[..], &marker, &second, &marker].concat()),
+        ),
+        (
+            "in a second gzip member",
+            [
+                gzip(&[&package[..], &marker].concat()),
+                gzip(&[&second[..], &marker].concat()),
+            ]
+            .concat(),
+        ),
+    ] {
+        replace_committed_tarball(&fx, &tgz);
+        let (code, env) = vendor_cli(fx.root(), &["--check"]);
+        assert_eq!(code, 1, "{label}: {env:#}");
+        let failed = find_event(&env, "failed", Some("vendor_check_failed"));
+        assert!(
+            failed["reason"]
+                .as_str()
+                .is_some_and(|m| m.contains("(vendor_artifact_non_canonical)")),
+            "{label}: {env:#}"
+        );
+    }
+}
