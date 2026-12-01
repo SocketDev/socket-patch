@@ -1430,6 +1430,77 @@ fn multi_release_unpatched_copy_degrades_vendor_and_withholds_vex() {
     }
 }
 
+/// A vendored jar that cannot be opened cannot be checked for versioned
+/// copies, and a jar that is not checked is not attested. With
+/// verification, `vex` refuses it under verification's own reason, as
+/// before. Under `--no-verify`, which skips that verification, `vex` used
+/// to write `not_affected` for it; now it omits the package as one whose
+/// jar could not be checked.
+#[test]
+fn a_vendored_jar_that_cannot_be_opened_is_not_attested_under_no_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
+    class_patch(root, MULTI_RELEASE, true);
+    ok(root, &["vendor"]);
+    let tree_jar = root.join(
+        "proj/.socket/vendor/maven2/org/example/foo/1.0-socket.1d3c1fd2/foo-1.0-socket.1d3c1fd2.jar",
+    );
+    let vex = root.join("vex.json");
+    let run = |no_verify: bool| {
+        let mut args = vec![
+            "vex",
+            "-O",
+            vex.to_str().unwrap(),
+            "--product",
+            "pkg:generic/x@1",
+        ];
+        args.extend(no_verify.then_some("--no-verify"));
+        socket(root, &args).1
+    };
+    // Control: the jar as vendored is attested either way.
+    for no_verify in [false, true] {
+        let env = run(no_verify);
+        assert_eq!(
+            events(&env)[0].1,
+            "verified",
+            "no_verify={no_verify}: {env}"
+        );
+        std::fs::remove_file(&vex).unwrap();
+    }
+
+    std::fs::write(&tree_jar, b"not a jar").unwrap();
+    let env = run(false);
+    assert_eq!(
+        events(&env),
+        [(
+            purl("foo"),
+            "skipped".to_string(),
+            "vendor_artifact_unreadable".to_string()
+        )],
+        "{env}"
+    );
+    assert!(!vex.exists(), "{env}");
+    let env = run(true);
+    assert_eq!(
+        events(&env),
+        [(
+            purl("foo"),
+            "skipped".to_string(),
+            "multi_release_unpatched_copy".to_string()
+        )],
+        "{env}"
+    );
+    assert!(
+        env.to_string().contains(
+            "foo-1.0-socket.1d3c1fd2.jar could not be checked for unpatched copies of the \
+             patched members under META-INF/versions"
+        ),
+        "{env}"
+    );
+    assert!(!vex.exists(), "{env}");
+}
+
 /// The same jar is vendored with nothing to say, and attested, when no
 /// runtime loads the copy for Java 9 (the manifest does not make the jar a
 /// multi-release one) or when the patch changes that copy too.

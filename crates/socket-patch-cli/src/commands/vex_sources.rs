@@ -189,6 +189,15 @@ pub(crate) struct Plan {
     /// fetch failures): `vex` emits each as a `warnings[]` entry, so the
     /// `--json` envelope carries the detail its skip codes cannot.
     pub notes: Vec<PlanNote>,
+    /// Vendored view purls whose committed jar could not be checked for
+    /// unpatched versioned copies at all (it does not open as a jar, or the
+    /// check did not finish), with the clause that says so. A jar that is
+    /// not checked is not attested, but the purl is not gated here:
+    /// verification refuses a jar it cannot open under its own reason
+    /// (`vendor_artifact_unreadable`, `vendor_artifact_too_large`), and
+    /// that reason stands. `vex` omits whichever of these still comes out
+    /// applied, which is every one of them in a run that does not verify.
+    pub unchecked_jars: BTreeMap<String, String>,
 }
 
 /// One [`Plan`] advisory: a stable `warnings[]` code and its detail.
@@ -882,6 +891,7 @@ pub(crate) async fn plan(
         hosted: BTreeMap::new(),
         gated,
         notes,
+        unchecked_jars: BTreeMap::new(),
     };
     // Keys two candidates resolved to (see the collision branch below).
     let mut collided: HashSet<String> = HashSet::new();
@@ -908,6 +918,7 @@ pub(crate) async fn plan(
                 plan.redirected.retain(|k| *k != cand.key);
                 plan.lockfile_basis.remove(&cand.key);
                 plan.hosted.remove(&cand.key);
+                plan.unchecked_jars.remove(&cand.key);
             }
             collided.insert(cand.key.clone());
             plan.gated.push(failed(&cand.key, RECORD_MISMATCH));
@@ -921,23 +932,33 @@ pub(crate) async fn plan(
                 // that release loads that copy, whatever the wiring says. A
                 // gate like the liveness ones, for every JVM layout alike:
                 // `--no-verify` does not bypass it.
-                let copies = socket_patch_core::vendor::vendored_jar_versioned_copies;
-                if let Some(what) = copies(root, &entry, &record).await {
-                    const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
-                    plan.gated.push(failed(&cand.key, CODE));
-                    plan.notes.push(PlanNote {
-                        code: CODE,
-                        detail: format!(
-                            "{}: {what}; no statement is emitted until the patch changes that \
-                             copy as well (vendoring it again does not).",
-                            cand.key
-                        ),
-                    });
-                    // The key is taken, though it never reaches the view: a
-                    // later candidate that resolves to it collides with
-                    // this one (above) instead of attesting beside its skip.
-                    collided.insert(cand.key.clone());
-                    continue;
+                use socket_patch_core::vendor::{vendored_jar_versioned_copies, VendoredJarCopies};
+                match vendored_jar_versioned_copies(root, &entry, &record).await {
+                    Some(VendoredJarCopies::Found(what)) => {
+                        const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
+                        plan.gated.push(failed(&cand.key, CODE));
+                        plan.notes.push(PlanNote {
+                            code: CODE,
+                            detail: format!(
+                                "{}: {what}; no statement is emitted until the patch changes \
+                                 that copy as well (vendoring it again does not).",
+                                cand.key
+                            ),
+                        });
+                        // The key is taken, though it never reaches the view:
+                        // a later candidate that resolves to it collides with
+                        // this one (above) instead of attesting beside its
+                        // skip.
+                        collided.insert(cand.key.clone());
+                        continue;
+                    }
+                    // Not checked, so not to be attested; but verification
+                    // refuses such a jar in its own words, so the purl goes
+                    // on and `vex` settles it (see `Plan::unchecked_jars`).
+                    Some(VendoredJarCopies::Unchecked(what)) => {
+                        plan.unchecked_jars.insert(cand.key.clone(), what);
+                    }
+                    None => {}
                 }
                 let found = cand.discovered.iter();
                 let found = found.filter(|r| r.mode == WiringMode::Vendored);

@@ -88,12 +88,27 @@ pub(crate) fn checked_artifact_path(
     Ok(project_root.join(norm))
 }
 
+/// What [`vendored_jar_versioned_copies`] says of a vendored jar that is not
+/// known to be clean. Each carries the clause that names the jar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VendoredJarCopies {
+    /// The jar holds a versioned copy of a patched member without the
+    /// patch, or one that could not be judged.
+    Found(String),
+    /// The jar could not be checked at all: it does not open as a jar
+    /// within the jar limits, or the check did not finish. `vendor` reports
+    /// the same jar as degraded. A jar that is not checked is not attested;
+    /// [`verify_vendored_patch_record`] refuses one it cannot open under
+    /// its own tag, which stands when it runs.
+    Unchecked(String),
+}
+
 /// What the vendored jar of `entry` still holds, under
 /// `META-INF/versions/<n>/`, of the members `record` changes, without the
 /// patch ([`crate::patch::multi_release`]): the clause `vex` withholds the
 /// statement with. `None` for a clean jar, for an artifact that is no jar,
-/// and for one that cannot be located or opened, which
-/// [`verify_vendored_patch_record`] reports under its own tags.
+/// and for one that cannot be located or is missing, which the wiring
+/// checks and [`verify_vendored_patch_record`] report under their own tags.
 ///
 /// Kept apart from that function on purpose. It answers "does the artifact
 /// hold the patch's files", which `vendor --check` and `repair` read as the
@@ -103,14 +118,21 @@ pub async fn vendored_jar_versioned_copies(
     project_root: &Path,
     entry: &VendorEntry,
     record: &PatchRecord,
-) -> Option<String> {
+) -> Option<VendoredJarCopies> {
     let artifact = checked_artifact_path(project_root, entry, record).ok()?;
     if artifact.extension().is_none_or(|ext| ext != "jar") {
         return None;
     }
+    if tokio::fs::metadata(&artifact).await.is_err() {
+        return None;
+    }
     let files = record.files.clone();
     let found = crate::patch::multi_release::check_file_off_thread(artifact, files).await?;
-    (!found.copies.is_empty()).then(|| found.describe(&entry.artifact.path))
+    let what = found.describe(&entry.artifact.path);
+    Some(match found.copies.is_empty() {
+        true => VendoredJarCopies::Unchecked(what),
+        false => VendoredJarCopies::Found(what),
+    })
 }
 
 /// `Ok(())` iff every `record.files` entry hashes to its `afterHash` inside
@@ -2193,6 +2215,81 @@ mod tests {
                 .unwrap_err(),
             "vendor_hash_mismatch"
         );
+    }
+
+    /// What the `vex` gate hears of a vendored jar: a versioned copy of a
+    /// patched member without the patch; a jar that could not be checked at
+    /// all, which `vendor` reports as degraded and `vex` must not attest;
+    /// and nothing for a clean jar, a missing one (the wiring checks' and
+    /// verification's) and an artifact that is no jar.
+    #[tokio::test]
+    async fn the_vendored_jar_gate_tells_a_copy_from_a_jar_it_could_not_check() {
+        use crate::patch::jar_members::testing::jar;
+        const MANIFEST: &[u8] = b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n";
+        const CLASS: &str = "a/B.class";
+        const V9: &str = "META-INF/versions/9/a/B.class";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rel = format!(".socket/vendor/maven/{UUID}/lib-1.0.jar");
+        let path = root.join(&rel);
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        let rec = record(UUID, CLASS);
+        let ent = entry("maven", UUID, &rel);
+
+        assert_eq!(vendored_jar_versioned_copies(root, &ent, &rec).await, None);
+        std::fs::write(
+            &path,
+            jar(&[("META-INF/MANIFEST.MF", MANIFEST), (CLASS, PATCHED)]),
+        )
+        .unwrap();
+        assert_eq!(vendored_jar_versioned_copies(root, &ent, &rec).await, None);
+
+        let flagged = jar(&[
+            ("META-INF/MANIFEST.MF", MANIFEST),
+            (CLASS, PATCHED),
+            (V9, b"old"),
+        ]);
+        std::fs::write(&path, flagged).unwrap();
+        let Some(VendoredJarCopies::Found(what)) =
+            vendored_jar_versioned_copies(root, &ent, &rec).await
+        else {
+            panic!("a copy");
+        };
+        assert!(
+            what.starts_with(&format!(
+                "{rel} carries an unpatched copy of {CLASS} at {V9};"
+            )),
+            "{what}"
+        );
+        // The artifact holds every file of the patch: it verifies.
+        assert!(verify_vendored_patch_record(root, &ent, &rec).await.is_ok());
+
+        std::fs::write(&path, b"not a jar").unwrap();
+        let Some(VendoredJarCopies::Unchecked(what)) =
+            vendored_jar_versioned_copies(root, &ent, &rec).await
+        else {
+            panic!("not checked");
+        };
+        assert!(
+            what.starts_with(&format!("{rel} could not be checked for unpatched copies")),
+            "{what}"
+        );
+        // Verification has its own word for that jar.
+        assert_eq!(
+            verify_vendored_patch_record(root, &ent, &rec)
+                .await
+                .unwrap_err(),
+            "vendor_artifact_unreadable"
+        );
+
+        // Not a jar: none of this check's business.
+        let other = format!(".socket/vendor/nuget/{UUID}/lib.1.0.nupkg");
+        std::fs::create_dir_all(root.join(&other).parent().unwrap()).unwrap();
+        std::fs::write(root.join(&other), b"not a jar").unwrap();
+        let ent = entry("nuget", UUID, &other);
+        assert_eq!(vendored_jar_versioned_copies(root, &ent, &rec).await, None);
     }
 
     #[tokio::test]
