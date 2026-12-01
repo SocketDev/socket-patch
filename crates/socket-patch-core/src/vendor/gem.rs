@@ -114,7 +114,7 @@ use crate::patch::path_safety::is_safe_single_segment;
 use crate::patch::redirect::gem_line_tail_blocks_edit;
 use crate::utils::fs::{atomic_write_bytes_preserving_mode, read_regular_to_string};
 use crate::utils::line_endings::{self, to_lf, LineEndings};
-use crate::utils::path_spelling::PathNeedle;
+use crate::utils::path_spelling::{canonical_path_text, PathNeedle};
 use crate::utils::purl::{build_gem_purl, parse_gem_purl, purl_qualifier};
 
 use super::common::{
@@ -2223,14 +2223,20 @@ pub async fn revert_gem_opts(
         version: version.into_owned(),
     };
     let mut files = RevertFiles::new(project_root);
-    // Whether either file still names the entry's copy dir, in any spelling
-    // and any case, read before any record is reverted so that only the
-    // user's own edits count. A file that cannot be read may name it.
+    // Whether either file still names the entry's copy dir, or a copy of
+    // this gem under another patch uuid (a re-vendor that was interrupted,
+    // a merge that kept an older ledger: this entry may hold the only
+    // pre-vendor originals of that wiring), in any spelling and any case.
+    // Read before any record is reverted, so that only the user's own edits
+    // count. A file that cannot be read may name one.
     let needle = PathNeedle::keep(&uuid_dir_rel);
     let mut referenced = false;
     for name in [GEMFILE_LOCK, GEMFILE] {
         referenced |= match files.text(name).await {
-            Ok(Some(file)) => needle.found_in(file.text()),
+            Ok(Some(file)) => {
+                needle.found_in(file.text())
+                    || names_a_vendored_copy_of(file.text(), &own.name, &own.version)
+            }
             Ok(None) => false,
             Err(_) => true,
         };
@@ -2265,10 +2271,10 @@ pub async fn revert_gem_opts(
                 warnings.push(VendorWarning::new(
                     super::LOCK_ENTRY_REMOVED_CODE,
                     format!(
-                        "{} holds nothing vendor wrote for {key} any more, and neither \
-                         {GEMFILE} nor {GEMFILE_LOCK} names {uuid_dir_rel} (the gem was \
-                         removed from the project or moved to another release); nothing \
-                         to restore",
+                        "{} no longer carries what vendor wrote for {key}, and neither \
+                         {GEMFILE} nor {GEMFILE_LOCK} names a vendored copy of the gem \
+                         any more (it was removed from the project, moved to another \
+                         release or pointed at another source); nothing to restore",
                         w.file
                     ),
                 ));
@@ -2330,6 +2336,27 @@ pub async fn revert_gem_opts(
         KeepPolicy::OnDrift,
     )
     .await
+}
+
+/// Whether a line of `text` (a Gemfile or a Gemfile.lock) names a
+/// socket-patch copy of the gem `name` at `version` under any patch uuid:
+/// a path below `.socket/vendor/gem/` with a `<name>-<version>` segment
+/// (the copy dir, or a platform copy `<name>-<version>-<platform>`), in any
+/// spelling and any ASCII case. Errs towards `true`: the caller keeps an
+/// artifact and a ledger entry while it holds.
+fn names_a_vendored_copy_of(text: &str, name: &str, version: &str) -> bool {
+    let vendor_dir = PathNeedle::keep(".socket/vendor/gem");
+    let segment = format!("/{name}-{version}").to_ascii_lowercase();
+    text.split('\n')
+        .filter(|line| vendor_dir.found_in(line))
+        .any(|line| {
+            let line = canonical_path_text(line).to_ascii_lowercase();
+            line.match_indices(&segment).any(|(at, _)| {
+                // `rack-3.2.6` is not `rack-3.2.60` or `rack-3.2.6.1`.
+                !line[at + segment.len()..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.')
+            })
+        })
 }
 
 // ── Gemfile editing ──────────────────────────────────────────────────────────
@@ -6526,6 +6553,65 @@ mod tests {
             assert!(outcome.kept_artifact, "{what}");
             assert_eq!(read_pair(&root).await, (gemfile, lock), "{what}");
             assert!(root.join(copy_rel()).exists(), "{what}");
+        }
+    }
+
+    /// The files route the gem through a copy under ANOTHER patch uuid (a
+    /// re-vendor that was interrupted, a merge that kept an older ledger):
+    /// the project is still vendored and this entry may hold the only
+    /// pre-vendor originals, so it is drift, not a dropped gem. A copy of
+    /// another gem, or of another release, under that uuid is no such
+    /// reference.
+    #[tokio::test]
+    async fn revert_keeps_an_entry_whose_gem_is_wired_to_another_uuid() {
+        const OTHER: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        let (tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let (result, entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        let entry = entry.unwrap();
+        let (gemfile, lock) = read_pair(&root).await;
+        let (gemfile, lock) = (gemfile.replace(UUID, OTHER), lock.replace(UUID, OTHER));
+        assert!(gemfile.contains(OTHER) && lock.contains(OTHER));
+        tokio::fs::write(root.join(GEMFILE), &gemfile)
+            .await
+            .unwrap();
+        tokio::fs::write(root.join(GEMFILE_LOCK), &lock)
+            .await
+            .unwrap();
+
+        let outcome = revert_gem(&entry, &root, false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.drift_skipped(), "{:?}", outcome.warnings);
+        assert!(!outcome.lock_entry_removed(), "{:?}", outcome.warnings);
+        assert!(outcome.kept_artifact);
+        assert_eq!(read_pair(&root).await, (gemfile, lock));
+        assert!(root.join(copy_rel()).exists());
+        drop(tmp);
+
+        let other = format!(".socket/vendor/gem/{OTHER}");
+        for (line, names) in [
+            (format!("  remote: {other}/rack-3.2.6"), true),
+            (format!("gem 'rack', path: '{other}/rack-3.2.6/'"), true),
+            (format!("  remote: {other}/rack-3.2.6-x86_64-linux"), true),
+            (
+                format!(
+                    "gem 'rack', path: '{}\\RACK-3.2.6'",
+                    other.replace('/', "\\")
+                ),
+                true,
+            ),
+            (format!("  remote: {other}/rack-3.2.60"), false),
+            (format!("  remote: {other}/rack-3.2.6.1"), false),
+            (format!("  remote: {other}/rack-test-3.2.6"), false),
+            (format!("  remote: {other}/rackup-3.2.6"), false),
+            ("  remote: vendor/forks/rack-3.2.6".to_string(), false),
+        ] {
+            assert_eq!(
+                names_a_vendored_copy_of(&line, "rack", "3.2.6"),
+                names,
+                "{line}"
+            );
         }
     }
 

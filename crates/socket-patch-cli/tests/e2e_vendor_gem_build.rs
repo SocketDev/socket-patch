@@ -2259,7 +2259,17 @@ fn gem_vendor_dropped_gem_is_cleaned_up_by_every_undo_command() {
 
         // The user's edit, with real bundler.
         let edit = match how {
-            "remove" => bundle(&proj, &["remove", DEP], false),
+            // Bundler <= 2.1 edits only the Gemfile on `remove`; the
+            // install that follows re-locks, as it does for such a user.
+            "remove" => {
+                let remove = bundle(&proj, &["remove", DEP], false);
+                assert!(
+                    remove.status.success(),
+                    "{what}: `bundle remove` (test premise):\n{}",
+                    String::from_utf8_lossy(&remove.stderr)
+                );
+                bundle(&proj, &["install"], false)
+            }
             _ => {
                 let version = purl.rsplit('@').next().unwrap();
                 let other = if version == "3.1.8" { "3.1.9" } else { "3.1.8" };
