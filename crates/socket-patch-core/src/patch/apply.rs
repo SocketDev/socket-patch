@@ -762,6 +762,14 @@ struct FileOp {
 /// The sibling name an original is kept under during a [`PackageWrite`].
 const SAVED_PREFIX: &str = ".socket-orig-";
 
+/// The sibling names an optional change is staged under, and its original
+/// kept under, during a [`PackageWrite`] (see
+/// [`PackageWrite::stage_optional_write`]). They are not the names of a
+/// package file's stage and original, so [`sweep_optional_leftovers`] can
+/// remove them at any age without ever taking one of those.
+const OPTIONAL_STAGE_PREFIX: &str = ".socket-optional-stage-";
+const OPTIONAL_SAVED_PREFIX: &str = ".socket-optional-orig-";
+
 /// The sibling name an original is left under when [`PackageWrite::undo`]
 /// could not put it back. [`sweep_stale_stages`] never removes it: it is
 /// the only copy of what the file held.
@@ -827,30 +835,37 @@ pub(crate) async fn sweep_stale_stages(
 ///
 /// A stage of a package file is left alone for [`STALE_STAGE_AGE`], in
 /// case a write in another project's run is about to rename it: taking it
-/// would fail that package. An optional change fails nothing when its
-/// stage is gone (the write that owns it goes on, and says the change was
-/// not made), so its leftovers need not wait, and must not: the run that
-/// finishes an interrupted one comes seconds after it and may be the last
-/// to look at the package (a rollback drops the patch's record).
+/// would fail that package. An optional change is staged under names of
+/// its own, which are the only ones removed here, and it fails nothing
+/// when its stage is gone (the write that owns it goes on, and says the
+/// change was not made). So its leftovers need not wait, and must not: the
+/// run that finishes an interrupted one comes seconds after it and may be
+/// the last to look at the package (a rollback drops the patch's record).
 pub(crate) async fn sweep_optional_leftovers(dir: &Path, file: &str) {
     let (dir, file) = (dir.to_path_buf(), file.to_string());
     crate::utils::fs::run_blocking(move || {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return;
         };
-        let leftovers: Vec<PathBuf> = entries
-            .flatten()
-            .filter(|entry| is_stale_stage(entry, std::time::Duration::ZERO))
-            .filter(|entry| {
-                // `<prefix><file>-<uuid>`: the hyphenated uuid is 36 long.
-                entry.file_name().to_str().is_some_and(|name| {
-                    [".socket-stage-", SAVED_PREFIX].iter().any(|prefix| {
+        // `<prefix><file>-<uuid>`, and not a directory (`DirEntry::metadata`
+        // does not follow a symlink).
+        let is_leftover = |entry: &std::fs::DirEntry| {
+            let name = entry.file_name();
+            let named = name.to_str().is_some_and(|name| {
+                [OPTIONAL_STAGE_PREFIX, OPTIONAL_SAVED_PREFIX]
+                    .iter()
+                    .any(|prefix| {
                         name.strip_prefix(prefix)
                             .and_then(|rest| rest.strip_prefix(file.as_str()))
-                            .is_some_and(|uuid| uuid.len() == 37)
+                            .and_then(|rest| rest.strip_prefix('-'))
+                            .is_some_and(|uuid| uuid::Uuid::try_parse(uuid).is_ok())
                     })
-                })
-            })
+            });
+            named && entry.metadata().is_ok_and(|meta| !meta.is_dir())
+        };
+        let leftovers: Vec<PathBuf> = entries
+            .flatten()
+            .filter(is_leftover)
             .map(|entry| entry.path())
             .collect();
         if leftovers.is_empty() {
@@ -983,7 +998,20 @@ impl PackageWrite {
         content: &[u8],
         expected_hash: &str,
     ) -> std::io::Result<Option<String>> {
-        use crate::utils::fs::{stage_blocking, StageAttrs, StageMode, StageSync};
+        self.stage(pkg_path, file_name, content, expected_hash, false)
+    }
+
+    /// [`PackageWrite::stage_write`], or
+    /// [`PackageWrite::stage_optional_write`] when `optional`.
+    fn stage(
+        &mut self,
+        pkg_path: &Path,
+        file_name: &str,
+        content: &[u8],
+        expected_hash: &str,
+        optional: bool,
+    ) -> std::io::Result<Option<String>> {
+        use crate::utils::fs::{stage_blocking_as, StageAttrs, StageMode, StageSync};
         let normalized = normalize_file_path(file_name);
         // SECURITY: refuse to write through a key that escapes the package dir.
         if !is_safe_relative_subpath(normalized) {
@@ -993,6 +1021,21 @@ impl PackageWrite {
             ));
         }
         let dest = pkg_path.join(normalized);
+        // An optional change is renamed last: over a file this write
+        // already changes it would replace what the package's own change
+        // put there. Compared without regard to case, as most file systems
+        // these run on resolve names.
+        if optional {
+            let same = |a: &Path, b: &Path| {
+                a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+            };
+            if self.ops.iter().any(|op| same(&op.dest, &dest)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{file_name} is already changed by this write"),
+                ));
+            }
+        }
 
         // Hash-check the in-memory content BEFORE touching disk: a corrupt
         // blob errors out before any disk write.
@@ -1028,7 +1071,12 @@ impl PackageWrite {
         if crate::utils::group_commit::capture_write(&dest, content, existing.is_some()) {
             return Ok(None);
         }
-        let staged = stage_blocking(&dest, content, &attrs, StageSync::Batched)?;
+        let prefix = if optional {
+            OPTIONAL_STAGE_PREFIX
+        } else {
+            ".socket-stage-"
+        };
+        let staged = stage_blocking_as(&dest, prefix, content, &attrs, StageSync::Batched)?;
         let warning = staged.owner_error.as_ref().map(|e| {
             let (uid, gid) = attrs.owner.unwrap_or_default();
             format!(
@@ -1043,7 +1091,7 @@ impl PackageWrite {
             dest,
             staged: Some(staged),
             saved: None,
-            optional: false,
+            optional,
             skipped: None,
         });
         Ok(warning)
@@ -1054,8 +1102,10 @@ impl PackageWrite {
     /// device flush and renamed after them, but a failure to set its
     /// original aside or to rename it is kept for
     /// [`PackageWrite::optional_failure`] instead of failing the write and
-    /// putting every other file back. On `Err` nothing was staged and the
-    /// write goes on without it.
+    /// putting every other file back. Its stage and its set-aside original
+    /// carry names of their own (see [`sweep_optional_leftovers`]). On
+    /// `Err` nothing was staged and the write goes on without it: a file
+    /// this write already changes is refused.
     pub(crate) fn stage_optional_write(
         &mut self,
         pkg_path: &Path,
@@ -1063,13 +1113,7 @@ impl PackageWrite {
         content: &[u8],
         expected_hash: &str,
     ) -> std::io::Result<Option<String>> {
-        let staged_before = self.ops.len();
-        let warning = self.stage_write(pkg_path, file_name, content, expected_hash)?;
-        // A write an open group commit captured staged no change here.
-        if let Some(op) = self.ops.get_mut(staged_before) {
-            op.optional = true;
-        }
-        Ok(warning)
+        self.stage(pkg_path, file_name, content, expected_hash, true)
     }
 
     /// Why an optional change of a committed write was not made; `None`
@@ -1133,7 +1177,12 @@ impl PackageWrite {
         for index in 0..self.ops.len() {
             let op = &mut self.ops[index];
             if op.staged.is_some() && op.existed {
-                let saved = crate::utils::fs::stage_path(&op.dest, SAVED_PREFIX);
+                let prefix = if op.optional {
+                    OPTIONAL_SAVED_PREFIX
+                } else {
+                    SAVED_PREFIX
+                };
+                let saved = crate::utils::fs::stage_path(&op.dest, prefix);
                 if let Err(source) = save_original(&op.dest, &saved) {
                     if op.optional {
                         op.skipped = Some(source.to_string());
@@ -1319,6 +1368,36 @@ pub(crate) async fn stage_optional_change(
         (write, staged)
     })
     .await
+}
+
+/// Make the optional change `content` of `file` in `dir` on its own, for a
+/// run that writes no file of a package: staged, flushed, renamed and
+/// closed like one that rides a package's write, under the same names.
+/// `Ok` with the warnings of a change that was made (an owner that could
+/// not be kept, a set-aside copy that could not be removed); `Err` with
+/// why it was not.
+pub(crate) async fn write_optional_change(
+    dir: &Path,
+    file: &str,
+    content: Vec<u8>,
+) -> Result<Vec<String>, String> {
+    let (write, staged) = stage_optional_change(PackageWrite::new(), dir, file, content).await;
+    let mut warnings: Vec<String> = match staged {
+        Ok(warning) => warning.into_iter().collect(),
+        Err(e) => {
+            abort_package(write).await;
+            return Err(e.to_string());
+        }
+    };
+    let write = commit_package(write)
+        .await
+        .map_err(|e| e.source.to_string())?;
+    let failure = write.optional_failure();
+    warnings.extend(finish_package(write).await);
+    match failure {
+        Some(why) => Err(why),
+        None => Ok(warnings),
+    }
 }
 
 /// [`PackageWrite::commit`]. On `Err` the write is closed and the package
@@ -4942,6 +5021,97 @@ mod tests {
         assert_eq!(std::fs::read(pkg.join("a.py")).unwrap(), b"old a");
         assert_eq!(std::fs::read(meta.join("RECORD")).unwrap(), b"old record");
         assert_eq!(names_in(&pkg), ["a.py"]);
+        assert_eq!(names_in(&meta), ["RECORD"]);
+    }
+
+    /// An optional change is staged, and its original set aside, under
+    /// names of its own, so that what an interrupted write left of it can
+    /// be removed at any age without ever taking the stage of a file of a
+    /// package: [`sweep_optional_leftovers`] removes those names, of that
+    /// file, and nothing else.
+    #[tokio::test]
+    async fn an_optional_change_has_names_of_its_own_and_only_those_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pkg, meta) = package_with_an_optional_file(dir.path());
+        let hash = |bytes: &[u8]| compute_git_sha256_from_bytes(bytes);
+        let mut write = PackageWrite::new();
+        write
+            .stage_write(&pkg, "a.py", b"new a", &hash(b"new a"))
+            .unwrap();
+        write
+            .stage_optional_write(&meta, "RECORD", b"new record", &hash(b"new record"))
+            .unwrap();
+        let stage_name = |index: usize| {
+            let stage = write.ops[index].staged.as_ref().unwrap().stage();
+            stage.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        assert!(
+            stage_name(0).starts_with(".socket-stage-a.py-"),
+            "{}",
+            stage_name(0)
+        );
+        assert!(
+            stage_name(1).starts_with(".socket-optional-stage-RECORD-"),
+            "{}",
+            stage_name(1)
+        );
+        drop(write);
+        assert_eq!(names_in(&meta), ["RECORD"]);
+
+        let uuid = uuid::Uuid::new_v4();
+        let kept = [
+            "RECORD".to_string(),
+            // A package file's stage and set-aside original.
+            format!(".socket-stage-RECORD-{uuid}"),
+            format!("{SAVED_PREFIX}RECORD-{uuid}"),
+            format!("{KEPT_PREFIX}RECORD-{uuid}"),
+            // Another optional file's, and names with no uuid.
+            format!(".socket-optional-stage-METADATA-{uuid}"),
+            format!(".socket-optional-stage-RECORD.bak-{uuid}"),
+            ".socket-optional-stage-RECORD-notes".to_string(),
+        ];
+        for name in &kept[1..] {
+            std::fs::write(meta.join(name), b"x").unwrap();
+        }
+        for name in [
+            format!(".socket-optional-stage-RECORD-{uuid}"),
+            format!(".socket-optional-orig-RECORD-{uuid}"),
+        ] {
+            std::fs::write(meta.join(name), b"left by a killed run").unwrap();
+        }
+        // A directory under a leftover's name is not one.
+        let dir_name = format!(".socket-optional-stage-RECORD-{}", uuid::Uuid::new_v4());
+        std::fs::create_dir(meta.join(&dir_name)).unwrap();
+
+        sweep_optional_leftovers(&meta, "RECORD").await;
+        let mut expected: Vec<String> = kept.to_vec();
+        expected.push(dir_name);
+        expected.sort();
+        assert_eq!(names_in(&meta), expected);
+    }
+
+    /// An optional change of a file the write already changes is refused:
+    /// renamed last, it would replace what the package's own change put
+    /// there.
+    #[test]
+    fn an_optional_change_of_a_file_the_write_already_changes_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, meta) = package_with_an_optional_file(dir.path());
+        let hash = |bytes: &[u8]| compute_git_sha256_from_bytes(bytes);
+        let mut write = PackageWrite::new();
+        write
+            .stage_write(&meta, "RECORD", b"the patch's", &hash(b"the patch's"))
+            .unwrap();
+        for spelling in ["RECORD", "record"] {
+            write
+                .stage_optional_write(&meta, spelling, b"planned", &hash(b"planned"))
+                .expect_err(spelling);
+        }
+        assert_eq!(write.ops.len(), 1);
+        write.commit().unwrap();
+        assert_eq!(write.optional_failure(), None);
+        drop(write);
+        assert_eq!(std::fs::read(meta.join("RECORD")).unwrap(), b"the patch's");
         assert_eq!(names_in(&meta), ["RECORD"]);
     }
 

@@ -1035,12 +1035,17 @@ keeps it in line with the files it patches, and `rollback` / `remove` put it bac
   manifest; the apply rewrites them), as does reinstalling the package and applying again. A
   plain `rollback` drops the patch from the manifest, so an `apply` after it has nothing to
   apply.
-  A stage or set-aside copy the killed run left in the `.dist-info` (`.socket-stage-RECORD-<uuid>`,
-  `.socket-orig-RECORD-<uuid>`) is removed by the next `apply`, `rollback` or `remove` of the
-  package, whatever its age: an uninstall would leave it, and the `.dist-info` directory with
-  it, behind. (Leftovers beside the patched files wait ten minutes, in case another run's write
-  is about to rename them; a `RECORD` stage that goes missing only costs that run its `RECORD`
-  rewrite, which it reports.) A killed run that no run of the package follows leaves them.
+  A stage or set-aside copy the killed run left of its `RECORD` rewrite in the `.dist-info`
+  (`.socket-optional-stage-RECORD-<uuid>`, `.socket-optional-orig-RECORD-<uuid>`) is removed by
+  the next `apply`, `rollback` or `remove` of the package, whatever its age: an uninstall would
+  leave it, and the `.dist-info` directory with it, behind. The rewrite is staged under those
+  names of its own, so removing them at once takes nothing a package needs: a running write
+  whose `RECORD` stage goes missing leaves the rows as they were and reports it. Leftovers of
+  the patch's own files (`.socket-stage-<file>-<uuid>`, `.socket-orig-<file>-<uuid>`) wait ten
+  minutes as everywhere, in case another run's write is about to rename them and would fail
+  without them; that includes the `RECORD` of a patch that replaces `RECORD` itself, for which
+  nothing in the `.dist-info` is removed or rewritten. A killed run that no run of the package
+  follows leaves its leftovers.
 - **Reporting** (`sidecars[]`, joined to the package's event by `purl`, `ecosystem: "pypi"`):
   - `files: [{path: "<name>-<version>.dist-info/RECORD", action: "rewritten"}]` (the path is
     relative to site-packages) when rows were rewritten, appended or removed, as cargo's

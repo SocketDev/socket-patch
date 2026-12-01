@@ -58,8 +58,8 @@ use super::{
 use crate::crawlers::Ecosystem;
 use crate::hash::git_sha256::compute_git_sha256_from_bytes;
 use crate::patch::apply::{
-    apply_file_patch_at, is_missing_path, is_safe_relative_subpath, is_valid_blob_hash,
-    normalize_file_path, read_blob_entry, stage_optional_change, sweep_optional_leftovers,
+    is_missing_path, is_safe_relative_subpath, is_valid_blob_hash, normalize_file_path,
+    read_blob_entry, stage_optional_change, sweep_optional_leftovers, write_optional_change,
     PackageWrite, PatchSources,
 };
 use crate::utils::fs::read_regular_to_bytes;
@@ -339,14 +339,14 @@ async fn locate(package_key: &str, site: &Path) -> Result<Located, Left> {
     })
 }
 
-/// The text of the `RECORD` in `dist_info`. What an interrupted write of
-/// it left there (its stage, its set-aside original) is removed on the
-/// way: an uninstall removes what `RECORD` lists, so such a file would
-/// keep the directory, and with it the distribution, listed as installed.
+/// The text of the `RECORD` in `dist_info`. What an interrupted rewrite
+/// of its rows left there (its stage, its set-aside original) is removed
+/// on the way: an uninstall removes what `RECORD` lists, so such a file
+/// would keep the directory, and with it the distribution, listed as
+/// installed. The rewrite is staged under names of its own, so this never
+/// takes the stage of a `RECORD` that is a file of a patch.
 ///
-/// Only for a `RECORD` the patch does not replace itself: there the stage
-/// in the `.dist-info` is the run's own, of a file of the package, and
-/// removing it fails the package (see [`plan`]).
+/// Only for a `RECORD` the patch does not replace itself (see [`plan`]).
 async fn read_record(dist_info: &Path) -> Result<String, Left> {
     // Neither the directory nor the file is followed through a link: a
     // linked `RECORD` belongs to whatever it points into (an installer's
@@ -586,9 +586,8 @@ pub(crate) async fn plan(
     };
     // Decided before anything in the `.dist-info` is looked at: the engine
     // has staged the patch's files by now, and when `RECORD` is one of
-    // them its stage sits there, under the name a leftover of an
-    // interrupted `RECORD` write has. Nothing may remove it, and no second
-    // `RECORD` may be planned over the one the patch writes.
+    // them its stage sits there. Nothing in the directory is removed, and
+    // no second `RECORD` is planned over the one the patch writes.
     if paths.iter().any(|path| same_record_path(path, &record.rel)) {
         return Plan::left(Left::PatchedRecord);
     }
@@ -765,19 +764,19 @@ impl Plan {
     }
 
     /// Write the new `RECORD` on its own, for a run that writes no other
-    /// file: through the patch engine's own write (a stage beside it,
-    /// synced, renamed over it, so a reader or a crash finds the old file
-    /// or the new one, and an inode an installer's cache shares keeps its
-    /// bytes; a read-only directory is relaxed for the rename and the file
-    /// keeps its mode and owner). Returns the write's warning.
+    /// file: the same optional change, in a write that holds nothing else
+    /// (a stage beside it, synced, renamed over it, so a reader or a crash
+    /// finds the old file or the new one, and an inode an installer's
+    /// cache shares keeps its bytes; a read-only directory is relaxed for
+    /// the rename and the file keeps its mode and owner). Returns the
+    /// write's warnings.
     async fn write(&mut self) -> Option<String> {
         let rewrite = self.rewrite.as_ref()?;
-        let content = rewrite.text.as_bytes();
-        let hash = compute_git_sha256_from_bytes(content);
-        match apply_file_patch_at(&rewrite.dist_info, RECORD, content, &hash).await {
-            Ok(warning) => warning,
-            Err(e) => {
-                self.failure = Some(e.to_string());
+        let content = rewrite.text.clone().into_bytes();
+        match write_optional_change(&rewrite.dist_info, RECORD, content).await {
+            Ok(warnings) => (!warnings.is_empty()).then(|| warnings.join("; ")),
+            Err(why) => {
+                self.failure = Some(why);
                 None
             }
         }
@@ -1690,19 +1689,24 @@ mod tests {
             names
         };
         let uuid = uuid::Uuid::new_v4();
-        // Not `RECORD`'s: the only copy of what a failed undo could not put
-        // back, a fresh stage of a file the patch itself replaces (another
-        // run may be about to rename it), and names that are not stages.
+        // Not leftovers of a `RECORD` rewrite. First the stage and the
+        // set-aside copy of a `RECORD` that is a file of a patch: another
+        // run, of a patch that replaces `RECORD` itself, may be about to
+        // rename that stage, and its package fails without it. Then the
+        // only copy of what a failed undo could not put back, another
+        // file's stage, and names that are not stages.
         let others = [
+            format!(".socket-stage-RECORD-{uuid}"),
+            format!(".socket-orig-RECORD-{uuid}"),
             format!(".socket-kept-RECORD-{uuid}"),
-            format!(".socket-stage-METADATA-{uuid}"),
-            ".socket-stage-RECORD-notes".to_string(),
-            format!(".socket-stage-RECORD.bak-{uuid}"),
+            format!(".socket-optional-stage-METADATA-{uuid}"),
+            ".socket-optional-stage-RECORD-notes".to_string(),
+            format!(".socket-optional-stage-RECORD.bak-{uuid}"),
         ];
         let stage = |site: &Site| {
             for name in [
-                format!(".socket-stage-RECORD-{uuid}"),
-                format!(".socket-orig-RECORD-{uuid}"),
+                format!(".socket-optional-stage-RECORD-{uuid}"),
+                format!(".socket-optional-orig-RECORD-{uuid}"),
             ]
             .iter()
             .chain(&others)
