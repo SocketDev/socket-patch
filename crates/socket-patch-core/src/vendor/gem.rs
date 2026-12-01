@@ -325,22 +325,41 @@ fn version_not_locked_detail(name: &str, version: &str) -> String {
 /// extension ([`native_extensions_remedy`]).
 pub const NATIVE_EXTENSIONS_UNSUPPORTED: &str = "native_extensions_unsupported";
 
-/// Skip code of a gem refused with [`NATIVE_EXTENSIONS_UNSUPPORTED`] that
-/// already holds the selected patch in a mode the refusal names: the
-/// lock pins that patch hosted, or the manifest records it for agent
-/// mode, and every installed copy holds it. An expected skip, not a
-/// failure: the remedy the refusal
-/// offers is already in place, and a run that asked for it again would
-/// fail every time (#2269).
+/// Refusal code of a gem whose Gemfile declaration vendored mode cannot
+/// edit: a `gem` line inside a block, or a direct dependency declared
+/// where no `gem` line names it. The refusal names the mode that can
+/// patch the gem as it is declared.
+pub const GEMFILE_DECLARATION_NOT_EDITABLE: &str = "gemfile_declaration_not_editable";
+
+/// Whether `code` is a refusal that sends the user to another mode for
+/// the gem ([`NATIVE_EXTENSIONS_UNSUPPORTED`],
+/// [`GEMFILE_DECLARATION_NOT_EDITABLE`]), and so becomes the skip
+/// [`GEM_PATCHED_IN_OTHER_MODE`] once the gem holds the selected patch
+/// there.
+pub fn refusal_names_another_mode(code: &str) -> bool {
+    code == NATIVE_EXTENSIONS_UNSUPPORTED || code == GEMFILE_DECLARATION_NOT_EDITABLE
+}
+
+/// Skip code of a gem refused with a code that
+/// [`refusal_names_another_mode`] and that already holds the selected
+/// patch in hosted or agent mode: the lock pins that patch hosted, or the
+/// manifest records it for agent mode, and every installed copy holds it.
+/// An expected skip, not a failure: the remedy the refusal offers is
+/// already in place, and a run that asked for it again would fail every
+/// time (#2269, #2395).
 pub const GEM_PATCHED_IN_OTHER_MODE: &str = "vendor_gem_patched_in_other_mode";
 
 /// The detail of a [`GEM_PATCHED_IN_OTHER_MODE`] skip of the gem `name`,
+/// refused with `refusal` (a code that [`refusal_names_another_mode`]),
 /// which holds the patch `uuid` in `mode` (`hosted` or `agent`).
-pub fn patched_in_other_mode_detail(name: &str, mode: &str, uuid: &str) -> String {
-    format!(
-        "{name} builds a native extension, which vendored mode cannot vendor; it stays patched \
-         in {mode} mode (patch {uuid})"
-    )
+pub fn patched_in_other_mode_detail(refusal: &str, name: &str, mode: &str, uuid: &str) -> String {
+    let why = match refusal {
+        GEMFILE_DECLARATION_NOT_EDITABLE => {
+            format!("vendored mode cannot edit the Gemfile declaration of {name}")
+        }
+        _ => format!("{name} builds a native extension, which vendored mode cannot vendor"),
+    };
+    format!("{why}; it stays patched in {mode} mode (patch {uuid})")
 }
 
 /// The refusals the backend raises for the gem purls of `purls` from
@@ -467,7 +486,7 @@ pub async fn gem_vendor_target_preflight(
                 .map_or(Ok(()), Err)
         })
         .err()
-        .map(|detail| ("gemfile_declaration_not_editable", detail))
+        .map(|detail| (GEMFILE_DECLARATION_NOT_EDITABLE, detail))
 }
 
 async fn gem_prelude(
@@ -990,12 +1009,7 @@ fn gem_edits(
             )
         }) {
         Ok(p) => p,
-        Err(detail) => {
-            return Err(Box::new(refused(
-                "gemfile_declaration_not_editable",
-                detail,
-            )))
-        }
+        Err(detail) => return Err(Box::new(refused(GEMFILE_DECLARATION_NOT_EDITABLE, detail))),
     };
     // ── gemspec development dependency (#985) ────────────────────────────
     let project_root = prelude.gemfile_path.parent().unwrap_or(Path::new("."));
@@ -1006,10 +1020,7 @@ fn gem_edits(
         name,
         version,
     ) {
-        return Err(Box::new(refused(
-            "gemfile_declaration_not_editable",
-            detail,
-        )));
+        return Err(Box::new(refused(GEMFILE_DECLARATION_NOT_EDITABLE, detail)));
     }
     // ── Gemfile.lock edit (pure text surgery, computed before any write) ──
     // A lock-shape failure therefore costs no download / copy / patch and no

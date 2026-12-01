@@ -32,8 +32,9 @@ use crate::commands::agent_download::{
     decide_patch_action, download_patch_records_preflighted, download_patch_records_reusing,
     filter_to_installed_releases, max_vuln_severity, nested_apply_args,
     next_steps as agent_next_steps, patch_event_metadata, record_apply_outcome, recorded_purls,
-    report_lock_failure, roll_back_replaced_patches, run_nested_apply, run_outcome, tag_mode,
-    unwind_new_blobs, vendored_download_refusals, warn_if_manifest_gitignored,
+    report_lock_failure, roll_back_replaced_patches, run_nested_apply, run_outcome,
+    settle_view_judged_refusal, tag_mode, unwind_new_blobs,
+    vendored_download_refusals_and_deferred, warn_if_manifest_gitignored,
     warn_on_vendored_uuid_drift, write_all_patch_blobs, DetachedDownload, PatchAction,
     ALREADY_IN_MANIFEST, BLOB_WRITE_FAILED, RELEASE_NARROWING, REPLACED_PATCH_NOT_RESTORED,
     REPLACED_ROLLED_BACK_UNRECORDED,
@@ -2603,14 +2604,31 @@ async fn run_get_vendored(
         // Human: `Error (<code>): <detail>` on stderr — an error, so it is
         // exempt from `--silent` like every other `Error (…)` line here.
         let vendor_state = load_state(&args.common.project_root()).await;
-        let refusals = Box::pin(vendored_download_refusals(
+        let (refusals, judged_by_view) = Box::pin(vendored_download_refusals_and_deferred(
             &params,
             selected,
             vendor_state.as_ref().map(|s| &s.entries),
             None,
         ))
         .await;
-        if let Some(VendorRefusal { code, detail }) = refusals.get(&patch.purl) {
+        // A hosted gem refused for its declaration, pinned at this patch
+        // and installed: the view in hand tells whether every installed
+        // copy holds the patch (the skip of a gem already patched in
+        // hosted mode) or the refusal stands, here as well (#2395).
+        let settled = match (refusals.get(&patch.purl), judged_by_view.get(&patch.purl)) {
+            (Some(refusal), _) => Some(refusal.clone()),
+            (None, Some((refusal, pin))) => Some(
+                Box::pin(settle_view_judged_refusal(
+                    &args.common,
+                    patch,
+                    refusal,
+                    pin,
+                ))
+                .await,
+            ),
+            (None, None) => None,
+        };
+        if let Some(VendorRefusal { code, detail }) = settled.as_ref() {
             // An expected skip (a gem version this project doesn't lock)
             // is not an error: the same `skipped` event and `[skip]` line
             // as the search path and `scan`, exit 0, nothing written.
