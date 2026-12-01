@@ -872,9 +872,8 @@ For pnpm the rule is narrow:
   member reads the whole project). No directory is skipped by name, so a
   link in `vendor/`, `dist/`, a hidden directory, a package's own
   `node_modules` or a directory that left the workspace counts. A link is
-  resolved, and what lies behind it is not read (but see the link to a
-  file outside the directory, below). Nothing above that directory is
-  read: pnpm writes no link there into a store below it.
+  resolved, never followed. Nothing above that directory is read: pnpm
+  writes no link there into a store below it.
 - An entry is judged when a link that sits outside the store's entries
   resolves into it (into its package, a file of it, or the entry itself),
   or when a link inside a judged entry does. The store's hoist directory,
@@ -942,11 +941,13 @@ judged, as before:
   the `node_modules` of that directory links is not read. A `link:`
   dependency on another checkout is such a link, and so is a
   convenience link to a build tool's output elsewhere on the disk. A
-  link to a file outside is followed one step instead, since node loads
-  the file from where it is: the package links in the `node_modules` of
-  each directory above the file are read as well (a member that left the
-  workspace keeps the links pnpm wrote for it), and every entry is
-  judged when one of those cannot be read;
+  link to a file outside counts the same way when a directory above the
+  file holds a `node_modules`: node loads the file from where it is,
+  with the packages it finds there, and a member that left the
+  workspace keeps the links pnpm wrote for it. The home directory and
+  what lies above it are not looked at for this, so a link to an
+  interpreter under the home directory (a virtualenv's `python`) and a
+  stray `~/node_modules` change nothing;
 - when a link resolves to the store itself, or into it by a path that
   names none of its entries: the store's own path spelled another way (macOS reaches a
   volume under `/System/Volumes/Data` as well, and a file system that
