@@ -1648,20 +1648,29 @@ impl Reactor {
     }
 
     /// Whether the patch `c` is wired for `module`: Maven reads its
-    /// suffixed version there from the version the module declares itself
-    /// or inherits ([`Self::own_versions`]), else from the nearest
-    /// management on the module's chain (a pin, or the project's own
-    /// entry).
+    /// suffixed version there from the nearest management on the module's
+    /// chain (a pin, or the project's own entry), unless the module
+    /// declares a version itself or inherits one
+    /// ([`Self::own_versions`]), which it reads first. A declared
+    /// suffixed version wires it; another plain version is the one it
+    /// builds, and leaves the management to wire what else it reaches; a
+    /// range, the base version or a version that cannot be read may be
+    /// the base, whatever the management says.
     fn covers(&self, module: &str, c: &Coords<'_>) -> bool {
         let sv = c.suffixed_version();
+        let managed = self
+            .managed_version(module, c.group_id, c.artifact_id)
+            .as_deref()
+            == Some(sv.as_str());
         let own = self.own_versions(module, c.group_id, c.artifact_id);
         if own.is_empty() {
-            return self
-                .managed_version(module, c.group_id, c.artifact_id)
-                .as_deref()
-                == Some(sv.as_str());
+            return managed;
         }
-        own.iter().all(|v| v.as_deref() == Some(sv.as_str()))
+        own.iter().all(|own| match own.as_deref() {
+            Some(own) if own == sv => true,
+            Some(own) => managed && !is_range(own) && !is_base_like(own, c.version),
+            None => false,
+        })
     }
 
     /// The versions `module` declares for `g:a`'s main jar itself: the
@@ -6310,6 +6319,15 @@ mod tests {
             let other = selecting(Some(Ok("1.10.0")), Some(Ok("1.11.0")));
             assert_eq!(unwired(&dep(declared), &other), None, "{declared}");
         }
+        // Another plain version is what the module builds, whatever can
+        // be told of the rest: nothing of this patch, as before.
+        let untold = MavenSelection::unavailable("nothing was read");
+        assert_eq!(unwired(&dep("1.11.0"), &untold), None);
+        let why = unwired(&dep("[1.10.0]"), &untold).expect("a range");
+        assert!(
+            why.contains("b/pom.xml may resolve it unpatched (nothing was read)"),
+            "{why}"
+        );
         // The pin is what a version-less declaration reads, and a module
         // that declares the suffixed version reads it there.
         let versionless = dep("").replace("<version></version>", "");
