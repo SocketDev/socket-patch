@@ -3657,18 +3657,21 @@ async fn apply_patches_inner(
                 _ => std::slice::from_ref(pkg_path),
             };
 
-            // Copy CLASS decides FAILURE semantics (never write scope —
-            // patching a shared home's vulnerable copy is fine when it
-            // works): bundle-path store copies are PRIMARY and loud-fail;
-            // `gem env` fallback-home copies (rvm `@global`, system gem
-            // dirs — often root-owned, shared machine-wide) are
-            // BEST-EFFORT once a store copy applied — a mismatch or write
-            // failure there becomes a non-fatal per-copy Skipped warning,
-            // because the copy bundler actually loads is already patched.
-            // With NO store copy the fallback home IS the primary install
-            // (the historic pre-bundle-path layout, and every --global
-            // run) and keeps loud-fail parity. Store copies run first so
-            // best-effort is decidable when the fallback copies come up.
+            // Write scope is the resolver's: a `gem env` home copy that
+            // Bundler does not load for the project (a non-default gem
+            // under an explicit or deployment `path`) belongs to other
+            // projects and is not in `copy_paths` (#2313). Copy CLASS
+            // decides the FAILURE semantics of the copies that are:
+            // bundle-path store copies are PRIMARY and loud-fail;
+            // `gem env` home copies (rvm `@global`, system gem dirs —
+            // often root-owned, shared machine-wide) are BEST-EFFORT once
+            // a store copy applied — a mismatch or write failure there
+            // becomes a non-fatal per-copy Skipped warning, because the
+            // copy bundler actually loads is already patched. With NO store
+            // copy the home copy IS the primary install (Bundler using
+            // system gems, a default gem, and every --global run) and
+            // keeps loud-fail parity. Store copies run first so
+            // best-effort is decidable when the home copies come up.
             let (store_copies, home_copies): (Vec<&PathBuf>, Vec<&PathBuf>) = copy_paths
                 .iter()
                 .partition(|p| gem_store_dirs.iter().any(|s| p.starts_with(s)));

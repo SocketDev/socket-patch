@@ -845,8 +845,10 @@ pub(crate) fn collapse_to_first(multi: HashMap<String, Vec<PathBuf>>) -> HashMap
 
 /// For each ecosystem in the partitioned map, create the crawler, discover
 /// source paths, and look up the given PURLs. Returns a unified `purl ->
-/// [paths]` map carrying EVERY physical copy (npm nests duplicates). Used
-/// by `apply`, which patches all copies.
+/// [paths]` map carrying EVERY physical copy (npm nests duplicates) the
+/// project consumes: a Cargo or gem copy it never builds or loads is left
+/// out (see the two `retain_*` calls). Used by `apply`, which patches all
+/// of them, and by `vendor` to ask whether they all hold a patch.
 pub async fn find_all_packages_for_purls(
     partitioned: &HashMap<Ecosystem, Vec<String>>,
     options: &CrawlerOptions,
@@ -871,6 +873,7 @@ pub async fn find_all_packages_for_purls(
     )
     .await;
     retain_locked_cargo_copies(&mut found, options).await;
+    retain_bundler_loaded_gem_copies(&mut found, options).await;
     found
 }
 
@@ -900,11 +903,14 @@ async fn retain_locked_cargo_copies(
 /// a `gem env` home (the system gems, an rbenv or asdf home, `~/.gem`)
 /// while the project installs into an explicit or deployment `path`
 /// (`RubyCrawler::bundler_unused_system_gem_homes`). Bundler fetches every
-/// non-default gem into that path, so such a copy is not one the project
-/// runs, and an unpatched one must not block an attestation (#1098).
-/// Default gems stay: Bundler loads those from the system home under any
-/// path. A purl left with no copy is dropped. Only the read-only
-/// verifiers (`vex`, `apply --check`) call this.
+/// non-default gem into that path, so such a copy belongs to other
+/// projects on the machine: patching it would change their code and
+/// nothing this project runs (#2313), and an unpatched one must not block
+/// an attestation (#1098). Default gems stay: Bundler loads those from the
+/// system home under any path. A purl left with no copy is dropped, so it
+/// reads as not installed. Only the commands that patch or attest call
+/// this: rollback and remove still find the copy, since an earlier release
+/// may have patched it.
 async fn retain_bundler_loaded_gem_copies(
     copies: &mut HashMap<String, Vec<PathBuf>>,
     options: &CrawlerOptions,
@@ -1415,7 +1421,7 @@ pub async fn find_manifest_package_copies_reusing(
             .map(|(_, paths)| paths),
     )
     .await;
-    // Only the gem copies Bundler loads for the project.
+    // Only the gem copies Bundler loads for the project, as for `apply`.
     retain_bundler_loaded_gem_copies(&mut copies, &crawler_options).await;
     copies.retain(|_, paths| !paths.is_empty());
     // Verification also READS a `.bundle/config` bundle path the crawler

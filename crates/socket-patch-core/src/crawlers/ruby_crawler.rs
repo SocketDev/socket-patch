@@ -832,14 +832,15 @@ impl RubyCrawler {
         )
     }
 
-    /// The `gem env` homes Bundler never loads this project's gems from,
-    /// for read-only verifiers (`vex`): [`Self::get_gem_paths`] keeps them
-    /// as apply write targets for default gems, but under an explicit or
-    /// deployment `path` Bundler fetches every other gem into that path, so
-    /// an unpatched copy there is not one the project runs (#1098). Empty
-    /// in global / `--global-prefix` mode and whenever Bundler uses system
-    /// gems. A home that is also one of the project's Bundler stores is
-    /// never listed.
+    /// The `gem env` homes Bundler never loads this project's gems from.
+    /// [`Self::get_gem_paths`] keeps them for default gems, but under an
+    /// explicit or deployment `path` Bundler fetches every other gem into
+    /// that path, so a non-default copy there is not one the project runs:
+    /// `apply` does not write it (#2313), and the read-only verifiers
+    /// (`vex`, `apply --check`) do not judge it (#1098). Empty in global /
+    /// `--global-prefix` mode and whenever Bundler uses system gems. A
+    /// home that is also one of the project's Bundler stores is never
+    /// listed.
     pub async fn bundler_unused_system_gem_homes(&self, options: &CrawlerOptions) -> Vec<PathBuf> {
         if options.global || options.global_prefix.is_some() {
             return Vec::new();
@@ -859,8 +860,8 @@ impl RubyCrawler {
     /// gem homes for the project at `cwd`: a Ruby project with no
     /// deployment store under the default `vendor/bundle` and no explicit
     /// install `path` ([`bundler_sets_explicit_path`], which also counts
-    /// `deployment`). The one answer both the stale-install guard
-    /// ([`Self::bundler_install_homes`]) and `vex`
+    /// `deployment`). The one answer the stale-install guard
+    /// ([`Self::bundler_install_homes`]), `apply` and `vex`
     /// ([`Self::bundler_unused_system_gem_homes`]) use.
     async fn bundler_uses_system_gems(cwd: &Path, discovery: &BundleStoreDiscovery) -> bool {
         if discovery.default_root_has_stores || !Self::has_bundler_manifest(cwd).await {
@@ -1506,8 +1507,9 @@ pub(crate) fn bundler_sets_explicit_path(tiers: BundlerPathTiers) -> bool {
 /// Whether the installed gem dir `copy` (`<home>/gems/<name>-<version>`)
 /// is a default gem: its spec sits in `<home>/specifications/default/`.
 /// Bundler loads a default gem from the system home even under an explicit
-/// `path`, so a verifier that drops the unused `gem env` homes
-/// ([`RubyCrawler::bundler_unused_system_gem_homes`]) still judges it.
+/// `path`, so `apply` still patches it and a verifier still judges it
+/// where they drop every other copy in the unused `gem env` homes
+/// ([`RubyCrawler::bundler_unused_system_gem_homes`]).
 pub fn is_default_gem_copy(copy: &Path) -> bool {
     let (Some(dir_name), Some(home)) = (copy.file_name(), copy.parent().and_then(Path::parent))
     else {
