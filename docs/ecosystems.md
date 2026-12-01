@@ -800,32 +800,44 @@ copies the install loads, so they skip a pnpm store entry that no link
 reaches, as they skip one in Bun's store, which Bun never prunes. A link
 reaches an entry from:
 
-- the `node_modules` of an importer: the project root, and every
-  workspace member named by the lockfile pnpm writes in the store or by
-  `pnpm-lock.yaml`;
+- any `node_modules` the crawl searches (see the top of this section): the
+  project root's, each workspace member's, and the one a directory keeps
+  after it leaves the workspace, since node run from there still loads
+  what its links reach;
+- the `node_modules` of a workspace member named by the lockfile pnpm
+  writes in the store or by `pnpm-lock.yaml`, wherever it sits (a member
+  that is not on disk links nothing);
 - the store's hoist directory, `node_modules/.pnpm/node_modules`;
 - the `node_modules` of an entry that is itself reached (a transitive
-  dependency has no other link);
-- any other `node_modules` in which the crawl found a copy of the package
-  being checked.
+  dependency has no other link).
 
-A copy that a link reaches is always judged, whatever its entry is named:
-an unpatched one still omits the patch (`not_applied`) or warns
-(`vendored_tree_out_of_sync`). Where the links cannot all be read, every
-entry is judged, as before:
+A copy in an entry that such a link reaches is always judged, whatever the
+entry is named: an unpatched one still omits the patch (`not_applied`) or
+warns (`vendored_tree_out_of_sync`). A link in a `node_modules` that the
+crawl does not search and no lockfile names (below `dist/` or a hidden
+directory, or outside the project) is not read, as a package installed
+there is not found.
+
+Where the links cannot all be read, every entry is judged, as before:
 
 - on Windows, where pnpm links directories with junctions;
+- when the crawl does not search the store's own `node_modules` as a real
+  directory of its project: a run from inside a workspace member, or a
+  `node_modules` that is a link to another checkout's (a git worktree
+  that shares an install), whose lockfiles describe that other project;
 - under `node-linker=hoisted` or `shamefully-hoist` (a `publicHoistPattern`
   of `*`), or a store layout other than the one pnpm 6 to 12 write;
 - when `virtualStoreDir` moved the virtual store, or the install record
   (`node_modules/.modules.yaml`) or the lockfile in the store is missing
   or unreadable;
-- when the store, a `node_modules`, a `@scope` directory, a link or
-  `pnpm-lock.yaml` cannot be read;
-- when one of the two lockfiles names a workspace member that is not a
-  directory, or lists its importers in a layout pnpm does not write;
-- when an importer's `node_modules` or the hoist directory holds a
-  package as a real directory, which the isolated linker never writes;
+- when the store, the type of one of its entries, a `node_modules`, a
+  `@scope` directory, a link or `pnpm-lock.yaml` cannot be read;
+- when one of the two lockfiles names a workspace member that is on disk
+  and is not a directory, or does not list its importers the way pnpm
+  writes them (a merge conflict left in the file, for one);
+- when the `node_modules` of the project or of a member that a lockfile
+  names, or the hoist directory, holds a package as a real directory,
+  which the isolated linker never writes;
 - when no link reaches the store at all.
 
 `rollback` and `remove` restore an unlinked entry too: a later install
