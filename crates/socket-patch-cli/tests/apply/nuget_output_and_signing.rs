@@ -9,8 +9,10 @@
 //! copies of it. No network and no .NET SDK.
 //!
 //! * `nuget_stale_output_copies` is a run warning (`warnings[]`, a
-//!   `Warning:` line for a person) of `apply` and `rollback`. It never
-//!   changes a status or an exit code, and a global run does not raise it.
+//!   `Warning:` line for a person) of `apply` and `rollback`, and of an
+//!   agent-mode `scan` that replaces a recorded patch (driven here against
+//!   a stand-in for the patch API). It never changes a status or an exit
+//!   code, and a global run does not raise it.
 //! * `nuget_assembly_signature_invalidated` is a `sidecars[]` record of its
 //!   own beside the package's (a `Note:` line for a person), on the run
 //!   that writes the assembly.
@@ -18,6 +20,8 @@
 use std::path::{Path, PathBuf};
 
 use socket_patch_core::patch::sidecars::nuget_signing::fixtures::{assembly, Assembly};
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::common::{
     git_sha256, parse_json_envelope, run_with_env, write_blob, write_minimal_manifest, PatchEntry,
@@ -211,7 +215,8 @@ fn apply_names_stale_output_copies_and_invalidated_signatures() {
              package's file into the output it writes, one configuration per run: rebuild or \
              republish each output listed, or delete it. Output written to another directory \
              was not searched. 1 more file with that name holds other bytes (another version, \
-             or a trimmed or ReadyToRun-compiled output) and was not judged.",
+             a file an earlier run replaced, or a trimmed or ReadyToRun-compiled output) and \
+             was not judged.",
             shown("bin/Debug/net8.0/Newtonsoft.Json.dll")
         )]
     );
@@ -366,4 +371,233 @@ fn output_behind_a_symbolic_link_is_not_read() {
     let env = project.run_json(&["apply"]);
     assert_eq!(env["summary"]["applied"], 1, "{env}");
     assert_eq!(stale_details(&env), Vec::<String>::new(), "{env}");
+}
+
+/// A patch that replaces another one changing the same files is written
+/// over the earlier patch's file (the default policy overwrites content an
+/// earlier Socket patch wrote). Output built from the earlier patch is
+/// named as holding a file the run replaced, beside the output that still
+/// holds the unpatched file: each copy once, by what it holds.
+#[test]
+fn apply_over_an_earlier_patch_names_output_that_still_holds_it() {
+    let project = Project::new();
+    let earlier = signed_assembly(b"an earlier patch's!");
+    // The package holds the earlier patch's file, whose blob is stored.
+    std::fs::write(project.assembly(), &earlier).unwrap();
+    write_blob(
+        &project.cwd.join(".socket"),
+        &git_sha256(&earlier),
+        &earlier,
+    );
+    project.write("bin/Debug/net8.0/Newtonsoft.Json.dll", &earlier);
+    project.write("bin/Release/net8.0/Newtonsoft.Json.dll", &project.original);
+
+    let env = project.run_json(&["apply"]);
+    assert_eq!(env["summary"]["applied"], 1, "{env}");
+    assert_eq!(std::fs::read(project.assembly()).unwrap(), project.patched);
+    let remedy = "`dotnet build` (or `dotnet publish`) copies the package's file into the \
+                  output it writes, one configuration per run: rebuild or republish each output \
+                  listed, or delete it. Output written to another directory was not searched.";
+    assert_eq!(
+        stale_details(&env),
+        [
+            format!(
+                "{PURL}: 1 copy of Newtonsoft.Json.dll under this project's bin and publish \
+                 directories still holds the unpatched file: {}. An application run from that \
+                 output loads the unpatched code. {remedy}",
+                shown("bin/Release/net8.0/Newtonsoft.Json.dll")
+            ),
+            format!(
+                "{PURL}: 1 copy of Newtonsoft.Json.dll under this project's bin and publish \
+                 directories still holds the file this run replaced in the package: {}. The \
+                 package's file was replaced, not what was built from it. {remedy}",
+                shown("bin/Debug/net8.0/Newtonsoft.Json.dll")
+            ),
+        ],
+        "{env}"
+    );
+}
+
+/// The patch API stand-in of the replacement test: it serves exactly one
+/// patch for the package, `uuid`, changing `files` (path in the package,
+/// original bytes, patched bytes).
+async fn serve_patch(server: &MockServer, purl: &str, uuid: &str, files: &[(&str, &[u8], &[u8])]) {
+    use base64::Engine as _;
+    const ORG: &str = "test-org";
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "packages": [{
+                "purl": purl,
+                "patches": [{
+                    "uuid": uuid, "purl": purl,
+                    "tier": "free", "cveIds": [], "ghsaIds": [],
+                    "severity": "high", "title": "patch replacement fixture"
+                }]
+            }],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            "^/v0/orgs/{ORG}/patches/by-package/.+$"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "patches": [{
+                "uuid": uuid, "purl": purl,
+                "publishedAt": "2024-01-01T00:00:00Z",
+                "description": "x", "license": "MIT", "tier": "free",
+                "vulnerabilities": {}
+            }],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(server)
+        .await;
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let files: serde_json::Map<String, serde_json::Value> = files
+        .iter()
+        .map(|(file, before, after)| {
+            (
+                format!("package/{file}"),
+                serde_json::json!({
+                    "beforeHash": git_sha256(before),
+                    "afterHash": git_sha256(after),
+                    "blobContent": b64(after),
+                    "beforeBlobContent": b64(before),
+                }),
+            )
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "uuid": uuid,
+            "purl": purl,
+            "publishedAt": "2024-01-01T00:00:00Z",
+            "files": files,
+            "vulnerabilities": {},
+            "description": "x", "license": "MIT", "tier": "free",
+        })))
+        .mount(server)
+        .await;
+}
+
+/// An agent-mode `scan` that replaces a recorded patch with one that
+/// changes fewer files rolls the recorded patch back and applies the new
+/// one. Output built from the replaced patch is named once, as holding
+/// files the run replaced in the package: the package is patched again by
+/// the same run, so they are neither "the unpatched file" nor "the patched
+/// file" of a rollback.
+#[tokio::test]
+async fn a_replaced_patch_left_in_build_output_is_named_once() {
+    const PURL: &str = "pkg:nuget/acme.lib@1.0.0";
+    const LIB: &str = "lib/net6.0/Acme.Lib.dll";
+    const EXTRA: &str = "lib/net6.0/Acme.Extra.dll";
+    let lib = signed_assembly(b"lib: the vulnerable code");
+    let lib_a = signed_assembly(b"lib: patch A's code!!!!!");
+    let lib_b = signed_assembly(b"lib: patch B's code!!!!!");
+    let extra = signed_assembly(b"extra: vulnerable code");
+    let extra_a = signed_assembly(b"extra: patch A's code!");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path().join("app");
+    let at = |rel: &str| rel.split('/').fold(cwd.clone(), |p, part| p.join(part));
+    let write = |rel: &str, bytes: &[u8]| {
+        let path = at(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+    };
+    write("app.csproj", b"<Project Sdk=\"Microsoft.NET.Sdk\" />");
+    let packages = at("pkgs");
+    write(
+        "obj/project.assets.json",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 3,
+            "targets": {},
+            "libraries": { "acme.lib/1.0.0": { "type": "package", "path": "acme.lib/1.0.0" } },
+            "packageFolders": { packages.to_str().unwrap(): {} }
+        }))
+        .unwrap()
+        .as_bytes(),
+    );
+    write("pkgs/acme.lib/1.0.0/acme.lib.nuspec", b"<package/>");
+    write(&format!("pkgs/acme.lib/1.0.0/{LIB}"), &lib);
+    write(&format!("pkgs/acme.lib/1.0.0/{EXTRA}"), &extra);
+
+    let server = MockServer::start().await;
+    let scan = || {
+        let (code, stdout, stderr) = run_with_env(
+            &cwd,
+            &[
+                "scan",
+                "--json",
+                "--yes",
+                "--mode",
+                "agent",
+                "--ecosystems",
+                "nuget",
+                "--cwd",
+                cwd.to_str().unwrap(),
+            ],
+            &[
+                ("NUGET_PACKAGES", packages.to_str().unwrap()),
+                ("SOCKET_API_URL", &server.uri()),
+                ("SOCKET_API_TOKEN", "fake-token-for-test"),
+                ("SOCKET_ORG_SLUG", "test-org"),
+            ],
+        );
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        parse_json_envelope(&stdout)
+    };
+
+    // Patch A changes both assemblies; the project is then built from it.
+    serve_patch(
+        &server,
+        PURL,
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        &[(LIB, &lib, &lib_a), (EXTRA, &extra, &extra_a)],
+    )
+    .await;
+    let first = scan();
+    assert_eq!(
+        std::fs::read(at(&format!("pkgs/acme.lib/1.0.0/{LIB}"))).unwrap(),
+        lib_a
+    );
+    assert_eq!(stale_details(&first), Vec::<String>::new(), "{first}");
+    write("bin/Debug/net8.0/Acme.Lib.dll", &lib_a);
+    write("bin/Debug/net8.0/Acme.Extra.dll", &extra_a);
+
+    // Patch B changes one of them: the scan rolls A back and applies B.
+    serve_patch(
+        &server,
+        PURL,
+        "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        &[(LIB, &lib, &lib_b)],
+    )
+    .await;
+    let second = scan();
+    assert_eq!(
+        std::fs::read(at(&format!("pkgs/acme.lib/1.0.0/{LIB}"))).unwrap(),
+        lib_b
+    );
+    assert_eq!(
+        std::fs::read(at(&format!("pkgs/acme.lib/1.0.0/{EXTRA}"))).unwrap(),
+        extra
+    );
+    assert_eq!(
+        stale_details(&second),
+        [format!(
+            "{PURL}: 2 copies of Acme.Extra.dll and Acme.Lib.dll under this project's bin and \
+             publish directories still hold the file this run replaced in the package: {}, {}. \
+             The package's file was replaced, not what was built from it. `dotnet build` (or \
+             `dotnet publish`) copies the package's file into the output it writes, one \
+             configuration per run: rebuild or republish each output listed, or delete it. \
+             Output written to another directory was not searched.",
+            shown("bin/Debug/net8.0/Acme.Extra.dll"),
+            shown("bin/Debug/net8.0/Acme.Lib.dll")
+        )],
+        "{second}"
+    );
 }

@@ -20,7 +20,7 @@ use socket_patch_core::patch::sidecars::{
     maven as maven_sidecars, nuget_signing, SidecarAdvisoryCode, SidecarRecord,
 };
 use socket_patch_core::telemetry::{track_patch_applied, track_patch_apply_failed, TelemetryAuth};
-use socket_patch_core::utils::nuget_output_copies::{self, PatchedPackage};
+use socket_patch_core::utils::nuget_output_copies::{self, Held, PatchedPackage};
 use socket_patch_core::utils::purl::parse_golang_purl;
 use socket_patch_core::utils::purl::{normalize_purl, strip_purl_qualifiers};
 use socket_patch_core::utils::purl_key::PurlKey;
@@ -2100,7 +2100,7 @@ pub(crate) async fn run_locked(
             .await;
             run_warnings.extend(
                 stale_output
-                    .warnings(nuget_output_copies::Direction::Applied)
+                    .warnings()
                     .into_iter()
                     .map(|(code, detail)| RunWarning { code, detail }),
             );
@@ -2784,19 +2784,34 @@ impl NugetNotes {
     /// Note the package of `result`, a NuGet apply over the record's
     /// `files`: its files that hold the patch now, written by this run or
     /// found patched. A dry run's would-write file is not there yet.
+    ///
+    /// An output copy with a file's original bytes holds the unpatched
+    /// file. One with the bytes this run wrote over, when those were not
+    /// the original, holds a file the run replaced: an earlier patch's
+    /// (the default policy overwrites nothing else), as when one patch
+    /// replaces another that changes the same files.
     fn note_patched(&mut self, result: &ApplyResult, files: &HashMap<String, PatchFileInfo>) {
         if !result.success {
             return;
         }
         let mut package = PatchedPackage::new(&result.package_key, Path::new(&result.package_path));
         for (key, info) in files {
-            let patched = result.files_patched.contains(key)
-                || result
-                    .files_verified
-                    .iter()
-                    .any(|v| v.file == *key && v.status == VerifyStatus::AlreadyPatched);
-            if patched {
-                package.track(key, &info.before_hash, &info.after_hash);
+            let written = result.files_patched.contains(key);
+            let verified = result.files_verified.iter().find(|v| v.file == *key);
+            let patched =
+                written || verified.is_some_and(|v| v.status == VerifyStatus::AlreadyPatched);
+            if !patched {
+                continue;
+            }
+            package.track(key, Held::Unpatched, &info.before_hash, &info.after_hash);
+            // The mismatch-overwrite signature (`mismatch_overwritten_files`).
+            let overwritten = verified
+                .filter(|v| {
+                    written && v.expected_hash.is_some() && v.current_hash != v.expected_hash
+                })
+                .and_then(|v| v.current_hash.as_deref());
+            if let Some(overwritten) = overwritten {
+                package.track(key, Held::Replaced, overwritten, &info.after_hash);
             }
         }
         if !package.is_empty() {

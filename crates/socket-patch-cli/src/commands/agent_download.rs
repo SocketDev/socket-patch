@@ -947,6 +947,7 @@ async fn rollback_pass(
             super::rollback::InnerSelection::Scope {
                 purls: &purls,
                 announce_empty: false,
+                replacing: true,
             },
             &super::rollback::superseded_by_hosted(&todo, &context.hosted_pins),
             &context.api_client,
