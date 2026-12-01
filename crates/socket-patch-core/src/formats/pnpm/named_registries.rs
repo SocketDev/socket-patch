@@ -690,15 +690,45 @@ pub(crate) fn routes(text: &str, owned: &Owned) -> Vec<(HostedOverride, String)>
         .collect()
 }
 
-/// Whether `text` (a pnpm-workspace.yaml) sets its registry map or its
-/// override map in a shape this reader cannot follow ([`locate`]): what
-/// the file routes then cannot be told, and [`routes`] and [`declared`]
-/// read such a map as empty.
+/// Whether `text` (a pnpm-workspace.yaml) may route releases in a way this
+/// reader cannot follow, so that a reader that finds no route there
+/// cannot say the file declares none ([`routes`] and [`declared`] read
+/// such a file as declaring nothing):
+///
+/// - a document that is not a single block mapping (a flow-style root,
+///   several documents), of which no key is read;
+/// - a registry map or an override map set more than once, on one line
+///   with entries, or with an entry that is not a one-line `key: value`
+///   ([`locate`]);
+/// - a `registries` map, pnpm 12's other spelling of the registry map.
+///
+/// An empty inline mapping or a null (`overrides: {}`, `~`) declares
+/// nothing, and is read as that.
 pub(crate) fn routes_unreadable(text: &str) -> bool {
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    [MapKind::Registry, MapKind::Override]
-        .into_iter()
-        .any(|kind| matches!(locate(&lines, kind.key()), Located::Unsupported(_)))
+    let values_of = |name: &str| -> Vec<&str> {
+        lines
+            .iter()
+            .filter_map(|line| top_level_key(line))
+            .filter(|(key, _)| key.as_str() == name)
+            .map(|(_, value)| value)
+            .collect()
+    };
+    let declares_nothing = |name: &str| match values_of(name).as_slice() {
+        [value] => {
+            let value: String = strip_comment(value).split_whitespace().collect();
+            matches!(value.as_str(), "{}" | "~" | "null")
+        }
+        _ => false,
+    };
+    block_insert_point(&lines).is_err()
+        || !values_of("registries").is_empty()
+        || [MapKind::Registry, MapKind::Override]
+            .into_iter()
+            .any(|kind| {
+                matches!(locate(&lines, kind.key()), Located::Unsupported(_))
+                    && !declares_nothing(kind.key())
+            })
 }
 
 /// Whether the file holds an entry of ours in any of the maps.

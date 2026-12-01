@@ -2072,6 +2072,20 @@ async fn vex_attests_a_routed_pin_only_while_the_workspace_file_routes_it() {
         assert_eq!(attested, 1, "{case}: after the re-scan:\n{said}");
     }
 
+    // A member with a lock of its own, run on its own: the route is in
+    // the workspace file above it, which pnpm reads and this run does not.
+    let tmp = tempfile::tempdir().unwrap();
+    let member = tmp.path().join("packages").join("a");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        tmp.path().join("pnpm-workspace.yaml"),
+        format!("packages:\n  - 'packages/*'\nsharedWorkspaceLockfile: false\n{registry}{route}"),
+    )
+    .unwrap();
+    write_project(&member, &[KEPT.routed()], None, &routed_lock);
+    let (attested, said) = vex_from_the_lock(&member, &server);
+    assert_eq!(attested, 1, "a member run on its own:\n{said}");
+
     // An unwind still finds the pin it has to restore.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

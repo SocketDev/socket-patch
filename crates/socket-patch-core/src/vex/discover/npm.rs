@@ -1092,9 +1092,13 @@ async fn extract_pnpm_lock(
 /// registry, at an address that serves the lock's tarball. Only a route
 /// the lock itself records is asked for, as with a vendored override
 /// ([`confirm_pnpm_overrides`]). A workspace file that cannot be read, or
-/// that sets either map in a shape the reader does not follow, may declare
-/// the route, so the ref then stands as it did before this check. A Rush
+/// that may route in a shape the reader does not follow
+/// ([`routes_unreadable`]), may declare the route, so the ref then stands
+/// as it did before this check; so does the ref of a workspace member run
+/// on its own, whose settings are in the workspace file above it. A Rush
 /// lock is installed with Rush's own settings.
+///
+/// [`routes_unreadable`]: crate::formats::pnpm::named_registries::routes_unreadable
 async fn confirm_pnpm_routes(
     ctx: &DiscoverCtx<'_>,
     file: &str,
@@ -1119,6 +1123,15 @@ async fn confirm_pnpm_routes(
     let Ok(workspace) = ctx.read_advisory_text_if_present(PNPM_WORKSPACE).await else {
         return;
     };
+    // A member of a workspace declared above it: pnpm reads the settings
+    // of that file, which this run does not.
+    if workspace.is_none()
+        && ctx.disk_root().is_some_and(|root| {
+            crate::utils::pnpm_workspace::governing_workspace_file(root).is_some()
+        })
+    {
+        return;
+    }
     let workspace = workspace.as_deref().map(strip_bom);
     if workspace.is_some_and(routes_unreadable) {
         return;
@@ -6906,6 +6919,16 @@ packages:
                 "`overrides` does not declare",
             ),
             (
+                "an emptied inline overrides map",
+                Some(format!("{head}{named}overrides: {{}}\n")),
+                "`overrides` does not declare",
+            ),
+            (
+                "a null registry map",
+                Some(format!("{head}namedRegistries: ~\n{routed}")),
+                "`namedRegistries` does not declare `socket-7c8d9e0f`",
+            ),
+            (
                 "the registry at another patch's address",
                 Some(format!(
                     "{head}namedRegistries:\n  socket-7c8d9e0f: {other}\n{routed}"
@@ -6948,6 +6971,21 @@ packages:
                 "inline registries",
                 lock.clone(),
                 format!("{head}namedRegistries: {{socket-7c8d9e0f: '{registry}'}}\n{routed}"),
+            ),
+            (
+                "a flow-style document",
+                lock.clone(),
+                format!(
+                    "{{packages: ['.'], namedRegistries: {{socket-7c8d9e0f: '{registry}'}}, \
+                     overrides: {{'leaf@1.0.0': 'socket-7c8d9e0f:1.0.0'}}}}\n"
+                ),
+            ),
+            (
+                "pnpm 12's registries map",
+                lock.clone(),
+                format!(
+                    "{head}registries:\n  '{registry}':\n    prefix: socket-7c8d9e0f\n{routed}"
+                ),
             ),
             ("no route recorded", lock_with(""), format!("{head}{named}")),
         ] {
