@@ -2748,6 +2748,25 @@ async fn scan_project(
         .filter(|pkg| args.common.purl_ecosystem_selected(&pkg.purl))
         .collect();
 
+    // Agent mode patches installed copies in place, and its apply step
+    // leaves alone a gem copy Bundler never loads for the project (another
+    // project's gem in a `gem env` home, under an explicit or deployment
+    // `path`). A gem with no other copy, and not in the lock, is not this
+    // project's: it is not a candidate (#2313). Strictly AFTER the
+    // `scanned_purls` capture, so a prune still counts the copy as
+    // installed and keeps a record an earlier release wrote for it.
+    let filtered_crawled = if apply {
+        discovery::without_unloaded_gems(
+            filtered_crawled,
+            &supplement_purls,
+            &lockfile_only,
+            &crawler_options,
+        )
+        .await
+    } else {
+        filtered_crawled
+    };
+
     let package_specs: Vec<&String> = args
         .packages
         .iter()
@@ -3991,15 +4010,9 @@ async fn scan_project(
     // direct dependencies, so PyPI packages always count. The lockfile
     // inventory leaves out a gem the Bundler lock holds only as
     // precompiled platform builds; the lock names it too.
-    let locked_purls = || {
-        lockfile_only
-            .entries
-            .iter()
-            .map(|entry| entry.purl.as_str())
-            .chain(lockfile_only.platform_gems.iter().map(String::as_str))
-    };
-    let locked: HashSet<PurlKey> = locked_purls().map(PurlKey::new).collect();
-    let complete_locks: HashSet<Ecosystem> = locked_purls()
+    let locked: HashSet<PurlKey> = lockfile_only.locked_purls().map(PurlKey::new).collect();
+    let complete_locks: HashSet<Ecosystem> = lockfile_only
+        .locked_purls()
         .filter_map(Ecosystem::from_purl)
         .filter(|eco| *eco != Ecosystem::Pypi)
         .collect();

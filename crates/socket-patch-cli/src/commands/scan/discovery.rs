@@ -61,6 +61,51 @@ pub(crate) struct LockfileSupplement {
     pub(crate) stale_hub_pins: Vec<HostedPin>,
 }
 
+impl LockfileSupplement {
+    /// Every purl the project's lockfiles resolve: `entries`, and the
+    /// gems the Bundler lock holds only as precompiled platform builds,
+    /// which the inventory leaves out and the lock names all the same.
+    pub(crate) fn locked_purls(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .iter()
+            .map(|entry| entry.purl.as_str())
+            .chain(self.platform_gems.iter().map(String::as_str))
+    }
+}
+
+/// `crawled` without the gems an agent-mode scan leaves alone: a gem that
+/// `apply` has no copy to write for
+/// ([`crate::ecosystem_dispatch::gems_apply_never_writes`]: its every copy
+/// sits in a `gem env` home Bundler never loads the project's gems from,
+/// so it is another project's) and that the project's lock does not list.
+/// Selecting its patch would download and record one the apply step then
+/// reports as not installed (#2313). A gem the lock lists stays, so its
+/// record is there for the `bundle install` that puts it in the project's
+/// path. A supplement (`supplement_purls`) stays too: its path is a
+/// placeholder.
+pub(crate) async fn without_unloaded_gems(
+    crawled: Vec<socket_patch_core::crawlers::types::CrawledPackage>,
+    supplement_purls: &HashSet<String>,
+    lockfile_only: &LockfileSupplement,
+    options: &socket_patch_core::crawlers::CrawlerOptions,
+) -> Vec<socket_patch_core::crawlers::types::CrawledPackage> {
+    let locked: HashSet<PurlKey> = lockfile_only.locked_purls().map(PurlKey::new).collect();
+    let unlisted = crawled
+        .iter()
+        .filter(|pkg| {
+            !supplement_purls.contains(&pkg.purl) && !locked.contains(&PurlKey::new(&pkg.purl))
+        })
+        .map(|pkg| (pkg.purl.clone(), pkg.path.clone()));
+    let unloaded = crate::ecosystem_dispatch::gems_apply_never_writes(unlisted, options).await;
+    if unloaded.is_empty() {
+        return crawled;
+    }
+    crawled
+        .into_iter()
+        .filter(|pkg| !unloaded.contains(&pkg.purl))
+        .collect()
+}
+
 /// Inventory the project's lockfile(s) and fabricate crawl entries for
 /// dependencies that are not installed. The fabricated `path` is the
 /// WOULD-BE install dir — every consumer degrades safely on a nonexistent

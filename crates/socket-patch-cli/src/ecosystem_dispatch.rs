@@ -946,6 +946,44 @@ async fn retain_bundler_loaded_gem_copies(
     copies.retain(|_, paths| !paths.is_empty());
 }
 
+/// The gems of `crawled` (a purl and the copy of it a crawl found) that
+/// agent `apply` has no copy to write for: every installed copy is one
+/// Bundler never loads for the project
+/// ([`retain_bundler_loaded_gem_copies`]). For an agent-mode scan, which
+/// must not select a patch its apply step then reports as not installed
+/// (#2313). A crawl reports one copy per gem, so a gem that copy rules out
+/// is looked up again the way `apply` looks it up: another gem home may
+/// hold it as a default gem.
+pub(crate) async fn gems_apply_never_writes(
+    crawled: impl IntoIterator<Item = (String, PathBuf)>,
+    options: &CrawlerOptions,
+) -> HashSet<String> {
+    let mut copies: HashMap<String, Vec<PathBuf>> = crawled
+        .into_iter()
+        .filter(|(purl, _)| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
+        .map(|(purl, path)| (purl, vec![path]))
+        .collect();
+    let crawled: Vec<String> = copies.keys().cloned().collect();
+    retain_bundler_loaded_gem_copies(&mut copies, options).await;
+    let ruled_out: Vec<String> = crawled
+        .into_iter()
+        .filter(|purl| !copies.contains_key(purl))
+        .collect();
+    if ruled_out.is_empty() {
+        return HashSet::new();
+    }
+    let written: HashSet<PurlKey> =
+        find_all_packages_for_purls(&partition_purls(&ruled_out, None), options, true)
+            .await
+            .keys()
+            .map(|purl| PurlKey::new(purl))
+            .collect();
+    ruled_out
+        .into_iter()
+        .filter(|purl| !written.contains(&PurlKey::new(purl)))
+        .collect()
+}
+
 /// Multi-copy variant of `find_packages_for_rollback` (qualified-aware
 /// merge). Used by `rollback`, which restores every physical copy.
 pub async fn find_all_packages_for_rollback(
