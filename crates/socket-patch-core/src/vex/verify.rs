@@ -66,10 +66,11 @@ pub struct VerifyOutcome {
     pub unpatched_copies: Vec<(String, PathBuf)>,
     /// Maven: `(purl, what)` for each installed jar of a failed purl whose
     /// record members all verify while the jar, a multi-release one, holds
-    /// one of them again under `META-INF/versions/<n>/` without the patch
-    /// ([`MULTI_RELEASE_UNPATCHED_COPY`], the purl's reason). `what` names
-    /// the jar, the member and the versioned paths. These are not in
-    /// `unpatched_copies`: running `apply` again does not change them.
+    /// one of them again under `META-INF/versions/<n>/` without the patch,
+    /// or could not be checked for one ([`MULTI_RELEASE_UNPATCHED_COPY`],
+    /// the purl's reason). `what` names the jar, the member and the
+    /// versioned paths, and says why no statement is emitted. These are not
+    /// in `unpatched_copies`: running `apply` again does not change them.
     pub multi_release_copies: Vec<(String, String)>,
     /// The subset of `applied` that is attested with nothing applied: in
     /// every installed copy, no file of the patch is part of the build
@@ -491,7 +492,10 @@ async fn multi_release_copies(
         let shown = jar.display().to_string();
         let checked =
             crate::patch::multi_release::check_file_off_thread(jar, record.files.clone()).await;
-        found.extend(checked.map(|finding| finding.describe(&shown)));
+        found
+            .extend(checked.map(|finding| {
+                format!("{}; {}", finding.describe(&shown), finding.no_statement())
+            }));
     }
     found
 }

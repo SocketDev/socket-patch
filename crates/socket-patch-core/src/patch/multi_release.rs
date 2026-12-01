@@ -118,6 +118,24 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// Whether an unpatched copy is established: the jar was read, a
+    /// runtime reads its versioned entries, and one of them is not the
+    /// patch's. Otherwise the jar, or a copy in it, could not be checked:
+    /// there may be no such copy, and nothing shows it.
+    pub fn established(&self) -> bool {
+        self.unchecked.is_none()
+    }
+
+    /// Why `vex` writes no statement for the jar, as a clause to follow
+    /// [`Self::describe`]: what would clear it differs between a copy that
+    /// is there and a jar that could not be checked.
+    pub fn no_statement(&self) -> &'static str {
+        match self.established() {
+            true => "no statement is emitted until the patch changes that copy as well",
+            false => "no statement is emitted for a jar that could not be checked",
+        }
+    }
+
     /// The finding as a clause about the jar `jar` (a file name or a path),
     /// with no closing stop.
     pub fn describe(&self, jar: &str) -> String {
@@ -444,9 +462,13 @@ mod tests {
             found(&bytes, &record()),
             [(CLASS.to_string(), vec![V9.to_string()])]
         );
-        let text = check_bytes(&bytes, &record())
-            .unwrap()
-            .describe("b-1.0.jar");
+        let finding = check_bytes(&bytes, &record()).unwrap();
+        assert!(finding.established());
+        assert_eq!(
+            finding.no_statement(),
+            "no statement is emitted until the patch changes that copy as well"
+        );
+        let text = finding.describe("b-1.0.jar");
         assert_eq!(
             text,
             "b-1.0.jar carries an unpatched copy of a/B.class at META-INF/versions/9/a/B.class; \
@@ -777,7 +799,11 @@ mod tests {
         let died = off_thread(|| panic!("the zip reader gave up"))
             .await
             .expect("a finding");
-        assert!(died.copies.is_empty());
+        assert!(died.copies.is_empty() && !died.established());
+        assert_eq!(
+            died.no_statement(),
+            "no statement is emitted for a jar that could not be checked"
+        );
         let why = died.unchecked.clone().expect("not judged");
         assert!(why.starts_with("the check did not finish ("), "{why}");
         assert!(

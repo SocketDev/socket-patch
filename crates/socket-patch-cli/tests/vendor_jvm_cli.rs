@@ -1430,12 +1430,12 @@ fn multi_release_unpatched_copy_degrades_vendor_and_withholds_vex() {
     }
 }
 
-/// A vendored jar that cannot be opened cannot be checked for versioned
-/// copies, and a jar that is not checked is not attested. With
-/// verification, `vex` refuses it under verification's own reason, as
-/// before. Under `--no-verify`, which skips that verification, `vex` used
-/// to write `not_affected` for it; now it omits the package as one whose
-/// jar could not be checked.
+/// A vendored jar that cannot be opened, or is not there, cannot be
+/// checked for versioned copies, and a jar that is not checked is not
+/// attested. With verification, `vex` refuses it under verification's own
+/// reason, as before. Under `--no-verify`, which skips that verification,
+/// `vex` used to write `not_affected` for it; now it omits the package as
+/// one whose jar could not be checked.
 #[test]
 fn a_vendored_jar_that_cannot_be_opened_is_not_attested_under_no_verify() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1491,11 +1491,41 @@ fn a_vendored_jar_that_cannot_be_opened_is_not_attested_under_no_verify() {
         )],
         "{env}"
     );
+    const UNCHECKED: &str = "foo-1.0-socket.1d3c1fd2.jar could not be checked for unpatched \
+                             copies of the patched members under META-INF/versions";
+    const NO_STATEMENT: &str = "no statement is emitted for a jar that could not be checked.";
+    let said = env.to_string();
     assert!(
-        env.to_string().contains(
-            "foo-1.0-socket.1d3c1fd2.jar could not be checked for unpatched copies of the \
-             patched members under META-INF/versions"
-        ),
+        said.contains(UNCHECKED) && said.contains(NO_STATEMENT),
+        "{env}"
+    );
+    assert!(!vex.exists(), "{env}");
+
+    // The jar gone altogether: the same two answers.
+    std::fs::remove_file(&tree_jar).unwrap();
+    let env = run(false);
+    assert_eq!(
+        events(&env),
+        [(
+            purl("foo"),
+            "skipped".to_string(),
+            "vendor_artifact_missing".to_string()
+        )],
+        "{env}"
+    );
+    let env = run(true);
+    assert_eq!(
+        events(&env),
+        [(
+            purl("foo"),
+            "skipped".to_string(),
+            "multi_release_unpatched_copy".to_string()
+        )],
+        "{env}"
+    );
+    let said = env.to_string();
+    assert!(
+        said.contains(UNCHECKED) && said.contains(NO_STATEMENT),
         "{env}"
     );
     assert!(!vex.exists(), "{env}");

@@ -536,11 +536,14 @@ async fn multi_release_warning(
     // The check is over, and with it its hold on the bytes.
     let jar = std::sync::Arc::try_unwrap(shared).unwrap_or_else(|shared| (*shared).clone());
     let warning = found.map(|found| {
+        let next = match found.established() {
+            true => "The patch has to change that copy too; vendoring again does not",
+            false => "A jar that could not be checked is not taken for patched",
+        };
         VendorWarning::new(
             super::jvm::gradle::DEGRADED,
             format!(
-                "reason: multi_release_unpatched_copy: {}. The patch has to change that copy \
-                 too; vendoring again does not",
+                "reason: multi_release_unpatched_copy: {}. {next}",
                 found.describe(leaf)
             ),
         )
@@ -5785,7 +5788,9 @@ mod tests {
             unread.detail.starts_with(
                 "reason: multi_release_unpatched_copy: lib-1.0.jar could not be checked for \
                  unpatched copies of the patched members under META-INF/versions ("
-            ),
+            ) && unread
+                .detail
+                .ends_with(". A jar that could not be checked is not taken for patched"),
             "{}",
             unread.detail
         );

@@ -1012,8 +1012,8 @@ fn describe_check_failure(reason: &str) -> &'static str {
         }
         MULTI_RELEASE_UNPATCHED_COPY => {
             "the patch's files are in place, but a jar holds a patched class again for newer \
-             Java releases, without the patch; `apply` cannot change that copy, the patch has \
-             to list it"
+             Java releases without the patch (`apply` cannot change that copy, the patch has \
+             to list it), or could not be checked for such a copy"
         }
         _ => "an installed copy does not verify",
     }
@@ -4947,19 +4947,25 @@ async fn check_versioned_copies(
     let Some(found) = check_file_off_thread(jar, files.clone()).await else {
         return;
     };
-    let base = match args.common.dry_run {
-        true => "Applying patches the class itself and leaves that copy as it is",
+    let kept = match args.common.dry_run {
+        true => "Applying patches the class itself and leaves the rest of the jar as it is",
         false => "The patched class is in place and was left there",
+    };
+    // A copy that is there needs a patch that lists it. A jar that could
+    // not be checked may hold none: all that is known is that it was not
+    // checked.
+    let next = match found.established() {
+        true => {
+            "The patch has to change that copy too, so applying it again does not help: it \
+             takes a patch that lists the versioned copy"
+        }
+        false => "A jar that could not be checked is not reported as patched",
     };
     let copy = IncompleteCopy {
         purl: result.package_key.clone(),
         path: result.package_path.clone(),
         code: UNPATCHED_COPY,
-        detail: format!(
-            "{}. {base}. The patch has to change that copy too, so applying it again does not \
-             help: it takes a patch that lists the versioned copy.",
-            found.describe(&shown)
-        ),
+        detail: format!("{}. {kept}. {next}.", found.describe(&shown)),
     };
     if args.prints_errors() {
         eprintln!("{}", format_patch_incomplete(&copy.purl, &copy.detail));

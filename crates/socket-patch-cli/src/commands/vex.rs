@@ -1161,9 +1161,7 @@ async fn generate_vex(
             purl: purl.clone(),
             reason: CODE.to_string(),
         });
-        let detail =
-            format!("{purl}: {what}; no statement is emitted for a jar that was not checked.");
-        note_warning(warnings, common, CODE, detail);
+        note_warning(warnings, common, CODE, format!("{purl}: {what}."));
     }
 
     // In-run `scan --mode hosted --vex`: the bytes of deps THAT RUN confirmed
@@ -1474,11 +1472,7 @@ async fn generate_vex(
         const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
         let omitted = |f: &FailedPatch| f.purl == purl && f.reason == CODE;
         if outcome.failed.iter().any(omitted) {
-            let detail = format!(
-                "{purl}: {what}; no statement is emitted until the patch changes that copy as \
-                 well (applying it again does not)."
-            );
-            note_warning(warnings, common, CODE, detail);
+            note_warning(warnings, common, CODE, format!("{purl}: {what}."));
         }
     }
 
@@ -2942,8 +2936,8 @@ fn omission_phrase(reason: &str) -> &'static str {
         }
         socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY => {
             "its jar holds a patched class again for newer Java releases \
-             (META-INF/versions), without the patch, and those runtimes load that copy (the \
-             warning above names it)"
+             (META-INF/versions) without the patch, which those runtimes load, or could not \
+             be checked for such a copy (the warning above says which)"
         }
         _ => "the patch could not be verified",
     }

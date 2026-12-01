@@ -939,11 +939,7 @@ pub(crate) async fn plan(
                         plan.gated.push(failed(&cand.key, CODE));
                         plan.notes.push(PlanNote {
                             code: CODE,
-                            detail: format!(
-                                "{}: {what}; no statement is emitted until the patch changes \
-                                 that copy as well (vendoring it again does not).",
-                                cand.key
-                            ),
+                            detail: format!("{}: {what}.", cand.key),
                         });
                         // The key is taken, though it never reaches the view:
                         // a later candidate that resolves to it collides with

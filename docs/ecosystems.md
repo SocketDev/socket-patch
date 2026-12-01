@@ -1682,11 +1682,11 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
     for every other kind of evidence: a hosted pin whose jar no local cache holds
     is attested from the pin alone. So `vex` on a checkout that has not built yet
     writes `not_affected` for a patch whose jar has such a copy, and so does the
-    `--vex` of the `scan --mode hosted` or `get --mode hosted` run that writes or
-    confirms the pin, even when a cache holds the jar: that run attests what it
-    just pinned without reading anything. Run `vex` on a machine that has built
-    the project to have the jar judged. `--no-verify` reads no installed or
-    downloaded jar in any mode.
+    `--vex` of the `scan --mode hosted` run that writes or confirms the pin, even
+    when a cache holds the jar: that run attests what it just pinned without
+    reading anything. Run `vex` on a machine that has built the project to have
+    the jar judged. `--no-verify` reads no installed or downloaded jar in any
+    mode.
 
     Nothing is undone or refused: the base class is patched, which is what a Java 8
     runtime loads. Running the command again does not clear it. It takes a patch that
@@ -2259,9 +2259,10 @@ class again under `META-INF/versions/<n>/`, without the patch, withholds it too
 (`multi_release_unpatched_copy`) wherever `vex` reads the jar: the installed jar in
 agent mode, the committed jar of a vendored tree, and the suffixed jar of a hosted
 pin once a build has downloaded it into a cache `vex` reads. A hosted pin whose jar
-is in no such cache, and the `--vex` of the hosted `scan` that wrote the pin, are
-attested from the pin without the jar being read (see **Other copies of a patched
-class** under [Maven & NuGet caveats](#maven--nuget-caveats)).
+is in no such cache, and the pins that the `--vex` of a `scan --mode hosted` run
+wrote or confirmed, are attested from the pin without the jar being read (see
+**Other copies of a patched class** under
+[Maven & NuGet caveats](#maven--nuget-caveats)).
 
 ## Scala build tools: sbt, Mill, scala-cli
 
