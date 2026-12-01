@@ -1944,20 +1944,24 @@ async fn apply_package_patch_at(
 
     // Maven `~/.m2` checksum files can only be judged against the
     // PRE-patch bytes, so they are read before anything is written (see
-    // `sidecars::maven`). A Gradle hash dir has none.
+    // `sidecars::maven`). A Gradle hash dir has none. A PyPI `RECORD` row
+    // likewise: it is rewritten only when it describes the bytes this
+    // write replaces (see `sidecars::pypi_record`).
+    let to_write: Vec<String> = result
+        .files_verified
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Ready)
+        .map(|v| v.file.clone())
+        .collect();
     let maven_pre = if package_key.starts_with("pkg:maven/")
         && !crate::patch::sidecars::maven::is_gradle_hash_dir(pkg_path)
     {
-        let to_write: Vec<String> = result
-            .files_verified
-            .iter()
-            .filter(|v| v.status == VerifyStatus::Ready)
-            .map(|v| v.file.clone())
-            .collect();
         Some(crate::patch::sidecars::maven::snapshot(pkg_path, &to_write).await)
     } else {
         None
     };
+    let pypi_pre =
+        crate::patch::sidecars::pypi_record::snapshot(package_key, pkg_path, &to_write).await;
 
     // Advisory notes from writes that committed but could not keep an
     // owner or clean up after themselves (see `apply_file_patch_at`);
@@ -2102,9 +2106,11 @@ async fn apply_package_patch_at(
     // The failure also rides a `SidecarRecord` carrying
     // `SidecarAdvisoryCode::SidecarFixupFailed`, so consumers see one
     // shape whether the fixup succeeded, was advisory-only, or failed.
+    // (A PyPI `RECORD` is not such a sidecar: nothing refuses to import a
+    // module over a stale row, so its fixup never fails the package.)
     {
         use crate::patch::sidecars::{
-            dispatch_fixup_with, dispatch_rollback_fixup, fixup_failed_record, maven,
+            dispatch_fixup_with, dispatch_rollback_fixup, fixup_failed_record, maven, PreWrite,
         };
         // Include files verified `AlreadyPatched` alongside the ones
         // written this run: a previous apply that stopped partway left
@@ -2123,13 +2129,17 @@ async fn apply_package_patch_at(
                     .map(|v| v.file.clone()),
             )
             .collect();
-        match dispatch_fixup_with(package_key, pkg_path, &fixup_files, maven_pre.as_ref()).await {
+        let pre = PreWrite {
+            maven: maven_pre.as_ref(),
+            pypi: pypi_pre.as_ref(),
+        };
+        match dispatch_fixup_with(package_key, pkg_path, &fixup_files, pre).await {
             Ok(record) => result.sidecar = record,
             Err(e) => {
                 let not_restored = undo_package(write).await;
                 // Whatever the failed fixup had already rewritten is put
                 // back in line with the restored files. Best-effort.
-                let _ = dispatch_rollback_fixup(package_key, pkg_path, &fixup_files).await;
+                let _ = dispatch_rollback_fixup(package_key, pkg_path, &fixup_files, None).await;
                 if let Some(pre) = &maven_pre {
                     let _ = maven::resync(pkg_path, pre).await;
                 }

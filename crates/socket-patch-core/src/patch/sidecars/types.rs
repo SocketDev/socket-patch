@@ -101,8 +101,10 @@ pub struct SidecarAdvisory {
 /// a non-breaking change; renaming or removing one is breaking.
 ///
 /// Current set (one per real-world scenario we surface):
-/// * `PypiRecordStale` — we didn't rewrite `.dist-info/RECORD`;
-///   `pip check` may flag inconsistency.
+/// * `PypiRecordStale` — `.dist-info/RECORD` rows of patched files were
+///   left describing other bytes (no `RECORD`, a row that was not about
+///   the pre-patch file, a copy conda built, a failed write): tools that
+///   verify an install against it report those files as modified.
 /// * `GemBundleInstallReverts` — `bundle install --redownload`
 ///   will overwrite patched gem files with the cached `.gem`.
 /// * `GoModVerifyFails` — `go mod verify` will report a hash

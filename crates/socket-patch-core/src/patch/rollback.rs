@@ -771,6 +771,18 @@ async fn rollback_package_patch_at(
         .filter(|v| v.status != VerifyRollbackStatus::AlreadyOriginal)
         .map(|v| v.file.as_str())
         .collect();
+    // A PyPI `RECORD` row is put back only when it describes the (patched)
+    // bytes this restore replaces, so they are read before anything is
+    // changed (see `sidecars::pypi_record`).
+    let pypi_pre = {
+        let to_restore: Vec<String> = result
+            .files_verified
+            .iter()
+            .filter(|v| v.status != VerifyRollbackStatus::AlreadyOriginal)
+            .map(|v| v.file.clone())
+            .collect();
+        crate::patch::sidecars::pypi_record::snapshot(package_key, pkg_path, &to_restore).await
+    };
     let mut write = PackageWrite::new();
     // Each changed file, and whether it was deleted.
     let mut changed: Vec<(&String, bool)> = Vec::new();
@@ -877,7 +889,9 @@ async fn rollback_package_patch_at(
     // `.cargo-checksum.json` disagrees with its sources). A resync that
     // fails fails the package and the restored files are put back, so the
     // package stays what its record says: patched. It also rides an
-    // `Error`-severity `sidecar_fixup_failed` record.
+    // `Error`-severity `sidecar_fixup_failed` record. (A PyPI `RECORD` that
+    // cannot be put back never fails the rollback: see
+    // `sidecars::pypi_record`.)
     {
         use crate::patch::sidecars::{
             dispatch_fixup_with, dispatch_rollback_fixup, fixup_failed_record,
@@ -901,13 +915,20 @@ async fn rollback_package_patch_at(
                     .map(|v| v.file.clone()),
             )
             .collect();
-        match dispatch_rollback_fixup(package_key, pkg_path, &resync_files).await {
+        match dispatch_rollback_fixup(package_key, pkg_path, &resync_files, pypi_pre.as_ref()).await
+        {
             Ok(record) => result.sidecar = record,
             Err(e) => {
                 let not_restored = crate::patch::apply::undo_package(write).await;
                 // Whatever the failed resync had already rewritten is put
                 // back in line with the patched files. Best-effort.
-                let _ = dispatch_fixup_with(package_key, pkg_path, &resync_files, None).await;
+                let _ = dispatch_fixup_with(
+                    package_key,
+                    pkg_path,
+                    &resync_files,
+                    crate::patch::sidecars::PreWrite::default(),
+                )
+                .await;
                 let message = if not_restored.is_empty() {
                     format!("sidecar resync failed (the restored files were put back): {e}")
                 } else {

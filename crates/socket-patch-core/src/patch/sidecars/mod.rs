@@ -17,8 +17,12 @@
 //!   `.nupkg`; deletion is the "unknown" state vs. tampering-flag
 //!   for a stale hash). A signed-package `.nupkg.sha512` marker
 //!   surfaces an advisory ALONGSIDE the metadata deletion.
-//! - **PyPI / gem / Go**: advisory only — emit a structured
-//!   advisory so downstream tooling consequences are programmatic.
+//! - **PyPI** ([`pypi_record`]): rewrite the `.dist-info/RECORD` rows of
+//!   the patched files (and put them back on rollback), so an uninstall
+//!   and an integrity check see the files as they are. Only rows that
+//!   described the pre-patch bytes; anything else keeps the advisory.
+//! - **gem / Go**: advisory only — emit a structured advisory so
+//!   downstream tooling consequences are programmatic.
 //! - **Maven** ([`maven`]): a `~/.m2` artifact's `.sha1` / `.md5`
 //!   checksum files are rewritten to the patched bytes — only when
 //!   present AND matching the pre-patch bytes, and put back exactly on
@@ -41,6 +45,7 @@ pub(crate) mod cargo;
 pub mod coursier;
 pub mod maven;
 pub(crate) mod nuget;
+pub mod pypi_record;
 mod types;
 
 pub use types::{
@@ -75,7 +80,7 @@ pub enum SidecarError {
     Malformed { path: String, detail: String },
 }
 
-/// Helper for advisory-only ecosystems (PyPI / gem / Go) — builds a
+/// Helper for advisory-only ecosystems (gem / Go) — builds a
 /// payload with no touched files and a single structured advisory.
 fn advisory_only_payload(
     code: SidecarAdvisoryCode,
@@ -92,13 +97,14 @@ fn advisory_only_payload(
     }
 }
 
-/// What to tell the operator after an in-place patch of a Python package:
-/// its install records still describe the unpatched files, and a reinstall
-/// by whatever installed it reverts the patch. pixi reinstalls everything
+/// What to tell the operator after an in-place patch of a Python package
+/// whose install records still describe the unpatched files (see
+/// [`pypi_record`] for when they do): a reinstall by whatever installed it
+/// reverts the patch. pixi reinstalls everything
 /// in its environments, conda packages and PyPI wheels alike, and usually
 /// ships no `pip` to check with. A conda environment may hold packages pip
 /// installed beside conda's, so both reinstalls are named.
-fn pypi_advisory_message(pkg_path: &Path) -> &'static str {
+pub(super) fn pypi_advisory_message(pkg_path: &Path) -> &'static str {
     use crate::crawlers::pixi_env::{conda_prefix_of, is_pixi_prefix};
     match conda_prefix_of(pkg_path) {
         Some(prefix) if is_pixi_prefix(prefix) => {
@@ -163,18 +169,31 @@ pub async fn dispatch_fixup(
     pkg_path: &Path,
     patched: &[String],
 ) -> Result<Option<SidecarRecord>, SidecarError> {
-    dispatch_fixup_with(package_key, pkg_path, patched, None).await
+    dispatch_fixup_with(package_key, pkg_path, patched, PreWrite::default()).await
 }
 
-/// [`dispatch_fixup`] with the Maven checksum files `maven_pre` captured
-/// BEFORE the write ([`maven::snapshot`]): a checksum file is rewritten only
-/// when it described the pre-patch bytes, which only a pre-write read can
-/// tell. `None` (or a non-Maven package) behaves as [`dispatch_fixup`].
+/// What only a read made BEFORE the write can tell a fixup: whether a
+/// sidecar entry described the bytes the write replaced, and is therefore
+/// this run's to rewrite, or already disagreed with them and is somebody
+/// else's state.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PreWrite<'a> {
+    /// The Maven checksum files that described their artifact
+    /// ([`maven::snapshot`]).
+    pub maven: Option<&'a maven::Snapshot>,
+    /// What each file of a PyPI patch held ([`pypi_record::snapshot`]).
+    pub pypi: Option<&'a pypi_record::Snapshot>,
+}
+
+/// [`dispatch_fixup`] with what was read BEFORE the write (`pre`): a Maven
+/// checksum file, or a PyPI `RECORD` row, is rewritten only when it
+/// described the pre-patch bytes. Without it (or for another ecosystem)
+/// this behaves as [`dispatch_fixup`], which rewrites neither.
 pub async fn dispatch_fixup_with(
     package_key: &str,
     pkg_path: &Path,
     patched: &[String],
-    maven_pre: Option<&maven::Snapshot>,
+    pre: PreWrite<'_>,
 ) -> Result<Option<SidecarRecord>, SidecarError> {
     if patched.is_empty() {
         return Ok(None);
@@ -187,11 +206,9 @@ pub async fn dispatch_fixup_with(
     let payload: Option<SidecarPayload> = match ecosystem {
         Ecosystem::Cargo => cargo::fixup(pkg_path, patched).await?,
         Ecosystem::Nuget => nuget::fixup(pkg_path).await?,
-        Ecosystem::Pypi => Some(advisory_only_payload(
-            SidecarAdvisoryCode::PypiRecordStale,
-            SidecarSeverity::Warning,
-            pypi_advisory_message(pkg_path),
-        )),
+        // Never an error: a `RECORD` that cannot be rewritten keeps the
+        // advisory and the patch.
+        Ecosystem::Pypi => pypi_record::fixup(package_key, pkg_path, patched, pre.pypi).await,
         Ecosystem::Gem => Some(advisory_only_payload(
             SidecarAdvisoryCode::GemBundleInstallReverts,
             SidecarSeverity::Warning,
@@ -208,7 +225,7 @@ pub async fn dispatch_fixup_with(
         // advisories), then a Coursier copy's `.<file>__<algo>` sidecars.
         // Each half has nothing to do (`None`) for the other kinds of copy.
         Ecosystem::Maven => merge_payloads(
-            maven::fixup(pkg_path, maven_pre).await?,
+            maven::fixup(pkg_path, pre.maven).await?,
             coursier::fixup(pkg_path, patched)?,
         ),
         _ => None,
@@ -234,6 +251,9 @@ pub async fn dispatch_fixup_with(
 /// Reports only what it had to change: `None` when the sidecars already
 /// agree with the files (one read each), and for ecosystems whose
 /// "sidecar" is an advisory about a write that did not happen this run. A
+/// PyPI `RECORD` is not part of it: whether a row is this tool's to rewrite
+/// is told by the bytes the file held before the write, which a run that
+/// writes nothing never sees (as with the `~/.m2` checksum files). A
 /// failure is the uniform `sidecar_fixup_failed` record, `failed` naming
 /// the direction.
 pub(crate) async fn recheck(
@@ -286,11 +306,13 @@ fn merge_payloads(a: Option<SidecarPayload>, b: Option<SidecarPayload>) -> Optio
 /// patched bytes; once rollback restores the original bytes those
 /// sidecars are stale in the other direction (e.g. `.cargo-checksum.json`
 /// carrying patched hashes over original sources wedges `cargo build`).
-/// Cargo is the only ecosystem with reversible sidecar state today:
-/// NuGet's `.nupkg.metadata` was *deleted* by apply and its
+/// Cargo's checksum file and a PyPI `RECORD` are the reversible sidecar
+/// state: NuGet's `.nupkg.metadata` was *deleted* by apply and its
 /// `contentHash` cannot be recomputed without the original `.nupkg`,
-/// and the PyPI / gem / Go advisories are apply-oriented — a completed
-/// rollback needs none. `rolled_back` lists the patch-file keys now at
+/// and the gem / Go advisories are apply-oriented — a completed
+/// rollback needs none. `pypi_pre` is what [`pypi_record::snapshot`] read
+/// before the restore: the `RECORD` rows that described those (patched)
+/// bytes are the ones put back. `rolled_back` lists the patch-file keys now at
 /// their original state: the ones restored this run plus any verified
 /// `AlreadyOriginal` (restored by an earlier partial rollback that
 /// never reached this boundary). Same return contract as
@@ -299,6 +321,7 @@ pub(crate) async fn dispatch_rollback_fixup(
     package_key: &str,
     pkg_path: &Path,
     rolled_back: &[String],
+    pypi_pre: Option<&pypi_record::Snapshot>,
 ) -> Result<Option<SidecarRecord>, SidecarError> {
     if rolled_back.is_empty() {
         return Ok(None);
@@ -310,6 +333,11 @@ pub(crate) async fn dispatch_rollback_fixup(
 
     let payload: Option<SidecarPayload> = match ecosystem {
         Ecosystem::Cargo => cargo::resync_after_rollback(pkg_path, rolled_back).await?,
+        // Never an error: a `RECORD` that cannot be put back does not undo
+        // the rollback.
+        Ecosystem::Pypi => {
+            pypi_record::resync_after_rollback(package_key, pkg_path, rolled_back, pypi_pre).await
+        }
         // Coursier copies only: the `~/.m2` checksum files are put back by
         // the rollback itself.
         Ecosystem::Maven => coursier::fixup(pkg_path, rolled_back)?,
@@ -676,6 +704,7 @@ mod tests {
             "pkg:cargo/mycrate@1.0.0",
             pkg,
             &["lib.rs".to_string(), "added.rs".to_string()],
+            None,
         )
         .await
         .unwrap();
@@ -698,8 +727,8 @@ mod tests {
         assert!(post["files"].get("added.rs").is_none());
     }
 
-    /// Rollback dispatcher: advisory-only ecosystems have nothing to
-    /// resync — no record, no spurious apply-oriented advisory.
+    /// Rollback dispatcher: a PyPI copy with no `RECORD` to put back has
+    /// nothing to resync — no record, no spurious apply-oriented advisory.
     #[tokio::test]
     async fn pypi_rollback_dispatch_returns_none() {
         let d = tempfile::tempdir().unwrap();
@@ -707,6 +736,7 @@ mod tests {
             "pkg:pypi/requests@2.28.0",
             d.path(),
             &["package/foo.py".to_string()],
+            None,
         )
         .await
         .unwrap();
@@ -717,7 +747,7 @@ mod tests {
     #[tokio::test]
     async fn empty_rolled_back_returns_none() {
         let d = tempfile::tempdir().unwrap();
-        let out = dispatch_rollback_fixup("pkg:cargo/mycrate@1.0.0", d.path(), &[])
+        let out = dispatch_rollback_fixup("pkg:cargo/mycrate@1.0.0", d.path(), &[], None)
             .await
             .unwrap();
         assert!(out.is_none());
