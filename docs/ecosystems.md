@@ -5123,6 +5123,34 @@ A shared gem home also holds gem versions this project doesn't use: the gems Rub
 mode warns `redirect_gem_version_not_locked`, vendored mode reports a `skipped` event with
 `vendor_gem_version_not_locked` and doesn't download its patch. The run exits 0.
 
+Agent mode (`apply`, and the apply step of `scan --mode agent`) patches installed gems in place,
+and follows the same principle. It writes the copies Bundler loads for the project and no other:
+
+- With a Bundler `path` (`bundle config set --local path vendor/gems`, `BUNDLE_PATH`) or
+  deployment mode, Bundler installs the project's gems into that path, and `apply` patches them
+  there. A copy of the same gem version in a shared gem home is left alone: Bundler never loads it
+  for this project, and another project may. The exception is a default gem, one that ships with
+  Ruby (`json`, `rexml`, ...). Bundler loads it from Ruby's own gem home under any path, so
+  `apply` patches it there. That stops once `vendor/bundle`, the default path, holds the
+  project's gems: `apply` then looks only there, and a default gem is not patched.
+- With no `path`, Bundler installs into the shared gem homes and loads the project's gems from
+  them, so `apply` patches them there. Another project that uses the same gem version then runs
+  the patched code too. Set a `path` (the `bundle config` line above) to keep the patch inside the
+  project.
+
+On a fresh clone with a `path`, run `bundle install` before `apply`. Before it the path holds no
+gem, so `apply` patches nothing and reports the gems as not installed (`0 of 1 targeted patch
+applied, 0 already patched, 1 not found on disk`). It exits 0 when `Gemfile.lock` lists them.
+With no lock that does, a run that matched no installed package at all exits 1, as it does for
+any package that is not installed.
+
+Releases up to 5.1.0 patched a copy in a shared gem home under a `path` as well. `rollback` and
+`remove` still restore such a copy when they find it. Once `vendor/bundle` holds the project's
+gems they look only there too: `rollback` then keeps the patch recorded and warns that the shared
+copy is still patched, naming the command that restores it (`socket-patch rollback <purl> -g`).
+`apply --global` patches the gems in the shared gem homes whatever the project's Bundler settings
+are.
+
 ## Ruby gems: gems vendored mode refuses
 
 Vendored mode rewrites one top-level `gem` line to a `path:` source, and Bundler builds nothing

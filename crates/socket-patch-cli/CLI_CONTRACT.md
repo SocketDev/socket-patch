@@ -498,7 +498,7 @@ The rewriter reads a fixed set of candidate files from the project root: the npm
 - When several confirmed variant purls resolve to one installed dir, ANY of them judging it patched keeps it quiet.
 - Staleness needs **positive evidence** — bytes actually read that are not the patched state — so missing or unreadable files never mark a copy stale.
 - A committed cache-dir archive whose sha256 is readable and differs from the patched artifact's is stale by itself, even with no installed dir at all (a fresh checkout with a committed stale cache). That covers the ruby gem's `<name>-<version>.gem` and each platform build's `<name>-<version>-<platform>.gem`.
-- Standalone `vex` and `apply --check` judge gem copies by the same rule (#1098): when Bundler doesn't use system gems, a copy in a `gem env` home is not one the project loads and is not verified, unless it is a default gem (its spec under `specifications/default/`), which Bundler loads from the system home under any path.
+- Standalone `vex` and `apply --check` judge gem copies by the same rule (#1098): when Bundler doesn't use system gems, a copy in a `gem env` home is not one the project loads and is not verified, unless it is a default gem (its spec under `specifications/default/`), which Bundler loads from the system home under any path. Agent `apply` writes by that rule too (#2313): it leaves such a copy alone (see "Copy classes").
 
 *The refresh* (default; `--no-gem-install-refresh`, env `SOCKET_NO_GEM_INSTALL_REFRESH`, turns it off).
 
@@ -1509,7 +1509,8 @@ the model is **not uniform** today:
   "nothing installed" absence the hosted lockfile basis excuses), while `apply`/`rollback` never
   touch it (#709). Explicit env/config/standalone roots only count when `--cwd` holds a Bundler
   manifest/lockfile. When the default `vendor/bundle` root holds no store, the gem homes `gem env`
-  reports are appended (default gems like rexml/json only ever live there). When the Bundler tier that
+  reports are appended (default gems like rexml/json only ever live there); which of the copies
+  found there are written is the "Copy classes" rule below. When the Bundler tier that
   decides the install path (the first of the app config, the environment and the global config that
   sets `path`, `path.system` or `disable_shared_gems`) sets a truthy `path.system` (Bundler's own
   coercion: anything but `false`/`f`/`no`/`n`/`0`/empty), bundler installs into and loads from the
@@ -1546,13 +1547,38 @@ the model is **not uniform** today:
   *Copy classes (additive to the multi-copy vocabulary):* a copy under a **bundle-path store**
   (config/env/default root) is PRIMARY — a variant mismatch or write failure there fails the run,
   as always. A copy in a **`gem env` fallback home** (rvm `@global`, `--user-install`, system gem
-  dirs — shared, often root-owned) is patched too when it matches and is writable, but becomes
-  BEST-EFFORT once at least one bundle-store copy applied: its mismatch/write failure surfaces as a
-  non-fatal `skipped` event (`errorCode: gem_fallback_home_skipped`, detail names the copy's path
-  and reason; gated stderr twin on the human path) instead of failing a run whose loaded copy is
-  patched. With **no** bundle-store copy (the historic fallback-only layout, and every `--global`
-  run) the fallback-home copy IS the primary install and keeps loud-fail parity with pre-bundle-path
-  `apply`.
+  dirs — shared, often root-owned) is found only while the default `vendor/bundle` root holds no
+  store (above). It is a write target of `apply`, and of the apply that `get` and
+  `scan --mode agent` run, only when Bundler loads it for the project (#2313):
+
+  - when Bundler uses system gems (the rule under "Gem stale-install guard": no deployment store
+    under `vendor/bundle`, and no explicit or deployment `path`), every copy there is the
+    project's and is patched;
+  - under an explicit or deployment `path`, only a default gem (its spec under
+    `specifications/default/`) is patched there: Bundler loads it from the system home under any
+    path. Bundler installs every other gem into the path, so a non-default copy in a `gem env`
+    home belongs to other projects on the machine. It is never written and gets no event. A gem
+    with no other copy is `package_not_installed`, as any package that is not installed: a calm
+    skip (exit 0) when the project's lock resolves it, which is a fresh clone before
+    `bundle install`, and the all-miss error (exit 1) when no lock resolves it and no other
+    targeted patch matched. The discovery crawl of `scan --mode agent` is not narrowed by this
+    rule: it can still select and download a patch for such a copy, which the apply then reports
+    as not installed.
+
+  `apply --check` and `vex` judge the same copies. `rollback` and `remove` resolve without this
+  rule: they restore every copy they find in the `gem env` homes, because a release before this
+  rule may have patched one. A `--global` run patches the `gem env` homes as before. Once the
+  default `vendor/bundle` root holds a store, no local run searches those homes: a default gem
+  there is not patched, and `rollback` leaves a copy an earlier run patched there, keeps its
+  manifest record and names `socket-patch rollback <purl> -g` in a warning.
+
+  A fallback-home copy that is written becomes BEST-EFFORT once at least one bundle-store copy
+  applied: its mismatch/write failure surfaces as a non-fatal `skipped` event
+  (`errorCode: gem_fallback_home_skipped`, detail names the copy's path and reason; gated stderr
+  twin on the human path) instead of failing a run whose loaded copy is patched. With **no**
+  bundle-store copy (Bundler using system gems, a default gem that is in no store, and every
+  `--global` run) the fallback-home copy IS the primary install and keeps loud-fail parity with
+  pre-bundle-path `apply`.
 
 **Intended (gap):** the cwd-only ecosystems *should* also auto-discover per-subproject lockfiles when
 run from the repo root, matching the npm workspace model. The npm-vs-others asymmetry is a known
