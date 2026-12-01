@@ -5152,6 +5152,35 @@ A shared gem home also holds gem versions this project doesn't use: the gems Rub
 mode warns `redirect_gem_version_not_locked`, vendored mode reports a `skipped` event with
 `vendor_gem_version_not_locked` and doesn't download its patch. The run exits 0.
 
+## Ruby gems: vendored gems in a Docker build
+
+A vendored gem is a `path:` gem: its `gem` line in the `Gemfile` and its entry in
+`Gemfile.lock` name the directory `.socket/vendor/gem/<patch-uuid>/<gem>-<version>`, and
+Bundler installs it from there. So `.socket/vendor/` has to be in place wherever
+`bundle install` runs, beside the `Gemfile`.
+
+The usual Dockerfile gem layer copies only `Gemfile` and `Gemfile.lock` and installs before
+the rest of the project is copied (the Dockerfile `rails new` writes does this, to cache the
+gems). After vendoring, that step fails with ``The path `…/.socket/vendor/gem/<patch-uuid>/<gem>-<version>`
+does not exist``. Copy the vendored gems in the same step:
+
+```dockerfile
+COPY Gemfile Gemfile.lock ./
+COPY .socket/vendor ./.socket/vendor
+RUN bundle install
+```
+
+A vendored run says so in its next steps when the project root has a `Dockerfile` or
+`Containerfile` whose stage runs `bundle install` after copying the `Gemfile` or its lock
+(`Gemfile*`, `gems.rb`, `gems.locked`) and before copying the project (`COPY . .`) or
+`.socket`. The check reads the instructions as written: it does not expand build arguments,
+read `.dockerignore`, look at a `RUN` with a bind mount, or read a Dockerfile in another
+directory or under another name. A `.dockerignore` that excludes `.socket` breaks the build
+the same way, also when the whole project is copied first.
+
+Hosted mode needs only the two files in that step (the patched gems come from the patch
+registry), and agent mode changes neither file.
+
 ## Ruby gems: gems vendored mode refuses
 
 Vendored mode rewrites one top-level `gem` line to a `path:` source, and Bundler builds nothing

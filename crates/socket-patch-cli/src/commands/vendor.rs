@@ -4994,6 +4994,18 @@ fn print_vendor_closing(
                     .to_string(),
             );
         }
+        // A gem vendored for Bundler is a `path:` gem: a Dockerfile gem
+        // layer that copies the Gemfile pair alone no longer builds (#2326).
+        let gems = env
+            .events
+            .iter()
+            .filter(|e| e.action == PatchAction::Applied)
+            .filter_map(|e| e.purl.as_deref())
+            .filter(|purl| purl.starts_with("pkg:gem/"))
+            .count();
+        if gems > for_bazel {
+            extra.extend(super::docker_hints::gem_layer_step(&common.cwd));
+        }
         if wired_flavors.contains("bun") && common.cwd.join("bun.lockb").exists() {
             extra.push(
                 "For binary Bun workspaces, also commit the workspace members' \
