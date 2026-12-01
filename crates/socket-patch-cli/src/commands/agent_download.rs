@@ -286,29 +286,6 @@ pub(crate) async fn unwind_new_blobs(blobs_dir: &Path, hashes: &[String]) {
     }
 }
 
-/// Build a file map keyed by path, keeping only files that carry BOTH
-/// hashes — the rule used ONLY for installed-distribution matching in
-/// [`filter_to_installed_releases`]. New files (no `beforeHash`) can
-/// neither identify nor disqualify an installed variant, so they are
-/// excluded here; [`select_installed_variants`] then discriminates on a
-/// non-empty `beforeHash`. Do NOT use this to build manifest records —
-/// see [`files_for_manifest`], which retains patch-added files.
-pub(crate) fn files_with_both_hashes(patch: &PatchResponse) -> HashMap<String, PatchFileInfo> {
-    let mut files = HashMap::new();
-    for (file_path, file_info) in &patch.files {
-        if let (Some(before), Some(after)) = (&file_info.before_hash, &file_info.after_hash) {
-            files.insert(
-                file_path.clone(),
-                PatchFileInfo {
-                    before_hash: before.clone(),
-                    after_hash: after.clone(),
-                },
-            );
-        }
-    }
-    files
-}
-
 /// The result line of a download that applies nothing after the save
 /// (`--save-only`): `Saved 2 patches to .socket/manifest.json (1 updated,
 /// 1 skipped).` A run that changed nothing says so instead of claiming the
@@ -602,6 +579,12 @@ pub(crate) async fn filter_to_installed_releases(
         // Fetch each variant's file hashes (the view carries them) so we
         // can hash-match against the installed distribution. The view is
         // kept for the download loop — it is the same GET it would issue.
+        //
+        // The files are the record's as the manifest will hold them, the
+        // ones a patch adds included: `select_installed_variants` picks
+        // its one file among those a record replaces, and a PyPI record
+        // made from another artifact than the installed one is judged by
+        // every file it lists, as `apply` will judge it.
         let mut candidates: Vec<(String, HashMap<String, PatchFileInfo>)> = Vec::new();
         for s in &variants {
             let view = match variant_views.next().await {
@@ -621,7 +604,7 @@ pub(crate) async fn filter_to_installed_releases(
             };
             match view {
                 Ok(Some(patch)) => {
-                    candidates.push((s.purl.clone(), files_with_both_hashes(&patch)));
+                    candidates.push((s.purl.clone(), files_for_manifest(&patch)));
                     views.insert(s.uuid.clone(), patch);
                 }
                 // On a fetch error/miss, keep the variant so the main

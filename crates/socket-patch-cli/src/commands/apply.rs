@@ -3797,14 +3797,30 @@ async fn apply_patches_inner(
                 // written to it, and the copy is skipped below with a
                 // warning instead of failing the run.
                 let conda = Box::pin(conda_copy_view(&base_purl, pkg_path, &variants)).await;
+                // A PyPI copy's own wheel's record is tried first. A record
+                // made from another artifact of the release is judged by
+                // what the copy holds when its turn comes (`pypi_wheel`),
+                // so the order decides which of two records that replace
+                // one file is written.
+                let own_wheel =
+                    if variants.len() > 1 && Ecosystem::from_purl(purl) == Some(Ecosystem::Pypi) {
+                        let keys = variants.iter().map(String::as_str);
+                        socket_patch_core::patch::pypi_wheel::own_wheel_record(pkg_path, keys).await
+                    } else {
+                        None
+                    };
                 let mut ordered_variants: Vec<&String> = variants.iter().collect();
-                if !conda.never_takes.is_empty() {
-                    // By purl within each half, so the run reads the same
+                if !conda.never_takes.is_empty() || own_wheel.is_some() {
+                    // By purl within each group, so the run reads the same
                     // whatever order the manifest's map yields.
-                    ordered_variants.sort_by(|a, b| {
-                        (conda.never_takes.contains(*a), a.as_str())
-                            .cmp(&(conda.never_takes.contains(*b), b.as_str()))
-                    });
+                    let rank = |variant: &String| {
+                        (
+                            conda.never_takes.contains(variant),
+                            own_wheel != Some(variant.as_str()),
+                        )
+                    };
+                    ordered_variants
+                        .sort_by(|a, b| (rank(a), a.as_str()).cmp(&(rank(b), b.as_str())));
                 }
 
                 for variant_purl in ordered_variants {
@@ -3815,6 +3831,24 @@ async fn apply_patches_inner(
                         Some(p) => p,
                         None => continue,
                     };
+                    // A PyPI record made from another artifact of the
+                    // release than the one this copy was installed from
+                    // is the copy's only when every file it lists is,
+                    // under any flag (see core's `pypi_wheel`). A conda
+                    // build never takes a platform wheel's record at all,
+                    // and has its own account of it below.
+                    if !conda.never_takes.contains(variant_purl)
+                        && socket_patch_core::patch::pypi_wheel::anothers_record(
+                            pkg_path,
+                            variant_purl,
+                            variants.iter().map(String::as_str),
+                            &patch.files,
+                        )
+                        .await
+                        .is_some()
+                    {
+                        continue;
+                    }
 
                     // Check the representative file's status (skip when
                     // --force). A mismatch *or* a missing file means this
@@ -5145,7 +5179,25 @@ async fn no_variant_reason(
     // The file each record is matched by, as the apply loop judged it,
     // where the copy holds it with other content.
     let mut differs: std::collections::BTreeSet<&str> = Default::default();
+    // The file that says a PyPI record was made from another artifact
+    // than the copy's (`pypi_wheel`): one the copy holds with other
+    // content, or does not hold. Named only when no record matched by its
+    // own file differs: beside a record of the copy's own wheel, the
+    // other artifact's file is not what is wrong with the copy.
+    let mut anothers_differs: std::collections::BTreeSet<&str> = Default::default();
+    let mut anothers_lacks: std::collections::BTreeSet<&str> = Default::default();
     for (key, files) in records {
+        let release = records.iter().map(|(key, _)| *key);
+        let anothers =
+            socket_patch_core::patch::pypi_wheel::anothers_record(pkg_path, key, release, files);
+        if let Some((name, status)) = anothers.await {
+            let name = name.strip_prefix("package/").unwrap_or(name);
+            match status {
+                VerifyStatus::NotFound => anothers_lacks.insert(name),
+                _ => anothers_differs.insert(name),
+            };
+            continue;
+        }
         let telling = gem_ext::discriminating_files(pkg_path, key, files).await;
         let Some((name, info)) = representative_file(&telling) else {
             continue;
@@ -5157,7 +5209,17 @@ async fn no_variant_reason(
             }
         }
     }
-    let other_content = !differs.is_empty();
+    // A PyPI copy is found by its metadata, so it is installed whichever
+    // file of another artifact's record it differs in or lacks.
+    let lacks = if differs.is_empty() && anothers_differs.is_empty() {
+        anothers_lacks
+    } else {
+        Default::default()
+    };
+    if differs.is_empty() {
+        differs = anothers_differs;
+    }
+    let other_content = !differs.is_empty() || !lacks.is_empty();
     let python_copy_in_conda = Ecosystem::from_purl(purl) == Some(Ecosystem::Pypi)
         && socket_patch_core::crawlers::pixi_env::conda_prefix_of(pkg_path).is_some();
     if python_copy_in_conda {
@@ -5174,6 +5236,17 @@ async fn no_variant_reason(
     if !other_content {
         return NoVariant {
             reason: "no matching variant found".to_string(),
+            other_content,
+        };
+    }
+    if differs.is_empty() {
+        return NoVariant {
+            reason: format!(
+                "no matching variant found: the copy in {} is installed, but it does not hold \
+                 {}, which the release the patch was made for does, so it was left as it is",
+                pkg_path.display(),
+                lacks.into_iter().collect::<Vec<_>>().join(", ")
+            ),
             other_content,
         };
     }
@@ -5203,9 +5276,11 @@ struct NoVariant {
     reason: String,
     /// The copy holds a file of the patch whose content is neither side of
     /// any record: the package is installed there, edited or as another
-    /// build. `false` when the copy holds none of the files the records
-    /// are matched by (a qualified record cannot be told to belong to
-    /// such a copy, so it stays `package_not_installed`).
+    /// build. Also a PyPI copy that lacks a file of a record made from
+    /// another artifact of its release. `false` when the copy holds none
+    /// of the files the records are matched by (a qualified record cannot
+    /// be told to belong to such a copy, so it stays
+    /// `package_not_installed`).
     other_content: bool,
 }
 
