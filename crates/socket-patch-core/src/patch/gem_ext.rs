@@ -5274,6 +5274,43 @@ pub async fn own_platform_record<'k>(
     keys.into_iter().find(|key| names_platform(key, &platform))
 }
 
+/// Whether the gem copy at `pkg_path` is, by its own gemspec, a copy the
+/// record `key` is written to, among the manifest records `keys` of the
+/// gem version: the record names the copy's platform, or it is the
+/// ruby-platform record and no record names the platform of the copy (a
+/// platform gem's). That is the record [`own_platform_record`] and the
+/// readers that ask it give a pristine copy.
+///
+/// This reads which distribution the copy is without one byte of the
+/// files a patch replaces, so it still answers after an earlier patch
+/// rewrote them. `false` when nothing says so: a dir that is no RubyGems
+/// install, or a copy whose gemspec is unreadable or names another gem
+/// than its dir.
+pub async fn copy_takes_record<'k>(
+    pkg_path: &Path,
+    key: &str,
+    keys: impl IntoIterator<Item = &'k str>,
+) -> bool {
+    let Some(copy) = GemCopy::of(pkg_path) else {
+        return false;
+    };
+    let Ok(spec_text) = crate::utils::fs::read_regular_to_string(&copy.spec_path).await else {
+        return false;
+    };
+    let facts = SpecFacts::of(&spec_text, &copy.full_name);
+    if facts.release.is_none() {
+        return false;
+    }
+    match facts.platform {
+        None => is_ruby_platform_record(key),
+        Some(platform) => {
+            names_platform(key, &platform)
+                || (is_ruby_platform_record(key)
+                    && !keys.into_iter().any(|k| names_platform(k, &platform)))
+        }
+    }
+}
+
 /// Whether the manifest record `key` (a purl) is the one written for gems
 /// of `platform`: its `platform` qualifier names it. RubyGems spells the
 /// glibc Linux platform with and without `-gnu`, by version; the two are
@@ -8585,6 +8622,52 @@ mod tests {
 
     /// A precompiled `a-1-arm64-darwin` copy in `home`, with a prebuilt
     /// binary for Ruby 3.3 and 3.4 in the rake-compiler layout.
+    /// The gemspec says which records a copy takes, whatever its files
+    /// hold: the one naming its platform, else the ruby-platform one.
+    /// With no gemspec, or one for another gem, nothing says.
+    #[tokio::test]
+    async fn copy_takes_the_record_its_gemspec_names() {
+        let ruby = "pkg:gem/a@1?platform=ruby";
+        let bare = "pkg:gem/a@1";
+        let darwin = "pkg:gem/a@1?platform=arm64-darwin";
+        let linux = "pkg:gem/a@1?platform=x86_64-linux";
+
+        // A platform gem's copy.
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = precompiled_gem(tmp.path());
+        let dir = copy.gem_dir.as_path();
+        assert!(copy_takes_record(dir, darwin, [darwin]).await);
+        assert!(copy_takes_record(dir, darwin, [ruby, darwin, linux]).await);
+        assert!(!copy_takes_record(dir, linux, [linux]).await);
+        // The ruby-platform record, only while no record names the copy.
+        assert!(copy_takes_record(dir, ruby, [ruby]).await);
+        assert!(copy_takes_record(dir, bare, [bare, linux]).await);
+        assert!(!copy_takes_record(dir, ruby, [ruby, darwin]).await);
+
+        // A ruby-platform copy.
+        let spec = |name: &str| {
+            format!(
+                "Gem::Specification.new do |s|\n  s.name = \"{name}\".freeze\n  \
+                 s.version = \"1\".freeze\nend\n"
+            )
+        };
+        let home = tmp.path().join("plain");
+        let dir = home.join("gems/a-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(home.join("specifications")).unwrap();
+        // No gemspec yet: nothing says which distribution the dir is.
+        assert!(!copy_takes_record(&dir, ruby, [ruby]).await);
+        // A gemspec for another gem than the dir says nothing either.
+        std::fs::write(home.join("specifications/a-1.gemspec"), spec("b")).unwrap();
+        assert!(!copy_takes_record(&dir, ruby, [ruby]).await);
+        std::fs::write(home.join("specifications/a-1.gemspec"), spec("a")).unwrap();
+        assert!(copy_takes_record(&dir, ruby, [ruby]).await);
+        assert!(copy_takes_record(&dir, bare, [bare]).await);
+        assert!(!copy_takes_record(&dir, linux, [ruby, linux]).await);
+        // A dir outside a `gems/` dir is no RubyGems install.
+        assert!(!copy_takes_record(tmp.path(), ruby, [ruby]).await);
+    }
+
     fn precompiled_gem(home: &Path) -> GemCopy {
         let gem_dir = home.join("gems/a-1-arm64-darwin");
         for minor in ["3.3", "3.4"] {

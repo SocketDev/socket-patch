@@ -8,8 +8,8 @@ use socket_patch_core::crawlers::{
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::{
-    apply_package_patch, verify_file_patch, ApplyFailureCause, ApplyResult, MismatchPolicy,
-    PatchSources, VerifyStatus,
+    apply_package_patch, gem_copy_holds_earlier_patch, verify_file_patch, ApplyFailureCause,
+    ApplyResult, MismatchPolicy, PatchSources, VerifyStatus,
 };
 use socket_patch_core::patch::apply_lock::LockGuard;
 use socket_patch_core::patch::gem_ext;
@@ -1187,6 +1187,7 @@ async fn own_platform_variant<'v>(
     variants: &'v [String],
     manifest: &PatchManifest,
     force: bool,
+    earlier: &EarlierPatch<'_>,
 ) -> Option<&'v String> {
     if variants.len() < 2 {
         return None;
@@ -1197,11 +1198,57 @@ async fn own_platform_variant<'v>(
         return Some(own);
     }
     let patch = manifest.patches.get(own)?;
-    let status = match representative_file(&patch.files) {
-        Some((name, info)) => Some(verify_file_patch(pkg_path, name, info).await.status),
-        None => None,
+    variant_is_installed(pkg_path, own, variants, &patch.files, earlier)
+        .await
+        .then_some(own)
+}
+
+/// What decides whether a copy that matches neither hash of a record may
+/// still be the record's, holding an earlier Socket patch: the stored
+/// blobs and the run's mismatch policy.
+struct EarlierPatch<'a> {
+    sources: &'a PatchSources<'a>,
+    policy: MismatchPolicy,
+}
+
+/// Whether the copy at `pkg_path` is the distribution of the record
+/// `variant` (one of the base's `variants`), by `telling`, the record's
+/// files that can tell distributions apart: its representative file
+/// holds the record's original or patched content
+/// ([`variant_matches_installed`]), or the copy is a gem's that its
+/// gemspec gives to the record and the file holds an earlier Socket
+/// patch ([`gem_copy_holds_earlier_patch`]).
+///
+/// The second way is what lets a newer patch replace an earlier one for
+/// the same release under a qualified record (#2376). The engine then
+/// overwrites the earlier patch's files under the mismatch policy, so it
+/// is open only where the policy overwrites Socket content: not under
+/// `--strict`.
+async fn variant_is_installed(
+    pkg_path: &Path,
+    variant: &str,
+    variants: &[String],
+    telling: &HashMap<String, PatchFileInfo>,
+    earlier: &EarlierPatch<'_>,
+) -> bool {
+    let Some((name, info)) = representative_file(telling) else {
+        return variant_matches_installed(None);
     };
-    variant_matches_installed(status.as_ref()).then_some(own)
+    let verified = verify_file_patch(pkg_path, name, info).await;
+    if variant_matches_installed(Some(&verified.status)) {
+        return true;
+    }
+    matches!(
+        earlier.policy,
+        MismatchPolicy::SocketContent | MismatchPolicy::Warn
+    ) && gem_copy_holds_earlier_patch(
+        pkg_path,
+        variant,
+        variants.iter().map(String::as_str),
+        &verified,
+        earlier.sources,
+    )
+    .await
 }
 
 /// The file whose verify status decides whether a release variant
@@ -3522,6 +3569,10 @@ async fn apply_patches_inner(
         args.common.strict,
         args.common.allow_patch_conflicts,
     );
+    let earlier_patch = EarlierPatch {
+        sources: &sources,
+        policy,
+    };
     let mut has_errors = results.iter().any(|r| !r.success);
 
     // Group release-variant PURLs by base. PyPI (`?artifact_id=`),
@@ -3708,7 +3759,8 @@ async fn apply_patches_inner(
                 // what the copy's binary was built from) and must not be
                 // applied on top.
                 let only_variant = if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
-                    own_platform_variant(pkg_path, &variants, &manifest, args.force).await
+                    own_platform_variant(pkg_path, &variants, &manifest, args.force, &earlier_patch)
+                        .await
                 } else {
                     None
                 };
@@ -3779,6 +3831,13 @@ async fn apply_patches_inner(
                     // #1092): it is no longer the only candidate, so a
                     // mismatch there means another distribution, and the
                     // copy stays gated rather than overwritten.
+                    //
+                    // One mismatch passes the gate: an earlier Socket
+                    // patch on a gem copy whose GEMSPEC gives it to the
+                    // record (`variant_is_installed`). The gemspec names
+                    // the copy's platform whatever its files hold, so a
+                    // record is still never written over a copy of
+                    // another platform, or one with no gemspec to say.
                     if !args.force
                         && (variants.len() > 1
                             || variants[0] != base_purl
@@ -3794,15 +3853,18 @@ async fn apply_patches_inner(
                         let telling =
                             gem_ext::discriminating_files(pkg_path, variant_purl, &patch.files)
                                 .await;
-                        let first_status = match representative_file(&telling) {
-                            Some((file_name, file_info)) => Some(
-                                verify_file_patch(pkg_path, file_name, file_info)
-                                    .await
-                                    .status,
-                            ),
-                            None => None,
-                        };
-                        if !variant_matches_installed(first_status.as_ref()) {
+                        // A gem copy that holds an earlier Socket patch
+                        // matches neither hash and is still the record's,
+                        // when its gemspec says so (#2376).
+                        if !variant_is_installed(
+                            pkg_path,
+                            variant_purl,
+                            &variants,
+                            &telling,
+                            &earlier_patch,
+                        )
+                        .await
+                        {
                             continue;
                         }
                     }

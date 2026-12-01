@@ -137,7 +137,13 @@ newer patch for the same release) is overwritten with the
 `content_mismatch_overwritten` warning, except under `--strict`. Only a stored
 blob proves this: when it is gone (pruned by `gc` / `scan --prune`, or
 `.socket/blobs/` is not shared with the checkout), the earlier output reads as
-unknown drift and `apply --force` is the explicit way to replace it.
+unknown drift and `apply --force` is the explicit way to replace it. A gem
+record that names its platform (`?platform=`) replaces an earlier patch this
+way only on a copy that its gemspec gives to the record: a copy of the platform
+the record names, or, for the `ruby` record, a platform gem's copy that no
+record of the version names. A copy of another platform, or one whose gem home
+has no gemspec for it, is left as it is (`no matching variant found`), whatever
+its files hold.
 `--allow-patch-conflicts` permits the old
 warn-and-overwrite behavior: only the full, hash-verified `afterHash` content
 can be written, with `content_mismatch_overwritten` diagnostics. `--strict`
