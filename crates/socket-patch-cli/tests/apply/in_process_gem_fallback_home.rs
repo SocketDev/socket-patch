@@ -21,8 +21,8 @@
 //!     rake, …) has an ordinary spec and follows the ordinary rule;
 //!   * with no explicit path Bundler installs into and loads from the
 //!     `gem env` homes, so every copy there is written;
-//!   * `rollback` and `remove` find every copy either way: an earlier
-//!     release may have patched one, and it must stay restorable.
+//!   * `rollback` and `remove` still restore a copy there that holds the
+//!     patch: an earlier release may have patched it.
 //!
 //! FAILURE semantics of the copies that are written:
 //!
@@ -696,6 +696,64 @@ fn rollback_restores_a_home_copy_an_earlier_run_patched() {
         ORIGINAL,
         "the project's copy must be restored.\nenvelope: {env}"
     );
+}
+
+/// The `rollback` that `apply` names for another project's copy works
+/// whatever that copy holds: one an earlier release patched is restored,
+/// and one nothing ever wrote (as published, or with other content) is
+/// left as it is. The record goes each time, and the run exits 0.
+#[test]
+fn rollback_of_another_projects_copy_drops_the_record_whatever_it_holds() {
+    let patched = patched_bytes();
+    let mut diverged = ORIGINAL.to_vec();
+    diverged.extend_from_slice(b"# another project's edit\n");
+    for (held, left) in [
+        (patched.as_slice(), ORIGINAL),
+        (ORIGINAL, ORIGINAL),
+        (diverged.as_slice(), diverged.as_slice()),
+    ] {
+        let fx = build_fixture(Store::ExplicitEmpty, Home::Installed, held, QUALIFIED_PURL);
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+        assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+        assert_eq!(std::fs::read(&fx.home_file).unwrap(), held);
+
+        let (code, stdout, stderr) = run_command(&fx, &["rollback"], &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+        assert_eq!(
+            std::fs::read(&fx.home_file).unwrap(),
+            left,
+            "envelope: {env}"
+        );
+        assert_eq!(manifest_purls(&fx), Vec::<String>::new(), "envelope: {env}");
+    }
+}
+
+/// A copy of another project that holds neither side of the patch, beside
+/// the project's own patched copy: `rollback` restores the project's copy
+/// and does not fail on a copy `apply` never wrote.
+#[test]
+fn rollback_does_not_fail_on_another_projects_diverged_copy() {
+    let mut diverged = ORIGINAL.to_vec();
+    diverged.extend_from_slice(b"# another project's edit\n");
+    let fx = build_fixture(Store::Explicit, Home::Installed, &diverged, QUALIFIED_PURL);
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(
+        std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+        patched_bytes()
+    );
+
+    let (code, stdout, stderr) = run_command(&fx, &["rollback"], &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+        ORIGINAL
+    );
+    assert_eq!(std::fs::read(&fx.home_file).unwrap(), diverged);
+    assert_eq!(manifest_purls(&fx), Vec::<String>::new(), "envelope: {env}");
 }
 
 /// `remove` restores such a copy too, and drops the record.

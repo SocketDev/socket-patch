@@ -361,32 +361,87 @@ async fn patched_in_other_scope(
         let (Some(record), Some(paths)) = (manifest.patches.get(purl), found.get(purl)) else {
             continue;
         };
-        'copies: for path in paths {
+        for path in paths {
             // Both scopes can resolve to one tree (a `--cwd` inside the
             // global root): this run already verified that copy.
             if this_scope.contains(path.to_string_lossy().as_ref()) {
                 continue;
             }
-            for (file, info) in &record.files {
-                let v = verify_file_rollback(path, file, info, &blobs).await;
-                // A file that is there but cannot be hashed may still hold
-                // the patched bytes: keep the record rather than strand it.
-                let unverifiable = v.current_hash.is_none()
-                    && v.status != VerifyRollbackStatus::AlreadyOriginal
-                    && !v.is_absent();
-                // `Ready` also covers npm's LF-shebang form of a patched
-                // bin, whose hash is not the afterHash.
-                if unverifiable
-                    || v.status == VerifyRollbackStatus::Ready
-                    || v.current_hash.as_deref() == Some(info.after_hash.as_str())
-                {
-                    patched.push((purl.clone(), path.clone()));
-                    break 'copies;
-                }
+            if copy_holds_patch(path, record, &blobs).await {
+                patched.push((purl.clone(), path.clone()));
+                break;
             }
         }
     }
     patched
+}
+
+/// Whether some file of `record` in the copy at `path` still holds the
+/// patch's afterHash content, or cannot be read to tell.
+async fn copy_holds_patch(path: &Path, record: &PatchRecord, blobs: &Path) -> bool {
+    for (file, info) in &record.files {
+        let v = verify_file_rollback(path, file, info, blobs).await;
+        // A file that is there but cannot be hashed may still hold
+        // the patched bytes: keep the record rather than strand it.
+        let unverifiable = v.current_hash.is_none()
+            && v.status != VerifyRollbackStatus::AlreadyOriginal
+            && !v.is_absent();
+        // `Ready` also covers npm's LF-shebang form of a patched
+        // bin, whose hash is not the afterHash.
+        if unverifiable
+            || v.status == VerifyRollbackStatus::Ready
+            || v.current_hash.as_deref() == Some(info.after_hash.as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drop from `copies` the gem copies this run has nothing to restore in:
+/// a copy Bundler never loads for the project (another project's, in a
+/// `gem env` home) that holds nothing of the patch. `apply` does not write
+/// such a copy (#2313), so its content, as published or not, is neither
+/// this project's to restore nor a failure of the rollback. A copy that
+/// holds the patch stays, under every record of its release: an earlier
+/// release patched it there, and the variant narrowing has to see it.
+async fn drop_untouched_unloaded_gem_copies(
+    copies: &mut HashMap<String, Vec<PathBuf>>,
+    manifest: &PatchManifest,
+    options: &CrawlerOptions,
+    blobs: &Path,
+) {
+    let is_gem = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
+    let mut loaded: HashMap<String, Vec<PathBuf>> = copies
+        .iter()
+        .filter(|(purl, _)| is_gem(purl))
+        .map(|(purl, paths)| (purl.clone(), paths.clone()))
+        .collect();
+    if loaded.is_empty() {
+        return;
+    }
+    crate::ecosystem_dispatch::retain_bundler_loaded_gem_copies(&mut loaded, options).await;
+    let is_loaded = |purl: &str, path: &PathBuf| loaded.get(purl).is_some_and(|l| l.contains(path));
+    // (base purl, copy) of the unloaded copies that hold the patch.
+    let mut patched: HashSet<(String, PathBuf)> = HashSet::new();
+    for (purl, paths) in copies.iter().filter(|(purl, _)| is_gem(purl)) {
+        let Some(record) = manifest.patches.get(purl) else {
+            continue;
+        };
+        for path in paths.iter().filter(|path| !is_loaded(purl, path)) {
+            let key = (strip_purl_qualifiers(purl).to_string(), path.clone());
+            if !patched.contains(&key) && copy_holds_patch(path, record, blobs).await {
+                patched.insert(key);
+            }
+        }
+    }
+    for (purl, paths) in copies.iter_mut().filter(|(purl, _)| is_gem(purl)) {
+        let base = strip_purl_qualifiers(purl).to_string();
+        paths.retain(|path| {
+            is_loaded(purl, path) || patched.contains(&(base.clone(), path.clone()))
+        });
+    }
+    copies.retain(|_, paths| !paths.is_empty());
 }
 
 /// `rollback`'s pointer at the scope that still holds a patched copy: a
@@ -3417,6 +3472,13 @@ pub(crate) async fn rollback_patches_inner(
         &partitioned,
         &crawler_options,
         common.silent || common.json,
+    )
+    .await;
+    drop_untouched_unloaded_gem_copies(
+        &mut all_packages_multi,
+        &scoped_manifest,
+        &crawler_options,
+        &socket_dir.join("blobs"),
     )
     .await;
     // The shared-cache copies of the vendored Cargo crates restored above
