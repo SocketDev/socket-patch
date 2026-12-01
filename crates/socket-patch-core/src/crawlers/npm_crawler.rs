@@ -8435,14 +8435,23 @@ mod tests {
         assert_eq!(live_copies(&root, &all).await, routed.to_vec());
     }
 
-    /// #2353: pnpm quotes an importer key that YAML cannot take plain
-    /// (`'@apps/web':`). The member is read all the same, so the entry it
-    /// alone links stays live beside the one nothing links. The copies are
-    /// named by their store paths, so only the member's link vouches.
+    /// #2353: a member's `node_modules` is read because a lockfile names
+    /// the member, wherever it sits: below `vendor/` the crawl does not
+    /// search, so the lockfile is the only word of it. The entry such a
+    /// member alone links stays live when the lockfile in the store names
+    /// the member, and when only `pnpm-lock.yaml` does; pnpm quotes a key
+    /// that YAML cannot take plain (`'@apps/vendor/web':`), and it is read
+    /// all the same. A `node_modules` that is neither searched nor named
+    /// is not read, and its entry is an orphan. The copies are named by
+    /// their store paths, so only the member's link vouches for one.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_pnpm_store_entry_a_member_of_a_quoted_key_links_is_a_live_copy() {
-        for key in ["'@apps/web'", "\"@apps/web\""] {
+    async fn test_pnpm_store_entry_a_member_only_a_lockfile_names_links_is_a_live_copy() {
+        for (key, member) in [
+            ("vendor/b", "vendor/b"),
+            ("'@apps/vendor/web'", "@apps/vendor/web"),
+            ("\"@apps/vendor/web\"", "@apps/vendor/web"),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let root: PathBuf = tmp.path().components().collect();
             let (nm, store) = pnpm_install(&root, &[key]);
@@ -8452,17 +8461,42 @@ mod tests {
                 &nm.join("is-number"),
             );
             let member_only = pnpm_entry(&store, "left-pad@1.3.0", "left-pad", "1.3.0");
-            write_pkg(&root.join("@apps/web"), "web", "1.0.0");
-            rel_link(
-                "../../../node_modules/.pnpm/left-pad@1.3.0/node_modules/left-pad",
-                &root.join("@apps/web/node_modules/left-pad"),
-            );
             let orphan = pnpm_entry(&store, "left-pad@1.2.0", "left-pad", "1.2.0");
+            write_pkg(&root.join(member), "member", "1.0.0");
+            let member_nm = root.join(member).join("node_modules");
+            let up = "../".repeat(member.split('/').count() + 1);
+            rel_link(
+                &format!("{up}node_modules/.pnpm/left-pad@1.3.0/node_modules/left-pad"),
+                &member_nm.join("left-pad"),
+            );
+            let options = CrawlerOptions {
+                cwd: root.clone(),
+                global: false,
+                global_prefix: None,
+            };
+            let searched = NpmCrawler::new()
+                .get_node_modules_paths(&options)
+                .await
+                .unwrap();
+            assert_eq!(searched, vec![nm.clone()], "{key}");
+            let copies = [&used, &member_only, &orphan];
+            let live = vec![used.clone(), member_only.clone()];
 
+            assert_eq!(live_copies(&root, &copies).await, live, "{key}");
+
+            std::fs::write(store.join("lock.yaml"), pnpm_lock_of(&[])).unwrap();
+            std::fs::write(root.join("pnpm-lock.yaml"), pnpm_lock_of(&[key])).unwrap();
             assert_eq!(
-                live_copies(&root, &[&used, &member_only, &orphan]).await,
-                vec![used, member_only],
-                "{key}"
+                live_copies(&root, &copies).await,
+                live,
+                "{key}: pnpm-lock.yaml"
+            );
+
+            std::fs::write(root.join("pnpm-lock.yaml"), pnpm_lock_of(&[])).unwrap();
+            assert_eq!(
+                live_copies(&root, &copies).await,
+                vec![used],
+                "{key}: no lockfile"
             );
         }
     }
