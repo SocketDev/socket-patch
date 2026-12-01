@@ -6292,6 +6292,14 @@ fn confirm(
             if purl.starts_with("pkg:golang/") {
                 return ProbeStep::Decided(rewrite.confirmed_golang_uuids.contains(uuid));
             }
+            // A gem pin is the manifest's source AND the lock section that
+            // resolves the gem from it. The patch registry's `remote:` line
+            // outlives a manifest that stopped naming the source, and
+            // bundler then installs the upstream gem, so the gem rewriter's
+            // own report decides (#2303).
+            if purl.starts_with("pkg:gem/") {
+                return ProbeStep::Decided(rewrite.confirmed_gem_uuids.contains(uuid));
+            }
             // A Gradle build: the hosted Gradle planner decides (a snippet
             // pasted into a build script pins nothing it can check). A
             // pom.xml beside it must pin the patch as well.
@@ -7772,6 +7780,89 @@ mod tests {
             rewrite.warnings
         );
         assert!(confirmed.is_empty(), "{confirmed:?}");
+    }
+
+    /// The gem twin (#2303): a hosted gem pin is the `source:` option on
+    /// the Gemfile declaration AND the lock's own `GEM` section. With the
+    /// Gemfile half gone, bundler takes the gem from the default source
+    /// again (a frozen install fails), the rewriter refuses the gem, and
+    /// the patch URL on the lock's `remote:` line must not confirm it.
+    #[test]
+    fn a_gem_lock_pin_whose_gemfile_lost_its_source_is_not_confirmed() {
+        use crate::patch::redirect::rewrite_registry_redirect;
+        let candidate = gem_candidate();
+        let gemfile = "source \"https://rubygems.org\"\n\ngem \"rails\", \"7.0.0\"\n".to_string();
+        let lock = format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.0.0)\n\nPLATFORMS\n  \
+             ruby\n\nDEPENDENCIES\n  rails (= 7.0.0)\n\nCHECKSUMS\n  rails (7.0.0) sha256={}\n\n\
+             BUNDLED WITH\n   2.6.2\n",
+            "2".repeat(64)
+        );
+        let mut files = BTreeMap::new();
+        files.insert("Gemfile".to_string(), gemfile.clone());
+        files.insert("Gemfile.lock".to_string(), lock);
+        let run = |files: &BTreeMap<String, String>| {
+            let rewrite = rewrite_registry_redirect(files, std::slice::from_ref(&candidate.dep));
+            let confirmed = confirm(files, &rewrite, std::slice::from_ref(&candidate), false);
+            (rewrite, confirmed)
+        };
+        let (first, confirmed) = run(&files);
+        assert_eq!(confirmed.len(), 1, "{:?}", first.warnings);
+
+        // Rescan with the pair intact: still confirmed, nothing written.
+        let mut pinned = files.clone();
+        pinned.insert("Gemfile".to_string(), first.files["Gemfile"].clone());
+        pinned.insert(
+            "Gemfile.lock".to_string(),
+            first.files["Gemfile.lock"].clone(),
+        );
+        let (again, confirmed) = run(&pinned);
+        assert!(again.files.is_empty(), "{:?}", again.files.keys());
+        assert_eq!(confirmed.len(), 1, "{:?}", again.warnings);
+
+        // The lock keeps the patch registry's section; the Gemfile line
+        // loses its option, names another source, or is gone.
+        // The first and the last are told what happened and the way back.
+        let remedy = "run `bundle install` once without frozen mode";
+        for (orphaned, code, told) in [
+            (
+                gemfile.clone(),
+                "redirect_gem_source_option",
+                Some("rails is NOT patched"),
+            ),
+            (
+                gemfile.replace("\"7.0.0\"", "\"7.0.0\", source: \"https://gems.example/\""),
+                "redirect_gem_source_option",
+                None,
+            ),
+            // No declaration in sight: it may be gone, or out of sight.
+            (
+                "source \"https://rubygems.org\"\n".to_string(),
+                "redirect_gem_declaration_not_visible",
+                Some("rails is not counted as patched"),
+            ),
+        ] {
+            let mut orphan = pinned.clone();
+            orphan.insert("Gemfile".to_string(), orphaned.clone());
+            let (rewrite, confirmed) = run(&orphan);
+            let [warning] = rewrite.warnings.as_slice() else {
+                panic!("{orphaned}: {:?}", rewrite.warnings);
+            };
+            assert_eq!(warning.code, code, "{orphaned}: {warning:?}");
+            assert_eq!(
+                warning.detail.contains("from the Socket patch registry")
+                    && warning.detail.contains(remedy),
+                told.is_some(),
+                "{orphaned}: {warning:?}"
+            );
+            if let Some(told) = told {
+                assert!(warning.detail.contains(told), "{orphaned}: {warning:?}");
+            }
+            // The address of the patch registry carries the grant token.
+            assert!(!warning.detail.contains(FIXTURE_TOKEN), "{warning:?}");
+            assert!(rewrite.files.is_empty(), "{:?}", rewrite.files.keys());
+            assert!(confirmed.is_empty(), "{orphaned}: {confirmed:?}");
+        }
     }
 
     /// The grant token and patch uuid of the engine fixtures' hosted urls:

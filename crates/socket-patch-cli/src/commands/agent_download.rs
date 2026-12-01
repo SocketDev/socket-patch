@@ -286,29 +286,6 @@ pub(crate) async fn unwind_new_blobs(blobs_dir: &Path, hashes: &[String]) {
     }
 }
 
-/// Build a file map keyed by path, keeping only files that carry BOTH
-/// hashes — the rule used ONLY for installed-distribution matching in
-/// [`filter_to_installed_releases`]. New files (no `beforeHash`) can
-/// neither identify nor disqualify an installed variant, so they are
-/// excluded here; [`select_installed_variants`] then discriminates on a
-/// non-empty `beforeHash`. Do NOT use this to build manifest records —
-/// see [`files_for_manifest`], which retains patch-added files.
-pub(crate) fn files_with_both_hashes(patch: &PatchResponse) -> HashMap<String, PatchFileInfo> {
-    let mut files = HashMap::new();
-    for (file_path, file_info) in &patch.files {
-        if let (Some(before), Some(after)) = (&file_info.before_hash, &file_info.after_hash) {
-            files.insert(
-                file_path.clone(),
-                PatchFileInfo {
-                    before_hash: before.clone(),
-                    after_hash: after.clone(),
-                },
-            );
-        }
-    }
-    files
-}
-
 /// The result line of a download that applies nothing after the save
 /// (`--save-only`): `Saved 2 patches to .socket/manifest.json (1 updated,
 /// 1 skipped).` A run that changed nothing says so instead of claiming the
@@ -602,6 +579,12 @@ pub(crate) async fn filter_to_installed_releases(
         // Fetch each variant's file hashes (the view carries them) so we
         // can hash-match against the installed distribution. The view is
         // kept for the download loop — it is the same GET it would issue.
+        //
+        // The files are the record's as the manifest will hold them, the
+        // ones a patch adds included: `select_installed_variants` picks
+        // its one file among those a record replaces, and a PyPI record
+        // made from another artifact than the installed one is judged by
+        // every file it lists, as `apply` will judge it.
         let mut candidates: Vec<(String, HashMap<String, PatchFileInfo>)> = Vec::new();
         for s in &variants {
             let view = match variant_views.next().await {
@@ -621,7 +604,7 @@ pub(crate) async fn filter_to_installed_releases(
             };
             match view {
                 Ok(Some(patch)) => {
-                    candidates.push((s.purl.clone(), files_with_both_hashes(&patch)));
+                    candidates.push((s.purl.clone(), files_for_manifest(&patch)));
                     views.insert(s.uuid.clone(), patch);
                 }
                 // On a fetch error/miss, keep the variant so the main
@@ -1178,7 +1161,9 @@ pub(crate) fn selection_pairs(selected: &[PatchSearchResult]) -> Vec<(&str, &str
 /// Every refusal the vendored download phase raises before it fetches a
 /// view: [`vendor_refusals`] over the selection, plus a hosted gem the
 /// takeover would refuse (#775, [`gem_takeover_refusals_for`]), refused
-/// here with the takeover's code instead of after its fetch. The download
+/// here with the takeover's code instead of after its fetch (unless its
+/// pin is the selected patch and the gem is installed: the vendor loop then
+/// judges, with the view, whether every copy already holds it). The download
 /// phase only runs online (`--offline` refuses `get` and `scan` before it),
 /// so the gem's dry-run restore may resolve the registry entry. `prior` is
 /// scan's npm crawl, when the caller has it (the installed-copy lookup
@@ -1191,6 +1176,53 @@ pub(crate) async fn vendored_download_refusals(
     ledger: LedgerLoad<'_>,
     prior: Option<&crate::ecosystem_dispatch::NpmCrawlSnapshot>,
 ) -> VendorRefusals {
+    vendored_download_refusals_and_deferred(params, selected, ledger, prior)
+        .await
+        .0
+}
+
+/// The gem takeover refusals [`vendored_download_refusals`] leaves to the
+/// patch view, keyed by the selected purl: the refusal, and the hosted
+/// pin that already holds the selected patch.
+pub(crate) type ViewJudgedRefusals = HashMap<
+    String,
+    (
+        VendorRefusal,
+        socket_patch_core::patch::redirect::upstream::HostedPin,
+    ),
+>;
+
+/// A refusal [`vendored_download_refusals`] left to the patch view,
+/// settled with `patch`, that view: the skip of a gem that already holds
+/// the patch through `pin` in every installed copy, or the refusal
+/// itself.
+pub(crate) async fn settle_view_judged_refusal(
+    common: &GlobalArgs,
+    patch: &PatchResponse,
+    refusal: &VendorRefusal,
+    pin: &socket_patch_core::patch::redirect::upstream::HostedPin,
+) -> VendorRefusal {
+    let (_, record) = socket_patch_core::manifest::records::record_from_patch_response(patch);
+    let (code, detail) = crate::commands::vendor::settle_gem_refusal(
+        common,
+        &patch.purl,
+        &record,
+        Some(pin),
+        refusal.code,
+        refusal.detail.clone(),
+    )
+    .await;
+    VendorRefusal { code, detail }
+}
+
+/// [`vendored_download_refusals`], with the refusals it left to the patch
+/// view: `get <uuid>` holds that view already and settles them itself.
+pub(crate) async fn vendored_download_refusals_and_deferred(
+    params: &DownloadParams,
+    selected: &[PatchSearchResult],
+    ledger: LedgerLoad<'_>,
+    prior: Option<&crate::ecosystem_dispatch::NpmCrawlSnapshot>,
+) -> (VendorRefusals, ViewJudgedRefusals) {
     let cwd = params.cwd.as_path();
     let origins = crate::commands::hosted_unwind::patch_server_origins_of(
         params.patch_server_url.as_deref(),
@@ -1230,12 +1262,46 @@ pub(crate) async fn vendored_download_refusals(
         origins,
     )
     .await;
+    // A gem refused for its declaration whose pin is the selected patch
+    // and that is installed may hold that patch in every installed copy,
+    // which only the patch view can tell: its view is fetched, and the
+    // vendor loop raises this refusal or the skip of a gem already
+    // patched in hosted mode (#2395). Any other gem is refused here,
+    // before any fetch.
+    let pinned_at_selection: Vec<String> = gem
+        .iter()
+        .filter(|(purl, (code, _))| {
+            socket_patch_core::vendor::gem::refusal_names_another_mode(code)
+                && selected.iter().any(|sr| {
+                    sr.purl == **purl
+                        && pins
+                            .iter()
+                            .any(|pin| pin.uuid == sr.uuid && PurlKey::same(&pin.purl, purl))
+                })
+        })
+        .map(|(purl, _)| purl.clone())
+        .collect();
+    let installed_at_selection = match pinned_at_selection.is_empty() {
+        true => std::collections::HashSet::new(),
+        false => installed(pinned_at_selection).await,
+    };
+    let mut judged_by_view = ViewJudgedRefusals::new();
     for (purl, (code, detail)) in gem {
-        refusals
-            .entry(purl)
-            .or_insert(VendorRefusal { code, detail });
+        let refusal = VendorRefusal { code, detail };
+        let pin = installed_at_selection
+            .contains(&purl)
+            .then(|| pins.iter().find(|pin| PurlKey::same(&pin.purl, &purl)))
+            .flatten();
+        match pin {
+            Some(pin) => {
+                judged_by_view.insert(purl, (refusal, pin.clone()));
+            }
+            None => {
+                refusals.entry(purl).or_insert(refusal);
+            }
+        }
     }
-    refusals
+    (refusals, judged_by_view)
 }
 
 /// The project's hosted pins: the purls whose vendored run is a hosted →

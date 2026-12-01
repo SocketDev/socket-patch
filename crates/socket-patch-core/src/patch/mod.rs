@@ -13,6 +13,7 @@ pub mod jvm_jar;
 pub(crate) mod npm_bin;
 pub mod package;
 pub(crate) mod path_safety;
+pub mod pypi_wheel;
 pub mod redirect;
 pub mod rollback;
 pub mod shared_store;
