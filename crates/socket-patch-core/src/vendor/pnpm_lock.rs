@@ -2273,7 +2273,11 @@ pub(super) fn apply_pkg_override(
 /// vendored value counts too: after a workspace-only takeover (#854) or
 /// an earlier skipped copy, the lock recording it still shows the
 /// workspace file governs, and a copy now would shadow it.
-fn workspace_overrides_govern(pkg: &Value, ws_text: Option<&str>, lock: &[String]) -> bool {
+pub(crate) fn workspace_overrides_govern(
+    pkg: &Value,
+    ws_text: Option<&str>,
+    lock: &[String],
+) -> bool {
     if pkg.get("pnpm").and_then(|p| p.get("overrides")).is_some() {
         return false;
     }

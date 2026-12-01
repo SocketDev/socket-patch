@@ -1,8 +1,8 @@
 //! pnpm installs a lock only when the lock's `overrides:` equal the ones
 //! its settings declare, and each pnpm release reads those from its own
-//! place: package.json `pnpm.overrides` before pnpm 10.5.1, that table or
-//! else pnpm-workspace.yaml `overrides:` from 10.5.1 through 10.x, the
-//! workspace file alone from pnpm 11 on. With a vendored override declared
+//! place: package.json before pnpm 10.5.1, package.json when it declares
+//! overrides or else pnpm-workspace.yaml `overrides:` from 10.5.1 through
+//! 10.x, the workspace file alone from pnpm 11 on. With a vendored override declared
 //! where the project's pnpm does not read it, a frozen install fails
 //! (`ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`) and a plain `pnpm install` puts
 //! the registry release back (#2382; measured on pnpm 8.15.9, 9.15.9,
@@ -212,8 +212,8 @@ fn a_package_json_table_hides_the_workspace_override_on_pnpm_10() {
         }
         assert!(
             said.contains(
-                "package.json `pnpm.overrides` does not declare it, and this project's pnpm \
-                 (pnpm@10.28.0 (package.json packageManager)) reads that table in place of \
+                "package.json declares overrides without it, and this project's pnpm \
+                 (pnpm@10.28.0 (package.json packageManager)) reads those in place of \
                  pnpm-workspace.yaml `overrides`"
             ),
             "{said}"

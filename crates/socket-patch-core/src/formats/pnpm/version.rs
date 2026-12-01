@@ -176,18 +176,25 @@ pub fn root_only_workspace_breaks_add(
 ///
 /// Measured with a vendored `left-pad` (#2382). pnpm 8.15.9, 9.15.9,
 /// 10.2.0, 10.4.1 and 10.5.0 install the lock only with the override in
-/// package.json `pnpm.overrides`. pnpm 10.5.1, 10.5.2, 10.6.0, 10.9.0,
-/// 10.13.1, 10.20.0 and 10.28.0 also install it with the override in
-/// pnpm-workspace.yaml `overrides:` alone, but 10.28.0 does not while
-/// package.json has a `pnpm.overrides` table that lacks it: that table is
-/// read in place of the workspace file's. pnpm 11.29.0 and 12.23.0 install
-/// it only with the override in the workspace file.
+/// package.json. pnpm 10.5.1, 10.5.2, 10.6.0, 10.9.0, 10.13.1, 10.20.0 and
+/// 10.28.0 also install it with the override in pnpm-workspace.yaml
+/// `overrides:` alone, but 10.28.0 does not while package.json declares
+/// overrides that lack it: those are read in place of the workspace
+/// file's. pnpm 11.29.0 and 12.23.0 install it only with the override in
+/// the workspace file.
+///
+/// package.json's overrides are `pnpm.overrides` over the top-level
+/// `resolutions` (9.15.9 and 10.28.0 install the lock with the override
+/// in `resolutions` alone, 11.29.0 does not), and declaring none is the
+/// same as an empty table (10.5.1 and 10.28.0 read the workspace file
+/// beside `"overrides": {}`, 10.28.0 does not beside a `resolutions`
+/// entry of the project's own).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverrideSource {
-    /// pnpm older than 10.5.1: package.json `pnpm.overrides` alone.
+    /// pnpm older than 10.5.1: package.json alone.
     Manifest,
-    /// pnpm 10.5.1 through 10.x: package.json's `pnpm.overrides` table
-    /// when it has one, else pnpm-workspace.yaml `overrides:`.
+    /// pnpm 10.5.1 through 10.x: package.json's overrides when it declares
+    /// any, else pnpm-workspace.yaml `overrides:`.
     ManifestElseWorkspace,
     /// pnpm 11 and newer: pnpm-workspace.yaml `overrides:` alone.
     Workspace,
@@ -215,8 +222,7 @@ impl OverrideSource {
 
     /// Whether this pnpm reads an override that package.json declares
     /// (`manifest`) or the workspace file declares (`workspace`);
-    /// `manifest_table` says package.json has a `pnpm.overrides` table at
-    /// all.
+    /// `manifest_table` says package.json declares any override at all.
     pub fn reads(self, manifest: bool, workspace: bool, manifest_table: bool) -> bool {
         match self {
             OverrideSource::Manifest => manifest,
@@ -227,36 +233,31 @@ impl OverrideSource {
     }
 }
 
-/// The [`OverrideSource`] the project's pnpm pins state, with those pins
-/// as prose (``pnpm@9.15.9 (node_modules/.modules.yaml)``); `None` when no
-/// pin states one.
+/// The [`OverrideSource`]s the pnpm pins package.json commits state
+/// (`packageManager`, `devEngines.packageManager`, `engines.pnpm`), each
+/// with its pin as prose (``pnpm@9.15.9 (package.json packageManager)``),
+/// one entry per source; empty when no pin states one.
 ///
-/// The evidence is every pin [`root_only_workspace_breaks_add`] reads. A
-/// pin states a source when every release it admits reads the same one
+/// A pin states a source when every release it admits reads the same one
 /// (an exact version, `~11.29.0`, `9.x`); a range that reaches across a
 /// boundary (`>=9`, `^10.4.0`) or does not parse states none and is left
-/// out. Pins that state different sources (an install record left by
-/// another pnpm than the one package.json names) are
-/// [`OverrideSource::Unstated`]: which of them installs next is not in the
-/// files.
-pub fn pinned_override_source(
-    package_json: Option<&str>,
-    modules_yaml: Option<&str>,
-) -> Option<(OverrideSource, String)> {
-    let stated: Vec<(OverrideSource, String)> = pnpm_pins(package_json, modules_yaml)
-        .into_iter()
-        .filter_map(|(source, spec)| {
-            let reads = version_bounds(&spec).and_then(OverrideSource::of)?;
-            Some((reads, format!("pnpm@{spec} ({source})")))
-        })
-        .collect();
-    let (first, _) = stated.first()?;
-    let source = match stated.iter().all(|(reads, _)| reads == first) {
-        true => *first,
-        false => OverrideSource::Unstated,
-    };
-    let pins: Vec<&str> = stated.iter().map(|(_, pin)| pin.as_str()).collect();
-    Some((source, pins.join(", ")))
+/// out. Pins that state different sources are all returned: a declaration
+/// counts when a pnpm the project names reads it.
+///
+/// The install record (`node_modules/.modules.yaml`) is not read here. It
+/// is not committed, so the same commit would verify on one machine and
+/// fail on another, by whichever pnpm last installed there.
+pub fn pinned_override_sources(package_json: Option<&str>) -> Vec<(OverrideSource, String)> {
+    let mut stated: Vec<(OverrideSource, String)> = Vec::new();
+    for (source, spec) in pnpm_pins(package_json, None) {
+        let Some(reads) = version_bounds(&spec).and_then(OverrideSource::of) else {
+            continue;
+        };
+        if stated.iter().all(|(known, _)| *known != reads) {
+            stated.push((reads, format!("pnpm@{spec} ({source})")));
+        }
+    }
+    stated
 }
 
 /// The oldest pnpm hosted mode routes a patched package through a named
