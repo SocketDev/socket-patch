@@ -1930,3 +1930,170 @@ async fn the_removed_entries_are_listed_for_a_person() {
     );
     assert_gone_cleaned(root, "removed");
 }
+
+/// The patch record of [`KEPT`], for a `vex` that attests from the lock.
+async fn mock_view(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/view/{}", KEPT.uuid)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uuid": KEPT.uuid,
+            "purl": KEPT.purl(),
+            "publishedAt": "2024-01-01T00:00:00Z",
+            "files": {
+                "package/index.js": {
+                    "beforeHash": "a".repeat(64),
+                    "afterHash": "b".repeat(64),
+                }
+            },
+            "vulnerabilities": {
+                "GHSA-rout-pnpm-vexx": {
+                    "cves": ["CVE-2024-9"],
+                    "summary": "registry route vex fixture",
+                    "severity": "high",
+                    "description": "d"
+                }
+            },
+            "description": "x", "license": "MIT", "tier": "free"
+        })))
+        .mount(server)
+        .await;
+}
+
+/// `vex` on a checkout with nothing installed: the number of
+/// `not_affected` statements it wrote, and what it said.
+fn vex_from_the_lock(root: &Path, server: &MockServer) -> (usize, String) {
+    let _ = std::fs::remove_dir_all(root.join("node_modules"));
+    let out = root.join("out.vex.json");
+    let _ = std::fs::remove_file(&out);
+    let mut cmd = hermetic::binary_command();
+    cmd.args(["vex", "--product", "pkg:npm/consumer@0.0.0", "--output"])
+        .arg(&out)
+        .args(["--patch-server-url", HOST, "--cwd", root.to_str().unwrap()])
+        .args([
+            "--api-url",
+            &server.uri(),
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+        ]);
+    let said = cmd.output().expect("run socket-patch vex");
+    let attested = std::fs::read_to_string(&out)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|doc| doc["statements"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter(|statement| statement["status"] == "not_affected")
+        .count();
+    (attested, String::from_utf8_lossy(&said.stderr).into_owned())
+}
+
+/// pnpm installs a routed lock only while pnpm-workspace.yaml declares the
+/// registry and the override. With the override gone a frozen install
+/// fails and a plain `pnpm install` takes the upstream release back; with
+/// the registry gone, or the file left out of the commit, nothing
+/// installs. `vex` attested the patch from the lock all the same (#2404).
+/// The pin is still the project's: a hosted re-scan declares the route
+/// again, and `rollback` still restores the upstream entry.
+#[tokio::test]
+async fn vex_attests_a_routed_pin_only_while_the_workspace_file_routes_it() {
+    let server = MockServer::start().await;
+    mock_api(&server, &[&KEPT], &[]).await;
+    mock_view(&server).await;
+    let routed_lock = lock(&[KEPT.recorded()], &[KEPT.routed()]);
+    let head = "packages:\n  - '.'\n";
+    let registry = format!("namedRegistries:\n  {}: {}\n", KEPT.alias, KEPT.address());
+    let route = format!(
+        "overrides:\n  '{}': '{}:{}'\n",
+        KEPT.release(),
+        KEPT.alias,
+        KEPT.version
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_project(
+        root,
+        &[KEPT.routed()],
+        Some(&created(&[&KEPT])),
+        &routed_lock,
+    );
+    let (attested, said) = vex_from_the_lock(root, &server);
+    assert_eq!(attested, 1, "the route as a scan writes it:\n{said}");
+
+    for (case, workspace, names) in [
+        (
+            "the override gone",
+            Some(format!("{head}{registry}")),
+            "`overrides` does not declare",
+        ),
+        (
+            "the registry gone",
+            Some(format!("{head}{route}")),
+            "`namedRegistries` does not declare",
+        ),
+        (
+            "both gone",
+            Some(head.to_string()),
+            "`namedRegistries` does not declare",
+        ),
+        ("no workspace file", None, "there is no pnpm-workspace.yaml"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_project(root, &[KEPT.routed()], workspace.as_deref(), &routed_lock);
+        let (attested, said) = vex_from_the_lock(root, &server);
+        assert_eq!(attested, 0, "{case}: attested from the lock alone:\n{said}");
+        for needle in [
+            names,
+            "pnpm-lock.yaml: the lock routes pkg:npm/kept-pkg@1.0.0",
+            "socket-patch scan --mode hosted",
+        ] {
+            assert!(said.contains(needle), "{case}: no {needle:?} in:\n{said}");
+        }
+
+        // The remedy the message gives: the scan reads the pin as the
+        // project's own, declares the route again and changes no lock.
+        write_project(root, &[KEPT.routed()], workspace.as_deref(), &routed_lock);
+        let (code, doc) = scan_hosted(root, &server, &[]);
+        assert_eq!(code, Some(0), "{case}: {doc}");
+        let declared = read(root, "pnpm-workspace.yaml").unwrap_or_default();
+        assert!(
+            declared.contains(&registry) && declared.contains(&route),
+            "{case}: the re-scan left the route undeclared:\n{declared}"
+        );
+        assert_eq!(
+            read(root, "pnpm-lock.yaml").as_deref(),
+            Some(routed_lock.as_str()),
+            "{case}"
+        );
+        let (attested, said) = vex_from_the_lock(root, &server);
+        assert_eq!(attested, 1, "{case}: after the re-scan:\n{said}");
+    }
+
+    // An unwind still finds the pin it has to restore.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_project(
+        root,
+        &[KEPT.routed()],
+        Some(&format!("{head}{registry}")),
+        &routed_lock,
+    );
+    let mut cmd = hermetic::binary_command();
+    cmd.env(
+        "SOCKET_NPM_REGISTRY",
+        format!("{}/npm-registry", server.uri()),
+    )
+    .args(["rollback", "--yes", "--json", "--patch-server-url", HOST])
+    .args(["--cwd", root.to_str().unwrap(), "--api-url", &server.uri()])
+    .args(["--org", ORG, "--api-token", "fake"]);
+    let (code, doc) = run_json(&mut cmd);
+    assert_eq!(code, Some(0), "{doc}");
+    let lock_text = read(root, "pnpm-lock.yaml").unwrap();
+    assert!(
+        !lock_text.contains(KEPT.alias) && !lock_text.contains(HOST),
+        "rollback left the route in the lock:\n{lock_text}"
+    );
+}
