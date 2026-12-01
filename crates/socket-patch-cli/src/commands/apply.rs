@@ -618,6 +618,13 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                     if reason == NO_MATCHING_VARIANT {
                         detail.push_str(&no_variant_check_remedy(&args.common, &failed.purl));
                     }
+                    if reason == MULTI_RELEASE_UNPATCHED_COPY {
+                        // Which jar, which class, which copy.
+                        let jars = outcome.multi_release_copies.iter();
+                        let jars = jars.filter(|(purl, _)| *purl == failed.purl);
+                        let jars: Vec<&str> = jars.map(|(_, what)| what.as_str()).collect();
+                        detail.push_str(&format!(" ({})", jars.join("; ")));
+                    }
                     drifts.push((failed.purl, reason.to_string(), detail));
                 }
             }
@@ -694,9 +701,12 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
             }
             // A go consumer-sync drift names its own go command; apply
             // cannot regenerate vendor/ or go.sum. Nor does it change a
-            // copy no release variant matches: that drift says so itself.
+            // copy no release variant matches, or a versioned copy of a
+            // multi-release jar its patch does not list: those drifts say
+            // so themselves.
             if drifts.iter().any(|(_, code, _)| {
                 code != NO_MATCHING_VARIANT
+                    && code != MULTI_RELEASE_UNPATCHED_COPY
                     && code != socket_patch_core::vendor::go_consumer_sync::VENDOR_MODULES_TXT_CODE
                     && code != socket_patch_core::vendor::go_consumer_sync::REQUIREMENTS_CODE
                     && code != socket_patch_core::vendor::go_consumer_sync::NATIVE_VENDOR_CODE
@@ -1000,9 +1010,20 @@ fn describe_check_failure(reason: &str) -> &'static str {
             "an installed copy matches none of the manifest's release variants \
              (no matching variant found)"
         }
+        MULTI_RELEASE_UNPATCHED_COPY => {
+            "the patch's files are in place, but a jar holds a patched class again for newer \
+             Java releases, without the patch; `apply` cannot change that copy, the patch has \
+             to list it"
+        }
         _ => "an installed copy does not verify",
     }
 }
+
+/// `errorCode` of a Maven patch whose members are all in place while its
+/// jar, a multi-release one, holds one of them again under
+/// `META-INF/versions/<n>/` without the patch: `apply` fails that copy
+/// with it, and `apply --check` reports it as drift.
+const MULTI_RELEASE_UNPATCHED_COPY: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
 
 /// What follows the `no_matching_variant` drift of `base_purl` in the
 /// `apply --check` report: `apply` leaves such a copy as it is, so the
@@ -1700,7 +1721,7 @@ fn collect_apply_failures(
     let mut failures: Vec<ApplyFailure> = Vec::new();
     for r in results {
         let (code, error, cause) = match caveats.incomplete_of(r) {
-            Some(copy) => (gem_ext::NOT_REBUILT_REASON, copy.detail.clone(), None),
+            Some(copy) => (copy.code, copy.detail.clone(), None),
             None if !r.success => (
                 if caveats.is_no_variant(r) {
                     NO_MATCHING_VARIANT
@@ -3113,18 +3134,23 @@ impl LeftCopy {
     }
 }
 
-/// One gem copy whose patch is incomplete
-/// ([`gem_ext::GemCaveat::Incomplete`]): the files of the patch are
-/// written there and stay written, and the compiled code the copy runs is
-/// not the patch's. Its [`ApplyResult`] is among the run's results, as the
-/// successful write it is (so its sidecar advisory and per-file warnings
-/// are reported like any write's); this entry is what makes the run fail
-/// and the copy read as not patched.
+/// One copy whose patch is incomplete: the files of the patch are written
+/// there and stay written, and what the copy runs is not all the patch's.
+/// A gem copy whose compiled code was not rebuilt from the patched sources
+/// ([`gem_ext::GemCaveat::Incomplete`]), or a multi-release jar that holds
+/// a patched class again under `META-INF/versions/<n>/` without the patch
+/// ([`check_versioned_copies`]). Its [`ApplyResult`] is among the run's
+/// results, as the successful write it is (so its sidecar advisory and
+/// per-file warnings are reported like any write's); this entry is what
+/// makes the run fail and the copy read as not patched.
 struct IncompleteCopy {
     /// The manifest key of the patch.
     purl: String,
     /// The result's `package_path`: which copy.
     path: String,
+    /// The `errorCode` of the copy's event, and the code of its run
+    /// warning: what is not in effect.
+    code: &'static str,
     /// What was written and what is not in effect, in words.
     detail: String,
 }
@@ -3133,7 +3159,7 @@ impl IncompleteCopy {
     /// The copy's event: `failed`, with the files this run wrote.
     fn event(&self, result: &ApplyResult) -> PatchEvent {
         PatchEvent::new(PatchAction::Failed, self.purl.clone())
-            .with_error(gem_ext::NOT_REBUILT_REASON, self.detail.as_str())
+            .with_error(self.code, self.detail.as_str())
             .with_files(patched_files(result))
     }
 
@@ -3173,11 +3199,12 @@ struct GemCaveats {
     /// Copies with nothing of the patch in their build: skipped, and
     /// patched as far as they can be. They have no result.
     not_in_build: Vec<LeftCopy>,
-    /// Copies whose patch is incomplete. They fail the run.
+    /// Copies whose patch is incomplete: a gem's, or a multi-release jar's
+    /// ([`IncompleteCopy`]). They fail the run.
     incomplete: Vec<IncompleteCopy>,
     /// Copies skipped because patching them is not supported yet: a
-    /// compiled conda build of a Python package (the one entry here that
-    /// is not a gem's). They have no result and do not fail the run.
+    /// compiled conda build of a Python package. They have no result and
+    /// do not fail the run.
     unsupported: Vec<UnsupportedCopy>,
     /// Installed copies whose files match no record of their release
     /// (gem or PyPI). Each has a failed result, keyed by the base purl.
@@ -3224,11 +3251,9 @@ impl GemCaveats {
     /// Whether `warning` is the coded copy of an incomplete patch's
     /// `Error:` line, which the human path already printed.
     fn restated_by(&self, warning: &RunWarning) -> bool {
-        warning.code == gem_ext::NOT_REBUILT_REASON
-            && self
-                .incomplete
-                .iter()
-                .any(|copy| copy.warning_detail() == warning.detail)
+        self.incomplete
+            .iter()
+            .any(|copy| copy.code == warning.code && copy.warning_detail() == warning.detail)
     }
 }
 
@@ -3622,6 +3647,7 @@ async fn apply_patches_inner(
                 };
                 let out = Box::pin(apply_maven_base(&maven)).await;
                 has_errors |= out.failed;
+                caveats.incomplete.extend(out.incomplete);
                 unreported.extend(out.unreported);
                 matched_manifest_purls.extend(out.matched);
                 run_warnings.extend(out.warnings);
@@ -3890,6 +3916,7 @@ async fn apply_patches_inner(
                                 caveats.incomplete.push(IncompleteCopy {
                                     purl: variant_purl.clone(),
                                     path: outcome.result.package_path.clone(),
+                                    code: gem_ext::NOT_REBUILT_REASON,
                                     detail,
                                 });
                                 warn_mismatch_overwrites(&outcome.result, &args.common);
@@ -4368,6 +4395,10 @@ struct MavenApplied {
     applied: bool,
     /// See [`ApplyOutcome::unreported`].
     unreported: Vec<(String, ApplyFailureCause)>,
+    /// Copies whose jar holds the patch's members and still runs old code
+    /// on some Java runtimes ([`check_versioned_copies`]). They fail the
+    /// run; their results stay the writes they are.
+    incomplete: Vec<IncompleteCopy>,
 }
 
 impl MavenApplied {
@@ -4624,6 +4655,8 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
                         } = copy;
                         check_derived_copies(&mut out, &mut result, &jar_leaf, args, m.derived)
                             .await;
+                        check_versioned_copies(&mut out, &result, &jar_leaf, &patch.files, args)
+                            .await;
                         // A copy's own coded refusal is a run warning too,
                         // as a whole-swap one is.
                         if let Some(refusal) = refusal {
@@ -4874,6 +4907,65 @@ async fn check_derived_copies(
             ),
         );
     }
+}
+
+/// After a copy's jar `jar_leaf` holds the members of the record `files`
+/// patched (swapped in by this run, or found so): a multi-release jar may
+/// hold one of them again under `META-INF/versions/<n>/`, and a Java
+/// runtime of that release or later loads that copy instead
+/// (`socket_patch_core::patch::multi_release`). The swap requires every
+/// entry the record does not list to be the installed jar's own, so such a
+/// copy is upstream's, unpatched, unless the record lists it.
+///
+/// The copy's patch is then incomplete ([`IncompleteCopy`],
+/// `multi_release_unpatched_copy`), as a gem's is whose compiled code is
+/// not the patch's: the run fails, because a patch that is only partly in
+/// effect is not a success, and nothing is undone. The patched jar stays
+/// where it is, with its backup, and `rollback` restores it as usual; a
+/// runtime that reads the base entry (Java 8) runs the patched class. A
+/// jar that cannot be checked is reported the same way.
+///
+/// A dry run is told the same, as it is told of a gem patch that would not
+/// take effect: the swap leaves every entry the record does not list as
+/// it is, so the jar on disk already holds the copy in question.
+async fn check_versioned_copies(
+    out: &mut MavenApplied,
+    result: &ApplyResult,
+    jar_leaf: &str,
+    files: &HashMap<String, PatchFileInfo>,
+    args: &ApplyArgs,
+) {
+    use socket_patch_core::patch::multi_release::{check_file, UNPATCHED_COPY};
+    if !result.success {
+        return;
+    }
+    let jar = PathBuf::from(&result.package_path).join(jar_leaf);
+    let shown = jar.display().to_string();
+    let files = files.clone();
+    let probe = move || check_file(&jar, &files);
+    let Some(found) = tokio::task::spawn_blocking(probe).await.ok().flatten() else {
+        return;
+    };
+    let base = match args.common.dry_run {
+        true => "Applying patches the class itself and leaves that copy as it is",
+        false => "The patched class is in place and was left there",
+    };
+    let copy = IncompleteCopy {
+        purl: result.package_key.clone(),
+        path: result.package_path.clone(),
+        code: UNPATCHED_COPY,
+        detail: format!(
+            "{}. {base}. The patch has to change that copy too, so applying it again does not \
+             help: it takes a patch that lists the versioned copy.",
+            found.describe(&shown)
+        ),
+    };
+    if args.prints_errors() {
+        eprintln!("{}", format_patch_incomplete(&copy.purl, &copy.detail));
+    }
+    out.warn(UNPATCHED_COPY, copy.warning_detail());
+    out.incomplete.push(copy);
+    out.failed = true;
 }
 
 /// The `package_not_installed` detail of a lockfile-resolved purl.
@@ -5910,6 +6002,7 @@ mod tests {
             incomplete: vec![IncompleteCopy {
                 purl: GEM_PURL.to_string(),
                 path: result.package_path.clone(),
+                code: gem_ext::NOT_REBUILT_REASON,
                 detail: "the patch's files were written, but not built".to_string(),
             }],
             ..GemCaveats::default()
