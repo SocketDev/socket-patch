@@ -2801,9 +2801,10 @@ fn omission_phrase(reason: &str) -> &'static str {
         "vendor_artifact_missing" => "the vendored artifact is missing",
         "vendor_artifact_unreadable" => "the vendored artifact cannot be read",
         "vendor_artifact_too_large" => {
-            "the vendored jar is past the limits jars are read within (200,000 entries, or 1 GiB \
-             and 100 times its own size inflated), so its contents were not checked; run \
-             socket-patch repair to restore the recorded jar"
+            "the vendored artifact is past the limits it is read within (200,000 entries, or \
+             100 times its own size inflated and 1 GiB for a jar, 512 MiB for a tarball, wheel \
+             or .nupkg), so its contents were not checked; run socket-patch repair to restore \
+             the recorded artifact"
         }
         "vendor_artifact_non_canonical" => {
             "the vendored tarball holds a second entry the package manager would extract \
