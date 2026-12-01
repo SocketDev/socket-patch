@@ -1812,6 +1812,7 @@ fn collect_apply_outcomes(
 ) -> (Vec<String>, Vec<PatchEvent>) {
     let mut applied = Vec::new();
     skipped.extend(caveats.not_in_build.iter().map(LeftCopy::event));
+    skipped.extend(caveats.other_project.iter().map(OtherProjectCopy::event));
     for result in results {
         let event = caveats.event_of(result, dry_run);
         match event.action {
@@ -2171,6 +2172,9 @@ pub(crate) async fn run_locked(
                 for skip in &fallback_skips {
                     eprintln!("Warning: {}", skip.detail());
                 }
+                for copy in &caveats.other_project {
+                    eprintln!("Warning: {}: {}", normalize_purl(&copy.purl), copy.detail);
+                }
                 // A gem build that holds none of a patch's files (the JRuby
                 // build of a gem patched in its C code): nothing to do, said
                 // in plain words, each distinct one once. It is the copy's
@@ -2385,8 +2389,13 @@ pub(crate) async fn run_locked(
                 for skip in &fallback_skips {
                     env.record(
                         PatchEvent::new(PatchAction::Skipped, skip.purl.clone())
-                            .with_reason("gem_fallback_home_skipped", skip.detail()),
+                            .with_reason(FALLBACK_HOME_SKIPPED, skip.detail()),
                     );
+                }
+                // Another project's gems: the same code, and never a
+                // failure either.
+                for copy in &caveats.other_project {
+                    env.record(copy.event());
                 }
                 // Run-level advisories (the gem config-root containment
                 // skip, the sources-unavailable reason): the envelope's
@@ -2852,7 +2861,8 @@ struct ApplyTally {
     vendored: usize,
     /// No copy had anything to patch: every one is a build of the package
     /// that holds none of the code the patch changes
-    /// ([`gem_ext::GemCaveat::NotInBuild`]). Nothing is left to do.
+    /// ([`gem_ext::GemCaveat::NotInBuild`]), or is another project's gem
+    /// ([`OtherProjectCopy`]). Nothing is left to do.
     not_applicable: usize,
     /// Some copy's patch is incomplete: its files are written (or the
     /// copy holds none of them), and the compiled code it runs is not the
@@ -2889,6 +2899,7 @@ fn tally_results(results: &[ApplyResult], caveats: &GemCaveats) -> ApplyTally {
         .not_in_build
         .iter()
         .map(|copy| copy.purl.as_str())
+        .chain(caveats.other_project.iter().map(|copy| copy.purl.as_str()))
         .filter(|purl| {
             !by_purl.contains_key(purl) && !vendored.contains(purl) && !not_in_effect.contains(purl)
         })
@@ -3243,6 +3254,10 @@ struct GemCaveats {
     /// Installed copies whose files match no record of their release
     /// (gem or PyPI). Each has a failed result, keyed by the base purl.
     no_variant: Vec<NoVariantCopy>,
+    /// Gems installed only where Bundler does not load the project's gems
+    /// from, and in no lock of the project: skipped. They have no result
+    /// and do not fail the run.
+    other_project: Vec<OtherProjectCopy>,
 }
 
 impl GemCaveats {
@@ -3298,6 +3313,90 @@ impl GemCaveats {
 /// in effect.
 fn format_patch_incomplete(purl: &str, what: &str) -> String {
     format!("Error: Patch of {purl} is incomplete: {what}")
+}
+
+/// `errorCode` of a gem copy in a `gem env` home that `apply` left
+/// unpatched without failing: a best-effort copy ([`FallbackHomeSkip`]), or
+/// another project's gem ([`OtherProjectCopy`]).
+const FALLBACK_HOME_SKIPPED: &str = "gem_fallback_home_skipped";
+
+/// One gem `apply` left as it was because its every copy sits in a
+/// `gem env` home Bundler does not load the project's gems from, and no
+/// lock of the project lists it: another project's gem (#2313). A record
+/// for it is one an earlier release wrote when it patched such a copy, or
+/// one a `get` of its purl wrote. It is a `Skipped` event of the patch,
+/// not an apply result, and never fails the run.
+struct OtherProjectCopy {
+    /// The manifest key of the patch.
+    purl: String,
+    /// Which copy, why it was left, and the `rollback` that drops the
+    /// record: in words.
+    detail: String,
+}
+
+impl OtherProjectCopy {
+    fn event(&self) -> PatchEvent {
+        PatchEvent::new(PatchAction::Skipped, self.purl.clone())
+            .with_reason(FALLBACK_HOME_SKIPPED, self.detail.as_str())
+    }
+}
+
+/// The gems of `unresolved` (the manifest keys with no copy to patch and
+/// no lock entry) that are another project's: `rollback`'s resolver finds
+/// a copy of them where this run's (`all_packages`, the copies `apply`
+/// writes) found none, so each sits in a `gem env` home Bundler does not
+/// load the project's gems from. The detail holds for a copy an earlier
+/// release patched and for one nothing ever touched.
+async fn other_project_gem_copies(
+    common: &GlobalArgs,
+    unresolved: &[String],
+    all_packages: &HashMap<String, Vec<PathBuf>>,
+) -> Vec<OtherProjectCopy> {
+    if common.is_global() {
+        return Vec::new();
+    }
+    let candidates: Vec<String> = unresolved
+        .iter()
+        .filter(|purl| {
+            Ecosystem::from_purl(purl) == Some(Ecosystem::Gem)
+                && !all_packages.contains_key(strip_purl_qualifiers(purl))
+        })
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut found = crate::ecosystem_dispatch::find_all_packages_for_rollback(
+        &partition_purls(&candidates, None),
+        &common.crawler_options(),
+        true,
+    )
+    .await;
+    candidates
+        .into_iter()
+        .filter_map(|purl| {
+            let path = found.remove(&purl)?.into_iter().next()?;
+            let mut command = format!(
+                "socket-patch rollback {}",
+                crate::ui::shell_word(strip_purl_qualifiers(&purl))
+            );
+            if common.cwd != Path::new(".") {
+                command.push_str(&format!(
+                    " --cwd {}",
+                    crate::ui::shell_word(&common.cwd.to_string_lossy())
+                ));
+            }
+            let detail = format!(
+                "gem-env home copy at {} was not patched: Bundler does not load this \
+                 project's gems from that gem home, and the project's lock does not list \
+                 the gem, so it belongs to another project. Run `{command}` to remove the \
+                 patch from the manifest; it also restores the copy if an earlier release \
+                 patched it",
+                path.display()
+            );
+            Some(OtherProjectCopy { purl, detail })
+        })
+        .collect()
 }
 
 /// One gem-env fallback-home copy the fan-out skipped best-effort (a
@@ -3551,6 +3650,16 @@ async fn apply_patches_inner(
         unmatched.sort();
         let lockfile_only = Box::pin(lockfile_resolved(&args.common, &unmatched)).await;
         let unresolved = unresolved_purls(&unmatched, &lockfile_only);
+        // Another project's gems are a skip of their own: neither "not
+        // installed" nor a reason to fail.
+        let other_project = Box::pin(other_project_gem_copies(
+            &args.common,
+            &unresolved,
+            &all_packages,
+        ))
+        .await;
+        unmatched.retain(|purl| !other_project.iter().any(|copy| copy.purl == *purl));
+        let unresolved = unresolved_purls(&unmatched, &lockfile_only);
         // This diagnostic flips the exit code, so it is an error — and it
         // prints even under --silent ("errors only", never a mute exit 1);
         // `--json`
@@ -3570,7 +3679,10 @@ async fn apply_patches_inner(
             run_warnings,
             fallback_skips,
             unreported,
-            caveats: GemCaveats::default(),
+            caveats: GemCaveats {
+                other_project,
+                ..GemCaveats::default()
+            },
             targeted: target_manifest_purls.len(),
             show_summary: true,
         });
@@ -3724,9 +3836,10 @@ async fn apply_patches_inner(
             };
 
             // Write scope is the resolver's: a `gem env` home copy that
-            // Bundler does not load for the project (a non-default gem
-            // under an explicit or deployment `path`) belongs to other
-            // projects and is not in `copy_paths` (#2313). Copy CLASS
+            // Bundler does not load for the project (under an explicit or
+            // deployment `path`, any gem but a default gem and Bundler)
+            // belongs to other projects and is not in `copy_paths`
+            // (#2313). Copy CLASS
             // decides the FAILURE semantics of the copies that are:
             // bundle-path store copies are PRIMARY and loud-fail;
             // `gem env` home copies (rvm `@global`, system gem dirs —
@@ -4301,6 +4414,16 @@ async fn apply_patches_inner(
     } else {
         Box::pin(lockfile_resolved(&args.common, &unmatched)).await
     };
+    let unresolved = unresolved_purls(&unmatched, &lockfile_only);
+    // Another project's gems are a skip of their own: neither "not
+    // installed" nor a reason to fail.
+    caveats.other_project = Box::pin(other_project_gem_copies(
+        &args.common,
+        &unresolved,
+        &all_packages,
+    ))
+    .await;
+    unmatched.retain(|purl| !caveats.other_project.iter().any(|copy| copy.purl == *purl));
     let unresolved = unresolved_purls(&unmatched, &lockfile_only);
 
     // Nothing matched and some purl has no lock evidence either: this

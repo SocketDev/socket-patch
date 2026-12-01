@@ -3,17 +3,22 @@
 //! one of them is reported.
 //!
 //! `get_gem_paths` appends the `gem env` homes after the project's
-//! bundle-path stores, because default gems (rexml, json, …) only live
+//! bundle-path stores, because default gems (json, uri, …) only live
 //! there. Whether a copy found in such a home is written follows what
 //! Bundler loads for the project (#2313):
 //!
 //!   * under an explicit Bundler `path` (app config, `BUNDLE_PATH`) or
-//!     deployment mode, Bundler installs every non-default gem into that
-//!     path and never loads one from a `gem env` home. A non-default copy
-//!     there belongs to other projects on the machine, so `apply` leaves
-//!     it alone. With no other copy the gem is not installed;
-//!   * a default gem (its spec under `specifications/default/`) is loaded
-//!     from the system home under any path, so it is still written;
+//!     deployment mode, Bundler installs every other gem into that path
+//!     and never loads one from a `gem env` home. A copy there belongs to
+//!     other projects on the machine, so `apply` leaves it alone. With no
+//!     other copy, a gem the lock lists is not installed yet (the calm
+//!     lockfile-only skip), and one it does not list is another project's
+//!     gem: a skip of its own that names the copy and the `rollback` that
+//!     drops the record, never a failure;
+//!   * a default gem (its spec under `specifications/default/`) and
+//!     Bundler itself are loaded from the gem home they are installed in
+//!     under any path, so they are still written. A bundled gem (rexml,
+//!     rake, …) has an ordinary spec and follows the ordinary rule;
 //!   * with no explicit path Bundler installs into and loads from the
 //!     `gem env` homes, so every copy there is written;
 //!   * `rollback` and `remove` find every copy either way: an earlier
@@ -225,6 +230,18 @@ fn home_dir(fx: &Fixture) -> PathBuf {
     fx.project.path().join("gem-home")
 }
 
+/// The keys of the fixture's `.socket/manifest.json`.
+fn manifest_purls(fx: &Fixture) -> Vec<String> {
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fx.project.path().join(".socket").join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    manifest["patches"]
+        .as_object()
+        .map(|patches| patches.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
 // ── Write scope ─────────────────────────────────────────────────────────
 
 /// Explicit path with the gem installed in it, and a same-version copy in
@@ -285,12 +302,13 @@ fn explicit_path_human_run_lists_only_the_project_copy() {
     assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
 }
 
-/// Explicit path with nothing installed in it yet (a fresh clone before
-/// `bundle install`) and no lock: the home copy is not this project's, so
-/// nothing is written and the gem is not installed. As for any all-miss
-/// run with no lock evidence, that fails.
+/// Explicit path with nothing installed in it, and no lock entry for the
+/// gem: the copy in the `gem env` home is another project's. Nothing is
+/// written, and the record is a skip of its own that names the copy and
+/// the `rollback` that drops the record. It is not "not installed", and
+/// it does not fail the run.
 #[test]
-fn explicit_path_with_nothing_installed_reports_not_installed() {
+fn explicit_path_with_only_another_projects_copy_is_a_calm_skip() {
     let fx = build_fixture(
         Store::ExplicitEmpty,
         Home::Installed,
@@ -300,6 +318,8 @@ fn explicit_path_with_nothing_installed_reports_not_installed() {
 
     let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
     let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["status"], "success", "envelope: {env}");
     assert_eq!(
         std::fs::read(&fx.home_file).unwrap(),
         ORIGINAL,
@@ -309,13 +329,67 @@ fn explicit_path_with_nothing_installed_reports_not_installed() {
         env["summary"]["applied"], 0,
         "nothing was applied.\nenvelope: {env}"
     );
+    assert!(
+        find_event(&env, "skipped", NOT_INSTALLED).is_none(),
+        "the gem is installed, elsewhere.\nenvelope: {env}"
+    );
+    let skip = find_skip_event(&env)
+        .unwrap_or_else(|| panic!("the copy must be a {SKIP_CODE} skip.\nenvelope: {env}"));
+    assert_eq!(skip["purl"], QUALIFIED_PURL, "envelope: {env}");
+    let reason = skip["reason"].as_str().unwrap_or_default();
+    let rollback = format!(
+        "socket-patch rollback {BASE_PURL} --cwd {}",
+        fx.project.path().display()
+    );
+    assert!(
+        reason.contains(&home_dir(&fx).display().to_string()) && reason.contains(&rollback),
+        "the skip must name the copy and the rollback; got: {reason}"
+    );
+
+    let (code, stdout, stderr) = run_apply(&fx, &[]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains(&format!("Warning: {QUALIFIED_PURL}: gem-env home copy at "))
+            && stderr.contains("belongs to another project")
+            && stderr.contains(&rollback),
+        "stderr={stderr}"
+    );
+    assert!(!stderr.contains("Error:"), "stderr={stderr}");
+    assert!(
+        stdout.contains(
+            "Summary: 0 of 1 targeted patch applied, 0 already patched, 1 not applicable, \
+             0 not found on disk"
+        ),
+        "stdout={stdout}"
+    );
+    assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
+
+    // `--silent` is errors only, and this is not one.
+    let (code, stdout, stderr) = run_apply(&fx, &["--silent"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(format!("{stdout}{stderr}"), "");
+}
+
+/// The gem in no gem home at all, and in no lock: nothing says where it
+/// is, so this stays the all-miss failure of any package that is not
+/// installed.
+#[test]
+fn gem_with_no_copy_anywhere_and_no_lock_entry_still_fails() {
+    let fx = build_fixture(
+        Store::ExplicitEmpty,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    std::fs::remove_dir_all(home_dir(&fx).join("gems").join("rack-3.1.0")).unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 1, "envelope: {env}\nstderr:\n{stderr}");
     let skip = find_event(&env, "skipped", NOT_INSTALLED)
         .unwrap_or_else(|| panic!("the gem must be reported as {NOT_INSTALLED}.\nenvelope: {env}"));
     assert_eq!(skip["purl"], QUALIFIED_PURL, "envelope: {env}");
-    assert_eq!(
-        code, 1,
-        "an all-miss run with no lock evidence fails.\nenvelope: {env}\nstderr:\n{stderr}"
-    );
+    assert!(find_skip_event(&env).is_none(), "envelope: {env}");
 
     let (code, stdout, stderr) = run_apply(&fx, &[]);
     assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
@@ -329,7 +403,56 @@ fn explicit_path_with_nothing_installed_reports_not_installed() {
         ),
         "stdout={stdout}"
     );
-    assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
+}
+
+/// The other project's copy beside a gem of this project that is patched:
+/// the run still succeeds, the copy has its skip, and nothing is reported
+/// as having no installed package.
+#[test]
+fn another_projects_copy_beside_a_patched_gem_is_a_skip_not_a_warning() {
+    let fx = build_fixture(Store::Explicit, Home::DefaultGem, ORIGINAL, QUALIFIED_PURL);
+    // A second record, for a gem only the gem env home holds.
+    let other = home_dir(&fx)
+        .join("gems")
+        .join("thor-1.3.0")
+        .join("lib")
+        .join("thor.rb");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, ORIGINAL).unwrap();
+    let patched = patched_bytes();
+    write_manifest(
+        fx.project.path(),
+        json!({
+            QUALIFIED_PURL: patch_record(
+                "66616c6c-6261-4b63-8368-6f6d65000000",
+                one_file("lib/rack.rb", ORIGINAL, &patched),
+            ),
+            "pkg:gem/thor@1.3.0?platform=ruby": patch_record(
+                "66616c6c-6261-4b63-8368-6f6d65000001",
+                one_file("lib/thor.rb", ORIGINAL, &patched),
+            ),
+        }),
+    );
+
+    let (code, stdout, stderr) = run_apply(&fx, &[]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains(
+            "Summary: 1 of 2 targeted patches applied, 0 already patched, 1 not applicable, \
+             0 not found on disk"
+        ),
+        "stdout={stdout}"
+    );
+    assert!(
+        stderr.contains("Warning: pkg:gem/thor@1.3.0?platform=ruby: gem-env home copy at "),
+        "stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("had no matching installed package"),
+        "stderr={stderr}"
+    );
+    assert_eq!(std::fs::read(&other).unwrap(), ORIGINAL);
+    assert_eq!(std::fs::read(&fx.home_file).unwrap(), patched);
 }
 
 /// The same fresh clone with a `Gemfile.lock` that resolves the gem: a
@@ -453,6 +576,81 @@ fn system_gems_home_copy_is_patched() {
     assert_eq!(std::fs::read(&fx.home_file).unwrap(), patched_bytes());
 }
 
+/// Bundler is never installed into the project's path: the copy that
+/// `gem install bundler` put in the gem home, with its spec outside
+/// `specifications/default/`, is the one the project runs. `apply`
+/// patches it, and `apply --check` judges it: drift before, in sync after.
+#[test]
+fn bundler_in_the_gem_env_home_is_patched_and_checked() {
+    let fx = build_fixture(
+        Store::ExplicitEmpty,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    let home = home_dir(&fx);
+    std::fs::remove_dir_all(home.join("gems").join("rack-3.1.0")).unwrap();
+    let file = home
+        .join("gems")
+        .join("bundler-2.6.9")
+        .join("lib")
+        .join("bundler.rb");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, ORIGINAL).unwrap();
+    std::fs::write(
+        home.join("specifications").join("bundler-2.6.9.gemspec"),
+        b"",
+    )
+    .unwrap();
+    // A gem whose name only starts with `bundler-` is an ordinary gem.
+    let audit = home
+        .join("gems")
+        .join("bundler-audit-0.9.2")
+        .join("lib")
+        .join("bundler-audit.rb");
+    std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
+    std::fs::write(&audit, ORIGINAL).unwrap();
+    let patched = patched_bytes();
+    const BUNDLER: &str = "pkg:gem/bundler@2.6.9?platform=ruby";
+    const AUDIT: &str = "pkg:gem/bundler-audit@0.9.2?platform=ruby";
+    write_manifest(
+        fx.project.path(),
+        json!({
+            BUNDLER: patch_record(
+                "66616c6c-6261-4b63-8368-6f6d65000002",
+                one_file("lib/bundler.rb", ORIGINAL, &patched),
+            ),
+            AUDIT: patch_record(
+                "66616c6c-6261-4b63-8368-6f6d65000003",
+                one_file("lib/bundler-audit.rb", ORIGINAL, &patched),
+            ),
+        }),
+    );
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+    assert_eq!(
+        code, 1,
+        "the unpatched Bundler is drift.\nstdout={stdout}\nstderr={stderr}"
+    );
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    assert_eq!(std::fs::read(&file).unwrap(), patched);
+    assert_eq!(
+        std::fs::read(&audit).unwrap(),
+        ORIGINAL,
+        "bundler-audit is another project's gem"
+    );
+    let skip = find_skip_event(&env)
+        .unwrap_or_else(|| panic!("bundler-audit must be a {SKIP_CODE} skip.\nenvelope: {env}"));
+    assert_eq!(skip["purl"], AUDIT, "envelope: {env}");
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+}
+
 /// A deployment-style install under the default `vendor/bundle`: that
 /// store is the project's one gem source, so the `gem env` home is not
 /// searched and its copy is left alone.
@@ -520,15 +718,10 @@ fn remove_restores_a_home_copy_an_earlier_run_patched() {
         ORIGINAL,
         "the project's copy must be restored.\nenvelope: {env}"
     );
-    let manifest: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(fx.project.path().join(".socket").join("manifest.json")).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        manifest["patches"]
-            .as_object()
-            .is_some_and(|patches| patches.is_empty()),
-        "the record must be dropped; manifest: {manifest}"
+    assert_eq!(
+        manifest_purls(&fx),
+        Vec::<String>::new(),
+        "the record must be dropped"
     );
 }
 
