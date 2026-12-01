@@ -73,3 +73,4 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - npm hosted / vendored rollback's "unwired packages keep their patched bytes" note is true on npm (the copy stays until `npm ci`); only the vlt note is false (#2323, 2026-11-27).
 - vlt 1.4.0 … 1.9.0 still write `lockfileVersion: 1` with root edge key `file~_d`; no new lock format to refuse (2026-11-27).
 - `vlt deploy` output of an agent-mode project is pristine: deploy installs fresh from the lock, like `vlt ci` (2026-11-29).
+- 2026-12-01: vlt's XDG cache is keyed by tarball URL, so after a mock changes a tarball's bytes, a fresh project still installs the old bytes. Clear the cache between mock variants (sandbox artifact, not a socket-patch bug).

@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled vlt bug-hunt routine (label pm:vlt).
 
-Last run: 2026-11-29, main `cfc870f`, release v5.1.0, newest vlt **1.9.0** (`deploy` exists since 1.7.0).
+Last run: 2026-12-01, main `9f2bc04`, release v5.1.0, newest vlt **1.9.0** (`deploy` exists since 1.7.0).
 
-Method: real vlt (`scripts/install-vlt.sh <ver> <prefix>`) against a local Node mock of the npm registry plus the patch API: the `mock.mjs` in #1494 (left-pad + right-pad 1.3.0, patchable), started on :18555 (registry) and :18556 (`SOCKET_PATCH_SERVER_URL`, `SOCKET_API_URL`), `SOCKET_NPM_REGISTRY` = :18555, `vlt.json` `config.registries.npm` = :18555. Add a non-patchable `wrapper@1.0.0` → `left-pad@1.3.0` for transitive shapes. Isolate vlt's XDG dirs per project, outside the project. Run `vlt install` / `vlt ci` with `--allow-scripts :scripts` (the sandbox blocks vlt's security-data fetch). Oracle: `require('left-pad')` prints `patched` / `pristine`. Kill mocks with `pkill -f '^node .*mock[.]mjs'`. Release binaries download from the GitHub release assets (`socket-patch-x86_64-unknown-linux-gnu.tar.gz`). Linux only (probe branches off by instruction).
+Method: real vlt (`scripts/install-vlt.sh <ver> <prefix>`) against a local Node mock of the npm registry plus the patch API: the `mock.mjs` in #1494 (left-pad + right-pad 1.3.0, patchable), started on :18555 (registry) and :18556 (`SOCKET_PATCH_SERVER_URL`, `SOCKET_API_URL`), `SOCKET_NPM_REGISTRY` = :18555, `vlt.json` `config.registries.npm` = :18555. Add a non-patchable `wrapper@1.0.0` → `left-pad@1.3.0` for transitive shapes and a patchable scoped `@sc/pad@1.3.0` (tarball `/@sc/pad/-/pad-1.3.0.tgz`). Pre-1.0.10 vlt needs scalar `config.registry`; 0.0.0-x has no `--allow-scripts`. Clear the vlt XDG cache when you switch mock variants (it is keyed by URL). Isolate vlt's XDG dirs per project, outside the project. Run `vlt install` / `vlt ci` with `--allow-scripts :scripts` (the sandbox blocks vlt's security-data fetch). Oracle: `require('left-pad')` prints `patched` / `pristine`. Kill mocks with `pkill -f '^node .*mock[.]mjs'`. Release binaries download from the GitHub release assets (`socket-patch-x86_64-unknown-linux-gnu.tar.gz`). Linux only (probe branches off by instruction).
 
 ## Coverage matrix
 
@@ -10,16 +10,19 @@ Cells tested before 2026-11-11 count as untested for the release (see INSTRUCTIO
 
 | Workflow (Linux) | Hosted | Vendored | Agent |
 | --- | --- | --- | --- |
-| Common path, 2 root deps: scan → `vlt ci` → patched → vex → re-run → rollback byte-exact → `vlt ci` pristine | pass 1.9.0 (2026-11-27); rollback note false: #2323 | pass 1.9.0 incl. frozen install, `vendor --check` (2026-11-27); rollback note false: #2323 | pass 1.9.0 (2026-11-27) |
+| Common path, 2 root deps: scan → `vlt ci` → patched → vex → re-run → rollback → `vlt ci` pristine | pass 1.9.0 / 1.8.2 / 1.4.0 / 1.2.0 / 1.0.10 (2026-12-01); rollback note false: #2323 | pass same versions, incl. `--frozen-lockfile`, `vendor --check` (2026-12-01); rollback note false: #2323 | pass same versions (2026-12-01) |
 | Workspace (root + 2 members, member alias `npm:left-pad`, `workspace:*` edge) | pass 1.9.0 (2026-11-27) | pass 1.9.0 (2026-11-27) | pass 1.9.0 (2026-11-27) |
 | Transitive target (`wrapper` → left-pad), alone and beside a direct dep | pass 1.9.0: pinned, `vlt ci` patched, vex (2026-11-27) | refused `vendor_vlt_transitive_unsupported`, untouched (documented; 2026-11-27) | pass 1.9.0 (2026-11-27) |
 | Rollback note accuracy (`reinstall_required`) | fail #2323 (1.2.0 / 1.4.0 / 1.8.2 / 1.9.0, main and v5.1.0) | fail #2323 | n/a |
-| Common path on vlt 1.2.0 / 1.4.0 / 1.8.2 | scan / ci / rollback pass (2026-11-27, via #2323 repro); vex untested | same | untested |
-| `vlt deploy` (vlt ≥ 1.7.0), root and `-w` member | pass 1.9.0 incl. `vlt ci` in output (2026-11-29) | fail #2374 (1.7.0 / 1.9.0) | output pristine, expected (2026-11-29) |
-| Older eras (0.0.0-x, rc.5, rc.14, 1.0.10) | untested since 2026-10 (last pass run 16 / 18) | untested since 2026-10 | untested |
-| `pnpm-workspace.yaml` workspaces, stray member locks, glob shapes (#1542 / #1564 / #1584 fixed) | untested since fix (Oct) | untested since fix | untested |
+| `vlt deploy` (vlt ≥ 1.7.0), root, `-w` member, transitive pin | pass 1.9.0 incl. transitive (2026-12-01) | fail #2374 (still on `9f2bc04`) | output pristine, expected (2026-11-29) |
+| Scoped name (`@sc/pad`, DepID `~npm~@sc+pad`), path with spaces / unicode | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) |
+| Mode switches (hosted↔vendored, agent→hosted, vendored→agent, hosted→agent) → rollback | pass 1.9.0 (2026-12-01) | pass (2026-12-01) | pass (2026-12-01) |
+| After patching: `vlt install`, add a dep, uninstall a patched dep (+ `--prune` remedy); lockfile-only checkout | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) | lockfile-only skips with a hint (2026-12-01) |
+| Older eras: rc.5 (lock v0), 0.0.0-20 (lock v0), rc.14 | pass rc.5; 0.0.0-20 advisory + `modifiers` remedy works; rc.14 blocked (its `vlt ci` ignores `config.registry`) (2026-12-01) | pass rc.5, 0.0.0-20 (2026-12-01) | pass rc.5, 0.0.0-20 (2026-12-01) |
+| Cross-version lock (1.0.10 writes, 1.9.0 installs, and the reverse) | pass (2026-12-01) | pass (2026-12-01) | n/a |
+| `pnpm-workspace.yaml` workspaces, nested non-member dirs (#1564 / #1584 fixed) | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) | untested |
 | Named / scoped / jsr registries (hint fixed by #1601) | hint pass 1.9.0 (2026-11-29) | untested since fix | untested since 2026-10 |
-| Lifecycle scripts (`preprepare` / `postprepare`, #1633 fixed) | untested since fix | untested since fix | n/a |
+| Lifecycle scripts (`preprepare` / `postprepare`, #1633 fixed) | untested | refused correctly 1.9.0 (2026-12-01) | n/a |
 | Brotli `tar.br` alternates (`NO_ALT=`) | untested since 2026-10 (#941 closed not_planned) | untested since 2026-10 | untested |
 | Peer variants (`~peer.<hex>`), graph modifiers | untested since 2026-10 | refused, documented | untested since 2026-10 |
 | Agent added file under a shipped empty dir | n/a | n/a | fail #862 (needs-human) |
@@ -28,15 +31,15 @@ Cells tested before 2026-11-11 count as untested for the release (see INSTRUCTIO
 
 ## Backlog
 
-1. Re-verify the fixed bughunt issues on 1.9.0: #1584 (nested dirs, `..` globs, no root `vlt.json`), #1633 (needs a mock package with a `postprepare` script; also `hasInstallScript` / whitespace scripts), #1564 yaml workspaces.
-2. `vlt deploy` with a hosted transitive pin (`wrapper` → left-pad), a `~peer.<hex>` instance, and a member with a named-registry dep. Once #2374 is fixed, recheck its advisory or docs.
-3. Other new commands since 1.4.0 (`stage`, `trust`): check whether either rewrites `vlt-lock.json` or the store in a way that drops a hosted pin or a vendored `file:` edge.
-4. #2323 once fixed: also `remove`, `vendor --revert`, and a mixed hosted + vendored project.
-5. #2254 (not bughunt, open): check after its fix that rollback / remove no longer report an unchecked lock as pinned.
-6. Brotli registries and `~peer.<hex>` instances on 1.9.0.
-7. Older eras on main: 1.0.10 scalar `config.registry` 3-tuple, rc.14, 0.0.0-20 advisory.
+1. #2323 / #2374 once fixed: re-verify; for #2323 also `remove`, `vendor --revert`, and a mixed hosted + vendored project.
+2. #2254 (not bughunt): check that rollback / remove no longer report an unchecked lock as pinned (#2265 landed in `9f2bc04`).
+3. Hosted lifecycle-script shapes: a `postprepare` / `hasInstallScript` package in hosted mode, and `vlt build` after a hosted scan.
+4. Workspace member with a named-registry dep → `vlt deploy -w`; a `~peer.<hex>` instance in hosted mode on 1.9.0.
+5. Brotli `tar.br` alternates (`NO_ALT=`) on 1.9.0, hosted and vendored.
+6. Global mode `-g` (npm prefix, vlt project in cwd).
+7. `repair` from a member with an alias dep (needs a mock that serves diff archives).
 8. #862 once `patch/rollback.rs` changes (rebuild the `ADD=1` / `EMPTYDIR=1` mock).
-9. `repair` from a member with an alias dep (needs a mock that serves diff archives).
+9. Interrupted runs: kill a hosted scan mid-rewrite, then re-run and `vlt ci`.
 
 ## Known non-bugs
 
@@ -51,3 +54,4 @@ Full list: `known-non-bugs/vlt.md` (search it with `git grep`). Most likely to b
 - A mock `/patches/batch` that answers every request gives false `partial_failure`; filter by the request body.
 - #941 (brotli rollback restores gzip) was closed not_planned; don't re-file.
 - Agent-mode `vlt deploy` output is pristine (deploy installs fresh, like `vlt ci`).
+- vlt rc.14 `vlt ci` ignores `config.registry` and fetches from npmjs (mock artifact); the vlt cache is keyed by URL, so a modified mock serves stale tarballs.
