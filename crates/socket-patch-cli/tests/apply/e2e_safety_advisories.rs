@@ -1528,6 +1528,103 @@ fn pixi_project_apply_needs_no_activation_and_names_pixi() {
     assert!(stdout.contains("already patched"), "stdout:\n{stdout}");
 }
 
+/// Two copies conda built, both patched, in one pixi environment. Their
+/// advisory carries no reason of either package's own: it says of every
+/// such copy that pixi's records still describe the unpatched files and
+/// what undoes the patch. It is printed once for the run, without a purl,
+/// as it was before `RECORD` was rewritten for other copies; a pixi
+/// project with fifteen such packages reads one line, not fifteen.
+#[test]
+fn pixi_project_with_two_conda_built_copies_prints_one_advisory() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    std::fs::write(cwd.join("pixi.toml"), "[workspace]\nname = \"a\"\n").unwrap();
+    let prefix = cwd.join(".pixi").join("envs").join("default");
+    std::fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+    std::fs::write(prefix.join("conda-meta").join("pixi"), "{}").unwrap();
+    let site_packages = if cfg!(windows) {
+        prefix.join("Lib").join("site-packages")
+    } else {
+        prefix.join("lib").join("python3.13").join("site-packages")
+    };
+    let (release, patched) = (b"# as PyPI ships it\n", b"# patched\n");
+    let socket_dir = cwd.join(".socket");
+    let mut patches = serde_json::Map::new();
+    for name in ["certifi", "idna"] {
+        let dist_info = site_packages.join(format!("{name}-1.0.dist-info"));
+        std::fs::create_dir_all(&dist_info).unwrap();
+        std::fs::create_dir_all(site_packages.join(name)).unwrap();
+        std::fs::write(
+            dist_info.join("METADATA"),
+            format!("Metadata-Version: 2.4\nName: {name}\nVersion: 1.0\n"),
+        )
+        .unwrap();
+        std::fs::write(dist_info.join("INSTALLER"), "conda\n").unwrap();
+        std::fs::write(
+            dist_info.join("WHEEL"),
+            "Wheel-Version: 1.0\nRoot-Is-Purelib: true\n",
+        )
+        .unwrap();
+        // conda keeps the `RECORD` the wheel was built with.
+        std::fs::write(
+            dist_info.join("RECORD"),
+            format!("{}\n", record_row(&format!("{name}/core.py"), release)),
+        )
+        .unwrap();
+        std::fs::write(site_packages.join(name).join("core.py"), release).unwrap();
+        patches.insert(
+            format!("pkg:pypi/{name}@1.0"),
+            serde_json::json!({
+                "uuid": format!("20000001-0000-4001-8001-0000000001{:02}", patches.len()),
+                "exportedAt": "2024-01-01T00:00:00Z",
+                "files": { format!("{name}/core.py"): {
+                    "beforeHash": git_sha256(release), "afterHash": git_sha256(patched)
+                } },
+                "vulnerabilities": {},
+                "description": "advisory fixture",
+                "license": "MIT",
+                "tier": "free"
+            }),
+        );
+    }
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    std::fs::write(
+        socket_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({ "patches": patches })).unwrap(),
+    )
+    .unwrap();
+    write_blob(&socket_dir, &git_sha256(patched), patched);
+
+    let (code, stdout, stderr) = apply_in(cwd, &[]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    for name in ["certifi", "idna"] {
+        assert_eq!(
+            std::fs::read(site_packages.join(name).join("core.py")).unwrap(),
+            patched
+        );
+        // A copy conda built keeps its `RECORD`.
+        assert_eq!(
+            std::fs::read_to_string(
+                site_packages
+                    .join(format!("{name}-1.0.dist-info"))
+                    .join("RECORD")
+            )
+            .unwrap(),
+            format!("{}\n", record_row(&format!("{name}/core.py"), release))
+        );
+    }
+    let line = "Warning: PyPI: pixi installed these packages, and its records of them \
+                (conda-meta, .dist-info/RECORD) still describe the unpatched files. `pixi \
+                reinstall`, or an environment pixi rebuilds, will revert these patches; run \
+                `socket-patch apply` after it.\n";
+    assert_eq!(stderr.matches(line).count(), 1, "stderr:\n{stderr}");
+    assert_eq!(
+        stderr.matches("Warning:").count(),
+        1,
+        "one line for the two copies.\nstderr:\n{stderr}"
+    );
+}
+
 /// A conda build is not always the PyPI release byte for byte. A copy whose
 /// file is neither side of the patch is left exactly as it is, and the
 /// failure says why: the copy is installed, in a conda environment, and

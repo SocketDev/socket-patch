@@ -72,18 +72,17 @@ pub(crate) fn reinstall_remedy(purl: &str) -> String {
 /// The human line of the sidecar advisory `advisory` of the package
 /// `package_key`, without its `Warning: ` / `Note: ` label: what `apply`,
 /// `rollback` and `remove` print, so the three word it alike. An advisory
-/// about a PyPI `RECORD` that was not brought in line is about that one
-/// package (which rows, and why) and names it, `<purl>: <message>`, the
+/// about a PyPI `RECORD` that was not brought in line for a reason of the
+/// package's own (which rows, and why) names it, `<purl>: <message>`, the
 /// purl in its display form (`1.0+cpu`, not the manifest key's
-/// `1.0%2Bcpu`). Any other says the same of every package of its kind and
-/// is the bare message, so a caller that prints each distinct line once
-/// prints it once for all of them.
+/// `1.0%2Bcpu`). Any other says the same of every package of its kind (a
+/// copy conda built among them) and is the bare message, so a caller that
+/// prints each distinct line once prints it once for all of them.
 pub(crate) fn sidecar_advisory_line(
     package_key: &str,
     advisory: &socket_patch_core::patch::sidecars::SidecarAdvisory,
 ) -> String {
-    use socket_patch_core::patch::sidecars::SidecarAdvisoryCode;
-    if advisory.code == SidecarAdvisoryCode::PypiRecordStale {
+    if socket_patch_core::patch::sidecars::is_about_one_package(advisory) {
         format!(
             "{}: {}",
             socket_patch_core::utils::purl::normalize_purl(package_key),
