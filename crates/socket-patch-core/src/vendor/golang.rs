@@ -690,10 +690,10 @@ pub async fn revert_go_vendor_opts(
 
     let mut out = RevertOutcome::ok();
 
-    // Owner-filtered: a go-patches or user-authored directive for the same
-    // module is never touched here.
-    if let Err(e) =
-        go_mod_edit::drop_replace_entry(project_root, module, ReplaceOwner::Vendor, dry_run).await
+    // Only a directive that points into this entry's uuid dir: a go-patches
+    // or user-authored one for the same module, and the directive of another
+    // vendored record of it, are never touched here.
+    if let Err(e) = go_mod_edit::drop_replace_entry(project_root, module, &base_rel, dry_run).await
     {
         return RevertOutcome::failed(format!("failed to update go.mod: {e}"));
     }
@@ -1631,6 +1631,46 @@ mod tests {
         assert!(!root
             .join(".socket/go-patches/github.com/foo/bar@v1.4.2")
             .exists());
+    }
+
+    /// Reverting one vendored record of a module leaves the `replace` of
+    /// another: the module's one vendor-owned directive points into the
+    /// uuid dir of the record in use, which this revert does not remove
+    /// (#2414).
+    #[tokio::test]
+    async fn test_revert_keeps_the_directive_of_another_vendored_record() {
+        let (dir, blobs, pristine, record) = fixture().await;
+        let root = dir.path();
+        let (result, entry, _) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        let entry = entry.unwrap();
+        let go_mod = std::fs::read_to_string(root.join("go.mod")).unwrap();
+
+        // The ledger entry of the version the project moved off.
+        let stale_uuid = "22222222-3333-4444-8555-666666666666";
+        let stale_dir = root.join(format!(".socket/vendor/golang/{stale_uuid}"));
+        std::fs::create_dir_all(stale_dir.join(format!("{MODULE}@v1.3.0"))).unwrap();
+        let mut stale = entry.clone();
+        stale.uuid = stale_uuid.to_string();
+        stale.base_purl = "pkg:golang/github.com/foo/bar@v1.3.0".to_string();
+
+        for dry_run in [true, false] {
+            let out = revert_go_vendor(&stale, root, dry_run).await;
+            assert!(out.success, "{:?}", out.error);
+            assert_eq!(
+                std::fs::read_to_string(root.join("go.mod")).unwrap(),
+                go_mod,
+                "dry_run={dry_run}: the replace of v1.4.2 stays"
+            );
+            assert_eq!(stale_dir.exists(), dry_run, "the stale record's own tree");
+        }
+        assert!(root.join(copy_rel()).join("bar.go").is_file());
+
+        // The record in use still reverts its own directive.
+        let out = revert_go_vendor(&entry, root, false).await;
+        assert!(out.success, "{:?}", out.error);
+        assert!(read_replace_entries(root).await.is_empty());
     }
 
     // ── filesystem-safety: coordinate traversal ──────────────────────────
