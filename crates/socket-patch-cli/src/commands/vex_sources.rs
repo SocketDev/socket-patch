@@ -933,6 +933,10 @@ pub(crate) async fn plan(
                             cand.key
                         ),
                     });
+                    // The key is taken, though it never reaches the view: a
+                    // later candidate that resolves to it collides with
+                    // this one (above) instead of attesting beside its skip.
+                    collided.insert(cand.key.clone());
                     continue;
                 }
                 let found = cand.discovered.iter();
@@ -1858,6 +1862,100 @@ mod tests {
             .gated
             .contains(&failed("pkg:npm/other@2.0.0", REDIRECT_UNWIRED)));
         assert!(plan.view.patches.is_empty());
+    }
+
+    /// A vendored jar gated for an unpatched versioned copy still counts
+    /// as a candidate of its purl: a second candidate that resolves to the
+    /// same key (a lockfile-only one, renamed to the key its record is
+    /// filed under) collides with it and is omitted too, as it would be
+    /// had the first one reached the view. The purl never carries a
+    /// statement beside its skip.
+    ///
+    /// Two candidates meet on one key only where two spellings of one
+    /// release are not one string: discovery canonicalizes a reference's
+    /// purl, so two patches wired to one Maven release are a wiring
+    /// conflict long before this, and only NuGet's and Composer's version
+    /// spellings (`13.0.3` and `13.0.3.0`) get past it. The gate reads any
+    /// vendored artifact that is a jar, so the fixture is a NuGet purl
+    /// whose artifact is one: not a package anything vendors, and the one
+    /// way to put the two together.
+    #[tokio::test]
+    async fn a_gated_vendored_jar_still_collides_with_a_second_candidate() {
+        use socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
+        use std::io::Write as _;
+        const KEY: &str = "pkg:nuget/lib@13.0.3";
+        let tmp = tempfile::tempdir().unwrap();
+        // The vendored jar: the patched class, and an unlisted, unpatched
+        // copy of it for Java 9, in a multi-release jar.
+        let artifact = format!(".socket/vendor/nuget/{U1}/lib-13.0.3.jar");
+        let after = b"class B, fixed";
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in [
+            (
+                "META-INF/MANIFEST.MF",
+                &b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n"[..],
+            ),
+            ("a/B.class", &after[..]),
+            ("META-INF/versions/9/a/B.class", &b"class B, vulnerable"[..]),
+        ] {
+            zw.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        let jar = tmp.path().join(&artifact);
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::write(&jar, zw.finish().unwrap().into_inner()).unwrap();
+
+        // The manifest records U1 under the key; the hosted ledger files
+        // U2 under the same key.
+        let mut vendored = record(U1);
+        vendored.files = [(
+            "a/B.class".to_string(),
+            PatchFileInfo {
+                before_hash: String::new(),
+                after_hash: socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes(
+                    after,
+                ),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let mut manifest = PatchManifest::new();
+        manifest.patches.insert(KEY.into(), vendored);
+        let mut redirect = RedirectState::new();
+        redirect.records.insert(KEY.into(), record(U2));
+        // One file wires U1 to the vendored jar. A lock wires U2 to the
+        // other spelling of the release: a candidate of its own, whose
+        // record is the ledger's, filed under the key.
+        let vref = vendor_ref(&artifact).unwrap();
+        let sources = Sources {
+            manifest,
+            vendor: VendorState::new(),
+            redirect: Some(redirect),
+            discovery: discovery(vec![
+                PatchedRef::vendored(KEY.into(), &vref, "nuget.config", None),
+                hosted_ref("pkg:nuget/lib@13.0.3.0", U2, true),
+            ]),
+            hosted_uuids: Vec::new(),
+        };
+        let plan = plan(&common(tmp.path()), sources, &[], &RunApiClient::new()).await;
+        assert!(
+            plan.gated
+                .contains(&failed(KEY, MULTI_RELEASE_UNPATCHED_COPY)),
+            "{:?}",
+            plan.gated
+        );
+        assert!(
+            plan.view.patches.is_empty(),
+            "a statement beside the skip: {:?}",
+            plan.view.patches.keys().collect::<Vec<_>>()
+        );
+        assert!(plan.redirected.is_empty() && plan.hosted.is_empty());
+        assert!(
+            plan.gated.contains(&failed(KEY, RECORD_MISMATCH)),
+            "{:?}",
+            plan.gated
+        );
     }
 
     /// Two lockfiles wiring one package to different patches: every
