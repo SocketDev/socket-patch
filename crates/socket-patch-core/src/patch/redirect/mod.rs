@@ -25001,9 +25001,11 @@ mod tests {
             "{lock_after}"
         );
         assert_eq!(r.gem_idle_uuids, uuid_set(&["uuid-java"]));
-        assert!(
-            r.gem_family_uuids.is_empty() && r.confirmed_gem_uuids.is_empty(),
-            "a gem locked as its ruby gem alone is confirmed by its registry URL, as before"
+        assert!(r.gem_family_uuids.is_empty());
+        assert_eq!(
+            r.confirmed_gem_uuids,
+            uuid_set(&[&fix[0].patch_uuid]),
+            "only the Ruby source is pinned by both the manifest and the lock"
         );
 
         let (gemfile_after, lock_after, r) = gem_redirect_fix(gemfile, &lock, &fix[1..]);
