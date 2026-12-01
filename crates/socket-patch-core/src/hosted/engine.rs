@@ -1173,9 +1173,13 @@ const MAVEN_ARGUMENT_VARIABLES: [&str; 4] = [
 /// alone), and what it cannot see for itself
 /// ([`MAVEN_FILTER_KEY`](crate::patch::redirect::MAVEN_FILTER_KEY)): whether
 /// the directory holds anything else, whether the environment of the
-/// machine that scans configures the filter, and whether
-/// `.mvn/maven.config` can take a write. Advisory, like the module poms:
-/// the filter is an extra, and nothing here keeps a pin from landing.
+/// machine that scans configures the filter, whether `.mvn/maven.config`
+/// can take a write, and whether the directory can take a file. Advisory,
+/// like the module poms: the filter is an extra, and nothing here keeps a
+/// pin from landing. So a file under a name hosted mode writes whose
+/// content cannot be read (in memory, one the host lists without content)
+/// is told to the rewriter as a path it must not write: the write would
+/// fail on disk, and the guard refuses one over content nobody read.
 async fn read_maven_filter(
     view: &ProjectView<'_>,
     unreadable: &BTreeSet<String>,
@@ -1184,20 +1188,39 @@ async fn read_maven_filter(
 ) {
     use crate::formats::maven::repository_filter;
     use crate::patch::redirect::{
-        hosted_maven_filter_dir, maven_config_writable, MavenFilterAround, MAVEN_FILTER_KEY,
-        MVN_CONFIG, MVN_JVM_CONFIG,
+        hosted_maven_filter_dir, maven_config_writable, maven_filter_dir_writable,
+        MavenFilterAround, MAVEN_FILTER_KEY, MVN_CONFIG, MVN_JVM_CONFIG,
     };
     let dir = hosted_maven_filter_dir(view).await;
-    for rel in std::iter::once(MVN_JVM_CONFIG.to_string()).chain(dir.owned.iter().cloned()) {
-        if out.files.contains_key(&rel) {
-            continue;
-        }
-        if let Some(text) = read_advisory(view, unreadable, &rel).await {
-            out.files.insert(rel, text);
+    if !out.files.contains_key(MVN_JVM_CONFIG) {
+        if let Some(text) = read_advisory(view, unreadable, MVN_JVM_CONFIG).await {
+            out.files.insert(MVN_JVM_CONFIG.to_string(), text);
         }
     }
+    let mut occupied = dir.occupied;
+    for rel in dir.owned {
+        match read_pom_text(view, unreadable, &rel).await {
+            Ok(Some(text)) => {
+                out.files.insert(rel, text);
+            }
+            // Not UTF-8 text: no file of hosted mode's as it stands, and
+            // one a pin's file is written over.
+            Err(Undecodable) => {}
+            // There, and not to be read.
+            Ok(None) => occupied.push(rel),
+        }
+    }
+    occupied.sort();
+    let keeps_lines = dir.others || dir.unlistable || !occupied.is_empty();
+    let dir_unwritable = match view.disk_root() {
+        Some(root) => dir.unlistable || !maven_filter_dir_writable(root).await,
+        // In memory a directory is its files: a file under the directory's
+        // own name leaves no room for one.
+        None => matches!(view, ProjectView::Memory(project)
+            if project.contains(repository_filter::DIR)),
+    };
     let around = MavenFilterAround {
-        keeps_lines: dir.others || dir.unlistable,
+        keeps_lines,
         // Only a machine has an environment (a memory view has none).
         env: view.disk_root().and_then(|_| {
             MAVEN_ARGUMENT_VARIABLES
@@ -1217,7 +1240,8 @@ async fn read_maven_filter(
             }
             None => view.is_symlink(MVN_CONFIG),
         },
-        occupied: dir.occupied,
+        occupied,
+        dir_unwritable,
     };
     if around != MavenFilterAround::default() {
         if let Ok(json) = serde_json::to_string(&around) {
@@ -12823,7 +12847,11 @@ snapshots:
     ///   already holds the checksum settings, so the filter's two lines
     ///   are the only write it would take;
     /// - the environment of the machine that scans configures the filter;
-    /// - a link stands where the pin's filter file would go.
+    /// - a link stands where the pin's filter file would go;
+    /// - the filter's directory takes no file (a regular file under its
+    ///   name, a directory that cannot be written or listed);
+    /// - a file under the pin's own name cannot be read (on disk for want
+    ///   of the permission, in memory because the host gave no content).
     #[cfg(unix)]
     #[tokio::test]
     async fn the_maven_filter_never_keeps_a_pin_from_landing() {
@@ -12953,6 +12981,96 @@ snapshots:
             std::fs::read_to_string(tmp.path().join("elsewhere.txt")).unwrap(),
             "/org\n"
         );
+
+        // The directory itself takes no file: something that is not a
+        // directory stands under its name, or (for anyone but root, who
+        // writes anywhere) it cannot be written, or not even listed. The
+        // write of a filter file there would fail the whole run.
+        use std::os::unix::fs::PermissionsExt as _;
+        let root_user = unsafe { libc::geteuid() } == 0;
+        let modes: &[Option<u32>] = if root_user {
+            &[None]
+        } else {
+            &[None, Some(0o555), Some(0o000)]
+        };
+        for mode in modes {
+            let tmp = project();
+            let dir = tmp.path().join(".mvn/socket-patch");
+            match mode {
+                None => std::fs::write(&dir, "not a directory\n").unwrap(),
+                Some(mode) => {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(*mode)).unwrap();
+                }
+            }
+            let view = ProjectView::Disk(tmp.path());
+            let (read, done) = gradle_rewrite_in(&view).await;
+            if mode.is_some() {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let why = format!("a directory of mode {mode:?}");
+            assert!(around(&read).dir_unwritable, "{why}");
+            landed_unfiltered(&view, &done, &why);
+            assert_eq!(
+                codes(&done),
+                ["redirect_maven_repository_filter_skipped"],
+                "{why}"
+            );
+        }
+        // (A directory that is not there yet is made with the file, where
+        // `.mvn` takes it.)
+        if !root_user {
+            let tmp = project();
+            let mvn = tmp.path().join(".mvn");
+            std::fs::set_permissions(&mvn, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let view = ProjectView::Disk(tmp.path());
+            let (read, _) = gradle_rewrite_in(&view).await;
+            std::fs::set_permissions(&mvn, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(around(&read).dir_unwritable);
+        }
+
+        // A file under the pin's own name that cannot be read: on disk
+        // one without the permission, in memory one the host lists
+        // without its content. Its bytes are not known, so it is no file
+        // of hosted mode's to write over (in memory the guard refuses a
+        // write over content nobody read): the pin lands without it.
+        let unread = |read: &CandidateFiles| {
+            let seen = around(read);
+            assert_eq!(seen.occupied, [filter.clone()]);
+            assert!(seen.keeps_lines && !seen.dir_unwritable);
+            assert!(!read.files.contains_key(&filter), "{:?}", read.files.keys());
+        };
+        if !root_user {
+            let tmp = project();
+            std::fs::create_dir_all(tmp.path().join(".mvn/socket-patch")).unwrap();
+            let file = tmp.path().join(&filter);
+            std::fs::write(&file, "## repository-prefixes/2.0\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let view = ProjectView::Disk(tmp.path());
+            let (read, done) = gradle_rewrite_in(&view).await;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            unread(&read);
+            landed_unfiltered(&view, &done, "an unreadable file");
+            assert_eq!(codes(&done), ["redirect_maven_repository_filter_skipped"]);
+        }
+        let mut memory = MemoryProject::new();
+        memory.insert_text("pom.xml", pom);
+        memory.insert_present(&filter);
+        let view = ProjectView::Memory(&memory);
+        let (read, done) = gradle_rewrite_in(&view).await;
+        unread(&read);
+        landed_unfiltered(&view, &done, "a file without content");
+        assert_eq!(codes(&done), ["redirect_maven_repository_filter_skipped"]);
+        // In memory a directory is its files: a file under the name of the
+        // directory leaves no room for one in it.
+        let mut memory = MemoryProject::new();
+        memory.insert_text("pom.xml", pom);
+        memory.insert_text(".mvn/socket-patch", "not a directory\n");
+        let view = ProjectView::Memory(&memory);
+        let (read, done) = gradle_rewrite_in(&view).await;
+        assert!(around(&read).dir_unwritable);
+        landed_unfiltered(&view, &done, "a file under the directory's name");
+        assert_eq!(codes(&done), ["redirect_maven_repository_filter_skipped"]);
     }
 
     /// On disk the engine reads the mirrors of the Maven settings the

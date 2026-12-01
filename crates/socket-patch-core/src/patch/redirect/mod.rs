@@ -9566,10 +9566,20 @@ pub struct MavenFilterAround {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_unwritable: bool,
     /// The paths in the filter directory that carry a name hosted mode
-    /// writes and are not regular files (a link, a directory). No filter
-    /// file is written there: a write through a link would replace it.
+    /// writes and are not files it can write as its own: a link, a
+    /// directory, a file whose content cannot be read (in memory, one the
+    /// host lists without content). No filter file is written there: a
+    /// write through a link would replace it, and one over content nobody
+    /// read is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub occupied: Vec<String>,
+    /// The filter directory cannot take a file: it cannot be listed, it
+    /// does not take a write (nor, where it is not there yet, does the
+    /// directory it would be created in), or something that is not a
+    /// directory stands under its name. No filter file is written, and
+    /// the two resolver lines are not added for one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dir_unwritable: bool,
 }
 /// Engine-supplied input: the `settings.xml` mirrors Maven is configured
 /// with on the machine that scans, as the JSON of
@@ -9867,6 +9877,7 @@ fn rewrite_maven_poms(
     let mut mvn_config = healed
         .or_else(|| files.get(MVN_CONFIG).cloned())
         .unwrap_or_default();
+    let mvn_config_at_start = mvn_config.clone();
     let mut mvn_config_changed = false;
     // The Trusted Checksums settings are merged in once per run, with the
     // first dependency that carries checksums; the settings found set to
@@ -10601,12 +10612,17 @@ fn rewrite_maven_poms(
         // from a prior run, `pin_landed` stays false and both are skipped,
         // keeping a re-run edit-free. (A filter file that is there and does
         // not list the pinned version is mended all the same: it would stop
-        // Maven from resolving the pin.)
+        // Maven from resolving the pin. A pin with no file gets none.)
         if !pin_landed {
             if versioned.iter().any(|(_, _, v)| *v == suffixed_version)
                 && idx.has_repository(&repo_id)
             {
-                scope.in_place(files, &repo_id);
+                scope.in_place(
+                    files,
+                    &repo_id,
+                    (&group_id, &artifact_id, &suffixed_version),
+                    result,
+                );
             }
             continue;
         }
@@ -10653,12 +10669,20 @@ fn rewrite_maven_poms(
     // files no repository reads. Asked of the poms as this run leaves them.
     // The lines stay where something else in the directory may need them,
     // as on a rollback, and where the config cannot take the write.
+    let serves_none = scope.serves_none(files, &|id| {
+        planner.declares(id, pom.as_deref().unwrap_or_default())
+    });
+    // The other way round: lines this run added for a filter file it then
+    // took back (the file's repository went out of the poms again within
+    // the run). With no other file for them to serve they are taken back
+    // too, with what the run said of them, as if never written.
+    if serves_none && scope.take_back_lines(&mut mvn_config, result) {
+        mvn_config_changed = mvn_config != mvn_config_at_start;
+    }
     let strips = scope.retired
         && !scope.around.keeps_lines
         && !scope.around.config_unwritable
-        && scope.serves_none(files, &|id| {
-            planner.declares(id, pom.as_deref().unwrap_or_default())
-        });
+        && serves_none;
     if pom_changed {
         if let Some(p) = pom {
             result.files.insert("pom.xml".into(), p);
@@ -10680,7 +10704,7 @@ fn rewrite_maven_poms(
                 path: MVN_CONFIG.into(),
                 kind: "redirect_maven_config".into(),
                 action: "removed".into(),
-                key: Some("repositoryFilter".into()),
+                key: Some(MAVEN_FILTER_LINES_KEY.into()),
                 original: None,
                 new: None,
             });
@@ -10736,9 +10760,9 @@ fn rewrite_maven_poms(
     // (a later wrapper upgrade reads them, and a filter Maven does not read
     // restricts nothing), but a project whose declared Maven does not read
     // them must not take its Socket repositories for filtered.
-    let filtered_here = filter_files
-        .iter()
-        .any(|rel| final_text(rel).is_some_and(|text| !text.is_empty()));
+    // (Every file the run answers for lists its pin's path: it was
+    // written, found listing it, or mended.)
+    let filtered_here = filter_files.iter().any(|rel| final_text(rel).is_some());
     let unfiltered = final_text(MVN_CONFIG)
         .filter(|_| filtered_here)
         .and_then(|config| crate::formats::maven::repository_filter::read_by(config, &declared))
@@ -10863,10 +10887,18 @@ struct MavenScope {
     said_enabled: bool,
     /// The run already said that the filter was skipped.
     said_skipped: bool,
+    /// The run already said that the directory takes no file.
+    said_unwritable: bool,
+    /// `.mvn/maven.config` before and after this run appended to it for
+    /// the filter ([`Self::take_back_lines`]).
+    appended: Option<(String, String)>,
 }
 
 /// The edit kind of a filter file.
 const MAVEN_FILTER_EDIT: &str = "redirect_maven_repository_filter";
+/// The `key` of the `redirect_maven_config` edit that adds the filter's
+/// lines to `.mvn/maven.config`, or takes them out.
+const MAVEN_FILTER_LINES_KEY: &str = "repositoryFilter";
 
 impl MavenScope {
     /// The file as this run leaves it: what is pending for it, else what
@@ -10889,11 +10921,15 @@ impl MavenScope {
     /// left as it is, whatever its line endings and comments.
     ///
     /// The filter is an extra, and the pin lands without it wherever it
-    /// cannot be had: where the filter is configured already (in the
-    /// checkout, or in the environment of the machine that scans), where
-    /// `.mvn/maven.config` cannot take the two lines, and for coordinates a
+    /// cannot be had: where `.mvn/maven.config` configures the filter
+    /// another way; where the two lines would have to be added and
+    /// `.mvn/jvm.config` or the environment of the machine that scans
+    /// names the filter; where `.mvn/maven.config` cannot take the two
+    /// lines, or the filter's directory a file; and for coordinates a
     /// path or a line cannot hold. The Socket repository then stays
-    /// unfiltered, as it was, and the run says so.
+    /// unfiltered, as it was, and the run says so. Lines that are in place
+    /// are the project's own: a pin that lands there gets its file,
+    /// whatever the machine sets beside them.
     fn repository(
         &mut self,
         files: &BTreeMap<String, String>,
@@ -10919,33 +10955,49 @@ impl MavenScope {
             result.warnings.push(RewriteWarning {
                 code: "redirect_maven_repository_filter_skipped".into(),
                 detail: format!(
-                    "{group_id}:{artifact_id}: {rel} is not a regular file (a link or a \
-                     directory stands there), so no filter file was written for the {repo_id} \
-                     repository. The pin landed all the same: Maven asks that repository for \
-                     every artifact its local repository does not hold, not for the patched \
-                     version only"
+                    "{group_id}:{artifact_id}: {rel} is no file hosted mode can write as its \
+                     own (a link or a directory stands there, or a file that cannot be read), \
+                     so no filter file was written for the {repo_id} repository. The pin \
+                     landed all the same: Maven asks that repository for every artifact its \
+                     local repository does not hold, not for the patched version only"
                 ),
             });
             return;
         }
-        // A setting outside `maven.config` is the user's as well: the lines
-        // would move the directory their own files are read from.
-        let outside = if files
-            .get(MVN_JVM_CONFIG)
-            .is_some_and(|jvm| repository_filter::mentions_filter(jvm))
-        {
-            Some(format!("a setting in {MVN_JVM_CONFIG}"))
-        } else {
-            self.around
-                .env
-                .as_ref()
-                .map(|var| format!("a setting in the {var} environment variable of this machine"))
-        };
-        let merged = match outside {
-            Some(theirs) => Config::Conflict(theirs),
-            None => repository_filter::merge_config(mvn_config, form),
-        };
         let listed = repository_filter::prefix(group_id, artifact_id, suffixed_version);
+        // A file that is there and lists the path needs no write. Any
+        // other needs one, which a directory that takes none would fail.
+        let lists = self
+            .live(files, &rel)
+            .is_some_and(|text| repository_filter::lists(text, &listed));
+        if !lists && self.around.dir_unwritable {
+            self.say_unwritable(result);
+            return;
+        }
+        // A setting outside `maven.config` is the user's as well: the lines
+        // would move the directory their own files are read from. It
+        // stands against adding the lines, and against nothing else: lines
+        // that are in place are the project's committed configuration,
+        // whatever the machine that scans sets beside them.
+        let outside = || {
+            if files
+                .get(MVN_JVM_CONFIG)
+                .is_some_and(|jvm| repository_filter::mentions_filter(jvm))
+            {
+                Some(format!("a setting in {MVN_JVM_CONFIG}"))
+            } else {
+                self.around.env.as_ref().map(|var| {
+                    format!("a setting in the {var} environment variable of this machine")
+                })
+            }
+        };
+        let merged = match repository_filter::merge_config(mvn_config, form) {
+            Config::Appended(config) => match outside() {
+                Some(theirs) => Config::Conflict(theirs),
+                None => Config::Appended(config),
+            },
+            merged => merged,
+        };
         match merged {
             // Said for each patch: each has a repository and a path of its
             // own to list.
@@ -10959,6 +11011,23 @@ impl MavenScope {
                          does not hold, though it serves only {suffixed_version}. To filter it, \
                          list {listed} in a prefixes-{repo_id}.txt file of that filter's \
                          directory"
+                    ),
+                });
+                return;
+            }
+            // Hosted mode's directory line, and a switch the user set to
+            // something else: the filter is off, and theirs to switch on.
+            Config::SwitchedOff(theirs) => {
+                result.warnings.push(RewriteWarning {
+                    code: "redirect_maven_repository_filter_conflict".into(),
+                    detail: format!(
+                        "{group_id}:{artifact_id}: {MVN_CONFIG} switches Maven's repository \
+                         prefix filter off ({theirs}) beside the line that names {dir} as its \
+                         directory; leaving it as-is, so the {repo_id} repository is not \
+                         filtered: Maven asks it for every artifact the local repository does \
+                         not hold, though it serves only {suffixed_version}. To filter it, \
+                         remove that setting and scan again",
+                        dir = repository_filter::DIR,
                     ),
                 });
                 return;
@@ -10988,13 +11057,15 @@ impl MavenScope {
                 } else {
                     "added"
                 };
-                *mvn_config = config;
+                let before = std::mem::replace(mvn_config, config);
                 *mvn_config_changed = true;
+                self.appended
+                    .get_or_insert_with(|| (before, mvn_config.clone()));
                 result.edits.push(FileEdit {
                     path: MVN_CONFIG.into(),
                     kind: "redirect_maven_config".into(),
                     action: action.into(),
-                    key: Some("repositoryFilter".into()),
+                    key: Some(MAVEN_FILTER_LINES_KEY.into()),
                     original: None,
                     new: None,
                 });
@@ -11019,17 +11090,35 @@ impl MavenScope {
         self.pinned.insert(rel.clone());
         // By what the file says, not by its bytes: a checkout with CRLF
         // line endings, or a comment someone added, lists the path too.
-        if self
-            .live(files, &rel)
-            .is_some_and(|text| repository_filter::lists(text, &listed))
-        {
+        if lists {
             return;
         }
+        self.write(
+            files,
+            repo_id,
+            rel,
+            (group_id, artifact_id, suffixed_version),
+            result,
+        );
+    }
+
+    /// Plan the filter file `rel` of `repo_id`, which lists the one path
+    /// of the pinned version.
+    fn write(
+        &mut self,
+        files: &BTreeMap<String, String>,
+        repo_id: &str,
+        rel: String,
+        (group_id, artifact_id, suffixed_version): (&str, &str, &str),
+        result: &mut RewriteResult,
+    ) {
+        use crate::formats::maven::repository_filter;
         let action = if files.contains_key(&rel) {
             "rewritten"
         } else {
             "added"
         };
+        let listed = repository_filter::prefix(group_id, artifact_id, suffixed_version);
         result.edits.push(FileEdit {
             path: rel.clone(),
             kind: MAVEN_FILTER_EDIT.into(),
@@ -11042,18 +11131,106 @@ impl MavenScope {
         self.files.insert(rel, text);
     }
 
-    /// Note the filter file of a pin that is in place and was not written
-    /// this run, when it has one. Nothing is written for it: a re-run
-    /// stays edit-free, and a pin without a file is left without one.
-    fn in_place(&mut self, files: &BTreeMap<String, String>, repo_id: &str) {
+    /// Say, once for the run, that the filter directory takes no file.
+    fn say_unwritable(&mut self, result: &mut RewriteResult) {
+        if std::mem::replace(&mut self.said_unwritable, true) {
+            return;
+        }
+        result.warnings.push(RewriteWarning {
+            code: "redirect_maven_repository_filter_skipped".into(),
+            detail: format!(
+                "{dir} cannot take a file (it cannot be listed or written, or is not a \
+                 directory), so no repository filter file was written there. The pins landed \
+                 all the same: Maven asks each Socket repository for every artifact its local \
+                 repository does not hold, not for the patched version only",
+                dir = crate::formats::maven::repository_filter::DIR,
+            ),
+        });
+    }
+
+    /// The filter file of a pin that is in place and was not written this
+    /// run, when it has one. A pin without a file is left without one, and
+    /// a file that lists the pinned path is left as it is: a re-run stays
+    /// edit-free. A file that is there and does not list the path is
+    /// mended: with the filter on, Maven 3.9.2 and later refuse the pinned
+    /// version over it (`Prefix … NOT allowed`), and no later scan would
+    /// land the pin again to rewrite it.
+    fn in_place(
+        &mut self,
+        files: &BTreeMap<String, String>,
+        repo_id: &str,
+        (group_id, artifact_id, suffixed_version): (&str, &str, &str),
+        result: &mut RewriteResult,
+    ) {
         use crate::formats::maven::repository_filter;
-        if generation::pin_name_uuid(repo_id, false).is_none() {
+        if generation::pin_name_uuid(repo_id, false).is_none()
+            || !crate::vendor::jvm::layout::safe_coordinates(
+                group_id,
+                artifact_id,
+                suffixed_version,
+            )
+        {
             return;
         }
         let rel = repository_filter::file_rel(repo_id);
-        if self.live(files, &rel).is_some() {
-            self.pinned.insert(rel);
+        let listed = repository_filter::prefix(group_id, artifact_id, suffixed_version);
+        match self.live(files, &rel) {
+            None => return,
+            Some(text) if repository_filter::lists(text, &listed) => {}
+            Some(_) if self.around.dir_unwritable => {
+                result.warnings.push(RewriteWarning {
+                    code: "redirect_maven_repository_filter_skipped".into(),
+                    detail: format!(
+                        "{group_id}:{artifact_id}: {rel} does not list {listed}, the path of \
+                         the pinned version, and could not be rewritten ({dir} does not take \
+                         the write). With the repository filter on, Maven 3.9.2 and later \
+                         refuse the pinned version until that file lists the path or is removed",
+                        dir = repository_filter::DIR,
+                    ),
+                });
+                return;
+            }
+            Some(_) => self.write(
+                files,
+                repo_id,
+                rel.clone(),
+                (group_id, artifact_id, suffixed_version),
+                result,
+            ),
         }
+        self.pinned.insert(rel);
+    }
+
+    /// Take the lines this run appended to `.mvn/maven.config` back, with
+    /// the edit and the warning it gave for them: for a run whose filter
+    /// files were all taken back again ([`Self::retire`]), so that the
+    /// lines would name a directory that holds no file of a repository a
+    /// pom declares. `true` when the config changed.
+    fn take_back_lines(&mut self, mvn_config: &mut String, result: &mut RewriteResult) -> bool {
+        use crate::formats::maven::repository_filter;
+        let Some((before, after)) = self.appended.take() else {
+            return false;
+        };
+        *mvn_config = if *mvn_config == after {
+            before
+        } else {
+            // Something else was merged in after them: they go where they
+            // stand.
+            match repository_filter::strip_config(mvn_config) {
+                Some(rest) => rest,
+                None => return false,
+            }
+        };
+        result.edits.retain(|e| {
+            !(e.path == MVN_CONFIG
+                && e.action != "removed"
+                && e.key.as_deref() == Some(MAVEN_FILTER_LINES_KEY))
+        });
+        result
+            .warnings
+            .retain(|w| w.code != "redirect_maven_repository_filter_enabled");
+        self.said_enabled = false;
+        true
     }
 
     /// Retire the filter file of a Socket repository this run took out of
@@ -11177,7 +11354,7 @@ fn settle_maven_plan(
             result,
         );
     } else if run.wired {
-        scope.in_place(files, repo_id);
+        scope.in_place(files, repo_id, coords, result);
     }
 }
 
@@ -11980,6 +12157,32 @@ pub(crate) async fn maven_config_writable(root: &std::path::Path) -> bool {
         read: None,
     }];
     staged::preflight(root, pending).await.is_ok()
+}
+
+/// Whether the writers could put a file into the repository filter's
+/// directory under `root` ([`repository_filter::DIR`]): the first of the
+/// directory, `.mvn` and `root` that is there decides, since a directory
+/// that is missing is created with the file. It has to be a directory
+/// that takes a write. Something else under the directory's name (a
+/// regular file, a link that leads nowhere) takes none, and neither does
+/// a directory whose entries cannot be created.
+pub(crate) async fn maven_filter_dir_writable(root: &std::path::Path) -> bool {
+    use crate::formats::maven::repository_filter;
+    let dir = root.join(repository_filter::DIR);
+    for dir in dir.ancestors() {
+        match tokio::fs::symlink_metadata(dir).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => continue,
+            Err(_) => return false,
+            // (Through a link, as the write goes.)
+            Ok(_) => {
+                let is_dir = tokio::fs::metadata(dir)
+                    .await
+                    .is_ok_and(|meta| meta.is_dir());
+                return is_dir && staged::entries_writable(dir).is_ok();
+            }
+        }
+    }
+    false
 }
 
 /// Why the Trusted Checksums pin is not enforced by the Maven the project
@@ -13256,8 +13459,17 @@ mod tests {
                 r.edits
             );
         }
-        // A file that does not list the path: left alone while the pin is
-        // in place (a re-run is edit-free), rewritten when the pin lands.
+        // A file that does not list the path is rewritten: when the pin
+        // lands, and also while it is in place, since no later scan would
+        // land it again and Maven refuses the pinned version over such a
+        // file. Nothing else is written for the pin in place.
+        let rewritten = |r: &RewriteResult| -> Vec<(String, String)> {
+            let of_the_filter = r.edits.iter().filter(|e| e.kind == MAVEN_FILTER_EDIT);
+            of_the_filter
+                .map(|e| (e.path.clone(), e.action.clone()))
+                .collect()
+        };
+        let mended = [(MAVEN_FILTER.to_string(), "rewritten".to_string())];
         for broken in [
             "",
             "## repository-prefixes/2.0\n/org/slf4j/slf4j-api/1.7.36-socket.bbbbbbbb\n",
@@ -13265,18 +13477,53 @@ mod tests {
             let mut again = wired.clone();
             again.insert(MAVEN_FILTER.to_string(), broken.to_string());
             let r = rewrite_registry_redirect(&again, std::slice::from_ref(&dep));
-            assert!(r.files.is_empty(), "{broken:?}: {:?}", r.files.keys());
+            assert_eq!(
+                r.files.keys().collect::<Vec<_>>(),
+                [MAVEN_FILTER],
+                "{broken:?}"
+            );
+            assert_eq!(r.files[MAVEN_FILTER], written, "{broken:?}");
+            assert_eq!(rewritten(&r), mended, "{broken:?}");
+            assert_eq!(r.edits.len(), 1, "{broken:?}: {:?}", r.edits);
+            assert!(r.warnings.is_empty(), "{broken:?}: {:?}", r.warnings);
             again.insert("pom.xml".to_string(), files["pom.xml"].clone());
             let r = rewrite_registry_redirect(&again, std::slice::from_ref(&dep));
             assert_eq!(r.files[MAVEN_FILTER], written, "{broken:?}");
-            assert!(
-                r.edits.iter().any(|e| e.kind == MAVEN_FILTER_EDIT
-                    && e.path == MAVEN_FILTER
-                    && e.action == "rewritten"),
-                "{broken:?}: {:?}",
-                r.edits
-            );
+            assert_eq!(rewritten(&r), mended, "{broken:?}");
         }
+        // The same for a pin the reactor planner finds in place.
+        let reactor = poms(&[
+            ("pom.xml", REACTOR_ROOT),
+            ("a/pom.xml", &reactor_module("a", "")),
+            ("b/pom.xml", &reactor_module("b", "")),
+        ]);
+        let picks = [("a/pom.xml", Ok("1.7.36")), ("b/pom.xml", Ok("2.0.9"))];
+        let first = rewrite_poms_selecting(&reactor, &picks);
+        let mut pinned = reactor.clone();
+        pinned.extend(first.files.clone());
+        pinned.insert(MAVEN_FILTER.to_string(), String::new());
+        let r = rewrite_poms_selecting(&pinned, &picks);
+        assert_eq!(r.files.keys().collect::<Vec<_>>(), [MAVEN_FILTER]);
+        assert_eq!(r.files[MAVEN_FILTER], written);
+        assert_eq!(rewritten(&r), mended);
+        // A file the directory does not take is said, and nothing written.
+        pinned.extend([maven_filter_around(&MavenFilterAround {
+            dir_unwritable: true,
+            ..Default::default()
+        })]);
+        let r = rewrite_poms_selecting(&pinned, &picks);
+        assert!(r.files.is_empty(), "{:?}", r.files.keys());
+        assert_eq!(
+            warning_codes(&r),
+            ["redirect_maven_repository_filter_skipped"]
+        );
+        let detail = &r.warnings[0].detail;
+        assert!(
+            detail.contains(&format!(
+                "{MAVEN_FILTER} does not list /org/slf4j/slf4j-api/{MAVEN_SUFFIXED}"
+            )),
+            "{detail}"
+        );
     }
 
     /// The scope object, one repository at a time. A repository that goes
@@ -13342,6 +13589,55 @@ mod tests {
         assert!(scope.files.is_empty(), "{:?}", scope.files);
         assert!(result.edits.is_empty(), "{:?}", result.edits);
         assert!(!scope.retired && scope.pinned.is_empty());
+        // (The lines were there before the run: none to take back.)
+        assert!(!scope.take_back_lines(&mut config, &mut result));
+        assert_eq!(config, lines);
+
+        // The same in a checkout without the lines: the run adds them
+        // with the file, and says so. Once the file is taken back they
+        // serve no file, and go the way they came: the config has its
+        // bytes again, and the run reports nothing of them.
+        for before in ["", "-B\n", "-B"] {
+            let bare = match before {
+                "" => BTreeMap::new(),
+                before => BTreeMap::from([(MVN_CONFIG.to_string(), before.to_string())]),
+            };
+            let mut scope = MavenScope::default();
+            let mut result = RewriteResult::default();
+            let (mut config, mut changed) = (before.to_string(), false);
+            scope.repository(
+                &bare,
+                &id,
+                coords,
+                (&mut config, &mut changed, form),
+                &mut result,
+            );
+            assert!(changed && config.contains(repository_filter::DIR));
+            assert_eq!(warning_codes(&result), [MAVEN_FILTER_ENABLED]);
+            assert_eq!(result.edits.len(), 2, "{:?}", result.edits);
+            scope.retire(&bare, &id, &mut result);
+            assert!(scope.serves_none(&bare, &this_one));
+            assert!(scope.take_back_lines(&mut config, &mut result));
+            assert_eq!(config, before);
+            assert!(result.edits.is_empty(), "{:?}", result.edits);
+            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            // Another setting merged in after the lines stays.
+            let mut scope = MavenScope::default();
+            let mut config = before.to_string();
+            scope.repository(
+                &bare,
+                &id,
+                coords,
+                (&mut config, &mut changed, form),
+                &mut result,
+            );
+            config.push_str("\n-T1C\n");
+            scope.retire(&bare, &id, &mut result);
+            assert!(scope.take_back_lines(&mut config, &mut result));
+            assert!(!config.contains(repository_filter::DIR), "{config}");
+            assert!(config.ends_with("-T1C\n"), "{config}");
+            assert!(result.edits.is_empty() && result.warnings.is_empty());
+        }
 
         // A repository with no file at all retires nothing.
         let mut scope = MavenScope::default();
@@ -13532,6 +13828,211 @@ mod tests {
             detail.contains("a setting in the MAVEN_OPTS environment variable of this machine"),
             "{detail}"
         );
+    }
+
+    /// [`granted_maven_override`] for a second artifact of the pom
+    /// [`pom_with_two_deps`] declares, patched by another patch.
+    fn second_maven_override() -> (DepOverride, String) {
+        let uuid = "88888888-8888-4888-8888-888888888888";
+        let mut second = granted_maven_override();
+        second.name = "slf4j-simple".into();
+        second.patch_uuid = uuid.into();
+        let ov = second.registry_override.as_mut().unwrap();
+        ov.index_url = format!("https://patch.socket.dev/patch-registry/maven/tok/{uuid}/maven2");
+        ov.identifiers.name = "org.slf4j/slf4j-simple".into();
+        ov.identifiers.maven_artifact_id = Some("slf4j-simple".into());
+        ov.identifiers.maven_suffixed_version = Some("1.7.36-socket.88888888".into());
+        let filter = format!(".mvn/socket-patch/prefixes-socket-patch-{uuid}.txt");
+        (second, filter)
+    }
+
+    /// [`pom_with_dep`] with `slf4j-simple` declared beside `slf4j-api`.
+    fn pom_with_two_deps() -> String {
+        pom_with_dep("\n      <version>1.7.36</version>", "").replace(
+            "  </dependencies>",
+            "    <dependency>\n      <groupId>org.slf4j</groupId>\n      \
+             <artifactId>slf4j-simple</artifactId>\n      <version>1.7.36</version>\n    \
+             </dependency>\n  </dependencies>",
+        )
+    }
+
+    /// The pin never waits for the filter's directory either. Where
+    /// `.mvn/socket-patch` cannot take a file (it cannot be listed or
+    /// written, or a file stands under its name) no filter file is planned
+    /// and the two lines are not added for one: the pins land, and one
+    /// line says so for the run. A file that is there and lists its pin's
+    /// path needs no write, and is as good as ever.
+    #[test]
+    fn maven_pin_lands_without_the_filter_where_the_directory_takes_no_file() {
+        let (second, second_filter) = second_maven_override();
+        let unwritable = maven_filter_around(&MavenFilterAround {
+            dir_unwritable: true,
+            ..Default::default()
+        });
+        let files = BTreeMap::from([
+            ("pom.xml".to_string(), pom_with_two_deps()),
+            unwritable.clone(),
+        ]);
+        let deps = [granted_maven_override(), second];
+        let r = rewrite_registry_redirect(&files, &deps);
+        assert!(r.files["pom.xml"].contains(MAVEN_SUFFIXED));
+        assert!(r.files["pom.xml"].contains("1.7.36-socket.88888888"));
+        assert!(
+            !r.files.keys().any(|k| k.starts_with(".mvn/socket-patch/")),
+            "{:?}",
+            r.files.keys()
+        );
+        // The Trusted Checksums settings go in as ever; no line of the
+        // filter's does.
+        assert_eq!(
+            r.files[MVN_CONFIG],
+            format!("{}\n", MVN_CONFIG_ARGS.join("\n"))
+        );
+        assert_eq!(
+            warning_codes(&r),
+            ["redirect_maven_repository_filter_skipped"],
+            "once for the run: {:?}",
+            r.warnings
+        );
+        let detail = &r.warnings[0].detail;
+        for part in [
+            ".mvn/socket-patch cannot take a file",
+            "The pins landed all the same",
+        ] {
+            assert!(detail.contains(part), "{part}: {detail}");
+        }
+
+        // A checkout an earlier scan wired, whose directory takes no file
+        // any more: the first pin's file is there and lists its path, so
+        // nothing is said of it. The second pin lands without a file, and
+        // the lines, which serve the first, stay as they are.
+        let plain = BTreeMap::from([("pom.xml".to_string(), pom_with_two_deps())]);
+        let first = rewrite_registry_redirect(&plain, &deps[..1]);
+        let mut wired = plain.clone();
+        wired.extend(first.files.clone());
+        wired.extend([unwritable]);
+        let r = rewrite_registry_redirect(&wired, &deps);
+        assert!(r.files["pom.xml"].contains("1.7.36-socket.88888888"));
+        assert!(!r.files.contains_key(&second_filter));
+        assert!(!r.files.contains_key(MAVEN_FILTER));
+        assert!(!r.files.contains_key(MVN_CONFIG));
+        assert_eq!(
+            warning_codes(&r),
+            ["redirect_maven_repository_filter_skipped"]
+        );
+    }
+
+    /// The filter's two lines, once in `.mvn/maven.config`, are the
+    /// project's own configuration. A `.mvn/jvm.config` or an environment
+    /// of the scanning machine that names the prefix filter stands against
+    /// adding them, and against nothing else: a pin that lands where they
+    /// are in place gets its file like any other, and no conflict is said.
+    #[test]
+    fn maven_filter_lines_in_place_are_not_left_to_the_machine() {
+        let (second, second_filter) = second_maven_override();
+        let plain = BTreeMap::from([("pom.xml".to_string(), pom_with_two_deps())]);
+        let deps = [granted_maven_override(), second];
+        let first = rewrite_registry_redirect(&plain, &deps[..1]);
+        let mut wired = plain.clone();
+        wired.extend(first.files.clone());
+        assert!(wired[MVN_CONFIG].contains(".mvn/socket-patch"));
+        let theirs = [
+            maven_filter_around(&MavenFilterAround {
+                env: Some("MAVEN_OPTS".to_string()),
+                ..Default::default()
+            }),
+            (
+                MVN_JVM_CONFIG.to_string(),
+                "-Xmx1g -Daether.remoteRepositoryFilter.prefixes=true\n".to_string(),
+            ),
+        ];
+        for outside in theirs {
+            let mut there = wired.clone();
+            there.extend([outside.clone()]);
+            let r = rewrite_registry_redirect(&there, &deps);
+            assert!(r.warnings.is_empty(), "{}: {:?}", outside.0, r.warnings);
+            assert_eq!(
+                r.files[&second_filter].lines().last(),
+                Some("/org/slf4j/slf4j-simple/1.7.36-socket.88888888"),
+                "{}",
+                outside.0
+            );
+            assert!(!r.files.contains_key(MVN_CONFIG), "{}", outside.0);
+            // Control: without the lines the same machine is a conflict.
+            let mut bare = plain.clone();
+            bare.extend([outside.clone()]);
+            let r = rewrite_registry_redirect(&bare, &deps[..1]);
+            assert_eq!(
+                warning_codes(&r),
+                ["redirect_maven_repository_filter_conflict"],
+                "{}",
+                outside.0
+            );
+        }
+    }
+
+    /// The directory line has one owner. A line that names
+    /// `.mvn/socket-patch` is hosted mode's with or without the switch
+    /// beside it, as the respelling and the rollback treat it: where the
+    /// switch went missing the pin's run puts it back, alone, and writes
+    /// the file. A switch the user set to something else is theirs, and a
+    /// rollback leaves it too: the filter is off, the run says so for the
+    /// patch in words of its own, and writes nothing for the filter.
+    #[test]
+    fn maven_lone_filter_directory_line_is_hosted_modes_own() {
+        use crate::formats::maven::repository_filter;
+        let [switch, dir] = repository_filter::config_args(RootDirectory::Launcher) else {
+            panic!("two lines");
+        };
+        let pom = pom_with_dep("\n      <version>1.7.36</version>", "");
+        let checksums = format!("{}\n", MVN_CONFIG_ARGS.join("\n"));
+        let project = |config: String| {
+            BTreeMap::from([
+                ("pom.xml".to_string(), pom.clone()),
+                (MVN_CONFIG.to_string(), config),
+            ])
+        };
+
+        // The switch is missing: it is put back after what is there.
+        let lone = project(format!("{checksums}{dir}\n"));
+        let r = rewrite_registry_redirect(&lone, &[granted_maven_override()]);
+        assert_eq!(r.files[MVN_CONFIG], format!("{checksums}{dir}\n{switch}\n"));
+        assert!(r.files.contains_key(MAVEN_FILTER), "{:?}", r.files.keys());
+        assert_eq!(warning_codes(&r), [MAVEN_FILTER_ENABLED]);
+        assert!(
+            r.edits.iter().any(|e| e.path == MVN_CONFIG
+                && e.action == "rewritten"
+                && e.key.as_deref() == Some("repositoryFilter")),
+            "{:?}",
+            r.edits
+        );
+        // What a rollback takes out of that config is what it takes out
+        // of the one the lines were appended to whole.
+        assert_eq!(
+            repository_filter::strip_config(&r.files[MVN_CONFIG]).as_deref(),
+            Some(checksums.as_str())
+        );
+
+        // The switch is there, and off.
+        let off = "-Daether.remoteRepositoryFilter.prefixes=false";
+        let switched_off = project(format!("{checksums}{off}\n{dir}\n"));
+        let r = rewrite_registry_redirect(&switched_off, &[granted_maven_override()]);
+        assert!(r.files["pom.xml"].contains(MAVEN_SUFFIXED));
+        assert!(!r.files.contains_key(MAVEN_FILTER));
+        assert!(!r.files.contains_key(MVN_CONFIG));
+        assert_eq!(
+            warning_codes(&r),
+            ["redirect_maven_repository_filter_conflict"]
+        );
+        let detail = &r.warnings[0].detail;
+        for part in [
+            ".mvn/maven.config switches Maven's repository prefix filter off",
+            off,
+            "remove that setting and scan again",
+        ] {
+            assert!(detail.contains(part), "{part}: {detail}");
+        }
+        assert!(!detail.contains("  "), "one line of prose: {detail:?}");
     }
 
     /// The filter's directory is one per build. The run that adds the two
@@ -15088,11 +15589,12 @@ mod tests {
     }
 
     /// When the last pin of a patch is taken out (the module it reached
-    /// now resolves another version), its repository, its checksum lines,
-    /// the path its filter file listed and, with the last filter file, the
-    /// two resolver lines that point Maven at them go with it: nothing is
-    /// left that only a rollback could clear, and no rollback would find.
-    /// (A rewrite removes no file: the filter file stays, empty.)
+    /// now resolves another version), its repository, its checksum lines
+    /// and, with the last repository that has a filter file, the two
+    /// resolver lines that point Maven at them go with it: nothing is left
+    /// that only a rollback could clear, and no rollback would find. (A
+    /// rewrite removes no file: the filter file stays exactly as it is,
+    /// read through no pom.)
     #[test]
     fn maven_reactor_last_pin_removed_takes_the_repository_and_checksums() {
         let files = poms(&[
@@ -38161,6 +38663,130 @@ mod owned_pin_generation_matrix {
                 .last(),
             Some("/org/apache/commons/commons-lang3/3.12.0-socket.bbbbbbbb")
         );
+    }
+
+    /// The filter's two lines, once committed, are the project's own. A
+    /// re-pin scanned on a machine whose environment names the prefix
+    /// filter, or beside a `.mvn/jvm.config` that does, used to take the
+    /// new generation for a conflict: it got no file, the superseded
+    /// repository went, and with no file left for the lines to serve the
+    /// run took the committed lines out. The new generation gets its file
+    /// like any other pin, and the lines stay.
+    #[test]
+    fn maven_repin_where_the_machine_names_the_filter_keeps_the_lines() {
+        use crate::formats::maven::repository_filter::file_rel;
+        let tok = "22222222-3333-4444-8555-666666666666";
+        let (wired, _) = plan(&pom_project(), &maven(A, tok));
+        assert!(wired[MVN_CONFIG].contains(".mvn/socket-patch"));
+        assert!(wired.contains_key(&file_rel(&format!("socket-patch-{A}"))));
+        let around = MavenFilterAround {
+            env: Some("MAVEN_OPTS".to_string()),
+            ..Default::default()
+        };
+        let theirs = [
+            (
+                MAVEN_FILTER_KEY.to_string(),
+                serde_json::to_string(&around).unwrap(),
+            ),
+            (
+                MVN_JVM_CONFIG.to_string(),
+                "-Daether.remoteRepositoryFilter.prefixes=true\n".to_string(),
+            ),
+        ];
+        for outside in theirs {
+            let mut there = wired.clone();
+            there.extend([outside.clone()]);
+            let (repinned, result) = plan(&there, &maven(B, tok));
+            let what = &outside.0;
+            assert!(result.warnings.is_empty(), "{what}: {:?}", result.warnings);
+            assert!(
+                repinned["pom.xml"].contains("<version>3.12.0-socket.bbbbbbbb</version>"),
+                "{what}"
+            );
+            assert_eq!(
+                repinned[&file_rel(&format!("socket-patch-{B}"))]
+                    .lines()
+                    .last(),
+                Some("/org/apache/commons/commons-lang3/3.12.0-socket.bbbbbbbb"),
+                "{what}"
+            );
+            assert!(
+                !result.edits.iter().any(|e| e.path == MVN_CONFIG),
+                "{what}: {:?}",
+                result.edits
+            );
+            assert_eq!(repinned[MVN_CONFIG], wired[MVN_CONFIG], "{what}");
+        }
+    }
+
+    /// A filter file written and then taken back within one run takes
+    /// the two lines the run added for it back as well. Two patches of one
+    /// artifact version in one run: the first lands and gets its file and
+    /// the lines, the second supersedes it, so the first one's repository
+    /// goes and its planned file is taken back, and the second gets no
+    /// file because something else stands under its name. With no filter
+    /// file left for them to serve, the lines go the way they came: the
+    /// config holds the Trusted Checksums settings alone, and the run
+    /// reports neither the lines nor that it switched the filter on.
+    #[test]
+    fn maven_filter_lines_added_for_a_file_taken_back_go_with_it() {
+        use crate::formats::maven::repository_filter::file_rel;
+        let tok = "22222222-3333-4444-8555-666666666666";
+        let pom = pom_project()["pom.xml"]
+            .replace(
+                "<version>3.12.0</version>",
+                "<version>${lang.version}</version>",
+            )
+            .replace(
+                "  <dependencies>",
+                "  <properties>\n    <lang.version>3.12.0</lang.version>\n  </properties>\n  \
+                 <dependencies>",
+            );
+        assert!(pom.contains("${lang.version}") && pom.contains("<properties>"));
+        let around = MavenFilterAround {
+            occupied: vec![file_rel(&format!("socket-patch-{B}"))],
+            ..Default::default()
+        };
+        let files = BTreeMap::from([
+            ("pom.xml".to_string(), pom),
+            (
+                MAVEN_FILTER_KEY.to_string(),
+                serde_json::to_string(&around).unwrap(),
+            ),
+        ]);
+        let r = rewrite_registry_redirect(&files, &[maven(A, tok), maven(B, tok)]);
+        let pinned = &r.files["pom.xml"];
+        assert!(
+            pinned.contains("<lang.version>3.12.0-socket.bbbbbbbb</lang.version>"),
+            "{pinned}"
+        );
+        assert!(
+            pinned.contains(&format!("socket-patch-{B}")) && !pinned.contains(A),
+            "{pinned}"
+        );
+        assert_eq!(
+            r.files.keys().collect::<Vec<_>>(),
+            [MVN_CHECKSUMS, MVN_CONFIG, "pom.xml"]
+        );
+        assert_eq!(
+            r.files[MVN_CONFIG],
+            format!("{}\n", MVN_CONFIG_ARGS.join("\n")),
+            "no line of the filter's is left"
+        );
+        let of_the_config: Vec<Option<&str>> = r
+            .edits
+            .iter()
+            .filter(|e| e.path == MVN_CONFIG)
+            .map(|e| e.key.as_deref())
+            .collect();
+        assert_eq!(of_the_config, [Some("trustedChecksums")], "{:?}", r.edits);
+        assert!(
+            !r.edits.iter().any(|e| e.kind == MAVEN_FILTER_EDIT),
+            "{:?}",
+            r.edits
+        );
+        let codes: Vec<&str> = r.warnings.iter().map(|w| w.code.as_str()).collect();
+        assert_eq!(codes, ["redirect_maven_repository_filter_skipped"]);
     }
 
     /// Another artifact's live pin whose uuid shares the superseded

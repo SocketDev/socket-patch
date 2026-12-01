@@ -594,6 +594,13 @@ pub(crate) async fn restore(
 ///
 /// A directory that cannot be listed to its end may hold anything: no
 /// file in it is deleted, the lines stay, and the restore says so.
+///
+/// Removing a file is a courtesy, like taking the lines out: the flush is
+/// all or nothing, and one removal it would not carry out (a directory
+/// that does not take the write, a file edited since it was read) would
+/// leave every pin unrestored. Such a file stays, and so do the lines;
+/// no pom declares its repository, so Maven does not read it, and the
+/// restore says what was left.
 async fn unscope(
     view: &mut View<'_>,
     restored: &[&str],
@@ -627,6 +634,7 @@ async fn unscope(
     // Anything in the directory that is not hosted mode's own file (a file
     // of the user's, a subdirectory, a link) is left, and so are the lines.
     let mut left = dir.others;
+    let mut kept: Vec<String> = Vec::new();
     for rel in dir.owned {
         let ours = rel
             .rsplit('/')
@@ -635,11 +643,26 @@ async fn unscope(
             .and_then(|id| generation::pin_name_uuid(id, false).map(|uuid| (id, uuid)))
             .is_some_and(|(id, uuid)| restored.contains(&uuid) || !declared(id));
         // Read first: the flush then knows the bytes it removes.
-        if ours && matches!(view.read(&rel).await, Ok(Some(_))) {
-            view.remove(&rel);
-        } else {
+        if !ours || !matches!(view.read(&rel).await, Ok(Some(_))) {
             left = true;
+        } else if !view.remove_if_writable(&rel).await {
+            left = true;
+            kept.push(rel);
         }
+    }
+    if !kept.is_empty() {
+        result.warnings.push((
+            MAVEN_FILTER_LEFT,
+            format!(
+                "{files} could not be removed ({dir} does not take the write, or the file \
+                 changed while the restore was worked out), so it was left where it is, with \
+                 the two lines of {MVN_CONFIG} that name its directory. No pom declares its \
+                 repository any more, so Maven does not read it; remove them by hand if \
+                 nothing else needs them",
+                files = kept.join(", "),
+                dir = repository_filter::DIR,
+            ),
+        ));
     }
     !left
 }
@@ -2383,6 +2406,82 @@ mod tests {
             "{:?}",
             outcome.warnings
         );
+    }
+
+    /// Nor is removing a filter file the reason a restore is refused. In
+    /// a directory that can be listed and does not take a write, the
+    /// pin's file cannot be removed, and the flush is all or nothing: the
+    /// file stays, with the lines that name its directory, the pin is
+    /// restored all the same, and the restore says what it left. (Root
+    /// writes anywhere, so there is nothing to see as root.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_filter_file_that_cannot_be_removed_is_left_and_said_so() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        const FILTER: &str =
+            ".mvn/socket-patch/prefixes-socket-patch-77777777-7777-7777-7777-777777777777.txt";
+        let config = format!("-B\n{}", fixture("basic", "expected", ".mvn/maven.config"));
+        for dry_run in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            write_tree(
+                root,
+                &[
+                    ("pom.xml", fixture("basic", "expected", "pom.xml")),
+                    (".mvn/maven.config", config.clone()),
+                    (
+                        ".mvn/checksums/checksums.sha256",
+                        fixture("basic", "expected", ".mvn/checksums/checksums.sha256"),
+                    ),
+                    (FILTER, fixture("basic", "expected", FILTER)),
+                ],
+            );
+            let dir = root.join(".mvn/socket-patch");
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let pins = [HostedPin {
+                purl: "pkg:maven/org.slf4j/slf4j-api@1.7.36".into(),
+                uuid: UUID.into(),
+                files: vec!["pom.xml".into()],
+            }];
+            let opts = RestoreOptions {
+                offline: true,
+                dry_run,
+                ..RestoreOptions::default()
+            };
+            let outcome = restore_upstream(root, &pins, &opts).await;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(outcome.flush_error, None, "dry_run={dry_run}");
+            assert_eq!(outcome.pins[0].status, PinStatus::Restored);
+            let left: Vec<&str> = outcome
+                .warnings
+                .iter()
+                .filter(|(code, _)| *code == "maven_repository_filter_left")
+                .map(|(_, detail)| detail.as_str())
+                .collect();
+            assert_eq!(left.len(), 1, "{:?}", outcome.warnings);
+            assert!(
+                left[0].starts_with(&format!("{FILTER} could not be removed")),
+                "{}",
+                left[0]
+            );
+            assert!(root.join(FILTER).is_file(), "the file stays");
+            if dry_run {
+                continue;
+            }
+            assert_eq!(
+                std::fs::read_to_string(root.join("pom.xml")).unwrap(),
+                fixture("basic", "input", "pom.xml")
+            );
+            assert!(!root.join(".mvn/checksums/checksums.sha256").exists());
+            let after = std::fs::read_to_string(root.join(".mvn/maven.config")).unwrap();
+            assert!(
+                after.contains(".mvn/socket-patch") && after.starts_with("-B\n"),
+                "the lines stay: {after}"
+            );
+        }
     }
 
     /// A rollback that leaves hosted mode's settings beside the user's

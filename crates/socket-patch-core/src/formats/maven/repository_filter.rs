@@ -176,10 +176,14 @@ pub(crate) enum Config {
     /// Both settings are there, on and naming [`DIR`], in either spelling
     /// of the directory ([`form`]).
     InPlace,
-    /// Neither setting is there: the config with both lines appended.
+    /// The config with what it lacked appended: both lines, or the switch
+    /// alone beside a directory line hosted mode wrote.
     Appended(String),
     /// The checkout already configures the filter another way (why).
     Conflict(String),
+    /// The directory line hosted mode wrote stands beside a switch that is
+    /// not on (the setting found): the user switched the filter off.
+    SwitchedOff(String),
 }
 
 /// The spelling of the directory under which `config` makes Maven read the
@@ -206,10 +210,17 @@ pub(crate) fn read_by(config: &str, maven: &DeclaredMaven) -> Option<Reads> {
 /// hosted mode's own and no conflict: both spellings name the same
 /// directory (what the project's Maven makes of the one in place is
 /// [`read_by`]'s to say). A setting found in any spelling some Maven
-/// reads, with any other value (or only one of the two), is the user's own
-/// filter configuration: moving its basedir would stop Maven reading the
-/// files they keep, so nothing is written and the Socket repository stays
-/// unfiltered.
+/// reads, with any other value, is the user's own filter configuration:
+/// moving its basedir would stop Maven reading the files they keep, so
+/// nothing is written and the Socket repository stays unfiltered.
+///
+/// The directory line has one owner. A line that names [`DIR`] is hosted
+/// mode's wherever it stands, with or without the switch beside it: that
+/// is how [`heal_basedir`] respells it and [`strip_config`] takes it out.
+/// So where it is the directory Maven would read and no line sets the
+/// switch, the switch went missing (a hand edit, a merge) and is put back,
+/// alone. A switch set to anything but `true` is the user's, as it is for
+/// a rollback, which leaves it: the filter is switched off, and stays so.
 ///
 /// The lines are appended in the file's own shape: a file that ends
 /// without a line break still does, so [`strip_config`] gives back its
@@ -219,6 +230,21 @@ pub(crate) fn merge_config(existing: &str, form: RootDirectory) -> Config {
         return Config::InPlace;
     }
     let any = maven_config_properties(existing);
+    let ours = maven_config_line_properties(existing)
+        .get(BASEDIR_KEY)
+        .is_some_and(|dir| basedir_of_value(dir).is_some());
+    match any.get(SWITCH_KEY) {
+        None if ours => {
+            let switch = &config_args(form)[..BASEDIR_AT];
+            return Config::Appended(super::append_config_args(existing, switch, true));
+        }
+        // (Maven reads the switch as Java parses a boolean: `TRUE` is on,
+        // and is then a spelling of the user's own, like any other.)
+        Some(value) if ours && !value.eq_ignore_ascii_case("true") => {
+            return Config::SwitchedOff(format!("-D{SWITCH_KEY}={value}"));
+        }
+        _ => {}
+    }
     for key in [SWITCH_KEY, BASEDIR_KEY] {
         if let Some(value) = any.get(key) {
             return Config::Conflict(format!("-D{key}={value}"));
@@ -504,6 +530,62 @@ mod tests {
             "-Xmx2g -Daether.remoteRepositoryFilter.prefixes=true"
         ));
         assert!(!mentions_filter("-Xmx2g"));
+    }
+
+    /// The directory line has one owner, hosted mode: for a scan as for
+    /// the respelling and the rollback. Where it stands without its switch
+    /// the switch is put back, alone; beside a switch that is not on, the
+    /// filter is the user's to switch on again, and a rollback leaves that
+    /// switch as well.
+    #[test]
+    fn a_lone_directory_line_is_hosted_modes_own() {
+        for form in FORMS {
+            let [switch, dir] = config_args(form) else {
+                panic!("two lines");
+            };
+            for lone in [format!("{dir}\n"), format!("-B\n{dir}")] {
+                assert_eq!(self::form(&lone), None, "{lone}");
+                assert!(holds_written_line(&lone), "{lone}");
+                for wanted in FORMS {
+                    let Config::Appended(written) = merge_config(&lone, wanted) else {
+                        panic!("{lone:?} takes the switch");
+                    };
+                    assert_eq!(
+                        written,
+                        crate::formats::maven::append_config_args(&lone, &[switch], true)
+                    );
+                    // The directory line keeps the spelling it has.
+                    assert_eq!(self::form(&written), Some(form), "{written}");
+                    assert_eq!(merge_config(&written, wanted), Config::InPlace);
+                    // A rollback takes the pair as it takes the line alone.
+                    assert_eq!(strip_config(&written), strip_config(&lone));
+                }
+            }
+            let off = "-Daether.remoteRepositoryFilter.prefixes=false";
+            let config = format!("{off}\n{dir}\n");
+            assert_eq!(
+                merge_config(&config, form),
+                Config::SwitchedOff(off.to_string())
+            );
+            assert_eq!(
+                strip_config(&config),
+                Some(format!("{off}\n")),
+                "the switch is theirs"
+            );
+            // On in a spelling of their own: theirs, and not switched off.
+            let shouted = format!("-Daether.remoteRepositoryFilter.prefixes=TRUE\n{dir}\n");
+            assert!(
+                matches!(merge_config(&shouted, form), Config::Conflict(_)),
+                "{shouted}"
+            );
+            // Another directory is the one Maven would read: theirs.
+            let moved =
+                format!("{dir}\n-Daether.remoteRepositoryFilter.prefixes.basedir=/srv/filters\n");
+            assert!(
+                matches!(merge_config(&moved, form), Config::Conflict(_)),
+                "{moved}"
+            );
+        }
     }
 
     /// A line written under the other property is respelled in place, and

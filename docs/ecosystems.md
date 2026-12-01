@@ -1629,25 +1629,39 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
     `.mvn/socket-patch/`, or name its directory on the build's command line
     (`-Daether.remoteRepositoryFilter.prefixes.basedir=...`, which wins over
     `maven.config`).
-  - **Left to whoever configured it.** When `.mvn/maven.config` or `.mvn/jvm.config`
-    already configures the prefix filter, or the environment of the machine that scans
-    does (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`), hosted
-    mode writes neither the lines nor the file and warns
-    `redirect_maven_repository_filter_conflict` for each patch; the pin still lands and
-    the Socket repository stays unfiltered. To filter it yourself, list the path the
-    warning names in a `prefixes-socket-patch-<uuid>.txt` file of your own directory.
-    Only the scanning machine's environment is known: a flag a CI job passes is not.
+  - **Left to whoever configured it.** When `.mvn/maven.config` already configures the
+    prefix filter another way, hosted mode writes neither the lines nor the file and
+    warns `redirect_maven_repository_filter_conflict` for each patch; the pin still
+    lands and the Socket repository stays unfiltered. The same holds where the two
+    lines are not there yet and `.mvn/jvm.config` names the filter, or the environment
+    of the machine that scans does (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`,
+    `JDK_JAVA_OPTIONS`). To filter it yourself, list the path the warning names in a
+    `prefixes-socket-patch-<uuid>.txt` file of your own directory. Only the scanning
+    machine's environment is known: a flag a CI job passes is not. Once the two lines
+    are committed they are the project's own: a later pin gets its file on any
+    machine, whatever that machine's environment says.
+  - **The directory line is hosted mode's.** If the line that names `.mvn/socket-patch`
+    is there and the switch beside it went missing (a hand edit, a merge), the next
+    pin that lands puts the switch back and writes its file. If you set the switch to
+    anything but `true`, the filter is off and stays off: nothing is written for it,
+    and `redirect_maven_repository_filter_conflict` says so. Remove that setting and
+    scan again to filter. `rollback` treats the two the same way: it takes the
+    directory line out and leaves a switch of your own.
   - **Never in the way of a pin.** The filter is an extra. Where it cannot be written,
     the pin lands without it and the scan says so
     (`redirect_maven_repository_filter_skipped`): a `.mvn/maven.config` that is a
     symbolic link or sits in a directory that does not take the write and does not hold
-    the two lines yet, or a link or a directory under the name of a pin's filter file.
+    the two lines yet; a `.mvn/socket-patch` that cannot take a file (it cannot be
+    listed or written, or a file stands under its name); or a link, a directory or an
+    unreadable file under the name of a pin's filter file.
   - **Written with the pin.** A file that did not list the pinned version would fail
     the build, so it is written from the pin's own coordinates, in the same run. A file
     that is there and lists the path is left as it is, whatever its line endings and
     whatever comment you added. A pin an earlier release wrote gets no file on a
     re-scan (a re-run stays edit-free, as for the Trusted Checksums): `rollback`, then
-    `scan`, writes it.
+    `scan`, writes it. A file that is there and no longer lists the pinned path is
+    rewritten by the next scan, pin in place or not: with the filter on, Maven 3.9.2
+    and later refuse the pinned version over such a file.
   - **Never emptied.** When a scan takes a Socket repository out of the poms (a newer
     patch replaced it, or its last pin went), that repository's file stays exactly as
     it is: a scan writes files and removes none. No pom names its repository, so Maven
@@ -1660,9 +1674,10 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
     is empty they also take the two lines out of `.mvn/maven.config`, byte for byte
     (the lines name a directory only hosted mode uses, so they are told from yours); a
     file of your own in that directory keeps them. A config they cannot write (a
-    symbolic link, say) keeps the lines too, and a directory they cannot list is left
-    whole; the pins are restored all the same, and `maven_repository_filter_left` says
-    what to remove by hand.
+    symbolic link, say) keeps the lines too, a filter file they cannot remove (its
+    directory does not take the write) stays with the lines, and a directory they
+    cannot list is left whole; the pins are restored all the same, and
+    `maven_repository_filter_left` says what to remove by hand.
 * **A Maven project's scan is scoped to its dependency graph.** The Maven local
   repository is shared by every project on the machine, so in project mode (no
   `--global` / `--global-prefix`) a Maven build's crawl (a `pom.xml`, no Gradle or

@@ -2674,12 +2674,12 @@ command's integration tests check its output.
 | `redirect_maven_multimodule_unsupported` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the root `pom.xml` heads a reactor that cannot be planned: a module pom is missing or not readable as a pom, a `<module>` path is a property or leaves the project, or the grant serves the patched artifact under its original version (a same-GAV grant). The detail carries the reason. The run writes nothing for the dep and it is not counted as redirected. A reactor that can be read is patched module by module: see [Hosted Maven reactors and property versions](#hosted-maven-reactors-and-property-versions). |
 | `redirect_maven_pin_would_move_module` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven reactor): a parent pom resolves the base version itself above a module that resolves another version, so the parent takes no pin (Maven's management always reaches the children); the modules below it that select the base version are pinned. Also reported when a pin an earlier run wrote is taken out because a module it reaches now resolves another version, which the pin would hold back (the `redirect_maven_dep_management` edit has `action: "removed"`). Exit 0. |
 | `redirect_maven_edit_not_reversible` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): a pom would take an edit that `rollback` could not undo byte for byte from the pom alone. A pin in a `<dependencyManagement>` that holds no entry (which would be left changed or removed) leaves that one pom as it is: the modules it would have wired stay unpatched, and `vex` withholds the statement while one of them resolves the base version. Any other case (a `<repositories>` section that would not come back as it was) refuses the whole plan for the patch: the run writes nothing for the dep and it is not counted as redirected. Exit 0. See [Hosted Maven reactors and property versions](#hosted-maven-reactors-and-property-versions). |
-| `redirect_maven_repository_filter_conflict` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the pin landed, but `.mvn/maven.config`, `.mvn/jvm.config` or the environment of the scanning machine (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`) already configures Maven Resolver's `prefixes` repository filter (`aether.remoteRepositoryFilter.prefixes`, or its `.basedir`, with a value other than the two hosted mode writes, in either spelling of the directory). That filter reads its files from one directory per build, so hosted mode writes neither its two lines nor the `.mvn/socket-patch/prefixes-socket-patch-<uuid>.txt` file and leaves the configuration as it is: the Socket repository is not filtered, and Maven asks it for every artifact the local repository does not hold. Once per patch; the detail names the setting found, the patch's repository and the path to list in a `prefixes-socket-patch-<uuid>.txt` file of the user's own filter directory. The dep is still counted as redirected. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
-| `redirect_maven_repository_filter_enabled` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): this run added the two `aether.remoteRepositoryFilter.prefixes` lines to `.mvn/maven.config`. The filter reads its files from one directory per build, so every build of the project now reads prefix files from `.mvn/socket-patch/` only: a prefix file kept anywhere else is no longer read unless a build names its directory on the command line. Once, by the run that adds the lines; a run that finds them in place says nothing. Status and exit code are unchanged. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
-| `redirect_maven_repository_filter_skipped` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the pin landed without the repository filter, because the filter could not be written: `.mvn/maven.config` cannot take the two lines (it is a symbolic link, or its directory does not take the write; once per run), or a link or a directory stands under the name of the patch's filter file (once per patch). The Socket repository is not filtered. The dep is still counted as redirected. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
+| `redirect_maven_repository_filter_conflict` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the pin landed, but `.mvn/maven.config` already configures Maven Resolver's `prefixes` repository filter (`aether.remoteRepositoryFilter.prefixes`, or its `.basedir`, with a value other than the two hosted mode writes, in either spelling of the directory), or the two lines would have to be added and `.mvn/jvm.config` or the environment of the scanning machine (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`) names that filter. That filter reads its files from one directory per build, so hosted mode writes neither its two lines nor the `.mvn/socket-patch/prefixes-socket-patch-<uuid>.txt` file and leaves the configuration as it is: the Socket repository is not filtered, and Maven asks it for every artifact the local repository does not hold. Once per patch; the detail names the setting found, the patch's repository and the path to list in a `prefixes-socket-patch-<uuid>.txt` file of the user's own filter directory. Also given, in words of its own, where hosted mode's directory line stands beside a switch set to anything but `true` (the filter is switched off, and stays so; the remedy is to remove that setting and scan again). Lines that are in place are no conflict, whatever `.mvn/jvm.config` or the environment says. The dep is still counted as redirected. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
+| `redirect_maven_repository_filter_enabled` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): this run added the two `aether.remoteRepositoryFilter.prefixes` lines to `.mvn/maven.config`, or the switch alone beside a directory line of hosted mode's that stood there without it. The filter reads its files from one directory per build, so every build of the project now reads prefix files from `.mvn/socket-patch/` only: a prefix file kept anywhere else is no longer read unless a build names its directory on the command line. Once, by the run that adds the lines; a run that finds them in place says nothing. Status and exit code are unchanged. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
+| `redirect_maven_repository_filter_skipped` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the pin landed without the repository filter, because the filter could not be written: `.mvn/maven.config` cannot take the two lines (it is a symbolic link, or its directory does not take the write; once per run), `.mvn/socket-patch` cannot take a file (it cannot be listed or written, or something that is not a directory stands under its name; once per run), or a link, a directory or a file that cannot be read stands under the name of the patch's filter file (once per patch). The Socket repository is not filtered. Also given for a pin in place whose filter file does not list the pinned path and could not be rewritten; the detail then says that Maven 3.9.2 and later refuse the pinned version over that file. The dep is still counted as redirected. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
 | `redirect_maven_repository_filter_unread` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven): the repository filter is in place for a pin of this run, but the Maven the project declares does not read it: its Maven Wrapper pins a Maven older than 3.9.2, or the project declares Maven 4 and the directory line in `.mvn/maven.config` names `${maven.multiModuleProjectDirectory}`, which Maven 4 does not interpolate (a line in a spelling of the argument the respelling leaves alone). Maven then asks each Socket repository for every artifact its local repository does not hold. The files are written all the same. Once per run, on the scan that writes the file and on every later one; the detail names the remedy (a wrapper at 3.9.2 or later; the line set to the `${session.rootDirectory}` spelling). The dep is still counted as redirected. See [Hosted Maven repository filter](#hosted-maven-repository-filter) |
 | `redirect_maven_repository_filter_maven3_only` / `maven_repository_filter_maven3_only` | `warnings[]` (warning) | scan / get `--mode hosted` (the first code) and rollback / remove (the second), Maven: the repository filter's directory line in `.mvn/maven.config` named the directory through `${session.rootDirectory}`, which stops Maven 3.9.2 to 3.9.8 from starting with `-f` from outside the project, and this run respelled it with `${maven.multiModuleProjectDirectory}` in a project that declares no Maven, with the filter switched on. Maven 3.9.2 and later 3.x ask the Socket repositories for the patched versions only, as before; a Maven 4 build of the project no longer does. Reported once, by the run that changes the line, and not by a scan that takes the two lines out in the same run. The remedy is that of `redirect_maven_trusted_checksums_maven3_only`: declare Maven 4, and the next hosted scan writes the spelling Maven 4 reads. Status and exit code are unchanged. |
-| `maven_repository_filter_left` | `warnings[]` (warning) | rollback / remove (Maven): the pins were restored, and something of the repository filter was left where it was: the two lines in a `.mvn/maven.config` the restore could not write (a symbolic link, a directory that does not take the write, a file edited since it was read), which then name a directory with no file in it; or the whole of a `.mvn/socket-patch/` that could not be listed. The detail says which, and what to remove by hand. Status and exit code are unchanged. |
+| `maven_repository_filter_left` | `warnings[]` (warning) | rollback / remove (Maven): the pins were restored, and something of the repository filter was left where it was: the two lines in a `.mvn/maven.config` the restore could not write (a symbolic link, a directory that does not take the write, a file edited since it was read), which then name a directory with no file in it; a filter file that could not be removed (its directory does not take the write, or the file was edited since it was read), with the two lines; or the whole of a `.mvn/socket-patch/` that could not be listed. The detail says which, and what to remove by hand. Status and exit code are unchanged. |
 | `redirect_maven_mirror_captures_repository` | `warnings[]` (warning) | scan / get `--mode hosted` (Maven, on disk): the Maven settings of the scanning machine declare a `<mirror>` whose `<mirrorOf>` matches the `socket-patch-<uuid>` repository the pin needs (`*`, `external:*`, or a list without `!socket-patch-<uuid>`), without naming that repository itself (alone, or as one id of a list). The mirror does not hold the patched version, so the build could not resolve it: the run writes nothing for the dep, and the dep is not counted as redirected or attested by the same run's `--vex`. Wiring an earlier run left in the poms stays in place; the detail then says so, says that a build behind the mirror fails on it, and names the command that takes it out (`socket-patch rollback <purl>`). Exit 0. Reported only for a dep that would get (or already has) the repository. The detail names the mirror id, its `<mirrorOf>`, the settings file and the exclusion to add, and says that only this machine's settings were read. It offers `scan --mode vendored` with its bound: vendored mode gets past a mirror through `maven.repo.local.tail`, which Maven reads from 3.9.2 on. When the project's Maven Wrapper pins an older Maven the detail does not offer it as the project stands, and says what makes it work (a wrapper at 3.9.2 or later, or the mirror also leaving `socket-patch-vendor` out). See [Hosted Maven behind a mirror](#hosted-maven-behind-a-mirror) |
 | `redirect_gem_no_checksums_section` | `warnings[]` (warning) | scan/get `--mode hosted` (gem): the lock has no `CHECKSUMS` section (Bundler < 2.6 does not write one), so it cannot record the sha256 of the patched gems. They are redirected all the same (manifest and lock converged, frozen installs accept the pair) and pinned by source alone. Reported once per run, naming the gems; relock with Bundler ≥ 2.6 (`bundle lock --add-checksums`) and re-run to pin the checksums too. |
 | `redirect_gem_merged_lock_layout` | `warnings[]` (warning) | scan/get `--mode hosted` (gem): the lock was written by Bundler < 2.2 (`BUNDLED WITH`), which lists every gem source in ONE `GEM` section, so this run added the patch registry to that section's `remote:` lines. The pair installs with that Bundler, frozen / deployment mode included. Newer Bundlers deprecate such a section and from 2.5 on refuse the pair under frozen / deployment mode: if a newer Bundler installs the project, run `bundle lock` with it, commit the lock and re-run the hosted scan. Raised only by a run that wrote the lock. |
@@ -3571,9 +3571,13 @@ Rules:
   checkout) and whatever comment or other path someone added. One that does
   not list the path is rewritten with the pin
   (`redirect_maven_repository_filter`, `action` `rewritten`).
-* A pin an earlier run wrote is left as it is, and so is its file: a re-run
-  writes nothing, and a pin of an earlier release gets no file until it is
-  rolled back and scanned again.
+* A pin an earlier run wrote is left as it is, and so is a file that lists
+  its path: a re-run writes nothing, and a pin of an earlier release gets no
+  file until it is rolled back and scanned again. A file that is there and
+  does not list the pinned path is the one thing a re-scan mends for a pin in
+  place (`redirect_maven_repository_filter`, `action` `rewritten`): with the
+  filter on, Maven 3.9.2 and later refuse the pinned version over it, and no
+  later scan would land the pin again to rewrite it.
 * The run that adds the two lines says what they change for the whole build:
   `redirect_maven_repository_filter_enabled`, once. The filter reads its
   files from one directory per build, so from then on every build of the
@@ -3603,25 +3607,45 @@ Rules:
   file and on every later one, with the remedy.
 * The filter is left to whoever configured it. With the switch on, either
   spelling of hosted mode's directory line is in place and nothing is
-  appended. When `.mvn/maven.config` already sets
-  `aether.remoteRepositoryFilter.prefixes` or its `.basedir` to anything
-  else (in any spelling some Maven reads), when `.mvn/jvm.config` names the
-  property, or when the environment of the machine that scans does
-  (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`:
-  Maven 3.9.9 and 4.0.0-rc-7 honour the property in each), nothing is
-  written for the filter and the run warns
-  `redirect_maven_repository_filter_conflict` for each patch, naming what
-  configures it, that patch's repository and the path to list for it. The
-  pin lands all the same. Only the scanning machine's environment is known.
+  appended: lines in place are the project's own configuration, and a pin
+  that lands there gets its file whatever `.mvn/jvm.config` or the
+  environment of the scanning machine says. When `.mvn/maven.config`
+  already sets `aether.remoteRepositoryFilter.prefixes` or its `.basedir`
+  to anything else (in any spelling some Maven reads), nothing is written
+  for the filter. The same holds where the two lines would have to be added
+  and `.mvn/jvm.config` names the property, or the environment of the
+  machine that scans does (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`,
+  `JDK_JAVA_OPTIONS`: Maven 3.9.9 and 4.0.0-rc-7 honour the property in
+  each). The run warns `redirect_maven_repository_filter_conflict` for each
+  patch, naming what configures it, that patch's repository and the path to
+  list for it. The pin lands all the same. Only the scanning machine's
+  environment is known.
+* The directory line has one owner, hosted mode, for a scan as for the
+  respelling and for `rollback`, which takes the line out wherever it
+  stands. Where it names the directory Maven would read and no line sets
+  the switch, the switch went missing: the run of a pin that lands puts it
+  back, alone (`redirect_maven_config`, `key` `repositoryFilter`, and
+  `redirect_maven_repository_filter_enabled`), and writes the pin's file.
+  A switch set to anything but `true` is the user's, as it is for a
+  `rollback`, which leaves it: the filter is switched off and stays so,
+  nothing is written for it, and `redirect_maven_repository_filter_conflict`
+  says so for each patch in words of its own.
 * The filter is skipped where it cannot be written
   (`redirect_maven_repository_filter_skipped`), and the pin lands without
   it. When `.mvn/maven.config` cannot take a write (it is a symbolic link,
   which a write would replace, or its directory does not take the write)
   and does not hold the two lines yet, neither the lines nor a filter file
   are written; said once per run. A config that already holds the lines
-  needs no write, and its pins get their files. When a link or a directory
-  stands under the name of a pin's filter file, that file is not written;
-  said for that patch. Before, either case refused the whole hosted run.
+  needs no write, and its pins get their files. When `.mvn/socket-patch`
+  cannot take a file (it cannot be listed or written, or something that is
+  not a directory stands under its name; where it is not there yet, the
+  directory it would be created in decides), no filter file is written and
+  the two lines are not added for one; said once per run. A file that is
+  there and lists its pin's path needs no write. When a link, a directory
+  or a file that cannot be read (in memory, one listed without its
+  content) stands under the name of a pin's filter file, that file is not
+  written; said for that patch. Before, each of these refused the whole
+  hosted run.
 * A scan writes files and removes none, and it never empties one. When it
   takes a Socket repository out of the poms (a newer patch of the same
   version replaced it, or its last pin went), that repository's file is left
@@ -3656,9 +3680,12 @@ Rules:
   symbolic link, a directory that does not take the write, a file edited
   since it was read) keeps the two lines, which then name a directory with
   no file in it and filter nothing; the pins are restored all the same. A
-  directory that could not be listed to its end is left whole, files and
-  lines, since what it holds is not known. Each is said, with what to remove
-  by hand.
+  filter file the restore could not remove (its directory does not take the
+  write, or the file was edited since it was read) stays, and the two lines
+  with it; no pom declares its repository any more, so Maven does not read
+  it. A directory that could not be listed to its end is left whole, files
+  and lines, since what it holds is not known. Each is said, with what to
+  remove by hand.
 
 A build that switches the `prefixes` filter on from outside the checkout and
 keeps its prefix files in the local repository's default directory stops

@@ -182,7 +182,7 @@ async fn check<'a>(project_root: &Path, file: Pending<'a>) -> Result<Checked<'a>
 /// Whether this process may create, replace and remove entries in `dir`,
 /// asked without writing (a dry run asks too).
 #[cfg(unix)]
-fn entries_writable(dir: &Path) -> std::io::Result<()> {
+pub(super) fn entries_writable(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
     let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -198,7 +198,7 @@ fn entries_writable(dir: &Path) -> std::io::Result<()> {
 /// only a missing directory is caught up front, and any other failure by
 /// the flush's put-back.
 #[cfg(not(unix))]
-fn entries_writable(dir: &Path) -> std::io::Result<()> {
+pub(super) fn entries_writable(dir: &Path) -> std::io::Result<()> {
     std::fs::metadata(dir).map(|_| ())
 }
 
