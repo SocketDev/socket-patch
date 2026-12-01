@@ -41,7 +41,7 @@ pub use schema::{
 };
 pub use verify::{
     applied_patches, applied_patches_with_copies, applied_patches_with_vendor, FailedPatch,
-    HostedCopies, VendorContext, VerifyOutcome,
+    HostedCopies, VendorContext, VerifyOutcome, MULTI_RELEASE_UNPATCHED_COPY,
 };
 
 #[cfg(test)]

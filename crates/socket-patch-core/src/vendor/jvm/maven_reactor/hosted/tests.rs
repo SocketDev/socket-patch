@@ -526,6 +526,73 @@ fn an_undetermined_module_is_not_pinned_and_its_sibling_is() {
     assert_eq!(reasons(&unread), ["selection_undetermined"]);
 }
 
+/// #2378: Maven reads the version a module declares before any pin, so no
+/// pin reaches a module that requires the base version itself
+/// (`[1.10.0]`). It has no say in where a pin goes: its sibling is wired
+/// as it would be without it, and the patch is not attested while the
+/// module builds the base version. Alone, it leaves nothing to wire.
+#[test]
+fn a_module_that_requires_the_base_version_takes_no_pin_and_is_not_attested() {
+    let hard = dep(A, Some("[1.10.0]"));
+    let through = dep("lib-y", Some("1.0"));
+    let both = [("a/pom.xml", Ok(BASE)), ("b/pom.xml", Ok(BASE))];
+    for (b, edits) in [
+        // `b` names the base version: rewritten where it stands, and no
+        // module is left that a pin would wire.
+        (dep(A, Some(BASE)), [("b/pom.xml", HostedEditKind::Version)]),
+        // `b` reaches it through another artifact: the root's pin is what
+        // it reads.
+        (through.clone(), [("pom.xml", HostedEditKind::Pin)]),
+    ] {
+        let files = fs(&[
+            ("pom.xml", &root("")),
+            ("a/pom.xml", &module("a", &hard)),
+            ("b/pom.xml", &module("b", &b)),
+        ]);
+        let selection = selecting(&files, &both);
+        let plan = planned(&files, Some(&selection));
+        assert_eq!(kinds(&plan), edits);
+        assert_eq!(reasons(&plan), ["range"]);
+        assert!(plan.wired);
+        let after = written(&files, &plan);
+        assert_eq!(after["a/pom.xml"], files["a/pom.xml"]);
+        assert_invariant(&after);
+        assert_unwires_to(&after, &files);
+        let why = reactor(&after)
+            .unattestable(&coords(), &selection)
+            .expect("not attested");
+        assert!(why.starts_with("a/pom.xml:10 may still build "), "{why}");
+        // The next scan writes nothing more.
+        let again = planned(&after, Some(&selection));
+        assert!(again.poms.is_empty(), "{:?}", again.edits);
+    }
+
+    let files = fs(&[
+        ("pom.xml", &root("")),
+        ("a/pom.xml", &module("a", &hard)),
+        ("b/pom.xml", &module("b", &through)),
+    ]);
+    let alone = selecting(&files, &[("a/pom.xml", Ok(BASE))]);
+    let plan = planned(&files, Some(&alone));
+    assert!(plan.poms.is_empty() && !plan.wired, "{:?}", plan.edits);
+    assert_eq!(reasons(&plan), ["range"]);
+
+    // A range of its own that selects the base version is not what a pin
+    // in the root wires either: what the module resolves decides.
+    let files = fs(&[
+        ("pom.xml", &root("")),
+        ("a/pom.xml", &module("a", &dep(A, Some("[1.9,2.0)")))),
+        ("b/pom.xml", &module("b", &through)),
+    ]);
+    let selection = selecting(&files, &both);
+    let after = written(&files, &planned(&files, Some(&selection)));
+    assert!(after["pom.xml"].contains(TAG), "{}", after["pom.xml"]);
+    let why = reactor(&after)
+        .unattestable(&coords(), &selection)
+        .expect("not attested");
+    assert!(why.contains("a/pom.xml resolves it unpatched"), "{why}");
+}
+
 /// A scan over a cold local repository wires what it can tell; the next
 /// one, once Maven has resolved the project, pins the module the first
 /// could not, and moves nothing the first wrote. Told nothing new, it

@@ -585,6 +585,9 @@ pub(crate) async fn dispatch_revert_one_opts(
 /// * for PyPI, a project file still names the artifact although nothing
 ///   installs from it (a half-unwound uv pair, #1374): name it, and
 ///   re-lock before re-vendoring or reverting;
+/// * a pnpm lock wires the artifact through an override the project's
+///   settings do not declare, so pnpm does not install that lock (#2382):
+///   the extractor's own diagnostic, which names the file and the remedy;
 /// * otherwise a relock dropped the reference while the package stayed.
 async fn unwired_check_failure(
     discovery: &socket_patch_core::vex::discover::Discovery,
@@ -620,6 +623,12 @@ async fn unwired_check_failure(
             "copy unpatched: {copy}; re-vendoring cannot reach that copy, so depend on the \
              registry release there (or remove that copy) to have it patched"
         );
+    }
+    // A pnpm lock still wires the artifact, but pnpm installs that lock
+    // only with the override its settings no longer declare: say which
+    // file, and the remedy the diagnostic ends with (#2382).
+    if let Some(diag) = discovery.pnpm_override_undeclared(&entry.uuid) {
+        return format!("wiring incomplete: {}", diag.detail);
     }
     // Only the npm-family and Python extractors record every lock entry
     // (`resolved_elsewhere`), so only there does "no lock resolves it"
