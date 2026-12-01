@@ -872,8 +872,9 @@ For pnpm the rule is narrow:
   member reads the whole project). No directory is skipped by name, so a
   link in `vendor/`, `dist/`, a hidden directory, a package's own
   `node_modules` or a directory that left the workspace counts. A link is
-  resolved, never followed. Nothing above that directory is read: pnpm
-  writes no link there into a store below it.
+  resolved, and what lies behind it is not read (but see the link to a
+  file outside the directory, below). Nothing above that directory is
+  read: pnpm writes no link there into a store below it.
 - An entry is judged when a link that sits outside the store's entries
   resolves into it (into its package, a file of it, or the entry itself),
   or when a link inside a judged entry does. The store's hoist directory,
@@ -883,8 +884,8 @@ For pnpm the rule is narrow:
   When none of a version's entries is linked, all of them are judged as
   before.
 
-The last case is real. When the patched package is a peer dependency of
-another package, a hosted scan gives the dependent a new entry as well
+Entries that only link each other do occur. When the patched package is a
+peer dependency of another package, a hosted scan gives the dependent a new entry as well
 (`<dependent>_<name>@socket-<id>+<version>`), and the dependent's old
 entry keeps its link to the old `<name>@<version>` entry (measured on pnpm
 11.29.0 and 12.25.1). Nothing outside the two links either, so both are
