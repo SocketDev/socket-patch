@@ -215,8 +215,8 @@ fn apply_names_stale_output_copies_and_invalidated_signatures() {
              package's file into the output it writes, one configuration per run: rebuild or \
              republish each output listed, or delete it. Output written to another directory \
              was not searched. 1 more file with that name holds other bytes (another version, \
-             a file an earlier run replaced, or a trimmed or ReadyToRun-compiled output) and \
-             was not judged.",
+             an earlier patch's file, or a trimmed or ReadyToRun-compiled output) and was not \
+             judged.",
             shown("bin/Debug/net8.0/Newtonsoft.Json.dll")
         )]
     );

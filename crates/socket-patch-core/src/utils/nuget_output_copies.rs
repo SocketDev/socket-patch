@@ -30,9 +30,8 @@
 //! which bytes ([`Held`]): the unpatched file, the patched file, or a file
 //! the run replaced in the package (an earlier patch's, when one patch
 //! replaces another). One holding the package's current bytes is fine; one
-//! with any other bytes (another version of the assembly, a patch replaced
-//! by an earlier run, a trimmed or ReadyToRun-compiled output) is not
-//! judged.
+//! with any other bytes (another version of the assembly, an earlier
+//! patch's file, a trimmed or ReadyToRun-compiled output) is not judged.
 //!
 //! The search is bounded. The project tree is walked breadth-first, and an
 //! output directory is searched as soon as its parent is listed, so a
@@ -561,8 +560,9 @@ impl Audit {
     ///
     /// A search for [`Held::Replaced`] copies alone (the rollback of a
     /// patch another one replaces) does not report an unfinished search:
-    /// the apply that follows in the same run searches the same tree and
-    /// does.
+    /// the apply that normally follows in the same run searches the same
+    /// tree and does, and the line is not printed twice. (A `--save-only`
+    /// replacement runs no apply, and then prints none.)
     pub fn warnings(&self) -> Vec<(String, String)> {
         let mut warnings: Vec<(String, String)> = self
             .stale
@@ -629,9 +629,8 @@ impl Audit {
         if stale.unjudged > 0 {
             let one = stale.unjudged == 1;
             detail.push_str(&format!(
-                " {} more {} with that name {} other bytes (another version, a file an \
-                 earlier run replaced, or a trimmed or ReadyToRun-compiled output) and {} not \
-                 judged.",
+                " {} more {} with that name {} other bytes (another version, an earlier \
+                 patch's file, or a trimmed or ReadyToRun-compiled output) and {} not judged.",
                 stale.unjudged,
                 if one { "file" } else { "files" },
                 if one { "holds" } else { "hold" },
@@ -1249,8 +1248,8 @@ mod tests {
                       output it writes, one configuration per run: rebuild or republish each \
                       output listed, or delete it. Output written to another directory was not \
                       searched. 1 more file with that name holds other bytes (another version, \
-                      a file an earlier run replaced, or a trimmed or ReadyToRun-compiled \
-                      output) and was not judged.";
+                      an earlier patch's file, or a trimmed or ReadyToRun-compiled output) and \
+                      was not judged.";
         let detail = |held| {
             let warnings = project.audit_holding(held, Limits::default()).warnings();
             assert_eq!(warnings.len(), 1);
