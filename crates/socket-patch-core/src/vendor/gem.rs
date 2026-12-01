@@ -114,6 +114,7 @@ use crate::patch::path_safety::is_safe_single_segment;
 use crate::patch::redirect::gem_line_tail_blocks_edit;
 use crate::utils::fs::{atomic_write_bytes_preserving_mode, read_regular_to_string};
 use crate::utils::line_endings::{self, to_lf, LineEndings};
+use crate::utils::path_spelling::PathNeedle;
 use crate::utils::purl::{build_gem_purl, parse_gem_purl, purl_qualifier};
 
 use super::common::{
@@ -2140,7 +2141,10 @@ async fn materialise_patched_copy(
 /// A fragment that no longer looks like what vendor wrote — a hand edit, a
 /// `bundle update`, a newer vendor run — gets a `vendor_lock_entry_drifted`
 /// warning, and then neither file is written: the Gemfile and the lock are
-/// reverted together or not at all (#988).
+/// reverted together or not at all (#988). When neither file names the copy
+/// dir any more (`bundle remove`, a move to another release), such a
+/// fragment warns `vendor_lock_entry_removed` instead: neither file is
+/// written then either, and the copy is removed (#2325).
 pub async fn revert_gem(entry: &VendorEntry, project_root: &Path, dry_run: bool) -> RevertOutcome {
     revert_gem_opts(entry, project_root, RevertOpts::new(dry_run)).await
 }
@@ -2219,7 +2223,20 @@ pub async fn revert_gem_opts(
         version: version.into_owned(),
     };
     let mut files = RevertFiles::new(project_root);
+    // Whether either file still names the entry's copy dir, in any spelling
+    // and any case, read before any record is reverted so that only the
+    // user's own edits count. A file that cannot be read may name it.
+    let needle = PathNeedle::keep(&uuid_dir_rel);
+    let mut referenced = false;
+    for name in [GEMFILE_LOCK, GEMFILE] {
+        referenced |= match files.text(name).await {
+            Ok(Some(file)) => needle.found_in(file.text()),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+    }
     let mut drifted = false;
+    let mut removed = false;
     for w in entry.wiring.iter().rev() {
         let restored = match w.kind.as_str() {
             LOCK_WIRING_KIND => revert_lock_record(&mut files, w, &own).await,
@@ -2236,6 +2253,26 @@ pub async fn revert_gem_opts(
         let key = w.key_label();
         match restored {
             Ok(RecordRevert::Done) => {}
+            // REMOVED, not drift (#2325): the user dropped the gem (`bundle
+            // remove`) or moved it to another release, and bundler took
+            // every fragment that routed through the copy out with it. With
+            // neither file naming the copy dir any more there is nothing to
+            // restore and nothing of the user's to protect, so the revert
+            // converges: the pair is theirs and stays as found, and the copy
+            // goes.
+            Ok(RecordRevert::Drifted) if !referenced => {
+                removed = true;
+                warnings.push(VendorWarning::new(
+                    super::LOCK_ENTRY_REMOVED_CODE,
+                    format!(
+                        "{} holds nothing vendor wrote for {key} any more, and neither \
+                         {GEMFILE} nor {GEMFILE_LOCK} names {uuid_dir_rel} (the gem was \
+                         removed from the project or moved to another release); nothing \
+                         to restore",
+                        w.file
+                    ),
+                ));
+            }
             Ok(RecordRevert::Drifted) => {
                 drifted = true;
                 warnings.push(VendorWarning::new(
@@ -2270,10 +2307,11 @@ pub async fn revert_gem_opts(
         warnings,
         error: None,
     };
-    // All-or-nothing: a drifted record leaves every file as found. A record
-    // of a kind this build cannot read still lets the known ones restore
-    // (forward compatibility); its warning keeps the artifact below.
-    if !drifted && !opts.dry_run {
+    // All-or-nothing: a drifted record, or one with nothing left to
+    // restore, leaves every file as found. A record of a kind this build
+    // cannot read still lets the known ones restore (forward
+    // compatibility); its warning keeps the artifact below.
+    if !drifted && !removed && !opts.dry_run {
         if let Err(e) = files.write_changed().await {
             return RevertOutcome {
                 success: false,
@@ -6339,44 +6377,6 @@ mod tests {
         }
     }
 
-    /// The user already put the gem back on the registry by hand, with a
-    /// different constraint than the original: the Gemfile no longer routes
-    /// through the copy, so that record has converged and the lock is
-    /// restored to match it instead of being kept on the PATH section.
-    #[tokio::test]
-    async fn revert_hand_restored_gemfile_converges_and_restores_lock() {
-        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
-        let (result, entry, _w) =
-            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
-        assert!(result.success);
-        let entry = entry.unwrap();
-        let hand = GEMFILE_DIRECT.replace("\"~> 3.1\"", "\"~> 3.2\"  # restored");
-        tokio::fs::write(root.join(GEMFILE), &hand).await.unwrap();
-
-        let outcome = revert_gem(&entry, &root, false).await;
-        assert!(outcome.success, "{:?}", outcome.error);
-        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
-        assert!(!outcome.kept_artifact);
-        assert_eq!(
-            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
-            hand
-        );
-        assert_eq!(
-            tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
-                .await
-                .unwrap(),
-            LOCK_DIRECT
-        );
-        assert!(!root.join(format!(".socket/vendor/gem/{UUID}")).exists());
-    }
-
-    /// A `bundle update` regenerated both files back to their pre-vendor
-    /// registry form: that is CONVERGENCE (the reverted state is already on
-    /// disk), not drift — revert stays silent (LIVENESS CONTRACT), leaves the
-    /// files alone and still removes the artifact dir, so the entry can never
-    /// wedge in the ledger forever.
-    #[tokio::test]
-    async fn test_revert_converged_files_are_silent_and_still_remove() {
     /// What `bundle remove rack` and a move to rack 3.2.7 leave of the
     /// [`GEMFILE_DIRECT`] / [`LOCK_DIRECT`] pair: `(what, Gemfile, lock)`.
     fn dropped_gem_pairs() -> [(&'static str, &'static str, &'static str); 2] {
@@ -6566,6 +6566,44 @@ mod tests {
         assert!(!root.join(format!(".socket/vendor/gem/{UUID}")).exists());
     }
 
+    /// The user already put the gem back on the registry by hand, with a
+    /// different constraint than the original: the Gemfile no longer routes
+    /// through the copy, so that record has converged and the lock is
+    /// restored to match it instead of being kept on the PATH section.
+    #[tokio::test]
+    async fn revert_hand_restored_gemfile_converges_and_restores_lock() {
+        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let (result, entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(result.success);
+        let entry = entry.unwrap();
+        let hand = GEMFILE_DIRECT.replace("\"~> 3.1\"", "\"~> 3.2\"  # restored");
+        tokio::fs::write(root.join(GEMFILE), &hand).await.unwrap();
+
+        let outcome = revert_gem(&entry, &root, false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert!(!outcome.kept_artifact);
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+            hand
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap(),
+            LOCK_DIRECT
+        );
+        assert!(!root.join(format!(".socket/vendor/gem/{UUID}")).exists());
+    }
+
+    /// A `bundle update` regenerated both files back to their pre-vendor
+    /// registry form: that is CONVERGENCE (the reverted state is already on
+    /// disk), not drift — revert stays silent (LIVENESS CONTRACT), leaves the
+    /// files alone and still removes the artifact dir, so the entry can never
+    /// wedge in the ledger forever.
+    #[tokio::test]
+    async fn test_revert_converged_files_are_silent_and_still_remove() {
         let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
 
         let (result, entry, _w) =
