@@ -287,6 +287,9 @@ async fn refuse_templated_pin(
 ///    it (#1368), and with no `Pipfile.lock` it refuses
 ///    `pypi_pipenv_pylock_unsupported` (#912);
 /// 3. `poetry.lock` → poetry;  4. `pdm.lock` → pdm;  5. `Pipfile.lock` → pipenv;
+///    a lone `poetry.lock` / `pdm.lock` that resolves no packages, beside a
+///    `requirements.txt`, is skipped: the requirements file is the install
+///    source (#1114);
 /// 6. lock-less `[tool.uv]`/`[tool.poetry]`/`[tool.pdm]`/`Pipfile` →
 ///    `<tool>_no_lockfile` refusal unless requirements.txt exists;
 /// 7. `requirements.txt` → requirements;
@@ -326,6 +329,25 @@ async fn detect_pypi_flavor(
             tool_locks.push(lock);
         }
     }
+    // #1114: a lone poetry.lock / pdm.lock that resolves no packages
+    // installs nothing, so a `requirements.txt` beside it is the install
+    // source, as the lock inventory reads it. Wiring the lock refused a
+    // package scan had offered from `requirements.txt`. With no
+    // `requirements.txt` the lock still routes to its tool, whose refusal
+    // names it; beside another tool lock the presence order stands. The
+    // read is of a regular file only, so a FIFO planted as the lock still
+    // reaches its backend's guarded load.
+    let packageless_lock = match tool_locks[..] {
+        [lock @ ("poetry.lock" | "pdm.lock")] => {
+            exists(PYPI_REQUIREMENTS).await
+                && read_regular_to_string(&project_root.join(lock))
+                    .await
+                    .is_ok_and(|text| {
+                        super::lock_inventory::pypi::tool_lock_resolves_nothing(&text)
+                    })
+        }
+        _ => false,
+    };
     let governing = pypi_governing_tool_lock(|lock| tool_locks.contains(&lock));
     let has_uv_lock = governing == Some("uv.lock");
     let has_pipfile = exists("Pipfile").await;
@@ -461,6 +483,12 @@ async fn detect_pypi_flavor(
             ));
         }
         return Ok((PypiFlavor::PythonLocks, warnings));
+    }
+    // #1114: past the standalone locks, which rank above a tool lock
+    // whatever it holds, the package-less lock is no install source.
+    let governing = governing.filter(|_| !packageless_lock);
+    if packageless_lock {
+        present.clear();
     }
     if has_uv_lock {
         present.extend(additional_locks.iter().map(String::as_str));
@@ -609,6 +637,10 @@ enum WiringPlan {
     /// beside it is wired too (#1758).
     PythonLocks(super::pypi_lock::PythonLocks, bool),
     Requirements,
+    /// `requirements.txt` beside a Bazel hub that reads it: the line holds
+    /// the wheel by its URL, and Bazel takes the committed copy
+    /// ([`super::pypi_distdir`]).
+    BazelCache,
     /// Re-wire the vendor lines an OLDER patch uuid's ledger entry recorded
     /// to this uuid in place (#765).
     RequirementsRewire(Box<VendorEntry>),
@@ -1192,14 +1224,30 @@ async fn pypi_prelude<'p>(
             }
         }
         PypiFlavor::Requirements => {
-            match preflight_requirements(project_root, &canon_name, version, &record.uuid).await {
-                Ok(RequirementsTarget::InSync { pin }) => {
-                    wired_pin = pin;
+            // Beside a Bazel hub that reads the file, the wheel is a
+            // download cache of Bazel, or already is (its pin).
+            let cache = super::bazel_hub::download_cache(project_root, base, &record.uuid).await;
+            match cache.map_err(|(code, detail)| refused(code, detail))? {
+                Some(Some(pin)) => {
+                    wired_pin = Some(pin);
                     WiringPlan::InSync
                 }
-                Ok(RequirementsTarget::Fresh) => WiringPlan::Requirements,
-                Ok(RequirementsTarget::Rewire { prev }) => WiringPlan::RequirementsRewire(prev),
-                Err((code, detail)) => return Err(refused(code, detail)),
+                Some(None) => WiringPlan::BazelCache,
+                None => {
+                    match preflight_requirements(project_root, &canon_name, version, &record.uuid)
+                        .await
+                    {
+                        Ok(RequirementsTarget::InSync { pin }) => {
+                            wired_pin = pin;
+                            WiringPlan::InSync
+                        }
+                        Ok(RequirementsTarget::Fresh) => WiringPlan::Requirements,
+                        Ok(RequirementsTarget::Rewire { prev }) => {
+                            WiringPlan::RequirementsRewire(prev)
+                        }
+                        Err((code, detail)) => return Err(refused(code, detail)),
+                    }
+                }
             }
         }
         PypiFlavor::Poetry => {
@@ -1527,7 +1575,9 @@ async fn pypi_prelude<'p>(
         None
     };
 
-    let reused_wheel = if !in_sync {
+    // The line of a download cache holds the URL of the wheel, which only
+    // a fetch gives.
+    let reused_wheel = if !in_sync && !matches!(plan, WiringPlan::BazelCache) {
         fresh_reuse_wheel(
             base,
             project_root,
@@ -1607,6 +1657,62 @@ fn sibling_lock(flavor: PypiFlavor) -> Option<(&'static str, &'static str)> {
         )),
         PypiFlavor::Poetry | PypiFlavor::Pdm | PypiFlavor::Requirements | PypiFlavor::Hatch => None,
     }
+}
+
+/// Whether the project wires the package `purl` through its requirements
+/// files alone ([`PypiFlavor::Requirements`]): no lock of a tool holds it.
+pub(super) async fn pins_in_requirements_alone(project_root: &Path, purl: &str) -> bool {
+    let Some((name, version)) = parse_pypi_purl(strip_purl_qualifiers(purl)) else {
+        return false;
+    };
+    let name = canonicalize_pypi_name(&name);
+    let flavor = detect_pypi_flavor(project_root, Some((&name, &version))).await;
+    matches!(flavor, Ok((PypiFlavor::Requirements, _)))
+}
+
+/// The files of the project that a vendored run for `purl` may point at the
+/// patched copy and that a hub of a Bazel workspace can be given
+/// ([`super::bazel_hub`]), each by its path from the project. `uv.lock`
+/// where it governs. The requirements files where they are what is wired,
+/// and where they name the package beside a uv, Pipenv or Python lock,
+/// which is wired together with a pin of theirs
+/// ([`super::pypi_requirements::sibling_names_package`]). Beside a Poetry
+/// or PDM lock, which is wired alone, only where they hold the package by a
+/// URL: that is a hosted pin, which a run that takes it over restores
+/// ([`super::pypi_requirements::sibling_names_package_by_url`]). None for a
+/// project the router refuses, where nothing is written.
+///
+/// The requirements files are counted as one set, the file a hub names and
+/// the files it brings in with `-r` alike, and not only the files that pin
+/// the package: a file the hub reads can reach the rewritten one through an
+/// include.
+pub(super) async fn hub_files(project_root: &Path, purl: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let Some((name, version)) = parse_pypi_purl(purl) else {
+        return files;
+    };
+    let name = canonicalize_pypi_name(&name);
+    let Ok((flavor, _)) = detect_pypi_flavor(project_root, Some((&name, &version))).await else {
+        return files;
+    };
+    let requirements = match flavor {
+        PypiFlavor::Requirements => true,
+        _ if sibling_lock(flavor).is_none() => {
+            super::pypi_requirements::sibling_names_package_by_url(project_root, &name).await
+        }
+        _ => super::pypi_requirements::sibling_names_package(project_root, &name).await,
+    };
+    if requirements {
+        // The walk names `requirements.txt` first; where it fails, that file
+        // alone stands for the set.
+        let root = || vec![crate::formats::governing_locks::PYPI_REQUIREMENTS.to_string()];
+        let included = super::requirements_include_names(project_root).await;
+        files = included.unwrap_or_else(|_| root());
+    }
+    if flavor == PypiFlavor::UvProject {
+        files.push("uv.lock".to_string());
+    }
+    files
 }
 
 /// How the sibling notes name the requirements file wired with `flavor`'s
@@ -2007,10 +2113,11 @@ pub async fn vendor_pypi_with_pipenv_version<'a>(
     pipenv_version: &tokio::sync::OnceCell<Option<u32>>,
     installed_sites: &InstalledSiteListings,
 ) -> VendorOutcome {
+    // The run's patch-server origins, its patch mirror's base included, as
+    // the takeover and the `scan` / `get` preview read them.
     let hosted_origins: Vec<String> = service
-        .and_then(|s| s.patch_server_url.clone())
-        .into_iter()
-        .collect();
+        .map(|s| s.patch_server_origins.clone())
+        .unwrap_or_default();
     let PypiPrelude {
         base,
         version,
@@ -2039,10 +2146,16 @@ pub async fn vendor_pypi_with_pipenv_version<'a>(
         Err(outcome) => return outcome,
     };
     let version = version.as_str();
-    let reused = reused_wheel.is_some();
+    // A download cache is fetched again for its URL, into the directory an
+    // earlier run may have committed: that wheel stays when this run fails,
+    // as a reused one does.
+    let reused = reused_wheel.is_some()
+        || (matches!(plan, WiringPlan::BazelCache)
+            && uuid_dir_has_wheel(&project_root.join(&uuid_dir_rel)).await);
 
     let AcquiredWheel {
         wheel_name,
+        url,
         rel_wheel,
         result,
         artifact,
@@ -2385,6 +2498,22 @@ pub async fn vendor_pypi_with_pipenv_version<'a>(
         )
         .await
         .map(|wiring| (wiring, MetaSlot::None)),
+        WiringPlan::BazelCache => super::pypi_distdir::wire(
+            project_root,
+            base,
+            &record.uuid,
+            (&wheel_name, &url, &artifact.sha256_hex),
+            &hosted_origins,
+        )
+        .await
+        .map(|wiring| {
+            warnings.push(super::pypi_distdir::notice(
+                &canon_name,
+                version,
+                &rel_wheel,
+            ));
+            (wiring, MetaSlot::None)
+        }),
         WiringPlan::RequirementsRewire(prev) => rewire_requirements(
             project_root,
             &prev,
@@ -3887,6 +4016,7 @@ async fn fresh_reuse_wheel(
     };
     let abs = project_root.join(&art.rel_path);
     Some(AcquiredWheel {
+        url: String::new(),
         rel_wheel: art.rel_path.clone(),
         result: already_patched_result(base, &abs, &record.files),
         artifact: Some(WheelArtifact {
@@ -3912,6 +4042,9 @@ fn reusable_wheel_leaf(leaf: &str, canon_name: &str, version: &str) -> bool {
 
 struct AcquiredWheel {
     wheel_name: String,
+    /// Where the wheel was fetched from; empty for a committed wheel that
+    /// is reused.
+    url: String,
     rel_wheel: String,
     result: ApplyResult,
     /// `None` on a dry run.
@@ -4042,6 +4175,7 @@ async fn try_pypi_service_wheel(
     };
     warnings.push(archive.downloaded_warning(format_args!("the wheel for {base}")));
     Ok(Box::new(AcquiredWheel {
+        url: archive.source_url.clone(),
         rel_wheel,
         result: if dry_run {
             super::common::preview_result(base, &dest, &record.files)
@@ -4072,6 +4206,10 @@ mod tests {
     const UUID: &str = "9f6b2c4e-1d3a-4f6b-8c2d-7e5a9b1c3d5f";
     const ORIG: &[u8] = b"class Six:\n    pass\n";
     const PATCHED: &[u8] = b"class Six:\n    pass\n# SOCKET-PATCH-MARKER\n";
+
+    /// A poetry.lock / pdm.lock that resolves a package: one that resolves
+    /// none does not govern beside a `requirements.txt` (#1114).
+    const TOOL_LOCK_WITH_SIX: &str = "[[package]]\nname = \"six\"\nversion = \"1.16.0\"\n";
 
     async fn touch(root: &Path, name: &str, content: &str) {
         tokio::fs::write(root.join(name), content).await.unwrap();
@@ -4119,8 +4257,8 @@ mod tests {
             );
         }
         for (lock, content, flavor) in [
-            ("poetry.lock", "", PypiFlavor::Poetry),
-            ("pdm.lock", "", PypiFlavor::Pdm),
+            ("poetry.lock", TOOL_LOCK_WITH_SIX, PypiFlavor::Poetry),
+            ("pdm.lock", TOOL_LOCK_WITH_SIX, PypiFlavor::Pdm),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             touch(tmp.path(), lock, content).await;
@@ -4170,7 +4308,7 @@ mod tests {
             ("pylock.toml", pylock.as_str()),
             ("uv.lock", "version = 1\n"),
             ("Pipfile.lock", "{}"),
-            ("poetry.lock", ""),
+            ("poetry.lock", TOOL_LOCK_WITH_SIX),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             // The repository every path of the fixture lives in.
@@ -4468,6 +4606,121 @@ mod tests {
                     && w.detail.contains("requirements.txt")),
                 "{case}: {warnings:?}"
             );
+        }
+    }
+
+    /// #1114: a `poetry.lock` or `pdm.lock` that resolves no packages (what
+    /// the tool writes for a project that declares no dependencies) is not
+    /// the install source of a package `requirements.txt` holds. The lock
+    /// inventory reads `requirements.txt` there, so the router must wire it
+    /// too: routing to the tool lock refused a package scan had offered.
+    #[tokio::test]
+    async fn packageless_tool_lock_beside_requirements_routes_to_requirements() {
+        for (lock, content, marker) in [
+            (
+                "poetry.lock",
+                "package = []\n\n[metadata]\nlock-version = \"2.0\"\n",
+                "[tool.poetry]\nname = \"app\"\n",
+            ),
+            (
+                "poetry.lock",
+                "[metadata]\nlock-version = \"2.0\"\n",
+                "[tool.poetry]\nname = \"app\"\n",
+            ),
+            (
+                "pdm.lock",
+                "[metadata]\ngroups = [\"default\"]\nlock_version = \"4.5.0\"\n",
+                "[tool.pdm]\ndistribution = false\n",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            touch(tmp.path(), lock, content).await;
+            touch(tmp.path(), "pyproject.toml", marker).await;
+            touch(tmp.path(), "requirements.txt", "six==1.16.0\n").await;
+
+            let inventory = crate::vendor::lock_inventory::inventory_project(tmp.path()).await;
+            assert_eq!(
+                inventory.iter().map(|e| &*e.purl).collect::<Vec<_>>(),
+                ["pkg:pypi/six@1.16.0"],
+                "{lock}: the inventory reads requirements.txt"
+            );
+            for target in [Some(("six", "1.16.0")), None] {
+                let (selected, warnings) = detect_pypi_flavor(tmp.path(), target).await.unwrap();
+                assert_eq!(
+                    selected,
+                    PypiFlavor::Requirements,
+                    "{lock} {target:?}: the router must agree with the inventory"
+                );
+                assert!(
+                    warnings.is_empty(),
+                    "{lock} {target:?}: nothing installs from the package-less lock: \
+                     {warnings:?}"
+                );
+            }
+        }
+    }
+
+    /// The limits of the #1114 rule: a package-less tool lock still governs
+    /// when `requirements.txt` is absent (the tool's own refusal names the
+    /// lock, where "there is no poetry.lock" would be false), when another
+    /// tool lock is present (the lock-over-lock order stays the presence
+    /// table every mode shares), and when it does not parse (it cannot be
+    /// shown to resolve nothing).
+    #[tokio::test]
+    async fn packageless_tool_lock_governs_without_a_requirements_fallback() {
+        const EMPTY: &str = "package = []\n\n[metadata]\nlock-version = \"2.0\"\n";
+        for (lock, flavor) in [
+            ("poetry.lock", PypiFlavor::Poetry),
+            ("pdm.lock", PypiFlavor::Pdm),
+        ] {
+            // Alone, beside its own marker.
+            let tmp = tempfile::tempdir().unwrap();
+            touch(tmp.path(), lock, EMPTY).await;
+            touch(
+                tmp.path(),
+                "pyproject.toml",
+                "[tool.poetry]\nname = \"app\"\n\n[tool.pdm]\ndistribution = false\n",
+            )
+            .await;
+            let (selected, _) = detect_pypi_flavor(tmp.path(), Some(("six", "1.16.0")))
+                .await
+                .unwrap();
+            assert_eq!(selected, flavor, "{lock} alone");
+
+            // Beside another tool lock, requirements.txt or not.
+            touch(tmp.path(), "Pipfile.lock", "{}").await;
+            touch(tmp.path(), "requirements.txt", "six==1.16.0\n").await;
+            let (selected, _) = detect_pypi_flavor(tmp.path(), Some(("six", "1.16.0")))
+                .await
+                .unwrap();
+            assert_eq!(selected, flavor, "{lock} beside Pipfile.lock");
+
+            // A standalone lock pinning the package still outranks it, as
+            // it outranks a populated tool lock: a `Pipfile` beside them
+            // does not turn the pylock into Pipenv's.
+            let tmp = tempfile::tempdir().unwrap();
+            touch(tmp.path(), lock, EMPTY).await;
+            touch(tmp.path(), "Pipfile", "[packages]\nsix = \"*\"\n").await;
+            touch(tmp.path(), "requirements.txt", "six==1.16.0\n").await;
+            touch(
+                tmp.path(),
+                "pylock.toml",
+                &PIPENV_PYLOCK.replace("pipenv", "pip"),
+            )
+            .await;
+            let (selected, _) = detect_pypi_flavor(tmp.path(), Some(("six", "1.16.0")))
+                .await
+                .unwrap();
+            assert_eq!(selected, PypiFlavor::PythonLocks, "{lock} beside a pylock");
+
+            // Unparseable, beside requirements.txt.
+            let tmp = tempfile::tempdir().unwrap();
+            touch(tmp.path(), lock, "[[package]\nname = ").await;
+            touch(tmp.path(), "requirements.txt", "six==1.16.0\n").await;
+            let (selected, _) = detect_pypi_flavor(tmp.path(), Some(("six", "1.16.0")))
+                .await
+                .unwrap();
+            assert_eq!(selected, flavor, "unparseable {lock}");
         }
     }
 
@@ -5897,6 +6150,7 @@ wheels = [
             use_public_proxy: false,
             vendor_url: None,
             patch_server_url: None,
+            patch_server_origins: Vec::new(),
             offline,
         }
     }
@@ -7524,6 +7778,64 @@ wheels = [
             None,
         )
         .await
+    }
+
+    /// The Pipenv backend reads the run's patch-server origins from its
+    /// service config, a patch mirror's base (`--patch-mirror-url`)
+    /// included, as the takeover and the `scan` / `get` preview do. A live
+    /// pin under the mirror's base is socket-patch's own hosted pin, named
+    /// with the rollback remedy; one in the same shape in another
+    /// repository of the mirror's host is the project's own file reference.
+    /// Before, the backend counted only `--patch-server-url` and called the
+    /// mirrored pin user-declared.
+    #[tokio::test]
+    async fn pipenv_guard_reads_a_mirrored_pin_as_hosted_only_under_the_mirror_base() {
+        const BASE: &str = "https://repo.example/artifactory/socket-patch";
+        const TAIL: &str = "patch/pypi/six/1.16.0/grant/9f6b2c4e-1d3a-4f6b-8c2d-7e5a9b1c3d5f/\
+             six-1.16.0-py2.py3-none-any.whl";
+        let mut cfg = pypi_service_cfg("http://127.0.0.1:9", VendorSource::default(), true);
+        cfg.patch_server_origins = vec![
+            "https://patch.socket.dev".to_string(),
+            crate::origin::mirror_entry(BASE),
+        ];
+        for (url, hosted) in [
+            (format!("{BASE}/{TAIL}"), true),
+            (
+                format!("https://repo.example/artifactory/pypi-local/{TAIL}"),
+                false,
+            ),
+            (format!("{BASE}/../pypi-local/{TAIL}"), false),
+        ] {
+            let fx = pipenv_e2e_fixture().await;
+            let lock = PIPENV_REGISTRY_LOCK
+                .replace(r#""version": "==1.16.0""#, &format!(r#""file": "{url}""#));
+            touch(&fx.root, "Pipfile.lock", &lock).await;
+            let sources = PatchSources::blobs_only(&fx.blobs);
+            let outcome = vendor_pypi_with_pipenv_version(
+                "pkg:pypi/six@1.16.0",
+                &fx.site_packages,
+                &fx.root,
+                &fx.record,
+                &sources,
+                "2026-06-09T00:00:00Z",
+                true,
+                false,
+                Some(&cfg),
+                &tokio::sync::OnceCell::new_with(Some(Some(2026))),
+                &InstalledSiteListings::default(),
+            )
+            .await;
+            let VendorOutcome::Refused { code, detail } = outcome else {
+                panic!("{url}: a live file reference is refused: {outcome:?}");
+            };
+            assert_eq!(code, "pypi_pipenv_source_already_exists", "{url}");
+            let expected = if hosted {
+                "HOSTED Socket patch"
+            } else {
+                "user-declared"
+            };
+            assert!(detail.contains(expected), "{url}: {detail}");
+        }
     }
 
     /// #612: `pipenv requirements > requirements.txt` beside Pipfile.lock is

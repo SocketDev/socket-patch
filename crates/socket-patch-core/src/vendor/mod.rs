@@ -20,7 +20,7 @@
 //! | gem      | gem dir (+gemspec)  | Gemfile `path:` + Gemfile.lock PATH pair       |
 //! | pypi     | rebuilt wheel       | per manifest flavor: uv, poetry, pdm, pipenv, requirements ([`pypi`] routes) |
 //! | maven    | patched jar         | suffixed `<version>-socket.<hex8>` tree under `.socket/vendor/maven2` + pom pin, `.mvn/maven.config` (or Gradle / sbt / scala-cli wiring) ([`maven_repo`] routes to [`jvm`]) |
-//! | nuget    | rebuilt nupkg       | folder feed + `nuget.config` + `packages.lock.json` pin ([`nuget_feed`]) |
+//! | nuget    | rebuilt nupkg       | folder feed + `nuget.config` + `packages.lock.json` pin, and under a rules_csharp hub a block in the root `MODULE.bazel` ([`nuget_feed`]) |
 //!
 //! npm requests route through [`npm_flavor`], which content-sniffs the
 //! project's lockfile (not just file presence) and dispatches to the
@@ -48,6 +48,7 @@
 pub mod path;
 pub mod state;
 
+pub mod bazel_hub;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) mod berry_zip;
 mod bun_binary;
@@ -90,6 +91,7 @@ pub mod pnpm_lock;
 pub mod pnpm_lock_legacy;
 pub mod prestage;
 pub mod pypi;
+pub mod pypi_distdir;
 pub(crate) mod pypi_distribution;
 mod pypi_hatch;
 mod pypi_lock;
@@ -347,6 +349,12 @@ pub struct VendorServiceConfig {
     /// Optional override for the step-2 download host (rewrites the host of the
     /// server-returned absolute URL).
     pub patch_server_url: Option<String>,
+    /// The run's patch-server origins, as every hosted reader recognizes
+    /// them: the `--patch-server-url` deployment and a patch mirror's base
+    /// (`crate::origin::mirror_entry`, which holds only what is under that
+    /// base). A backend's guards name a hosted reference on one of them, or
+    /// on Socket's own patch server, as socket-patch's own hosted pin.
+    pub patch_server_origins: Vec<String>,
     /// Strict airgap — never contact the network.
     pub offline: bool,
 }
@@ -720,10 +728,23 @@ pub const VENDOR_PREBUILT_UNAVAILABLE: &str = "vendor_prebuilt_unavailable";
 /// no older vendored patch to keep.
 pub const VENDOR_PREBUILT_REQUIRED: &str = "vendor_prebuilt_required";
 
+/// gem: `Gemfile.lock` pins the gem as precompiled platform gems and the
+/// patch service lists no prebuilt platform gem for at least one of the
+/// locked platforms. The service lists a prebuild only once it is built, so
+/// "not built yet" and "never built" look the same from here: the package
+/// is left as it is and the run does not fail because of it, with or
+/// without an older vendored patch to keep (see [`VENDOR_PREBUILT_PENDING`]
+/// for the kept one). A re-run vendors it once every platform has one.
+pub const VENDOR_PREBUILT_PLATFORM_PENDING: &str = "vendor_prebuilt_platform_pending";
+
 /// Whether `code` marks a patch the service does not serve (yet):
-/// [`VENDOR_PREBUILT_PENDING`] or [`VENDOR_PREBUILT_UNAVAILABLE`].
+/// [`VENDOR_PREBUILT_PENDING`], [`VENDOR_PREBUILT_UNAVAILABLE`] or
+/// [`VENDOR_PREBUILT_PLATFORM_PENDING`].
 pub fn is_unserved(code: &str) -> bool {
-    matches!(code, VENDOR_PREBUILT_PENDING | VENDOR_PREBUILT_UNAVAILABLE)
+    matches!(
+        code,
+        VENDOR_PREBUILT_PENDING | VENDOR_PREBUILT_UNAVAILABLE | VENDOR_PREBUILT_PLATFORM_PENDING
+    )
 }
 
 /// The result of one backend `vendor_*` call.
@@ -1022,11 +1043,26 @@ pub async fn lock_text_refusals(
 ///
 /// Evaluating the gates on the still-hosted lock is exact for pnpm: the
 /// hosted restore only splices each entry's `resolution:` value, which no
-/// pnpm gate reads (coordinates, CRLF, catalogs, overrides, entry presence
-/// and ref rewritability all key on other text). The one difference is a
+/// pnpm gate reads of the candidate itself (coordinates, CRLF, catalogs,
+/// overrides, entry presence and ref rewritability all key on other text).
+/// One gate reads the resolution of the candidate's DEPENDENTS
+/// (`pnpm_lock::check_hosted_dependents`, #2263): a dependent that is
+/// itself a candidate of this takeover is still hosted in this text, so
+/// its dependency is refused for this run and vendored by the next, once
+/// the dependent is. That holds whatever order the run takes them in; the
+/// eject restores every pin before it asks. The one other difference is a
 /// `pnpm-workspace.yaml` scaffold hosted mode created, which the restore
 /// deletes; a gate that depended on it would make this under-predict, and
-/// the wet run still refuses. Yarn's restores rewrite key and checksum
+/// the wet run still refuses.
+///
+/// Not so for a project hosted mode routed through the patch server's
+/// named registry
+/// ([`pnpm_route_present`](crate::hosted::engine::pnpm_route_present)): there the restore also
+/// respells the lock's keys and takes the route's override back out of
+/// pnpm-workspace.yaml, both of which the gates read, so the still-hosted
+/// text would refuse a takeover the restored project accepts. Nothing is
+/// predicted for such a project: the dry-run preview asks the backend
+/// over the restored text itself, and the wet run restores first. Yarn's restores rewrite key and checksum
 /// text, and legacy pnpm 7/8 locks (5.4 / 6.0) are not lock-text gated at
 /// all, so neither is predicted here: a mixed line-ending legacy lock, an
 /// override conflict or an unsupported legacy entry previews `would_vendor` while
@@ -1046,6 +1082,9 @@ pub async fn pnpm_takeover_lock_text_refusals(
             _
         ))
     ) {
+        return HashMap::new();
+    }
+    if crate::hosted::engine::pnpm_route_present(project_root).await {
         return HashMap::new();
     }
     let npm: Vec<(&str, &str)> = candidates

@@ -1,19 +1,14 @@
 //! `scan --silent` contract tests.
 //!
 //! CLI_CONTRACT.md defines `--silent` as "Errors only": the "No packages
-//! found" hint, the "Found N packages" / "Found N patches" stderr chatter,
-//! the results table, the summary, the "Patches to apply" listing, the
-//! post-apply GC line, and the nested apply step's progress must all be
-//! muted under `--silent` (not just gated on `!json`).
+//! found" hint, the "Found N packages" stderr line, the result line, the
+//! per-package rows, the closing totals, the post-apply GC line, and the
+//! nested apply step's progress must all be muted under `--silent` (not
+//! just gated on `!json`).
 //!
 //! The apply-flow test runs against a wiremock API (same fixture shape
 //! as `scan_sync_e2e.rs`) so the full human-mode scan→select→download→
 //! apply pipeline is exercised without the network.
-//!
-//! Stderr assertions ignore the "No SOCKET_API_TOKEN set" client
-//! warning: it's printed unconditionally by
-//! `get_api_client_with_overrides` in core for every command and is
-//! out of scope for `scan`'s `--silent` gating.
 
 #[path = "common/mod.rs"]
 mod common;
@@ -61,21 +56,6 @@ fn run_scan(cwd: &Path, args: &[&str]) -> (i32, String, String) {
         String::from_utf8_lossy(&out.stdout).to_string(),
         String::from_utf8_lossy(&out.stderr).to_string(),
     )
-}
-
-/// Non-error stderr lines: drop the unconditional core API-token warning
-/// (both its lead line and its "Got: ... Continuing anyway" continuation)
-/// and blank lines, keep everything else.
-fn stderr_chatter(stderr: &str) -> Vec<String> {
-    stderr
-        .lines()
-        .filter(|l| {
-            !l.contains("SOCKET_API_TOKEN")
-                && !l.contains("Continuing anyway")
-                && !l.trim().is_empty()
-        })
-        .map(|l| l.to_string())
-        .collect()
 }
 
 /// Mount the three endpoints the human-mode apply flow hits: batch
@@ -171,10 +151,9 @@ fn scan_silent_no_packages_produces_no_output() {
         stdout.trim().is_empty(),
         "--silent must produce no stdout; got {stdout:?}"
     );
-    let chatter = stderr_chatter(&stderr);
     assert!(
-        chatter.is_empty(),
-        "--silent must produce no stderr chatter on success; got {chatter:?}"
+        stderr.is_empty(),
+        "--silent must produce no stderr chatter on success; got {stderr:?}"
     );
 
     // Control run: the same scenario WITHOUT --silent must print the
@@ -188,10 +167,10 @@ fn scan_silent_no_packages_produces_no_output() {
 }
 
 /// The full human-mode apply flow under `--silent --yes` must stay
-/// quiet end to end: no "Found N packages" / "Found N patches" stderr
-/// chatter, no results table, no "Patches to apply" listing, and no
-/// download/apply progress from the nested `download_and_apply_patches`
-/// call (which `scan` configured with a hardcoded `silent: false`).
+/// quiet end to end: no "Found N packages" stderr line, no result line, no
+/// rows, no closing totals, and no download/apply progress from the nested
+/// `download_and_apply_patches` call (which `scan` configured with a
+/// hardcoded `silent: false`).
 /// The mutation itself must still happen.
 #[tokio::test]
 async fn scan_silent_apply_flow_produces_no_output_but_still_applies() {
@@ -228,10 +207,9 @@ async fn scan_silent_apply_flow_produces_no_output_but_still_applies() {
         stdout.trim().is_empty(),
         "--silent must produce no stdout; got {stdout:?}"
     );
-    let chatter = stderr_chatter(&stderr);
     assert!(
-        chatter.is_empty(),
-        "--silent must produce no stderr chatter on success; got {chatter:?}"
+        stderr.is_empty(),
+        "--silent must produce no stderr chatter on success; got {stderr:?}"
     );
 
     // Silent suppresses output, not the mutation: the patch must have
@@ -275,12 +253,15 @@ async fn scan_silent_apply_flow_produces_no_output_but_still_applies() {
         "control run must succeed; stderr={loud_stderr:?}"
     );
     assert!(
-        loud_stdout.contains("PACKAGE"),
-        "non-silent scan must print the results table; got {loud_stdout:?}"
+        loud_stdout.starts_with("Applied 1 patch.\n  HIGH  silent-target@1.0.0\n"),
+        "non-silent scan must print its result line and the package's row; got {loud_stdout:?}"
     );
     assert!(
-        loud_stdout.contains("Patches to apply:"),
-        "non-silent scan must print the pre-apply listing; got {loud_stdout:?}"
+        loud_stdout.ends_with(
+            "\nPatched 1 package.\nSaved about 2 hours of engineering time (1 package upgrade \
+             at ~2 hours).\nNothing left to patch.\n"
+        ),
+        "non-silent scan must close with its totals; got {loud_stdout:?}"
     );
     assert!(
         loud_stderr.contains("Found 1 package ("),
@@ -389,10 +370,9 @@ async fn scan_vendor_silent_gc_prints_nothing() {
         "--silent must produce no stdout (regression: the vendor path's \
          GC line printed unconditionally); got {stdout:?}"
     );
-    let chatter = stderr_chatter(&stderr);
     assert!(
-        chatter.is_empty(),
-        "--silent must produce no stderr chatter on success; got {chatter:?}"
+        stderr.is_empty(),
+        "--silent must produce no stderr chatter on success; got {stderr:?}"
     );
 
     // Silent suppresses output, not the work: the prune and the vendoring

@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use socket_patch_core::crawlers::ruby_crawler::is_default_gem_copy;
 use socket_patch_core::crawlers::Ecosystem;
 use socket_patch_core::formats::gem::GemBuild;
 use socket_patch_core::manifest::schema::PatchRecord;
@@ -159,7 +160,7 @@ impl Policy {
             return Err(Why::Disabled);
         }
         if !self.shared && !resolves_inside(&self.root, path) {
-            return Err(Why::Failed(
+            return Err(Why::OutOfTree(
                 match direction {
                     Direction::Patched => {
                         "it is outside the project directory; `--gem-refresh-shared` refreshes \
@@ -193,6 +194,9 @@ pub(crate) enum Why {
     Disabled,
     /// The refresh was tried, or could not be.
     Failed(String),
+    /// The copy resolves outside the project directory and was left alone
+    /// for it: no refresh was tried.
+    OutOfTree(String),
     /// Nothing says which build the copy holds: the sha256 of the wanted
     /// gem could not be had, for this reason. It is not known to be stale,
     /// and not known not to be.
@@ -360,7 +364,8 @@ fn home_spec(gem_dir: &Path) -> Option<PathBuf> {
 
 /// The local-path remedy: Bundler then installs every gem of the project
 /// into the project, from the source the lock names.
-const LOCAL_PATH_REMEDY: &str = "bundle config set --local path vendor/bundle && bundle install";
+pub(crate) const LOCAL_PATH_REMEDY: &str =
+    "bundle config set --local path vendor/bundle && bundle install";
 
 /// The files whose removal makes `bundle install` fetch the gem again: the
 /// installed copy's `specifications` entry and cached archive (Bundler
@@ -382,6 +387,134 @@ fn files_to_remove(gem: &StaleGem) -> Vec<PathBuf> {
     files
 }
 
+/// Whether no gem home lists the gem dir `<home>/gems/<leaf>`: neither
+/// `specifications/<leaf>.gemspec` nor the default gem's entry under
+/// `specifications/default/` is there. Only "not found" says so.
+fn gemspec_is_gone(gem_dir: &Path) -> bool {
+    let Some(spec) = home_spec(gem_dir) else {
+        return false;
+    };
+    let default = spec.parent().zip(spec.file_name());
+    let Some(default) = default.map(|(specs, name)| specs.join("default").join(name)) else {
+        return false;
+    };
+    [spec, default].iter().all(|path| {
+        matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// Why `bundle install` cannot be counted on to replace a copy once its
+/// gemspec and archive are removed (#2242).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outlives {
+    /// A Ruby the run asked installs this gem somewhere else than the
+    /// copy's gem home (the tree of an earlier Ruby,
+    /// `vendor/bundle/ruby/3.2.0`). `bundle install`
+    /// installs into the gem home of the Ruby that runs it, so the gem dir
+    /// would stay behind with no gemspec.
+    ForeignRuby,
+    /// The gemspec is gone already: the gem dir is what is left of an
+    /// install, and nothing puts a gem back over it.
+    NoGemspec,
+    /// Nothing says the copy is another Ruby's, but its gem home is
+    /// beside another Ruby's (`vendor/bundle/ruby/3.2.0` next to
+    /// `ruby/3.3.0`): the Ruby that runs `bundle install` may install into
+    /// the other one.
+    BesideAnotherRuby,
+}
+
+/// Whether the gem home of the gem dir `<home>/gems/<leaf>` has another
+/// Ruby's gem home beside it. Bundler and RubyGems keep one gem home per
+/// Ruby ABI under one directory, each named by the ABI version
+/// (`vendor/bundle/ruby/3.2.0`, `ruby/3.3.0`), and which of them
+/// `bundle install` fills is up to the Ruby that runs it. Two gem homes
+/// side by side under other names (`GEM_HOME`s someone picked) are not
+/// that.
+fn beside_another_gem_home(gem_dir: &Path) -> bool {
+    // `3.2.0`, `3.4.0+1` (a development Ruby), `9.4`.
+    let abi_named = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with(|c: char| c.is_ascii_digit())
+                    && name.contains('.')
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '.' || c == '+')
+            })
+    };
+    let Some(home) = gem_dir.parent().and_then(Path::parent) else {
+        return false;
+    };
+    if !abi_named(home) {
+        return false;
+    }
+    let Some(entries) = home
+        .parent()
+        .and_then(|homes| std::fs::read_dir(homes).ok())
+    else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let other = entry.path();
+        other.file_name() != home.file_name()
+            && abi_named(&other)
+            && other.join("gems").is_dir()
+            && other.join("specifications").is_dir()
+    })
+}
+
+/// Whether the remedy for `gem`'s installed copy has to remove the gem
+/// dir itself, and why. Only a copy a refresh failed on or was turned off
+/// for (`--no-gem-install-refresh`), never one left alone for where it is
+/// (a shared home, a path outside the project) or patched in place.
+///
+/// A refresh that found the copy in a tree no Ruby it asked installs into
+/// says so. Any other (it is turned off, the gem could not be had, the
+/// native rebuild is turned off or failed) does not say which Ruby will
+/// run `bundle install`, and then a gem home beside another Ruby's is
+/// reason enough: removing the gem dir is right whichever Ruby that is.
+/// Not for a default gem, though: its gemspec stays under
+/// `specifications/default/`, so nothing would put the gem dir back.
+fn outlives_reinstall(gem: &StaleGem, why: Option<&Why>) -> Option<Outlives> {
+    let (Some((dir, _)), false) = (&gem.installed, gem.in_place) else {
+        return None;
+    };
+    match why {
+        Some(Why::Failed(_)) if gemspec_is_gone(dir) => Some(Outlives::NoGemspec),
+        Some(Why::Failed(reason))
+            if reason.contains(socket_patch_core::patch::gem_ext::OWNED_BY_ANOTHER_RUBY) =>
+        {
+            Some(Outlives::ForeignRuby)
+        }
+        Some(Why::Failed(_) | Why::Disabled)
+            if beside_another_gem_home(dir) && !is_default_gem_copy(dir) =>
+        {
+            Some(Outlives::BesideAnotherRuby)
+        }
+        _ => None,
+    }
+}
+
+/// What the remedy for a copy left for `why` removes, and whether a gem
+/// dir is among it: [`files_to_remove`], behind the gem dir where
+/// `bundle install` would not replace it ([`outlives_reinstall`]). Such a
+/// remedy names only what is on disk: it is offered again after the old
+/// one removed the files.
+fn remedy_paths(gem: &StaleGem, why: Option<&Why>) -> (Vec<PathBuf>, bool) {
+    let files = files_to_remove(gem);
+    let (Some(_), Some((dir, _))) = (outlives_reinstall(gem, why), &gem.installed) else {
+        return (files, false);
+    };
+    let mut paths = vec![dir.clone()];
+    paths.extend(
+        files
+            .into_iter()
+            .filter(|path| std::fs::symlink_metadata(path).is_ok()),
+    );
+    (paths, true)
+}
+
 /// What the upstream archive beside an in-place patch does once the lock
 /// pins the patched gem.
 const IN_PLACE_REINSTALL: &str = "`bundle pristine` and `bundle install --redownload` reinstall \
@@ -398,12 +531,23 @@ fn display_list(paths: &[PathBuf]) -> String {
 
 /// How a refresh that did not happen is retried. An unwind can't be: its
 /// first run removed the wiring a second one would look for.
-fn retry_hint(direction: Direction, why: Option<&Why>) -> &'static str {
+///
+/// `outlives` is why the copies the hint is for outlive a reinstall, when
+/// every one of them does: a gem dir with no gemspec fails a re-run the
+/// same way, and a copy no Ruby owns needs its Ruby found first.
+fn retry_hint(direction: Direction, why: Option<&Why>, outlives: Option<Outlives>) -> &'static str {
     match (why, direction) {
+        (Some(Why::Failed(_)), Direction::Patched) if outlives == Some(Outlives::NoGemspec) => "",
+        (Some(Why::Failed(_)), Direction::Patched) if outlives == Some(Outlives::ForeignRuby) => {
+            "Re-run `socket-patch scan` with the Ruby that installed the gem first on `PATH` \
+             to retry, or "
+        }
         (Some(Why::Disabled), Direction::Patched) => {
             "Re-run without `--no-gem-install-refresh`, or "
         }
-        (Some(Why::Failed(_)), Direction::Patched) => "Re-run `socket-patch scan` to retry, or ",
+        (Some(Why::Failed(_) | Why::OutOfTree(_)), Direction::Patched) => {
+            "Re-run `socket-patch scan` to retry, or "
+        }
         _ => "",
     }
 }
@@ -433,10 +577,35 @@ fn shell_word(path: &Path) -> String {
 }
 
 /// The `rm -f … && bundle install` that makes Bundler fetch again the gems
-/// `files` belong to.
-fn reinstall_command(files: &[PathBuf]) -> String {
+/// `files` belong to; `rm -rf` where a gem dir is among them
+/// ([`remedy_paths`]).
+fn reinstall_command(files: &[PathBuf], with_dirs: bool) -> String {
     let words: Vec<String> = files.iter().map(|path| shell_word(path)).collect();
-    format!("rm -f {} && bundle install", words.join(" "))
+    let rm = if with_dirs { "rm -rf" } else { "rm -f" };
+    format!("{rm} {} && bundle install", words.join(" "))
+}
+
+/// Why a remedy removes a gem dir, after the remedy.
+const GEM_DIR_REMOVED: &str = "The gem directory is removed too: `bundle install` does not \
+     replace a copy that has no gemspec or is in the gem home of another Ruby";
+
+/// Why a remedy removes the gem dir of a copy whose gem home is beside
+/// another Ruby's ([`Outlives::BesideAnotherRuby`]), after the remedy.
+const BESIDE_ANOTHER_RUBY: &str = "The gem directory is removed too: `bundle install` replaces \
+     a copy only in the gem home of the Ruby that runs it, and more than one Ruby has a gem home \
+     here";
+
+/// Why a remedy removes a gem dir, after the remedy: `outlives` is why
+/// each of its copies that outlives a reinstall does.
+fn gem_dir_removed(outlives: impl IntoIterator<Item = Outlives>) -> &'static str {
+    if outlives
+        .into_iter()
+        .all(|one| one == Outlives::BesideAnotherRuby)
+    {
+        BESIDE_ANOTHER_RUBY
+    } else {
+        GEM_DIR_REMOVED
+    }
 }
 
 /// `action` after `hint` (which ends mid-sentence), or as a sentence of
@@ -451,7 +620,9 @@ fn after_hint(hint: &str, action: &str) -> String {
 
 fn reason(why: Option<&Why>) -> String {
     match why {
-        Some(Why::Failed(reason) | Why::Unverified(reason)) => format!(" ({reason})"),
+        Some(Why::Failed(reason) | Why::OutOfTree(reason) | Why::Unverified(reason)) => {
+            format!(" ({reason})")
+        }
         Some(Why::Disabled) => " (`--no-gem-install-refresh` is set)".to_string(),
         _ => String::new(),
     }
@@ -472,7 +643,11 @@ pub(crate) fn stale_detail(direction: Direction, gem: &StaleGem, why: Option<&Wh
             dir.display(),
             archive.display()
         );
-        return if !project_local && !matches!(why, Some(Why::Disabled | Why::Failed(_))) {
+        return if !project_local
+            && !matches!(
+                why,
+                Some(Why::Disabled | Why::Failed(_) | Why::OutOfTree(_))
+            ) {
             format!(
                 "{held}. {IN_PLACE_REINSTALL}. Other projects may load that shared gem home, so \
                  it was left alone. Install the {wanted} gem for this project only with \
@@ -484,7 +659,7 @@ pub(crate) fn stale_detail(direction: Direction, gem: &StaleGem, why: Option<&Wh
                 "{held}, which was not replaced{}. {IN_PLACE_REINSTALL}. {}",
                 reason(why),
                 after_hint(
-                    retry_hint(direction, why),
+                    retry_hint(direction, why, None),
                     &format!(
                         "remove {} and run `bundle install`",
                         display_list(&files_to_remove(gem))
@@ -508,35 +683,48 @@ pub(crate) fn stale_detail(direction: Direction, gem: &StaleGem, why: Option<&Wh
                 )
             ),
         ),
-        Some((dir, false)) if !matches!(why, Some(Why::Disabled | Why::Failed(_))) => format!(
-            "{purl} {switched}, but the shared gem home still holds its {stale} install at \
+        Some((dir, false))
+            if !matches!(
+                why,
+                Some(Why::Disabled | Why::Failed(_) | Why::OutOfTree(_))
+            ) =>
+        {
+            format!(
+                "{purl} {switched}, but the shared gem home still holds its {stale} install at \
              {}, and {reuse}. Other projects may load that gem home, so it was left alone. \
              Install the {wanted} gem for this project only with `{LOCAL_PATH_REMEDY}`, or {}",
-            dir.display(),
-            match direction {
-                Direction::Patched => {
-                    "re-run with `--gem-refresh-shared` to replace the shared copy".to_string()
+                dir.display(),
+                match direction {
+                    Direction::Patched => {
+                        "re-run with `--gem-refresh-shared` to replace the shared copy".to_string()
+                    }
+                    Direction::Upstream => format!(
+                        "replace the shared copy: remove {} and run `bundle install` ({})",
+                        display_list(&files_to_remove(gem)),
+                        other_projects_cost(1)
+                    ),
                 }
-                Direction::Upstream => format!(
-                    "replace the shared copy: remove {} and run `bundle install` ({})",
-                    display_list(&files_to_remove(gem)),
-                    other_projects_cost(1)
+            )
+        }
+        Some((dir, _)) => {
+            let (paths, with_dir) = remedy_paths(gem, why);
+            let outlives = outlives_reinstall(gem, why);
+            format!(
+                "{purl} {switched}, but its {stale} install at {} was not refreshed{}, and \
+                 {reuse}. {}{}",
+                dir.display(),
+                reason(why),
+                after_hint(
+                    retry_hint(direction, why, outlives),
+                    &format!("remove {} and run `bundle install`", display_list(&paths))
                 ),
-            }
-        ),
-        Some((dir, _)) => format!(
-            "{purl} {switched}, but its {stale} install at {} was not refreshed{}, and \
-             {reuse}. {}",
-            dir.display(),
-            reason(why),
-            after_hint(
-                retry_hint(direction, why),
-                &format!(
-                    "remove {} and run `bundle install`",
-                    display_list(&files_to_remove(gem))
-                )
-            ),
-        ),
+                if with_dir {
+                    format!(". {}", gem_dir_removed(outlives))
+                } else {
+                    String::new()
+                },
+            )
+        }
         None => format!(
             "{purl} {switched}, but Bundler's cache dir still holds its {stale} archive at \
              {}, which was not replaced{}. Bundler installs from that dir before it fetches, \
@@ -547,7 +735,7 @@ pub(crate) fn stale_detail(direction: Direction, gem: &StaleGem, why: Option<&Wh
                 .display(),
             reason(why),
             after_hint(
-                retry_hint(direction, why),
+                retry_hint(direction, why, None),
                 "delete it and run `bundle cache`"
             ),
         ),
@@ -810,14 +998,32 @@ pub(crate) fn report(
             Direction::Upstream => format!(
                 "{why}To install {them} for this project only, run `{LOCAL_PATH_REMEDY}`. To \
                  replace the shared {copies}, run `{}`; {}.",
-                reinstall_command(&shared_files),
+                reinstall_command(&shared_files, false),
                 other_projects_cost(shared_gems)
             ),
         });
     }
     for (why, gems) in &local {
-        let files: Vec<PathBuf> = gems.iter().flat_map(|gem| files_to_remove(gem)).collect();
-        let reinstall = format!("run `{}`", reinstall_command(&files));
+        let (mut files, mut with_dirs) = (Vec::new(), false);
+        for gem in gems {
+            let (paths, with_dir) = remedy_paths(gem, Some(why));
+            files.extend(paths);
+            with_dirs |= with_dir;
+        }
+        // The hint of a copy that outlives a reinstall, when all do, for
+        // the same reason: else a plain re-run still does something.
+        let outlives = gems
+            .iter()
+            .map(|gem| outlives_reinstall(gem, Some(why)))
+            .reduce(|all, one| if all == one { all } else { None })
+            .flatten();
+        let mut reinstall = format!("run `{}`", reinstall_command(&files, with_dirs));
+        if with_dirs {
+            let kinds = gems
+                .iter()
+                .filter_map(|gem| outlives_reinstall(gem, Some(why)));
+            reinstall.push_str(&format!(". {}", gem_dir_removed(kinds)));
+        }
         let names = labels(gems.iter().map(|gem| gem.purl.as_str()));
         bullets.push(match why {
             Why::Unverified(_) => format!(
@@ -828,7 +1034,7 @@ pub(crate) fn report(
             _ => format!(
                 "Not refreshed{}: {names}. {}.",
                 reason(Some(why)),
-                after_hint(retry_hint(direction, Some(why)), &reinstall),
+                after_hint(retry_hint(direction, Some(why), outlives), &reinstall),
             ),
         });
     }
@@ -1039,6 +1245,12 @@ pub(crate) struct RestoreRefresh {
     /// be) with none left on the patched build: nothing of theirs is left
     /// for a reinstall.
     pub(crate) refreshed_installs: BTreeSet<String>,
+    /// The upstream sha256 the refresh verified for each build it judged,
+    /// by leaf.
+    upstream_sha256: BTreeMap<String, String>,
+    /// A vendored unwind's gems whose installed copies are all proven to
+    /// be the upstream build ([`upstream_installs`]).
+    pub(crate) upstream_installs: BTreeSet<String>,
 }
 
 /// After a hosted unwind restored the gems of `pins` to their upstream
@@ -1102,8 +1314,11 @@ enum NoRecord {
     NotServed,
 }
 
-/// What judges the installed copies a hosted unwind's archive check cannot
-/// (#2092): those whose gem home keeps no readable `<home>/cache/<leaf>.gem`.
+/// What judges the installed copies a hosted unwind's archive check cannot:
+/// those whose gem home keeps no readable `<home>/cache/<leaf>.gem` (#2092),
+/// and those of a build nothing gives the upstream sha256 of, so that its
+/// archive says nothing (#2230: a gem from another remote, or `--offline`
+/// or a registry error, under a lock without `CHECKSUMS`).
 /// Nothing else tells such a copy from the patched build the hosted scan
 /// may have replaced it with, and no later `bundle install` replaces it.
 /// Each is judged on its own files, by the record of a patch its gem was
@@ -1151,8 +1366,11 @@ impl PinJudge<'_> {
     }
 
     /// The installed copies of `builds` (`(purl, leaf)`, the builds the
-    /// restored lock names for the pinned gems) with no readable archive in
-    /// their gem home: those that hold a pinned patch (stale), and those nothing
+    /// restored lock names for the pinned gems) that no archive judges:
+    /// one with no readable archive in its gem home, and one of a build
+    /// that is not in `by_archive` (the leaves the archive check has an
+    /// upstream sha256 for, or reports itself). Of those: the copies that
+    /// hold a pinned patch (stale), and those nothing
     /// could judge, each with why (the reason completes "could not be
     /// checked against the upstream gem (…)"). A copy is neither when a
     /// record judged it and found files that are not its patch's, and no
@@ -1161,6 +1379,7 @@ impl PinJudge<'_> {
     async fn probe(
         &mut self,
         builds: &[(String, String)],
+        by_archive: &BTreeSet<String>,
     ) -> (Vec<StaleGem>, Vec<(StaleGem, String)>) {
         use socket_patch_core::vendor::file_sha256_hex;
         use socket_patch_core::vex::verify::judge_installed_record;
@@ -1168,10 +1387,17 @@ impl PinJudge<'_> {
         let (mut stale, mut unjudged) = (Vec::new(), Vec::new());
         for copy in installed_builds(self.common, builds).await {
             // The same test as `stale_after_restore`'s: an archive it can
-            // hash is its to judge the copy by.
-            if file_sha256_hex(&copy.archive).await.is_some() {
+            // hash is its to judge the copy by, when it has the upstream
+            // sha256 to hold that archive against.
+            let archived = file_sha256_hex(&copy.archive).await.is_some();
+            if archived && by_archive.contains(&copy.leaf) {
                 continue;
             }
+            let unjudged_by_archive = if archived {
+                "nothing gives the sha256 of its upstream gem"
+            } else {
+                "its gem home has no archive of it"
+            };
             // Why the copy is not known to be free of a pinned patch: a pin
             // with no record, or a record whose files could not be read.
             let (mut patched, mut open) = (false, None);
@@ -1210,7 +1436,7 @@ impl PinJudge<'_> {
             match (patched, open) {
                 (true, _) => stale.push(gem),
                 (false, Some(why)) => {
-                    unjudged.push((gem, format!("its gem home has no archive of it and {why}")))
+                    unjudged.push((gem, format!("{unjudged_by_archive} and {why}")))
                 }
                 (false, None) => {}
             }
@@ -1240,32 +1466,120 @@ pub(crate) async fn after_vendored_unwind(
     common: &GlobalArgs,
     unwound: &[String],
     records: &BTreeMap<String, PatchRecord>,
+    ledger: &BTreeMap<String, PatchRecord>,
 ) -> RestoreRefresh {
+    use socket_patch_core::patch::redirect::upstream::gem_upstream;
+
     let mut installed: BTreeSet<String> = BTreeSet::new();
-    // A vendored gem is the ruby-platform gem: a platform build installed
-    // beside it was never the vendored copy's stand-in.
-    let ruby_builds: Vec<(String, String)> = unwound
-        .iter()
-        .filter_map(|purl| Some((purl.clone(), GemBuild::ruby(purl)?.leaf)))
-        .collect();
-    for copy in installed_builds(common, &ruby_builds).await {
-        if copy.archive.is_file() || holds_patch(&copy, records).await {
-            installed.insert(copy.purl);
+    // The builds the restored lock names: a gem vendored from prebuilt
+    // platform gems is back on its platform entries, and the copy Bundler
+    // loads again is `<name>-<version>-<platform>` (#2174). Reading the
+    // lock asks no registry.
+    let lock = gem_upstream(&common.cwd, &BTreeMap::new(), true).await;
+    let builds = build_leaves(&named_builds(&lock, unwound), |_| true);
+    let copies = installed_builds(common, &builds).await;
+    for copy in &copies {
+        if copy.archive.is_file() || holds_patch(copy, records).await {
+            installed.insert(copy.purl.clone());
         }
     }
-    if installed.is_empty() {
-        return RestoreRefresh::default();
+    let mut refresh = if installed.is_empty() {
+        RestoreRefresh::default()
+    } else {
+        let installed: Vec<String> = installed.into_iter().collect();
+        refresh_restored(
+            common,
+            &installed,
+            &BTreeMap::new(),
+            records,
+            None,
+            Scope::Installed,
+        )
+        .await
+    };
+    refresh.upstream_installs =
+        upstream_installs(unwound, &copies, &refresh.upstream_sha256, ledger).await;
+    refresh
+}
+
+/// The gems of `unwound` whose installed copies are proven to hold no
+/// patched byte once the refresh ran (#2214): vendoring never wrote to a
+/// gem home, so a gem that was only ever vendored is one of them.
+/// `copies` is every installed copy of their builds. A gem is listed when
+/// it has an installed copy and each one is proven to be the upstream
+/// build twice over: the archive RubyGems installed it from hashes to the
+/// build's verified upstream sha256 (`upstream`, by leaf), and every file
+/// of the gem's ledger record (`ledger`, by purl) is in its pre-patch
+/// state there. Anything short of that keeps the gem out: no copy found
+/// (the gem home may be one this run cannot see), no verified sha256, an
+/// unreadable archive, no record, a file that is patched, edited or
+/// unreadable.
+async fn upstream_installs(
+    unwound: &[String],
+    copies: &[InstalledCopy],
+    upstream: &BTreeMap<String, String>,
+    ledger: &BTreeMap<String, PatchRecord>,
+) -> BTreeSet<String> {
+    use socket_patch_core::vendor::file_sha256_hex;
+
+    let mut proven: BTreeMap<&str, bool> = BTreeMap::new();
+    for copy in copies {
+        let is_upstream = match (upstream.get(&copy.leaf), ledger.get(&copy.purl)) {
+            (Some(sha), Some(record)) => {
+                file_sha256_hex(&copy.archive).await.as_ref() == Some(sha)
+                    && is_unpatched(&copy.dir, record).await
+            }
+            _ => false,
+        };
+        *proven.entry(copy.purl.as_str()).or_insert(true) &= is_upstream;
     }
-    let installed: Vec<String> = installed.into_iter().collect();
-    refresh_restored(
-        common,
-        &installed,
-        &BTreeMap::new(),
-        records,
-        None,
-        Scope::Installed,
-    )
-    .await
+    unwound
+        .iter()
+        .filter(|purl| proven.get(purl.as_str()) == Some(&true))
+        .cloned()
+        .collect()
+}
+
+/// Whether every file `record` lists is in its pre-patch state in the
+/// installed gem `dir`: it hashes to its `beforeHash`, or the patch adds
+/// it and it is not there. A record that lists no file proves nothing.
+async fn is_unpatched(dir: &Path, record: &PatchRecord) -> bool {
+    use socket_patch_core::patch::apply::{verify_file_patch, VerifyStatus};
+
+    if record.files.is_empty() {
+        return false;
+    }
+    for (name, info) in &record.files {
+        let verified = verify_file_patch(dir, name, info).await;
+        // `Ready` also covers a file the patch adds that is there with
+        // other content (apply overwrites it): only its absence proves
+        // the copy never got it.
+        let added_but_present = info.before_hash.is_empty() && verified.current_hash.is_some();
+        if verified.status != VerifyStatus::Ready || added_but_present {
+            return false;
+        }
+    }
+    true
+}
+
+/// The builds of each gem of `gems` that are this project's: the ones the
+/// restored lock (`upstream`) names. A lock that names none (it could not
+/// be read) leaves the ruby-platform gem, the one build an unwind looked
+/// at before platform builds were followed.
+fn named_builds(
+    upstream: &socket_patch_core::patch::redirect::upstream::GemUpstream,
+    gems: &[String],
+) -> BTreeMap<String, Vec<GemBuild>> {
+    let mut named = BTreeMap::new();
+    for (purl, builds) in gems.iter().zip(upstream.builds(gems)) {
+        let builds = if builds.is_empty() {
+            GemBuild::ruby(purl).into_iter().collect()
+        } else {
+            builds
+        };
+        named.insert(purl.clone(), builds);
+    }
+    named
 }
 
 async fn refresh_restored(
@@ -1308,19 +1622,7 @@ async fn refresh_restored(
     // The restored lock, read once, and one registry client for every
     // lookup below.
     let upstream = gem_upstream(&common.cwd, staged, common.offline).await;
-    // The builds of each restored gem that are this project's: the ones the
-    // restored lock names. A lock that names none (it could not be read)
-    // leaves the ruby-platform gem, the one build an unwind looked at
-    // before platform builds were followed.
-    let mut named: BTreeMap<String, Vec<GemBuild>> = BTreeMap::new();
-    for (purl, builds) in gems.iter().zip(upstream.builds(&gems)) {
-        let builds = if builds.is_empty() {
-            GemBuild::ruby(purl).into_iter().collect()
-        } else {
-            builds
-        };
-        named.insert(purl.clone(), builds);
-    }
+    let named = named_builds(&upstream, &gems);
     // A lock names a platform build for every platform the project
     // supports, and this machine holds one of them: only a platform build
     // that is installed in a gem home Bundler uses or (in [`Scope::All`])
@@ -1402,11 +1704,13 @@ async fn refresh_restored(
     if shas.is_empty() && unverified.is_empty() && judged.is_empty() && pinned.is_empty() {
         return RestoreRefresh::default();
     }
-    // A hosted unwind's copies with no archive to judge them by: stale
-    // when they hold a pinned patch, reported when no record says (#2092).
+    // A hosted unwind's copies that no archive judges (none in the gem
+    // home, #2092; or no upstream sha256 to hold it against, #2230): stale
+    // when they hold a pinned patch, reported when no record says.
     let pinned_builds = build_leaves(&named, |purl| pinned.iter().any(|p| p == purl));
+    let by_archive: BTreeSet<String> = shas.keys().chain(unverified.keys()).cloned().collect();
     let (pin_stale, no_record) = match &mut pin_judge {
-        Some(judge) => judge.probe(&pinned_builds).await,
+        Some(judge) => judge.probe(&pinned_builds, &by_archive).await,
         None => Default::default(),
     };
     let pin_stale_any = !pin_stale.is_empty();
@@ -1430,8 +1734,15 @@ async fn refresh_restored(
         Scope::Installed,
     )
     .await;
+    let upstream_sha256: BTreeMap<String, String> = shas
+        .iter()
+        .filter_map(|(leaf, build)| Some((leaf.clone(), build.sha256.clone()?)))
+        .collect();
     if stale.is_empty() && unchecked.is_empty() && no_record.is_empty() {
-        return RestoreRefresh::default();
+        return RestoreRefresh {
+            upstream_sha256,
+            ..RestoreRefresh::default()
+        };
     }
     let wanted = |gem: &StaleGem| {
         Some(Wanted {
@@ -1454,7 +1765,7 @@ async fn refresh_restored(
         let mut still = stale_after_restore(common, &named, &shas, &judged, scope).await;
         // (A copy no record judged is not one the pass could change.)
         if let Some(judge) = pin_judge.as_mut().filter(|_| pin_stale_any) {
-            still.extend(judge.probe(&pinned_builds).await.0);
+            still.extend(judge.probe(&pinned_builds, &by_archive).await.0);
         }
         still
     } else {
@@ -1489,6 +1800,8 @@ async fn refresh_restored(
     }
     RestoreRefresh {
         refreshed_installs,
+        upstream_sha256,
+        upstream_installs: BTreeSet::new(),
         report: report(direction, &installed, &pass, &policy),
         replaced_archives: if policy.dry_run {
             Vec::new()
@@ -1501,6 +1814,64 @@ async fn refresh_restored(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2214: what proves an installed gem never got its patch. Each record
+    /// file is at its `beforeHash`, or the patch adds it and it is absent.
+    #[tokio::test]
+    async fn is_unpatched_needs_every_record_file_in_its_pre_patch_state() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
+        use socket_patch_core::manifest::schema::PatchFileInfo;
+
+        let record = |files: &[(&str, &[u8], &[u8])]| PatchRecord {
+            uuid: "u".into(),
+            exported_at: String::new(),
+            files: files
+                .iter()
+                .map(|(name, before, after)| {
+                    let info = PatchFileInfo {
+                        before_hash: if before.is_empty() {
+                            String::new()
+                        } else {
+                            hash(before)
+                        },
+                        after_hash: hash(after),
+                    };
+                    (name.to_string(), info)
+                })
+                .collect(),
+            vulnerabilities: Default::default(),
+            description: String::new(),
+            license: String::new(),
+            tier: String::new(),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("a.rb"), b"before").unwrap();
+        let changed = record(&[("a.rb", b"before", b"after")]);
+        let with_added = record(&[("a.rb", b"before", b"after"), ("new.rb", b"", b"added")]);
+
+        assert!(is_unpatched(dir, &changed).await);
+        assert!(
+            is_unpatched(dir, &with_added).await,
+            "the added file is absent"
+        );
+        assert!(!is_unpatched(dir, &record(&[])).await, "no file, no proof");
+
+        // The added file is there, with the patch's content or any other.
+        for leftover in [&b"added"[..], b"something else"] {
+            std::fs::write(dir.join("new.rb"), leftover).unwrap();
+            assert!(!is_unpatched(dir, &with_added).await, "{leftover:?}");
+        }
+        std::fs::remove_file(dir.join("new.rb")).unwrap();
+
+        // The changed file is patched, edited or gone.
+        for content in [&b"after"[..], b"edited"] {
+            std::fs::write(dir.join("a.rb"), content).unwrap();
+            assert!(!is_unpatched(dir, &changed).await, "{content:?}");
+        }
+        std::fs::remove_file(dir.join("a.rb")).unwrap();
+        assert!(!is_unpatched(dir, &changed).await, "a missing file");
+    }
 
     fn policy(root: &Path, enabled: bool, shared: bool, dry_run: bool) -> Policy {
         Policy {
@@ -1517,10 +1888,14 @@ mod tests {
         }
     }
 
-    /// `<home>/gems/<name>-1.0.0` created on disk, as a stale gem.
+    /// `<home>/gems/<name>-1.0.0` created on disk with its
+    /// `specifications` entry, as a stale gem.
     fn installed(name: &str, home: &Path, project_local: bool) -> StaleGem {
         let dir = home.join("gems").join(format!("{name}-1.0.0"));
         std::fs::create_dir_all(&dir).unwrap();
+        let specs = home.join("specifications");
+        std::fs::create_dir_all(&specs).unwrap();
+        std::fs::write(specs.join(format!("{name}-1.0.0.gemspec")), "").unwrap();
         StaleGem {
             purl: format!("pkg:gem/{name}@1.0.0"),
             leaf: format!("{name}-1.0.0"),
@@ -1665,10 +2040,10 @@ mod tests {
                      `rm -f {} {} {} {} && bundle install`; another project that still pins \
                      the hosted patch of them then loads the upstream code, which \
                      `socket-patch scan` reports there.",
-                    shell_word(&home.join("specifications/rack-1.0.0.gemspec")),
-                    shell_word(&home.join("cache/rack-1.0.0.gem")),
-                    shell_word(&home.join("specifications/rexml-1.0.0.gemspec")),
-                    shell_word(&home.join("cache/rexml-1.0.0.gem")),
+                    shell_word(&home.join("specifications").join("rack-1.0.0.gemspec")),
+                    shell_word(&home.join("cache").join("rack-1.0.0.gem")),
+                    shell_word(&home.join("specifications").join("rexml-1.0.0.gemspec")),
+                    shell_word(&home.join("cache").join("rexml-1.0.0.gem")),
                 ),
             ]
         );
@@ -1695,9 +2070,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (proj, home) = (tmp.path().join("proj"), tmp.path().join("Jane Doe/gemhome"));
         std::fs::create_dir_all(&proj).unwrap();
-        let file = |dir: &str, name: &str| home.join(dir).join(name).display().to_string();
+        let file = |dir: &str, name: &str| shell_word(&home.join(dir).join(name));
         let expected = format!(
-            "run `rm -f '{}' '{}' && bundle install`",
+            "run `rm -f {} {} && bundle install`",
             file("specifications", "rack-1.0.0.gemspec"),
             file("cache", "rack-1.0.0.gem")
         );
@@ -1906,7 +2281,11 @@ mod tests {
             vec!["uuid-a".to_string(), "uuid-b".to_string()],
         )]);
         // `--offline`: only the records seeded below are there to judge by.
-        let probe = |tmp: &tempfile::TempDir, fetched: Vec<(&str, Option<PatchRecord>)>| {
+        // `sha_known`: whether the archive check has the upstream sha256 of
+        // the build (a `CHECKSUMS` entry, or the registry's answer).
+        let probe_as = |tmp: &tempfile::TempDir,
+                        fetched: Vec<(&str, Option<PatchRecord>)>,
+                        sha_known: bool| {
             let fetched = fetched
                 .into_iter()
                 .map(|(uuid, record)| (uuid, record.ok_or(NoRecord::NotServed)));
@@ -1929,11 +2308,16 @@ mod tests {
                     unreachable: false,
                 };
                 let builds = [(PURL.to_string(), "rack-1.0.0".to_string())];
-                let (stale, unjudged) = judge.probe(&builds).await;
+                let by_archive: BTreeSet<String> = sha_known
+                    .then(|| "rack-1.0.0".to_string())
+                    .into_iter()
+                    .collect();
+                let (stale, unjudged) = judge.probe(&builds, &by_archive).await;
                 assert!(api.get().is_none(), "an offline probe builds no client");
                 (stale.len(), unjudged)
             }
         };
+        let probe = |tmp: &tempfile::TempDir, fetched| probe_as(tmp, fetched, true);
         let (a, b) = (record("uuid-a", "patch a\n"), record("uuid-b", "patch b\n"));
         let both = || vec![("uuid-a", Some(a.clone())), ("uuid-b", Some(b.clone()))];
 
@@ -1989,6 +2373,26 @@ mod tests {
         let tmp = project("patch b\n", true);
         let (stale, unjudged) = probe(&tmp, both()).await;
         assert_eq!((stale, unjudged.len()), (0, 0));
+
+        // #2230: unless nothing gives the upstream sha256 to hold that
+        // archive against (a gem from a private mirror under a lock with
+        // no `CHECKSUMS`). The copy is then judged on its files like one
+        // with no archive: the patched build is stale, ...
+        let (stale, unjudged) = probe_as(&tmp, both(), false).await;
+        assert_eq!((stale, unjudged.len()), (1, 0));
+        // ... the upstream build is not, ...
+        let tmp = project("upstream\n", true);
+        let (stale, unjudged) = probe_as(&tmp, both(), false).await;
+        assert_eq!((stale, unjudged.len()), (0, 0));
+        // ... and one no record judges is reported, with a reason that
+        // does not say the archive is missing.
+        let (stale, unjudged) = probe_as(&tmp, vec![("uuid-b", Some(b.clone()))], false).await;
+        assert_eq!((stale, unjudged.len()), (0, 1));
+        assert_eq!(
+            unjudged[0].1,
+            "nothing gives the sha256 of its upstream gem and `--offline` is set, so its patch \
+             record was not fetched"
+        );
     }
 
     /// A project-local copy the refresh could not fix says why and names
@@ -2040,6 +2444,253 @@ mod tests {
             summary.bullets[0].ends_with(" && bundle install`."),
             "{}",
             summary.bullets[0]
+        );
+    }
+
+    /// A pass that left `gem`'s installed copy for `reason`.
+    fn failed_for(gem: &StaleGem, reason: &str) -> Attempt {
+        let (dir, _) = gem.installed.clone().unwrap();
+        Attempt {
+            left: BTreeMap::from([(dir, Why::Failed(reason.to_string()))]),
+            ..Attempt::default()
+        }
+    }
+
+    /// #2242: a native gem in the tree of a Ruby that is not on `PATH`
+    /// (`vendor/bundle/ruby/3.2.0` after an upgrade to Ruby 3.3).
+    /// `bundle install` installs into the running Ruby's gem home, so an
+    /// `rm -f` of the gemspec and archive leaves the gem dir where it is,
+    /// with no gemspec. The remedy removes the gem dir as well, and the
+    /// retry it names is one that can work.
+    #[tokio::test]
+    async fn a_copy_no_ruby_owns_is_removed_with_its_gem_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("vendor/bundle/ruby/3.2.0");
+        let gem = installed("json", &home, true);
+        let (dir, _) = gem.installed.clone().unwrap();
+        // Joined a component at a time, as the code builds them: on Windows
+        // a `/` inside a component stays a `/`.
+        let spec = home.join("specifications").join("json-1.0.0.gemspec");
+        let cache = home.join("cache").join("json-1.0.0.gem");
+        std::fs::create_dir_all(home.join("cache")).unwrap();
+        std::fs::write(&cache, "").unwrap();
+        let reason = "its native extension could not be rebuilt: no Ruby owning this install \
+                      was found (/opt/ruby-3.3/bin/ruby builds into /p/ruby/3.2.0/extensions/\
+                      x86_64-linux/3.3.0/json-1.0.0, but the installed extension is /p/ruby/\
+                      3.2.0/extensions/x86_64-linux/3.2.0/json-1.0.0 (another Ruby's))";
+        let policy = policy(tmp.path(), true, false, false);
+        // The command quotes a path as `shell_word` does (a Windows path
+        // holds `\`); the warning's detail below lists the paths as they are.
+        let command = format!(
+            "`rm -rf {} {} {} && bundle install`",
+            shell_word(&dir),
+            shell_word(&spec),
+            shell_word(&cache)
+        );
+
+        let pass = failed_for(&gem, reason);
+        let out = report(
+            Direction::Patched,
+            std::slice::from_ref(&gem),
+            &pass,
+            &policy,
+        );
+        let summary = out.summary.unwrap();
+        assert_eq!(summary.bullets.len(), 1);
+        let bullet = &summary.bullets[0];
+        assert!(bullet.contains(&command), "{bullet}");
+        assert!(
+            bullet.contains(
+                "Re-run `socket-patch scan` with the Ruby that installed the gem first on \
+                 `PATH` to retry, or run "
+            ),
+            "{bullet}"
+        );
+        assert!(
+            !bullet.contains("Re-run `socket-patch scan` to retry"),
+            "{bullet}"
+        );
+        let (code, detail) = &out.warnings[0];
+        assert_eq!(*code, "redirect_gem_stale_install");
+        let removed = format!(
+            "remove {}, {}, {} and run `bundle install`",
+            dir.display(),
+            spec.display(),
+            cache.display()
+        );
+        assert!(detail.contains(&removed), "{detail}");
+        assert!(
+            !detail.contains("Re-run `socket-patch scan` to retry"),
+            "{detail}"
+        );
+
+        // An unwind names no re-run, and the same paths.
+        let out = report(
+            Direction::Upstream,
+            std::slice::from_ref(&gem),
+            &pass,
+            &policy,
+        );
+        let bullet = &out.summary.unwrap().bullets[0];
+        assert!(bullet.contains(&format!("Run {command}")), "{bullet}");
+        assert!(!bullet.contains("Re-run"), "{bullet}");
+    }
+
+    /// #2242: a gem dir whose gemspec is already gone (what the `rm -f`
+    /// remedy left in another Ruby's tree). A re-run fails the same way
+    /// and the files of the old remedy are not there to remove: the
+    /// remedy is the gem dir, and what is still beside it.
+    #[tokio::test]
+    async fn a_gem_dir_without_its_gemspec_is_the_thing_to_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("vendor/bundle/ruby/3.2.0");
+        let gem = installed("racc", &home, true);
+        let (dir, _) = gem.installed.clone().unwrap();
+        std::fs::remove_file(home.join("specifications/racc-1.0.0.gemspec")).unwrap();
+        let reason = "its installed gemspec is unreadable: No such file or directory (os error 2)";
+        let policy = policy(tmp.path(), true, false, false);
+        let pass = failed_for(&gem, reason);
+        let out = report(
+            Direction::Patched,
+            std::slice::from_ref(&gem),
+            &pass,
+            &policy,
+        );
+        let summary = out.summary.unwrap();
+        let bullet = &summary.bullets[0];
+        assert!(
+            bullet.contains(&format!(
+                "racc 1.0.0. Run `rm -rf {} && bundle install`",
+                shell_word(&dir)
+            )),
+            "{bullet}"
+        );
+        assert!(!bullet.contains("Re-run"), "{bullet}");
+        assert!(!bullet.contains(".gemspec"), "{bullet}");
+        let (_, detail) = &out.warnings[0];
+        assert!(
+            detail.contains(&format!(
+                "Remove {} and run `bundle install`",
+                dir.display()
+            )),
+            "{detail}"
+        );
+        assert!(!detail.contains("Re-run"), "{detail}");
+
+        // A default gem's entry is under `specifications/default/`: the
+        // copy is installed, and the remedy is the one it was.
+        std::fs::create_dir_all(home.join("specifications/default")).unwrap();
+        std::fs::write(home.join("specifications/default/racc-1.0.0.gemspec"), "").unwrap();
+        let out = report(
+            Direction::Patched,
+            std::slice::from_ref(&gem),
+            &pass,
+            &policy,
+        );
+        let bullet = &out.summary.unwrap().bullets[0];
+        assert!(
+            bullet.contains("Re-run `socket-patch scan` to retry, or run `rm -f "),
+            "{bullet}"
+        );
+    }
+
+    /// #2242: a stale copy in a gem home beside another Ruby's
+    /// (`vendor/bundle/ruby/3.2.0` next to `ruby/3.3.0`), left before any
+    /// Ruby was asked which tree it installs into: the refresh is turned
+    /// off, the patched gem could not be had, or the native rebuild is
+    /// turned off. `bundle install` replaces the copy only when the Ruby
+    /// that runs it owns that tree, so the remedy removes the gem dir too,
+    /// which works with either Ruby. The re-run it names is unchanged.
+    #[tokio::test]
+    async fn a_copy_beside_another_rubys_tree_is_removed_with_its_gem_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("vendor/bundle/ruby/3.2.0");
+        let gem = installed("json", &home, true);
+        let (dir, _) = gem.installed.clone().unwrap();
+        let spec = home.join("specifications/json-1.0.0.gemspec");
+        let rm_rf = format!(
+            "run `rm -rf {} {} && bundle install`",
+            dir.display(),
+            spec.display()
+        );
+        let rm_f = format!("run `rm -f {} ", spec.display());
+        let off = policy(tmp.path(), false, false, false);
+        let on = policy(tmp.path(), true, false, false);
+        let disabled = pass(std::slice::from_ref(&gem), &off).await;
+        let offline = pass(std::slice::from_ref(&gem), &on).await;
+        let no_rebuild = failed_for(
+            &gem,
+            "it builds a native extension, and --no-gem-native-rebuild is set",
+        );
+        let cases = [
+            (
+                &disabled,
+                &off,
+                "Re-run without `--no-gem-install-refresh`, or ",
+            ),
+            (&offline, &on, "Re-run `socket-patch scan` to retry, or "),
+            (&no_rebuild, &on, "Re-run `socket-patch scan` to retry, or "),
+        ];
+        let bullet_of = |pass: &Attempt, policy: &Policy, direction: Direction| {
+            let out = report(direction, std::slice::from_ref(&gem), pass, policy);
+            let detail = out.warnings[0].1.clone();
+            (out.summary.unwrap().bullets[0].clone(), detail)
+        };
+
+        // The only Ruby tree of its bundle path: the remedy it was.
+        for (pass, policy, retry) in cases {
+            let (bullet, _) = bullet_of(pass, policy, Direction::Patched);
+            assert!(bullet.contains(&format!("{retry}{rm_f}")), "{bullet}");
+            assert!(!bullet.contains("rm -rf"), "{bullet}");
+        }
+
+        // Nor does a directory beside it that is no Ruby's gem home: an
+        // empty ABI dir, a gem home under a name that is no ABI's.
+        std::fs::create_dir_all(home.with_file_name("3.1.0")).unwrap();
+        for part in ["gems", "specifications"] {
+            std::fs::create_dir_all(home.with_file_name("shared").join(part)).unwrap();
+        }
+        let (bullet, _) = bullet_of(&disabled, &off, Direction::Patched);
+        assert!(bullet.contains(&rm_f), "{bullet}");
+
+        // The tree of another Ruby beside it.
+        let other = home.with_file_name("3.3.0");
+        std::fs::create_dir_all(other.join("gems")).unwrap();
+        std::fs::create_dir_all(other.join("specifications")).unwrap();
+        for (pass, policy, retry) in cases {
+            let (bullet, detail) = bullet_of(pass, policy, Direction::Patched);
+            assert!(bullet.contains(&format!("{retry}{rm_rf}")), "{bullet}");
+            assert!(bullet.contains(BESIDE_ANOTHER_RUBY), "{bullet}");
+            let removed = format!(
+                "{retry}remove {}, {} and run `bundle install`. {BESIDE_ANOTHER_RUBY}",
+                dir.display(),
+                spec.display()
+            );
+            assert!(detail.contains(&removed), "{detail}");
+
+            // An unwind names no re-run, and the same paths.
+            let (bullet, _) = bullet_of(pass, policy, Direction::Upstream);
+            assert!(bullet.contains(&format!("R{}", &rm_rf[1..])), "{bullet}");
+            assert!(!bullet.contains("Re-run"), "{bullet}");
+        }
+
+        // A default gem keeps its gem dir: its entry under
+        // `specifications/default/` stays, so nothing would reinstall it.
+        std::fs::create_dir_all(home.join("specifications/default")).unwrap();
+        let default_spec = home.join("specifications/default/json-1.0.0.gemspec");
+        std::fs::write(&default_spec, "").unwrap();
+        let (bullet, _) = bullet_of(&disabled, &off, Direction::Patched);
+        assert!(bullet.contains(&rm_f), "{bullet}");
+        std::fs::remove_file(&default_spec).unwrap();
+
+        // A copy patched in place keeps its gem dir: only the archive
+        // beside it is stale.
+        let mut in_place = gem.clone();
+        in_place.in_place = true;
+        let detail = stale_detail(Direction::Patched, &in_place, Some(&Why::Disabled));
+        assert!(
+            !detail.contains(&format!("remove {}", dir.display())),
+            "{detail}"
         );
     }
 

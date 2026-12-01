@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::args::GlobalArgs;
 use crate::commands::lock_cli::{acquire_with_status, lock_failure};
 use crate::commands::vendor::{run_vendor_gc, VendorGcSummary};
+use crate::commands::vendored_backend::KeepCause;
 use crate::json_envelope::{Envelope, GcReport, PatchAction, PatchEvent};
 use crate::ui::{plural, sweep_failure};
 
@@ -33,14 +34,17 @@ pub(super) struct GcSummary {
     /// their patch is gone from the manifest or their dependency left the
     /// lockfile graph. Sorted.
     vendored_reverted: Vec<String>,
-    /// Vendored entries the wet pass drift-kept: a revert was due, but the
-    /// lock entries drifted since vendoring, so everything was retained.
-    /// Sorted. Always empty in preview mode (drift is only detected by a
-    /// wet wiring replay), where such entries show in `vendored_reverted`.
-    vendored_kept: Vec<String>,
-    /// Vendored entries whose wet revert failed: the ledger entry and the
-    /// artifacts were kept. Sorted. Always empty in preview mode.
-    vendored_failed: Vec<String>,
+    /// Vendored entries the wet pass kept, each with why: a revert was
+    /// due, but the lock entries drifted since vendoring (everything was
+    /// retained), or the recorded wiring was restored while another project
+    /// file still installs from the artifact (the artifact and the entries
+    /// were retained). Sorted. Always empty in preview mode (which runs no
+    /// revert), where such entries show in `vendored_reverted`.
+    vendored_kept: Vec<(String, KeepCause)>,
+    /// Vendored entries whose wet revert failed, each with the backend's
+    /// reason: the ledger entry and the artifacts were kept. Sorted.
+    /// Always empty in preview mode.
+    vendored_failed: Vec<(String, String)>,
     /// Orphan `.socket/vendor/<eco>/<uuid>` dirs swept (or sweepable).
     vendor_orphan_dirs: usize,
     /// Set when a wet pass could not take the apply lock and so skipped
@@ -53,9 +57,18 @@ pub(super) struct GcSummary {
     /// written (`manifest_write_failed`: nothing was pruned or swept), and
     /// orphan sweeps that could not finish (`cleanup_failed`: the removed
     /// counts above are what it did reclaim). Also the vendored reverts'
-    /// reinstall advisories, and `manifest_invalid` / `manifest_unreadable`
-    /// when the manifest half could not load the manifest.
+    /// reinstall advisories, the `vendor_revert_residual_reference` of an
+    /// entry kept for one, `manifest_invalid` / `manifest_unreadable` when
+    /// the manifest half could not load the manifest,
+    /// `vendor_state_unreadable` when the vendored half could not load the
+    /// ledger, and `vendor_orphan_still_wired` per orphan vendor dir kept
+    /// because a project file still installs from it.
     warnings: Vec<(&'static str, String)>,
+    /// The entries of hosted mode's pnpm registry route that no lockfile
+    /// uses any more, taken out (or, in preview mode, to take out) of
+    /// pnpm-workspace.yaml and the pnpm locks. `None` when the project
+    /// holds nothing of a route, so that half did not run.
+    registry: Option<Vec<socket_patch_core::hosted::guidance::RegistryEntry>>,
 }
 
 impl GcSummary {
@@ -98,6 +111,25 @@ impl GcSummary {
         }
     }
 
+    /// Run the registry-route half (see `commands::registry_gc`) when the
+    /// project holds something of a route: from the lockfiles alone, so it
+    /// is safe whatever the crawl found. A wet pass runs under the pass's
+    /// apply lock. `route` is the pass's one answer to whether the project
+    /// holds any.
+    async fn sweep_registry(
+        &mut self,
+        common: &GlobalArgs,
+        preview: bool,
+        route: &mut crate::commands::registry_gc::RouteProbe,
+    ) {
+        if !route.present(common).await {
+            return;
+        }
+        let swept = crate::commands::registry_gc::sweep(common, preview).await;
+        self.warnings.extend(swept.warnings);
+        self.registry = Some(swept.entries);
+    }
+
     /// Fold a vendored-state GC pass into this summary: purl lists sorted,
     /// its failed post-revert rewrites join `warnings`.
     fn absorb_vendor_gc(&mut self, v: VendorGcSummary) {
@@ -108,9 +140,10 @@ impl GcSummary {
             .collect();
         self.vendored_reverted.sort();
         self.vendored_kept = v.kept;
-        self.vendored_kept.sort();
+        self.vendored_kept.sort_by(|a, b| a.0.cmp(&b.0));
         self.vendored_failed = v.failed;
         self.vendored_failed.sort();
+        self.warnings.extend(v.unreconciled);
         self.warnings.extend(v.write_failures);
         self.warnings.extend(v.advisories);
         self.vendor_orphan_dirs = v.orphan_dirs;
@@ -122,12 +155,15 @@ impl GcSummary {
     /// (`verified` on a preview) with `details.manifest: true`, each
     /// reverted vendored entry a `removed` (`verified`) event with
     /// `errorCode: "vendor_reverted"` and `details.mode: "vendored"`, each
-    /// drift-kept entry a `skipped` / `vendor_revert_kept` event, and each
-    /// entry whose revert failed a `skipped` / `vendor_revert_failed` event
-    /// (a GC revert failure never fails the run, so it is not a `failed`
+    /// kept entry a `skipped` / `vendor_revert_kept` event whose reason is
+    /// the keep's cause, and each entry whose revert failed a `skipped` /
+    /// `vendor_revert_failed` event whose reason carries the backend's (a
+    /// GC revert failure never fails the run, so it is not a `failed`
     /// event). The orphan `.socket/vendor/<eco>/<uuid>` dirs swept are
-    /// counted in the top-level `removedVendorOrphanDirs`, and the pass's
-    /// warnings join the top-level `warnings`. A pass that could not run
+    /// counted in the top-level `removedVendorOrphanDirs`, each entry of a
+    /// pnpm registry route the pass took out is an artifact-level `removed`
+    /// (`verified`) event counted in `gc.removedRegistryEntries`, and the
+    /// pass's warnings join the top-level `warnings`. A pass that could not run
     /// (lock held, lock I/O) records only a `gc_skipped` warning and no
     /// `gc`.
     pub(super) fn record_into(&self, env: &mut Envelope, preview: bool) {
@@ -158,33 +194,42 @@ impl GcSummary {
                     .with_details(vendored()),
             );
         }
-        for purl in &self.vendored_kept {
+        for (purl, cause) in &self.vendored_kept {
+            let detail = match cause {
+                KeepCause::Drift => "lock entries were re-resolved since vendoring, so the \
+                                     artifact and the manifest/ledger entries were retained"
+                    .to_string(),
+                KeepCause::Reference => format!(
+                    "{}; the artifact and the manifest/ledger entries were retained — {}",
+                    cause.reason(),
+                    cause.remedy(PRUNE_AGAIN)
+                ),
+            };
             env.record(
                 PatchEvent::new(PatchAction::Skipped, purl.as_str())
-                    .with_reason(
-                        "vendor_revert_kept",
-                        "lock entries were re-resolved since vendoring, so the artifact \
-                         and the manifest/ledger entries were retained",
-                    )
+                    .with_reason("vendor_revert_kept", detail)
                     .with_details(vendored()),
             );
         }
-        for purl in &self.vendored_failed {
+        for (purl, why) in &self.vendored_failed {
             env.record(
                 PatchEvent::new(PatchAction::Skipped, purl.as_str())
                     .with_reason(
                         "vendor_revert_failed",
-                        "the prune GC could not revert this vendored entry; its ledger \
-                         entry and artifacts were kept",
+                        format!(
+                            "the prune GC could not revert this vendored entry ({why}); its \
+                             ledger entry and artifacts were kept"
+                        ),
                     )
                     .with_details(vendored()),
             );
         }
-        env.set_gc(GcReport::from_passes(
-            Some(&self.blobs),
-            Some(&self.diffs),
-            Some(&self.packages),
-        ));
+        let registry = self.registry.as_deref().unwrap_or_default();
+        crate::commands::registry_gc::record(env, registry, preview);
+        env.set_gc(GcReport {
+            removed_registry_entries: registry.len(),
+            ..GcReport::from_passes(Some(&self.blobs), Some(&self.diffs), Some(&self.packages))
+        });
         env.set_extra(
             "removedVendorOrphanDirs",
             serde_json::json!(self.vendor_orphan_dirs),
@@ -194,6 +239,10 @@ impl GcSummary {
         }
     }
 }
+
+/// What finishes a revert the pass kept for a residual reference, once the
+/// file named by its warning is fixed ([`KeepCause::remedy`]).
+const PRUNE_AGAIN: &str = "re-run `scan --prune`";
 
 /// Warning code: a requested GC pass could not run (another run holds the
 /// apply lock, or the lock file could not be opened); nothing was swept.
@@ -247,22 +296,24 @@ pub(super) async fn run_apply_gc(
     vendored: &HashSet<PurlKey>,
 ) -> GcSummary {
     // Existence gate BEFORE the lock: `acquire` creates `.socket/`, and a
-    // pristine checkout with neither a manifest nor a ledger must not gain
-    // one. A manifest that cannot be stated is not absent: the pass goes
+    // pristine checkout with neither a manifest nor vendored state must not
+    // gain one. A manifest that cannot be stated is not absent: the pass goes
     // on and reports it, as the locked read's load error or, when
     // `.socket/` itself is unusable, as the lock failure.
     let has_manifest = manifest_exists(manifest_path).await.unwrap_or(true);
-    if !has_manifest && !has_ledger(common).await {
+    let mut route = crate::commands::registry_gc::RouteProbe::default();
+    if !has_manifest && !has_vendored_state(common).await && !route.present(common).await {
         return GcSummary::default();
     }
 
-    // One acquire for both halves: flock is per open file description, so
+    // One acquire for every half: flock is per open file description, so
     // a nested acquire in the vendored half would read as a live holder.
     let guard = match lock(common, socket_dir) {
         Ok(g) => g,
         Err(skipped) => return *skipped,
     };
     let mut gc = apply_gc_locked(common, manifest_path, socket_dir, scanned_purls, vendored).await;
+    gc.sweep_registry(common, false, &mut route).await;
     gc.note_commit_recovery(common, &guard);
     gc
 }
@@ -286,7 +337,8 @@ async fn apply_gc_locked(
     };
     let mut prunable = detect_prunable(&manifest, scanned_purls, vendored);
     keep_project_entries(common, &mut prunable).await;
-    let kept = keep_patched_cargo_copies(common, &manifest, socket_dir, &mut prunable).await;
+    let mut kept = keep_patched_cargo_copies(common, &manifest, socket_dir, &mut prunable).await;
+    kept.extend(keep_patched_pypi_copies(common, &manifest, socket_dir, &mut prunable).await);
     for purl in &prunable {
         manifest.patches.remove(purl);
     }
@@ -331,8 +383,12 @@ async fn keep_project_entries(common: &GlobalArgs, prunable: &mut Vec<String>) {
         global_prefix: None,
         ..common.clone()
     };
+    // Every package installed where the project installs, not only the
+    // ones a Python project with no environment of its own declares: a
+    // record for an undeclared one (`get <name>`) is the project's too.
     let (installed, _, _) =
-        crate::ecosystem_dispatch::crawl_ecosystems(&project.crawler_options(), None).await;
+        crate::ecosystem_dispatch::crawl_ecosystems_for_name(&project.crawler_options(), None)
+            .await;
     let ctx = crate::commands::context::ProjectContext::new(&project);
     let locked = &ctx.locks().await.entries;
     let accounted: HashSet<PurlKey> = installed
@@ -343,12 +399,17 @@ async fn keep_project_entries(common: &GlobalArgs, prunable: &mut Vec<String>) {
     prunable.retain(|purl| !accounted.contains(&PurlKey::new(purl)));
 }
 
-/// Whether the vendored-state ledger exists. Checked before the lock,
-/// whose acquire would create `.socket/`.
-async fn has_ledger(common: &GlobalArgs) -> bool {
-    tokio::fs::metadata(common.cwd.join(VENDOR_STATE_REL))
-        .await
-        .is_ok_and(|m| m.is_file())
+/// Whether the manifest's project may hold vendored state: the ledger's
+/// directory, `.socket/vendor/`, which holds the artifacts too (a lost
+/// ledger leaves them, and the pass reports the ones still installed
+/// from). Checked before the lock, whose acquire would create `.socket/`.
+/// Only a directory known to be missing is "nothing vendored": one that
+/// cannot be stat'd goes on to the read that reports it, like the manifest
+/// above.
+async fn has_vendored_state(common: &GlobalArgs) -> bool {
+    let ledger = common.project_root().join(VENDOR_STATE_REL);
+    let dir = ledger.parent().expect("the ledger has a directory");
+    !matches!(tokio::fs::try_exists(dir).await, Ok(false))
 }
 
 /// Take the apply lock for a wet pass. Both halves are read-modify-writes
@@ -391,18 +452,93 @@ async fn keep_patched_cargo_copies(
     prunable.retain(|p| !kept.contains(p));
     kept.into_iter()
         .map(|purl| {
+            let word = crate::ui::shell_word(&purl);
             (
                 "cargo_cache_patch_kept",
                 format!(
                     "kept {purl}: the project no longer resolves it, but its copy in the \
                      shared Cargo registry cache is still patched (or could not be \
-                     read to tell); run `socket-patch rollback {purl}` (with `--global` \
+                     read to tell); run `socket-patch rollback {word}` (with `--global` \
                      when a `cargo vendor` dir hides the registry cache) to restore \
                      that copy and drop the entry"
                 ),
             )
         })
         .collect()
+}
+
+/// Drop from `prunable` every PyPI entry whose agent-mode patch is still
+/// on disk in a copy the crawl does not report: a project with no
+/// environment of its own is crawled for the packages it declares, in the
+/// one interpreter it installs into, but a package it stopped declaring,
+/// or one an earlier release patched in another interpreter or a tool's
+/// environment, keeps its patched copy. The manifest record holds the only
+/// before-blobs that can restore that copy, so it is kept, with one
+/// `pypi_installed_patch_kept` warning per entry naming the `rollback` that
+/// restores the copy and then drops the record.
+async fn keep_patched_pypi_copies(
+    common: &GlobalArgs,
+    manifest: &PatchManifest,
+    socket_dir: &Path,
+    prunable: &mut Vec<String>,
+) -> Vec<(&'static str, String)> {
+    let kept = crate::ecosystem_dispatch::pypi_copies_still_patched(
+        manifest,
+        prunable.iter(),
+        &common.crawler_options(),
+        &socket_dir.join("blobs"),
+    )
+    .await;
+    prunable.retain(|p| !kept.contains(p));
+    kept.into_iter()
+        .map(|purl| {
+            let word = crate::ui::shell_word(&purl);
+            (
+                "pypi_installed_patch_kept",
+                format!(
+                    "kept {purl}: the scan no longer reports it as one of the project's \
+                     packages, but an installed copy is still patched (or could not be \
+                     read to tell); run `socket-patch rollback {word}` (with `--global` \
+                     when the copy is in another interpreter or a tool's environment) \
+                     to restore that copy and drop the entry"
+                ),
+            )
+        })
+        .collect()
+}
+
+/// The `pypi_installed_patch_kept` warnings of a `--prune` whose crawl
+/// found nothing. The manifest half of the GC is skipped there, so no
+/// record is dropped, but a recorded PyPI patch can still be on disk in a
+/// copy the scan no longer reaches (another interpreter, a tool's
+/// environment), and this warning is what names the `rollback` that
+/// restores it. Read-only: no lock, nothing written.
+pub(super) async fn kept_pypi_patch_warnings(
+    common: &GlobalArgs,
+    manifest_path: &Path,
+    socket_dir: &Path,
+) -> Vec<(&'static str, String)> {
+    let Ok(Some(manifest)) = read_manifest(manifest_path).await else {
+        return Vec::new();
+    };
+    let mut recorded: Vec<String> = manifest.patches.keys().cloned().collect();
+    recorded.sort();
+    keep_patched_pypi_copies(common, &manifest, socket_dir, &mut recorded).await
+}
+
+/// What the vendored half of the GC could not reconcile
+/// ([`VendorGcSummary::unreconciled`]: a ledger it cannot read, a vendor
+/// dir no ledger entry owns that a project file still installs from), for
+/// a `--prune` whose crawl found nothing. That half runs there only for
+/// ledger entries the lock no longer wires, and a lost or unreadable
+/// ledger names none. Read-only: no lock, nothing written.
+pub(super) async fn unreconciled_vendor_warnings(
+    common: &GlobalArgs,
+    manifest_path: &Path,
+) -> Vec<(&'static str, String)> {
+    run_vendor_gc(common, manifest_path, /*dry_run=*/ true)
+        .await
+        .unreconciled
 }
 
 /// The vendored-state half of the GC alone, for a `--prune` whose crawl
@@ -416,10 +552,13 @@ pub(super) async fn run_vendor_only_gc(
     manifest_path: &Path,
     socket_dir: &Path,
 ) -> GcSummary {
+    let mut route = crate::commands::registry_gc::RouteProbe::default();
     if common.dry_run {
-        return GcSummary::vendor_only(run_vendor_gc(common, manifest_path, true).await);
+        let mut gc = GcSummary::vendor_only(run_vendor_gc(common, manifest_path, true).await);
+        gc.sweep_registry(common, true, &mut route).await;
+        return gc;
     }
-    if !has_ledger(common).await {
+    if !has_vendored_state(common).await && !route.present(common).await {
         return GcSummary::default();
     }
     let guard = match lock(common, socket_dir) {
@@ -427,13 +566,70 @@ pub(super) async fn run_vendor_only_gc(
         Err(skipped) => return *skipped,
     };
     let mut gc = GcSummary::vendor_only(run_vendor_gc(common, manifest_path, false).await);
+    gc.sweep_registry(common, false, &mut route).await;
     gc.note_commit_recovery(common, &guard);
     gc
+}
+
+/// The registry-route half of the GC alone (see `commands::registry_gc`),
+/// for a hosted scan whose crawl found nothing: the hosted rewrite, which
+/// takes the unused entries out on every other run, does not run there.
+/// `None` when the project holds nothing of a route. A wet pass takes the
+/// apply lock like [`run_apply_gc`]; `--dry-run` previews.
+pub(super) async fn run_registry_only_gc(
+    common: &GlobalArgs,
+    socket_dir: &Path,
+    hosted: bool,
+) -> Option<GcSummary> {
+    let mut route = crate::commands::registry_gc::RouteProbe::default();
+    if !route.present(common).await {
+        return None;
+    }
+    let mut gc = GcSummary::default();
+    // A hosted scan writes nothing for a root pnpm lock that a Bazel hub
+    // would fail on a pin in, whatever it was granted: it takes nothing
+    // of a route out there either, and says what it says with a patch.
+    if hosted {
+        let root = common.project_root();
+        let view = socket_patch_core::vendor::lock_inventory::ProjectView::Disk(&root);
+        let hidden = socket_patch_core::hosted::engine::pnpm_root_lock_left_to_bazel(&view);
+        if let Some(hidden) = hidden.await {
+            gc.warnings
+                .push((socket_patch_core::bazel::pnpm::HIDDEN, hidden.detail));
+            return Some(gc);
+        }
+    }
+    if common.dry_run {
+        gc.sweep_registry(common, true, &mut route).await;
+        return Some(gc);
+    }
+    let guard = match lock(common, socket_dir) {
+        Ok(g) => g,
+        Err(skipped) => return Some(*skipped),
+    };
+    gc.sweep_registry(common, false, &mut route).await;
+    gc.note_commit_recovery(common, &guard);
+    Some(gc)
 }
 
 /// Dry-run preview of the apply-mode GC pass. Same summary as
 /// [`run_apply_gc`] (what the pass would remove), with no mutation.
 async fn preview_apply_gc(
+    common: &GlobalArgs,
+    manifest_path: &Path,
+    socket_dir: &Path,
+    scanned_purls: &HashSet<String>,
+    vendored: &HashSet<PurlKey>,
+) -> GcSummary {
+    let mut gc =
+        preview_artifact_gc(common, manifest_path, socket_dir, scanned_purls, vendored).await;
+    let mut route = crate::commands::registry_gc::RouteProbe::default();
+    gc.sweep_registry(common, true, &mut route).await;
+    gc
+}
+
+/// The manifest, artifact and vendored halves of [`preview_apply_gc`].
+async fn preview_artifact_gc(
     common: &GlobalArgs,
     manifest_path: &Path,
     socket_dir: &Path,
@@ -470,6 +666,7 @@ async fn preview_apply_gc(
     let mut prunable = detect_prunable(&manifest, scanned_purls, vendored);
     keep_project_entries(common, &mut prunable).await;
     let _ = keep_patched_cargo_copies(common, &manifest, socket_dir, &mut prunable).await;
+    let _ = keep_patched_pypi_copies(common, &manifest, socket_dir, &mut prunable).await;
     // The sweep derives the referenced set from this in-memory manifest.
     for purl in &prunable {
         manifest.patches.remove(purl);
@@ -546,22 +743,41 @@ pub(super) fn format_gc_vendored_lines(gc: &GcSummary) -> Vec<String> {
     // `--dry-run` preview (which cannot see drift and lists the entry as
     // revertable), so they always earn the same remediation hint every
     // other drift-keep caller prints.
-    if !gc.vendored_kept.is_empty() {
+    let kept = |cause: KeepCause| gc.vendored_kept.iter().filter(|(_, c)| *c == cause).count();
+    let drifted = kept(KeepCause::Drift);
+    if drifted > 0 {
         lines.push(format!(
             "GC: kept {}: lock entries were re-resolved since vendoring, so their \
              artifacts and manifest/ledger entries were retained; undo the drift and \
              re-run `vendor --revert` to finish.",
             plural(
-                gc.vendored_kept.len(),
+                drifted,
                 "drifted vendored entry",
                 "drifted vendored entries"
             ),
         ));
     }
-    // A failed revert leaves the entry and its artifacts in place; the
-    // backend's own error was printed as it happened, so name what was
-    // not reclaimed.
+    // Not a drift: the recorded wiring was restored, and the warning above
+    // names the file that still installs from the artifact.
+    let referenced = kept(KeepCause::Reference);
+    if referenced > 0 {
+        lines.push(format!(
+            "GC: kept {}: {}; {}.",
+            plural(referenced, "vendored entry", "vendored entries"),
+            KeepCause::Reference.reason(),
+            KeepCause::Reference.remedy(PRUNE_AGAIN),
+        ));
+    }
+    // A failed revert leaves the entry and its artifacts in place: name
+    // what was not reclaimed, and why (nothing else prints the backend's
+    // error).
     if !gc.vendored_failed.is_empty() {
+        let failed: Vec<String> = gc
+            .vendored_failed
+            .iter()
+            // The reason can quote the committed ledger.
+            .map(|(purl, why)| format!("{purl} ({})", crate::ui::printable(why)))
+            .collect();
         lines.push(format!(
             "GC: failed to revert {}: {}.",
             plural(
@@ -569,7 +785,7 @@ pub(super) fn format_gc_vendored_lines(gc: &GcSummary) -> Vec<String> {
                 "vendored entry",
                 "vendored entries"
             ),
-            gc.vendored_failed.join(", "),
+            failed.join(", "),
         ));
     }
     lines
@@ -613,6 +829,55 @@ pub(super) fn print_human_gc(gc: &GcSummary, preview: bool) {
     let prefix = if preview { "[dry-run] " } else { "" };
     for line in format_gc_vendored_lines(gc) {
         println!("{prefix}{line}");
+    }
+    print_gc_registry_lines(gc, preview);
+}
+
+/// The registry-route half's lines: the entries taken out (`preview`:
+/// that would be), one each under a headline.
+pub(super) fn print_gc_registry_lines(gc: &GcSummary, preview: bool) {
+    let entries = gc.registry.as_deref().unwrap_or_default();
+    for line in crate::commands::registry_gc::lines(entries, preview) {
+        println!("{line}");
+    }
+}
+
+impl GcSummary {
+    /// The entries of a pnpm registry route the pass took out (or would).
+    pub(super) fn registry_entries(&self) -> &[socket_patch_core::hosted::guidance::RegistryEntry] {
+        self.registry.as_deref().unwrap_or_default()
+    }
+
+    /// The files the registry-route half rewrote or deleted (or would),
+    /// sorted.
+    pub(super) fn registry_files(&self) -> Vec<String> {
+        let files: std::collections::BTreeSet<&str> = self
+            .registry_entries()
+            .iter()
+            .map(|entry| entry.file.as_str())
+            .collect();
+        files.into_iter().map(str::to_string).collect()
+    }
+
+    /// Whether the registry-route half ran (the project held a route).
+    pub(super) fn swept_registry(&self) -> bool {
+        self.registry.is_some()
+    }
+
+    /// The registry-route half's warnings and what kept the pass from
+    /// running, as run warnings: for a caller that records the entries
+    /// itself (a hosted scan, which reports no `.socket/` sweep).
+    pub(super) fn run_warnings(&self) -> Vec<crate::json_envelope::RunWarning> {
+        let skipped = self.skipped.iter().map(|(code, message)| {
+            crate::json_envelope::RunWarning::new(GC_SKIPPED, format!("{message} ({code})"))
+        });
+        skipped
+            .chain(
+                self.warnings
+                    .iter()
+                    .map(|(code, detail)| crate::json_envelope::RunWarning::new(*code, detail)),
+            )
+            .collect()
     }
 }
 
@@ -1416,7 +1681,7 @@ mod tests {
         );
         assert_eq!(
             gc.vendored_kept,
-            vec![PURL.to_string()],
+            vec![(PURL.to_string(), KeepCause::Drift)],
             "the keep must be counted — the only signal that the entry the \
              preview listed as revertable was deliberately not reclaimed"
         );
@@ -1456,6 +1721,404 @@ mod tests {
         assert!(uuid_dir.exists(), "kept artifacts must survive the sweep");
     }
 
+    /// A requirements project whose `six` patch left the manifest: the
+    /// vendored wheel line is still in `requirements.txt`, and
+    /// `requirements-prod.txt` (an export the revert does not own) installs
+    /// from the same wheel. Returns the manifest path and `.socket/`.
+    async fn seed_dropped_pypi_entry_with_an_export(
+        root: &Path,
+        purl: &str,
+        uuid: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        use socket_patch_core::vendor::state::{VendorArtifact, WiringAction, WiringRecord};
+        use socket_patch_core::vendor::{VendorEntry, VendorState};
+
+        let (manifest_path, socket_dir, _) =
+            seed_manifest_with_blob(root, "pkg:npm/still-here@1.0.0", &"e".repeat(64));
+        let wheel = format!(".socket/vendor/pypi/{uuid}/six-1.16.0-py2.py3-none-any.whl");
+        let line = format!("./{wheel}");
+        std::fs::write(root.join("requirements.txt"), format!("{line}\n")).unwrap();
+        std::fs::write(root.join("requirements-prod.txt"), format!("{line}\n")).unwrap();
+        std::fs::create_dir_all(root.join(&wheel).parent().unwrap()).unwrap();
+        std::fs::write(root.join(&wheel), b"wheel").unwrap();
+        let mut state = VendorState::default();
+        state.entries.insert(
+            purl.to_string(),
+            VendorEntry {
+                flavor: Some("requirements".into()),
+                ..VendorEntry::new(
+                    "pypi".into(),
+                    purl.into(),
+                    uuid.into(),
+                    VendorArtifact {
+                        yarn_berry10c0: None,
+                        path: wheel,
+                        sha256: String::new(),
+                        size: None,
+                        platform_locked: None,
+                        file_inventory: None,
+                    },
+                    vec![WiringRecord {
+                        file: "requirements.txt".into(),
+                        kind: "requirements_line".into(),
+                        action: WiringAction::Rewritten,
+                        key: Some("requirements.txt:1".into()),
+                        original: Some(serde_json::json!(["six==1.16.0"])),
+                        new: Some(serde_json::json!(line)),
+                    }],
+                )
+            },
+        );
+        socket_patch_core::vendor::save_state(root, &state)
+            .await
+            .unwrap();
+        (manifest_path, socket_dir)
+    }
+
+    /// A revert that restored its recorded wiring but kept the wheel
+    /// because another project file still installs from it is a keep, not
+    /// a drift (#1184): the pass names that file and the way out, as
+    /// `remove` and `rollback` do, and never says the lock was re-resolved.
+    #[tokio::test]
+    async fn apply_gc_names_the_file_that_still_installs_a_kept_wheel() {
+        const PURL: &str = "pkg:pypi/six@1.16.0";
+        const UUID: &str = "11111111-1111-4111-8111-111111111111";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (manifest_path, socket_dir) =
+            seed_dropped_pypi_entry_with_an_export(tmp.path(), PURL, UUID).await;
+        let gc = run_apply_gc(
+            &gc_common(tmp.path()),
+            &manifest_path,
+            &socket_dir,
+            &scanned(&["pkg:npm/still-here@1.0.0"]),
+            &no_vendored(),
+        )
+        .await;
+
+        // The recorded wiring was restored; the wheel and the ledger entry
+        // stay for the export that still installs from it.
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("requirements.txt")).unwrap(),
+            "six==1.16.0\n"
+        );
+        assert!(tmp
+            .path()
+            .join(format!(".socket/vendor/pypi/{UUID}"))
+            .is_dir());
+        assert!(socket_patch_core::vendor::load_state(tmp.path())
+            .await
+            .unwrap()
+            .entries
+            .contains_key(PURL));
+        assert!(gc.vendored_reverted.is_empty(), "{gc:?}");
+        assert_eq!(
+            gc.vendored_kept,
+            vec![(PURL.to_string(), KeepCause::Reference)]
+        );
+
+        let lines = format_gc_vendored_lines(&gc).join("\n");
+        let json = recorded(&gc, false);
+        let said_json = json.to_string();
+        for (what, said) in [("human", &lines), ("--json", &said_json)] {
+            assert!(
+                said.contains("requirements-prod.txt"),
+                "{what}: the file that still installs from the wheel is not named:\n{said}"
+            );
+            assert!(
+                !said.contains("re-resolved") && !said.contains("drift"),
+                "{what}: nothing drifted, the recorded wiring was restored:\n{said}"
+            );
+            assert!(said.contains("point the file"), "{what}:\n{said}");
+        }
+        // The warning that names the file is the one `remove` and
+        // `rollback` raise, once, under the purl it is about.
+        let codes: Vec<&str> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(codes, ["vendor_revert_residual_reference"], "{json:#}");
+        let detail = json["warnings"][0]["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with(&format!("{PURL}: kept .socket/vendor/pypi/{UUID}/: ")),
+            "{detail}"
+        );
+        assert_eq!(json["events"][0]["errorCode"], "vendor_revert_kept");
+    }
+
+    /// A revert the backend refused is reported with the backend's reason,
+    /// in both outputs: nothing else prints it.
+    #[tokio::test]
+    async fn apply_gc_says_why_a_vendored_revert_failed() {
+        const PURL: &str = "pkg:pypi/six@1.16.0";
+        const UUID: &str = "11111111-1111-4111-8111-111111111111";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (manifest_path, socket_dir) =
+            seed_dropped_pypi_entry_with_an_export(tmp.path(), PURL, UUID).await;
+        // A ledger entry of an ecosystem with no revert backend (a
+        // hand-edited state.json).
+        let mut state = socket_patch_core::vendor::load_state(tmp.path())
+            .await
+            .unwrap();
+        state.entries.get_mut(PURL).unwrap().ecosystem = "frobnicate".into();
+        socket_patch_core::vendor::save_state(tmp.path(), &state)
+            .await
+            .unwrap();
+        let gc = run_apply_gc(
+            &gc_common(tmp.path()),
+            &manifest_path,
+            &socket_dir,
+            &scanned(&["pkg:npm/still-here@1.0.0"]),
+            &no_vendored(),
+        )
+        .await;
+
+        // The edit also disowns the entry's `pypi/<uuid>` dir, which the
+        // requirements files still install from: the sweep's warning leads.
+        let lines = format_gc_vendored_lines(&gc);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!(
+                "GC: a project lockfile still points at .socket/vendor/pypi/{UUID}, "
+            )),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            "GC: failed to revert 1 vendored entry: pkg:pypi/six@1.16.0 (this build has no \
+             vendor backend for ecosystem `frobnicate`)."
+        );
+        let json = recorded(&gc, false);
+        assert_eq!(
+            json["events"],
+            serde_json::json!([{
+                "action": "skipped", "purl": PURL, "errorCode": "vendor_revert_failed",
+                "reason": "the prune GC could not revert this vendored entry (this build has \
+                           no vendor backend for ecosystem `frobnicate`); its ledger entry \
+                           and artifacts were kept",
+                "details": {"mode": "vendored"},
+            }]),
+            "{json:#}"
+        );
+        assert!(socket_patch_core::vendor::load_state(tmp.path())
+            .await
+            .unwrap()
+            .entries
+            .contains_key(PURL));
+    }
+
+    /// What a git merge conflict leaves of the committed vendor ledger.
+    const CONFLICTED_LEDGER: &str = "{\n<<<<<<< HEAD\n";
+
+    /// The warning codes a pass records into the `scan` envelope.
+    fn warning_codes(json: &serde_json::Value) -> Vec<&str> {
+        json["warnings"]
+            .as_array()
+            .map(|warnings| {
+                warnings
+                    .iter()
+                    .map(|w| w["code"].as_str().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A vendor ledger that cannot be read is not "nothing vendored": the
+    /// pass and its preview say that the vendored half did not run, under
+    /// the code `rollback` and `list` report it with, instead of a clean
+    /// summary. The manifest half, which never asks the ledger, still runs.
+    #[tokio::test]
+    async fn gc_reports_a_vendor_ledger_it_could_not_read() {
+        for dry_run in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (manifest_path, socket_dir, blob) =
+                seed_manifest_with_blob(tmp.path(), "pkg:npm/gone@1.0.0", &"a".repeat(64));
+            let ledger = tmp.path().join(VENDOR_STATE_REL);
+            std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+            std::fs::write(&ledger, CONFLICTED_LEDGER).unwrap();
+
+            let common = gc_common(tmp.path());
+            let gc = if dry_run {
+                preview_apply_gc(
+                    &common,
+                    &manifest_path,
+                    &socket_dir,
+                    &HashSet::new(),
+                    &no_vendored(),
+                )
+                .await
+            } else {
+                run_apply_gc(
+                    &common,
+                    &manifest_path,
+                    &socket_dir,
+                    &HashSet::new(),
+                    &no_vendored(),
+                )
+                .await
+            };
+
+            let json = recorded(&gc, dry_run);
+            assert_eq!(
+                warning_codes(&json),
+                ["vendor_state_unreadable"],
+                "dry_run={dry_run}: the vendored half did not run, and the pass must say \
+                 why: {json}"
+            );
+            let detail = json["warnings"][0]["detail"].as_str().unwrap();
+            assert!(
+                detail.starts_with("cannot read .socket/vendor/state.json: corrupt "),
+                "dry_run={dry_run}: {detail}"
+            );
+            let lines = format_gc_vendored_lines(&gc);
+            assert_eq!(lines, [format!("GC: {detail}.")], "dry_run={dry_run}");
+
+            // The manifest half is the crawl's and the manifest's alone.
+            assert_eq!(gc.pruned, ["pkg:npm/gone@1.0.0"], "dry_run={dry_run}");
+            assert_eq!(blob.exists(), dry_run, "dry_run={dry_run}");
+            assert_eq!(
+                std::fs::read_to_string(&ledger).unwrap(),
+                CONFLICTED_LEDGER,
+                "dry_run={dry_run}: the ledger is left for the user to resolve"
+            );
+        }
+    }
+
+    /// Only a `.socket/vendor/` that is not there is "nothing vendored".
+    /// With no manifest beside it, a ledger that cannot be read (a symlink
+    /// to itself) and a vendor directory that cannot even be stat'd (the
+    /// same) both take the pass past its existence gate to the step that
+    /// reports them: the ledger's load, and the lock's own check of
+    /// `.socket/vendor/`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gc_takes_only_a_missing_vendor_dir_for_nothing_vendored() {
+        for (looped, code) in [
+            (VENDOR_STATE_REL, "vendor_state_unreadable"),
+            (".socket/vendor", GC_SKIPPED),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let socket_dir = tmp.path().join(".socket");
+            let looped_path = tmp.path().join(looped);
+            std::fs::create_dir_all(looped_path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(looped_path.file_name().unwrap(), &looped_path).unwrap();
+            let manifest_path = socket_dir.join("manifest.json");
+            let common = gc_common(tmp.path());
+
+            let full = run_apply_gc(
+                &common,
+                &manifest_path,
+                &socket_dir,
+                &HashSet::new(),
+                &no_vendored(),
+            )
+            .await;
+            let vendor_only = run_vendor_only_gc(&common, &manifest_path, &socket_dir).await;
+            for (pass, gc) in [("full", full), ("vendor-only", vendor_only)] {
+                let json = recorded(&gc, false);
+                assert_eq!(warning_codes(&json), [code], "{looped}, {pass}: {json}");
+            }
+        }
+    }
+
+    /// A vendored directory no ledger entry owns stays while a project file
+    /// still installs from it, and the pass says so, as `vendor --revert`,
+    /// `rollback` and `remove` do: the lockfile and the ledger disagree,
+    /// and a clean summary would hide that. With no ledger entry at all the
+    /// pass sweeps nothing, and reports the same: with a manifest, and
+    /// (the shape of a vendored project that lost its ledger) without one,
+    /// where the wet pass must not stop at its existence gate.
+    #[tokio::test]
+    async fn gc_reports_an_orphan_dir_a_project_file_still_installs_from() {
+        const UUID: &str = "1a2b3c4d-5e6f-4a1b-8c2d-9e0f1a2b3c4d";
+        let unit = format!(".socket/vendor/pypi/{UUID}");
+
+        for (dry_run, with_manifest) in [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (manifest_path, socket_dir, _) =
+                seed_manifest_with_blob(tmp.path(), "pkg:npm/still-here@1.0.0", &"e".repeat(64));
+            if !with_manifest {
+                std::fs::remove_file(&manifest_path).unwrap();
+            }
+            let wheel = tmp
+                .path()
+                .join(&unit)
+                .join("six-1.16.0-py2.py3-none-any.whl");
+            std::fs::create_dir_all(wheel.parent().unwrap()).unwrap();
+            std::fs::write(&wheel, b"wheel").unwrap();
+            std::fs::write(
+                tmp.path().join("requirements.txt"),
+                format!("./{unit}/six-1.16.0-py2.py3-none-any.whl\n"),
+            )
+            .unwrap();
+            // An unreferenced orphan beside it: with no ledger the pass has
+            // nothing to judge ownership by, and deletes neither.
+            let loose = tmp
+                .path()
+                .join(".socket/vendor/npm/2b3c4d5e-6f7a-4b2c-9d3e-0f1a2b3c4d5e");
+            std::fs::create_dir_all(&loose).unwrap();
+            std::fs::write(loose.join("left-pad-1.3.0.tgz"), b"tgz").unwrap();
+
+            let mut common = gc_common(tmp.path());
+            common.dry_run = dry_run;
+            let scanned = scanned(&["pkg:npm/still-here@1.0.0"]);
+            let gc = if dry_run {
+                preview_apply_gc(
+                    &common,
+                    &manifest_path,
+                    &socket_dir,
+                    &scanned,
+                    &no_vendored(),
+                )
+                .await
+            } else {
+                run_apply_gc(
+                    &common,
+                    &manifest_path,
+                    &socket_dir,
+                    &scanned,
+                    &no_vendored(),
+                )
+                .await
+            };
+
+            let case = format!("dry_run={dry_run}, with_manifest={with_manifest}");
+            let json = recorded(&gc, dry_run);
+            assert_eq!(
+                warning_codes(&json),
+                ["vendor_orphan_still_wired"],
+                "{case}: {json}"
+            );
+            let detail = json["warnings"][0]["detail"].as_str().unwrap();
+            assert!(detail.contains(&unit), "{case}: {detail}");
+            assert!(
+                !detail.contains("revert"),
+                "{case}: a prune is not a revert, and `vendor --revert` would un-vendor \
+                 the whole project: {detail}"
+            );
+            // The other way out is complete: this pass deletes no dir
+            // without a ledger entry, so the detail does not leave one.
+            assert!(
+                detail.ends_with(
+                    "or point the lockfile back at the registry release and delete the \
+                     directory)"
+                ),
+                "{case}: {detail}"
+            );
+            assert_eq!(
+                format_gc_vendored_lines(&gc),
+                [format!("GC: {detail}.")],
+                "{case}"
+            );
+            assert_eq!(json["removedVendorOrphanDirs"], 0, "{case}");
+            assert!(wheel.is_file() && loose.is_dir(), "{case}");
+        }
+    }
+
     /// A pass recorded into a fresh `scan` envelope, serialized.
     fn recorded(gc: &GcSummary, preview: bool) -> serde_json::Value {
         let mut env = Envelope::new(crate::json_envelope::Command::Scan);
@@ -1474,8 +2137,14 @@ mod tests {
         const LOCK_MARKER: &str = "another socket-patch process is operating in this directory";
         let mut gc = GcSummary::default();
         gc.absorb_vendor_gc(VendorGcSummary {
-            kept: vec!["pkg:npm/b@1.0.0".into(), "pkg:npm/a@1.0.0".into()],
-            failed: vec!["pkg:npm/d@1.0.0".into(), "pkg:npm/c@1.0.0".into()],
+            kept: vec![
+                ("pkg:npm/b@1.0.0".into(), KeepCause::Reference),
+                ("pkg:npm/a@1.0.0".into(), KeepCause::Drift),
+            ],
+            failed: vec![
+                ("pkg:npm/d@1.0.0".into(), "cannot read d.lock".into()),
+                ("pkg:npm/c@1.0.0".into(), "cannot read c.lock".into()),
+            ],
             dropped_reverted: vec!["pkg:npm/e@1.0.0".into()],
             orphan_dirs: 2,
             write_failures: vec![(
@@ -1488,7 +2157,10 @@ mod tests {
         gc.pruned = vec!["pkg:npm/gone@1.0.0".into()];
         assert_eq!(
             gc.vendored_kept,
-            vec!["pkg:npm/a@1.0.0".to_string(), "pkg:npm/b@1.0.0".to_string()],
+            vec![
+                ("pkg:npm/a@1.0.0".to_string(), KeepCause::Drift),
+                ("pkg:npm/b@1.0.0".to_string(), KeepCause::Reference),
+            ],
             "absorb must sort, like every other purl list"
         );
         let json = recorded(&gc, false);
@@ -1522,6 +2194,25 @@ mod tests {
             serde_json::json!({"manifest": true})
         );
         assert_eq!(json["events"][1]["details"]["mode"], "vendored");
+        // Each keep says its own cause, and each failure the backend's.
+        assert_eq!(
+            json["events"][2]["reason"],
+            "lock entries were re-resolved since vendoring, so the artifact and the \
+             manifest/ledger entries were retained"
+        );
+        assert_eq!(
+            json["events"][3]["reason"],
+            "a project file still installs from the vendored artifact (see \
+             vendor_revert_residual_reference); the recorded wiring was restored; the \
+             artifact and the manifest/ledger entries were retained — point the file named \
+             by vendor_revert_residual_reference back at the registry release (or re-export \
+             it from the restored lock), then re-run `scan --prune`"
+        );
+        assert_eq!(
+            json["events"][4]["reason"],
+            "the prune GC could not revert this vendored entry (cannot read c.lock); its \
+             ledger entry and artifacts were kept"
+        );
         assert_eq!(json["summary"]["removed"], 2);
         assert_eq!(json["summary"]["skipped"], 4);
         assert_eq!(
@@ -1570,8 +2261,9 @@ mod tests {
 
     /// The human GC vocabulary the contract pins (`GC: skipped:
     /// <message>.`, one `GC: <detail>.` per warning, the reverted/swept
-    /// counts, the drift-keep hint, `GC: failed to revert N vendored
-    /// entry/entries: …`), rendered in order; a clean pass prints nothing.
+    /// counts, the drift-keep hint, the keep for a file that still installs
+    /// from an artifact, `GC: failed to revert N vendored entry/entries: …`
+    /// with each reason), rendered in order; a clean pass prints nothing.
     #[test]
     fn gc_vendored_lines_render_the_contract_vocabulary() {
         assert!(format_gc_vendored_lines(&GcSummary::default()).is_empty());
@@ -1584,7 +2276,10 @@ mod tests {
             ..Default::default()
         };
         gc.absorb_vendor_gc(VendorGcSummary {
-            failed: vec!["pkg:npm/d@1.0.0".into(), "pkg:npm/c@1.0.0".into()],
+            failed: vec![
+                ("pkg:npm/d@1.0.0".into(), "cannot read d.lock".into()),
+                ("pkg:npm/c@1.0.0".into(), "cannot read c.lock".into()),
+            ],
             write_failures: vec![("manifest_write_failed", "could not update manifest".into())],
             ..Default::default()
         });
@@ -1595,13 +2290,14 @@ mod tests {
                  directory."
                     .to_string(),
                 "GC: could not update manifest.".to_string(),
-                "GC: failed to revert 2 vendored entries: pkg:npm/c@1.0.0, pkg:npm/d@1.0.0."
+                "GC: failed to revert 2 vendored entries: pkg:npm/c@1.0.0 (cannot read \
+                 c.lock), pkg:npm/d@1.0.0 (cannot read d.lock)."
                     .to_string(),
             ]
         );
 
         let one = GcSummary::vendor_only(VendorGcSummary {
-            failed: vec!["pkg:npm/c@1.0.0".into()],
+            failed: vec![("pkg:npm/c@1.0.0".into(), "cannot read c.lock".into())],
             unused_reverted: vec!["pkg:npm/e@1.0.0".into()],
             orphan_dirs: 1,
             ..Default::default()
@@ -1610,12 +2306,17 @@ mod tests {
             format_gc_vendored_lines(&one),
             vec![
                 "GC: reverted 1 vendored entry; swept 1 orphan vendor dir.".to_string(),
-                "GC: failed to revert 1 vendored entry: pkg:npm/c@1.0.0.".to_string(),
+                "GC: failed to revert 1 vendored entry: pkg:npm/c@1.0.0 (cannot read c.lock)."
+                    .to_string(),
             ]
         );
 
         let many = GcSummary::vendor_only(VendorGcSummary {
-            kept: vec!["pkg:npm/a@1.0.0".into(), "pkg:npm/b@1.0.0".into()],
+            kept: vec![
+                ("pkg:npm/a@1.0.0".into(), KeepCause::Drift),
+                ("pkg:npm/b@1.0.0".into(), KeepCause::Drift),
+                ("pkg:pypi/c@1.0.0".into(), KeepCause::Reference),
+            ],
             orphan_dirs: 2,
             ..Default::default()
         });
@@ -1627,7 +2328,121 @@ mod tests {
                  vendoring, so their artifacts and manifest/ledger entries were retained; \
                  undo the drift and re-run `vendor --revert` to finish."
                     .to_string(),
+                "GC: kept 1 vendored entry: a project file still installs from the vendored \
+                 artifact (see vendor_revert_residual_reference); the recorded wiring was \
+                 restored; point the file named by vendor_revert_residual_reference back at \
+                 the registry release (or re-export it from the restored lock), then re-run \
+                 `scan --prune`."
+                    .to_string(),
             ]
+        );
+    }
+
+    /// A PyPI entry the crawl does not report is kept while an installed
+    /// copy still carries its patch. A project with no environment of its
+    /// own is crawled only for the packages it declares, so a package it
+    /// stopped declaring drops out of the crawl with its copy still
+    /// patched, and the record's before-blobs are the only way to restore
+    /// that copy. An entry whose copy is back to the original is pruned.
+    #[tokio::test]
+    async fn prune_keeps_a_pypi_entry_whose_installed_copy_is_still_patched() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
+        const ORIGINAL: &[u8] = b"VERSION = 'original'\n";
+        const PATCHED: &[u8] = b"VERSION = 'patched'\n";
+
+        let tmp = tempfile::tempdir().unwrap();
+        let site = tmp.path().join("site-packages");
+        for (name, module) in [("stillpatched", PATCHED), ("restored", ORIGINAL)] {
+            let dist = site.join(format!("{name}-1.0.0.dist-info"));
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(
+                dist.join("METADATA"),
+                format!("Metadata-Version: 2.1\nName: {name}\nVersion: 1.0.0\n"),
+            )
+            .unwrap();
+            std::fs::create_dir_all(site.join(name)).unwrap();
+            std::fs::write(site.join(name).join("__init__.py"), module).unwrap();
+        }
+
+        let project = tmp.path().join("project");
+        let socket_dir = project.join(".socket");
+        let blobs = socket_dir.join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        for content in [ORIGINAL, PATCHED] {
+            std::fs::write(blobs.join(hash(content)), content).unwrap();
+        }
+        let record = |name: &str, uuid: &str| {
+            serde_json::json!({
+                "uuid": uuid,
+                "exportedAt": "2026-01-01T00:00:00Z",
+                "files": { format!("{name}/__init__.py"): {
+                    "beforeHash": hash(ORIGINAL),
+                    "afterHash": hash(PATCHED),
+                }},
+                "vulnerabilities": {},
+                "description": "seed",
+                "license": "MIT",
+                "tier": "free",
+            })
+        };
+        let kept = "pkg:pypi/stillpatched@1.0.0";
+        let pruned = "pkg:pypi/restored@1.0.0";
+        let manifest_path = socket_dir.join("manifest.json");
+        let manifest = serde_json::json!({ "patches": {
+            kept: record("stillpatched", "22222222-2222-4222-8222-222222222222"),
+            pruned: record("restored", "33333333-3333-4333-8333-333333333333"),
+        }});
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // The crawl reported neither package. `--global-prefix` names the
+        // site dir their copies are looked up in by PURL.
+        let scanned = scanned(&["pkg:pypi/declared@1.0.0"]);
+        for dry_run in [true, false] {
+            let common = crate::args::GlobalArgs {
+                cwd: project.clone(),
+                global_prefix: Some(site.clone()),
+                dry_run,
+                ..Default::default()
+            };
+            let gc = if dry_run {
+                preview_apply_gc(
+                    &common,
+                    &manifest_path,
+                    &socket_dir,
+                    &scanned,
+                    &no_vendored(),
+                )
+                .await
+            } else {
+                run_apply_gc(
+                    &common,
+                    &manifest_path,
+                    &socket_dir,
+                    &scanned,
+                    &no_vendored(),
+                )
+                .await
+            };
+            assert_eq!(gc.pruned, vec![pruned.to_string()], "dry_run={dry_run}");
+            if !dry_run {
+                assert!(
+                    gc.warnings.iter().any(|(code, detail)| {
+                        *code == "pypi_installed_patch_kept" && detail.contains(kept)
+                    }),
+                    "the kept entry must be explained: {gc:?}"
+                );
+            }
+        }
+        let manifest = read_manifest(&manifest_path).await.unwrap().unwrap();
+        assert!(manifest.patches.contains_key(kept), "{manifest:?}");
+        assert!(!manifest.patches.contains_key(pruned), "{manifest:?}");
+        assert!(
+            blobs.join(hash(ORIGINAL)).exists(),
+            "the kept entry's before-blob is its only restore data"
         );
     }
 }

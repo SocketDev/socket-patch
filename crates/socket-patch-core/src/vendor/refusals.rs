@@ -22,7 +22,23 @@
 //!    resolve (`vendor_gem_version_not_locked`, which the callers report
 //!    as a skip);
 //! 6. a Maven version no module of the build selects
-//!    (`vendor_maven_version_not_selected`, a skip too).
+//!    (`vendor_maven_version_not_selected`, a skip too);
+//! 7. what rests on the Bazel workspace of the project
+//!    ([`bazel_workspace_refusals`]), unless the user allowed it
+//!    ([`ALLOW_IN_BAZEL_ENV`]): any Composer project in one
+//!    (`vendor_composer_bazel_workspace`), unless the lock already names
+//!    a vendored copy in `packages` or in the package's section; a PyPI
+//!    or RubyGems project whose lock a hub of the workspace reads
+//!    (`vendor_pypi_bazel_hub`, `vendor_gem_bazel_hub`), unless that lock
+//!    already names the patch's copy, or the gem can be committed for the
+//!    hub as its archive ([`gem::bazel`]); and a NuGet package of a project
+//!    whose lock a rules_csharp hub reads, where the block that makes the
+//!    hub take the copy cannot be shown to work
+//!    (`vendor_nuget_bazel_workspace`), unless `nuget.config` already
+//!    names the patch's folder;
+//! 8. a Maven jar that only a rules_jvm_external hub of a Bazel workspace
+//!    builds and whose entry cannot be written there (the `maven_bazel_*`
+//!    codes of [`crate::bazel::maven`]), from the same dispatch.
 //!
 //! Each check lives in its backend's module; this one only dispatches and
 //! scopes them.
@@ -36,12 +52,21 @@ use crate::crawlers::Ecosystem;
 use crate::patch::redirect::upstream::HostedPin;
 use crate::utils::purl_key::PurlKey;
 use crate::vendor::state::{lookup_entry, VendorEntry};
-use crate::vendor::{bun_lock, gem, lock_inventory, npm_flavor, npm_lock, vlt_lock};
+use crate::vendor::{
+    bazel_hub, bun_lock, composer_lock, gem, lock_inventory, npm_flavor, npm_lock, nuget_feed,
+    vlt_lock,
+};
 
 /// The vendor ledger as the refusals consume it: the caller's own load
 /// outcome, so an UNREADABLE ledger is a refusal the run can report
 /// instead of a silently empty ledger.
 pub type LedgerLoad<'a> = Result<&'a HashMap<String, VendorEntry>, &'a std::io::Error>;
+
+/// The binding of `--allow-vendored-in-bazel`, which the CLI mirrors the
+/// flag into: `1` or `true` lets vendored mode write for a package although
+/// the project is in a Bazel workspace, where the build may not find the
+/// vendored copy. Every refusal that rests on the workspace reads it.
+pub const ALLOW_IN_BAZEL_ENV: &str = "SOCKET_ALLOW_VENDORED_IN_BAZEL";
 
 /// Refusal codes that are expected skips, not command failures: the user's
 /// request is still fully satisfied when these are the only non-successes.
@@ -52,6 +77,9 @@ pub fn refusal_is_benign(code: &str) -> bool {
         // A gem version another project (or Ruby) put in the shared gem
         // home: this project doesn't lock it, so there is nothing to wire.
         || code == gem::GEM_VERSION_NOT_LOCKED
+        // A gem vendored mode cannot vendor that already holds the patch
+        // in the mode its refusal names.
+        || code == gem::GEM_PATCHED_IN_OTHER_MODE
         // An older vendored patch kept in force while the newer one is
         // unserved.
         || super::is_unserved(code)
@@ -90,6 +118,50 @@ fn is_npm(purl: &str) -> bool {
 
 fn is_cargo(purl: &str) -> bool {
     Ecosystem::from_purl(purl) == Some(Ecosystem::Cargo)
+}
+
+/// The refusals of vendored mode that rest on the Bazel workspace of the
+/// project at `project_root`, for `candidates` (`(purl, uuid)` pairs):
+/// each refused purl with its code and detail. None when the user allowed
+/// it ([`ALLOW_IN_BAZEL_ENV`]). Read-only, and it asks no service. Every
+/// vendored entry point takes this one answer: [`vendor_refusals`] hands it
+/// to a scan, a `get` and a `vendor`, and the eject of hosted pins asks it
+/// before it fetches or restores anything. A refusal of this kind for
+/// another ecosystem belongs here. The user's word lifts the one of any
+/// Composer project ([`composer_lock::bazel::refusals`]), the one of a
+/// PyPI or RubyGems project whose lock a hub of the workspace reads
+/// ([`bazel_hub::refusals`]) and the one of a NuGet package of a
+/// rules_csharp hub ([`nuget_feed::bazel_refusals`]). Maven's is not
+/// lifted: vendored mode patches a pinned rules_jvm_external hub, and
+/// where the hub is the only build of a patch and no entry can be shown to
+/// work for it
+/// ([`super::maven_repo::hub_refusals`]), there is nothing else to write.
+pub async fn bazel_workspace_refusals<'a>(
+    project_root: &Path,
+    candidates: &[(&'a str, &str)],
+) -> Vec<(&'a str, &'static str, String)> {
+    let of = |ecosystem: Ecosystem| -> Vec<(&'a str, &str)> {
+        let named = |(purl, _): &&(&str, &str)| Ecosystem::from_purl(purl) == Some(ecosystem);
+        candidates.iter().filter(named).copied().collect()
+    };
+    let mut refused = composer_lock::bazel::refusals(project_root, &of(Ecosystem::Composer)).await;
+    refused.extend(bazel_hub::refusals(project_root, candidates).await);
+    refused.extend(nuget_feed::bazel_refusals(project_root, &of(Ecosystem::Nuget)).await);
+    let maven = of(Ecosystem::Maven);
+    if !maven.is_empty() {
+        let owned = |(purl, uuid): &(&str, &str)| (purl.to_string(), uuid.to_string());
+        let owned: Vec<(String, String)> = maven.iter().map(owned).collect();
+        let root = project_root.to_path_buf();
+        // The hubs are read from the files of the checkout: off the runtime.
+        let read = move || super::maven_repo::hub_refusals(&root, &owned);
+        let declined = crate::utils::fs::run_blocking(read).await;
+        let named = |(purl, (code, why)): (String, (&'static str, String))| {
+            let (purl, _) = maven.iter().find(|(candidate, _)| *candidate == purl)?;
+            Some((*purl, code, why))
+        };
+        refused.extend(declined.into_iter().filter_map(named));
+    }
+    refused
 }
 
 /// Every refusal the vendor engine can decide for `candidates` (`(purl,
@@ -171,6 +243,9 @@ pub async fn vendor_refusals(
     for (purl, (code, detail)) in maven_refusals(project_root, candidates).await {
         refuse(&mut out, &purl, code, &detail);
     }
+    for (purl, code, detail) in bazel_workspace_refusals(project_root, candidates).await {
+        refuse(&mut out, purl, code, &detail);
+    }
     out
 }
 
@@ -198,9 +273,11 @@ async fn maven_refusals(
     .unwrap_or_default()
 }
 
-/// The gem candidates whose version `Gemfile.lock` doesn't resolve
-/// ([`gem::gem_version_not_locked_refusals`]), installed or not: the
-/// backend refuses either before it asks the patch service for anything.
+/// The gem candidates the backend refuses from `Gemfile.lock` alone
+/// ([`gem::gem_lock_refusals`]), installed or not: a version the lock
+/// doesn't resolve, and a gem it locks as platform gems in a way that
+/// cannot be vendored. The backend refuses either before it asks the patch
+/// service for anything.
 async fn gem_refusals(
     project_root: &Path,
     candidates: &[(&str, &str)],
@@ -213,7 +290,7 @@ async fn gem_refusals(
     if gems.is_empty() {
         return Vec::new();
     }
-    gem::gem_version_not_locked_refusals(project_root, &gems).await
+    gem::gem_lock_refusals(project_root, &gems).await
 }
 
 fn refuse(out: &mut VendorRefusals, purl: &str, code: &'static str, detail: &str) {
@@ -378,6 +455,25 @@ pub async fn pristine_fetch_is_verifiable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2269: a native gem that already holds the patch in hosted or
+    /// agent mode is an expected skip; the refusal of one that does not
+    /// is still a failure.
+    #[test]
+    fn a_gem_patched_in_another_mode_is_a_skip_and_its_refusal_is_not() {
+        assert!(refusal_is_benign(
+            crate::vendor::gem::GEM_PATCHED_IN_OTHER_MODE
+        ));
+        assert!(!refusal_is_benign(
+            crate::vendor::gem::NATIVE_EXTENSIONS_UNSUPPORTED
+        ));
+        let detail = crate::vendor::gem::patched_in_other_mode_detail("json", "hosted", "u-1");
+        assert!(
+            detail.contains("json builds a native extension")
+                && detail.contains("patched in hosted mode (patch u-1)"),
+            "{detail}"
+        );
+    }
     use crate::vendor::load_state;
 
     const UUID: &str = "22222222-2222-4222-8222-222222222222";
@@ -418,6 +514,84 @@ mod tests {
 
     fn entry(json: serde_json::Value) -> VendorEntry {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// A Composer project in a Bazel workspace: every Composer candidate
+    /// is refused with the one answer of the project, and no candidate of
+    /// another ecosystem is. Without the workspace file nothing is. The
+    /// switch is read from the environment, so the test holds it unset.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn composer_candidates_in_a_bazel_workspace_are_refused() {
+        let _unset = crate::test_env::EnvGuard::unset(ALLOW_IN_BAZEL_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let (one, other) = ("pkg:composer/a/b@1.0.0", "pkg:composer/c/d@2.0.0");
+        let pairs = [(one, UUID), (other, OTHER_UUID), ("pkg:pypi/x@1.0.0", UUID)];
+        let empty = HashMap::new();
+        assert!(run(tmp.path(), &pairs, Ok(&empty)).await.is_empty());
+        std::fs::write(tmp.path().join("MODULE.bazel"), "").unwrap();
+        let got = run(tmp.path(), &pairs, Ok(&empty)).await;
+        assert_eq!(got.keys().collect::<Vec<_>>(), [one, other]);
+        assert_eq!(got[one].code, "vendor_composer_bazel_workspace");
+        assert_eq!(got[one], got[other]);
+        assert!(!refusal_is_benign(got[one].code));
+    }
+
+    /// A NuGet package of a project whose lock a rules_csharp hub reads,
+    /// in a checkout that names no Bazel release: refused with NuGet's own
+    /// code, beside no candidate of another ecosystem. Where no tag reads
+    /// the lock nothing is.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn nuget_candidates_of_a_hub_without_its_block_are_refused() {
+        let _unset = crate::test_env::EnvGuard::unset(ALLOW_IN_BAZEL_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let (one, other) = ("pkg:nuget/Lib@1.0.0", "pkg:cargo/lib@1.0.0");
+        let pairs = [(one, UUID), (other, OTHER_UUID)];
+        let empty = HashMap::new();
+        std::fs::write(tmp.path().join("packages.lock.json"), "{}").unwrap();
+        let module = crate::bazel::nuget::tests::checkout(tmp.path());
+        std::fs::remove_file(tmp.path().join(".bazelversion")).unwrap();
+        let got = run(tmp.path(), &pairs, Ok(&empty)).await;
+        assert_eq!(got.keys().collect::<Vec<_>>(), [one]);
+        assert_eq!(got[one].code, "vendor_nuget_bazel_workspace");
+        assert!(!refusal_is_benign(got[one].code));
+        let elsewhere = module.replace("//:packages", "//api:packages");
+        std::fs::write(tmp.path().join("MODULE.bazel"), elsewhere).unwrap();
+        assert!(run(tmp.path(), &pairs, Ok(&empty)).await.is_empty());
+    }
+
+    /// A project whose requirements a hub of its Bazel workspace reads:
+    /// every PyPI candidate is refused with the one answer of the project,
+    /// and no candidate of an ecosystem whose hub the workspace does not
+    /// call. The switch is read from the environment, so the test holds it
+    /// unset.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_candidates_of_a_lock_that_a_bazel_hub_reads_are_refused() {
+        let _unset = crate::test_env::EnvGuard::unset(ALLOW_IN_BAZEL_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let (one, other) = ("pkg:pypi/a@1.0.0", "pkg:pypi/b@2.0.0");
+        let pairs = [(one, UUID), (other, OTHER_UUID), ("pkg:gem/x@1.0.0", UUID)];
+        let empty = HashMap::new();
+        let module = "pip = use_extension(\"@rules_python//python/extensions:pip.bzl\", \"pip\")\n\
+                      pip.parse(requirements_lock = \"//:requirements.txt\")\n";
+        std::fs::write(tmp.path().join("MODULE.bazel"), module).unwrap();
+        // The file a run for either package would write.
+        std::fs::write(tmp.path().join("requirements.txt"), "").unwrap();
+        let got = run(tmp.path(), &pairs, Ok(&empty)).await;
+        assert_eq!(got.keys().collect::<Vec<_>>(), [one, other]);
+        assert_eq!(got[one].code, "vendor_pypi_bazel_hub");
+        assert_eq!(got[one], got[other]);
+        assert!(!refusal_is_benign(got[one].code));
+        // The same answer is the eject's, and a hub that reads another
+        // file refuses nothing.
+        let asked = bazel_workspace_refusals(tmp.path(), &pairs).await;
+        let asked: Vec<_> = asked.iter().map(|(purl, code, _)| (*purl, *code)).collect();
+        assert_eq!(asked, [(one, got[one].code), (other, got[one].code)]);
+        let elsewhere = module.replace("//:requirements.txt", "//:requirements_lock.txt");
+        std::fs::write(tmp.path().join("MODULE.bazel"), elsewhere).unwrap();
+        assert!(run(tmp.path(), &pairs, Ok(&empty)).await.is_empty());
     }
 
     mod gem {

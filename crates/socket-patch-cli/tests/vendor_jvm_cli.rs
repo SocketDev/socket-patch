@@ -148,22 +148,37 @@ fn fixture(root: &Path, shape: Shape, packages: &[(&str, &str)]) {
     }
 }
 
-/// `socket-patch <args> --json --offline --cwd <root>/proj`; `(exit, envelope)`.
-fn socket(root: &Path, args: &[&str]) -> (Option<i32>, serde_json::Value) {
+/// `socket-patch <args> --offline --cwd <root>/proj`, with `--json` or as a
+/// person runs it, and the download fixture it needs while it runs.
+fn command(
+    root: &Path,
+    args: &[&str],
+    json: bool,
+) -> (std::process::Command, Option<prebuilt_common::Server>) {
     let mut cmd = hermetic::binary_command();
     let proj = root.join("proj");
-    let _fixture = prebuilt_common::prepare_command(
+    let fixture = prebuilt_common::prepare_command(
         &mut cmd,
         &proj,
         args,
         &[("MAVEN_REPO_LOCAL", root.join("m2").to_str().unwrap())],
     );
-    let out = cmd
-        .args(["--json", "--cwd", proj.to_str().unwrap()])
+    cmd.args(json.then_some("--json"))
+        .args(["--cwd", proj.to_str().unwrap()])
         .env("MAVEN_REPO_LOCAL", root.join("m2"))
-        .env_remove("M2_HOME")
-        .output()
-        .expect("run socket-patch");
+        .env_remove("M2_HOME");
+    (cmd, fixture)
+}
+
+/// What [`command`] printed and how it ended.
+fn spawn(root: &Path, args: &[&str], json: bool) -> std::process::Output {
+    let (mut cmd, _fixture) = command(root, args, json);
+    cmd.output().expect("run socket-patch")
+}
+
+/// `socket-patch <args> --json --offline --cwd <root>/proj`; `(exit, envelope)`.
+fn socket(root: &Path, args: &[&str]) -> (Option<i32>, serde_json::Value) {
+    let out = spawn(root, args, true);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let env = serde_json::from_str(&stdout).unwrap_or_else(|e| {
         panic!(
@@ -356,6 +371,74 @@ fn cold_cache_rerun_vex_repair_and_revert() {
         assert_eq!(std::fs::read(root.join(tree_jar)).unwrap(), expected);
         ok(root, &["vendor", "--revert"]);
         assert_eq!(snapshot(root), pristine);
+    }
+}
+
+/// A jar over the limits jars once shared with Python wheels (10,000
+/// entries, 64 MiB inflated) is vendored, held to upstream by an online
+/// re-run, attested by `vex`, passes `vendor --check`, and is rebuilt by
+/// `repair`. Each of those used to stop at the wheel reader's caps.
+#[test]
+fn a_jar_over_the_old_reader_limits_vendors_attests_and_repairs() {
+    let big = {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zw.start_file(MEMBER, opts).unwrap();
+        zw.write_all(b"NOTICE foo\n").unwrap();
+        let mut body = vec![0x5au8; 6800];
+        for i in 0..10_001u64 {
+            body[..8].copy_from_slice(&i.to_le_bytes());
+            zw.start_file(format!("p/C{i}.class"), opts).unwrap();
+            zw.write_all(&body).unwrap();
+        }
+        zw.finish().unwrap().into_inner()
+    };
+    assert!(big.len() > 64 * 1024 * 1024);
+    for shape in [Shape::Reactor, Shape::Gradle] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root, shape, &[("foo", FOO_UUID)]);
+        std::fs::write(root.join("m2/org/example/foo/1.0/foo-1.0.jar"), &big).unwrap();
+        let env = ok(root, &["vendor"]);
+        assert_eq!(env["events"][0]["action"], "applied", "{env}");
+        let tree_jar = root.join(if shape == Shape::Reactor {
+            "proj/.socket/vendor/maven2/org/example/foo/1.0-socket.1d3c1fd2/foo-1.0-socket.1d3c1fd2.jar"
+        } else {
+            "proj/.socket/vendor/gradle/org/example/foo/1.0/foo-1.0.jar"
+        });
+        let vendored = std::fs::read(&tree_jar).unwrap();
+        assert!(vendored.len() > 64 * 1024 * 1024);
+
+        let env = ok(root, &["vendor"]);
+        assert_eq!(
+            events(&env),
+            [(
+                purl("foo"),
+                "skipped".to_string(),
+                "already_vendored".to_string()
+            )],
+            "{env}"
+        );
+        ok(root, &["vendor", "--check"]);
+        let vex = root.join("vex.json");
+        ok(
+            root,
+            &[
+                "vex",
+                "-O",
+                vex.to_str().unwrap(),
+                "--product",
+                "pkg:generic/x@1",
+            ],
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&vex).unwrap()).unwrap();
+        assert_eq!(doc["statements"][0]["status"], "not_affected", "{doc}");
+
+        std::fs::remove_file(&tree_jar).unwrap();
+        let env = ok(root, &["repair"]);
+        assert_eq!(env["events"][0]["action"], "rebuilt", "{env}");
+        assert!(std::fs::read(&tree_jar).unwrap() == vendored);
     }
 }
 
@@ -1609,4 +1692,1272 @@ fn gradle_vendor_395_repair_refuses_a_linked_gradle_tree() {
     assert_ne!(code, Some(0), "{env}");
     assert!(env.to_string().contains("vendor_path_unsafe"), "{env}");
     assert_eq!(listing(&outside.join("org/example/foo/1.0")), before);
+}
+
+/// A rules_jvm_external hub of a Bazel workspace builds the jar its own
+/// lock pins, not the one vendored for Maven. Here nothing in the checkout
+/// says which Bazel builds it, so `vendor` writes no entry for the hub
+/// ([`vendor_gives_a_pinned_bazel_hub_the_patched_jar`] is the checkout
+/// where it does): beside such a hub it warns once for each jar the hub
+/// builds, with the reason, in the envelope or as a line a person
+/// reads, and its events and every file it writes are those of the same
+/// run without the workspace. A hub that does not build a vendored jar
+/// adds nothing.
+#[test]
+fn a_bazel_hub_that_builds_a_vendored_jar_adds_one_warning_and_nothing_else() {
+    let module = "bazel_dep(name = \"rules_jvm_external\", version = \"7.2\")\n\
+                  maven = use_extension(\"@rules_jvm_external//:extensions.bzl\", \"maven\")\n\
+                  maven.install(lock_file = \"//:maven_install.json\")\n";
+    let lock = |artifact: &str| {
+        format!(
+            "{{\"artifacts\": {{\"org.example:{artifact}\": {{\"shasums\": {{\"jar\": \"00\"}}, \
+             \"version\": \"1.0\"}}}}, \"repositories\": {{\"https://repo1.maven.org/maven2/\": \
+             [\"org.example:{artifact}\"]}}, \"version\": \"3\"}}\n"
+        )
+    };
+    let checkout = |lock: Option<String>| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fixture(
+            root,
+            Shape::Reactor,
+            &[("foo", FOO_UUID), ("bar", BAR_UUID)],
+        );
+        if let Some(lock) = lock {
+            write(root, "proj/MODULE.bazel", module.as_bytes());
+            write(root, "proj/maven_install.json", lock.as_bytes());
+        }
+        tmp
+    };
+    let vendor = |lock: Option<String>| {
+        let tmp = checkout(lock);
+        let root = tmp.path();
+        let env = ok(root, &["vendor"]);
+        let mut tree = snapshot(root);
+        tree.retain(|rel, _| rel != "MODULE.bazel" && rel != "maven_install.json");
+        let warnings = env["warnings"].as_array().cloned().unwrap_or_default();
+        (events(&env), tree, warnings)
+    };
+    let without = vendor(None);
+    let applied = without.0.iter().filter(|event| event.1 == "applied");
+    assert_eq!(applied.count(), 2, "{:?}", without.0);
+    assert_eq!(vendor(Some(lock("other"))), without);
+    let (events, tree, warnings) = vendor(Some(lock("foo")));
+    assert_eq!((&events, &tree), (&without.0, &without.1));
+    let detail = format!(
+        "{0}: no file of the checkout says that Bazel 7.4.0 or later builds it, and an older \
+         Bazel fails on the `override_repo` an entry needs: name the release in `.bazelversion`. \
+         socket-patch wrote nothing to MODULE.bazel for it, so the Bazel build keeps the \
+         upstream jar",
+        purl("foo")
+    );
+    let warning = serde_json::json!({ "code": "maven_bazel_release", "detail": detail });
+    assert_eq!(warnings, [without.2, vec![warning]].concat());
+    // A person reads it once, on stderr, and not under `--silent`; a
+    // program reads it in the envelope alone.
+    let line = format!("Warning: {detail}");
+    for (args, json, times) in [
+        (&["vendor"][..], false, 1),
+        (&["vendor", "--silent"], false, 0),
+        (&["vendor"], true, 0),
+    ] {
+        let tmp = checkout(Some(lock("foo")));
+        let out = spawn(tmp.path(), args, json);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.matches(&line).count(), times, "{args:?}: {stderr}");
+    }
+    // And reads it above the summary of the run and its next steps: both
+    // streams in one file, in the order they were written.
+    let tmp = checkout(Some(lock("foo")));
+    let (mut cmd, _fixture) = command(tmp.path(), &["vendor"], false);
+    let log = std::fs::File::create(tmp.path().join("log")).unwrap();
+    let status = cmd
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .status()
+        .unwrap();
+    let said = std::fs::read_to_string(tmp.path().join("log")).unwrap();
+    assert!(status.success(), "{said}");
+    let at = [line.as_str(), "Vendored 2 packages.", "Next steps:"].map(|text| said.find(text));
+    assert!(at[0].is_some() && at[0] < at[1] && at[1] < at[2], "{said}");
+    // A run whose `--ecosystems` leaves Maven out vendors no Maven patch
+    // and says nothing of the hub, as without the workspace: here the one
+    // npm patch of the manifest, whose package is not installed.
+    let others = |lock: Option<String>| {
+        let tmp = checkout(lock);
+        let manifest = tmp.path().join("proj/.socket/manifest.json");
+        let mut patches: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        patches["patches"]["pkg:npm/left-pad@1.3.0"] = patches["patches"][purl("foo")].clone();
+        std::fs::write(&manifest, patches.to_string()).unwrap();
+        // No server: the run downloads nothing.
+        let npm = ["vendor", "--ecosystems", "npm", "--offline"];
+        let nowhere = ["--patch-server-url", "http://127.0.0.1:9"];
+        let (_, env) = socket(tmp.path(), &[npm.as_slice(), &nowhere].concat());
+        let about = env["events"].as_array().unwrap().iter();
+        let about: Vec<_> = about.map(|event| event["purl"].clone()).collect();
+        assert_eq!(about, ["pkg:npm/left-pad@1.3.0"], "{env}");
+        env["warnings"].clone()
+    };
+    assert_eq!(others(Some(lock("foo"))), others(None));
+}
+
+/// Beside a Maven build, vendored mode ejects no hosted patch of a
+/// rules_jvm_external hub. The entry that hosted mode keeps for a jar in
+/// the block of `MODULE.bazel` is a hosted pin of that jar, and where
+/// vendored mode writes no entry for the hub, `vendor` and `vendor
+/// --revert` leave it as it is: the Bazel build keeps the patched jar.
+/// Everything else is the run without the workspace, and nothing is said
+/// of a hub that the block patches. That holds for an entry alone, and for
+/// one whose patch a hosted run also pinned in the poms of the reactor:
+/// `vendor` takes the poms' part of that pin over, as it does without the
+/// workspace.
+///
+/// A hub that vendored mode can patch gets the vendored entry in the place
+/// of the hosted one in the run that vendors the same patch for the Maven
+/// build: one entry for the jar, which `vendor --revert` takes out.
+///
+/// In a checkout that only Bazel builds, the hub is the build `vendor`
+/// patches: its entry takes the place of the hosted one, and where it can
+/// write none the hosted entry stays and nothing is written.
+#[test]
+fn vendor_leaves_the_hosted_entry_of_a_bazel_hub_in_place() {
+    let module = format!(
+        r#"bazel_dep(name = "rules_jvm_external", version = "7.2")
+maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
+maven.install(lock_file = "//:maven_install.json")
+
+# >>> socket-patch: Maven patches for Bazel (managed block: socket-patch writes and removes it) >>>
+socket_patch_http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+socket_patch_maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
+
+# pkg:maven/org.example/foo@1.0, Socket patch {FOO_UUID}
+socket_patch_http_file(
+    name = "socket_patch_org_example_foo_1_0",
+    downloaded_file_path = "v1/org/example/foo/1.0/foo-1.0.jar",
+    sha256 = "{sum}",
+    urls = ["https://patch.socket.dev/patch-registry/maven/token/{FOO_UUID}/maven2/org/example/foo/1.0-socket.1d3c1fd2/foo-1.0-socket.1d3c1fd2.jar"],
+)
+
+# If Bazel stops at the next line ("does not generate repository"), the hub's lock no longer pins
+# org.example:foo at 1.0: run `socket-patch rollback pkg:maven/org.example/foo@1.0`.
+# Do not change it to inject_repo(): the build would pass without the patch.
+override_repo(
+    socket_patch_maven,
+    org_example_foo_1_0 = "socket_patch_org_example_foo_1_0",
+)
+# <<< socket-patch <<<
+"#,
+        sum = "a".repeat(64)
+    );
+    let lock = "{\"artifacts\": {\"org.example:foo\": {\"shasums\": {\"jar\": \"00\"}, \
+                \"version\": \"1.0\"}}, \"repositories\": {\"https://repo1.maven.org/maven2/\": \
+                [\"org.example:foo\"]}, \"version\": \"3\"}\n";
+    // The pin `list` reads from the block, when there is one.
+    let hosted = |root: &Path| {
+        let (code, list) = socket(root, &["list"]);
+        assert_eq!(code, Some(0), "{list}");
+        let events = list["events"].as_array().unwrap().iter();
+        let pin = |event: &&serde_json::Value| {
+            event["purl"] == purl("foo") && event["details"]["mode"] == "hosted"
+        };
+        events
+            .filter(pin)
+            .map(|event| event["details"]["lockfiles"].clone())
+            .collect::<Vec<_>>()
+    };
+    // The pin of a hosted run in the poms of the reactor: the version in
+    // the module, the repository in the root.
+    let repository = format!(
+        "  <repositories>\n    <repository>\n      <id>socket-patch-{FOO_UUID}</id>\n      \
+         <url>https://patch.socket.dev/patch-registry/maven/token/{FOO_UUID}/maven2</url>\n      \
+         <releases>\n        <enabled>true</enabled>\n        \
+         <checksumPolicy>fail</checksumPolicy>\n      </releases>\n      <snapshots>\n        \
+         <enabled>false</enabled>\n      </snapshots>\n    </repository>\n  \
+         </repositories>\n</project>"
+    );
+    let pin_poms = |root: &Path| {
+        for (pom, from, to) in [
+            (
+                "proj/a/pom.xml",
+                "<version>1.0<",
+                "<version>1.0-socket.1d3c1fd2<",
+            ),
+            ("proj/pom.xml", "</project>", repository.as_str()),
+        ] {
+            let text = std::fs::read_to_string(root.join(pom)).unwrap();
+            assert_eq!(text.matches(from).count(), 1, "{pom}");
+            write(root, pom, text.replace(from, to).as_bytes());
+        }
+    };
+    // The API of the patch record, which the eject of a hosted pin asks
+    // for. Without a pin in the poms no record is asked for: an eject
+    // would ask the port of `nowhere` for one.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let api = runtime.block_on(wiremock::MockServer::start());
+    let serve_record = |root: &Path| {
+        let manifest = std::fs::read(root.join("proj/.socket/manifest.json")).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        let mut view = manifest["patches"][purl("foo")].clone();
+        view["purl"] = purl("foo").into();
+        view["publishedAt"] = view["exportedAt"].clone();
+        let record = wiremock::ResponseTemplate::new(200).set_body_json(view);
+        let asked = wiremock::Mock::given(wiremock::matchers::method("GET")).respond_with(record);
+        runtime.block_on(asked.mount(&api));
+        api.uri()
+    };
+    let nowhere = "http://127.0.0.1:9".to_string();
+    let run = |bazel: bool, in_poms: bool| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
+        let mut pinned_in = Vec::new();
+        if bazel {
+            write(root, "proj/MODULE.bazel", module.as_bytes());
+            write(root, "proj/maven_install.json", lock.as_bytes());
+            pinned_in.push("MODULE.bazel");
+        }
+        let records = if in_poms {
+            pin_poms(root);
+            pinned_in.extend(["a/pom.xml", "pom.xml"]);
+            serve_record(root)
+        } else {
+            nowhere.clone()
+        };
+        let pins = usize::from(bazel || in_poms);
+        assert_eq!(hosted(root), [serde_json::json!(pinned_in)][..pins]);
+        let mut steps = Vec::new();
+        for args in [&["vendor"][..], &["vendor", "--revert"]] {
+            let env = ok(root, &[args, &["--proxy-url", &records]].concat());
+            let mut tree = snapshot(root);
+            let module = tree.remove("MODULE.bazel").flatten();
+            tree.remove("maven_install.json");
+            steps.push((events(&env), env["warnings"].clone(), tree, module));
+            // The entry is the hosted pin that is left, and all of it.
+            let entry = [serde_json::json!(["MODULE.bazel"])];
+            assert_eq!(hosted(root), entry[..usize::from(bazel)], "{args:?}");
+        }
+        steps
+    };
+    for in_poms in [false, true] {
+        let (without, beside) = (run(false, in_poms), run(true, in_poms));
+        let vendored = (purl("foo"), "applied".to_string(), String::new());
+        assert!(without[0].0.contains(&vendored), "{:?}", without[0].0);
+        for (beside, without) in beside.iter().zip(&without) {
+            assert_eq!(
+                (&beside.0, &beside.1, &beside.2),
+                (&without.0, &without.1, &without.2),
+                "{in_poms}"
+            );
+            assert_eq!(beside.3.as_deref(), Some(module.as_bytes()), "{in_poms}");
+        }
+    }
+
+    // A hub that vendored mode can patch, beside the Maven build that the
+    // run vendors the patch for (a patch of the manifest, and one that the
+    // poms pin too): the vendored entry is in the place of the hosted one,
+    // and the undo of the vendoring takes it out.
+    for in_poms in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
+        pinned_hub(root, "foo");
+        write(root, "proj/MODULE.bazel", module.as_bytes());
+        let records = match in_poms {
+            true => {
+                pin_poms(root);
+                serve_record(root)
+            }
+            false => nowhere.clone(),
+        };
+        let held = || std::fs::read_to_string(root.join("proj/MODULE.bazel")).unwrap();
+        ok(root, &["vendor", "--proxy-url", &records]);
+        assert_eq!(held(), format!("{HUB_MODULE}\n{FOO_BLOCK}"), "{in_poms}");
+        assert!(hosted(root).is_empty(), "{in_poms}");
+        ok(root, &["vendor", "--revert", "--proxy-url", &records]);
+        assert_eq!(held(), HUB_MODULE, "{in_poms}");
+    }
+
+    for declined in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
+        only_bazel(root);
+        pinned_hub(root, "foo");
+        write(root, "proj/MODULE.bazel", module.as_bytes());
+        // Nothing says which Bazel builds the checkout.
+        for gone in ["proj/.bazelversion", "proj/MODULE.bazel.lock"] {
+            if declined {
+                std::fs::remove_file(root.join(gone)).unwrap();
+            }
+        }
+        let (records, before) = (serve_record(root), snapshot(root));
+        let (code, env) = socket(root, &["vendor", "--proxy-url", &records]);
+        let (failed, after) = (&env["events"][0], snapshot(root));
+        let pins = usize::from(declined);
+        assert_eq!(code, Some(pins as i32), "{declined}: {env}");
+        let entry = [serde_json::json!(["MODULE.bazel"])];
+        assert_eq!(hosted(root), entry[..pins], "{declined}: {env}");
+        if declined {
+            assert_eq!(failed["errorCode"], "maven_bazel_release", "{env}");
+            let left = "socket-patch left the entry that MODULE.bazel holds for it as it is";
+            let why = failed["error"].as_str().unwrap_or_default();
+            assert!(why.ends_with(left), "{env}");
+            assert_eq!(after, before, "{env}");
+        } else {
+            let vendored = format!("{HUB_MODULE}\n{FOO_BLOCK}");
+            let held = after["MODULE.bazel"].as_deref();
+            assert_eq!(held, Some(vendored.as_bytes()), "{env}");
+        }
+    }
+}
+
+/// The module file of a checkout whose hub is pinned, and the files that
+/// say which Bazel builds it and which release of the ruleset Bazel
+/// selected: the checkout vendored mode writes its entry for.
+const HUB_MODULE: &str = "bazel_dep(name = \"rules_jvm_external\", version = \"7.2\")\n\
+                          maven = use_extension(\"@rules_jvm_external//:extensions.bzl\", \"maven\")\n\
+                          maven.install(lock_file = \"//:maven_install.json\")\n";
+
+fn pinned_hub(root: &Path, artifact: &str) {
+    let lock = format!(
+        "{{\"artifacts\": {{\"org.example:{artifact}\": {{\"shasums\": {{\"jar\": \"00\"}}, \
+         \"version\": \"1.0\"}}}}, \"repositories\": {{\"https://repo.example/maven2/\": \
+         [\"org.example:{artifact}\"]}}, \"version\": \"3\"}}\n"
+    );
+    let bcr = "https://bcr.bazel.build/modules/rules_jvm_external";
+    let module_lock = format!(
+        "{{\"lockFileVersion\": 13, \"registryFileHashes\": {{\"{bcr}/7.2/MODULE.bazel\": \"1\", \
+         \"{bcr}/7.2/source.json\": \"2\"}}}}\n"
+    );
+    write(root, "proj/MODULE.bazel", HUB_MODULE.as_bytes());
+    write(root, "proj/maven_install.json", lock.as_bytes());
+    write(root, "proj/.bazelversion", b"7.7.2\n");
+    write(root, "proj/MODULE.bazel.lock", module_lock.as_bytes());
+}
+
+/// The fixture without its Maven build: a checkout that only Bazel builds.
+fn only_bazel(root: &Path) {
+    for gone in ["proj/pom.xml", "proj/a/pom.xml"] {
+        std::fs::remove_file(root.join(gone)).unwrap();
+    }
+    std::fs::remove_dir(root.join("proj/a")).unwrap();
+    std::fs::remove_dir_all(root.join("proj/.mvn")).unwrap();
+}
+
+/// The directory vendored mode keeps for the hub's jar of `foo`, the
+/// block that names it, with its last line break, and the pair of
+/// `.bazelignore`.
+const FOO_UNIT: &str = ".socket/vendor/maven/1d3c1fd2-7b4e-4c1a-9f0e-2a3b4c5d6e7f";
+const FOO_BLOCK: &str = r#"# >>> socket-patch: Maven patches for Bazel (managed block: socket-patch writes and removes it) >>>
+socket_patch_local_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:local.bzl", "local_repository")
+
+socket_patch_maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
+
+# pkg:maven/org.example/foo@1.0, Socket patch 1d3c1fd2-7b4e-4c1a-9f0e-2a3b4c5d6e7f
+socket_patch_local_repository(
+    name = "socket_patch_org_example_foo_1_0",
+    path = ".socket/vendor/maven/1d3c1fd2-7b4e-4c1a-9f0e-2a3b4c5d6e7f",
+)
+
+# If Bazel stops at the next line ("does not generate repository"), the hub's lock no longer pins
+# org.example:foo at 1.0: run `socket-patch rollback pkg:maven/org.example/foo@1.0`.
+# Do not change it to inject_repo(): the build would pass without the patch.
+override_repo(
+    socket_patch_maven,
+    org_example_foo_1_0 = "socket_patch_org_example_foo_1_0",
+)
+# <<< socket-patch <<<
+"#;
+const JARS_IGNORED: &str =
+    "# socket-patch: patched Maven jars for a Bazel hub, not Bazel packages \
+                            (to opt out, comment out the next line)\n.socket/vendor/maven\n";
+
+/// Vendored mode patches a pinned rules_jvm_external hub: `vendor` commits
+/// the patched jar in a directory of its own, which the block at the end
+/// of `MODULE.bazel` puts in the place of the hub's repository, and names
+/// the directory in `.bazelignore`. That holds in a checkout only Bazel
+/// builds, where the hub's jar is the vendored artifact, and beside a
+/// Maven build, which is vendored exactly as without the workspace.
+/// `vendor --check` fails for a committed jar that is not the patched one
+/// and for a BUILD file that is not the one written; `list` and `vex` see
+/// the patch; `vendor --revert` and `rollback` restore every byte.
+#[test]
+fn vendor_gives_a_pinned_bazel_hub_the_patched_jar() {
+    for alone in [true, false] {
+        // Without the workspace: what the Maven build alone gets.
+        let without = tempfile::tempdir().unwrap();
+        fixture(without.path(), Shape::Reactor, &[("foo", FOO_UUID)]);
+        let maven_alone = (!alone).then(|| {
+            let env = ok(without.path(), &["vendor"]);
+            (
+                events(&env),
+                env["warnings"].clone(),
+                snapshot(without.path()),
+            )
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
+        if alone {
+            only_bazel(root);
+        }
+        pinned_hub(root, "foo");
+        let pristine = snapshot(root);
+        let read = |rel: &str| std::fs::read(root.join("proj").join(rel)).ok();
+        let text = |rel: &str| read(rel).map(|bytes| String::from_utf8(bytes).unwrap());
+
+        // A dry run says what would be vendored and writes nothing.
+        let env = ok(root, &["vendor", "--dry-run"]);
+        assert_eq!(env["warnings"], serde_json::Value::Null, "{alone}: {env}");
+        assert_eq!(snapshot(root), pristine, "{alone}");
+
+        let env = ok(root, &["vendor"]);
+        assert_eq!(env["summary"]["applied"], 1, "{alone}: {env}");
+        assert_eq!(env["warnings"], serde_json::Value::Null, "{alone}: {env}");
+        let module = text("MODULE.bazel").unwrap();
+        assert_eq!(module, format!("{HUB_MODULE}\n{FOO_BLOCK}"), "{alone}");
+        assert_eq!(
+            text(".bazelignore").as_deref(),
+            Some(JARS_IGNORED),
+            "{alone}"
+        );
+        let build = "filegroup(\n    name = \"file\",\n    srcs = [\"foo-1.0.jar\"],\n    \
+                     visibility = [\"//visibility:public\"],\n)\n";
+        let unit = |rel: &str| format!("{FOO_UNIT}/{rel}");
+        assert_eq!(text(&unit("file/BUILD.bazel")).as_deref(), Some(build));
+        assert_eq!(text(&unit(".gitignore")).as_deref(), Some("!*\n"));
+        let repo = text(&unit("REPO.bazel")).unwrap();
+        assert!(repo.lines().all(|line| line.starts_with("# ")), "{repo}");
+        let patched = jar(b"NOTICE foo\nPATCHED\n");
+        let committed = read(&unit("file/foo-1.0.jar")).unwrap();
+        let notice = |jar: &[u8]| {
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(jar)).unwrap();
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut zip.by_name(MEMBER).unwrap(), &mut text).unwrap();
+            text
+        };
+        assert_eq!(notice(&committed), notice(&patched), "{alone}");
+        // The ledger: the hub's jar as the artifact of a patch that only
+        // the hub takes, and the Maven tree's beside a Maven build.
+        let ledger: serde_json::Value =
+            serde_json::from_slice(&read(".socket/vendor/state.json").unwrap()).unwrap();
+        let entry = &ledger["entries"][purl("foo")];
+        let recorded = [
+            &entry["ecosystem"],
+            &entry["flavor"],
+            &entry["artifact"]["path"],
+        ];
+        let hub = [
+            serde_json::json!("maven"),
+            serde_json::json!("bazel"),
+            serde_json::json!(unit("file/foo-1.0.jar")),
+        ];
+        match alone {
+            true => assert_eq!(recorded, hub.each_ref(), "{ledger}"),
+            false => assert_eq!(entry["ecosystem"], "jvm", "{ledger}"),
+        }
+        // Beside the Maven build: its events, and every file but those of
+        // the hub, are the ones of the run without the workspace.
+        if let Some((events_alone, warnings, tree)) = &maven_alone {
+            assert_eq!((&events(&env), &env["warnings"]), (events_alone, warnings));
+            let mut beside = snapshot(root);
+            let of_the_hub = |rel: &String| {
+                rel.starts_with(".socket/vendor/maven/")
+                    || [
+                        "MODULE.bazel",
+                        "MODULE.bazel.lock",
+                        "maven_install.json",
+                        ".bazelversion",
+                        ".bazelignore",
+                    ]
+                    .contains(&rel.as_str())
+            };
+            beside.retain(|rel, _| !of_the_hub(rel));
+            assert_eq!(&beside, tree);
+        }
+        let vendored = snapshot(root);
+
+        // A second run changes nothing, and the audit passes.
+        let again = ok(root, &["vendor"]);
+        let in_sync = (
+            purl("foo"),
+            "skipped".to_string(),
+            "already_vendored".to_string(),
+        );
+        assert_eq!(events(&again), [in_sync], "{alone}: {again}");
+        assert_eq!(snapshot(root), vendored, "{alone}");
+        let (code, check) = socket(root, &["vendor", "--check"]);
+        assert_eq!(code, Some(0), "{alone}: {check}");
+        // And `repair` finds nothing to do: the directory that `MODULE.bazel`
+        // names is the ledger entry's, also where that entry is the Maven
+        // build's.
+        let repaired = ok(root, &["repair"]);
+        assert_eq!(snapshot(root), vendored, "{alone}: {repaired}");
+        // `list` and `vex` see the patch.
+        let (_, list) = socket(root, &["list"]);
+        assert_eq!(list["events"][0]["purl"], purl("foo"), "{alone}: {list}");
+        let vex = root.join("vex.json");
+        let document = [
+            "vex",
+            "-O",
+            vex.to_str().unwrap(),
+            "--product",
+            "pkg:generic/x@1",
+        ];
+        ok(root, &document);
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&vex).unwrap()).unwrap();
+        assert_eq!(doc["statements"][0]["status"], "not_affected", "{doc}");
+
+        // A committed jar that is not the patched one, one that carries
+        // the file of the patch beside a member the patched jar has not,
+        // and a BUILD file that names another jar: the audit fails for
+        // each, and names it.
+        let held = std::io::Cursor::new(committed.clone());
+        let mut grown = zip::ZipWriter::new_append(held).unwrap();
+        let plain = zip::write::SimpleFileOptions::default();
+        grown.start_file("other/Other.class", plain).unwrap();
+        let grown = grown.finish().unwrap().into_inner();
+        assert_eq!(notice(&grown), notice(&patched));
+        let planted = grown.clone();
+        for (rel, other) in [
+            ("file/foo-1.0.jar", jar(b"NOTICE foo\n")),
+            ("file/foo-1.0.jar", grown),
+            (
+                "file/BUILD.bazel",
+                build.replace("foo-1.0", "other").into_bytes(),
+            ),
+        ] {
+            let held = read(&unit(rel)).unwrap();
+            write(root, &format!("proj/{}", unit(rel)), &other);
+            let (code, check) = socket(root, &["vendor", "--check"]);
+            assert_eq!(code, Some(1), "{alone} {rel}: {check}");
+            let failed = &check["events"][0];
+            assert_eq!(failed["errorCode"], "vendor_check_failed", "{rel}: {check}");
+            if !alone || rel.ends_with("BUILD.bazel") {
+                let why = failed["reason"].as_str().unwrap_or_default();
+                assert!(why.contains(&unit(rel)), "{alone} {rel}: {check}");
+            }
+            write(root, &format!("proj/{}", unit(rel)), &held);
+        }
+        // A `MODULE.bazel` without the entry, one whose block was changed
+        // by hand, and a lock that no longer pins the jar at the version of
+        // the patch: the Bazel build takes another jar or stops, and the
+        // audit says which, with a remedy that works.
+        let rollback = format!("run `socket-patch rollback {}`", purl("foo"));
+        let lock = text("maven_install.json").unwrap();
+        let bumped = lock.replace("\"version\": \"1.0\"", "\"version\": \"1.1\"");
+        let edited = module.replace("# Do not change", "# Do change");
+        for (file, held, other, why) in [
+            (
+                "MODULE.bazel",
+                &module,
+                HUB_MODULE,
+                "MODULE.bazel no longer names",
+            ),
+            ("MODULE.bazel", &module, &edited, "changed by hand"),
+            ("maven_install.json", &lock, &bumped, rollback.as_str()),
+        ] {
+            assert_ne!(held.as_str(), other, "{file}");
+            write(root, &format!("proj/{file}"), other.as_bytes());
+            let (code, check) = socket(root, &["vendor", "--check"]);
+            assert_eq!(code, Some(1), "{alone} {why}: {check}");
+            let reason = check["events"][0]["reason"].as_str().unwrap_or_default();
+            assert!(reason.contains(why), "{alone} {why}: {check}");
+            // The hub was the only build of the patch: `vendor` has nothing
+            // to vendor it for, and names the same remedy.
+            if alone && file == "maven_install.json" {
+                let (code, env) = socket(root, &["vendor"]);
+                let failed = &env["events"][0];
+                assert_eq!(code, Some(1), "{env}");
+                assert_eq!(failed["errorCode"], "vendor_jvm_shape_unsupported", "{env}");
+                let error = failed["error"].as_str().unwrap_or_default();
+                assert!(error.ends_with(why), "{env}");
+            }
+            write(root, &format!("proj/{file}"), held.as_bytes());
+        }
+        assert_eq!(snapshot(root), vendored, "{alone}");
+
+        // Beside a Maven build `vex` hashes the jar of the Maven tree, as
+        // it does without the workspace: one that is not the patched jar
+        // is not attested, whatever the hub's copy holds.
+        if !alone {
+            let tree = format!("{FOO_MAVEN_TREE}/foo-1.0-socket.1d3c1fd2.jar");
+            let held = std::fs::read(root.join(&tree)).unwrap();
+            write(root, &tree, &jar(b"NOTICE foo\n"));
+            let (_, env) = socket(root, &document);
+            assert_eq!(env["summary"]["verified"], 0, "{env}");
+            write(root, &tree, &held);
+        }
+
+        // A directory that is lost whole comes back with every file: by
+        // `repair` where its jar is the vendored artifact, and by the next
+        // `vendor` beside a Maven build, which gives the hub the jar of the
+        // Maven tree again. That run also drops the directory an earlier
+        // patch of the jar left behind, which nothing names any more.
+        std::fs::remove_dir_all(root.join("proj").join(FOO_UNIT)).unwrap();
+        let stale = ".socket/vendor/maven/0e77a000-0000-4000-8000-0000000000a1";
+        if !alone {
+            write(
+                root,
+                &format!("proj/{stale}/REPO.bazel"),
+                b"# an earlier patch\n",
+            );
+            write(root, &format!("proj/{stale}/file/foo-1.0.jar"), b"jar");
+        }
+        let (code, check) = socket(root, &["vendor", "--check"]);
+        assert_eq!(code, Some(1), "{alone}: {check}");
+        let back = ok(root, if alone { &["repair"] } else { &["vendor"] });
+        assert!(!root.join("proj").join(stale).exists(), "{alone}: {back}");
+        if !alone {
+            let rebuilt = (
+                purl("foo"),
+                "skipped".to_string(),
+                "vendor_artifact_rebuilt".to_string(),
+            );
+            assert!(events(&back).contains(&rebuilt), "{back}");
+        }
+        let now = snapshot(root);
+        let differ: Vec<&String> = now
+            .keys()
+            .chain(vendored.keys())
+            .filter(|rel| now.get(*rel) != vendored.get(*rel))
+            .collect();
+        assert_eq!(differ, Vec::<&String>::new(), "{alone}: {back}");
+
+        // The undo, by each command: every byte and directory of before.
+        // `rollback` and `remove` also drop the patch from the run's
+        // manifest, which is no file of the comparison and is put back.
+        // The same after the hub's lock moved on, where Bazel stops at the
+        // entry: the undo takes the stale entry out with its directory,
+        // which no scan does.
+        let manifest = root.join("proj/.socket/manifest.json");
+        let patches = std::fs::read(&manifest).unwrap();
+        let foo = purl("foo");
+        let undos = [
+            &["vendor", "--revert"][..],
+            &["rollback", &foo],
+            &["remove", &foo],
+        ];
+        for (undo, stale) in undos
+            .iter()
+            .flat_map(|undo| [(*undo, false), (*undo, true)])
+        {
+            std::fs::write(&manifest, &patches).unwrap();
+            ok(root, &["vendor"]);
+            assert_eq!(snapshot(root), vendored, "{alone} {undo:?}");
+            if stale {
+                write(root, "proj/maven_install.json", bumped.as_bytes());
+            }
+            let undone = ok(root, undo);
+            write(root, "proj/maven_install.json", lock.as_bytes());
+            assert_eq!(snapshot(root), pristine, "{alone} {undo:?} {stale}");
+            // No installed tree holds the jar of a hub: nothing is said of
+            // a package-manager install for a patch that only the hub took.
+            let warned = undone["warnings"].as_array().cloned().unwrap_or_default();
+            let reinstall = |warning: &serde_json::Value| warning["code"] == "reinstall_required";
+            assert!(
+                !alone || !warned.iter().any(reinstall),
+                "{undo:?}: {undone}"
+            );
+        }
+
+        // A jar that waits at the hub's path with no ledger entry is not
+        // taken for the vendored one, although it carries the patch's
+        // file: the run fetches the patch's own jar over it.
+        if alone {
+            std::fs::write(&manifest, &patches).unwrap();
+            write(
+                root,
+                &format!("proj/{}", unit("file/foo-1.0.jar")),
+                &planted,
+            );
+            ok(root, &["vendor"]);
+            let taken = read(&unit("file/foo-1.0.jar")).unwrap();
+            assert_eq!(taken, committed, "the planted jar was vendored");
+            ok(root, &["vendor", "--revert"]);
+            assert_eq!(snapshot(root), pristine);
+        }
+
+        // What a person reads: every file of the hub among those to commit,
+        // the step that takes the jar where the hub is the only build, and
+        // after the undo no step of a package manager.
+        std::fs::write(&manifest, &patches).unwrap();
+        let said = |args: &[&str]| {
+            let out = spawn(root, args, false);
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "{args:?}: {stdout}");
+            stdout
+        };
+        let (commit, step) = match alone {
+            true => (
+                "Commit MODULE.bazel, .bazelignore and .socket/vendor/ to",
+                "Run `bazel build //...` so the build resolves the vendored artifacts \
+                 (MODULE.bazel names their directory)",
+            ),
+            false => (
+                "Commit MODULE.bazel, .bazelignore, .socket/vendor/ and the updated lockfiles",
+                "Reinstall from the updated lockfile",
+            ),
+        };
+        let vendoring = said(&["vendor"]);
+        assert!(
+            vendoring.contains(commit) && vendoring.contains(step),
+            "{alone}: {vendoring}"
+        );
+        let reverting = said(&["vendor", "--revert"]);
+        assert!(
+            reverting.contains("Reverted 1 vendored package.") && !reverting.contains("resync"),
+            "{alone}: {reverting}"
+        );
+        assert_eq!(snapshot(root), pristine, "{alone}");
+    }
+}
+
+/// Beside a Maven build the undo edits the files of two builds: the poms
+/// and `.mvn/maven.config` of Maven, and `MODULE.bazel`. They are written
+/// together. Where one of them cannot be replaced (its directory takes no
+/// new file), the undo fails and every file, the vendored tree, the hub's
+/// directory and the ledger are as they were, whichever build the file is
+/// of: `MODULE.bazel` and the root pom in the project directory, or the
+/// pom of the module in its own. Once every file can be written, the same
+/// undo restores every byte.
+#[cfg(unix)]
+#[test]
+fn an_undo_that_cannot_write_a_file_of_either_build_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
+    pinned_hub(root, "foo");
+    let pristine = snapshot(root);
+    ok(root, &["vendor"]);
+    let vendored = snapshot(root);
+    let manifest = root.join("proj/.socket/manifest.json");
+    let patches = std::fs::read(&manifest).unwrap();
+    let foo = purl("foo");
+    let mode = |dir: &str, mode| {
+        std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let undos = [
+        &["vendor", "--revert"][..],
+        &["rollback", &foo],
+        &["remove", &foo],
+    ];
+    for dir in ["proj", "proj/a"] {
+        mode(dir, 0o555);
+        let probe = root.join(dir).join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            eprintln!("skipping: permission bits not enforced (running as root?)");
+            std::fs::remove_file(probe).unwrap();
+            return mode(dir, 0o755);
+        }
+        let ran = undos.map(|undo| {
+            let (code, env) = socket(root, undo);
+            let left = snapshot(root);
+            std::fs::write(&manifest, &patches).unwrap();
+            (undo, code, env, left)
+        });
+        mode(dir, 0o755);
+        for (undo, code, env, left) in ran {
+            assert_eq!(code, Some(1), "{dir} {undo:?}: {env}");
+            let changed: std::collections::BTreeSet<&String> = (left.keys().chain(vendored.keys()))
+                .filter(|rel| left.get(*rel) != vendored.get(*rel))
+                .collect();
+            assert!(
+                changed.is_empty(),
+                "{dir} {undo:?} changed {changed:?}: {env}"
+            );
+            let why = env.to_string();
+            assert!(
+                why.contains("every file is as it was"),
+                "{dir} {undo:?}: {env}"
+            );
+        }
+    }
+    ok(root, &["vendor", "--revert"]);
+    assert_eq!(snapshot(root), pristine);
+}
+
+/// The files of that undo are replaced one after the other, under a
+/// journal that names them all. A run that ends between two of them (here
+/// it is killed there) has removed nothing, and leaves the journal: the
+/// next command finishes the replacement before it does anything else, and
+/// the undo run again removes the tree, the hub's directory, which no file
+/// names any more, and the ledger entry.
+#[test]
+fn an_undo_killed_between_two_files_is_finished_by_the_next_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
+    pinned_hub(root, "foo");
+    let pristine = snapshot(root);
+    let manifest = root.join("proj/.socket/manifest.json");
+    let patches = std::fs::read(&manifest).unwrap();
+    let foo = purl("foo");
+    let tree = FOO_MAVEN_TREE.strip_prefix("proj/").unwrap();
+    for point in [
+        "group_commit_journal",
+        "group_commit_file@1",
+        "group_commit_file@3",
+    ] {
+        std::fs::write(&manifest, &patches).unwrap();
+        ok(root, &["vendor"]);
+        let (mut cmd, _fixture) = command(root, &["rollback", &foo], true);
+        let killed = cmd.env("SOCKET_PATCH_FAILPOINT", point).output().unwrap();
+        assert_eq!(killed.status.code(), Some(86), "{point}: {killed:?}");
+        let left = snapshot(root);
+        for kept in [
+            ".socket/vendor/.commit-journal.json".to_string(),
+            ".socket/vendor/state.json".to_string(),
+            format!("{FOO_UNIT}/file/foo-1.0.jar"),
+            format!("{tree}/foo-1.0-socket.1d3c1fd2.jar"),
+        ] {
+            assert!(left.contains_key(&kept), "{point}: {kept} is gone");
+        }
+        let undone = ok(root, &["rollback", &foo]);
+        assert_eq!(snapshot(root), pristine, "{point}: {undone}");
+    }
+}
+
+/// Beside a Maven build the hub's directory must survive the commit, as
+/// every vendored artifact must: where a rule of the checkout ignores it,
+/// the run vendors for the Maven build, writes nothing for the hub and
+/// says why. An entry that names a directory git leaves out would fail
+/// the Bazel build of every other checkout.
+#[test]
+fn vendor_beside_a_maven_build_skips_a_hub_directory_that_git_ignores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
+    pinned_hub(root, "foo");
+    let proj = root.join("proj");
+    let init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&proj)
+        .output();
+    if !init.is_ok_and(|out| out.status.success()) {
+        return;
+    }
+    write(root, "proj/.gitignore", b".socket/vendor/maven/\n");
+    let env = ok(root, &["vendor"]);
+    assert_eq!(env["summary"]["applied"], 1, "{env}");
+    let said = (
+        purl("foo"),
+        "skipped".to_string(),
+        "maven_bazel_hub_unpatched".to_string(),
+    );
+    assert!(events(&env).contains(&said), "{env}");
+    let module = std::fs::read_to_string(proj.join("MODULE.bazel")).unwrap();
+    assert_eq!(module, HUB_MODULE, "{env}");
+    assert!(!proj.join(".socket/vendor/maven").exists(), "{env}");
+}
+
+/// Where vendored mode cannot show that an entry would work, it writes
+/// none, with the code a hosted run gives the same checkout. In a checkout
+/// only Bazel builds that is the failure of the patch, and nothing is
+/// written; beside a Maven build it is a warning
+/// ([`a_bazel_hub_that_builds_a_vendored_jar_adds_one_warning_and_nothing_else`]).
+/// An option about downloads stands against a hosted entry and not against
+/// a jar in the checkout. A jar no hub builds is refused as before.
+#[test]
+fn vendor_declines_for_a_hub_it_cannot_patch() {
+    let checkout = |artifact: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        fixture(tmp.path(), Shape::Reactor, &[("foo", FOO_UUID)]);
+        only_bazel(tmp.path());
+        pinned_hub(tmp.path(), artifact);
+        tmp
+    };
+    let keeps = "socket-patch wrote nothing to MODULE.bazel for it, so the Bazel build keeps the \
+                 upstream jar";
+    // Nothing says which Bazel builds the checkout.
+    let tmp = checkout("foo");
+    let root = tmp.path();
+    for gone in ["proj/.bazelversion", "proj/MODULE.bazel.lock"] {
+        std::fs::remove_file(root.join(gone)).unwrap();
+    }
+    let before = snapshot(root);
+    let (code, env) = socket(root, &["vendor"]);
+    assert_eq!(code, Some(1), "{env}");
+    let why = format!(
+        "no file of the checkout says that Bazel 7.4.0 or later builds it, and an older \
+         Bazel fails on the `override_repo` an entry needs: name the release in `.bazelversion`. \
+         {keeps}"
+    );
+    let failed = (
+        purl("foo"),
+        "failed".to_string(),
+        "maven_bazel_release".to_string(),
+    );
+    assert_eq!(events(&env), [failed], "{env}");
+    assert_eq!(env["events"][0]["error"], why, "{env}");
+    assert_eq!(env["warnings"], serde_json::Value::Null, "{env}");
+    // A person reads the purl once, before the reason.
+    let out = spawn(root, &["vendor"], false);
+    let line = format!("Error: Cannot vendor {}: {why}\n", purl("foo"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches(&line).count(), 1, "{stderr}");
+    assert_eq!(snapshot(root), before);
+
+    // An option that leaves the entry without effect declines, and one
+    // about downloads does not.
+    let tmp = checkout("foo");
+    let root = tmp.path();
+    write(root, "proj/.bazelrc", b"common --ignore_dev_dependency\n");
+    let (code, env) = socket(root, &["vendor"]);
+    assert_eq!(code, Some(1), "{env}");
+    assert_eq!(
+        env["events"][0]["errorCode"], "maven_bazel_no_effect",
+        "{env}"
+    );
+    write(
+        root,
+        "proj/.bazelrc",
+        b"common --repository_disable_download\n",
+    );
+    let env = ok(root, &["vendor"]);
+    assert_eq!(env["summary"]["applied"], 1, "{env}");
+
+    // No hub builds the jar: the refusal of a tree without a JVM build.
+    let tmp = checkout("other");
+    assert_refused(tmp.path(), "no_build_file", "no pom.xml");
+}
+
+/// What a run printed and how it ended: the exit code and both streams.
+type Said = (Option<i32>, String, String);
+
+/// [`spawn`], with `SOCKET_NO_BAZEL=1` when `off` is set: the switch for a
+/// project that Bazel does not build. The port of every loopback address
+/// is taken out of what the run printed: the download fixture listens on
+/// another one in every run.
+fn said(root: &Path, args: &[&str], json: bool, off: bool) -> Said {
+    let (mut cmd, _fixture) = command(root, args, json);
+    if off {
+        cmd.env("SOCKET_NO_BAZEL", "1");
+    }
+    let out = cmd.output().expect("run socket-patch");
+    let portless = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        let mut parts = text.split("127.0.0.1:");
+        let mut said = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            said.push_str("127.0.0.1:");
+            said.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
+        }
+        said
+    };
+    (
+        out.status.code(),
+        portless(&out.stdout),
+        portless(&out.stderr),
+    )
+}
+
+/// Makes the checkout of [`pinned_hub`] anew under `root`, which every
+/// checkout of a test shares so that no path differs between two runs:
+/// beside the Maven build of the fixture, or with the hub `alone`.
+fn remake(root: &Path, alone: bool) {
+    for dir in ["proj", "m2"] {
+        let _ = std::fs::remove_dir_all(root.join(dir));
+    }
+    fixture(root, Shape::Reactor, &[("foo", FOO_UUID)]);
+    if alone {
+        only_bazel(root);
+    }
+    pinned_hub(root, "foo");
+}
+
+/// `SOCKET_NO_BAZEL=1`, the switch for a project that Bazel does not
+/// build: `vendor` of a Maven patch whose jar a pinned hub builds is the
+/// run of the same checkout without its `MODULE.bazel`, to the byte: the
+/// exit code, both streams, as a program and as a person reads them, and
+/// every file. In a checkout only Bazel builds that is the refusal of a
+/// tree without a JVM build. Beside a Maven build it is the vendoring of
+/// that build alone: nothing is written for the hub and nothing is said of
+/// it, so a Bazel build that is there after all keeps the upstream jar.
+/// Without the variable each run writes for the hub.
+///
+/// The same over what an earlier run left in the block, which stays as it
+/// is: the refusal says nothing of the hub's entry, a run that vendors for
+/// a Maven build which came later names no file of the hub among those to
+/// commit, and a hosted entry stays where it is: in a checkout only Bazel
+/// builds it is none that the run ejects.
+#[test]
+fn the_switch_makes_a_vendored_run_the_run_without_the_workspace_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let module = root.join("proj/MODULE.bazel");
+    // What a run said, the workspace file it left, and every other file.
+    let run = |args: &[&str], json: bool, off: bool| {
+        let said = said(root, args, json, off);
+        let mut tree = snapshot(root);
+        (said, tree.remove("MODULE.bazel").flatten(), tree)
+    };
+    // In the checkout that `prepare` makes: the run without the workspace
+    // file, which the run with the switch equals and leaves its own
+    // workspace file as it was, and the run without the variable, which
+    // is another one.
+    let three = |prepare: &dyn Fn(), args: &[&str], json: bool| {
+        prepare();
+        std::fs::remove_file(&module).unwrap();
+        let without = run(args, json, false);
+        prepare();
+        let held = std::fs::read(&module).unwrap();
+        let off = run(args, json, true);
+        assert_eq!((&off.0, &off.2), (&without.0, &without.2), "{args:?}");
+        assert_eq!(off.1.as_ref(), Some(&held), "{args:?}: {off:?}");
+        prepare();
+        let beside = run(args, json, false);
+        assert_ne!(beside, off, "{args:?}");
+        (without.0, beside)
+    };
+    let unit = format!("{FOO_UNIT}/file/foo-1.0.jar");
+    for (alone, json) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (without, beside) = three(&|| remake(root, alone), &["vendor"], json);
+        assert_eq!(without.0, Some(i32::from(alone)), "{alone}: {without:?}");
+        assert!(beside.2.contains_key(&unit), "{alone} {json}: {beside:?}");
+    }
+
+    // A checkout only Bazel builds, which a run without the switch
+    // vendored for the hub: the refusal is the one of a tree without a
+    // JVM build, with no word of the entry, which stays.
+    let vendored = || {
+        remake(root, true);
+        ok(root, &["vendor"]);
+    };
+    let (without, beside) = three(&vendored, &["vendor"], true);
+    let refused: serde_json::Value = serde_json::from_str(&without.1).unwrap();
+    assert_eq!(without.0, Some(1), "{without:?}");
+    let why = refused["events"][0]["error"].as_str().unwrap_or_default();
+    assert!(why.ends_with("build at the project root"), "{without:?}");
+    assert_eq!(beside.0 .0, Some(0), "{beside:?}");
+
+    // A Maven build that came to that checkout later: the run vendors for
+    // it and names no file of the hub among those to commit.
+    let later = || {
+        remake(root, false);
+        let build = [
+            "proj/pom.xml",
+            "proj/a/pom.xml",
+            "proj/.mvn/wrapper/maven-wrapper.properties",
+        ];
+        let held = build.map(|rel| std::fs::read(root.join(rel)).unwrap());
+        only_bazel(root);
+        ok(root, &["vendor"]);
+        for (rel, bytes) in build.iter().zip(&held) {
+            write(root, rel, bytes);
+        }
+    };
+    let (without, beside) = three(&later, &["vendor"], false);
+    assert_eq!(without.0, Some(0), "{without:?}");
+    assert!(without.1.contains("Commit .socket/vendor/"), "{without:?}");
+    assert!(beside.0 .1.contains("Commit MODULE.bazel"), "{beside:?}");
+
+    // The hosted entry of the block stays as it is. In a checkout only
+    // Bazel builds it is no pin that the run ejects, whether the manifest
+    // holds its patch or not; without the variable the eject asks the API
+    // for the record of the patch. Beside a Maven build the run vendors
+    // the patch of the manifest for that build alone.
+    let hosted = FOO_BLOCK
+        .replace("local_repository", "http_file")
+        .replace(":local.bzl", ":http.bzl")
+        .replace(
+            &format!("    path = \"{FOO_UNIT}\",\n"),
+            &format!(
+                "    downloaded_file_path = \"v1/org/example/foo/1.0/foo-1.0.jar\",\n    sha256 = \
+                 \"{}\",\n    urls = [\"https://patch.socket.dev/patch-registry/maven/token/\
+                 {FOO_UUID}/maven2/org/example/foo/1.0-socket.1d3c1fd2/foo-1.0-socket.1d3c1fd2\
+                 .jar\"],\n",
+                "a".repeat(64)
+            ),
+        );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let api = runtime.block_on(wiremock::MockServer::start());
+    let records = api.uri();
+    for (alone, in_manifest) in [(true, true), (true, false), (false, true)] {
+        let pinned = || {
+            remake(root, alone);
+            write(
+                root,
+                "proj/MODULE.bazel",
+                format!("{HUB_MODULE}\n{hosted}").as_bytes(),
+            );
+            let manifest = root.join("proj/.socket/manifest.json");
+            let patches = std::fs::read(&manifest).unwrap();
+            let patches: serde_json::Value = serde_json::from_slice(&patches).unwrap();
+            let mut view = patches["patches"][purl("foo")].clone();
+            view["purl"] = purl("foo").into();
+            view["publishedAt"] = view["exportedAt"].clone();
+            let record = wiremock::ResponseTemplate::new(200).set_body_json(view);
+            let asked =
+                wiremock::Mock::given(wiremock::matchers::method("GET")).respond_with(record);
+            runtime.block_on(api.reset());
+            runtime.block_on(asked.mount(&api));
+            if !in_manifest {
+                std::fs::write(&manifest, "{\"patches\": {}}").unwrap();
+            }
+            // The entry is a hosted pin of the jar.
+            let (_, list) = socket(root, &["list"]);
+            let pin = |event: &&serde_json::Value| {
+                event["purl"] == purl("foo") && event["details"]["mode"] == "hosted"
+            };
+            let pins = list["events"].as_array().unwrap().iter().filter(pin);
+            let files: Vec<_> = pins.map(|pin| &pin["details"]["lockfiles"]).collect();
+            assert_eq!(files, [&serde_json::json!(["MODULE.bazel"])], "{list}");
+        };
+        let args = ["vendor", "--proxy-url", &records];
+        let (without, _) = three(&pinned, &args, true);
+        let code = Some(i32::from(alone && in_manifest));
+        assert_eq!(without.0, code, "{alone} {in_manifest}: {without:?}");
+    }
+}
+
+/// What a run without the switch wrote for a hub is seen and undone with
+/// `SOCKET_NO_BAZEL=1`, all of it: the entry of the block, the directory
+/// of the jar, its pair of `.bazelignore` and the ledger entry, in a
+/// checkout only Bazel builds and beside a Maven build. `list`, `vex`,
+/// the audit and `repair` say what they say without the variable, also of
+/// an entry whose jar the hub's lock no longer pins; `repair` puts a
+/// directory that was lost whole back where its jar is the vendored
+/// artifact; and each undo says what it says without the variable and
+/// leaves the checkout as it was before the run, to the byte.
+///
+/// Beside a Maven build the hub's directory is a copy that only a run
+/// without the variable writes: one that was lost is named by the audit,
+/// stays lost through a `vendor` with the variable, and the undo still
+/// takes its entry out.
+#[test]
+fn the_switch_leaves_what_a_vendored_run_wrote_for_a_hub_seen_and_undone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let foo = purl("foo");
+    let vex = root.join("vex.json");
+    let document = [
+        "vex",
+        "-O",
+        vex.to_str().unwrap(),
+        "--product",
+        "pkg:generic/x@1",
+    ];
+    for alone in [true, false] {
+        // The checkout before a run without the switch, and after it.
+        let vendor = || {
+            remake(root, alone);
+            let _ = std::fs::remove_file(&vex);
+            let pristine = snapshot(root);
+            ok(root, &["vendor"]);
+            (pristine, snapshot(root))
+        };
+        // The hub's lock, moved on to another version of the jar.
+        let moved = || {
+            let lock = root.join("proj/maven_install.json");
+            let text = std::fs::read_to_string(&lock).unwrap();
+            let bumped = text.replace("\"version\": \"1.0\"", "\"version\": \"1.1\"");
+            assert_ne!(bumped, text);
+            std::fs::write(&lock, bumped).unwrap();
+            text
+        };
+        let (pristine, vendored) = vendor();
+        let written = [
+            ".bazelignore".to_string(),
+            ".socket/vendor/state.json".to_string(),
+            format!("{FOO_UNIT}/REPO.bazel"),
+            format!("{FOO_UNIT}/file/foo-1.0.jar"),
+        ];
+        for file in &written {
+            let (before, after) = (pristine.get(file), vendored.get(file));
+            assert!(before.is_none() && after.is_some(), "{alone}: {file}");
+        }
+        let block = format!("{HUB_MODULE}\n{FOO_BLOCK}");
+        let held = vendored["MODULE.bazel"].as_deref();
+        assert_eq!(held, Some(block.as_bytes()), "{alone}");
+
+        // Seen: each command says what it says without the variable, and
+        // changes nothing. `repair` has nothing to do and names no patch.
+        let seen: [&[&str]; 4] = [&["list"], &document, &["vendor", "--check"], &["repair"]];
+        for args in seen {
+            let without = said(root, args, true, false);
+            assert_eq!(snapshot(root), vendored, "{alone} {args:?}");
+            vendor();
+            let with = said(root, args, true, true);
+            assert_eq!(with, without, "{alone} {args:?}");
+            assert_eq!(with.0, Some(0), "{alone} {args:?}: {with:?}");
+            let named = with.1.contains(&foo);
+            assert_eq!(named, args != ["repair"], "{alone} {args:?}: {with:?}");
+            assert_eq!(snapshot(root), vendored, "{alone} {args:?}");
+        }
+        // The same of an entry whose jar the lock no longer pins, at which
+        // Bazel stops: the audit names the undo, and the patch of a hub
+        // alone is not attested.
+        let stale: [(&[&str], bool); 4] = [
+            (&["list"], false),
+            (&document, alone),
+            (&["vendor", "--check"], true),
+            (&["repair"], false),
+        ];
+        for (args, fails) in stale {
+            moved();
+            let without = said(root, args, true, false);
+            vendor();
+            moved();
+            let with = said(root, args, true, true);
+            assert_eq!(with, without, "{alone} {args:?}");
+            assert_eq!(with.0, Some(i32::from(fails)), "{alone} {args:?}: {with:?}");
+            vendor();
+        }
+        // A directory that was lost whole, where its jar is the vendored
+        // artifact: `repair` puts every file of it back. Beside a Maven
+        // build no run with the variable does: the audit names it, and the
+        // undo takes its entry out.
+        std::fs::remove_dir_all(root.join("proj").join(FOO_UNIT)).unwrap();
+        if alone {
+            let repaired = said(root, &["repair"], true, true);
+            assert_eq!(repaired.0, Some(0), "{repaired:?}");
+            assert_eq!(snapshot(root), vendored, "{repaired:?}");
+        } else {
+            let lost = snapshot(root);
+            let audit = said(root, &["vendor", "--check"], true, true);
+            assert_eq!(audit.0, Some(1), "{audit:?}");
+            assert!(audit.1.contains(FOO_UNIT), "{audit:?}");
+            let again = said(root, &["vendor"], true, true);
+            assert_eq!((again.0, snapshot(root)), (Some(0), lost), "{again:?}");
+            let undone = said(root, &["vendor", "--revert"], true, true);
+            assert_eq!((undone.0, snapshot(root)), (Some(0), pristine.clone()));
+        }
+
+        // Undone, by each command.
+        let undos: [&[&str]; 3] = [
+            &["vendor", "--revert"],
+            &["rollback", &foo],
+            &["remove", &foo],
+        ];
+        for (undo, stale) in undos
+            .iter()
+            .flat_map(|undo| [(*undo, false), (*undo, true)])
+        {
+            // Each run of the undo, in the checkout as a run without the
+            // switch left it, with the lock moved on for the run when
+            // `stale` is set.
+            let undone = |off: bool| {
+                vendor();
+                let lock = stale.then(moved);
+                let ran = said(root, undo, true, off);
+                if let Some(lock) = lock {
+                    write(root, "proj/maven_install.json", lock.as_bytes());
+                }
+                assert_eq!(
+                    snapshot(root),
+                    pristine,
+                    "{alone} {undo:?} {stale}: {ran:?}"
+                );
+                ran
+            };
+            let (without, with) = (undone(false), undone(true));
+            assert_eq!(with, without, "{alone} {undo:?} {stale}");
+            assert_eq!(with.0, Some(0), "{alone} {undo:?} {stale}: {with:?}");
+        }
+    }
 }

@@ -4,7 +4,7 @@ use socket_patch_core::api::client::{
     build_proxy_fallback_client, get_api_client_with_overrides, hold_back_debug,
     is_fallback_candidate, ApiClient, ApiError,
 };
-use socket_patch_core::api::ranking::cmp_search_results;
+use socket_patch_core::api::ranking::{cmp_search_results, severity_order};
 use socket_patch_core::api::types::{
     PatchResponse, PatchSearchResult, SearchResponse, VulnerabilityResponse,
 };
@@ -42,23 +42,15 @@ pub use crate::commands::agent_download::{
     download_and_apply_patches_into, download_and_apply_patches_with, DownloadParams, DownloadRun,
 };
 use crate::commands::apply::ApplyRunReport;
-use crate::ecosystem_dispatch::{crawl_ecosystems, find_packages_for_rollback, partition_purls};
+use crate::ecosystem_dispatch::{
+    crawl_ecosystems_for_name, find_packages_for_rollback, installed_target_matches,
+    partition_purls,
+};
 use crate::json_envelope::{
     usage_error, Command as JsonCommand, Envelope, EnvelopeError, PatchAction as EventAction,
     PatchEvent, RunWarning, Status,
 };
 use crate::ui::{print_json, select_one, SelectError};
-
-/// Best-effort ecosystem extractor for a `pkg:<eco>/...` PURL. Used as
-/// the telemetry `ecosystem` field. Returns an empty string when the
-/// PURL is malformed — telemetry events should never block on input
-/// validation.
-fn ecosystem_from_purl(purl: &str) -> String {
-    purl.strip_prefix("pkg:")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("")
-        .to_string()
-}
 
 /// A fresh `get` envelope for this run (`dryRun` from the flags).
 fn new_envelope(common: &GlobalArgs) -> Envelope {
@@ -126,7 +118,14 @@ async fn report_fetch_failure(
     common: &GlobalArgs,
 ) -> i32 {
     let msg = error.to_string();
-    track_patch_fetch_failed(identifier, &msg, fallback_to_proxy, telemetry).await;
+    track_patch_fetch_failed(
+        identifier,
+        "patch_fetch_failed",
+        &msg,
+        fallback_to_proxy,
+        telemetry,
+    )
+    .await;
     report_error(common, "patch_fetch_failed", msg)
 }
 
@@ -334,14 +333,16 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// order [`select_patches`] resolves in, so a package's first entry is the
 /// one that will be applied. A `by-cve` / `by-ghsa` search can span
 /// several packages, hence the grouping. Severities are colored when
-/// `color` is on. Ends with a blank line.
+/// `color` is on. Under a patch's `Fixes:` line come the lines of what
+/// Socket `measured` about it ([`super::measured::lines`]), when it did.
+/// Ends with a blank line.
 fn format_search_results(
     patches: &[&PatchSearchResult],
     can_access_paid: bool,
     color: bool,
+    measured: &super::measured::Measured,
 ) -> String {
-    let mut patches: Vec<&PatchSearchResult> = patches.to_vec();
-    patches.sort_by(|a, b| natural_cmp(&a.purl, &b.purl).then_with(|| cmp_search_results(a, b)));
+    let patches = listing_order(patches);
 
     let mut out = format!(
         "Found {}:\n\n",
@@ -396,10 +397,52 @@ fn format_search_results(
                 .collect();
             out.push_str(&format!("     Fixes: {}\n", fixes.join(", ")));
         }
+        for line in measured
+            .get(&patch.uuid)
+            .map(super::measured::lines)
+            .unwrap_or_default()
+        {
+            out.push_str(&format!("     {line}\n"));
+        }
         out.push('\n');
     }
     out
 }
+
+/// The order a listing shows `patches` in ([`format_search_results`]): by
+/// package, each package's patches best ranked first.
+fn listing_order<'a>(patches: &[&'a PatchSearchResult]) -> Vec<&'a PatchSearchResult> {
+    let mut patches: Vec<&PatchSearchResult> = patches.to_vec();
+    patches.sort_by(|a, b| natural_cmp(&a.purl, &b.purl).then_with(|| cmp_search_results(a, b)));
+    patches
+}
+
+/// The patches of a listing whose measurements are asked for: the first
+/// [`MEASURED_LISTED`] in the order the listing shows them
+/// ([`listing_order`]), so a long listing has its measurements at the
+/// top, not scattered over rows further down.
+fn measured_uuids(listed: &[&PatchSearchResult]) -> Vec<String> {
+    listing_order(listed)
+        .into_iter()
+        .take(MEASURED_LISTED)
+        .map(|p| p.uuid.clone())
+        .collect()
+}
+
+/// What Socket measured about the patches a listing is about to show, for
+/// [`format_search_results`]: asked for only when someone is watching
+/// ([`super::measured::wanted`]), and only for the first
+/// [`MEASURED_LISTED`] of a long listing ([`measured_uuids`]).
+async fn measure_listed(
+    common: &GlobalArgs,
+    api_client: &ApiClient,
+    listed: &[&PatchSearchResult],
+) -> super::measured::Measured {
+    super::measured::fetch(common, api_client, measured_uuids(listed)).await
+}
+
+/// Most patches of one listing whose measurements are asked for.
+const MEASURED_LISTED: usize = 32;
 
 /// The stderr line naming the installed packages a package-name search
 /// matched (every one of them is searched).
@@ -416,22 +459,6 @@ fn format_matched_packages(purls: &[String]) -> String {
             many.join(", ")
         ),
     }
-}
-
-/// Every installed purl a package-name `target` selects, deduplicated and
-/// sorted (a monorepo can hold the same release in several places).
-fn installed_target_matches(
-    target: &Target,
-    packages: &[socket_patch_core::crawlers::CrawledPackage],
-) -> Vec<String> {
-    let mut purls: Vec<String> = packages
-        .iter()
-        .filter(|pkg| target.matches_package(&pkg.purl))
-        .map(|pkg| pkg.purl.clone())
-        .collect();
-    purls.sort();
-    purls.dedup();
-    purls
 }
 
 /// "Did you mean" for a name that matched nothing exactly: up to five
@@ -507,8 +534,8 @@ fn selection_prompted(
     can_access_paid: bool,
     common: &GlobalArgs,
 ) -> bool {
-    use std::io::IsTerminal;
-    selection_has_choice(candidates, can_access_paid, common) && std::io::stdin().is_terminal()
+    selection_has_choice(candidates, can_access_paid, common)
+        && crate::ui::attended(crate::ui::Stream::Stdin)
 }
 
 /// The "which patch will be installed" block printed before the prompt
@@ -525,6 +552,142 @@ fn format_selected_patches(selected: &[PatchSearchResult], color: bool) -> Strin
     }
     out.push('\n');
     out
+}
+
+/// Warning code (`--json`): the patch a `get` selected leaves advisories
+/// that another patch the account can download fixes. The merged patch
+/// that fixes them together is not published yet.
+pub(crate) const MERGED_PATCH_PENDING: &str = "merged_patch_pending";
+
+/// The selected patches whose package is waiting on a merged patch, as
+/// `(purl, ids)` in purl order: the advisories (by CVE, or by their own id
+/// when they have none) that the other `candidates` for the same purl fix
+/// and the selected patch does not. `candidates` are the patches the
+/// account can download. A package waits when they fix more advisories
+/// between them than any one of them does: Socket publishes one patch that
+/// fixes a package version's advisories together, after the single patches
+/// it combines, and that one is not among them yet. Without `paid` access
+/// only critical advisories count: the free tier's merged patch combines a
+/// package version's critical fixes, and a free patch for a lesser
+/// advisory is never part of one.
+///
+/// The release variants of a package (a wheel and its sdist) are one
+/// package here, and it waits only for what every selected variant leaves:
+/// the run installs one of them, and this is asked before it is known
+/// which.
+fn merge_pending(
+    candidates: &[PatchSearchResult],
+    selected: &[PatchSearchResult],
+    paid: bool,
+) -> Vec<(String, Vec<String>)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    // Per package: how it is shown, and the ids every variant seen so far
+    // leaves waiting.
+    let mut pending: BTreeMap<String, (String, BTreeSet<&str>)> = BTreeMap::new();
+    for patch in selected {
+        // What each advisory the candidates fix is shown as.
+        let mut offered: BTreeMap<&str, &[String]> = BTreeMap::new();
+        let group = || candidates.iter().filter(|c| c.purl == patch.purl);
+        for candidate in group() {
+            for (advisory, vuln) in &candidate.vulnerabilities {
+                if paid || severity_order(Some(&vuln.severity)) == 0 {
+                    offered.entry(advisory).or_insert(&vuln.cves);
+                }
+            }
+        }
+        let merged = group().any(|candidate| {
+            let fixes = &candidate.vulnerabilities;
+            offered.keys().all(|advisory| fixes.contains_key(*advisory))
+        });
+        let ids: BTreeSet<&str> = offered
+            .iter()
+            .filter(|(advisory, _)| !merged && !patch.vulnerabilities.contains_key(**advisory))
+            .flat_map(|(advisory, cves)| match cves.is_empty() {
+                true => vec![*advisory],
+                false => cves.iter().map(String::as_str).collect(),
+            })
+            .collect();
+        match pending.entry(PurlKey::new(&patch.purl).into_string()) {
+            std::collections::btree_map::Entry::Occupied(mut package) => {
+                package.get_mut().1.retain(|id| ids.contains(id));
+            }
+            std::collections::btree_map::Entry::Vacant(package) => {
+                let shown = normalize_purl(strip_purl_qualifiers(&patch.purl)).into_owned();
+                package.insert((shown, ids));
+            }
+        }
+    }
+    let mut pending: Vec<(String, Vec<String>)> = pending
+        .into_values()
+        .filter(|(_, ids)| !ids.is_empty())
+        .map(|(purl, ids)| (purl, ids.into_iter().map(str::to_string).collect()))
+        .collect();
+    pending.sort();
+    pending
+}
+
+/// What [`merge_pending`] found, for one package: the `--json` warning's
+/// detail.
+fn merge_pending_detail(purl: &str, ids: &[String]) -> String {
+    format!(
+        "the merged patch for {purl} is not ready yet: Socket is still processing it. {} \
+         unpatched until then; run `socket-patch scan` again later to apply it",
+        match ids {
+            [id] => format!("{id} stays"),
+            ids => format!("{} stay", ids.join(", ")),
+        }
+    )
+}
+
+/// How many waiting packages [`merge_pending_note`] names before it
+/// counts the rest.
+const MERGE_PENDING_NAMED: usize = 5;
+
+/// What a `get` prints when packages it patched are waiting on a merged
+/// patch ([`merge_pending`]): `scan`'s two closing lines, with the
+/// packages and what each one leaves unpatched between them. Short lines,
+/// so that a terminal does not wrap them. Ends with a newline.
+///
+/// ```text
+/// 1 merged patch is not ready yet: Socket is still processing it.
+///   pkg:npm/crypto-js@3.1.2: CVE-2023-46233 unpatched until then
+/// Run `socket-patch scan` again later to apply it.
+/// ```
+fn merge_pending_note(pending: &[(String, Vec<String>)], color: bool) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+    let one = pending.len() == 1;
+    let mut out = format!(
+        "{} {} not ready yet: Socket is still processing {}.\n",
+        crate::ui::paint(&pending.len().to_string(), "1;33", color),
+        if one {
+            "merged patch is"
+        } else {
+            "merged patches are"
+        },
+        if one { "it" } else { "them" },
+    );
+    for (purl, ids) in pending.iter().take(MERGE_PENDING_NAMED) {
+        out.push_str(&format!(
+            "  {purl}: {} unpatched until then\n",
+            ids.join(", ")
+        ));
+    }
+    if pending.len() > MERGE_PENDING_NAMED {
+        let more = pending.len() - MERGE_PENDING_NAMED;
+        out.push_str(&format!(
+            "  and {}\n",
+            crate::ui::plural(more, "more package", "more packages")
+        ));
+    }
+    let hint = format!(
+        "Run `socket-patch scan` again later to apply {}.",
+        if one { "it" } else { "them" }
+    );
+    out.push_str(&crate::ui::dim(&hint, color));
+    out.push('\n');
+    Some(out)
 }
 
 /// Number of distinct purls among skip records.
@@ -899,6 +1062,11 @@ async fn filter_to_installed_purls(
         let hosted = mode == super::scan::ScanMode::Hosted;
         let supplement = super::scan::project_lockfile_supplement(&ctx, &[], None, hosted).await;
         pnp_diags = supplement.unsupported;
+        // What was not read of a Bazel workspace's Maven hubs says nothing
+        // of patches that are for no Maven artifact.
+        let maven = accessible.iter().any(|p| p.purl.starts_with("pkg:maven/"));
+        let hub = socket_patch_core::bazel::maven::HUB_NOT_READ;
+        pnp_diags.retain(|diag| maven || diag.code != hub);
         if mode != super::scan::ScanMode::Agent {
             present.extend(supplement.entries.iter().map(|e| PurlKey::new(&e.purl)));
             // A hosted run's supplement also names the gems the lock
@@ -1299,7 +1467,8 @@ pub async fn run(args: GetArgs) -> i32 {
                 track_patch_fetched(
                     &patch.uuid,
                     &patch.tier,
-                    &ecosystem_from_purl(&patch.purl),
+                    &crate::telemetry_outcomes::ecosystem_of(&patch.purl),
+                    mode.cli_name(),
                     fallback_to_proxy,
                     &telemetry,
                 )
@@ -1378,6 +1547,7 @@ pub async fn run(args: GetArgs) -> i32 {
                 track_patch_fetch_failed(
                     &args.identifier,
                     "not_found",
+                    "not_found",
                     fallback_to_proxy,
                     &telemetry,
                 )
@@ -1435,9 +1605,13 @@ pub async fn run(args: GetArgs) -> i32 {
         TargetKind::Name => {
             status.set("Enumerating packages...");
             // `--ecosystems` scopes the crawl, so a name can only resolve
-            // inside the selected ecosystems.
+            // inside the selected ecosystems. A name resolves among every
+            // installed package, as its PURL would: a Python project with
+            // no environment of its own is otherwise crawled only for the
+            // packages it declares.
             let only = args.common.ecosystems.as_deref().filter(|l| !l.is_empty());
-            let (all_packages, _, _) = crawl_ecosystems(&args.common.crawler_options(), only).await;
+            let (all_packages, _, _) =
+                crawl_ecosystems_for_name(&args.common.crawler_options(), only).await;
 
             if all_packages.is_empty() {
                 status.finish();
@@ -1582,9 +1756,15 @@ pub async fn run(args: GetArgs) -> i32 {
                 // stdout itself starts with the result.
                 eprintln!();
             }
+            let measured = measure_listed(&args.common, &api_client, &all).await;
             print!(
                 "{}",
-                format_search_results(&all, search_response.can_access_paid_patches, color)
+                format_search_results(
+                    &all,
+                    search_response.can_access_paid_patches,
+                    color,
+                    &measured
+                )
             );
             println!("All available patches require a paid Socket plan.");
             println!("{}", crate::ui::PAID_UPGRADE);
@@ -1676,9 +1856,15 @@ pub async fn run(args: GetArgs) -> i32 {
             // terminal; stdout itself starts with the result.
             eprintln!();
         }
+        let measured = measure_listed(&args.common, &api_client, &listed).await;
         print!(
             "{}",
-            format_search_results(&listed, search_response.can_access_paid_patches, color)
+            format_search_results(
+                &listed,
+                search_response.can_access_paid_patches,
+                color,
+                &measured
+            )
         );
         let mut skip_lines = format_skip_summary(&narrow_skips);
         if args.common.verbose {
@@ -1726,6 +1912,24 @@ pub async fn run(args: GetArgs) -> i32 {
     {
         print!("{}", format_selected_patches(&selected, color));
     }
+    // The selection fixes less than the candidates do between them: the
+    // merged patch is not published yet. Say so, and that it is coming.
+    let waiting = merge_pending(
+        &accessible,
+        &selected,
+        search_response.can_access_paid_patches,
+    );
+    if !quiet {
+        if let Some(note) = merge_pending_note(&waiting, color) {
+            println!("{note}");
+        }
+    }
+    narrow_warnings.extend(waiting.iter().map(|(purl, ids)| {
+        (
+            MERGED_PATCH_PENDING.to_string(),
+            merge_pending_detail(purl, ids),
+        )
+    }));
 
     // Agent wet runs and vendored runs narrow variants in their download
     // engines. Hosted runs and agent previews need the same narrowing here.
@@ -1838,7 +2042,14 @@ async fn report_paid_required_uuid(
     telemetry: &TelemetryAuth,
     org_warnings: &[(String, String)],
 ) -> i32 {
-    track_patch_fetch_failed(patch_id, "paid_required", fallback_to_proxy, telemetry).await;
+    track_patch_fetch_failed(
+        patch_id,
+        "paid_required",
+        "paid_required",
+        fallback_to_proxy,
+        telemetry,
+    )
+    .await;
     if args.common.json {
         let mut env = new_envelope(&args.common);
         env.status = Status::PaidRequired;
@@ -2167,12 +2378,11 @@ async fn save_and_apply_patch(
 
     let mut apply_report: Option<ApplyRunReport> = None;
     if let Some(lock) = apply_lock {
-        if !quiet {
-            eprintln!();
-            eprintln!("Applying patches...");
-        }
+        // One patch, named on the save line above: the apply says its
+        // result in one line (`Applied 1 patch.`).
         apply_report = Some(
             run_nested_apply(
+                "get",
                 nested_apply_args(&args.common, &manifest_path, quiet),
                 args.common.json,
                 true,
@@ -2276,6 +2486,7 @@ fn get_download_params(args: &GetArgs, save_only: bool, persist_blobs: bool) -> 
         ecosystems: args.common.ecosystems.clone(),
         persist_blobs,
         patch_server_url: args.common.patch_server_url.clone(),
+        patch_mirror_url: args.common.patch_mirror_url.clone(),
     }
 }
 
@@ -2427,8 +2638,16 @@ async fn run_get_vendored(
             // Same failure telemetry as the vendor-step Err arm below: this
             // run exits 1 without vendoring anything.
             socket_patch_core::telemetry::track_patch_vendor_failed(
+                "get",
+                code,
                 detail,
                 args.common.dry_run,
+                &crate::telemetry_outcomes::uniform_outcomes(
+                    [(patch.purl.as_str(), patch.uuid.as_str())],
+                    socket_patch_core::telemetry::MODE_VENDORED,
+                    socket_patch_core::telemetry::OUTCOME_FAILED,
+                    Some(code),
+                ),
                 telemetry,
             )
             .await;
@@ -2467,6 +2686,7 @@ async fn run_get_vendored(
         ))
         .await
     };
+    let download_failures = download.failed_outcomes();
     let (dl_code, _, records) = download.into_envelope(&mut env);
 
     // The vendor step (scan's, verbatim): apply lock, in-memory staging
@@ -2475,6 +2695,7 @@ async fn run_get_vendored(
     // and over this run's client, then the run's telemetry. A per-patch
     // download failure does not skip it (scan parity).
     match super::scan::boxed_vendor_step(super::scan::VendorStep {
+        command: "get",
         common: &args.common,
         records,
         client: api_client.clone(),
@@ -2482,6 +2703,7 @@ async fn run_get_vendored(
         report_empty: true,
         prior: None,
         download_errors: dl_code != 0,
+        download_failures,
         telemetry_auth: telemetry,
         closing_lines: None,
     })
@@ -2522,7 +2744,7 @@ async fn run_get_vendored(
 mod tests {
     use super::*;
     use crate::commands::agent_download::{
-        base64_decode, files_with_both_hashes, format_record_skip, format_save_summary,
+        base64_decode, files_with_both_hashes, format_record_skip, format_save_line,
         nested_apply_args_from_params, severity_rank, write_blob_entry, APPLY_FAILED,
     };
     use socket_patch_core::crawlers::CrawlerOptions;
@@ -3151,6 +3373,7 @@ mod tests {
             description: "desc".into(),
             license: "MIT".into(),
             tier: "free".into(),
+            statistics: None,
         };
         let meta = patch_event_metadata(&patch);
         assert!(meta.as_object().unwrap().get("severity").is_none());
@@ -3181,6 +3404,7 @@ mod tests {
             description: "Fixes prototype pollution in minimist".into(),
             license: "MIT".into(),
             tier: "free".into(),
+            statistics: None,
         };
         let meta = patch_event_metadata(&patch);
         assert_eq!(meta["description"], "Fixes prototype pollution in minimist");
@@ -3222,6 +3446,7 @@ mod tests {
             description: String::new(),
             license: String::new(),
             tier: String::new(),
+            statistics: None,
         };
         let meta = patch_event_metadata(&patch);
         let ids: Vec<&str> = meta["vulnerabilities"]
@@ -3244,6 +3469,7 @@ mod tests {
             description: "desc".into(),
             license: "MIT".into(),
             tier: "free".into(),
+            statistics: None,
         };
         let meta = patch_event_metadata(&patch);
         // `severity` is intentionally omitted (not null) when there
@@ -3276,6 +3502,7 @@ mod tests {
             purl: purl.to_string(),
             code: code.to_string(),
             error: error.to_string(),
+            cause: None,
         }
     }
 
@@ -3428,6 +3655,47 @@ mod tests {
         assert_eq!(json["events"][1]["errorCode"], "user_patch_conflict");
     }
 
+    /// A copy the nested apply skipped as not supported yet (a compiled
+    /// conda build) is said for each copy: beside the applied copy of a
+    /// selected record, as the only outcome of a selected record whose
+    /// every copy was skipped, and for a record this run did not select.
+    #[test]
+    fn record_apply_outcome_says_each_copy_skipped_as_not_supported() {
+        let code = "conda_build_not_pypi_release";
+        let skip = |purl: &str, env_name: &str| {
+            PatchEvent::new(EventAction::Skipped, purl)
+                .with_reason(code, format!("{code}: conda built the copy in /{env_name}"))
+        };
+        let mixed = "pkg:pypi/pillow@12.3.0?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl";
+        let only_conda = "pkg:pypi/pyyaml@6.0.3?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl";
+        let unselected = "pkg:pypi/numpy@2.4.4?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl";
+        let report = ApplyRunReport {
+            applied: vec![mixed.into()],
+            skipped: vec![
+                skip(mixed, "default"),
+                skip(mixed, "test"),
+                skip(only_conda, "default"),
+                skip(unselected, "default"),
+            ],
+            ..ApplyRunReport::default()
+        };
+        let mut env = Envelope::new(JsonCommand::Get);
+        let recs = recorded(&[(mixed, "um"), (only_conda, "uo")]);
+        record_apply_outcome(&mut env, &recs, Some(&report), |_| Some("uu".into()));
+        assert_eq!(
+            outcomes(&env),
+            vec![
+                o("applied", mixed, "um", ""),
+                o("skipped", mixed, "um", code),
+                o("skipped", mixed, "um", code),
+                o("skipped", only_conda, "uo", code),
+                o("skipped", unselected, "uu", code),
+            ]
+        );
+        assert_eq!(env.status, Status::Success);
+        assert_ne!(env.events[1].reason, env.events[2].reason);
+    }
+
     #[test]
     fn record_apply_outcome_never_infers_a_write_from_exit_zero() {
         let mut env = Envelope::new(JsonCommand::Get);
@@ -3464,6 +3732,36 @@ mod tests {
         assert_eq!(env.events[0].error.as_deref(), Some("denied"));
         assert_eq!(env.status, Status::PartialFailure);
         assert!(env.error.is_none());
+    }
+
+    /// An incomplete patch (its files written, its compiled part not in
+    /// effect) reaches the caller as a failure of the nested apply under
+    /// its own code: the recorded patch is `failed` with that code and the
+    /// apply's words, never `applied`, and the run is a partial failure.
+    #[test]
+    fn record_apply_outcome_reports_an_incomplete_patch_under_its_own_code() {
+        let mut env = Envelope::new(JsonCommand::Get);
+        let purl = "pkg:gem/nokogiri@1.18.10?platform=ruby";
+        let report = report_with(
+            vec![failure(
+                purl,
+                "native_extension_not_rebuilt",
+                "the patch's files were written, but not built",
+            )],
+            &[],
+        );
+        let recs = recorded(&[(purl, "un")]);
+        record_apply_outcome(&mut env, &recs, Some(&report), |_| None);
+        assert_eq!(
+            outcomes(&env),
+            vec![o("failed", purl, "un", "native_extension_not_rebuilt")]
+        );
+        assert_eq!(
+            env.events[0].error.as_deref(),
+            Some("the patch's files were written, but not built")
+        );
+        assert_eq!(env.status, Status::PartialFailure);
+        assert_eq!(env.summary.applied, 0);
     }
 
     #[test]
@@ -3819,6 +4117,7 @@ mod tests {
             description: "desc".into(),
             license: "MIT".into(),
             tier: "free".into(),
+            statistics: None,
         }
     }
 
@@ -4088,6 +4387,7 @@ mod tests {
             ecosystems: None,
             persist_blobs: false,
             patch_server_url: None,
+            patch_mirror_url: None,
         }
     }
 
@@ -4202,6 +4502,140 @@ mod tests {
         assert!(vuln_labels(&HashMap::new()).is_empty());
     }
 
+    /// A candidate for `purl` fixing `advisories` (`(advisory id, cves)`).
+    fn candidate(purl: &str, uuid: &str, advisories: &[(&str, &[&str])]) -> PatchSearchResult {
+        PatchSearchResult {
+            uuid: uuid.to_string(),
+            purl: purl.to_string(),
+            published_at: String::new(),
+            description: String::new(),
+            license: String::new(),
+            tier: "free".to_string(),
+            vulnerabilities: advisories
+                .iter()
+                .map(|(id, cves)| ((*id).to_string(), vuln(cves, "critical", "")))
+                .collect(),
+        }
+    }
+
+    /// Two patches the account can download fix two advisories of one
+    /// package and none fixes both: whichever is selected, the other
+    /// advisory waits on the merged patch, and the note says that patch is
+    /// still being processed. A candidate that fixes both ends the wait.
+    #[test]
+    fn merge_pending_names_what_waits_on_a_merged_patch() {
+        const PURL: &str = "pkg:npm/crypto-js@3.1.2";
+        let a = candidate(PURL, "a", &[("GHSA-a", &["CVE-1"])]);
+        let b = candidate(PURL, "b", &[("GHSA-b", &[])]);
+        let other = candidate("pkg:npm/other@1.0.0", "o", &[("GHSA-o", &["CVE-9"])]);
+        let candidates = [a.clone(), b.clone(), other.clone()];
+        let one = std::slice::from_ref;
+
+        let waiting = merge_pending(&candidates, &[a.clone(), other.clone()], false);
+        assert_eq!(
+            waiting,
+            vec![(PURL.to_string(), vec!["GHSA-b".to_string()])]
+        );
+        assert_eq!(
+            merge_pending_note(&waiting, false).as_deref(),
+            Some(
+                "1 merged patch is not ready yet: Socket is still processing it.\n  \
+                 pkg:npm/crypto-js@3.1.2: GHSA-b unpatched until then\n\
+                 Run `socket-patch scan` again later to apply it.\n"
+            )
+        );
+        assert_eq!(
+            merge_pending(&candidates, one(&b), false),
+            vec![(PURL.to_string(), vec!["CVE-1".to_string()])]
+        );
+
+        // The free tier's merged patch combines the critical fixes: a free
+        // patch for a lesser advisory waits on nothing without paid
+        // access, and on the merged patch of them all with it.
+        let mut lesser = candidate(PURL, "h", &[("GHSA-h", &["CVE-7"])]);
+        for vuln in lesser.vulnerabilities.values_mut() {
+            vuln.severity = "HIGH".to_string();
+        }
+        let with_lesser = [a.clone(), lesser];
+        assert!(merge_pending(&with_lesser, one(&a), false).is_empty());
+        assert_eq!(
+            merge_pending(&with_lesser, one(&a), true),
+            vec![(PURL.to_string(), vec!["CVE-7".to_string()])]
+        );
+
+        // The merged patch is among the candidates: nothing waits, whether
+        // or not it is the one selected.
+        let merged = candidate(PURL, "m", &[("GHSA-a", &["CVE-1"]), ("GHSA-b", &[])]);
+        let with_merged = [a.clone(), b, merged.clone()];
+        assert!(merge_pending(&with_merged, &[merged], false).is_empty());
+        assert!(merge_pending(&with_merged, one(&a), false).is_empty());
+        // The release variants of one package are named once, however
+        // their purls spell the name.
+        const WHEEL: &str = "pkg:pypi/foo@1.0?artifact_id=whl";
+        const SDIST: &str = "pkg:pypi/Foo@1.0?artifact_id=tar-gz";
+        let variants = [
+            candidate(WHEEL, "w1", &[("GHSA-a", &["CVE-1"])]),
+            candidate(WHEEL, "w2", &[("GHSA-b", &["CVE-2"])]),
+            candidate(SDIST, "s1", &[("GHSA-a", &["CVE-1"])]),
+            candidate(SDIST, "s2", &[("GHSA-b", &["CVE-2"])]),
+        ];
+        let both = [variants[0].clone(), variants[2].clone()];
+        assert_eq!(
+            merge_pending(&variants, &both, false),
+            vec![("pkg:pypi/foo@1.0".to_string(), vec!["CVE-2".to_string()])]
+        );
+        // One variant already has its merged patch: the run may install
+        // that one, so nothing is said to wait.
+        let wheel_merged = candidate(
+            WHEEL,
+            "wm",
+            &[("GHSA-a", &["CVE-1"]), ("GHSA-b", &["CVE-2"])],
+        );
+        let mut with_merged = variants.to_vec();
+        with_merged.push(wheel_merged.clone());
+        let mixed = [wheel_merged, variants[2].clone()];
+        assert!(merge_pending(&with_merged, &mixed, false).is_empty());
+        // One candidate for the package (a CVE search finds only the
+        // patches that name the CVE): nothing is known to wait.
+        assert!(merge_pending(one(&a), one(&a), false).is_empty());
+        assert_eq!(merge_pending_note(&[], false), None);
+
+        // Several packages are listed, the first few by name.
+        let many: Vec<(String, Vec<String>)> = (1..=7)
+            .map(|n| (format!("pkg:npm/p{n}@1.0.0"), vec![format!("CVE-{n}")]))
+            .collect();
+        assert_eq!(
+            merge_pending_note(&many[..2], false).as_deref(),
+            Some(
+                "2 merged patches are not ready yet: Socket is still processing them.\n  \
+                 pkg:npm/p1@1.0.0: CVE-1 unpatched until then\n  \
+                 pkg:npm/p2@1.0.0: CVE-2 unpatched until then\n\
+                 Run `socket-patch scan` again later to apply them.\n"
+            )
+        );
+        let note = merge_pending_note(&many, false).unwrap();
+        assert!(
+            note.starts_with("7 merged patches are not ready yet"),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "  pkg:npm/p5@1.0.0: CVE-5 unpatched until then\n  and 2 more packages\n"
+            ),
+            "{note}"
+        );
+        assert!(!note.contains("p6"), "{note}");
+        assert_eq!(
+            merge_pending_detail(
+                "pkg:npm/b@1.0.0",
+                &["CVE-2".to_string(), "CVE-3".to_string()]
+            ),
+            "the merged patch for pkg:npm/b@1.0.0 is not ready yet: Socket is still \
+             processing it. CVE-2, CVE-3 stay unpatched until then; run `socket-patch scan` \
+             again later to apply it"
+        );
+    }
+
     #[test]
     fn patch_summary_line_shapes() {
         let mut m = HashMap::new();
@@ -4296,6 +4730,37 @@ mod tests {
         assert_eq!(natural_cmp("é2", "é10"), Ordering::Less);
     }
 
+    /// A long listing asks for the measurements of the patches at its
+    /// top: the first of them in the order it shows them, whatever order
+    /// the search returned them in. Measured in search order, they would
+    /// land on rows further down and leave the first ones bare.
+    #[test]
+    fn a_long_listing_measures_the_patches_it_shows_first() {
+        let total = MEASURED_LISTED + 8;
+        // As a search returns them: the reverse of how they are listed.
+        let found: Vec<PatchSearchResult> = (0..total)
+            .rev()
+            .map(|i| {
+                mk_patch(
+                    &format!("uuid-{i:02}"),
+                    &format!("pkg:npm/lodash@4.17.{i}"),
+                    "free",
+                    "2024-01-01",
+                )
+            })
+            .collect();
+        let found: Vec<&PatchSearchResult> = found.iter().collect();
+        let shown: Vec<String> = listing_order(&found)
+            .iter()
+            .map(|p| p.uuid.clone())
+            .collect();
+        assert_eq!(shown[0], "uuid-00");
+        assert_eq!(shown[total - 1], format!("uuid-{:02}", total - 1));
+        assert_eq!(measured_uuids(&found), shown[..MEASURED_LISTED]);
+        // A short one measures them all.
+        assert_eq!(measured_uuids(&found[..3]).len(), 3);
+    }
+
     #[test]
     fn search_results_listing_exact_text() {
         let a = with_vulns(
@@ -4307,7 +4772,8 @@ mod tests {
         );
         let mut b = mk_patch("uuid-b", "pkg:npm/lodash@4.17.2", "paid", "2024-01-01");
         b.description = String::new();
-        let out = format_search_results(&[&a, &b], false, false);
+        let none = crate::commands::measured::Measured::new();
+        let out = format_search_results(&[&a, &b], false, false, &none);
         assert_eq!(
             out,
             "Found 2 patches:\n\n\
@@ -4318,13 +4784,28 @@ mod tests {
              \x20    Description: desc-uuid-a\n\
              \x20    Fixes: CVE-2026-1 (HIGH), CVE-2026-2 (MODERATE)\n\n"
         );
-        let one = format_search_results(&[&a], true, false);
+        let one = format_search_results(&[&a], true, false, &none);
         assert!(one.starts_with("Found 1 patch:\n\n"), "{one}");
         assert_eq!(
-            format_search_results(&[], true, false),
+            format_search_results(&[], true, false, &none),
             "Found 0 patches:\n\n"
         );
-        let colored = format_search_results(&[&a], true, true);
+        // What Socket measured about a patch follows its `Fixes:` line.
+        let measured: crate::commands::measured::Measured = [(
+            "uuid-a".to_string(),
+            crate::commands::measured::tests::stats(2, 35, 35),
+        )]
+        .into();
+        assert_eq!(
+            format_search_results(&[&a], true, false, &measured),
+            "Found 1 patch:\n\n\
+             \x20 1. pkg:npm/lodash@4.17.10 [FREE]\n\
+             \x20    UUID: uuid-a\n\
+             \x20    Description: desc-uuid-a\n\
+             \x20    Fixes: CVE-2026-1 (HIGH), CVE-2026-2 (MODERATE)\n\
+             \x20    Verified: 2 of 2 exploits blocked, 35 of 35 tests passing\n\n"
+        );
+        let colored = format_search_results(&[&a], true, true, &none);
         assert!(
             colored.contains("CVE-2026-1 (\x1b[31mHIGH\x1b[0m)"),
             "{colored:?}"
@@ -4452,23 +4933,27 @@ mod tests {
     }
 
     #[test]
-    fn save_summary_lines() {
+    fn save_line_says_what_changed_in_one_line() {
         let m = Path::new(".socket/manifest.json");
         assert_eq!(
-            format_save_summary(m, 2, 0, 0, 0),
-            "Patches saved to .socket/manifest.json\n  Added: 2"
+            format_save_line(m, 2, 0, 0, 0),
+            "Saved 2 patches to .socket/manifest.json."
         );
         assert_eq!(
-            format_save_summary(m, 1, 1, 1, 1),
-            "Patches saved to .socket/manifest.json\n  Added: 1\n  Updated: 1\n  Skipped: 1\n  Failed: 1"
+            format_save_line(m, 1, 1, 1, 1),
+            "Saved 2 patches to .socket/manifest.json (1 updated, 1 skipped, 1 failed)."
         );
         assert_eq!(
-            format_save_summary(m, 0, 0, 2, 0),
-            "No changes to .socket/manifest.json\n  Added: 0\n  Skipped: 2"
+            format_save_line(m, 1, 0, 0, 0),
+            "Saved 1 patch to .socket/manifest.json."
         );
         assert_eq!(
-            format_save_summary(m, 0, 0, 0, 1),
-            "No changes to .socket/manifest.json\n  Added: 0\n  Failed: 1"
+            format_save_line(m, 0, 0, 2, 0),
+            "No changes to .socket/manifest.json (2 skipped)."
+        );
+        assert_eq!(
+            format_save_line(m, 0, 0, 0, 1),
+            "No changes to .socket/manifest.json (1 failed)."
         );
     }
 
@@ -4578,11 +5063,11 @@ mod tests {
         assert!(!selection_prompted(&two, false, &json));
         // A single free candidate is auto-picked.
         assert!(!selection_prompted(&one_plus_paid, false, &plain));
-        // Several free candidates prompt exactly when stdin is a terminal.
-        use std::io::IsTerminal;
+        // Several free candidates prompt exactly when someone is at the
+        // terminal on stdin.
         assert_eq!(
             selection_prompted(&two, false, &plain),
-            std::io::stdin().is_terminal()
+            crate::ui::attended(crate::ui::Stream::Stdin)
         );
     }
 
@@ -4788,6 +5273,7 @@ mod tests {
             // The vendor-detached posture this fn exists for.
             persist_blobs: false,
             patch_server_url: None,
+            patch_mirror_url: None,
         }
     }
 

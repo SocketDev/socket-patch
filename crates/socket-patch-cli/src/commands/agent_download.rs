@@ -309,30 +309,40 @@ pub(crate) fn files_with_both_hashes(patch: &PatchResponse) -> HashMap<String, P
     files
 }
 
-/// The summary after the multi-patch download loop. A run that changed
-/// nothing says so instead of claiming the patches were "saved".
-pub(crate) fn format_save_summary(
+/// The result line of a download that applies nothing after the save
+/// (`--save-only`): `Saved 2 patches to .socket/manifest.json (1 updated,
+/// 1 skipped).` A run that changed nothing says so instead of claiming the
+/// patches were saved.
+pub(crate) fn format_save_line(
     manifest_path: &Path,
     added: usize,
     updated: usize,
     skipped: usize,
     failed: usize,
 ) -> String {
-    let mut out = if added + updated > 0 {
-        format!("Patches saved to {}", manifest_path.display())
+    let saved = added + updated;
+    let mut out = if saved > 0 {
+        format!(
+            "Saved {} to {}",
+            crate::ui::plural(saved, "patch", "patches"),
+            manifest_path.display()
+        )
     } else {
         format!("No changes to {}", manifest_path.display())
     };
-    out.push_str(&format!("\n  Added: {added}"));
-    for (label, n) in [
-        ("Updated", updated),
-        ("Skipped", skipped),
-        ("Failed", failed),
-    ] {
-        if n > 0 {
-            out.push_str(&format!("\n  {label}: {n}"));
-        }
+    let notes: Vec<String> = [
+        (updated, "updated"),
+        (skipped, "skipped"),
+        (failed, "failed"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if !notes.is_empty() {
+        out.push_str(&format!(" ({})", notes.join(", ")));
     }
+    out.push('.');
     out
 }
 
@@ -388,6 +398,9 @@ pub struct DownloadParams {
     /// `--patch-server-url`: the extra origin whose URLs count as hosted
     /// when lockfile discovery reads the project's hosted pins.
     pub patch_server_url: Option<String>,
+    /// `--patch-mirror-url`: the patch-server mirror whose origin counts as
+    /// hosted the same way.
+    pub patch_mirror_url: Option<String>,
 }
 
 impl DownloadParams {
@@ -711,6 +724,10 @@ pub(crate) struct FetchBatch {
     events: Vec<PatchEvent>,
     /// Release-narrowing fallbacks (uninstalled base, no matching variant).
     warnings: Vec<String>,
+    /// Manifest store only: the patches left out because conda built every
+    /// installed copy as something other than the PyPI release (see
+    /// [`leave_out_patches_no_conda_build_takes`]), as `<purl>: <reason>`.
+    conda_refusals: Vec<String>,
     /// `Some("vendored")` for the ledger store (see [`tag_mode`]).
     mode: Option<&'static str>,
 }
@@ -756,19 +773,6 @@ pub(crate) const ALREADY_IN_MANIFEST: &str = "already_in_manifest";
 /// could not be rolled back first (see [`roll_back_replaced_patches`]).
 pub(crate) const REPLACED_PATCH_NOT_RESTORED: &str = "replaced_patch_not_restored";
 
-/// How to get the original files of the package `purl` back, as the start
-/// of a sentence. `bundle install` keeps an installed gem as it is, edits
-/// included, so a gem names the commands that reinstall it.
-fn reinstall_remedy(purl: &str) -> String {
-    match strip_purl_qualifiers(purl)
-        .strip_prefix("pkg:gem/")
-        .and_then(|rest| rest.split('@').next())
-    {
-        Some(gem) => format!("Run `bundle pristine {gem}` (or `gem pristine {gem}`)"),
-        None => "Reinstall the package".to_string(),
-    }
-}
-
 /// Run warning for an installed copy a replaced patch was not rolled back
 /// in, because the copy holds none of that patch's bytes.
 pub(crate) const REPLACED_PATCH_NOT_ON_COPY: &str = "replaced_patch_not_on_copy";
@@ -809,7 +813,7 @@ impl ReplacedRollback {
                  run this command again."
             )
         } else {
-            let remedy = reinstall_remedy(purl);
+            let remedy = crate::ui::reinstall_remedy(purl);
             format!(
                 "the recorded patch {old} could not be rolled back first: {why}. That \
                  patch stays recorded and applied. {remedy} to get the original files \
@@ -1130,7 +1134,7 @@ pub(crate) async fn roll_back_replaced_patches(
                  applied stays as it is. {} to get the original files back.",
                 normalize_purl(&purl),
                 why.trim_end_matches('.'),
-                reinstall_remedy(&purl)
+                crate::ui::reinstall_remedy(&purl)
             ),
         ));
     }
@@ -1188,8 +1192,10 @@ pub(crate) async fn vendored_download_refusals(
     prior: Option<&crate::ecosystem_dispatch::NpmCrawlSnapshot>,
 ) -> VendorRefusals {
     let cwd = params.cwd.as_path();
-    let origins =
-        crate::commands::hosted_unwind::patch_server_origins_of(params.patch_server_url.as_deref());
+    let origins = crate::commands::hosted_unwind::patch_server_origins_of(
+        params.patch_server_url.as_deref(),
+        params.patch_mirror_url.as_deref(),
+    );
     let pins = hosted_pins(cwd, origins.clone()).await;
     let options = params.crawler_options();
     let installed = crate::commands::vendor::installed_lookup(&options, prior);
@@ -1298,7 +1304,7 @@ pub(crate) async fn fetch_selected_patches(
     // The narrowing queries the API: show that something is happening
     // once selection (and get's confirm prompt) is done.
     let mut status = crate::ui::StatusLine::stderr(params.json, params.silent);
-    status.set("Preparing download...");
+    status.set("Preparing download");
     let (selected, warnings, views) = filter_to_installed_releases(
         selected,
         params.all_releases,
@@ -1307,16 +1313,25 @@ pub(crate) async fn fetch_selected_patches(
         api_client,
     )
     .await;
+    // Agent mode writes into the installed copies. A patch no copy can
+    // take, because conda built each of them as something other than the
+    // pure-Python PyPI release, is left out here instead of being recorded
+    // and then refused by every later `apply`. `--all-releases` asks for
+    // records other environments use, so it keeps them.
+    let (selected, conda_refusals) =
+        if matches!(store, RecordStore::Manifest(_)) && !params.all_releases {
+            leave_out_patches_no_conda_build_takes(selected, &params.crawler_options(), quiet).await
+        } else {
+            (selected, Vec::new())
+        };
     status.finish();
     prefetched.extend(views);
-    // No leading blank line: the caller's prompt or summary already ended
-    // its line.
-    if matches!(store, RecordStore::Manifest(_)) && !quiet {
-        eprintln!(
-            "Downloading {}...",
-            crate::ui::plural(selected.len(), "patch", "patches")
-        );
-    }
+    // The callers have already listed the patches (`scan`'s rows, `get`'s
+    // listing), so a downloaded patch is not named again here: the
+    // download shows on the status line. It shows only across each network
+    // wait below and is cleared before anything else can print, so a skip
+    // or error line never lands on it.
+    let mut progress = crate::ui::StatusLine::stderr(params.json, params.silent);
 
     let mut batch = FetchBatch {
         skipped: 0,
@@ -1326,6 +1341,7 @@ pub(crate) async fn fetch_selected_patches(
         reused: Vec::new(),
         events: Vec::new(),
         warnings,
+        conda_refusals,
         mode: match store {
             RecordStore::Ledger(_) => Some("vendored"),
             RecordStore::Manifest(_) => None,
@@ -1357,7 +1373,7 @@ pub(crate) async fn fetch_selected_patches(
         |uuid| async move { (uuid, hold_back_debug(api_client.fetch_patch(uuid)).await) },
     ));
 
-    for search_result in &selected {
+    for (done, search_result) in selected.iter().enumerate() {
         let (purl, uuid) = (search_result.purl.as_str(), search_result.uuid.as_str());
 
         // Refusal FIRST (the dry-run preview's precedence): a preserved
@@ -1414,18 +1430,23 @@ pub(crate) async fn fetch_selected_patches(
         // these turns.
         let view = match prefetched.remove(uuid) {
             Some(patch) => Ok(Some(patch)),
-            None => match views.next().await {
-                Some((planned, view)) if planned == uuid => view.release(),
-                // Unreachable (the plan mirrors this loop's checks); a
-                // live fetch keeps the outcome right regardless.
-                _ => {
-                    debug_assert!(
-                        false,
-                        "view prefetch plan out of step with the download loop"
-                    );
-                    api_client.fetch_patch(uuid).await
+            None => {
+                progress.progress("Downloading patches", done, selected.len());
+                let next = views.next().await;
+                progress.finish();
+                match next {
+                    Some((planned, view)) if planned == uuid => view.release(),
+                    // Unreachable (the plan mirrors this loop's checks); a
+                    // live fetch keeps the outcome right regardless.
+                    _ => {
+                        debug_assert!(
+                            false,
+                            "view prefetch plan out of step with the download loop"
+                        );
+                        api_client.fetch_patch(uuid).await
+                    }
                 }
-            },
+            }
         };
         let patch = match view {
             Ok(Some(patch)) => patch,
@@ -1466,9 +1487,9 @@ pub(crate) async fn fetch_selected_patches(
             },
         };
         if action == PatchAction::Skipped {
-            if !quiet {
-                eprintln!("{}", format_record_skip(&patch.purl, "already in manifest"));
-            }
+            // No line of its own: the caller has listed the patch, and the
+            // run's result says it (`Applied 0 of 1 patch: 1 already
+            // patched.`, `No changes to <manifest> (1 skipped).`).
             batch.events.push(
                 PatchEvent::new(EventAction::Skipped, patch.purl.as_str())
                     .with_uuid(patch.uuid.as_str())
@@ -1542,6 +1563,7 @@ pub(crate) async fn fetch_selected_patches(
             }
             _ => PatchEvent::new(EventAction::Downloaded, patch.purl.as_str()),
         };
+        // A replaced record is worth its line; a new one has been listed.
         if let PatchAction::Updated { old_uuid } = &action {
             if !quiet {
                 // Defensive: a malformed/short UUID in the store must not
@@ -1552,8 +1574,6 @@ pub(crate) async fn fetch_selected_patches(
                     crate::ui::short_uuid(old_uuid)
                 );
             }
-        } else if !quiet {
-            eprintln!("  [{tag}] {}", normalize_purl(&patch.purl));
         }
         event = event.with_uuid(patch.uuid.as_str()).with_details(details);
         batch.events.push(tag_mode(event, batch.mode));
@@ -1581,6 +1601,18 @@ pub(crate) struct DetachedDownload {
 }
 
 impl DetachedDownload {
+    /// The patches the phase could not download, as the run's telemetry
+    /// names them: the vendor step never sees these (it works from the
+    /// records that did download), so its event adds them.
+    pub(crate) fn failed_outcomes(&self) -> Vec<socket_patch_core::telemetry::PatchOutcome> {
+        crate::telemetry_outcomes::patch_outcomes_of(
+            self.events
+                .iter()
+                .filter(|event| event.action == EventAction::Failed),
+            socket_patch_core::telemetry::MODE_VENDORED,
+        )
+    }
+
     /// Fold the phase's events and warnings into `env` (records via
     /// [`Envelope::record`], so `summary` and `status` follow) and hand back
     /// the exit code and the records.
@@ -1602,6 +1634,77 @@ fn release_warnings(warnings: Vec<String>) -> Vec<RunWarning> {
         .into_iter()
         .map(|w| RunWarning::new(RELEASE_NARROWING, w))
         .collect()
+}
+
+/// Warning code: a PyPI patch was left out of an agent-mode run because
+/// conda built every installed copy as something other than the PyPI
+/// release the patch was made from.
+pub(crate) const CONDA_BUILD_NOT_PYPI_RELEASE: &str =
+    socket_patch_core::patch::conda_copy::REFUSAL_CODE;
+
+/// The PyPI patches of `selected` that at least one installed copy can
+/// take, and a `<purl>: <reason>` line for each one left out: every copy
+/// of its package is a conda build the patch is never applied to (a
+/// compiled build, or one nothing shows to be pure Python; see
+/// `socket_patch_core::patch::conda_copy`). A package that is not
+/// installed, or has a copy pip or uv installed, keeps its patch. Whether
+/// a pure-Python conda build's files are the release's is the apply
+/// engine's check, as for any other copy.
+///
+/// A record left out beside a kept one of the same release has no line:
+/// it is only not the installed distribution (the platform wheel's record
+/// beside the pure wheel's, for a pure-Python conda build), and the kept
+/// record patches the package.
+async fn leave_out_patches_no_conda_build_takes(
+    selected: Vec<PatchSearchResult>,
+    crawler_options: &CrawlerOptions,
+    quiet: bool,
+) -> (Vec<PatchSearchResult>, Vec<String>) {
+    use socket_patch_core::patch::conda_copy::static_refusal;
+    let pypi: Vec<String> = selected
+        .iter()
+        .filter(|sr| Ecosystem::from_purl(&sr.purl) == Some(Ecosystem::Pypi))
+        .map(|sr| sr.purl.clone())
+        .collect();
+    if pypi.is_empty() {
+        return (selected, Vec::new());
+    }
+    let copies =
+        find_all_packages_for_rollback(&partition_purls(&pypi, None), crawler_options, true).await;
+    let mut kept = Vec::with_capacity(selected.len());
+    // (base purl, line) of each record left out.
+    let mut left_out: Vec<(String, String)> = Vec::new();
+    for sr in selected {
+        let mut reason = None;
+        for copy in copies.get(&sr.purl).map(Vec::as_slice).unwrap_or_default() {
+            reason = static_refusal(&sr.purl, copy).await;
+            if reason.is_none() {
+                break;
+            }
+        }
+        match reason {
+            Some(reason) => left_out.push((
+                strip_purl_qualifiers(&sr.purl).to_string(),
+                format!("{}: {reason}", normalize_purl(&sr.purl)),
+            )),
+            None => kept.push(sr),
+        }
+    }
+    let refused: Vec<String> = left_out
+        .into_iter()
+        .filter(|(base, _)| {
+            !kept
+                .iter()
+                .any(|sr| strip_purl_qualifiers(&sr.purl) == base.as_str())
+        })
+        .map(|(_, line)| line)
+        .collect();
+    if !quiet {
+        for line in &refused {
+            eprintln!("  [note] {line}");
+        }
+    }
+    (kept, refused)
 }
 
 /// Warning code: release narrowing kept every variant of a base (the base
@@ -1814,6 +1917,33 @@ pub(crate) fn nested_apply_args_from_params(
     nested_apply_args(&common, manifest_path, params.quiet())
 }
 
+/// The patches an agent-mode download pass reached, as its telemetry
+/// names them: a patch fetched in place of an older one is `downloaded`
+/// like any other.
+fn fetched_outcomes(events: &[PatchEvent]) -> Vec<socket_patch_core::telemetry::PatchOutcome> {
+    let events: Vec<PatchEvent> = events
+        .iter()
+        .map(|event| PatchEvent {
+            action: match event.action {
+                EventAction::Updated => EventAction::Downloaded,
+                action => action,
+            },
+            ..event.clone()
+        })
+        .collect();
+    crate::telemetry_outcomes::patch_outcomes_of(&events, socket_patch_core::telemetry::MODE_AGENT)
+}
+
+/// The command an engine run's telemetry reports: the one whose envelope
+/// it fills. `scan` and `get` are the engine's two callers; both pass
+/// their own envelope, printed or not.
+pub(crate) fn telemetry_command(env: &Envelope) -> &'static str {
+    match env.command {
+        EnvelopeCommand::Scan => "scan",
+        _ => "get",
+    }
+}
+
 /// Run the nested `apply` step with `common` (see [`nested_apply_args`])
 /// on the caller's `client`, under the apply `lock` the caller took for
 /// its manifest write — one lock window for download → manifest write →
@@ -1827,6 +1957,7 @@ pub(crate) fn nested_apply_args_from_params(
 /// opt-in on the top-level command only, never on this internal
 /// invocation.
 pub(crate) async fn run_nested_apply(
+    command: &'static str,
     common: GlobalArgs,
     json: bool,
     report_user_patch_skips: bool,
@@ -1844,6 +1975,7 @@ pub(crate) async fn run_nested_apply(
         nested: Some(super::apply::NestedApply {
             caller_json: json,
             report_user_patch_skips,
+            command,
         }),
     };
     // The nested apply runs on the host's client: seeded, never rebuilt.
@@ -1927,6 +2059,12 @@ pub(crate) fn record_apply_outcome(
             env.warnings.push(warning.clone());
         }
     }
+    // A copy skipped as not supported yet (a compiled conda build) is one
+    // copy's outcome, not its package's: another copy of the same record
+    // may have been patched. Its events are recorded on their own below,
+    // one per copy.
+    let unsupported_copy =
+        |skip: &PatchEvent| skip.error_code.as_deref() == Some(CONDA_BUILD_NOT_PYPI_RELEASE);
     let mut failed_any = false;
     for (purl, uuid) in recorded {
         if let Some(failure) = report
@@ -1934,16 +2072,14 @@ pub(crate) fn record_apply_outcome(
             .iter()
             .find(|f| apply_key_covers(&f.purl, purl))
         {
-            env.record(
-                PatchEvent::new(EventAction::Failed, purl.as_str())
-                    .with_uuid(uuid.as_str())
-                    .with_error(failure.code.as_str(), failure.error.as_str()),
-            );
+            env.record(failure.event(purl.as_str()).with_uuid(uuid.as_str()));
             failed_any = true;
         } else if let Some(skip) = report.skipped.iter().find(|skip| {
-            skip.purl
-                .as_deref()
-                .is_some_and(|key| apply_key_covers(key, purl))
+            !unsupported_copy(skip)
+                && skip
+                    .purl
+                    .as_deref()
+                    .is_some_and(|key| apply_key_covers(key, purl))
         }) {
             let mut event = skip.clone().with_uuid(uuid);
             event.purl = Some(purl.clone());
@@ -1952,6 +2088,14 @@ pub(crate) fn record_apply_outcome(
             env.record(
                 PatchEvent::new(EventAction::Applied, purl.as_str()).with_uuid(uuid.as_str()),
             );
+        } else if report.skipped.iter().any(|skip| {
+            unsupported_copy(skip)
+                && skip
+                    .purl
+                    .as_deref()
+                    .is_some_and(|key| apply_key_covers(key, purl))
+        }) {
+            // Every copy of it was skipped that way: said below.
         } else if report.code == 0 {
             record_apply_skip(
                 env,
@@ -1966,11 +2110,37 @@ pub(crate) fn record_apply_outcome(
     }
     // The nested apply covers the whole manifest, so its other skips
     // (`already_patched`, `vendored`, ...) belong to packages this run did
-    // not select; only a user-patch conflict found after selection is news.
+    // not select. Two are news all the same: a user-patch conflict found
+    // after selection, and a copy left unpatched because it is not
+    // supported yet (a compiled conda build), which would otherwise go
+    // unsaid, the nested apply being silent under `--json`.
     for skip in &report.skipped {
         let Some(key) = skip.purl.as_deref() else {
             continue;
         };
+        if unsupported_copy(skip) {
+            let mut event = skip.clone();
+            if let Some((purl, uuid)) = recorded
+                .iter()
+                .find(|(purl, _)| apply_key_covers(key, purl))
+            {
+                event.purl = Some(purl.clone());
+                event.uuid = Some(uuid.clone());
+            } else if event.uuid.is_none() {
+                event.uuid = uuid_of(key);
+            }
+            // Once per copy: the reason names it.
+            let said = env.events.iter().any(|existing| {
+                existing.action == EventAction::Skipped
+                    && existing.error_code == event.error_code
+                    && existing.purl == event.purl
+                    && existing.reason == event.reason
+            });
+            if !said {
+                env.record(event);
+            }
+            continue;
+        }
         if skip.error_code.as_deref() != Some(super::user_patches::CONFLICT)
             || recorded.iter().any(|(purl, _)| apply_key_covers(key, purl))
             || report
@@ -2001,8 +2171,7 @@ pub(crate) fn record_apply_outcome(
             continue;
         }
         appended.push(&failure.purl);
-        let mut event = PatchEvent::new(EventAction::Failed, failure.purl.as_str())
-            .with_error(failure.code.as_str(), failure.error.as_str());
+        let mut event = failure.event(failure.purl.as_str());
         if let Some(uuid) = uuid_of(&failure.purl) {
             event = event.with_uuid(uuid);
         }
@@ -2216,6 +2385,14 @@ pub async fn download_and_apply_patches_into(
     // single-uuid flow's summary in `save_and_apply_patch`; their sum gates
     // the apply step.
     let downloaded = batch.fetched.len();
+    // Telemetry: the patch records this run fetched. `get <uuid>` reports
+    // its own fetch; every other agent-mode download comes through here.
+    socket_patch_core::telemetry::track_patches_fetched(
+        telemetry_command(env),
+        &fetched_outcomes(&batch.events),
+        &socket_patch_core::telemetry::TelemetryAuth::for_client(run.api_client),
+    )
+    .await;
     let mut updated = 0usize;
     let mut new_blobs: Vec<String> = Vec::new();
     // `(purl, uuid)` of every selected patch now recorded: the fetched ones
@@ -2294,6 +2471,12 @@ pub async fn download_and_apply_patches_into(
     // later. (`scan` never hits this: it filters vendored purls before
     // download.) The nested apply below skips the vendored purl either way.
     let mut warnings = release_warnings(batch.warnings);
+    warnings.extend(
+        batch
+            .conda_refusals
+            .into_iter()
+            .map(|detail| RunWarning::new(CONDA_BUILD_NOT_PYPI_RELEASE, detail)),
+    );
     warnings.extend(rollback_warnings);
     warn_on_vendored_uuid_drift(&params.project_root(), quiet, &changed, &mut warnings).await;
     if !recorded.is_empty() {
@@ -2302,26 +2485,24 @@ pub async fn download_and_apply_patches_into(
     }
     env.warnings.extend(warnings);
 
-    if !quiet {
-        eprintln!();
+    // The apply below says the run's result. With no apply to follow
+    // (`--save-only`), the save is the result.
+    if !quiet && apply_lock.is_none() {
         eprintln!(
             "{}",
-            format_save_summary(&manifest_path, added, updated, batch.skipped, batch.failed)
+            format_save_line(&manifest_path, added, updated, batch.skipped, batch.failed)
         );
     }
 
     // Auto-apply unless --save-only (the lock decision above).
     let mut apply_report: Option<ApplyRunReport> = None;
     if let Some(lock) = apply_lock {
-        if !quiet {
-            eprintln!();
-            eprintln!("Applying patches...");
-        }
         // Past the network, about to write to installed packages: a
         // hot-patch pass is no longer dropped at its time limit.
         crate::hot_patch::mark_apply_started();
         apply_report = Some(
             run_nested_apply(
+                telemetry_command(env),
                 nested_apply_args_from_params(params, run, &manifest_path),
                 params.json,
                 !params.user_patch_skips_reported,
@@ -2341,30 +2522,59 @@ pub async fn download_and_apply_patches_into(
     run_outcome(batch.failed > 0, apply_failed)
 }
 
-/// The install command whose fresh run undoes the in-place patches of an
+/// The install commands whose fresh run undoes the in-place patches of an
 /// ecosystem's packages: the package manager the project's lockfile names
 /// (`has_file` answers for the project root), else the ecosystem's default.
-/// `None` where no one install step does (Maven, Gradle, sbt), or where
-/// none undoes the patch (Go builds from the committed copies).
-fn install_command(ecosystem: Ecosystem, has_file: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+/// Empty where no one install step does (Maven, Gradle, sbt), or where
+/// none undoes the patch (Go builds from the committed copies). A Python
+/// project pixi installs gets `pixi install` beside any other tool's
+/// install: pixi keeps its own environments, whatever venv that tool
+/// fills. Beside pixi's files `pip install` is named only when a file pip
+/// installs from is there too.
+fn install_commands(ecosystem: Ecosystem, has_file: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
     use socket_patch_core::constants::npm_family::{BUN_LOCK, BUN_LOCKB, PNPM_LOCK, VLT_LOCK};
-    Some(match ecosystem {
-        Ecosystem::Npm if has_file(PNPM_LOCK) => "pnpm install",
-        Ecosystem::Npm if has_file("yarn.lock") => "yarn install",
-        Ecosystem::Npm if has_file(BUN_LOCK) || has_file(BUN_LOCKB) => "bun install",
-        Ecosystem::Npm if has_file(VLT_LOCK) => "vlt install",
-        Ecosystem::Npm => "npm install",
-        Ecosystem::Pypi if has_file("uv.lock") => "uv sync",
-        Ecosystem::Pypi if has_file("poetry.lock") => "poetry install",
-        Ecosystem::Pypi if has_file("Pipfile.lock") => "pipenv install",
-        Ecosystem::Pypi if has_file("pdm.lock") => "pdm install",
-        Ecosystem::Pypi => "pip install",
-        Ecosystem::Gem => "bundle install",
-        Ecosystem::Composer => "composer install",
-        Ecosystem::Cargo => "cargo fetch",
-        Ecosystem::Nuget => "dotnet restore",
-        Ecosystem::Golang | Ecosystem::Maven | Ecosystem::Deno => return None,
-    })
+    let one = |command: &'static str| vec![command];
+    match ecosystem {
+        Ecosystem::Npm if has_file(PNPM_LOCK) => one("pnpm install"),
+        Ecosystem::Npm if has_file("yarn.lock") => one("yarn install"),
+        Ecosystem::Npm if has_file(BUN_LOCK) || has_file(BUN_LOCKB) => one("bun install"),
+        Ecosystem::Npm if has_file(VLT_LOCK) => one("vlt install"),
+        Ecosystem::Npm => one("npm install"),
+        Ecosystem::Pypi => {
+            let mut commands: Vec<&'static str> = [
+                ("uv.lock", "uv sync"),
+                ("poetry.lock", "poetry install"),
+                ("Pipfile.lock", "pipenv install"),
+                ("pdm.lock", "pdm install"),
+            ]
+            .into_iter()
+            .find(|(lock, _)| has_file(lock))
+            .map(|(_, command)| command)
+            .into_iter()
+            .collect();
+            let other_tool = !commands.is_empty();
+            // pixi links the packages of a project into its own
+            // environments, conda and PyPI ones alike.
+            use socket_patch_core::crawlers::pixi_env::{PIP_INSTALL_FILES, PIXI_FILES};
+            let pixi = PIXI_FILES.iter().any(|file| has_file(file));
+            if pixi {
+                commands.push("pixi install");
+            }
+            // With no other tool's lock, pip installs the project; beside
+            // pixi's files only when a file pip installs from is there too
+            // (the crawl then also reads the interpreter on `PATH`).
+            let pip_files = PIP_INSTALL_FILES.iter().any(|file| has_file(file));
+            if !other_tool && (!pixi || pip_files) {
+                commands.push("pip install");
+            }
+            commands
+        }
+        Ecosystem::Gem => one("bundle install"),
+        Ecosystem::Composer => one("composer install"),
+        Ecosystem::Cargo => one("cargo fetch"),
+        Ecosystem::Nuget => one("dotnet restore"),
+        Ecosystem::Golang | Ecosystem::Maven | Ecosystem::Deno => Vec::new(),
+    }
 }
 
 /// The "Next steps:" block that ends a wet agent-mode run (`get`,
@@ -2395,7 +2605,7 @@ pub(crate) fn next_steps(
     let has_file = |name: &str| project_root.join(name).is_file();
     let mut installs: Vec<&str> = ecosystems
         .iter()
-        .filter_map(|ecosystem| install_command(*ecosystem, &has_file))
+        .flat_map(|ecosystem| install_commands(*ecosystem, &has_file))
         .collect();
     installs.sort_unstable();
     installs.dedup();
@@ -2489,6 +2699,8 @@ mod tests {
             ("bun.lock", "pkg:npm/a@1", "bun install"),
             ("uv.lock", "pkg:pypi/a@1", "uv sync"),
             ("poetry.lock", "pkg:pypi/a@1", "poetry install"),
+            ("pixi.lock", "pkg:pypi/a@1", "pixi install"),
+            ("pixi.toml", "pkg:pypi/a@1", "pixi install"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(lock), "").unwrap();
@@ -2499,11 +2711,118 @@ mod tests {
             );
         }
 
+        // pixi keeps its own environments beside another tool's venv: both
+        // installs undo a patch.
+        let both = tempfile::tempdir().unwrap();
+        for file in ["uv.lock", "pixi.toml"] {
+            std::fs::write(both.path().join(file), "").unwrap();
+        }
+        let named = steps(&["pkg:pypi/a@1"], both.path());
+        assert!(
+            named[2].contains("after every `pixi install` and `uv sync`,"),
+            "{named:?}"
+        );
+
+        // A file pip installs from beside pixi's: pip fills the
+        // interpreter on `PATH`, which the crawl reads too.
+        let pip_too = tempfile::tempdir().unwrap();
+        for file in ["requirements.txt", "pixi.toml"] {
+            std::fs::write(pip_too.path().join(file), "").unwrap();
+        }
+        let named = steps(&["pkg:pypi/a@1"], pip_too.path());
+        assert!(
+            named[2].contains("after every `pip install` and `pixi install`,"),
+            "{named:?}"
+        );
+
         // No single install command: the step still says when to re-apply.
         let maven = steps(&["pkg:maven/g/a@1"], root);
         assert!(
             maven[2].contains("after every dependency install,"),
             "{maven:?}"
+        );
+    }
+
+    /// Agent mode records only what an installed copy can take. A compiled
+    /// conda build takes no PyPI patch, so its patch is left out with the
+    /// reason; a pure-Python conda build, a wheel uv installed into the
+    /// same environment, a package that is not installed and another
+    /// ecosystem's patch are all kept.
+    #[tokio::test]
+    async fn patches_no_conda_build_takes_are_left_out_of_an_agent_run() {
+        fn selection(purl: &str) -> PatchSearchResult {
+            PatchSearchResult {
+                uuid: "20000001-0000-4001-8001-000000000099".to_string(),
+                purl: purl.to_string(),
+                published_at: String::new(),
+                description: String::new(),
+                license: String::new(),
+                tier: "free".to_string(),
+                vulnerabilities: HashMap::new(),
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        std::fs::write(project.join("pixi.toml"), "[workspace]\n").unwrap();
+        let prefix = project.join(".pixi").join("envs").join("default");
+        std::fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+        let site = if cfg!(windows) {
+            prefix.join("Lib").join("site-packages")
+        } else {
+            prefix.join("lib").join("python3.13").join("site-packages")
+        };
+        let install = |name: &str, version: &str, installer: &str, purelib: bool| {
+            let dist = site.join(format!("{name}-{version}.dist-info"));
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(
+                dist.join("METADATA"),
+                format!("Metadata-Version: 2.4\nName: {name}\nVersion: {version}\n"),
+            )
+            .unwrap();
+            std::fs::write(dist.join("INSTALLER"), format!("{installer}\n")).unwrap();
+            std::fs::write(
+                dist.join("WHEEL"),
+                format!("Wheel-Version: 1.0\nRoot-Is-Purelib: {purelib}\n"),
+            )
+            .unwrap();
+        };
+        install("pillow", "12.3.0", "conda", false);
+        install("certifi", "2026.7.22", "conda", true);
+        install("numpy", "2.4.4", "uv-pixi", false);
+
+        let compiled = "pkg:pypi/pillow@12.3.0?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl";
+        let kept = [
+            "pkg:npm/minimist@1.2.2",
+            "pkg:pypi/certifi@2026.7.22?artifact_id=py3-none-any-whl",
+            "pkg:pypi/numpy@2.4.4?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl",
+            "pkg:pypi/requests@2.33.1?artifact_id=py3-none-any-whl",
+        ];
+        let mut selected: Vec<PatchSearchResult> = kept.iter().map(|p| selection(p)).collect();
+        selected.insert(2, selection(compiled));
+        // The platform wheel's record of a release whose pure wheel's
+        // record is kept: left out too (a conda build is never a platform
+        // wheel), with nothing to report, since the package is patched.
+        selected.insert(
+            1,
+            selection(
+                "pkg:pypi/certifi@2026.7.22?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl",
+            ),
+        );
+        let options = CrawlerOptions {
+            cwd: project.to_path_buf(),
+            global: false,
+            global_prefix: None,
+        };
+        let (taken, refused) =
+            leave_out_patches_no_conda_build_takes(selected, &options, true).await;
+        let taken: Vec<&str> = taken.iter().map(|sr| sr.purl.as_str()).collect();
+        assert_eq!(taken, kept);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].starts_with("pkg:pypi/pillow@12.3.0")
+                && refused[0].contains(CONDA_BUILD_NOT_PYPI_RELEASE)
+                && refused[0].contains("compiled conda package"),
+            "{refused:?}"
         );
     }
 

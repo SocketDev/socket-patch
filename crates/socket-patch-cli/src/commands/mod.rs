@@ -9,12 +9,16 @@ pub mod hosted_bundle;
 pub(crate) mod hosted_unwind;
 pub mod list;
 pub(crate) mod lock_cli;
+pub(crate) mod measured;
 pub(crate) mod projects_below;
 pub(crate) mod pypi_reinstall;
+pub(crate) mod registry_gc;
 pub mod remove;
 pub mod repair;
+pub mod report;
 pub mod rollback;
 pub mod scan;
+pub mod show;
 pub mod update;
 pub(crate) mod user_patches;
 pub mod vendor;
@@ -22,6 +26,7 @@ pub(crate) mod vendor_orphans;
 pub(crate) mod vendored_backend;
 pub mod vex;
 pub(crate) mod vex_consumed;
+pub(crate) mod vex_grype;
 pub(crate) mod vex_sources;
 pub(crate) mod vlt_heal;
 
@@ -49,6 +54,147 @@ pub(crate) const VENDORED_MODE_LABEL: &str = "vendored";
 /// unwound, or consulted for ownership of a global copy.
 pub(crate) fn project_state_in_scope(common: &crate::args::GlobalArgs) -> bool {
     !common.is_global()
+}
+
+/// In a Bazel workspace the root's `.bazelignore` names the directories of
+/// the project's patched Go module copies, of the vendored crates a crate
+/// hub builds, and of the patched Maven jars that vendored mode keeps for a
+/// rules_jvm_external hub, so that Bazel and gazelle read no package there
+/// (`socket_patch_core::bazel::ignore`), and the root's `.bazelrc` names
+/// the directory of each patched wheel that vendored mode committed as a
+/// download cache of Bazel, so that the build takes the wheel from there
+/// (`socket_patch_core::vendor::pypi_distdir`). A command that can write
+/// or remove such a copy calls this once, after the last step that can
+/// change a copy or take one back and before it gives up its apply lock.
+/// Nothing is done in a dry run or a `--global` run, and a run whose
+/// `--ecosystems` leaves `golang`, `cargo`, `maven` or `pypi` out only takes away
+/// that ecosystem's pair of a copy that is gone. So does the prune pass of
+/// a scan, which comes here after its scan has (`adds` false) and can only
+/// have removed a copy: a file it cannot write is left to the next
+/// command's warning.
+///
+/// A human run is told here that a file changed, or why it could not be;
+/// the result is that warning again, for the command's envelope.
+pub(crate) async fn sync_bazelignore(
+    common: &crate::args::GlobalArgs,
+    adds: bool,
+) -> Vec<crate::json_envelope::RunWarning> {
+    use socket_patch_core::bazel::{distdir, ignore};
+    use socket_patch_core::crawlers::Ecosystem::{Cargo, Golang, Maven, Pypi};
+    use socket_patch_core::vendor::pypi_distdir::sync_bazelrc;
+    let mut warnings = Vec::new();
+    if common.dry_run || common.is_global() {
+        return warnings;
+    }
+    // The agent copies are those of `--cwd`, the vendored ones those of
+    // the manifest's project.
+    let mut projects = vec![common.cwd.clone()];
+    if common.manifest_project_is_foreign() {
+        projects.push(common.project_root());
+    }
+    let (loud, mut told) = (!common.json && !common.silent, Vec::new());
+    let [go, cargo, maven, pypi] =
+        [Golang, Cargo, Maven, Pypi].map(|eco| adds && common.ecosystem_selected(eco));
+    for project in projects {
+        // For each file that changed: the line a person is told, and what
+        // that line is told once by.
+        let copies = ignore::sync(&project, go, cargo, maven).await;
+        let copies = copies.map(|changed| {
+            changed.map(|(file, copies)| {
+                let (shown, copies) = (file.display(), copies.join(" and "));
+                let line = match file.exists() {
+                    true => format!(
+                        "Updated {shown}: the lines that keep patched {copies} copies under \
+                         .socket out of Bazel's packages"
+                    ),
+                    false => {
+                        format!("Removed {shown}: no patched {copies} copy is left under .socket")
+                    }
+                };
+                // A root that both projects are under is named once for
+                // each kind of copy whose lines changed there.
+                (line.clone(), line)
+            })
+        });
+        let wheels = sync_bazelrc(&project, pypi).await.map(|changed| {
+            changed.map(|file| {
+                let shown = file.display();
+                let line = match file.exists() {
+                    true => format!(
+                        "Updated {shown}: the lines that make Bazel take patched wheels from \
+                         .socket/vendor/pypi"
+                    ),
+                    false => format!(
+                        "Removed {shown}: no patched wheel is left under .socket/vendor/pypi for \
+                         Bazel to take"
+                    ),
+                };
+                // A root that both projects are under is named once.
+                (shown.to_string(), line)
+            })
+        });
+        let synced = [
+            (copies, ignore::NOT_UPDATED),
+            (wheels, distdir::NOT_UPDATED),
+        ];
+        for (synced, not_updated) in synced {
+            match synced {
+                Ok(Some((once, line))) if loud && !told.contains(&once) => {
+                    println!("{line}");
+                    told.push(once);
+                }
+                Err(detail) if adds => {
+                    if loud {
+                        eprintln!("Warning: {detail}");
+                    }
+                    let warning = crate::json_envelope::RunWarning::new(not_updated, detail);
+                    warnings.push(warning);
+                }
+                _ => {}
+            }
+        }
+    }
+    warnings
+}
+
+/// In a Bazel workspace a rules_jvm_external hub builds the jars its own
+/// lock pins, whatever a `pom.xml`, a Gradle build or an installed jar
+/// holds (`socket_patch_core::bazel::maven`). A command that vendors or
+/// applies patches calls this once with the purls it was about, and hands
+/// what it gets to the warnings of its run: one for each Maven jar among
+/// them that a hub builds, or may build, from its lock. Nothing for a
+/// `--global` run, whose target is not the project, for a jar that hosted
+/// mode has patched for the hub, and no file is looked for when no purl is
+/// a Maven one. A hosted run does not come here: its hub lane patches such
+/// a jar, or says why not, among the warnings of its rewriters.
+///
+/// With `tell`, a human run is told here, as [`sync_bazelignore`] tells
+/// it. A command that prints the warnings of its run itself passes
+/// `false`. A `vendored` run patches a pinned hub itself: it is warned of
+/// the jars it wrote no entry for, each with the reason.
+pub(crate) async fn bazel_maven_notices<'a>(
+    common: &crate::args::GlobalArgs,
+    purls: impl Iterator<Item = &'a str>,
+    tell: bool,
+    vendored: bool,
+) -> Vec<crate::json_envelope::RunWarning> {
+    if common.is_global() {
+        return Vec::new();
+    }
+    let purls = purls.map(str::to_string).collect();
+    use socket_patch_core::bazel::maven::{notices, HUB_UNPATCHED};
+    let said = notices(&common.cwd, purls, vendored).await;
+    // A vendored dry run wrote no entry for any jar: the ones it would
+    // write are not unpatched.
+    let would_write = |code: &str| vendored && common.dry_run && code == HUB_UNPATCHED;
+    let said = said.into_iter().filter(|(code, _)| !would_write(code));
+    let warning = |(code, detail): (&str, String)| {
+        if tell && !common.json && !common.silent {
+            eprintln!("Warning: {detail}");
+        }
+        crate::json_envelope::RunWarning::new(code, detail)
+    };
+    said.map(warning).collect()
 }
 
 /// The vendor-ledger keys (`ledger`, the project's
@@ -97,6 +243,16 @@ pub(crate) async fn bare_scan_looks_below(common: &crate::args::GlobalArgs) -> b
     matches!(
         mode_from_project_state(common).await,
         Ok(scan::ScanMode::Hosted | scan::ScanMode::Vendored)
+    )
+}
+
+/// Whether a bare `scan` at `--cwd` runs in hosted mode: the project's own
+/// state records no other mode ([`mode_from_project_state`]). Only a
+/// hosted scan replaces the stale installed copy of a hosted gem.
+pub(crate) async fn bare_scan_is_hosted(common: &crate::args::GlobalArgs) -> bool {
+    matches!(
+        mode_from_project_state(common).await,
+        Ok(scan::ScanMode::Hosted)
     )
 }
 

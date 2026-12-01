@@ -137,6 +137,11 @@ pub async fn restore(
     let mut warnings = Vec::new();
     // The JVM tree directories the stage holds besides the artifact's own.
     let mut jvm_trees: Vec<String> = Vec::new();
+    // A Maven artifact is a tree with its pom, but for the jar that
+    // vendored mode keeps for the hub of a Bazel workspace alone: that one
+    // is a file of its directory, beside files that are not the artifact.
+    let maven_tree = layout::ledger_ecosystem(&entry.ecosystem) == "maven"
+        && entry.flavor.as_deref() != Some(super::maven_repo::HUB_FLAVOR);
     if file_shaped {
         let archive = download_archive(
             service,
@@ -158,19 +163,35 @@ pub async fn restore(
         {
             return Err("the downloaded artifact does not match the recorded size".into());
         }
-        let members = if entry.ecosystem == "pypi" {
-            super::pypi_distribution::read_members(&archive.bytes, &entry.artifact.path)?
-        } else if entry.artifact.path.ends_with(".tgz") || entry.artifact.path.ends_with(".tar.gz")
-        {
-            crate::patch::package::read_archive_bytes_to_map_strict(&archive.bytes)
-                .map_err(|e| e.to_string())?
+        if super::gem::bazel::is_archive(entry) {
+            if !super::gem::bazel::carries(archive.bytes.clone(), &record.files).await {
+                return Err("the downloaded gem does not carry the patched files".into());
+            }
+        } else if entry.artifact.path.ends_with(".jar") {
+            // A jar is read by name, case and all, by the JVM: the
+            // installer-shaped strictness of the wheel reader (ASCII names,
+            // no case-colliding pair) refuses obfuscated jars that hold
+            // both `a.class` and `A.class`, and its size caps refuse large
+            // ones. The record's members are hashed within the jar limits.
+            super::verify::verify_jar_bytes_members(&archive.bytes, &record.files).map_err(
+                |(tag, why)| format!("{tag}: the downloaded jar cannot be verified: {why}"),
+            )?;
         } else {
-            super::verify::read_zip_bytes_to_map_strict(&archive.bytes)?
-        };
-        if entry.ecosystem == "pypi" {
-            super::pypi_distribution::verify_members(&members, &entry.artifact.path, record)?;
-        } else {
-            super::verify::verify_member_map(&members, record)?;
+            let members = if entry.ecosystem == "pypi" {
+                super::pypi_distribution::read_members(&archive.bytes, &entry.artifact.path)?
+            } else if entry.artifact.path.ends_with(".tgz")
+                || entry.artifact.path.ends_with(".tar.gz")
+            {
+                crate::patch::package::read_archive_bytes_to_map_strict(&archive.bytes)
+                    .map_err(|e| e.to_string())?
+            } else {
+                super::verify::read_zip_bytes_to_map_strict(&archive.bytes)?
+            };
+            if entry.ecosystem == "pypi" {
+                super::pypi_distribution::verify_members(&members, &entry.artifact.path, record)?;
+            } else {
+                super::verify::verify_member_map(&members, record)?;
+            }
         }
         tokio::fs::create_dir_all(uuid_dir)
             .await
@@ -178,7 +199,7 @@ pub async fn restore(
         crate::utils::fs::atomic_write_artifact(&stage, &archive.bytes)
             .await
             .map_err(|e| e.to_string())?;
-        if layout::ledger_ecosystem(&entry.ecosystem) == "maven" {
+        if maven_tree {
             jvm_trees = restore_maven_metadata(
                 root,
                 temporary.path(),
@@ -231,17 +252,36 @@ pub async fn restore(
             "gem" => {
                 let (name, _) =
                     parse_gem_purl(&entry.base_purl).ok_or("invalid gem coordinates")?;
-                super::gem::gem_service_copy(
-                    Some(service),
-                    record,
-                    &name,
-                    &stage,
-                    uuid_dir,
-                    true,
-                    &mut warnings,
-                )
-                .await
-                .map_err(|outcome| detail(*outcome))?;
+                // A gem vendored as platform gems is restored from the
+                // prebuild of each platform the ledger names.
+                let copied = match entry.gem_platforms.as_slice() {
+                    [] => {
+                        super::gem::gem_service_copy(
+                            Some(service),
+                            record,
+                            &name,
+                            &stage,
+                            uuid_dir,
+                            true,
+                            &mut warnings,
+                        )
+                        .await
+                    }
+                    platforms => {
+                        super::gem::gem_platform_service_copy(
+                            Some(service),
+                            record,
+                            &name,
+                            platforms,
+                            &stage,
+                            uuid_dir,
+                            true,
+                            &mut warnings,
+                        )
+                        .await
+                    }
+                };
+                copied.map_err(|outcome| detail(*outcome))?;
             }
             "npm" => {
                 let (name, version) = super::npm_common::parse_npm_purl(&entry.base_purl)
@@ -307,7 +347,7 @@ pub async fn restore(
             super::verify::verify_dir_inventory(&stage, inventory, uuid).await?;
         }
     }
-    if layout::ledger_ecosystem(&entry.ecosystem) == "maven" {
+    if maven_tree {
         let target = artifact.parent().ok_or("artifact has no parent")?;
         tokio::fs::create_dir_all(target.parent().ok_or("artifact tree has no parent")?)
             .await
@@ -379,6 +419,23 @@ pub async fn restore(
                 .await
                 .map_err(|e| e.to_string())?;
         }
+    }
+    // Likewise a gem vendored as platform gems: only the artifact dir was
+    // swapped in from the stage, and without the uuid dir's own metadata a
+    // `*.so` / `*.bundle` rule drops the prebuilt binaries from the commit.
+    let archive = super::gem::bazel::is_archive(entry);
+    if entry.ecosystem == "gem" && (archive || !entry.gem_platforms.is_empty()) {
+        if let Some(rel) = super::path::vendor_uuid_dir_rel("gem", &entry.uuid) {
+            super::gem::restore_uuid_metadata(&root.join(rel))
+                .await
+                .map_err(|e| format!("cannot restore the vendored dir's git metadata: {e}"))?;
+        }
+    }
+    // The jar that vendored mode keeps for the hub of a Bazel workspace
+    // alone is one file of a directory that is a repository: the stage held
+    // the jar, and a directory that was lost whole needs the rest.
+    if entry.flavor.as_deref() == Some(super::maven_repo::HUB_FLAVOR) {
+        super::maven_repo::restore_hub_files(root, entry).await?;
     }
     Ok(warnings)
 }

@@ -5,18 +5,26 @@
 //! manifest claims the patch modified must hash (git-blob sha256) to its
 //! `afterHash` inside that artifact — the same standard `vex::verify` applies
 //! to installed trees. Dir-shaped ecosystems are hashed in place; npm
-//! tarballs and zip artifacts (`.whl`/`.nupkg`/`.jar`) are decoded in memory
+//! tarballs and zip artifacts (`.whl`/`.nupkg`) are decoded in memory
 //! (bounded — the artifacts are committed and tamper-able, so a crafted
-//! archive must not OOM an audit).
+//! archive must not OOM an audit). A `.jar` has its record members hashed
+//! as they are inflated, within the jar limits of
+//! [`crate::patch::jar_members`]: released jars are larger than the
+//! wheel-sized caps of the in-memory reader allow.
 //!
 //! Fail-closed order (each failure is a stable snake_case routing tag):
 //! `no_files` → `vendor_path_unsafe` → `vendor_uuid_mismatch` →
 //! `vendor_artifact_missing` → `vendor_artifact_unreadable` /
+//! `vendor_artifact_too_large` /
 //! `file_not_found` / `vendor_hash_mismatch` / `vendor_inventory_mismatch` /
 //! `vendor_manifest_unverifiable`
 //! (dir-shaped artifacts with a recorded [`file_inventory`] additionally
 //! verify their FULL file tree — missing, extra and modified unpatched
-//! files all fail; entries without one keep member-only verification).
+//! files all fail; entries without one keep member-only verification). One
+//! extra file is none: the build file cargo-bazel writes into a vendored
+//! crate of a Bazel workspace with a hub of the project's crates, where a
+//! `.bazelignore` line keeps Bazel from reading it
+//! ([`crate::bazel::cargo_bazel`]).
 //!
 //! [`file_inventory`]: super::state::VendorArtifact::file_inventory
 
@@ -24,9 +32,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::bazel::cargo_bazel::{self, BUILD_FILE};
 use crate::hash::git_sha256::compute_git_sha256_from_bytes;
 use crate::manifest::schema::{PatchFileInfo, PatchRecord};
-use crate::patch::apply::{normalize_file_path, verify_file_patch, VerifyStatus};
+use crate::patch::apply::{
+    is_missing_path, is_safe_relative_subpath, normalize_file_path, verify_file_patch, VerifyStatus,
+};
+use crate::patch::file_hash::compute_file_git_sha256;
 use crate::patch::package::read_archive_to_map;
 
 use super::path::parse_vendor_path;
@@ -125,13 +137,34 @@ pub async fn verify_vendored_patch_record(
         .map_err(|e| e.to_string())??;
         return super::pypi_distribution::verify_members(&members, &entry.artifact.path, record);
     }
+    // A gem committed as its archive, for a Bazel hub.
+    if super::gem::bazel::is_archive(entry) {
+        return super::gem::bazel::verify(&artifact, record).await;
+    }
     let path_str = artifact.to_string_lossy();
+    if path_str.ends_with(".jar") {
+        let files = record.files.clone();
+        tokio::task::spawn_blocking(move || verify_jar_file_members(&artifact, &files))
+            .await
+            .map_err(|_| "vendor_artifact_unreadable".to_string())??;
+        return super::bun_workspace::verify(project_root, entry).await;
+    }
     let is_tarball = path_str.ends_with(".tgz") || path_str.ends_with(".tar.gz");
-    let is_zip =
-        path_str.ends_with(".whl") || path_str.ends_with(".nupkg") || path_str.ends_with(".jar");
+    let is_zip = path_str.ends_with(".whl") || path_str.ends_with(".nupkg");
     if !is_tarball && !is_zip {
         let cargo_uuid = (entry.ecosystem == "cargo").then_some(entry.uuid.as_str());
-        verify_dir_members(&artifact, record, cargo_uuid).await?;
+        match gem_platform_trees(&artifact, entry).await? {
+            // A gem vendored as precompiled platform gems: bundler loads
+            // the tree of whichever platform it runs on, so every one of
+            // them must carry the patch.
+            Some(trees) => {
+                let voucher = TreeVoucher::Ledger(entry.artifact.file_inventory.as_ref());
+                for tree in &trees {
+                    verify_platform_tree(tree, &record.files, voucher).await?;
+                }
+            }
+            None => verify_dir_members(&artifact, record, cargo_uuid).await?,
+        }
         // Whole-tree cross-check: a dir-shaped artifact's bytes are covered
         // by NO lockfile integrity (bundler path sources, cargo path deps,
         // …), so the members above are the only thing the record can vouch
@@ -139,8 +172,19 @@ pub async fn verify_vendored_patch_record(
         // (missing / extra / modified unpatched files, the stub gemspec).
         // Pre-inventory entries carry `None` and keep member-only behavior.
         if let Some(inventory) = &entry.artifact.file_inventory {
-            let cargo_uuid = (entry.ecosystem == "cargo").then_some(entry.uuid.as_str());
-            verify_dir_inventory(&artifact, inventory, cargo_uuid).await?;
+            let mut actual = dir_inventory(&artifact).await?;
+            // One file the inventory does not list is no extra file of a
+            // cargo copy in its place: the `BUILD.bazel` in the copy's own
+            // directory that cargo-bazel wrote there and Bazel does not
+            // read. A build file the crate ships is in the inventory and
+            // is held to its bytes, like every other recorded file.
+            let unlisted = cargo_uuid.is_some()
+                && actual.contains_key(BUILD_FILE)
+                && !inventory.contains_key(BUILD_FILE);
+            if unlisted && cargo_bazel::wrote_build_file(project_root, &artifact).await {
+                actual.remove(BUILD_FILE);
+            }
+            inventory_matches(&artifact, &actual, inventory, cargo_uuid).await?;
         }
         return Ok(());
     }
@@ -221,6 +265,161 @@ async fn verify_dir_members(
                 return Err("vendor_hash_mismatch".to_string())
             }
             VerifyStatus::NotFound => return Err("file_not_found".to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// The prebuild trees of a gem vendored as precompiled platform gems
+/// (`<artifact>/<platform>/`, see [`super::gem`]'s module docs); `None`
+/// for every other dir-shaped artifact, whose files sit in the artifact dir
+/// itself. The ledger entry names the trees. An entry synthesized from a
+/// lockfile reference names none, so the layout is then read off the
+/// artifact: no `<name>.gemspec` at its root (every gem vendored as its own
+/// tree has one there) and one in each platform's subdirectory.
+async fn gem_platform_trees(
+    artifact: &Path,
+    entry: &VendorEntry,
+) -> Result<Option<Vec<PathBuf>>, String> {
+    if entry.ecosystem != "gem" {
+        return Ok(None);
+    }
+    if !entry.gem_platforms.is_empty() {
+        // SECURITY: state.json is committed and tamper-able, and each
+        // platform is about to name a directory that gets stat'd and hashed.
+        if !entry
+            .gem_platforms
+            .iter()
+            .all(|platform| super::gem::is_platform_dir_name(platform))
+        {
+            return Err("vendor_path_unsafe".to_string());
+        }
+        let trees = entry.gem_platforms.iter().map(|p| artifact.join(p));
+        return Ok(Some(trees.collect()));
+    }
+    let Some((name, _)) = crate::utils::purl::parse_gem_purl(&entry.base_purl) else {
+        return Ok(None);
+    };
+    let stub = format!("{name}.gemspec");
+    let is_file = |path: PathBuf| async move {
+        tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|m| m.is_file())
+    };
+    if is_file(artifact.join(&stub)).await {
+        return Ok(None);
+    }
+    let mut trees = Vec::new();
+    let Ok(mut entries) = tokio::fs::read_dir(artifact).await else {
+        return Ok(None);
+    };
+    while let Ok(Some(child)) = entries.next_entry().await {
+        // `file_type` does not follow links: a linked tree is no tree.
+        if child.file_type().await.is_ok_and(|t| t.is_dir())
+            && is_file(child.path().join(&stub)).await
+        {
+            trees.push(child.path());
+        }
+    }
+    trees.sort();
+    Ok((!trees.is_empty()).then_some(trees))
+}
+
+/// What vouches for the bytes of a prebuild tree beyond the patched files
+/// it holds (see [`verify_platform_tree`]).
+#[derive(Clone, Copy)]
+pub(crate) enum TreeVoucher<'a> {
+    /// The tree was just unpacked from a prebuild archive whose bytes
+    /// passed the integrity digest the patch service states for that
+    /// platform. No unverified archive is ever unpacked.
+    VerifiedDownload,
+    /// The ledger's file inventory of the vendored copy (keyed
+    /// `<platform>/<path>`), taken when the copy was vendored; `None` for
+    /// an entry that records none.
+    Ledger(Option<&'a BTreeMap<String, String>>),
+}
+
+/// The rule one prebuild tree of a gem vendored as precompiled platform
+/// gems must meet (`tree` is `<artifact>/<platform>/`, `files` the patch
+/// record's). One rule for every place that judges such a tree: the
+/// download gate, the in-sync test of a re-run, and `vendor --check` /
+/// `vex` / `repair`.
+///
+/// * A patched file the tree holds hashes to its `afterHash`.
+/// * A patched file the tree does NOT hold is no mismatch, even when it
+///   holds none of them. A platform gem ships the compiled extension and
+///   often not what it was built from: the usual nokogiri patch adds a
+///   file under `patches/` or edits `dependencies.yml`, which no
+///   precompiled gem ships, so the patch lives entirely in the binaries
+///   the patch service rebuilt. What stands for those bytes is `voucher`:
+///   the integrity check of the download while the tree is staged, and
+///   afterwards the ledger's inventory, which every file of the tree must
+///   match (a file it lists that is gone or changed is a mismatch, and so
+///   is one it does not list).
+/// * With neither — an entry with no inventory — the tree must hold at
+///   least one patched file: otherwise nothing vouches for it.
+///
+/// The error is a stable routing tag (see the module docs).
+pub(crate) async fn verify_platform_tree(
+    tree: &Path,
+    files: &HashMap<String, PatchFileInfo>,
+    voucher: TreeVoucher<'_>,
+) -> Result<(), String> {
+    if !tokio::fs::symlink_metadata(tree)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        return Err("file_not_found".to_string());
+    }
+    let mut holds_patched_file = false;
+    for (file_name, info) in files {
+        let normalized = normalize_file_path(file_name);
+        // SECURITY: never hash through a record key that escapes the tree.
+        if !is_safe_relative_subpath(normalized) {
+            return Err("file_not_found".to_string());
+        }
+        match compute_file_git_sha256(&tree.join(normalized)).await {
+            Ok(hash) if hash == info.after_hash => holds_patched_file = true,
+            Ok(_) => return Err("vendor_hash_mismatch".to_string()),
+            Err(e) if is_missing_path(&e) => {}
+            Err(_) => return Err("file_not_found".to_string()),
+        }
+    }
+    match voucher {
+        TreeVoucher::VerifiedDownload => Ok(()),
+        TreeVoucher::Ledger(Some(inventory)) => verify_tree_inventory(tree, inventory).await,
+        TreeVoucher::Ledger(None) if holds_patched_file => Ok(()),
+        TreeVoucher::Ledger(None) => Err("file_not_found".to_string()),
+    }
+}
+
+/// [`verify_dir_inventory`] for one prebuild tree: the files under `tree`
+/// are exactly the ones the copy's `inventory` lists below
+/// `<platform>/`, with the recorded bytes.
+async fn verify_tree_inventory(
+    tree: &Path,
+    inventory: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mismatch = || "vendor_inventory_mismatch".to_string();
+    let platform = tree
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(mismatch)?;
+    let prefix = format!("{platform}/");
+    let recorded: BTreeMap<&str, &str> = inventory
+        .iter()
+        .filter_map(|(file, hash)| Some((file.strip_prefix(&prefix)?, hash.as_str())))
+        .collect();
+    let actual = compute_dir_inventory(tree)
+        .await
+        .map_err(|_| "vendor_artifact_unreadable".to_string())?;
+    if actual.len() != recorded.len() {
+        return Err(mismatch());
+    }
+    for (file, hash) in recorded {
+        match actual.get(file) {
+            Some(live) if live.eq_ignore_ascii_case(hash) => {}
+            _ => return Err(mismatch()),
         }
     }
     Ok(())
@@ -441,6 +640,76 @@ async fn untagged_manifest_matches(dir: &Path, uuid: &str, after_hash: &str) -> 
         .is_some_and(|b| compute_git_sha256_from_bytes(&b).eq_ignore_ascii_case(after_hash))
 }
 
+/// A jar past the limits of [`crate::patch::jar_members`]: its own tag, so
+/// the omission says the jar is too large, not that it cannot be read.
+pub(crate) const ARTIFACT_TOO_LARGE: &str = "vendor_artifact_too_large";
+
+fn jar_error_tag(e: crate::patch::jar_members::JarError) -> String {
+    if e.is_too_large() {
+        ARTIFACT_TOO_LARGE.to_string()
+    } else {
+        "vendor_artifact_unreadable".to_string()
+    }
+}
+
+/// Every record file at its `afterHash` in the committed jar at `jar`:
+/// only those members are inflated, each through the hasher.
+fn verify_jar_file_members(
+    jar: &Path,
+    files: &HashMap<String, PatchFileInfo>,
+) -> Result<(), String> {
+    // The shared guarded opener, as for a wheel: a FIFO planted at the
+    // artifact path fails the audit instead of wedging it.
+    let (file, metadata) = crate::utils::fs::open_regular_file_sync(jar)
+        .map_err(|_| "vendor_artifact_unreadable".to_string())?;
+    let jar = crate::patch::jar_members::Jar::open(std::io::BufReader::new(file), metadata.len())
+        .map_err(jar_error_tag)?;
+    verify_jar_members(jar, files).map_err(|(tag, _)| tag)
+}
+
+/// [`verify_jar_file_members`] over a jar already in memory. The error is
+/// `(routing tag, what a limit or the archive said)`.
+pub(crate) fn verify_jar_bytes_members(
+    jar: &[u8],
+    files: &HashMap<String, PatchFileInfo>,
+) -> Result<(), (String, String)> {
+    let jar = crate::patch::jar_members::Jar::of_bytes(jar)
+        .map_err(|e| (jar_error_tag(e.clone()), e.to_string()))?;
+    verify_jar_members(jar, files)
+}
+
+fn verify_jar_members<R: Read + std::io::Seek>(
+    mut jar: crate::patch::jar_members::Jar<R>,
+    files: &HashMap<String, PatchFileInfo>,
+) -> Result<(), (String, String)> {
+    for (file_name, info) in files {
+        // The two spellings `verify_member_map` looks a member up by.
+        let key = normalize_file_path(file_name);
+        let mut hash = None;
+        for name in [key, file_name.as_str()] {
+            hash = jar
+                .member_git_sha256(name)
+                .map_err(|e| (jar_error_tag(e.clone()), e.to_string()))?;
+            if hash.is_some() || key == file_name {
+                break;
+            }
+        }
+        let Some(hash) = hash else {
+            return Err((
+                "file_not_found".to_string(),
+                format!("it has no member `{key}`"),
+            ));
+        };
+        if !hash.eq_ignore_ascii_case(&info.after_hash) {
+            return Err((
+                "vendor_hash_mismatch".to_string(),
+                format!("its member `{key}` is not the patched file"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn read_wheel_to_map(whl: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     // The shared guarded opener: non-blocking open + regular-file check on
     // the handle, so a FIFO planted at the artifact path fails the audit
@@ -454,7 +723,10 @@ fn read_wheel_to_map(whl: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
 
 /// [`read_wheel_to_map`] over in-memory zip bytes — the same entry and
 /// decompressed-size caps — for callers that hash and decode the SAME
-/// buffer (a committed wheel read exactly once).
+/// buffer (a committed wheel read exactly once). Jars have their own
+/// reader ([`crate::patch::jar_members`]), which leaves this one to the
+/// fixtures and the tests.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) fn read_zip_bytes_to_map(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
     read_zip_to_map(std::io::Cursor::new(bytes), false)
 }
@@ -548,7 +820,7 @@ pub(crate) const MAX_HEALTH_HASH_BYTES: u64 = 512 * 1024 * 1024;
 /// audit with a million planted files.
 const MAX_INVENTORY_ENTRIES: usize = 10_000;
 
-/// Is this artifact path a single committed FILE (tarball/wheel/nupkg/jar)
+/// Is this artifact path a single committed FILE (tarball/wheel/nupkg/jar/gem)
 /// — whose whole-file drift check is the ledger `sha256` — as opposed to a
 /// dir-shaped copy whose counterpart is the `fileInventory`? One suffix
 /// rule shared by the health check, repair's fingerprint fill, and the
@@ -561,6 +833,7 @@ pub fn artifact_is_file_shaped(path: &str) -> bool {
         || norm.ends_with(".zip")
         || norm.ends_with(".nupkg")
         || norm.ends_with(".jar")
+        || super::gem::bazel::archive_path(&norm)
 }
 
 /// Full-file inventory of a dir-shaped artifact: every regular file under
@@ -657,9 +930,24 @@ pub(super) async fn verify_dir_inventory(
     inventory: &BTreeMap<String, String>,
     cargo_uuid: Option<&str>,
 ) -> Result<(), String> {
-    let actual = compute_dir_inventory(dir)
-        .await
-        .map_err(|_| "vendor_artifact_unreadable".to_string())?;
+    let actual = dir_inventory(dir).await?;
+    inventory_matches(dir, &actual, inventory, cargo_uuid).await
+}
+
+/// The files under `dir` ([`compute_dir_inventory`]), or the routing tag
+/// of a tree that cannot be walked.
+async fn dir_inventory(dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let actual = compute_dir_inventory(dir).await;
+    actual.map_err(|_| "vendor_artifact_unreadable".to_string())
+}
+
+/// [`verify_dir_inventory`] for `actual`, the files found under `dir`.
+async fn inventory_matches(
+    dir: &Path,
+    actual: &BTreeMap<String, String>,
+    inventory: &BTreeMap<String, String>,
+    cargo_uuid: Option<&str>,
+) -> Result<(), String> {
     if actual.len() != inventory.len() {
         return Err("vendor_inventory_mismatch".to_string());
     }
@@ -707,7 +995,8 @@ pub enum ArtifactHealth {
     Missing,
     /// Present but failing verification: rebuildable. `reason` is the
     /// stable routing tag (`vendor_hash_mismatch`, `file_not_found`,
-    /// `vendor_artifact_unreadable`, `vendor_sha256_mismatch`,
+    /// `vendor_artifact_unreadable`, `vendor_artifact_too_large`,
+    /// `vendor_sha256_mismatch`,
     /// `vendor_inventory_mismatch`, `vendor_workspace_artifact_missing`,
     /// `vendor_workspace_artifact_corrupt`).
     Corrupt { reason: String },
@@ -773,6 +1062,7 @@ pub async fn check_vendored_artifact(
                 "vendor_hash_mismatch"
                 | "file_not_found"
                 | "vendor_artifact_unreadable"
+                | ARTIFACT_TOO_LARGE
                 | "vendor_artifact_non_canonical"
                 | "vendor_inventory_mismatch"
                 | "vendor_workspace_artifact_missing"
@@ -854,6 +1144,29 @@ pub async fn describe_artifact_failure(
                 format!("; the committed artifact {path} it mirrors is intact")
             };
             format!("Bun workspace copy {mirror} {cause} ({reason}){canonical}; {repair}")
+        }
+        ArtifactHealth::Corrupt { reason } if reason == ARTIFACT_TOO_LARGE => {
+            // Which limit: the archive's own (entries, central directory),
+            // else a patched member's inflated size.
+            let jar = project_root.join(path);
+            let limit = tokio::task::spawn_blocking(move || {
+                let (file, metadata) = crate::utils::fs::open_regular_file_sync(&jar).ok()?;
+                let reader = std::io::BufReader::new(file);
+                match crate::patch::jar_members::Jar::open(reader, metadata.len()) {
+                    Err(e) if e.is_too_large() => Some(e.to_string()),
+                    _ => None,
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                "a patched member inflates past what a jar of its size may".to_string()
+            });
+            format!(
+                "committed artifact {path} is past the limits jars are read within: {limit} \
+                 ({reason}); {repair}"
+            )
         }
         ArtifactHealth::Corrupt { reason } => {
             let cause = match reason.as_str() {
@@ -1341,6 +1654,172 @@ mod tests {
                 .unwrap_err(),
             "vendor_inventory_mismatch",
             "the tag allowance is cargo's alone"
+        );
+    }
+
+    /// In a Bazel workspace with a hub of the project's crates and a
+    /// `.bazelignore` line over the copies, the `BUILD.bazel` that
+    /// cargo-bazel wrote into the directory of a vendored crate is no extra
+    /// file of the copy (first row). Every other row differs from it in one
+    /// thing, and is the changed copy it was before. So is the first with
+    /// one more change or without the line, and a build file the crate
+    /// ships is a recorded file.
+    #[tokio::test]
+    async fn cargo_inventory_leaves_out_only_the_build_file_cargo_bazel_wrote() {
+        use crate::bazel::cargo_bazel::tests::HUB;
+        // How the file a build on rules_rust 0.75.0 wrote begins.
+        const WRITTEN: &str =
+            "###############################################################################\n\
+             # @generated\n\
+             # DO NOT MODIFY: This file is auto-generated by a crate_universe tool. To \n\
+             # regenerate this file, run the following:\n";
+        const OWN: &str = "exports_files([\"Cargo.toml\"])\n";
+        const BUILD: &str = "BUILD.bazel";
+        const BAZEL: &str = "MODULE.bazel";
+        const REL: &str = ".socket/vendor/cargo/9f6b2c4e-1d3a-4f6b-8c2d-7e5a9b1c3d5f/cfg-if-1.0.4";
+        const IGNORE: &str = ".bazelignore";
+        // A checkout with the file `marks` at its root, which holds
+        // `module`, the crate in it, and the line that keeps Bazel out of
+        // the copies.
+        let checkout = |marks: &str, module: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(REL);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::create_dir(tmp.path().join(".git")).unwrap();
+            std::fs::write(tmp.path().join(marks), module).unwrap();
+            std::fs::write(tmp.path().join(IGNORE), ".socket/vendor/cargo\n").unwrap();
+            let manifest = "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\n";
+            std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+            std::fs::write(dir.join("README.md"), "read me\n").unwrap();
+            std::fs::write(dir.join("src/lib.rs"), PATCHED).unwrap();
+            (tmp, dir)
+        };
+        let changed = Err("vendor_inventory_mismatch".to_string());
+
+        for (why, marks, module, ecosystem, file, text) in [
+            ("cargo-bazel's file", BAZEL, HUB, "cargo", BUILD, WRITTEN),
+            (
+                "no Bazel workspace",
+                "Cargo.lock",
+                HUB,
+                "cargo",
+                BUILD,
+                WRITTEN,
+            ),
+            ("no crate hub", BAZEL, "", "cargo", BUILD, WRITTEN),
+            ("another ecosystem", BAZEL, HUB, "gem", BUILD, WRITTEN),
+            ("no banner", BAZEL, HUB, "cargo", BUILD, OWN),
+            ("Bazel's other name", BAZEL, HUB, "cargo", "BUILD", WRITTEN),
+            (
+                "a directory",
+                BAZEL,
+                HUB,
+                "cargo",
+                "src/BUILD.bazel",
+                WRITTEN,
+            ),
+        ] {
+            let (tmp, dir) = checkout(marks, module);
+            let key = ["src/lib.rs", "package/src/lib.rs"][usize::from(ecosystem == "cargo")];
+            let rec = record(UUID, key);
+            let mut ent = entry(ecosystem, UUID, REL);
+            let inventory = compute_dir_inventory(&dir).await.unwrap();
+            ent.artifact.file_inventory = Some(inventory.clone());
+            let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+            assert_eq!(got, Ok(()), "{why}: as the scan left it");
+            std::fs::write(dir.join(file), text).unwrap();
+            let verdict = match why {
+                "cargo-bazel's file" => Ok(()),
+                _ => changed.clone(),
+            };
+            let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+            assert_eq!(got, verdict, "{why}");
+            // A download staged for a copy is held to the recorded files
+            // alone: its check knows no such file.
+            let staged = verify_dir_inventory(&dir, &inventory, Some(UUID)).await;
+            assert_eq!(staged, changed, "{why}");
+        }
+
+        let (tmp, dir) = checkout(BAZEL, HUB);
+        let rec = record(UUID, "package/src/lib.rs");
+        let mut ent = entry("cargo", UUID, REL);
+        ent.artifact.file_inventory = Some(compute_dir_inventory(&dir).await.unwrap());
+        std::fs::write(dir.join(BUILD), WRITTEN).unwrap();
+        // Bazel must not read the file. Without a line that covers the
+        // copy, or under one the user commented out, it is a package of
+        // the workspace, whoever wrote it, and a change of the copy.
+        for (lines, verdict) in [
+            ("", changed.clone()),
+            ("# .socket/vendor/cargo\n", changed.clone()),
+            (".socket/vendor/golang\n", changed.clone()),
+            (".socket\n", Ok(())),
+        ] {
+            std::fs::write(tmp.path().join(IGNORE), lines).unwrap();
+            let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+            assert_eq!(got, verdict, "{lines:?}");
+        }
+        std::fs::remove_file(tmp.path().join(IGNORE)).unwrap();
+        let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+        assert_eq!(got, changed, "no .bazelignore");
+        std::fs::write(tmp.path().join(IGNORE), ".socket/vendor/cargo\n").unwrap();
+        for (file, text, back) in [
+            ("src/x.rs", "", None),
+            ("src/BUILD.bazel", WRITTEN, None),
+            ("README.md", "", Some("read me\n")),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+            let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+            assert_eq!(got, changed, "{file} beside cargo-bazel's file");
+            match back {
+                Some(text) => std::fs::write(dir.join(file), text).unwrap(),
+                None => std::fs::remove_file(dir.join(file)).unwrap(),
+            }
+            let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+            assert_eq!(got, Ok(()), "{file} as recorded again");
+        }
+        // A link of that name is no file of a copy, wherever it leads.
+        #[cfg(unix)]
+        {
+            std::fs::rename(dir.join(BUILD), tmp.path().join(BUILD)).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join(BUILD), dir.join(BUILD)).unwrap();
+            let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+            assert_eq!(got, Err("vendor_artifact_unreadable".to_string()));
+            std::fs::remove_file(dir.join(BUILD)).unwrap();
+        }
+        // A build file the crate ships is a recorded file: cargo-bazel's
+        // over it is a changed one.
+        std::fs::write(dir.join(BUILD), OWN).unwrap();
+        ent.artifact.file_inventory = Some(compute_dir_inventory(&dir).await.unwrap());
+        let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+        assert_eq!(got, Ok(()), "the crate's own build file");
+        std::fs::write(dir.join(BUILD), WRITTEN).unwrap();
+        let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+        assert_eq!(got, changed, "cargo-bazel's file over the crate's own");
+        // So is one the crate ships under the banner: as recorded it is
+        // the copy's, and with another byte a changed one.
+        ent.artifact.file_inventory = Some(compute_dir_inventory(&dir).await.unwrap());
+        let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+        assert_eq!(got, Ok(()), "the crate's own build file, under the banner");
+        std::fs::write(dir.join(BUILD), format!("{WRITTEN}\n")).unwrap();
+        let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+        assert_eq!(got, changed, "another byte in a recorded build file");
+
+        // The workspace is the project's. A crate that ships module files
+        // of its own, in a project without Bazel, is in none.
+        let (tmp, dir) = checkout("Cargo.lock", "");
+        std::fs::write(dir.join(BAZEL), HUB).unwrap();
+        ent.artifact.file_inventory = Some(compute_dir_inventory(&dir).await.unwrap());
+        let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+        assert_eq!(
+            got,
+            Ok(()),
+            "a crate with module files, as the scan left it"
+        );
+        std::fs::write(dir.join(BUILD), WRITTEN).unwrap();
+        let got = verify_vendored_patch_record(tmp.path(), &ent, &rec).await;
+        assert_eq!(
+            got, changed,
+            "the module files of the crate make no workspace"
         );
     }
 

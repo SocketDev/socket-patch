@@ -118,6 +118,12 @@ pub struct GcReport {
     pub removed_diff_archives: usize,
     pub removed_package_archives: usize,
     pub bytes_freed: u64,
+    /// Entries of hosted mode's pnpm registry route that no lockfile uses
+    /// any more and the run took out of pnpm-workspace.yaml and the pnpm
+    /// locks (`repair`, `scan --prune`; see `commands::registry_gc`), each
+    /// one also an event. They are lines of project files, not artifacts:
+    /// [`Self::total_removed`] and `bytes_freed` leave them out.
+    pub removed_registry_entries: usize,
 }
 
 impl GcReport {
@@ -139,6 +145,7 @@ impl GcReport {
                 .flatten()
                 .map(|r| r.bytes_freed)
                 .sum(),
+            removed_registry_entries: 0,
         }
     }
 
@@ -158,6 +165,10 @@ pub struct VexSummary {
     pub path: String,
     /// Number of OpenVEX statements in the document.
     pub statements: usize,
+    /// How many of them say `affected` (see `vex_bazel_not_in_build`), not
+    /// `not_affected`. Omitted from JSON when none does.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub affected: usize,
     /// Document format tag, e.g. `"openvex-0.2.0"`.
     pub format: String,
     /// Run-level advisories raised during VEX generation (e.g.
@@ -168,6 +179,10 @@ pub struct VexSummary {
     /// Omitted from JSON when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<RunWarning>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl Envelope {
@@ -365,6 +380,12 @@ pub struct PatchEvent {
     /// Underlying error message for `Failed` events.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why a `Failed` apply event's patch did not apply, finer than its
+    /// `error_code` (which stays `apply_failed`): `hash_mismatch`,
+    /// `file_not_found`, `blob_missing`, `write_failed`, a refusal's own
+    /// code, … or `unclassified`. Omitted elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
     /// Command-specific additional fields. Consumers MUST NOT depend on
     /// the shape of this object — different subcommands attach different
     /// keys here, e.g. `list` (vulnerabilities, license, tier,
@@ -396,6 +417,7 @@ impl PatchEvent {
             reason: None,
             error_code: None,
             error: None,
+            cause: None,
             details: None,
         }
     }
@@ -432,6 +454,12 @@ impl PatchEvent {
     pub fn with_error(mut self, code: impl Into<String>, message: impl Into<String>) -> Self {
         self.error_code = Some(code.into());
         self.error = Some(message.into());
+        self
+    }
+
+    /// Attach the cause of a failed apply (see [`PatchEvent::cause`]).
+    pub fn with_cause(mut self, cause: impl Into<String>) -> Self {
+        self.cause = Some(cause.into());
         self
     }
 
@@ -646,6 +674,34 @@ pub(crate) fn manifest_load_error_code(err: &std::io::Error) -> &'static str {
     }
 }
 
+/// The top-level error of a `remove` or `rollback` that cannot go on
+/// without the vendor ledger, which exists but could not be loaded. One
+/// mapping for both commands and both of their reasons:
+///
+/// - `remove` is about to act on records the ledger may also hold
+///   (`unmatched` is `None`);
+/// - the run's target selected nothing in the stores that could be read
+///   (`unmatched` is that target). That is never "not found", which is a
+///   statement about every store: the ledger is a vendored project's only
+///   record of its patches, so it may hold the target.
+///
+/// `hint` is the caller's parenthesis about that target (`rollback`'s "to
+/// target a directory instead"), or empty. It stays with the target, ahead
+/// of the ledger's own error: after it, the hint reads as part of it.
+pub(crate) fn vendor_ledger_load_error(
+    err: &std::io::Error,
+    unmatched: Option<&str>,
+    hint: &str,
+) -> EnvelopeError {
+    let lookup = unmatched.map_or_else(String::new, |target| {
+        format!(" to look up {target}, which matches nothing else in the project{hint}")
+    });
+    EnvelopeError::new(
+        "vendor_state_unreadable",
+        format!("cannot read .socket/vendor/state.json{lookup}: {err}"),
+    )
+}
+
 /// The JSON a self-enforced usage error prints under `--json`: a full
 /// [`Envelope`] with `status: "error"`.
 fn usage_error_json(
@@ -697,6 +753,20 @@ impl RunWarning {
             detail: detail.into(),
         }
     }
+}
+
+/// Whether a `skipped` apply event with this `errorCode` reports a package
+/// that is patched as far as it can be on this install: every file already
+/// holds the patch (`already_patched`), or the build installed there holds
+/// none of the code the patch changes (`not_in_platform_build`). Whatever
+/// counts the patches a run left in place reads it through this, so that
+/// it agrees with `apply --check` and `vex`. A `native_extension_not_rebuilt`
+/// skip is not one: that patch is not in effect.
+pub(crate) fn skip_leaves_patched(error_code: Option<&str>) -> bool {
+    matches!(
+        error_code,
+        Some("already_patched") | Some(socket_patch_core::patch::gem_ext::NOT_IN_BUILD_CODE)
+    )
 }
 
 #[cfg(test)]
@@ -1081,12 +1151,16 @@ mod tests {
         env.vex = Some(VexSummary {
             path: "/tmp/openvex.json".into(),
             statements: 3,
+            affected: 0,
             format: "openvex-0.2.0".into(),
             warnings: Vec::new(),
         });
         let v = env.to_value();
         assert_eq!(v["vex"]["path"], "/tmp/openvex.json");
         assert_eq!(v["vex"]["statements"], 3);
+        assert!(!v["vex"].as_object().unwrap().contains_key("affected"));
+        env.vex.as_mut().unwrap().affected = 2;
+        assert_eq!(env.to_value()["vex"]["affected"], 2);
         assert_eq!(v["vex"]["format"], "openvex-0.2.0");
         assert!(
             !v["vex"].as_object().unwrap().contains_key("warnings"),
@@ -1310,6 +1384,7 @@ mod tests {
                 "removedDiffArchives": 0,
                 "removedPackageArchives": 1,
                 "bytesFreed": 34,
+                "removedRegistryEntries": 0,
             })
         );
         let mut env = Envelope::new(Command::Remove);
@@ -1322,5 +1397,27 @@ mod tests {
         let value = serde_json::to_value(&env).unwrap();
         assert_eq!(value["gc"], serde_json::to_value(report).unwrap());
         assert_eq!(value["summary"]["bytesFreed"], 34);
+    }
+
+    /// Only a skip that leaves the package patched as far as it can be
+    /// counts as landed: one already patched, and one whose code is not
+    /// in the build installed here. A patch written without effect, a
+    /// package that is not installed and a vendored one are not.
+    #[test]
+    fn only_a_skip_with_nothing_left_to_do_leaves_the_package_patched() {
+        assert!(skip_leaves_patched(Some("already_patched")));
+        assert!(skip_leaves_patched(Some(
+            socket_patch_core::patch::gem_ext::NOT_IN_BUILD_CODE
+        )));
+        assert!(skip_leaves_patched(Some("not_in_platform_build")));
+        for code in [
+            Some(socket_patch_core::patch::gem_ext::NOT_REBUILT_REASON),
+            Some("package_not_installed"),
+            Some("vendored"),
+            Some("gem_fallback_home_skipped"),
+            None,
+        ] {
+            assert!(!skip_leaves_patched(code), "{code:?}");
+        }
     }
 }

@@ -15,6 +15,13 @@ mod common;
 
 use common::*;
 
+/// The core unit tests' env guard, compiled into this test binary too: the
+/// engine runs in this process, and reads `SOCKET_NO_BAZEL` from it.
+#[allow(dead_code)]
+#[path = "../../socket-patch-core/src/test_env.rs"]
+mod test_env;
+use test_env::EnvGuard;
+
 struct Case {
     /// Fixture dir under `crates/socket-patch-core/tests/fixtures/redirect`.
     fixture: &'static str,
@@ -297,6 +304,68 @@ async fn parity_gemfile() {
 #[tokio::test]
 async fn parity_gemfile_platform_prebuilds() {
     assert_parity(case("gem/bundler/platform-prebuilds")).await;
+}
+
+/// The gem fixture as the root of a Bazel workspace whose rules_ruby hub
+/// reads the lock and names the patched gem in `gem_checksums`. With the
+/// sha256 of the upstream archive there, the checkout and the engine write
+/// no file and say why in the same words. With the one of the patched
+/// archive both write what they write without Bazel. The engine is given
+/// the files that path selection asks for. It judges the hub unless
+/// `SOCKET_NO_BAZEL` is set, so the test holds the variable unset.
+#[tokio::test]
+#[serial_test::serial]
+async fn parity_gem_checksums_of_a_bazel_hub_through_selection() {
+    let _unset = EnvGuard::unset("SOCKET_NO_BAZEL");
+    let dir = fixtures_root().join("redirect/gem/bundler/basic");
+    let server = MockServer::start().await;
+    let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
+    mount_api(&server, &patches).await;
+    let mut files = fixture_files(&dir.join("input"));
+    let plain = run_disk(&server, &files, false);
+    assert!(
+        plain.changed.contains_key("Gemfile.lock"),
+        "{}",
+        plain.stderr
+    );
+    let code = "redirect_bazel_gem_checksums_pinned";
+    for (sum, left) in [("2".repeat(64), true), ("deadbeef".repeat(8), false)] {
+        let module = format!(
+            "bazel_dep(name = \"rules_ruby\", version = \"1.0.0-rc2\")\n\
+             ruby = use_extension(\"@rules_ruby//ruby:extensions.bzl\", \"ruby\")\n\
+             ruby.bundle_fetch(\n    name = \"bundle\",\n    gemfile = \"//:Gemfile\",\n    \
+             gemfile_lock = \"//:Gemfile.lock\",\n    gem_checksums = {{\"rails-7.0.0\": \
+             \"{sum}\"}},\n)\n"
+        );
+        files.insert("MODULE.bazel".into(), module.into_bytes());
+        let disk = run_disk(&server, &files, false);
+        let memory = run_engine(&server, selected_input(&files)).await;
+        let project = &memory.projects[0];
+        assert!(project.error.is_none(), "{:?}", project.error);
+        assert_eq!(
+            sorted_redirect(&project.redirect),
+            disk.redirect,
+            "{}",
+            disk.stderr
+        );
+        assert_eq!(engine_changed(&memory), disk.changed, "{}", disk.stderr);
+        let warnings = disk.redirect["warnings"].as_array().unwrap();
+        let said: Vec<&str> = warnings
+            .iter()
+            .filter(|warning| warning["code"] == code)
+            .filter_map(|warning| warning["detail"].as_str())
+            .collect();
+        if left {
+            assert_eq!(disk.changed.len(), 0, "{}", disk.stderr);
+            assert_eq!(said.len(), 1, "{:#}", disk.redirect);
+            let named = "rails@7.0.0: `ruby.bundle_fetch` at MODULE.bazel:3 holds `rails-7.0.0`";
+            assert!(said[0].starts_with(named), "{}", said[0]);
+            assert_eq!(disk.redirect["patches"][0]["action"], "unpinned");
+        } else {
+            assert_eq!(disk.changed, plain.changed, "{}", disk.stderr);
+            assert_eq!(disk.redirect, plain.redirect, "{}", disk.stderr);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1382,9 +1451,29 @@ async fn assert_pnpm_workspace_parity_with_roots(
     trust_lockfile_config: bool,
     roots: &[&str],
 ) -> (Value, BTreeMap<String, Vec<u8>>) {
+    assert_pnpm_workspace_parity_granted(files, trust_lockfile_config, roots, false).await
+}
+
+/// [`assert_pnpm_workspace_parity_with_roots`]. With `registry`, the patch
+/// service also offers each patch's own registry: the directory its
+/// tarball is served from, which hosted mode can route a pnpm lock through.
+async fn assert_pnpm_workspace_parity_granted(
+    files: &BTreeMap<String, Vec<u8>>,
+    trust_lockfile_config: bool,
+    roots: &[&str],
+    registry: bool,
+) -> (Value, BTreeMap<String, Vec<u8>>) {
     let dir = fixtures_root().join("redirect/npm/pnpm/basic");
     let server = MockServer::start().await;
-    let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
+    let mut patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
+    for patch in patches.iter_mut().filter(|_| registry) {
+        let url = patch.reference["url"]
+            .as_str()
+            .expect("a tarball")
+            .to_string();
+        let directory = &url[..=url.rfind('/').expect("the URL of a tarball")];
+        patch.reference["npmRegistryUrl"] = directory.into();
+    }
     mount_api(&server, &patches).await;
     let extra: &[&str] = if trust_lockfile_config {
         &[]
@@ -1519,6 +1608,148 @@ async fn parity_pnpm_member_branch_lock_refusal() {
         redirect["warnings"]
             .to_string()
             .contains("redirect_pnpm_git_branch_lockfile"),
+        "{redirect:#}"
+    );
+}
+
+/// A rules_js hub of the project's `MODULE.bazel` that keeps the pnpm lock
+/// up to date with pnpm 11 and does not list `pnpm-workspace.yaml` as
+/// `data`: the pnpm that Bazel runs would reject a pinned lock, so both
+/// engines refuse every pnpm pin with the same warning, nothing written.
+/// Path selection asks for the `MODULE.bazel` beside the lock. With a
+/// file of the user's own listed both engines pin the lock; with a listed
+/// file that the undo of the pin would remove both pin nothing. The engine
+/// judges the hub unless `SOCKET_NO_BAZEL` is set, so the test holds the
+/// variable unset.
+#[tokio::test]
+#[serial_test::serial]
+async fn parity_pnpm_bazel_hub_that_hides_the_workspace_file() {
+    let _unset = EnvGuard::unset("SOCKET_NO_BAZEL");
+    let lock =
+        String::from_utf8(read_fixture("redirect/npm/pnpm/basic/input/pnpm-lock.yaml")).unwrap();
+    let module = |data: &str| {
+        format!(
+            "module(name = \"app\")\n\
+             bazel_dep(name = \"aspect_rules_js\", version = \"3.6.0\")\n\
+             npm = use_extension(\"@aspect_rules_js//npm:extensions.bzl\", \"npm\")\n\
+             npm.npm_translate_lock(\n    name = \"npm\",\n{data}    \
+             pnpm_lock = \"//:pnpm-lock.yaml\",\n    update_pnpm_lock = True,\n)\n\
+             pnpm = use_extension(\"@aspect_rules_js//npm:extensions.bzl\", \"pnpm\")\n\
+             pnpm.pnpm(name = \"pnpm\", pnpm_version = \"11.28.10\")\n"
+        )
+    };
+    let workspace = "# own\npackages:\n  - '.'\n";
+    let hidden = module("");
+    let files = pnpm_workspace(workspace, Some(&lock), &[], &[("MODULE.bazel", &hidden)]);
+    let (redirect, changed) = assert_pnpm_workspace_parity(&files, true).await;
+    assert!(changed.is_empty(), "{}", describe(&changed));
+    let warned = redirect["warnings"].to_string();
+    let code = "redirect_pnpm_bazel_workspace_hidden";
+    assert!(warned.contains(code), "{redirect:#}");
+    assert!(warned.contains("MODULE.bazel:4: "), "{redirect:#}");
+
+    let listed = module("    data = [\"//:pnpm-workspace.yaml\"],\n");
+    let files = pnpm_workspace(workspace, Some(&lock), &[], &[("MODULE.bazel", &listed)]);
+    let (redirect, changed) = assert_pnpm_workspace_parity(&files, true).await;
+    let paths: Vec<&str> = changed.keys().map(String::as_str).collect();
+    assert_eq!(paths, ["pnpm-lock.yaml", "pnpm-workspace.yaml"]);
+    assert!(
+        !redirect["warnings"].to_string().contains(code),
+        "{redirect:#}"
+    );
+
+    // Listed, but a file that the undo of the pin would remove: both
+    // engines pin nothing, so that no `rollback` leaves the call with a
+    // missing file.
+    let scaffold = "packages:\n  - '.'\n";
+    let files = pnpm_workspace(scaffold, Some(&lock), &[], &[("MODULE.bazel", &listed)]);
+    let (redirect, changed) = assert_pnpm_workspace_parity(&files, true).await;
+    assert!(changed.is_empty(), "{}", describe(&changed));
+    let warned = redirect["warnings"].to_string();
+    assert!(warned.contains(code), "{redirect:#}");
+    assert!(
+        warned.contains("put a comment line in pnpm-workspace.yaml"),
+        "{redirect:#}"
+    );
+}
+
+/// A rules_js hub that reads the pnpm lock, a patch whose registry the
+/// patch service offers and a project that proves pnpm 12: both engines
+/// give the one answer. A hub that runs no pnpm, and one whose pnpm 11
+/// reads the user's `pnpm-workspace.yaml`, have the lock routed through
+/// the registry. The same hub with a pnpm 10 keeps the pin with
+/// `trustLockfile: true`, and the warning says what kept it off the
+/// route. Told not to write to the workspace file, both engines write
+/// nothing beside the hub whose pnpm 11 would reject the pin, and say what
+/// to do.
+#[tokio::test]
+async fn parity_pnpm_bazel_hub_and_the_registry_route() {
+    let lock =
+        String::from_utf8(read_fixture("redirect/npm/pnpm/basic/input/pnpm-lock.yaml")).unwrap();
+    let module = |hub: &str, pnpm: &str| {
+        format!(
+            "bazel_dep(name = \"aspect_rules_js\", version = \"3.6.0\")\n\
+             npm = use_extension(\"@aspect_rules_js//npm:extensions.bzl\", \"npm\")\n\
+             npm.npm_translate_lock(pnpm_lock = \"//:pnpm-lock.yaml\"{hub})\n\
+             pnpm = use_extension(\"@aspect_rules_js//npm:extensions.bzl\", \"pnpm\")\n\
+             pnpm.pnpm(name = \"pnpm\", pnpm_version = \"{pnpm}\")\n"
+        )
+    };
+    let listing = ", update_pnpm_lock = True, data = [\"//:pnpm-workspace.yaml\"]";
+    let manifest = r#"{ "name": "root", "private": true, "packageManager": "pnpm@12.22.0" }"#;
+    let run = |module: String, trust: bool| {
+        let lock = lock.clone();
+        async move {
+            let extra = [
+                ("MODULE.bazel", module.as_str()),
+                ("package.json", manifest),
+            ];
+            let files = pnpm_workspace("# own\n", Some(&lock), &[], &extra);
+            assert_pnpm_workspace_parity_granted(&files, trust, &[""], true).await
+        }
+    };
+    let written = ["pnpm-lock.yaml", "pnpm-workspace.yaml"];
+    let workspace = |changed: &BTreeMap<String, Vec<u8>>| {
+        String::from_utf8(changed["pnpm-workspace.yaml"].clone()).unwrap()
+    };
+
+    for hub in ["", listing] {
+        let (redirect, changed) = run(module(hub, "11.28.10"), true).await;
+        assert_eq!(changed.keys().collect::<Vec<_>>(), written, "{hub}");
+        let workspace = workspace(&changed);
+        assert!(
+            workspace.contains("namedRegistries:") && !workspace.contains("trustLockfile"),
+            "{hub}: {workspace}"
+        );
+        assert!(
+            !redirect["warnings"].to_string().contains("Bazel"),
+            "{hub}: {redirect:#}"
+        );
+    }
+
+    let (redirect, changed) = run(module(listing, "10.34.9"), true).await;
+    assert_eq!(changed.keys().collect::<Vec<_>>(), written);
+    assert_eq!(
+        workspace(&changed),
+        "# own\npackages:\n  - '.'\ntrustLockfile: true\n"
+    );
+    assert!(
+        redirect["warnings"].to_string().contains(
+            "a Bazel hub reads the pnpm lock (MODULE.bazel:3), and the pnpm it runs for \
+             `update_pnpm_lock` is not stated as 11.20 or later (pnpm 10.34.9)"
+        ),
+        "{redirect:#}"
+    );
+
+    let (redirect, changed) = run(module(listing, "11.28.10"), false).await;
+    assert!(changed.is_empty(), "{}", describe(&changed));
+    let warned = redirect["warnings"].to_string();
+    assert!(
+        warned.contains("redirect_pnpm_bazel_workspace_hidden")
+            && warned.contains(
+                "let hosted mode write to pnpm-workspace.yaml (this run was told not to, which \
+                 is `--no-trust-lockfile-config` on the command line"
+            ),
         "{redirect:#}"
     );
 }

@@ -203,14 +203,15 @@ fn root_command_list_leads_with_the_v5_workflow() {
         .filter_map(|l| l.split_whitespace().next())
         .filter(|w| {
             [
-                "scan", "vex", "vendor", "list", "get", "apply", "rollback", "remove", "repair",
+                "scan", "vex", "vendor", "list", "get", "show", "apply", "rollback", "remove",
+                "repair",
             ]
             .contains(w)
         })
         .collect();
     assert_eq!(
-        &order[..9],
-        ["scan", "get", "list", "remove", "rollback", "vex", "vendor", "apply", "repair"],
+        &order[..10],
+        ["scan", "get", "show", "list", "remove", "rollback", "vex", "vendor", "apply", "repair"],
         "{text}"
     );
     assert!(
@@ -248,8 +249,10 @@ fn vendor_and_repair_summaries_read_as_one_line() {
         Some(
             "Downloads missing agent patch data and redownloads missing or corrupt \
              vendored artifacts using the existing vendor ledger, then deletes \
-             unreferenced artifacts. A lost `.socket/vendor/state.json` cannot be \
-             reconstructed; restore it from version control."
+             unreferenced artifacts and the pnpm registry entries of hosted \
+             patches that no lockfile uses any more. A lost \
+             `.socket/vendor/state.json` cannot be reconstructed; restore it from \
+             version control."
         ),
         "{repair}"
     );

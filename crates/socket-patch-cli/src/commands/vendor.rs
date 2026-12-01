@@ -30,10 +30,10 @@ use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::{verify_file_patch, PatchSources};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::telemetry::{
-    track_patch_vendor_failed, track_patch_vendored, TelemetryAuth,
+    track_patch_vendor_failed, track_patch_vendored, TelemetryAuth, MODE_VENDORED,
 };
 use socket_patch_core::utils::concurrent::ordered_concurrent;
-use socket_patch_core::utils::group_commit::{CommittedFile, GroupCommit};
+use socket_patch_core::utils::group_commit::{self, CommittedFile, GroupCommit};
 use socket_patch_core::utils::purl::{normalize_purl, strip_purl_qualifiers};
 use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::utils::socket_dir::remove_tree_and_prune;
@@ -54,7 +54,7 @@ use crate::commands::apply::{representative_file, result_to_event, variant_match
 use crate::commands::lock_cli::acquire_or_emit;
 use crate::commands::vendor_orphans::{
     orphan_label, orphan_removal_failed, orphan_removed_event, orphan_still_wired,
-    sweep_orphan_vendor_dirs,
+    orphan_still_wired_by_prune, sweep_orphan_vendor_dirs, OrphanSweep,
 };
 use crate::commands::vendored_backend::{
     ApplyRequest, KeepCause, RevertedEntry, VendorRevertStep, VendoredBackend,
@@ -63,8 +63,8 @@ use crate::commands::vex::{
     generate_vex_from_manifest_path, generate_vex_without_manifest, ManifestlessVex, VexEmbedArgs,
 };
 use crate::ecosystem_dispatch::{
-    find_packages_for_rollback_reusing, npm_paths_by_identity, npm_paths_by_identity_in,
-    partition_purls, NpmCrawlSnapshot,
+    find_all_packages_for_purls, find_packages_for_rollback_reusing, npm_paths_by_identity,
+    npm_paths_by_identity_in, partition_purls, NpmCrawlSnapshot,
 };
 use crate::json_envelope::{
     Command, Envelope, EnvelopeError, PatchAction, PatchEvent, RunWarning, Status, VexSummary,
@@ -132,6 +132,12 @@ use socket_patch_core::vendor::refusals::refusal_is_benign;
 /// `vendor_prebuilt_required` failure it always was, a failed `Done` minus
 /// the unserved marker (its error already says it).
 ///
+/// One unserved refusal is a skip with nothing to keep as well:
+/// [`vendor::VENDOR_PREBUILT_PLATFORM_PENDING`], a gem locked as platform
+/// gems whose prebuild for one of the locked platforms the service does
+/// not list. A prebuild is listed only once built, so the run cannot tell
+/// "not yet" from "never", and the project is exactly as it was.
+///
 /// [`Discovery::vendor_entry_live`]: socket_patch_core::vex::discover::Discovery::vendor_entry_live
 async fn keep_older_vendored_patch(
     outcome: Option<VendorOutcome>,
@@ -191,11 +197,106 @@ async fn keep_older_vendored_patch(
             entry,
             warnings,
         },
+        None if code == vendor::VENDOR_PREBUILT_PLATFORM_PENDING => {
+            VendorOutcome::Refused { code, detail }
+        }
         None => VendorOutcome::Refused {
             code: vendor::VENDOR_PREBUILT_REQUIRED,
             detail,
         },
     })
+}
+
+/// The mode in which the gem `candidate` already holds `record`, the
+/// patch the run selected for it, for a gem the vendored backend refused
+/// for its native extension: `hosted` when the lock still pins that patch
+/// (`live_pin`, the candidate's hosted pin unless this run restored its
+/// upstream entry), `agent` when the manifest records it. Either way
+/// every installed copy of the gem must hold the patch, as `vex` and
+/// `apply --check` judge it: a hosted copy by its files, a copy patched
+/// in place by its rebuilt extension as well. `None` when the gem holds
+/// another patch or none, or some installed copy does not hold this one
+/// (a hosted pin whose gem was never reinstalled, say): the refusal then
+/// stands, and the remedy it names puts the patch in place.
+async fn gem_patch_held_in(
+    common: &GlobalArgs,
+    candidate: &str,
+    record: &PatchRecord,
+    live_pin: Option<&HostedPin>,
+) -> Option<&'static str> {
+    let hosted = live_pin.is_some_and(|pin| pin.uuid == record.uuid);
+    let in_place = match hosted {
+        true => None,
+        false => read_manifest(&common.resolved_manifest_path())
+            .await
+            .ok()
+            .flatten()?
+            .patches
+            .into_iter()
+            .find(|(purl, r)| r.uuid == record.uuid && PurlKey::same(purl, candidate)),
+    };
+    if !hosted && in_place.is_none() {
+        return None;
+    }
+    // Every installed copy, not the one the loop vendors from.
+    let purls = [candidate.to_string()];
+    let copies: Vec<std::path::PathBuf> = find_all_packages_for_purls(
+        &partition_purls(&purls, None),
+        &common.crawler_options(),
+        true,
+    )
+    .await
+    .into_iter()
+    .filter(|(purl, _)| PurlKey::same(purl, candidate))
+    .flat_map(|(_, paths)| paths)
+    .collect();
+    if copies.is_empty() {
+        return None;
+    }
+    match in_place {
+        Some((purl, recorded)) => {
+            socket_patch_core::vex::verify::gem_copies_patched_in_place(&purl, &copies, &recorded)
+                .await
+                .then_some("agent")
+        }
+        None => {
+            for copy in &copies {
+                socket_patch_core::vex::verify::verify_patch_record(copy, record)
+                    .await
+                    .ok()?;
+            }
+            Some("hosted")
+        }
+    }
+}
+
+/// A backend refusal as the run reports it: a gem refused for its native
+/// extension that already holds the selected patch in hosted or agent
+/// mode is the skip [`vendor::gem::GEM_PATCHED_IN_OTHER_MODE`] (#2269);
+/// every other refusal is itself.
+async fn settle_gem_refusal(
+    common: &GlobalArgs,
+    candidate: &str,
+    record: &PatchRecord,
+    live_pin: Option<&HostedPin>,
+    code: &'static str,
+    detail: String,
+) -> (&'static str, String) {
+    if code != vendor::gem::NATIVE_EXTENSIONS_UNSUPPORTED {
+        return (code, detail);
+    }
+    match gem_patch_held_in(common, candidate, record, live_pin).await {
+        Some(mode) => {
+            let purl = normalize_purl(candidate);
+            let name = socket_patch_core::utils::purl::purl_name_version(&purl)
+                .map_or(&*purl, |(name, _)| name);
+            (
+                vendor::gem::GEM_PATCHED_IN_OTHER_MODE,
+                vendor::gem::patched_in_other_mode_detail(name, mode, &record.uuid),
+            )
+        }
+        None => (code, detail),
+    }
 }
 
 /// The `vendor_dir_symlink_unsupported` detail when `purl`'s vendor dir
@@ -302,6 +403,14 @@ async fn takeover_dry_refusal(
     .await;
     drop(probe);
     match outcome {
+        // A skip, not a failure, for a takeover in the vendor loop: the
+        // wet run rolls the restore back, so the hosted pin stays (see
+        // `keep_older_vendored_patch`). The eject plan refuses it.
+        Some(VendorOutcome::Refused { code, detail })
+            if code == vendor::VENDOR_PREBUILT_PLATFORM_PENDING =>
+        {
+            Some((code, detail))
+        }
         // A takeover has no older vendored patch to keep in force.
         Some(VendorOutcome::Refused { code, detail }) if vendor::is_unserved(code) => {
             Some((vendor::VENDOR_PREBUILT_REQUIRED, detail))
@@ -1089,10 +1198,13 @@ pub async fn run(args: VendorArgs) -> i32 {
         // ledgers and lockfiles already wire. Same contract as `apply --vex`
         // with no manifest: nothing referenced anywhere keeps exit 0; any
         // other VEX failure flips the exit; a dry run skips generation.
+        //
+        // An unreadable ledger is not "no entries": say so (stderr, or
+        // `warnings[]` under --json) instead of the calm nothing-to-vendor
+        // line.
+        let ledger = load_state(&args.common.cwd).await;
         if !args.common.json && !args.common.silent {
-            // An unreadable ledger is not "no entries": say so (stderr)
-            // instead of the calm nothing-to-vendor line.
-            match load_state(&args.common.cwd).await {
+            match &ledger {
                 Ok(state) => println!("{}", no_manifest_message(state.entries.len())),
                 Err(e) => eprintln!("{}", no_manifest_ledger_unreadable(&e.to_string())),
             }
@@ -1109,6 +1221,12 @@ pub async fn run(args: VendorArgs) -> i32 {
             env.status = Status::NoManifest;
             env.dry_run = args.common.dry_run;
             env.warnings.extend(commit_recovery);
+            env.warnings.extend(
+                ledger
+                    .as_ref()
+                    .err()
+                    .map(|e| no_manifest_ledger_unreadable_warning(&e.to_string())),
+            );
             match vex_result.as_ref() {
                 Some(ManifestlessVex::Written(summary)) => {
                     env.vex = Some(VexSummary {
@@ -1120,6 +1238,7 @@ pub async fn run(args: VendorArgs) -> i32 {
                             .display()
                             .to_string(),
                         statements: summary.statements,
+                        affected: summary.affected,
                         format: "openvex-0.2.0".to_string(),
                         warnings: summary.warnings.clone(),
                     });
@@ -1140,6 +1259,7 @@ pub async fn run(args: VendorArgs) -> i32 {
                     "{}",
                     crate::commands::vex::format_vex_written(
                         summary.statements,
+                        summary.affected,
                         args.vex
                             .vex
                             .as_ref()
@@ -1229,8 +1349,10 @@ pub async fn run(args: VendorArgs) -> i32 {
         }
     }
 
+    // The patches of the ledger entries a `--revert` starts from.
+    let mut reverted_uuids: HashMap<String, String> = HashMap::new();
     let mut exit = match &vendor_service {
-        None => run_revert(&args, &mut env).await,
+        None => run_revert(&args, &mut env, &mut reverted_uuids).await,
         Some((service, _)) => run_vendor(&args, &manifest_path, &mut env, service).await,
     };
 
@@ -1257,6 +1379,7 @@ pub async fn run(args: VendorArgs) -> i32 {
                         env.vex = Some(VexSummary {
                             path: vex_path.display().to_string(),
                             statements: summary.statements,
+                            affected: summary.affected,
                             format: "openvex-0.2.0".to_string(),
                             // note_warning suppressed these on stderr under
                             // --json; the envelope copy is their only
@@ -1282,17 +1405,43 @@ pub async fn run(args: VendorArgs) -> i32 {
     }
 
     note_classic_migration_risk(&mut env, &args.common.cwd, &args.common);
+    env.warnings
+        .extend(crate::commands::sync_bazelignore(&args.common, true).await);
+
+    // The patches this run's event names are read while the lock is still
+    // held. Once it is released another run on the same project can rewrite
+    // the ledger and the manifest, and this run's event would be credited to
+    // that run's patches.
+    let uuids = match &vendor_service {
+        Some(_) => recorded_patch_uuids(&args.common, &manifest_path).await,
+        None => HashMap::new(),
+    };
 
     // Everything below is output and telemetry, so release the lock before
     // the telemetry round-trip.
     drop(lock);
 
-    if args.common.json {
-        println!("{}", env.to_pretty_json());
+    // Sent before the envelope prints, like `remove` and the hosted flow: a
+    // consumer that closes stdout on the envelope cannot drop the event.
+    match &vendor_service {
+        Some((_, telemetry)) => {
+            track_outcomes_for_vendor(
+                "vendor",
+                exit != 0,
+                &env,
+                args.common.dry_run,
+                &uuids,
+                &[],
+                telemetry,
+            )
+            .await;
+        }
+        // `--revert` takes every vendored patch out: a removal.
+        None => track_revert(&args, exit, &env, &reverted_uuids).await,
     }
 
-    if let Some((_, telemetry)) = &vendor_service {
-        track_outcomes_for_vendor(exit != 0, &env, args.common.dry_run, telemetry).await;
+    if args.common.json {
+        println!("{}", env.to_pretty_json());
     }
 
     exit
@@ -1390,6 +1539,12 @@ async fn run_check(args: &VendorArgs) -> i32 {
                 }),
                 Err(e) => failure = Some(e),
             }
+        }
+        // The copy of the patch that a hub of a Bazel workspace builds,
+        // beside the artifact the entry records or as that artifact.
+        let hub = vendor::jvm::layout::ledger_ecosystem(&entry.ecosystem) == "maven";
+        if failure.is_none() && hub {
+            failure = vendor::maven_repo::check_hub(root, entry).await.err();
         }
         // The npm check names the exact unwired lock entry, so it runs
         // before the generic liveness rule below.
@@ -1691,14 +1846,46 @@ pub(crate) async fn gem_takeover_refusals_for<'a>(
     refusals
 }
 
-/// The hosted pins whose ecosystem `--ecosystems` selects.
+/// The file of the block that hosted and vendored mode keep for the hubs
+/// of a Bazel workspace.
+use socket_patch_core::bazel::maven::FILE as BLOCK_FILE;
+
+/// The hosted pins whose upstream entry a vendored run restores before it
+/// vendors, of `pins`. The entry that hosted mode keeps for a pin in the
+/// block of the root `MODULE.bazel` is not restored: where vendored mode
+/// patches the hub, it puts its own entry in the place of that one, and
+/// where it cannot, the entry stays as it is and the Bazel build keeps the
+/// patched jar. A pin that only such an entry wires is no takeover at all.
+fn takeover_pins(pins: Vec<HostedPin>) -> Vec<HostedPin> {
+    let beside_the_hub = |mut pin: HostedPin| {
+        pin.files.retain(|file| file != BLOCK_FILE);
+        (!pin.files.is_empty()).then_some(pin)
+    };
+    pins.into_iter().filter_map(beside_the_hub).collect()
+}
+
+/// The hosted pins of an eject, of those whose ecosystem `--ecosystems`
+/// selects: the ones a vendored run takes over ([`takeover_pins`]), and,
+/// in a project whose only build is the hub of a Bazel workspace, the ones
+/// that only the block of `MODULE.bazel` wires, with that file: the eject
+/// takes the hosted entry out, as it restores any pin, and the vendored
+/// one takes its place in the same commit. Beside a Maven or Gradle build
+/// such a pin is none of the eject's: its entry stays hosted, unless the
+/// run vendors the same patch for that build (a patch of the manifest, or
+/// a pin that the build's own files hold too), which puts the vendored
+/// entry in its place.
 fn hosted_pins_in_scope(common: &GlobalArgs, pins: Vec<HostedPin>) -> Vec<HostedPin> {
-    pins.into_iter()
-        .filter(|pin| {
-            socket_patch_core::utils::purl::purl_parts(&pin.purl)
-                .is_some_and(|(eco, _, _)| ecosystem_in_scope(common, &eco))
-        })
-        .collect()
+    let in_scope = |pin: &HostedPin| {
+        socket_patch_core::utils::purl::purl_parts(&pin.purl)
+            .is_some_and(|(eco, _, _)| ecosystem_in_scope(common, &eco))
+    };
+    let (of_the_block, mut pins): (Vec<HostedPin>, Vec<HostedPin>) =
+        pins.into_iter().partition(|pin| pin.files == [BLOCK_FILE]);
+    pins = takeover_pins(pins);
+    if !of_the_block.is_empty() && vendor::maven_repo::hub_alone(&common.cwd) {
+        pins.extend(of_the_block);
+    }
+    pins.into_iter().filter(in_scope).collect()
 }
 
 /// What a wet eject can touch, captured before it touches anything: every
@@ -1933,6 +2120,57 @@ impl EjectSnapshot {
     }
 }
 
+/// An eject refused whole, with nothing changed: each pin of `refused` is
+/// a `failed` event with its code and its reason, the envelope's error is
+/// `eject_refused`, and the exit code is 1.
+async fn eject_refused(
+    common: &GlobalArgs,
+    run_warnings: Vec<(String, String)>,
+    client: &socket_patch_core::api::client::ApiClient,
+    telemetry: &TelemetryAuth,
+    eject_uuids: &HashMap<String, String>,
+    refused: &[(String, &'static str, String)],
+) -> i32 {
+    let mut env = Envelope::new(Command::Vendor);
+    env.warnings.extend(
+        run_warnings
+            .into_iter()
+            .map(|(code, detail)| RunWarning { code, detail }),
+    );
+    env.dry_run = common.dry_run;
+    if common.json {
+        env.warnings
+            .extend(crate::commands::vex_sources::api_auth_fallback_warning(
+                client,
+            ));
+    }
+    for (purl, code, why) in refused {
+        report_vendor_failure(common, purl, why);
+        env.record(
+            PatchEvent::new(PatchAction::Failed, purl.clone()).with_error(*code, why.clone()),
+        );
+    }
+    env.mark_error(EnvelopeError::new(
+        "eject_refused",
+        "not every hosted pin can be restored to its upstream registry entry and vendored; \
+         nothing was changed",
+    ));
+    if common.json {
+        println!("{}", env.to_pretty_json());
+    }
+    track_outcomes_for_vendor(
+        "vendor",
+        true,
+        &env,
+        common.dry_run,
+        eject_uuids,
+        &[],
+        telemetry,
+    )
+    .await;
+    1
+}
+
 /// Standalone `vendor` with hosted pins in scope: EJECT. The patch set comes
 /// only from the lockfile pins (purl + the uuid in each hosted URL), even
 /// when `.socket/manifest.json` exists: manifest-only patches are not
@@ -1949,6 +2187,8 @@ async fn run_eject(
     commit_recovery: Option<RunWarning>,
 ) -> i32 {
     let common = &args.common;
+    // The pins' patches, for the run's telemetry.
+    let eject_uuids = pin_uuids(&pins);
     // A ledger git would not commit refuses before anything is fetched or
     // restored, so the project stays hosted (#1638).
     let purls: Vec<String> = pins.iter().map(|pin| pin.purl.clone()).collect();
@@ -1973,6 +2213,33 @@ async fn run_eject(
         get_api_client_with_overrides(common.api_client_overrides()).await;
     let telemetry = TelemetryAuth::for_client(&client);
     let service = common.vendor_service_config(Some(client.clone()), use_public_proxy);
+    // The refusals that rest on the Bazel workspace need no record and no
+    // registry, so they are asked before either is fetched: the pins stay
+    // hosted whatever the network says. The hub of a Bazel workspace is
+    // asked about the checkout as it is here, where its hosted entry
+    // stands: the reason of an entry that vendored mode would not write
+    // then says that the hosted one stays.
+    let pairs: Vec<(&str, &str)> = pins
+        .iter()
+        .map(|pin| (pin.purl.as_str(), pin.uuid.as_str()))
+        .collect();
+    let declined: Vec<(String, &'static str, String)> =
+        vendor::refusals::bazel_workspace_refusals(&common.cwd, &pairs)
+            .await
+            .into_iter()
+            .map(|(purl, code, detail)| (purl.to_string(), code, format!("kept hosted: {detail}")))
+            .collect();
+    if !declined.is_empty() {
+        return eject_refused(
+            common,
+            run_warnings,
+            &client,
+            &telemetry,
+            &eject_uuids,
+            &declined,
+        )
+        .await;
+    }
     if !common.json && !common.silent {
         println!(
             "{} {} into .socket/vendor/...",
@@ -2051,7 +2318,16 @@ async fn run_eject(
         if common.json {
             println!("{}", env.to_pretty_json());
         }
-        track_outcomes_for_vendor(true, &env, common.dry_run, &telemetry).await;
+        track_outcomes_for_vendor(
+            "vendor",
+            true,
+            &env,
+            common.dry_run,
+            &eject_uuids,
+            &[],
+            &telemetry,
+        )
+        .await;
         return 1;
     }
 
@@ -2108,6 +2384,13 @@ async fn run_eject(
         )
         .await
         {
+            // An eject has no skip: a pin it cannot vendor stays hosted
+            // and the eject is refused whole, so a prebuild that is not
+            // built yet is the plain miss here.
+            let code = match vendor::is_unserved(code) {
+                true => vendor::VENDOR_PREBUILT_REQUIRED,
+                false => code,
+            };
             refused.push((pin.purl.clone(), code, detail));
         }
         // sbt / scala-cli also require build evidence. The backend treats
@@ -2124,35 +2407,15 @@ async fn run_eject(
         }
     }
     if !refused.is_empty() {
-        let mut env = Envelope::new(Command::Vendor);
-        env.warnings.extend(
-            run_warnings
-                .into_iter()
-                .map(|(code, detail)| RunWarning { code, detail }),
-        );
-        env.dry_run = common.dry_run;
-        if common.json {
-            env.warnings
-                .extend(crate::commands::vex_sources::api_auth_fallback_warning(
-                    &client,
-                ));
-        }
-        for (purl, code, why) in &refused {
-            report_vendor_failure(common, purl, why);
-            env.record(
-                PatchEvent::new(PatchAction::Failed, purl.clone()).with_error(*code, why.clone()),
-            );
-        }
-        env.mark_error(EnvelopeError::new(
-            "eject_refused",
-            "not every hosted pin can be restored to its upstream registry entry and vendored; \
-             nothing was changed",
-        ));
-        if common.json {
-            println!("{}", env.to_pretty_json());
-        }
-        track_outcomes_for_vendor(true, &env, common.dry_run, &telemetry).await;
-        return 1;
+        return eject_refused(
+            common,
+            run_warnings,
+            &client,
+            &telemetry,
+            &eject_uuids,
+            &refused,
+        )
+        .await;
     }
 
     // A dry run stops at the verified plan: restoring the live lock to
@@ -2198,7 +2461,7 @@ async fn run_eject(
         if common.json {
             println!("{}", env.to_pretty_json());
         }
-        track_outcomes_for_vendor(false, &env, true, &telemetry).await;
+        track_outcomes_for_vendor("vendor", false, &env, true, &eject_uuids, &[], &telemetry).await;
         return 0;
     }
 
@@ -2457,6 +2720,10 @@ async fn run_eject(
         print_vendor_closing(common, &env, 0, &capture.wired_flavors, true, None);
     }
     note_classic_migration_risk(&mut env, &common.cwd, common);
+    // After the rollback, so that the file names no copy the eject made
+    // and took away again.
+    env.warnings
+        .extend(crate::commands::sync_bazelignore(common, true).await);
     drop(guard);
 
     // Embedded VEX: same contract as the manifest-driven arm — only on
@@ -2479,6 +2746,7 @@ async fn run_eject(
                         env.vex = Some(VexSummary {
                             path: vex_path.display().to_string(),
                             statements: summary.statements,
+                            affected: summary.affected,
                             format: "openvex-0.2.0".to_string(),
                             warnings: summary.warnings,
                         });
@@ -2505,15 +2773,39 @@ async fn run_eject(
     if common.json {
         println!("{}", env.to_pretty_json());
     }
-    track_outcomes_for_vendor(exit != 0, &env, common.dry_run, &telemetry).await;
+    track_outcomes_for_vendor(
+        "vendor",
+        exit != 0,
+        &env,
+        common.dry_run,
+        &eject_uuids,
+        &[],
+        &telemetry,
+    )
+    .await;
     exit
 }
 
 /// The no-manifest warning when the vendor ledger cannot be read either.
+/// It names no `repair`: that stops at the same ledger. The error can
+/// quote the committed ledger.
 fn no_manifest_ledger_unreadable(err: &str) -> String {
     format!(
         "Warning: No manifest to vendor from, and the vendor ledger could not be read: \
-         {err}\n  Run `socket-patch repair` to check the vendored artifacts."
+         {}\n  Restore .socket/vendor/state.json from version control.",
+        crate::ui::printable(err)
+    )
+}
+
+/// [`no_manifest_ledger_unreadable`] for the `--json` envelope, which
+/// would otherwise be a bare `noManifest`.
+fn no_manifest_ledger_unreadable_warning(err: &str) -> RunWarning {
+    RunWarning::new(
+        "vendor_state_unreadable",
+        format!(
+            "no manifest to vendor from, and the vendor ledger could not be read: {err}; \
+             restore .socket/vendor/state.json from version control"
+        ),
     )
 }
 
@@ -2535,19 +2827,136 @@ fn no_manifest_message(tracked_entries: usize) -> String {
     }
 }
 
+/// Telemetry for `vendor --revert`: each entry it took out is a patch
+/// removed (in vendored mode), as `remove` reports one. A run that could
+/// take none out is the failure; a `--dry-run` reports nothing, like
+/// `remove`'s.
+async fn track_revert(
+    args: &VendorArgs,
+    exit: i32,
+    env: &Envelope,
+    uuids: &HashMap<String, String>,
+) {
+    if args.common.dry_run {
+        return;
+    }
+    let patches = vendor_outcomes(env, uuids);
+    let removed = socket_patch_core::telemetry::PatchOutcome::count(&patches, "removed");
+    let telemetry = args.common.telemetry_auth();
+    if exit != 0 && removed == 0 {
+        let (code, message) = env.error.as_ref().map_or(
+            ("vendor_revert_failed", "vendor --revert failed"),
+            |error| (error.code.as_str(), error.message.as_str()),
+        );
+        socket_patch_core::telemetry::track_patch_remove_failed(
+            "vendor", code, message, &patches, &telemetry,
+        )
+        .await;
+    } else if removed > 0 {
+        socket_patch_core::telemetry::track_patch_removed("vendor", removed, &patches, &telemetry)
+            .await;
+    }
+}
+
+/// The patches a vendor run's events are about, as its telemetry names
+/// them. The events name packages; `uuids` (purl → patch UUID) names
+/// their patches. A swept orphan directory is left out: its event names
+/// the package it once held, which would credit the sweep to the patch
+/// the ledger records for that package now.
+fn vendor_outcomes(
+    env: &Envelope,
+    uuids: &HashMap<String, String>,
+) -> Vec<socket_patch_core::telemetry::PatchOutcome> {
+    crate::telemetry_outcomes::patch_outcomes(
+        env.events
+            .iter()
+            .filter(|event| event.error_code.as_deref() != Some("vendor_orphan_removed")),
+        MODE_VENDORED,
+        crate::telemetry_outcomes::uuid_lookup(uuids),
+    )
+}
+
 /// Telemetry for a vendor run's success/failure split, shared by
-/// [`run`] and the scan-driven vendor step (`scan --mode vendored`).
+/// [`run`] and the vendor step of `scan` / `get --mode vendored`
+/// (`command` is the one the user ran). `uuids` names the patches of the
+/// run's events ([`vendor_outcomes`]); `download_failures` are the
+/// patches a download phase before the step could not get, which the
+/// step's own events never name.
 pub(crate) async fn track_outcomes_for_vendor(
+    command: &'static str,
     has_errors: bool,
     env: &Envelope,
     dry_run: bool,
+    uuids: &HashMap<String, String>,
+    download_failures: &[socket_patch_core::telemetry::PatchOutcome],
     telemetry: &TelemetryAuth,
 ) {
+    let patches =
+        crate::telemetry_outcomes::with_more(vendor_outcomes(env, uuids), download_failures);
     if has_errors {
-        track_patch_vendor_failed("vendor completed with failures", dry_run, telemetry).await;
+        let code = env
+            .error
+            .as_ref()
+            .map_or("vendor_failed", |e| e.code.as_str());
+        track_patch_vendor_failed(
+            command,
+            code,
+            "vendor completed with failures",
+            dry_run,
+            &patches,
+            telemetry,
+        )
+        .await;
     } else {
-        track_patch_vendored(env.summary.applied, dry_run, telemetry).await;
+        track_patch_vendored(command, env.summary.applied, dry_run, &patches, telemetry).await;
     }
+}
+
+/// [`read_recorded_patch_uuids`] for a run's telemetry: nothing is read
+/// when telemetry is off.
+async fn recorded_patch_uuids(
+    common: &GlobalArgs,
+    manifest_path: &Path,
+) -> HashMap<String, String> {
+    if socket_patch_core::telemetry::is_telemetry_disabled() {
+        return HashMap::new();
+    }
+    read_recorded_patch_uuids(&common.project_root(), manifest_path).await
+}
+
+/// purl → patch UUID over what the project at `root` records: the vendor
+/// ledger's entries, and over them the manifest's records. For the
+/// telemetry of a `vendor` run, whose events name packages only. The
+/// manifest wins: it is what the run vendors from, and the ledger may
+/// still hold the patch a failed run was replacing. Only keys are
+/// recorded, never an entry's base purl: a purl with no key of its own is
+/// matched across qualifiers by the lookup, which refuses an ambiguous one.
+async fn read_recorded_patch_uuids(root: &Path, manifest_path: &Path) -> HashMap<String, String> {
+    let mut uuids = HashMap::new();
+    if let Ok(state) = load_state(root).await {
+        uuids.extend(
+            state
+                .entries
+                .into_iter()
+                .map(|(key, entry)| (key, entry.uuid)),
+        );
+    }
+    if let Ok(Some(manifest)) = read_manifest(manifest_path).await {
+        uuids.extend(
+            manifest
+                .patches
+                .into_iter()
+                .map(|(purl, record)| (purl, record.uuid)),
+        );
+    }
+    uuids
+}
+
+/// The patches of hosted pins, by purl.
+fn pin_uuids(pins: &[HostedPin]) -> HashMap<String, String> {
+    pins.iter()
+        .map(|pin| (pin.purl.clone(), pin.uuid.clone()))
+        .collect()
 }
 
 async fn run_vendor(
@@ -3438,7 +3847,9 @@ pub(crate) async fn vendor_records_reusing(
     let hosted_pins = if eject.is_some() {
         Vec::new()
     } else {
-        HostedPin::all(&crate::commands::discover_wiring(common, &common.cwd).await)
+        takeover_pins(HostedPin::all(
+            &crate::commands::discover_wiring(common, &common.cwd).await,
+        ))
     };
     let hosted_pin_of = |purl: &str| {
         hosted_pins
@@ -3638,6 +4049,9 @@ pub(crate) async fn vendor_records_reusing(
             // does not vendor the purl, and the advisories that only hold
             // once it does (see `TakeoverUndo`).
             let mut takeover_undo: Option<TakeoverUndo> = None;
+            // The candidate's hosted pin while the lock still holds it:
+            // gone once this run's restore of its upstream entry stands.
+            let mut live_pin = hosted_pin_of(candidate);
             if let Some(pin) = hosted_pin_of(candidate) {
                 let origins = crate::commands::hosted_unwind::patch_server_origins(common);
                 let restore_opts = socket_patch_core::patch::redirect::upstream::RestoreOptions {
@@ -3806,6 +4220,17 @@ pub(crate) async fn vendor_records_reusing(
                     )
                     .await
                     {
+                        if refusal_is_benign(code) {
+                            // The wet run's skip: nothing is taken over.
+                            if !common.silent && !common.json {
+                                eprintln!("Skipping {}: {detail}", normalize_purl(candidate));
+                            }
+                            env.record(
+                                PatchEvent::new(PatchAction::Skipped, candidate.clone())
+                                    .with_reason(code, detail),
+                            );
+                            continue;
+                        }
                         has_errors = true;
                         env.record(
                             PatchEvent::new(PatchAction::Failed, candidate.clone())
@@ -3884,6 +4309,7 @@ pub(crate) async fn vendor_records_reusing(
                         takeover_undo = Some(undo);
                     } else {
                         undo.settle(env, common, candidate, &mut vlt_takeover_targets);
+                        live_pin = None;
                     }
                 }
             }
@@ -3984,6 +4410,7 @@ pub(crate) async fn vendor_records_reusing(
                     matches!(&outcome, Some(VendorOutcome::Done { entry, .. }) if entry.is_some());
                 if vendored || recorded || undo.savepoint.is_none() || group.is_none() {
                     undo.settle(env, common, candidate, &mut vlt_takeover_targets);
+                    live_pin = None;
                 } else {
                     undo.abandon(group.as_ref());
                 }
@@ -4001,6 +4428,8 @@ pub(crate) async fn vendor_records_reusing(
                     );
                 }
                 Some(VendorOutcome::Refused { code, detail }) => {
+                    let (code, detail) =
+                        settle_gem_refusal(common, candidate, record, live_pin, code, detail).await;
                     if refusal_is_benign(code) {
                         // An expected skip, not an error: informational.
                         if !common.silent && !common.json {
@@ -4127,6 +4556,12 @@ pub(crate) async fn vendor_records_reusing(
                             wired_flavors.insert("composer".to_string());
                         } else if let Some(tool) = jvm_wiring_tool(&entry.wiring) {
                             wired_flavors.insert(tool.to_string());
+                        }
+                        // Beside this build, a hub of a Bazel workspace got a
+                        // copy of the jar: its files belong to the commit too.
+                        let jvm = vendor::jvm::apply::is_jvm_entry(&entry);
+                        if jvm && vendor::maven_repo::hub_wired(&common.cwd, &entry.uuid).await {
+                            wired_flavors.insert(HUB_BESIDE.to_string());
                         }
                         let (save_failed, stale) = record_vendor_entry(
                             common, env, &mut state, candidate, entry, detached, record,
@@ -4411,6 +4846,20 @@ pub(crate) async fn vendor_records_reusing(
         }
     }
 
+    // A hub of a Bazel workspace builds the jar of its own lock, whatever
+    // this run vendored for the Maven or the Gradle build: the jars it
+    // wrote no entry for. One refused for the hub alone has said why.
+    let refused = |purl: &&String| {
+        let hub = |code: &str| code.starts_with("maven_bazel_");
+        let about = |event: &&PatchEvent| event.purl.as_ref() == Some(*purl);
+        let mut events = env.events[events_start..].iter().filter(about);
+        events.any(|event| event.error_code.as_deref().is_some_and(hub))
+    };
+    let vendored = vendorable.iter().filter(|purl| !refused(purl));
+    let vendored: Vec<&str> = vendored.map(String::as_str).collect();
+    let notices = crate::commands::bazel_maven_notices(common, vendored.into_iter(), true, true);
+    env.warnings.extend(notices.await);
+
     // A rolled-back eject's summary would describe a vendoring that was
     // undone: the eject prints it itself once it knows the outcome (#1005).
     match eject {
@@ -4452,7 +4901,11 @@ fn print_vendor_closing(
             .iter()
             .filter(|e| {
                 e.action == PatchAction::Applied
-                    || e.error_code.as_deref() == Some("already_vendored")
+                    || matches!(
+                        e.error_code.as_deref(),
+                        // In place before the run, here or in another mode.
+                        Some("already_vendored" | vendor::gem::GEM_PATCHED_IN_OTHER_MODE)
+                    )
             })
             .filter_map(|e| e.purl.as_deref())
             .collect();
@@ -4482,26 +4935,39 @@ fn print_vendor_closing(
                 .iter()
                 .filter(|f| flavor_install_command(f).is_some())
                 .all(|f| JVM_TOOLS.contains(&f.as_str()));
-        let reinstall = if jvm_only {
+        // A gem committed for a rules_ruby hub is installed by the Bazel
+        // build alone: Bundler by itself fails on its source, which the
+        // warning of the run says.
+        let advisory = socket_patch_core::vendor::gem::BAZEL_FILE_SOURCE;
+        let for_bazel = |e: &&PatchEvent| e.error_code.as_deref() == Some(advisory);
+        let for_bazel = env.events.iter().filter(for_bazel).count();
+        let only_for_bazel = for_bazel > 0 && for_bazel == env.summary.applied as usize;
+        let reinstall = if only_for_bazel {
+            "Build with Bazel, which installs the committed gems".to_string()
+        } else if jvm_only {
             let cmds: Vec<String> = installs.iter().map(|c| format!("`{c}`")).collect();
+            // The block of a hub is in a file of the checkout's own.
+            let how = match installs == [HUB_BUILD] {
+                true => format!("{BLOCK_FILE} names their directory"),
+                false => "the generated root file points it at .socket/vendor/".to_string(),
+            };
             format!(
-                "Run {} so the build resolves the vendored artifacts (the generated root \
-                 file points it at .socket/vendor/)",
+                "Run {} so the build resolves the vendored artifacts ({how})",
                 cmds.join(" and ")
             )
         } else if installs.is_empty() {
-            "Reinstall from the updated lockfile so the installed packages pick up the \
-             vendored artifacts"
-                .to_string()
+            "Reinstall from the updated lockfile".to_string()
         } else {
             let cmds: Vec<String> = installs.iter().map(|c| format!("`{c}`")).collect();
-            format!(
-                "Run {} to update the installed tree (vendoring rewires the lockfile \
-                 only; the current install keeps the unpatched bytes until reinstalled)",
-                cmds.join(" and ")
-            )
+            format!("Run {} to update the installed tree", cmds.join(" and "))
         };
         let mut extra = Vec::new();
+        if for_bazel > 0 && !only_for_bazel {
+            extra.push(
+                "Build with Bazel as well: it alone installs the gems committed for its hub."
+                    .to_string(),
+            );
+        }
         if wired_flavors.contains("bun") && common.cwd.join("bun.lockb").exists() {
             extra.push(
                 "For binary Bun workspaces, also commit the workspace members' \
@@ -4571,8 +5037,18 @@ pub(crate) struct EjectCapture {
 }
 
 /// The pseudo-flavors of vendored JVM builds whose wiring is a generated
-/// root file rather than a lockfile.
-const JVM_TOOLS: &[&str] = &["sbt", "scala-cli"];
+/// root file rather than a lockfile, and the flavor of a patch that only
+/// the hub of a Bazel workspace takes, whose wiring is the block of
+/// `MODULE.bazel`.
+const JVM_TOOLS: &[&str] = &["sbt", "scala-cli", HUB_FLAVOR];
+use socket_patch_core::vendor::maven_repo::HUB_FLAVOR;
+
+/// Among the flavors a run wired: a hub of a Bazel workspace got a copy of
+/// a jar that the run vendored for a Maven or Gradle build. Its files are
+/// committed with that build's, and no step of its own follows.
+const HUB_BESIDE: &str = "bazel-hub-copy";
+/// What takes the committed jar of a hub: the next Bazel build.
+const HUB_BUILD: &str = "bazel build //...";
 
 /// `sbt` / `scala-cli` when `wiring` is that vendored backend's (a ledger
 /// entry of either records ecosystem `maven` and no flavor).
@@ -4616,6 +5092,9 @@ fn commit_hint(wired: &HashSet<String>, pnpm_workspace: bool) -> String {
     }
     if wired.contains("scala-cli") {
         roots.push(socket_patch_core::vendor::jvm::scala_cli::ROOT_FILE);
+    }
+    if wired.contains(HUB_FLAVOR) || wired.contains(HUB_BESIDE) {
+        roots.extend([BLOCK_FILE, ".bazelignore"]);
     }
     let lockfiles = wired.iter().any(|f| !JVM_TOOLS.contains(&f.as_str())) || roots.is_empty();
     match (roots.is_empty(), lockfiles) {
@@ -4666,6 +5145,8 @@ fn flavor_install_command(flavor: &str) -> Option<&'static str> {
         // Not an install: the JVM build re-resolves from the vendored tree.
         "sbt" => Some("sbt update"),
         "scala-cli" => Some("scala-cli compile --test ."),
+        // Nor here: the next Bazel build takes the jar of the checkout.
+        HUB_FLAVOR => Some(HUB_BUILD),
         _ => None,
     }
 }
@@ -4676,6 +5157,9 @@ fn flavor_install_command(flavor: &str) -> Option<&'static str> {
 fn flavor_revert_install_command(flavor: &str) -> Option<&'static str> {
     match flavor {
         "bun" => Some("bun install --force"),
+        // No tree holds the jar of a hub: the next Bazel build takes the
+        // hub's own, with nothing to resync.
+        HUB_FLAVOR => None,
         other => flavor_install_command(other),
     }
 }
@@ -4838,7 +5322,11 @@ pub(crate) async fn reconcile_dropped(
     (had_error, Ok(state))
 }
 
-async fn run_revert(args: &VendorArgs, env: &mut Envelope) -> i32 {
+async fn run_revert(
+    args: &VendorArgs,
+    env: &mut Envelope,
+    uuids: &mut HashMap<String, String>,
+) -> i32 {
     let common = &args.common;
     let mut state = match load_state(&common.cwd).await {
         Ok(s) => s,
@@ -4848,6 +5336,12 @@ async fn run_revert(args: &VendorArgs, env: &mut Envelope) -> i32 {
             return 1;
         }
     };
+    uuids.extend(
+        state
+            .entries
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.uuid.clone())),
+    );
 
     let mut has_errors = false;
     let mut recorded: Vec<String> = state.entries.keys().cloned().collect();
@@ -4948,11 +5442,12 @@ async fn run_revert(args: &VendorArgs, env: &mut Envelope) -> i32 {
             .filter(|e| e.action == PatchAction::Removed)
             .filter_map(|e| e.purl.as_deref().map(PurlKey::new))
             .collect();
-        let rehosted: Vec<HostedPin> =
-            HostedPin::all(&crate::commands::discover_wiring(common, &common.cwd).await)
-                .into_iter()
-                .filter(|pin| reverted.contains(&PurlKey::new(&pin.purl)))
-                .collect();
+        let rehosted: Vec<HostedPin> = takeover_pins(HostedPin::all(
+            &crate::commands::discover_wiring(common, &common.cwd).await,
+        ))
+        .into_iter()
+        .filter(|pin| reverted.contains(&PurlKey::new(&pin.purl)))
+        .collect();
         if !rehosted.is_empty() {
             let leg = crate::commands::hosted_unwind::run_hosted_leg(
                 common,
@@ -5085,18 +5580,20 @@ pub(crate) struct VendorGcSummary {
     /// (b) entries whose package left the lockfile dependency graph —
     /// reverted, and their manifest entries dropped.
     pub unused_reverted: Vec<String>,
-    /// Entries a wet revert drift-kept ([`RevertOutcome::kept_artifact`]):
-    /// the backend left the drifted lock alone, so artifacts, ledger entry
-    /// and (in (b)) manifest records were all retained — nothing reclaimed.
-    /// Always empty on dry runs: backends detect drift only during a wet
-    /// wiring replay, so the preview still lists such entries as revertable.
-    pub kept: Vec<String>,
+    /// Entries a wet revert kept ([`RevertOutcome::kept_artifact`]), each
+    /// with why: the backend left a drifted lock alone, or restored the
+    /// recorded wiring while another project file still installs from the
+    /// artifact. Artifacts, ledger entry and (in (b)) manifest records were
+    /// all retained — nothing reclaimed. Always empty on dry runs: the
+    /// preview runs no revert, so it still lists such entries as
+    /// revertable.
+    pub kept: Vec<(String, KeepCause)>,
     /// (c) orphan uuid dirs (no owning ledger entry) swept.
     pub orphan_dirs: usize,
-    /// Entries (ledger keys) that could not be reverted — kept in the
-    /// ledger, nothing reclaimed. Only purls; the pass-level outcomes below
-    /// have their own fields.
-    pub failed: Vec<String>,
+    /// Entries (ledger keys) that could not be reverted, each with the
+    /// backend's reason — kept in the ledger, nothing reclaimed. The
+    /// pass-level outcomes below have their own fields.
+    pub failed: Vec<(String, String)>,
     /// Post-revert rewrites that failed: `("vendor_state_write_failed" |
     /// "manifest_write_failed", <detail>)`. The reverts themselves already
     /// happened on disk; the stale record is what the caller must report.
@@ -5108,8 +5605,15 @@ pub(crate) struct VendorGcSummary {
     /// `vendor_vlt_reinstall_required`, and, for a manifest-dropped PyPI
     /// entry under pip, PDM, uv or Pipenv, `vendor_pypi_reinstall_required`
     /// (#477). Every other reverting command surfaces these, and the GC
-    /// must not drop them.
+    /// must not drop them. Also the `vendor_revert_residual_reference`
+    /// warning of an entry kept for one: it names the file to fix.
     pub advisories: Vec<(&'static str, String)>,
+    /// Vendored state the pass could not reconcile, as (`code`, `detail`):
+    /// `vendor_state_unreadable` when the ledger could not be read (the
+    /// pass then reverted and swept nothing), and one
+    /// `vendor_orphan_still_wired` per orphan uuid dir kept because a
+    /// project file still installs from it.
+    pub unreconciled: Vec<(&'static str, String)>,
 }
 
 /// The revert warnings `scan --prune` forwards into `gc.warnings[]`: only
@@ -5118,7 +5622,9 @@ pub(crate) struct VendorGcSummary {
 /// revert's other warnings are routine for a prune and stay out:
 /// `vendor_lock_entry_removed` is the normal leg-(b) case (the dependency
 /// was uninstalled), and a drift keep is already reported through
-/// `keptVendoredEntries` and its own `GC: kept …` line.
+/// `keptVendoredEntries` and its own `GC: kept …` line. A keep for a
+/// residual reference forwards the warning that names the file
+/// ([`VendorGcSummary::note_unreclaimed`]).
 const GC_FORWARDED_ADVISORIES: &[&str] = &[
     socket_patch_core::vendor::bun_lock::REINSTALL_REQUIRED,
     socket_patch_core::vendor::vlt_lock::REINSTALL_REQUIRED,
@@ -5128,10 +5634,12 @@ const GC_FORWARDED_ADVISORIES: &[&str] = &[
 
 impl VendorGcSummary {
     /// Keep a revert's reinstall advisories. Only a revert that actually
-    /// restored the lock (succeeded, not drift-kept) can leave a stale
-    /// installed copy behind.
+    /// restored the lock can leave a stale installed copy behind: one that
+    /// succeeded and was not drift-kept. A keep for a residual reference
+    /// restored it too.
     fn take_advisories(&mut self, outcome: &RevertOutcome) {
-        if !outcome.success || outcome.kept_artifact {
+        let drift_kept = outcome.kept_artifact && KeepCause::of(outcome) == KeepCause::Drift;
+        if !outcome.success || drift_kept {
             return;
         }
         self.advisories.extend(
@@ -5141,6 +5649,63 @@ impl VendorGcSummary {
                 .filter(|w| GC_FORWARDED_ADVISORIES.contains(&w.code))
                 .map(|w| (w.code, w.detail.clone())),
         );
+    }
+
+    /// File a wet revert of `purl` that reclaimed nothing: a failure with
+    /// the backend's reason, or a keep with its cause, classified as for
+    /// `remove` and `rollback` ([`KeepCause::of`]). A keep for a residual
+    /// reference carries the warning that names the file still installing
+    /// from the artifact, without which its remedy cannot be followed; the
+    /// purl leads its detail, since the backend names only the uuid dir.
+    /// `false` when the revert went through.
+    fn note_unreclaimed(&mut self, purl: &str, outcome: &RevertOutcome) -> bool {
+        if !outcome.success {
+            let why = outcome.error.clone();
+            self.failed.push((
+                purl.to_string(),
+                why.unwrap_or_else(|| "unknown error".into()),
+            ));
+            return true;
+        }
+        if !outcome.kept_artifact {
+            return false;
+        }
+        let cause = KeepCause::of(outcome);
+        if cause == KeepCause::Reference {
+            self.advisories.extend(
+                outcome
+                    .warnings
+                    .iter()
+                    .filter(|w| w.code == vendor::RESIDUAL_REFERENCE_CODE)
+                    .map(|w| (w.code, format!("{purl}: {}", w.detail))),
+            );
+        }
+        self.kept.push((purl.to_string(), cause));
+        true
+    }
+
+    /// Report the orphan uuid dirs `sweep` kept because a project file
+    /// still installs from them, as the sweep's other callers do.
+    ///
+    /// `locked`: the caller holds the apply lock, whose acquire finishes
+    /// the commit an interrupted vendored run left. That commit replaces
+    /// the lockfiles before the ledger, so until it is finished a lockfile
+    /// can be ahead of its ledger entry, which is no lost entry and whose
+    /// directory must not be called deletable. An unlocked pass (a dry
+    /// one) that finds such a commit pending, or cannot tell, reports no
+    /// directory: the next locked run finishes the commit and judges.
+    fn note_still_wired(&mut self, sweep: &OrphanSweep, project_root: &Path, locked: bool) {
+        if sweep.still_wired.is_empty() {
+            return;
+        }
+        if !locked && !matches!(group_commit::pending(project_root), Ok(None)) {
+            return;
+        }
+        self.unreconciled
+            .extend(sweep.still_wired.iter().map(|unit| {
+                let warning = orphan_still_wired_by_prune(unit);
+                (warning.code, warning.detail)
+            }));
     }
 }
 /// The manifest keys an unused vendored `entry`, stored under ledger key
@@ -5173,14 +5738,19 @@ pub(crate) fn unused_vendored_manifest_keys<V>(
 ///     discovery `vendor --check` and `vex` judge by; `None` keeps,
 ///     fail-safe) and drop their manifest entries so the caller's manifest
 ///     prune + blob sweep reclaims the rest in the same pass;
-/// (c) sweep orphan uuid dirs.
+/// (c) sweep orphan uuid dirs. One a project file still installs from is
+///     kept, with a `vendor_orphan_still_wired` warning. With no ledger
+///     entry to judge ownership by, (c) deletes nothing and only warns.
 ///
-/// A drift-skipped revert ([`RevertOutcome::kept_artifact`]) keeps the
-/// ledger entry — and, in (b), the purl's manifest records — exactly like
-/// every other `dispatch_revert_one` caller; the kept purl is reported in
-/// [`VendorGcSummary::kept`] so `scan --prune` can explain it. Wet-only: a
-/// dry [`dispatch_revert_one`] returns before the wiring replay that
-/// detects drift.
+/// A ledger that cannot be read stops the pass before (a), with a
+/// `vendor_state_unreadable` warning ([`VendorGcSummary::unreconciled`]).
+///
+/// A revert that kept its artifact ([`RevertOutcome::kept_artifact`]: a
+/// drifted lock, or another project file that still installs from it)
+/// keeps the ledger entry — and, in (b), the purl's manifest records —
+/// exactly like every other `dispatch_revert_one` caller; the kept purl is
+/// reported with its cause in [`VendorGcSummary::kept`] so `scan --prune`
+/// can explain it. Wet-only: the dry pass runs no revert.
 ///
 /// Detached entries — every `scan`/`get --mode vendored` entry — are exempt
 /// from (a) alone: they are never manifest-tracked, so "absent from the
@@ -5209,11 +5779,22 @@ pub(crate) async fn run_vendor_gc(
     let common: &GlobalArgs = &rooted;
     let mut out = VendorGcSummary::default();
     let mut state = match load_state(&common.project_root()).await {
-        Ok(s) if !s.entries.is_empty() => s,
-        // No ledger (or unreadable): only the orphan sweep could apply, and
-        // without a trustworthy ledger it must not delete anything.
-        _ => return out,
+        Ok(state) => state,
+        // A ledger that cannot be read is not an empty one: nothing is
+        // reverted or swept without it, and the pass says why.
+        Err(e) => {
+            out.unreconciled.push(gc_ledger_unreadable(&e));
+            return out;
+        }
     };
+    if state.entries.is_empty() {
+        // No ledger entry: nothing to revert, and with no ledger to judge
+        // ownership by the sweep deletes nothing. A directory a project
+        // file still installs from is reported all the same.
+        let kept = sweep_orphan_vendor_dirs(&common.cwd, &state, /*dry_run=*/ true).await;
+        out.note_still_wired(&kept, &common.cwd, !dry_run);
+        return out;
+    }
 
     // (a) manifest-dropped entries. Everything (a) touches is excluded from
     // (b), which would otherwise list/fail the same purl a second time on a
@@ -5260,14 +5841,10 @@ pub(crate) async fn run_vendor_gc(
                 .await;
             }
             out.take_advisories(&outcome);
-            if !outcome.success {
-                out.failed.push(purl);
-            } else if outcome.kept_artifact {
-                // Drift-skip keep: the ledger entry must survive too (which
-                // also shields the uuid dir from the (c) orphan sweep), and
-                // the purl is reported as kept, never as reverted.
-                out.kept.push(purl);
-            } else {
+            // A kept artifact: the ledger entry must survive too (which
+            // also shields the uuid dir from the (c) orphan sweep), and
+            // the purl is reported as kept, never as reverted.
+            if !out.note_unreclaimed(&purl, &outcome) {
                 state.entries.remove(&purl);
                 ledger_dirty = true;
                 out.dropped_reverted.push(purl);
@@ -5308,16 +5885,11 @@ pub(crate) async fn run_vendor_gc(
         }
         let outcome = dispatch_revert_one(&entry, &common.cwd, false).await;
         out.take_advisories(&outcome);
-        if !outcome.success {
-            out.failed.push(purl);
-            continue;
-        }
-        if outcome.kept_artifact {
-            // Drift-skip keep, same gate as (a) — and the purl's manifest
-            // records must survive too: pruning them would make the next
-            // `vendor` reconcile re-revert an entry whose backing record is
-            // gone.
-            out.kept.push(purl);
+        // A kept artifact, same gate as (a) — and the purl's manifest
+        // records must survive too: pruning them would make the next
+        // `vendor` reconcile re-revert an entry whose backing record is
+        // gone.
+        if out.note_unreclaimed(&purl, &outcome) {
             continue;
         }
         state.entries.remove(&purl);
@@ -5365,11 +5937,32 @@ pub(crate) async fn run_vendor_gc(
     // One that could not be deleted is a `cleanup_failed` warning.
     let sweep = sweep_orphan_vendor_dirs(&common.cwd, &state, dry_run).await;
     out.orphan_dirs = sweep.removed.len();
+    out.note_still_wired(&sweep, &common.cwd, !dry_run);
     for (unit, e) in &sweep.failed {
         let warning = orphan_removal_failed(unit, e);
         out.write_failures.push((warning.code, warning.detail));
     }
+    // A pass that took a vendored copy away may have taken the last Go one,
+    // after the scan's own step was done with the file: its pair goes too.
+    if !dry_run && (ledger_dirty || out.orphan_dirs > 0) {
+        crate::commands::sync_bazelignore(common, false).await;
+    }
     out
+}
+
+/// What a prune reports for a vendor ledger it could not read: the code
+/// `rollback`, `list` and `apply` report it with. The error can quote the
+/// committed ledger, and a human run prints the detail.
+fn gc_ledger_unreadable(e: &std::io::Error) -> (&'static str, String) {
+    (
+        "vendor_state_unreadable",
+        format!(
+            "cannot read .socket/vendor/state.json: {}; the prune did not check the \
+             vendored entries or sweep orphan vendor dirs (restore the ledger from \
+             version control)",
+            crate::ui::printable(&e.to_string())
+        ),
+    )
 }
 
 /// Human-mode stderr line for a pass-level GC problem (the GC has no
@@ -6425,6 +7018,73 @@ mod gc_tests {
         }
     }
 
+    /// A `vendor` run's events are credited to the patch the manifest
+    /// records, not to the one the ledger still holds for the package: a
+    /// run that fails to replace a patch leaves the old one in the ledger.
+    #[tokio::test]
+    async fn telemetry_credits_the_manifests_patch_over_the_ledgers() {
+        const NEW_UUID: &str = "22222222-2222-4222-8222-222222222222";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut manifest = PatchManifest::new();
+        manifest.patches.insert(
+            PURL.to_string(),
+            socket_patch_core::manifest::schema::PatchRecord {
+                uuid: NEW_UUID.to_string(),
+                exported_at: String::new(),
+                files: HashMap::new(),
+                vulnerabilities: HashMap::new(),
+                description: String::new(),
+                license: String::new(),
+                tier: String::new(),
+            },
+        );
+        let manifest_path = root.join(".socket/manifest.json");
+        tokio::fs::create_dir_all(root.join(".socket"))
+            .await
+            .unwrap();
+        write_manifest(&manifest_path, &manifest).await.unwrap();
+        let mut state = VendorState::default();
+        state.entries.insert(PURL.to_string(), entry(false));
+        // A ledger-only entry keeps its own patch.
+        let other = "pkg:npm/other@1.0.0?artifact_id=x";
+        state.entries.insert(other.to_string(), entry(true));
+        save_state(root, &state).await.unwrap();
+
+        let uuids = read_recorded_patch_uuids(root, &manifest_path).await;
+        assert_eq!(uuids.get(PURL).map(String::as_str), Some(NEW_UUID));
+        assert_eq!(uuids.get(other).map(String::as_str), Some(UUID));
+        // Keys only: an entry's base purl is not a key of its own.
+        assert_eq!(uuids.len(), 2, "{uuids:?}");
+    }
+
+    /// A swept orphan directory names the package it once held. Its
+    /// `removed` event must not be credited to the patch the ledger
+    /// records for that package, which this run kept.
+    #[test]
+    fn a_swept_orphan_is_not_credited_to_the_ledgers_patch() {
+        let mut env = Envelope::new(Command::Vendor);
+        env.record(
+            PatchEvent::new(PatchAction::Skipped, PURL)
+                .with_reason("vendor_revert_kept", "the lockfile drifted"),
+        );
+        env.record(
+            PatchEvent::new(PatchAction::Removed, PURL)
+                .with_reason("vendor_orphan_removed", "an unowned artifact directory"),
+        );
+        let uuids: HashMap<String, String> = [(PURL.to_string(), UUID.to_string())].into();
+
+        let outcomes = vendor_outcomes(&env, &uuids);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].uuid, UUID);
+        assert_eq!(outcomes[0].outcome, "skipped");
+        assert_eq!(outcomes[0].code.as_deref(), Some("vendor_revert_kept"));
+        assert_eq!(
+            socket_patch_core::telemetry::PatchOutcome::count(&outcomes, "removed"),
+            0
+        );
+    }
+
     /// Tempdir with: a manifest carrying PURL, a ledger with one entry,
     /// the artifact on disk, and a package-lock that resolves to it.
     async fn gc_fixture(detached: bool) -> (tempfile::TempDir, GlobalArgs, PathBuf) {
@@ -7047,7 +7707,7 @@ mod gc_tests {
         assert!(out.failed.is_empty(), "a keep is not a failure: {out:?}");
         assert_eq!(
             out.kept,
-            vec![PURL.to_string()],
+            vec![(PURL.to_string(), KeepCause::Drift)],
             "the drift-keep must be COUNTED — scan --prune's only signal \
              that the entry its preview listed was deliberately not \
              reclaimed: {out:?}"
@@ -7093,7 +7753,7 @@ mod gc_tests {
         assert!(out.failed.is_empty(), "a keep is not a failure: {out:?}");
         assert_eq!(
             out.kept,
-            vec![PURL.to_string()],
+            vec![(PURL.to_string(), KeepCause::Drift)],
             "the drift-keep must be COUNTED — scan --prune's only signal \
              that the entry its preview listed was deliberately not \
              reclaimed: {out:?}"
@@ -7228,6 +7888,47 @@ mod gc_tests {
         );
     }
 
+    /// The directory of the jar that vendored mode keeps for the hub of a
+    /// Bazel workspace is the unit `maven/<uuid>` of its patch. Beside a
+    /// Maven or Gradle build the JVM ledger entry of that patch owns it, so
+    /// no sweep takes it for an orphan; without an entry it is kept while
+    /// `MODULE.bazel` names it, and goes once nothing does.
+    #[tokio::test]
+    async fn orphan_sweep_keeps_the_jar_of_a_bazel_hub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let uuid = "1a2b3c4d-5e6f-4a1b-8c2d-9e0f1a2b3c4d";
+        let unit = format!(".socket/vendor/maven/{uuid}");
+        let jar = root.join(&unit).join("file/a-1.jar");
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::write(&jar, b"jar").unwrap();
+        let artifact = VendorArtifact {
+            yarn_berry10c0: None,
+            path: ".socket/vendor/maven2/g/a/1-socket.1a2b3c4d/a-1-socket.1a2b3c4d.jar".into(),
+            sha256: String::new(),
+            size: None,
+            platform_locked: None,
+            file_inventory: None,
+        };
+        let purl = "pkg:maven/g/a@1".to_string();
+        let entry = VendorEntry::new("jvm".into(), purl.clone(), uuid.into(), artifact, vec![]);
+        let mut owned = VendorState::default();
+        owned.entries.insert(purl, entry);
+        let sweep = sweep_orphan_vendor_dirs(root, &owned, false).await;
+        assert!(sweep.removed.is_empty() && sweep.still_wired.is_empty());
+        assert!(jar.is_file());
+
+        let named = format!("socket_patch_local_repository(\n    path = \"{unit}\",\n)\n");
+        std::fs::write(root.join("MODULE.bazel"), named).unwrap();
+        let sweep = sweep_orphan_vendor_dirs(root, &VendorState::default(), false).await;
+        assert_eq!((sweep.still_wired.len(), sweep.removed.len()), (1, 0));
+        assert!(jar.is_file());
+        std::fs::remove_file(root.join("MODULE.bazel")).unwrap();
+        let sweep = sweep_orphan_vendor_dirs(root, &VendorState::default(), false).await;
+        assert_eq!(sweep.removed.len(), 1);
+        assert!(!jar.exists());
+    }
+
     /// (c) uuid dirs with no owning ledger entry are swept (wet) / counted
     /// (dry).
     #[tokio::test]
@@ -7252,6 +7953,75 @@ mod gc_tests {
             .path()
             .join(format!(".socket/vendor/npm/{UUID}"))
             .exists());
+    }
+
+    /// (c) keeps an orphan dir a project file still installs from, and the
+    /// pass reports it: the sweep's other three callers do, and a summary
+    /// of zeros would hide that the lockfile and the ledger disagree.
+    #[tokio::test]
+    async fn vendor_gc_reports_an_orphan_dir_still_wired() {
+        let (tmp, common, manifest_path) = gc_fixture(false).await;
+        let orphan_uuid = "1a2b3c4d-5e6f-4a1b-8c2d-9e0f1a2b3c4d";
+        let unit = format!(".socket/vendor/pypi/{orphan_uuid}");
+        let wheel = format!("{unit}/six-1.16.0-py2.py3-none-any.whl");
+        tokio::fs::create_dir_all(tmp.path().join(&unit))
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join(&wheel), b"wheel")
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join("requirements.txt"), format!("./{wheel}\n"))
+            .await
+            .unwrap();
+
+        for dry_run in [true, false] {
+            let out = run_vendor_gc(&common, &manifest_path, dry_run).await;
+            assert_eq!(out.orphan_dirs, 0, "dry_run={dry_run}: {out:?}");
+            assert!(
+                tmp.path().join(&wheel).is_file(),
+                "dry_run={dry_run}: a wired orphan is never deleted"
+            );
+            let codes: Vec<&str> = out.unreconciled.iter().map(|(code, _)| *code).collect();
+            assert_eq!(
+                codes,
+                ["vendor_orphan_still_wired"],
+                "dry_run={dry_run}: {out:?}"
+            );
+            assert!(
+                out.unreconciled[0].1.contains(&unit),
+                "dry_run={dry_run}: {out:?}"
+            );
+        }
+        // The entry the ledger does own is untouched.
+        assert!(load_state(tmp.path())
+            .await
+            .unwrap()
+            .entries
+            .contains_key(PURL));
+
+        // An interrupted vendored run's commit replaces the lockfiles
+        // before the ledger. While its journal is pending, a pass that
+        // holds no lock (a dry one) cannot tell a lockfile ahead of its
+        // ledger entry from a lost entry, and reports no directory.
+        tokio::fs::write(tmp.path().join(group_commit::COMMIT_JOURNAL_REL), b"{}")
+            .await
+            .unwrap();
+        let out = run_vendor_gc(&common, &manifest_path, true).await;
+        assert!(out.unreconciled.is_empty(), "{out:?}");
+    }
+
+    /// The ledger's error can quote the committed file, and a human run
+    /// prints the warning: it carries no control character.
+    #[test]
+    fn gc_ledger_unreadable_is_printable() {
+        let e = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corrupt state.json: unknown variant `\u{1b}]0;owned\u{7}`",
+        );
+        let (code, detail) = gc_ledger_unreadable(&e);
+        assert_eq!(code, "vendor_state_unreadable");
+        assert!(!detail.chars().any(char::is_control), "{detail:?}");
+        assert!(detail.contains("unknown variant `]0;owned`"), "{detail}");
     }
 
     /// The GC body is lock-free and runs under the CALLER's guard: with the
@@ -7305,10 +8075,61 @@ mod gc_tests {
         );
     }
 
+    /// What the pass keeps of a kept revert follows from why it was kept.
+    /// A keep for a residual reference restored the lock: its reinstall
+    /// advisory stands, and the warning that names the file is carried
+    /// under the purl. A drift keep restored nothing and repeats nothing.
+    #[test]
+    fn a_kept_revert_is_filed_by_its_cause() {
+        use socket_patch_core::vendor::vlt_lock::REINSTALL_REQUIRED;
+        let dir = format!(".socket/vendor/npm/{UUID}");
+        let reinstall = || VendorWarning::new(REINSTALL_REQUIRED, "run `vlt ci`");
+
+        let mut reference = RevertOutcome::ok();
+        reference.warnings.push(reinstall());
+        reference.warnings.push(VendorWarning::new(
+            vendor::RESIDUAL_REFERENCE_CODE,
+            format!("kept {dir}/: apps/web/package.json still names it"),
+        ));
+        reference.keep_artifact_for_reference(&dir);
+        let mut out = VendorGcSummary::default();
+        out.take_advisories(&reference);
+        assert!(out.note_unreclaimed(PURL, &reference));
+        assert_eq!(out.kept, vec![(PURL.to_string(), KeepCause::Reference)]);
+        assert_eq!(
+            out.advisories,
+            vec![
+                (REINSTALL_REQUIRED, "run `vlt ci`".to_string()),
+                (
+                    vendor::RESIDUAL_REFERENCE_CODE,
+                    format!("{PURL}: kept {dir}/: apps/web/package.json still names it"),
+                ),
+            ]
+        );
+
+        let mut drift = RevertOutcome::ok();
+        drift.warnings.push(reinstall());
+        drift.warnings.push(VendorWarning::new(
+            "vendor_lock_entry_drifted",
+            "node_modules/left-pad was re-resolved",
+        ));
+        drift.keep_artifact(&dir);
+        let mut out = VendorGcSummary::default();
+        out.take_advisories(&drift);
+        assert!(out.note_unreclaimed(PURL, &drift));
+        assert_eq!(out.kept, vec![(PURL.to_string(), KeepCause::Drift)]);
+        assert!(out.advisories.is_empty(), "{out:?}");
+
+        // A revert that went through is neither kept nor failed.
+        let mut out = VendorGcSummary::default();
+        assert!(!out.note_unreclaimed(PURL, &RevertOutcome::ok()));
+        assert!(out.kept.is_empty() && out.failed.is_empty(), "{out:?}");
+    }
+
     /// (a) revert FAILURE accounting: a ledger entry whose ecosystem has no
     /// revert backend (a tampered/hand-edited state.json) lands in
-    /// `out.failed`, is KEPT in the ledger, and is excluded from pass (b)
-    /// (no double count).
+    /// `out.failed` with the backend's reason, is KEPT in the ledger, and
+    /// is excluded from pass (b) (no double count).
     #[tokio::test]
     async fn vendor_gc_failed_dropped_revert_keeps_entry() {
         let (tmp, common, manifest_path) = gc_fixture(false).await;
@@ -7320,7 +8141,14 @@ mod gc_tests {
         save_state(tmp.path(), &state).await.unwrap();
 
         let out = run_vendor_gc(&common, &manifest_path, false).await;
-        assert_eq!(out.failed, vec![PURL.to_string()], "{out:?}");
+        assert_eq!(
+            out.failed,
+            vec![(
+                PURL.to_string(),
+                "this build has no vendor backend for ecosystem `frobnicate`".to_string()
+            )],
+            "{out:?}"
+        );
         assert!(out.dropped_reverted.is_empty(), "{out:?}");
         assert!(
             out.unused_reverted.is_empty(),
@@ -7354,7 +8182,16 @@ mod gc_tests {
         save_state(tmp.path(), &state).await.unwrap();
 
         let out = run_vendor_gc(&common, &manifest_path, false).await;
-        assert_eq!(out.failed, vec![PURL.to_string()], "{out:?}");
+        assert_eq!(
+            out.failed,
+            vec![(
+                PURL.to_string(),
+                "refusing revert: `deadbeef` is not a canonical patch uuid (tampered \
+                 state.json?)"
+                    .to_string()
+            )],
+            "{out:?}"
+        );
         assert!(out.unused_reverted.is_empty(), "{out:?}");
         assert!(out.dropped_reverted.is_empty(), "{out:?}");
         assert!(
@@ -7425,6 +8262,45 @@ mod gc_tests {
 mod scope_and_hint_tests {
     use super::*;
 
+    /// A vendored run restores what wires a hosted pin in a build it can
+    /// vendor into, and never the entry of a Bazel hub, which it replaces
+    /// where it can: that file is no file of the pin it restores. A pin
+    /// of that entry alone is ejected only where the hub is the project's
+    /// one build, and is none of the pins of a project that Maven builds.
+    /// Whether a hub is a build is read with `SOCKET_NO_BAZEL` from the
+    /// environment, so the test holds it unset.
+    #[test]
+    #[serial_test::serial]
+    fn a_takeover_leaves_the_entry_of_a_bazel_hub() {
+        let _unset = crate::test_env::EnvGuard::unset(socket_patch_core::bazel::OFF_ENV);
+        let pin = |purl: &str, files: &[&str]| HostedPin {
+            purl: purl.to_string(),
+            uuid: "1d3c1fd2-7b4e-4c1a-9f0e-2a3b4c5d6e7f".to_string(),
+            files: files.iter().map(|file| file.to_string()).collect(),
+        };
+        let maven = "pkg:maven/org.example/foo@1.0";
+        let pom = [".mvn/maven.config", "MODULE.bazel", "pom.xml"];
+        let pins = vec![
+            pin(maven, &pom),
+            pin("pkg:maven/org.example/bar@1.0", &["MODULE.bazel"]),
+            pin("pkg:npm/left-pad@1.3.0", &["package-lock.json"]),
+        ];
+        let taken = vec![
+            pin(maven, &[".mvn/maven.config", "pom.xml"]),
+            pins[2].clone(),
+        ];
+        assert_eq!(takeover_pins(pins.clone()), taken);
+        let project = tempfile::tempdir().unwrap();
+        let common = GlobalArgs {
+            cwd: project.path().to_path_buf(),
+            ..GlobalArgs::default()
+        };
+        let alone = [taken.clone(), vec![pins[1].clone()]].concat();
+        assert_eq!(hosted_pins_in_scope(&common, pins.clone()), alone);
+        std::fs::write(project.path().join("pom.xml"), "<project/>").unwrap();
+        assert_eq!(hosted_pins_in_scope(&common, pins), taken);
+    }
+
     /// [`flavor_install_command`] drives the human reinstall hints: every
     /// npm-family flavor must name its own package manager's install, and
     /// flavors with no consuming install step stay silent.
@@ -7445,6 +8321,13 @@ mod scope_and_hint_tests {
             flavor_install_command("scala-cli"),
             Some("scala-cli compile --test .")
         );
+        // A patch of a Bazel hub alone: the block and the ignore file are
+        // what a commit must not leave out.
+        assert_eq!(flavor_install_command("bazel"), Some("bazel build //..."));
+        let wired: HashSet<String> = ["bazel".to_string()].into();
+        let hint = commit_hint(&wired, false);
+        let named = "MODULE.bazel, .bazelignore and .socket/vendor/ to make the patches portable";
+        assert!(hint.starts_with(named), "{hint}");
     }
 
     /// A Rush run wires three kinds of file, and a commit that leaves one
@@ -7521,8 +8404,20 @@ mod scope_and_hint_tests {
         assert_eq!(
             no_manifest_ledger_unreadable("corrupt .socket/vendor/state.json: expected value"),
             "Warning: No manifest to vendor from, and the vendor ledger could not be read: \
-             corrupt .socket/vendor/state.json: expected value\n  Run `socket-patch repair` \
-             to check the vendored artifacts."
+             corrupt .socket/vendor/state.json: expected value\n  Restore \
+             .socket/vendor/state.json from version control."
+        );
+        assert!(
+            !no_manifest_ledger_unreadable("unknown variant `\u{1b}]0;owned\u{7}`")
+                .contains(['\u{1b}', '\u{7}']),
+            "the ledger's error is printed without its control characters"
+        );
+        let json = no_manifest_ledger_unreadable_warning("corrupt x: expected value");
+        assert_eq!(json.code, "vendor_state_unreadable");
+        assert_eq!(
+            json.detail,
+            "no manifest to vendor from, and the vendor ledger could not be read: corrupt x: \
+             expected value; restore .socket/vendor/state.json from version control"
         );
     }
 

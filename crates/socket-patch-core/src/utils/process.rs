@@ -50,6 +50,13 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The CLI's flag bindings are listed here because core runs the
 /// children; `socket-patch-cli`'s `args` tests fail when a binding is
 /// missing.
+///
+/// A switch of the user's own that no flag binds and that holds no
+/// credential is not listed, and a child inherits it: `SOCKET_NO_CONFIG`,
+/// `SOCKET_NO_UPDATE_CHECK`, and `SOCKET_NO_BAZEL`
+/// ([`crate::bazel::OFF_ENV`]), which says of the checkout that Bazel
+/// does not build it. A socket-patch that a spawned program starts there
+/// (a hook of a package manager) has to honour it as this run does.
 pub const CHILD_ENV_SCRUB: &[&str] = &[
     // The Socket API token, under each name a Socket tool reads it from
     // (this CLI, socket-cli and its legacy spellings, the Python CLI, the
@@ -64,6 +71,10 @@ pub const CHILD_ENV_SCRUB: &[&str] = &[
     // proxy URL.
     "SOCKET_CLI_CONFIG",
     "SOCKET_CLI_API_PROXY",
+    // The operator's credential for their patch mirror
+    // (`--patch-mirror-url`): only this CLI's own check of the mirror
+    // sends it.
+    "SOCKET_PATCH_MIRROR_AUTHORIZATION",
     // The other accepted socket-cli aliases (`env_compat::PEER_ENV_ALIASES`)
     // and the canonical name of the one that is not a flag.
     "SOCKET_CLI_ORG_SLUG",
@@ -80,6 +91,7 @@ pub const CHILD_ENV_SCRUB: &[&str] = &[
     "SOCKET_VENDOR_SOURCE",
     "SOCKET_VENDOR_URL",
     "SOCKET_PATCH_SERVER_URL",
+    "SOCKET_PATCH_MIRROR_URL",
     "SOCKET_OFFLINE",
     "SOCKET_STRICT",
     "SOCKET_GLOBAL",
@@ -98,6 +110,7 @@ pub const CHILD_ENV_SCRUB: &[&str] = &[
     "SOCKET_NO_GEM_NATIVE_REBUILD",
     "SOCKET_NO_GEM_INSTALL_REFRESH",
     "SOCKET_GEM_REFRESH_SHARED",
+    "SOCKET_ALLOW_VENDORED_IN_BAZEL",
     "SOCKET_PATCH_VERSION",
     "SOCKET_SAVE_ONLY",
     "SOCKET_ALL_RELEASES",
@@ -113,8 +126,10 @@ pub const CHILD_ENV_SCRUB: &[&str] = &[
     "SOCKET_VEX_OUTPUT",
     "SOCKET_VEX_PRODUCT",
     "SOCKET_VEX_NO_VERIFY",
+    "SOCKET_VEX_NO_BAZEL",
     "SOCKET_VEX_DOC_ID",
     "SOCKET_VEX_COMPACT",
+    "SOCKET_VEX_GRYPE_CONFIG",
     // Socket-specific service URLs read from the environment alone.
     "SOCKET_NPM_REGISTRY",
     "SOCKET_PYPI_JSON_API",
@@ -417,8 +432,13 @@ pub fn kill_builds_on_interrupt() {
 
 /// One pass of [`kill_builds_on_interrupt`] over the process group `pgid`:
 /// SIGKILL it (once: `killed` remembers the group), reap its leader when
-/// it has exited, and say whether no process of the group is left.
-/// Async-signal-safe.
+/// it has exited, and say whether no process of the group is left and the
+/// leader is reaped. Async-signal-safe.
+///
+/// The leader is this process's own child, so a wait for it is the one
+/// certain sign that it is dead. The group probe alone is not: macOS stops
+/// counting an exiting process in its group before its parent can wait
+/// for it, so the probe can find nobody while the leader is still going.
 #[cfg(unix)]
 fn end_build_group(pgid: i32, killed: &mut i32) -> bool {
     // SAFETY: plain syscalls on a process group this process created and
@@ -428,15 +448,17 @@ fn end_build_group(pgid: i32, killed: &mut i32) -> bool {
             libc::kill(-pgid, libc::SIGKILL);
             *killed = pgid;
         }
+        // `waitpid(WNOHANG)` answers 0 only for a child that has not
+        // exited yet. Any other answer means the leader is reaped: by
+        // this call, or (ECHILD) by an earlier pass or the build's thread.
         let mut status = 0;
-        libc::waitpid(pgid, &mut status, libc::WNOHANG);
+        let mut reaped = libc::waitpid(pgid, &mut status, libc::WNOHANG) != 0;
         let gone = libc::kill(-pgid, 0) != 0;
-        if gone {
-            // Where a zombie no longer counts as a member of its group
-            // (macOS), the leader may have died since the wait above.
-            libc::waitpid(pgid, &mut status, libc::WNOHANG);
+        if gone && !reaped {
+            // The leader may have died since the wait above.
+            reaped = libc::waitpid(pgid, &mut status, libc::WNOHANG) != 0;
         }
-        gone
+        gone && reaped
     }
 }
 
@@ -1222,7 +1244,44 @@ pub(crate) mod tests {
         assert!(gone, "the build's compiler {compiler} is still there");
         assert!(
             child.try_wait().is_err(),
-            "the pass reaped the build's child itself"
+            "the pass left the build's child unreaped"
+        );
+    }
+
+    /// A pass does not call a group gone while the build's own child is
+    /// still to be reaped. macOS stops counting an exiting process in its
+    /// group before its parent can wait for it; a child that leads no
+    /// group puts a pass in the same state on every Unix: the group probe
+    /// finds nobody, and the child is not waitable.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_pass_waits_for_the_leader_the_group_probe_missed() {
+        let mut build = Command::new("sleep");
+        build
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = build.spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+
+        let mut killed = 0;
+        let gone = end_build_group(pid, &mut killed);
+        // The child is in the test's group, so the pass did not signal it.
+        child.kill().unwrap();
+        assert!(!gone, "the pass called a group gone over its live leader");
+
+        let start = Instant::now();
+        while !end_build_group(pid, &mut killed) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the killed child {pid} was never reaped"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            child.try_wait().is_err(),
+            "the pass called the group gone with its leader unreaped"
         );
     }
 
@@ -1421,9 +1480,19 @@ pub(crate) mod tests {
 
     /// The scrub list names every accepted socket-cli alias and its
     /// canonical name, each once, and nothing but `SOCKET_*` names: a proxy
-    /// or registry credential of the package manager's is never on it.
+    /// or registry credential of the package manager's is never on it. Nor
+    /// is the switch for a project that Bazel does not build: a child
+    /// inherits it, so that a socket-patch it starts gives the same run.
     #[test]
     fn the_scrub_list_covers_the_peer_aliases_and_only_socket_names() {
+        assert!(!CHILD_ENV_SCRUB.contains(&crate::bazel::OFF_ENV));
+        let mut inherits = command_for(Path::new("/x/git"));
+        inherits.env(crate::bazel::OFF_ENV, "1");
+        scrub_child_env(&mut inherits);
+        let kept = |(name, value): (&std::ffi::OsStr, Option<&std::ffi::OsStr>)| {
+            name == crate::bazel::OFF_ENV && value == Some(std::ffi::OsStr::new("1"))
+        };
+        assert!(inherits.get_envs().any(kept));
         for (canonical, alias) in crate::utils::env_compat::PEER_ENV_ALIASES {
             for name in [canonical, alias] {
                 assert!(

@@ -511,6 +511,13 @@ enum Driver {
     /// [`Driver::ScanVexSourceBlock`] whose `source … do` follows another
     /// statement and a `;` on its line (#1531).
     ScanVexSourceBlockAfterSemicolon,
+    /// [`Driver::ScanVex`] on a Gemfile with a second top-level `source`
+    /// line (#2162). Bundler 2.2 to 2.7 lock such a Gemfile into ONE `GEM`
+    /// section naming both remotes, which `bundle lock` writes again as it
+    /// is: the run refuses the gem, names the Gemfile's sources as the
+    /// cause, and the remedy it prescribes (the second source in a block,
+    /// `bundle lock`) makes the next scan wire the gem.
+    ScanVexTwoGlobalSources,
     /// A heredoc option continues beyond the declaration's physical line.
     ScanVexHeredocDeclaration,
     /// A double-quoted interpolation can itself contain a heredoc opener.
@@ -605,6 +612,9 @@ impl Driver {
             Driver::ScanVexTwin => "scan --mode hosted (Gemfile + gems.rb twin)",
             Driver::ScanVexGroupBlock => "scan --mode hosted (gem in a group block)",
             Driver::ScanVexSourceBlock => "scan --mode hosted (gem in a source block)",
+            Driver::ScanVexTwoGlobalSources => {
+                "scan --mode hosted (Gemfile with two top-level sources)"
+            }
             Driver::ScanVexSourceBlockAssignment => {
                 "scan --mode hosted (gem in a source block after `v = if … end`)"
             }
@@ -739,6 +749,11 @@ async fn redirect_scanned_project(
             if !bundler.at_least(4, 0) =>
         {
             Some("custom lockfiles need bundler >= 4")
+        }
+        // Before 2.2 the lock is the merged layout anyway; bundler 4
+        // refuses the Gemfile.
+        Driver::ScanVexTwoGlobalSources if !bundler.at_least(2, 2) || bundler.at_least(4, 0) => {
+            Some("a Gemfile with two top-level sources is locked into one multi-remote GEM section by bundler 2.2 to 2.7 only")
         }
         _ => None,
     };
@@ -919,6 +934,30 @@ async fn redirect_scanned_project(
             "source \"{up}/upstream\"\n\nsource \"{up}/upstream\" do\n  gem \"{DEP}\", \"{DEP_VERSION}\"\nend\n",
             up = server.uri()
         ),
+        Driver::ScanVexTwoGlobalSources => {
+            // A second gem server with a gem of its own, as a private
+            // server beside rubygems.org has.
+            let gem = build_gem(
+                &stage,
+                SECOND_SOURCE_GEM,
+                "1.0.0",
+                "second_only.rb",
+                TINY_LIB,
+                &[],
+            );
+            let second = IndexGem {
+                name: SECOND_SOURCE_GEM,
+                version: "1.0.0",
+                deps: vec![],
+                gem,
+            };
+            mount_compact_index(&server, "/second", &[second]).await;
+            format!(
+                "source \"{up}/upstream\"\nsource \"{up}/second\"\n\ngem \"{DEP}\"\n\
+                 gem \"{SECOND_SOURCE_GEM}\"\n",
+                up = server.uri()
+            )
+        }
         Driver::ScanVexSourceBlockAssignment => format!(
             "source \"{up}/upstream\"\n\nsource \"{up}/upstream\" do\n  v = if ENV[\"ZZ\"]\n    \"a\"\n  \
              else\n    \"b\"\n  end\n  w = case ENV[\"ZZ\"]\n      when \"x\" then \"a\"\n      \
@@ -1211,6 +1250,7 @@ async fn redirect_scanned_project(
         | Driver::ScanVexEvalGemfile
         | Driver::ScanVexGroupBlock
         | Driver::ScanVexSourceBlock
+        | Driver::ScanVexTwoGlobalSources
         | Driver::ScanVexSourceBlockAssignment
         | Driver::ScanVexSourceBlockMultiLineOpener
         | Driver::ScanVexSourceBlockBraces
@@ -1329,6 +1369,7 @@ async fn redirect_scanned_project(
         | Driver::ScanVexSourceBlockMultiLineOpener
         | Driver::ScanVexSourceBlockBraces
         | Driver::ScanVexSourceBlockAfterSemicolon => Some("redirect_gem_source_option"),
+        Driver::ScanVexTwoGlobalSources => Some("redirect_gem_lock_unconvergeable"),
         Driver::ScanVexHeredocDeclaration | Driver::ScanVexInterpolatedHeredocDeclaration => {
             Some("redirect_gem_unrecognized_declaration")
         }
@@ -1348,6 +1389,9 @@ async fn redirect_scanned_project(
             &pristine_gemfile,
             &pristine_lock,
         );
+        if driver == Driver::ScanVexTwoGlobalSources {
+            assert_two_global_sources_remedy_wires(&proj, &api, &index_url, &lock_before, &stdout);
+        }
         return None;
     }
     assert_eq!(
@@ -1449,6 +1493,7 @@ async fn redirect_scanned_project(
         | Driver::ScanVexMirrorAllEnv
         | Driver::ScanVexCustomGitSource
         | Driver::ScanVexSourceBlock
+        | Driver::ScanVexTwoGlobalSources
         | Driver::ScanVexSourceBlockAssignment
         | Driver::ScanVexSourceBlockMultiLineOpener
         | Driver::ScanVexSourceBlockBraces
@@ -1590,6 +1635,108 @@ fn assert_unwirable_declaration_redirects_nothing(
         "bundler {} must still install the untouched project:\n{}",
         bundler.version,
         String::from_utf8_lossy(&install.stderr)
+    );
+}
+
+/// The gem only the second source of [`Driver::ScanVexTwoGlobalSources`]
+/// serves.
+const SECOND_SOURCE_GEM: &str = "second_only";
+
+/// #2162, after the refused scan of [`Driver::ScanVexTwoGlobalSources`]:
+/// the fixture lock is the one multi-remote `GEM` section the report is
+/// about and `bundle lock` leaves it alone; the warning names the Gemfile's
+/// top-level sources and the block remedy, never an old bundler or
+/// vendored mode; and that remedy works: with the second source in a
+/// block, `bundle lock` gives each source a section, the next scan wires
+/// the gem, and bundler installs the pair frozen.
+fn assert_two_global_sources_remedy_wires(
+    proj: &Path,
+    api: &str,
+    index_url: &str,
+    lock_before: &str,
+    refused_stdout: &str,
+) {
+    assert_eq!(gem_remotes(lock_before).len(), 2, "{lock_before}");
+    assert_eq!(
+        lock_before.matches("GEM\n").count(),
+        1,
+        "one GEM section names both remotes:\n{lock_before}"
+    );
+    let relock = bundle(proj, &["lock"]);
+    assert!(relock.status.success(), "bundle lock failed");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        lock_before,
+        "`bundle lock` leaves the two-remote lock as it is"
+    );
+    for said in [
+        "Gemfile has 2 top-level `source` lines",
+        "do … end` block",
+        "--mode agent",
+    ] {
+        assert!(
+            refused_stdout.contains(said),
+            "the warning says {said:?}:\n{refused_stdout}"
+        );
+    }
+    for unsaid in ["bundler < 2.2", "--mode vendored"] {
+        assert!(
+            !refused_stdout.contains(unsaid),
+            "the warning must not say {unsaid:?}:\n{refused_stdout}"
+        );
+    }
+
+    // The remedy the warning names.
+    let gemfile = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+    let second = gemfile
+        .lines()
+        .nth(1)
+        .filter(|line| line.starts_with("source \"") && line.ends_with("/second\""))
+        .unwrap_or_else(|| panic!("the second top-level source: {gemfile}"));
+    let own_gem = format!("gem \"{SECOND_SOURCE_GEM}\"\n");
+    assert!(gemfile.ends_with(&own_gem), "{gemfile}");
+    let remedied = format!(
+        "{}\n{second} do\n  {own_gem}end\n",
+        gemfile
+            .replacen(&format!("{second}\n"), "", 1)
+            .replacen(&own_gem, "", 1)
+    );
+    std::fs::write(proj.join("Gemfile"), &remedied).unwrap();
+    let relock = bundle(proj, &["lock"]);
+    assert!(
+        relock.status.success(),
+        "bundle lock over the remedied Gemfile failed:\n{}",
+        String::from_utf8_lossy(&relock.stderr)
+    );
+    // The install the helper above ran is stale for the scan to come.
+    std::fs::remove_dir_all(proj.join("vendor")).expect("remove the materialization");
+    let (code, stdout, stderr) = run_hosted_scan(proj, api);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !stdout.contains("redirect_gem_lock_unconvergeable"),
+        "the remedied project is wired:\n{stdout}"
+    );
+    let wired = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+    assert_eq!(
+        wired,
+        with_source_option(&remedied, &format!("gem \"{DEP}\""), index_url),
+        "the declaration gains the `source:` option"
+    );
+    let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(
+        gem_remotes(&lock).contains(&index_url),
+        "the lock records the patch source:\n{lock}"
+    );
+    let install = bundle_env(proj, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(
+        install.status.success(),
+        "a frozen install must accept the wired pair:\n{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        lock,
+        "the frozen install leaves the lock alone"
     );
 }
 
@@ -3733,6 +3880,29 @@ async fn gem_hosted_gem_in_a_user_source_block_is_refused_and_still_installs() {
     }
 }
 
+/// #2162: a Gemfile with two top-level `source` lines, which bundler 2.2 to
+/// 2.7 lock into one `GEM` section with two remotes. The scan refuses the
+/// gem and leaves the project installable, as for any lock it cannot
+/// follow; the warning names the two top-level sources and the remedy
+/// (the second source in a block, `bundle lock`), and after that remedy
+/// the same scan wires the gem and bundler installs it frozen. See
+/// [`assert_two_global_sources_remedy_wires`].
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (2.2 to 2.7 for this arm); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_two_top_level_sources_are_refused_with_the_block_remedy() {
+    let fx = redirect_scanned_project(
+        "two-global-sources",
+        Spelling::Gemfile,
+        false,
+        true,
+        None,
+        Driver::ScanVexTwoGlobalSources,
+    )
+    .await;
+    assert!(fx.is_none(), "the driver asserts in place");
+}
+
 /// A pin socket-patch 5.0 / 5.1 wrote: the declaration replaced by a
 /// `source "<index-url>" do … end` block declaring the exact version, the
 /// lock (one without CHECKSUMS) left on the registry — the pair a frozen
@@ -5376,6 +5546,131 @@ async fn gem_hosted_unwind_restores_an_install_whose_home_cache_was_pruned() {
     }
 }
 
+/// #2230 against a real Bundler: the project's `Gemfile` names a private
+/// gem server as its source, so the lock (with `CHECKSUMS`) resolves the gem
+/// from that remote, not rubygems.org. The unwind refuses to guess the
+/// upstream sha256 and names `SOCKET_RUBYGEMS_URL`; with the setting naming
+/// that server it reads the checksum from the server's compact index, hands
+/// the pre-scan pair back byte for byte and puts the upstream gem back, so
+/// `bundle install` and `bundle pristine` both pass on the restored lock.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (CHECKSUMS lock: >= 2.6); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_unwind_restores_a_gem_from_a_private_gem_server() {
+    let Some(fx) = redirect_scanned_project(
+        "mirror-unwind",
+        Spelling::Gemfile,
+        true,
+        true,
+        None,
+        Driver::ScanVex,
+    )
+    .await
+    else {
+        return;
+    };
+    let api = fx._server.uri();
+    let upstream = format!("{api}/upstream");
+    assert!(
+        String::from_utf8_lossy(&fx.pristine_lock).contains(&format!("remote: {upstream}/")),
+        "premise: the lock resolves the gem from the gem server"
+    );
+    for command in ["rollback", "remove"] {
+        let dir = stage_fresh_checkout(&fx, &format!("mirror-{command}"));
+        let install = bundle(&dir, &["install"]);
+        assert!(
+            install.status.success(),
+            "{command}: hosted install:\n{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+        let installed = fresh_installed_lib(&dir, &format!("{DEP}-{DEP_VERSION}"), "vuln_gem.rb");
+        assert_eq!(
+            std::fs::read(&installed).unwrap(),
+            fx.patched,
+            "{command}: the patched gem is installed (test premise)"
+        );
+        let pair = || {
+            (
+                std::fs::read(dir.join(fx.gemfile_name)).unwrap(),
+                std::fs::read(dir.join(fx.lock_name)).unwrap(),
+            )
+        };
+        let hosted = pair();
+
+        let cwd = dir.to_str().expect("utf8 tmp path");
+        let mut argv = vec![command, PURL, "--json", "--cwd", cwd];
+        if command == "remove" {
+            argv.push("--yes");
+        }
+        argv.extend([
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &api,
+        ]);
+        // The registry setting names another server: refused, nothing
+        // changed, and the refusal names the setting that works.
+        let elsewhere = format!("{api}/elsewhere");
+        let (code, stdout, stderr) =
+            run_socket_env(&dir, &argv, &[("SOCKET_RUBYGEMS_URL", &elsewhere)]);
+        assert_ne!(code, 0, "{command}:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            format!("{stdout}{stderr}").contains(&format!("`SOCKET_RUBYGEMS_URL={upstream}`")),
+            "{command}: the refusal names the setting:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            pair() == hosted,
+            "{command}: a refused unwind changes nothing"
+        );
+
+        let (code, stdout, stderr) =
+            run_socket_env(&dir, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)]);
+        let env: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!("{command}: not JSON: {e}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+        });
+        assert_eq!(code, 0, "{command}: {env}\nstderr:\n{stderr}");
+        let (gemfile, lock) = pair();
+        assert_eq!(
+            String::from_utf8_lossy(&gemfile),
+            String::from_utf8_lossy(&fx.pristine_gemfile),
+            "{command}: the Gemfile is the pre-scan one"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&lock),
+            String::from_utf8_lossy(&fx.pristine_lock),
+            "{command}: the lock is the pre-scan one"
+        );
+        assert_eq!(
+            std::fs::read(&installed).unwrap(),
+            orig_lib().into_bytes(),
+            "{command}: the installed gem is the upstream one again: {env}"
+        );
+        assert!(
+            !env.to_string().contains("upstream_gem_stale_install"),
+            "{command}: {env}"
+        );
+        // The restored project installs and reinstalls as it is.
+        for args in [&["install"][..], &["pristine"][..]] {
+            let run = bundle(&dir, args);
+            assert!(
+                run.status.success(),
+                "{command}: bundle {args:?} after the unwind:\n{}\n{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                std::fs::read(&installed).unwrap(),
+                orig_lib().into_bytes(),
+                "{command}: bundle {args:?} keeps the upstream bytes"
+            );
+        }
+    }
+}
+
 /// A warm project: the pre-redirect pair installed from the mock upstream
 /// into the project's `vendor/bundle`, as on a developer machine or a CI
 /// job with a restored bundle cache.
@@ -6175,6 +6470,73 @@ async fn release_upstream_1_1_0(fx: &RedirectFixture) {
     }
 }
 
+/// Serve the patch record's purl the way the patch service spells a gem
+/// record's: with its `?platform=ruby` qualifier, on every route that
+/// carries it (the package a batch result is filed under stays bare). Each
+/// route answers what the fixture's own does, respelled, and outranks it.
+async fn serve_record_purl_with_platform(fx: &RedirectFixture) {
+    let api = fx._server.uri();
+    let bare = format!("\"purl\":\"{PURL}\"");
+    let qualified = format!("\"purl\":\"{PURL}?platform=ruby\"");
+    let client = reqwest::Client::new();
+    let post = |route: &str| client.post(format!("{api}{route}")).body("{}");
+    let get = |route: &str| client.get(format!("{api}{route}"));
+    let batch = format!("/v0/orgs/{ORG}/patches/batch");
+    let by_package = format!("/v0/orgs/{ORG}/patches/by-package/{DEP}");
+    let reference = format!("/v0/orgs/{ORG}/patches/package");
+    let view = format!("/v0/orgs/{ORG}/patches/view/{UUID}");
+    for (verb, route, request, keep_first) in [
+        ("POST", batch.as_str(), post(&batch), true),
+        ("GET", by_package.as_str(), get(&by_package), false),
+        ("POST", reference.as_str(), post(&reference), false),
+        ("GET", view.as_str(), get(&view), false),
+    ] {
+        let body = request
+            .send()
+            .await
+            .expect("fixture API reachable")
+            .text()
+            .await
+            .expect("fixture API body");
+        assert!(body.contains(&bare), "{route} carries the purl: {body}");
+        let respelled = if keep_first {
+            let (head, tail) = body.split_once(&bare).expect("checked above");
+            format!("{head}{bare}{}", tail.replace(&bare, &qualified))
+        } else {
+            body.replace(&bare, &qualified)
+        };
+        assert!(respelled.contains(&qualified), "{route}: {respelled}");
+        let matcher = if route == by_package {
+            Mock::given(method(verb)).and(path_regex(format!(
+                "^/v0/orgs/{ORG}/patches/by-package/.+$"
+            )))
+        } else {
+            Mock::given(method(verb)).and(path(route))
+        };
+        matcher
+            .respond_with(ResponseTemplate::new(200).set_body_raw(respelled, "application/json"))
+            .with_priority(1)
+            .mount(&fx._server)
+            .await;
+    }
+}
+
+/// The words a bash with `nullglob` set reads `command` as: a word that
+/// holds an unquoted glob character and matches no file is dropped.
+fn bash_nullglob_words(cwd: &Path, command: &str) -> Vec<String> {
+    let out = Command::new("bash")
+        .args(["-O", "nullglob", "-c", &format!("printf '%s\\n' {command}")])
+        .current_dir(cwd)
+        .output()
+        .expect("bash runs");
+    assert!(out.status.success(), "bash reads `{command}`: {out:?}");
+    String::from_utf8(out.stdout)
+        .expect("utf8 words")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A hosted gem's only source is its patch's registry, which serves one
 /// version, so the gem leaves `bundle outdated` and `bundle update` cannot
 /// move it (#2070). The scan has to say so, and what it says has to be true
@@ -6182,6 +6544,10 @@ async fn release_upstream_1_1_0(fx: &RedirectFixture) {
 /// lists the gem before the scan and not after, `bundle update` leaves the
 /// scanned lock at the patched version, and the way past the hold the scan
 /// names (`rollback`, then `bundle update <gem>`) does move the gem.
+///
+/// The `rollback` it names is run as printed, through a shell (#2182): the
+/// record's purl carries `?platform=ruby`, which selects no hosted pin and
+/// which a shell globs, so the command names the pin without it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 1.17); \
             the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
@@ -6260,6 +6626,7 @@ async fn gem_hosted_scan_says_the_gem_is_held_at_its_version() {
 
     // The scan, in human output: it names the gem it now holds and the way
     // past the hold.
+    serve_record_purl_with_platform(&fx).await;
     let (code, stdout, stderr) = run_socket(
         &fx.proj,
         &[
@@ -6307,8 +6674,47 @@ async fn gem_hosted_scan_says_the_gem_is_held_at_its_version() {
     );
 
     // And the way past it works: roll back, then `bundle update <gem>`.
+    // The rollback is the command the note printed, as a shell reads it.
     std::fs::write(&lock_path, &scanned_lock).unwrap();
-    rollback();
+    let printed = stdout
+        .lines()
+        .find(|line| line.starts_with("Bundler now takes "))
+        .and_then(|line| {
+            line.split('`')
+                .find(|span| span.starts_with("socket-patch rollback "))
+        })
+        .expect("the scan's hold line names a rollback");
+    let words = bash_nullglob_words(&fx.proj, printed);
+    assert_eq!(
+        words,
+        ["socket-patch", "rollback", PURL],
+        "a shell passes the printed command on whole"
+    );
+    let mut argv: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    argv.extend([
+        "--json",
+        "--cwd",
+        cwd,
+        "--api-url",
+        &api,
+        "--org",
+        ORG,
+        "--api-token",
+        "fake",
+        "--patch-server-url",
+        &api,
+    ]);
+    let (code, stdout, stderr) =
+        run_socket_env(&fx.proj, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)]);
+    assert_eq!(
+        code, 0,
+        "`{printed}`:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&std::fs::read(&lock_path).unwrap()),
+        String::from_utf8_lossy(&fx.pristine_lock),
+        "`{printed}` hands the lock back byte for byte"
+    );
     let (updated, update) = bundle_cold(&["update", DEP]);
     assert!(updated, "`bundle update {DEP}` after rollback:\n{update}");
     assert!(
@@ -6493,13 +6899,25 @@ fn own_and_foreign_platform() -> (String, String) {
 ///      installed copy back on the upstream platform gem;
 ///   6. standalone `vex` attests the gem from the lock, hash-verified
 ///      against the installed platform build.
+///
+/// With `takeover` (#2174), a vendored run takes the gem over before step
+/// 5, which leaves the patched platform copy the hosted scan installed.
+/// Step 5 is then a vendored unwind, and `remove` and `vendor --revert`
+/// run over copies of the project as well: each must put the installed
+/// platform copy back on the upstream platform gem.
 async fn platform_prebuilds_install_frozen_and_roll_back(
     tag: &str,
     checksums_lock: bool,
     ruby_entry: bool,
+    takeover: bool,
 ) {
-    // Bundler locks the specific platform's gem from 2.2; `CHECKSUMS` from 2.6.
-    let floor = if checksums_lock { (2, 6) } else { (2, 2) };
+    // Bundler locks the specific platform's gem from 2.2; `CHECKSUMS` from
+    // 2.6. Vendor takes platform gems from a lock bundler 2.3 or newer wrote.
+    let floor = match (checksums_lock, takeover) {
+        (true, _) => (2, 6),
+        (false, true) => (2, 3),
+        (false, false) => (2, 2),
+    };
     let Some(bundler) = bundler_e2e::gate("e2e_redirect_gem_build", tag, floor, &|c| {
         cache_env::isolate(c);
     }) else {
@@ -6959,7 +7377,7 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
     //    `CHECKSUMS` sha256 only for a rubygems.org remote, so that arm
     //    spells the mock upstream as rubygems.org in the pair and serves
     //    that registry from the mock (`SOCKET_RUBYGEMS_URL`). No bundler
-    //    runs on this project after this point.
+    //    runs on that arm's project after this point.
     let upstream = format!("{api}/upstream");
     let as_committed = |text: &str| {
         if checksums_lock {
@@ -6973,6 +7391,108 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
         let path = fx.proj.join(file);
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, as_committed(&text)).unwrap();
+    }
+    if takeover {
+        mount_vendored_platform_grant(&fx, &hosted_url, &patched_builds, &platforms).await;
+        let (code, stdout, stderr) = run_socket_env(
+            &fx.proj,
+            &[
+                "get",
+                UUID,
+                "--mode",
+                "vendored",
+                "--yes",
+                "--json",
+                "--cwd",
+                proj_str,
+                "--api-url",
+                &api,
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--patch-server-url",
+                &api,
+            ],
+            &[("SOCKET_RUBYGEMS_URL", &upstream)],
+        );
+        assert_eq!(code, 0, "takeover:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        let vendored_lock = std::fs::read_to_string(fx.proj.join("Gemfile.lock")).unwrap();
+        assert!(
+            vendored_lock.starts_with("PATH\n  remote: .socket/vendor/gem/"),
+            "premise: the gem is vendored:\n{vendored_lock}\nstdout:\n{stdout}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&warm_lib).unwrap(),
+            patched,
+            "premise: the takeover leaves the patched platform copy installed"
+        );
+        // `remove` and `vendor --revert`, each over its own copy of the
+        // project; `rollback` runs on the project itself below.
+        for command in ["remove", "vendor --revert"] {
+            let dir = fx.tmp.path().join(format!("unwind-{}", &command[..6]));
+            copy_dir_recursive(&fx.proj, &dir);
+            // What a `bundle cache` taken under the hosted pin left: this
+            // machine's patched prebuild in Bundler's cache dir.
+            let cached = dir.join("vendor/cache").join(format!("{own_leaf}.gem"));
+            let prebuild = patched_builds.iter().find(|b| b.token == token(&own));
+            std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+            std::fs::write(&cached, &prebuild.expect("own prebuild").gem).unwrap();
+            let cwd = dir.to_str().expect("utf8 tmp path");
+            let mut argv: Vec<&str> = match command {
+                "remove" => vec!["remove", PURL, "--yes"],
+                _ => vec!["vendor", "--revert", "--yes"],
+            };
+            argv.extend([
+                "--json",
+                "--cwd",
+                cwd,
+                "--api-url",
+                &api,
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--patch-server-url",
+                &api,
+            ]);
+            let (code, stdout, stderr) =
+                run_socket_env(&dir, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)]);
+            assert_eq!(code, 0, "{command}:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("Gemfile.lock")).unwrap(),
+                as_committed(&pristine_lock),
+                "{command} must hand the lock back byte for byte"
+            );
+            assert_eq!(
+                std::fs::read_to_string(fresh_installed_lib(&dir, &own_leaf, "vuln_gem.rb"))
+                    .unwrap(),
+                orig,
+                "{command}: the installed platform copy is the upstream build again:\n{stdout}"
+            );
+            assert!(
+                stdout.contains("upstream_gem_install_refreshed")
+                    && !stdout.contains("upstream_gem_stale_install"),
+                "{command}: the copy is refreshed, and nothing is left patched:\n{stdout}"
+            );
+            // Both commands report a vendored unwind's advisories as events.
+            let env: serde_json::Value = serde_json::from_str(&stdout)
+                .unwrap_or_else(|e| panic!("{command}: not JSON: {e}\nstdout:\n{stdout}"));
+            let named: Vec<String> = env["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["errorCode"] == "upstream_gem_stale_cache")
+                .map(|e| e.to_string())
+                .collect();
+            assert_eq!(named.len(), 1, "{command}: one stale-cache warning: {env}");
+            assert!(
+                named[0].contains(&cached.display().to_string())
+                    && named[0].contains("non-upstream"),
+                "{command}: the patched platform archive in the cache dir is named: {}",
+                named[0]
+            );
+        }
     }
     let (code, stdout, stderr) = run_socket_env(
         &fx.proj,
@@ -7014,30 +7534,178 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
             && !stdout.contains("upstream_gem_stale_cache"),
         "nothing is left on the patched build:\n{stdout}"
     );
+    // The arm whose pair still names the mock upstream: bundler loads the
+    // upstream code, and a reinstall from the gem home's archive succeeds.
+    if takeover && !checksums_lock {
+        let probe = "require \"vuln_gem\"; print VulnGem.status";
+        for args in [&["install"][..], &["pristine"]] {
+            let out = bundle(&fx.proj, args);
+            assert!(
+                out.status.success(),
+                "bundle {args:?} after the unwind:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let run = bundle(&fx.proj, &["exec", "ruby", "-e", probe]);
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout),
+                "VULNERABLE",
+                "bundle {args:?} leaves the upstream code loaded:\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
 
     // 6. Standalone VEX over the fresh checkout bundler installed.
     manifestless_vex_matrix(&fx, &fresh).await;
+}
+
+/// The grant of [`UUID`] as the patch service answers it once the patch has
+/// prebuilds a vendored run can take: the hosted reference
+/// [`platform_prebuilds_install_frozen_and_roll_back`] mounts, plus each
+/// prebuild's sha512 and its stub gemspec.
+async fn mount_vendored_platform_grant(
+    fx: &RedirectFixture,
+    hosted_url: &str,
+    patched_builds: &[IndexBuild],
+    platforms: &[&str],
+) {
+    let server = &fx._server;
+    let gem_of = |token: &str| {
+        let build = patched_builds
+            .iter()
+            .find(|b| b.name == DEP && b.token == token);
+        &build.expect("build").gem
+    };
+    let ruby_gem = gem_of(DEP_VERSION);
+    let ruby_sha = sha256_hex(ruby_gem);
+    let stubs = format!("/artifacts/{UUID}");
+    let mut served = vec![(
+        format!("{DEP}-{DEP_VERSION}.gemspec"),
+        stub_gemspec(ruby_gem),
+    )];
+    let mut artifacts = vec![
+        serde_json::json!({
+            "kind": "tarball", "url": hosted_url,
+            "integrity": { "sha512": sri(ruby_gem), "sha256": ruby_sha }
+        }),
+        serde_json::json!({
+            "kind": "gem-stub-gemspec",
+            "url": format!("{}{stubs}/{DEP}-{DEP_VERSION}.gemspec", server.uri()),
+            "integrity": { "sha512": sri(&served[0].1) }
+        }),
+    ];
+    let mut gem_platforms = Vec::new();
+    for platform in platforms {
+        let leaf = format!("{DEP}-{DEP_VERSION}-{platform}");
+        let gem = gem_of(&format!("{DEP_VERSION}-{platform}"));
+        let stub = stub_gemspec(gem);
+        let sha = sha256_hex(gem);
+        artifacts.push(serde_json::json!({
+            "kind": "gem-platform", "platform": platform,
+            "url": format!("{}gems/{leaf}.gem", fx.index_url),
+            "contentType": "application/octet-stream", "sizeBytes": gem.len(),
+            "integrity": { "sha512": sri(gem), "sha256": sha }
+        }));
+        artifacts.push(serde_json::json!({
+            "kind": "gem-platform-stub-gemspec", "platform": platform,
+            "url": format!("{}{stubs}/{leaf}.gemspec", server.uri()),
+            "integrity": { "sha512": sri(&stub) }
+        }));
+        gem_platforms.push(serde_json::json!({ "platform": platform, "gemChecksumSha256": sha }));
+        served.push((format!("{leaf}.gemspec"), stub));
+    }
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/package")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "results": {
+                UUID: {
+                    "status": "granted",
+                    "url": hosted_url,
+                    "purl": PURL,
+                    "artifacts": artifacts,
+                    "registryOverride": {
+                        "kind": "rubygems-compact-index",
+                        "indexUrl": fx.index_url,
+                        "identifiers": {
+                            "name": DEP,
+                            "version": DEP_VERSION,
+                            "gemChecksumSha256": ruby_sha,
+                            "gemPlatforms": gem_platforms,
+                        }
+                    }
+                }
+            }
+        })))
+        .with_priority(1)
+        .mount(server)
+        .await;
+    for (leaf, bytes) in served {
+        Mock::given(method("GET"))
+            .and(path(format!("{stubs}/{leaf}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(server)
+            .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 2.6 for the CHECKSUMS lock); \
             the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
 async fn gem_hosted_platform_prebuilds_install_frozen_and_roll_back() {
-    platform_prebuilds_install_frozen_and_roll_back("platform-prebuilds-checksums", true, false)
-        .await;
+    platform_prebuilds_install_frozen_and_roll_back(
+        "platform-prebuilds-checksums",
+        true,
+        false,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 2.6 for the CHECKSUMS lock); \
             the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
 async fn gem_hosted_platform_prebuilds_beside_the_ruby_entry_install_frozen_and_roll_back() {
-    platform_prebuilds_install_frozen_and_roll_back("platform-prebuilds-ruby-entry", true, true)
-        .await;
+    platform_prebuilds_install_frozen_and_roll_back(
+        "platform-prebuilds-ruby-entry",
+        true,
+        true,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 2.2); \
             the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
 async fn gem_hosted_platform_prebuilds_without_checksums_install_frozen_and_roll_back() {
-    platform_prebuilds_install_frozen_and_roll_back("platform-prebuilds", false, false).await;
+    platform_prebuilds_install_frozen_and_roll_back("platform-prebuilds", false, false, false)
+        .await;
+}
+
+/// #2174: a platform gem that went from hosted to vendored, then unwound.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 2.6 for the CHECKSUMS lock); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_vendored_unwind_restores_a_platform_install_the_hosted_scan_patched() {
+    platform_prebuilds_install_frozen_and_roll_back(
+        "platform-prebuilds-takeover-checksums",
+        true,
+        false,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 2.3); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_vendored_unwind_restores_a_platform_install_without_checksums() {
+    platform_prebuilds_install_frozen_and_roll_back(
+        "platform-prebuilds-takeover",
+        false,
+        false,
+        true,
+    )
+    .await;
 }

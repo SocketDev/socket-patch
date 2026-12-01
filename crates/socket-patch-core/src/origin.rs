@@ -112,22 +112,61 @@ const GO_SERVE_ROOT: &str = "gopatch";
 /// first in the path; an operator's deployment may sit under a path prefix
 /// (`prefixed`), where the first such level counts.
 fn served_tail<'a>(segments: &'a [&'a str], prefixed: bool) -> Option<&'a [&'a str]> {
+    let (_, start) = served_level(segments, prefixed)?;
+    segments.get(start..)
+}
+
+/// Where [`served_tail`]'s level sits in `segments`: the index of its root
+/// (`patch`, `patch-registry`, `gopatch`) and the index of the first segment
+/// below it.
+fn served_level(segments: &[&str], prefixed: bool) -> Option<(usize, usize)> {
     let tail_at = |i: usize| {
         let root = *segments.get(i)?;
         if root == GO_SERVE_ROOT {
-            Some(i + 1)
+            Some((i, i + 1))
         } else if SERVE_ROOTS.contains(&root) && ECOSYSTEM_DIRS.contains(segments.get(i + 1)?) {
-            Some(i + 2)
+            Some((i, i + 2))
         } else {
             None
         }
     };
-    let start = if prefixed {
-        (0..segments.len()).find_map(tail_at)?
+    if prefixed {
+        (0..segments.len()).find_map(tail_at)
     } else {
-        tail_at(0)?
+        tail_at(0)
+    }
+}
+
+/// The path of a Socket-HOSTED `url` as the patch server itself serves it:
+/// its percent-decoded segments from the serve level on (`patch`, `npm`,
+/// `<name>`, …), with the path prefix of an operator's deployment or of a
+/// patch mirror's base dropped. `None` for a url [`hosted_patch_uuid`]
+/// does not accept. A reader that checks what a hosted path embeds reads
+/// this, never the url's own path, which under a mirror starts with the
+/// mirror's base (`/artifactory/socket-patch/patch/npm/…`).
+///
+/// Under a mirror the serve level is the first segment below the base, so
+/// a base that itself holds a `gopatch` or `patch/<eco>` segment is never
+/// read as the level.
+pub(crate) fn hosted_served_path(url: &str, extra_origins: &[String]) -> Option<Vec<String>> {
+    use crate::utils::purl::percent_decode_purl_component;
+
+    hosted_patch_uuid(url, extra_origins)?;
+    let (parsed, socket_host) = accepted_hosted_url(url, extra_origins)?;
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    let root = match mirror_base_depth(&parsed, extra_origins) {
+        Some(depth) => {
+            let below = segments.get(depth..)?;
+            depth + served_level(below, false)?.0
+        }
+        None => served_level(&segments, !socket_host)?.0,
     };
-    segments.get(start..)
+    Some(
+        segments[root..]
+            .iter()
+            .map(|segment| percent_decode_purl_component(segment).into_owned())
+            .collect(),
+    )
 }
 
 /// `url` normalized the way [`hosted_patch_url_uuids`] reads it: `\/`
@@ -180,6 +219,19 @@ pub(crate) fn hosted_shape_uuid(url: &str) -> Option<String> {
     hosted_patch_uuid(parsed.as_str(), &[origin])
 }
 
+/// The `host[:port]` a hosted-shape `url` routes to, read the way
+/// [`hosted_shape_uuid`] reads it (normalized, userinfo dropped): the name
+/// to show for a pin on an origin a run was not given.
+pub(crate) fn hosted_shape_host(url: &str) -> Option<String> {
+    let normalized = normalized_hosted_url(url)?;
+    let parsed = reqwest::Url::parse(&normalized).ok()?;
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
 /// `url` parsed, when it is an `http(s)` url with no userinfo on an
 /// accepted origin — Socket's patch server or one of `extra_origins` — and
 /// whether that origin is Socket's own: the origin half of
@@ -198,6 +250,12 @@ fn accepted_hosted_url(url: &str, extra_origins: &[String]) -> Option<(reqwest::
         && parsed.port_or_known_default() == Some(443);
     let configured = on_configured_origin(&parsed, extra_origins);
     (socket_host || configured).then_some((parsed, socket_host))
+}
+
+/// Whether `origin` (`http(s)://host[:port]`) is a patch server's: Socket's
+/// own or one of `extra_origins`, by [`hosted_patch_uuid`]'s origin rules.
+pub(crate) fn on_patch_server_origin(origin: &str, extra_origins: &[String]) -> bool {
+    accepted_hosted_url(&format!("{origin}/"), extra_origins).is_some()
 }
 
 /// EVERY canonical-uuid path segment of a url on an accepted origin
@@ -221,18 +279,141 @@ pub fn hosted_patch_url_uuids(url: &str, extra_origins: &[String]) -> Option<Vec
     )
 }
 
+/// How an allowlist entry that names a patch MIRROR's base is spelled:
+/// `mirror+https://repo.example/artifactory/socket-patch`, in the idiom of
+/// Cargo's `sparse+https://…` ([`mirror_entry`]).
+const MIRROR_ENTRY_PREFIX: &str = "mirror+";
+
+/// The allowlist entry for a patch mirror's `base` (`--patch-mirror-url`).
+/// Unlike a `--patch-server-url` entry, which holds its whole origin, it
+/// holds only the urls at or below the base's path: a mirror is one
+/// repository of an artifact host that serves many others, some of them
+/// writable by the people who write lockfiles, so the rest of that host is
+/// not the mirror.
+pub fn mirror_entry(base: &str) -> String {
+    format!("{MIRROR_ENTRY_PREFIX}{}", base.trim())
+}
+
+/// The url of an allowlist `entry`, and whether the entry is a mirror's
+/// base ([`mirror_entry`]).
+fn entry_url(entry: &str) -> (&str, bool) {
+    let entry = entry.trim();
+    match entry.strip_prefix(MIRROR_ENTRY_PREFIX) {
+        Some(base) => (base, true),
+        None => (entry, false),
+    }
+}
+
 /// Whether `url` is on one of `origins` (the operator's `--patch-server-url`
-/// deployments), compared on scheme + host + port: the one rule by which a
-/// configured origin is recognized, a plain-`http` one included.
+/// deployments and patch mirror), compared on scheme + host + port: the one
+/// rule by which a configured origin is recognized, a plain-`http` one
+/// included. A mirror's entry ([`mirror_entry`]) also needs the url's path
+/// to be at or below the mirror's base.
 pub(crate) fn on_configured_origin(url: &reqwest::Url, origins: &[String]) -> bool {
     origins.iter().any(|origin| {
-        reqwest::Url::parse(origin.trim()).is_ok_and(|o| {
+        let (origin, mirror) = entry_url(origin);
+        reqwest::Url::parse(origin).is_ok_and(|o| {
             o.scheme() == url.scheme()
                 && o.host_str().is_some()
                 && o.host_str() == url.host_str()
                 && o.port_or_known_default() == url.port_or_known_default()
+                && (!mirror || under_base_path(url.path(), o.path()))
         })
     })
+}
+
+/// Whether `url` is at or below the base of a patch mirror among `origins`
+/// (a [`mirror_entry`]): a reference a run moved onto the mirror, as
+/// opposed to one on a patch server.
+pub(crate) fn on_mirror(url: &str, origins: &[String]) -> bool {
+    let mirrors: Vec<String> = origins
+        .iter()
+        .filter(|entry| entry_url(entry).1)
+        .cloned()
+        .collect();
+    !mirrors.is_empty()
+        && normalized_hosted_url(url)
+            .and_then(|text| reqwest::Url::parse(&text).ok())
+            .is_some_and(|parsed| on_configured_origin(&parsed, &mirrors))
+}
+
+/// The number of path segments of the deepest patch mirror base among
+/// `origins` (a [`mirror_entry`]) that `url` is at or below, or `None` when
+/// it is under no mirror's base.
+fn mirror_base_depth(url: &reqwest::Url, origins: &[String]) -> Option<usize> {
+    origins
+        .iter()
+        .filter(|entry| entry_url(entry).1)
+        .filter(|entry| on_configured_origin(url, std::slice::from_ref(*entry)))
+        .filter_map(|entry| reqwest::Url::parse(entry_url(entry).0).ok())
+        .map(|base| {
+            base.path_segments()
+                .map_or(0, |s| s.filter(|seg| !seg.is_empty()).count())
+        })
+        .max()
+}
+
+/// Whether `path` is `base` or below it, a whole segment at a time. A base
+/// of `/` (a mirror given with no path) holds every path.
+fn under_base_path(path: &str, base: &str) -> bool {
+    let base = base.trim_end_matches('/');
+    base.is_empty()
+        || path
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `url` reduced to its origin, `scheme://host[:port]`: an allowlist entry
+/// that holds every path of that host. `None` for what is not a url with a
+/// host.
+pub fn bare_origin(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    })
+}
+
+/// The path of a hosted artifact `url` up to and including the `/` before
+/// the level the patch server serves patches under (`patch/<eco>/…`,
+/// `patch-registry/<eco>/…`, `gopatch/…`), when that level is NOT the first
+/// of the path: the base of a deployment that sits under a path prefix,
+/// which is what a patch mirror is. `None` for a url served from the root
+/// of its host, and for one in no such shape.
+fn hosted_base_path(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(&normalized_hosted_url(url)?).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    let level = (0..segments.len()).find(|&i| {
+        segments[i] == GO_SERVE_ROOT
+            || (SERVE_ROOTS.contains(&segments[i])
+                && segments
+                    .get(i + 1)
+                    .is_some_and(|eco| ECOSYSTEM_DIRS.contains(eco)))
+    })?;
+    (level > 0).then(|| format!("/{}/", segments[..level].join("/")))
+}
+
+/// Whether `existing` may be an earlier pin of the artifact `current` is
+/// served as, as far as their BASE goes: when `current` is served under a
+/// path prefix (a patch mirror's repository), `existing` must sit under
+/// that same prefix. The rewriters that take over an earlier hosted pin in
+/// place recognize it by origin and file name, which is enough on a host
+/// that serves nothing but patches. A mirror shares its host with the
+/// project's own packages, so there the origin alone would claim a fork of
+/// the same name and version as an earlier Socket pin.
+///
+/// Both urls are read as a client reads them, not as text: `existing` in
+/// any spelling a lock uses ([`normalized_hosted_url`]), with `.` and `..`
+/// segments resolved, so `<base>/../other/x` is not under `<base>`. The
+/// origin is the caller's to compare.
+pub(crate) fn same_hosted_base(existing: &str, current: &str) -> bool {
+    let Some(base) = hosted_base_path(current) else {
+        return true;
+    };
+    normalized_hosted_url(existing)
+        .and_then(|url| reqwest::Url::parse(&url).ok())
+        .is_some_and(|url| url.path().starts_with(&base))
 }
 
 /// The host of `url` when it is a PLAIN `http(s)` url — printable ASCII
@@ -314,7 +495,7 @@ impl<'a> OriginPolicy<'a> {
         self.hosts.get_or_init(|| {
             let mut hosts = BTreeSet::from([SOCKET_PATCH_SERVER_HOST.to_string()]);
             hosts.extend(self.origins.iter().filter_map(|o| {
-                reqwest::Url::parse(o.trim())
+                reqwest::Url::parse(entry_url(o).0)
                     .ok()?
                     .host_str()
                     .map(str::to_ascii_lowercase)
@@ -349,6 +530,11 @@ impl<'a> OriginPolicy<'a> {
             }
         }
         hosted_patch_uuid(url, self.origins)
+    }
+
+    /// [`hosted_served_path`] under this policy's origins.
+    pub(crate) fn hosted_served_path(&self, url: &str) -> Option<Vec<String>> {
+        hosted_served_path(url, self.origins)
     }
 
     /// Classify `s` (see [`Located`]).
@@ -1166,5 +1352,164 @@ mod tests {
         ] {
             assert_eq!(plain_url_domain(not_plain), None, "{not_plain}");
         }
+    }
+
+    /// A mirror's entry holds what is under the mirror's base and nothing
+    /// else on its host: a patch mirror is one repository of an artifact
+    /// host that serves many. A `--patch-server-url` entry holds its whole
+    /// origin, whatever path it was given with.
+    #[test]
+    fn a_mirror_entry_holds_only_what_is_under_its_base() {
+        let uuid = "11111111-1111-4111-8111-111111111111";
+        let tail = format!("patch/npm/left-pad/1.3.0/tok/{uuid}/left-pad-1.3.0.tgz");
+        let mirror = vec![mirror_entry(
+            "https://repo.example/artifactory/socket-patch",
+        )];
+        assert_eq!(
+            mirror,
+            ["mirror+https://repo.example/artifactory/socket-patch"]
+        );
+        let under = |base: &str| format!("https://repo.example/{base}/{tail}");
+        assert_eq!(
+            hosted_patch_uuid(&under("artifactory/socket-patch"), &mirror).as_deref(),
+            Some(uuid)
+        );
+        for elsewhere in [
+            "artifactory/team-local",
+            "artifactory/socket-patch-evil",
+            "artifactory",
+            "other/artifactory/socket-patch",
+        ] {
+            assert_eq!(
+                hosted_patch_uuid(&under(elsewhere), &mirror),
+                None,
+                "{elsewhere} is not the mirror"
+            );
+        }
+        // A trailing slash on the base changes nothing; a mirror given with
+        // no path holds its whole host; and so does a patch-server entry,
+        // with or without a path.
+        for whole in [
+            vec![mirror_entry(
+                "https://repo.example/artifactory/socket-patch/",
+            )],
+            vec![mirror_entry("https://repo.example")],
+            vec![mirror_entry("https://repo.example/")],
+            vec!["https://repo.example".to_string()],
+            vec!["https://repo.example/some/base".to_string()],
+        ] {
+            assert_eq!(
+                hosted_patch_uuid(&under("artifactory/socket-patch"), &whole).as_deref(),
+                Some(uuid),
+                "{whole:?}"
+            );
+        }
+        assert_eq!(
+            hosted_patch_uuid(
+                &under("artifactory/team-local"),
+                &["https://repo.example/artifactory/socket-patch".to_string()]
+            )
+            .as_deref(),
+            Some(uuid),
+            "an unmarked entry is an origin"
+        );
+        // The mirror's host is one the identity sweep looks for.
+        assert!(OriginPolicy::new(&mirror).hosts().contains("repo.example"));
+        assert_eq!(
+            bare_origin("http://127.0.0.1:8081/artifactory/x?y#z").as_deref(),
+            Some("http://127.0.0.1:8081")
+        );
+        assert_eq!(
+            bare_origin("https://Repo.Example/a").as_deref(),
+            Some("https://repo.example")
+        );
+        assert_eq!(bare_origin("repo.example/a"), None);
+    }
+
+    /// An earlier pin shares the base its replacement is served under: on a
+    /// mirror, a url elsewhere on the mirror's host is the project's own.
+    #[test]
+    fn an_earlier_pin_shares_the_base_of_a_mirrored_artifact() {
+        let leaf = "urllib3-1.26.18-py2.py3-none-any.whl";
+        let base = "https://repo.example/artifactory/socket-patch";
+        let mirrored = format!("{base}/patch/pypi/urllib3/1.26.18/tok/u/{leaf}");
+        assert_eq!(
+            hosted_base_path(&mirrored).as_deref(),
+            Some("/artifactory/socket-patch/")
+        );
+        let earlier = format!("{base}/patch/pypi/urllib3/1.26.18/old/u2/{leaf}");
+        for ours in [
+            format!("{earlier}#sha256=0"),
+            // The spellings a lock may hold the same url in.
+            earlier.replace('/', "\\/"),
+            earlier.replace(':', "%3A").replace('/', "%2F"),
+            earlier.replace("https://repo.example", "HTTPS://Repo.Example"),
+            earlier.replace("https://repo.example", "https://repo.example:443"),
+        ] {
+            assert!(same_hosted_base(&ours, &mirrored), "{ours}");
+        }
+        for own in [
+            format!("https://repo.example/artifactory/pypi-local/{leaf}"),
+            format!("https://repo.example/artifactory/socket-patch-2/patch/pypi/urllib3/1.26.18/t/u/{leaf}"),
+            format!("https://repo.example/{leaf}"),
+            // A path that only starts with the base as text.
+            format!("{base}/../pypi-local/{leaf}"),
+            format!("{base}/%2e%2e/pypi-local/{leaf}"),
+            // Not a url every client reads alike.
+            format!("{base}/patch/pypi/urllib3/1.26.18/old/u2/ {leaf}"),
+        ] {
+            assert!(!same_hosted_base(&own, &mirrored), "{own}");
+        }
+        // Served from the root of its host, or in no served shape: the
+        // origin and the file name decide, as before.
+        for current in [
+            format!("https://patch.socket.dev/patch/pypi/urllib3/1.26.18/tok/u/{leaf}"),
+            format!("http://127.0.0.1:4000/files/{leaf}"),
+            "https://patch.socket.dev/gopatch/u".to_string(),
+        ] {
+            assert_eq!(hosted_base_path(&current), None, "{current}");
+            assert!(same_hosted_base("https://anything.example/x", &current));
+        }
+        assert_eq!(
+            hosted_base_path("https://repo.example/m/gopatch/u").as_deref(),
+            Some("/m/")
+        );
+    }
+
+    /// The served path drops a mirror's base, even one that holds a
+    /// serve-level name itself, and the patch server's path is read as is.
+    #[test]
+    fn hosted_served_path_starts_below_the_mirror_base() {
+        let tail = format!("patch/npm/left-pad/1.3.0/tok/{UUID}/left-pad-1.3.0.tgz");
+        let want: Vec<String> = tail.split('/').map(str::to_string).collect();
+        assert_eq!(
+            hosted_served_path(&format!("https://patch.socket.dev/{tail}"), &[]),
+            Some(want.clone())
+        );
+        for base in [
+            "http://art.example/artifactory/socket-patch",
+            "http://art.example/artifactory/gopatch",
+            "http://art.example/patch/npm",
+            "http://art.example",
+        ] {
+            let origins = [mirror_entry(base)];
+            assert_eq!(
+                hosted_served_path(&format!("{base}/{tail}"), &origins),
+                Some(want.clone()),
+                "{base}"
+            );
+        }
+        // Below a mirror's base, the serve level must come first.
+        let base = "http://art.example/artifactory/socket-patch";
+        let origins = [mirror_entry(base)];
+        assert_eq!(
+            hosted_served_path(&format!("{base}/extra/{tail}"), &origins),
+            None
+        );
+        // Not under the base: not hosted at all.
+        assert_eq!(
+            hosted_served_path(&format!("http://art.example/other/{tail}"), &origins),
+            None
+        );
     }
 }

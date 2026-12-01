@@ -107,7 +107,7 @@ fn human_wet_reports_already_original_and_not_installed() {
         "already-original + not-installed exits 0; stdout=\n{stdout}\nstderr=\n{stderr}"
     );
     assert!(
-        stdout.contains("Rolled back packages:")
+        stdout.contains("Rolled back 1 package:")
             && stdout.contains(&format!("  {purl} (already original)")),
         "the no-op must print its '(already original)' line; stdout=\n{stdout}"
     );
@@ -185,7 +185,7 @@ fn human_verbose_hash_mismatch_details() {
         "the humanized status label must print; stdout=\n{stdout}"
     );
     assert!(
-        stdout.contains("message: File has been modified after patching"),
+        stdout.contains("message: File holds neither the patched nor the original content"),
         "the verbose message line must print; stdout=\n{stdout}"
     );
     assert!(
@@ -353,7 +353,9 @@ fn dry_run_failure_prints_reason_once() {
         "the dry run must carry the failure section; stdout=\n{stdout}"
     );
     assert_eq!(
-        combined.matches("modified after patching").count(),
+        combined
+            .matches("neither the patched nor the original content")
+            .count(),
         1,
         "the reason must appear exactly once; stdout=\n{stdout}\nstderr=\n{stderr}"
     );
@@ -1144,6 +1146,63 @@ fn vlt_hosted_rollback_dry_run_keeps_the_store_and_wet_human_run_heals() {
     assert!(!root.join("node_modules/.vlt-lock.json").exists());
 }
 
+/// A rollback that cannot check an installed copy (vlt's hidden lock is
+/// gone, as after a heal that removed another package's stale copy) keeps
+/// the copy and reports it as a rollback, in human and `--json` mode: the
+/// registry pins are restored and `vlt ci` installs the registry packages.
+/// The hosted flow's "vlt-lock.json pins Socket-patched packages" is false
+/// here, since the run has just taken the pin out.
+#[test]
+fn vlt_hosted_rollback_reports_an_unchecked_copy_as_a_rollback() {
+    let unchecked = "restored registry pins for 1 packages, but socket-patch could not check 1 \
+                     installed copies (node_modules is a link, or node_modules/.vlt-lock.json \
+                     is missing or unreadable); run `vlt ci` to be sure the registry packages \
+                     are installed";
+    let registry = NpmRegistry::start(&[("left-pad", "1.3.0")]);
+    for json in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = write_vlt_hosted_fixture(root);
+        std::fs::remove_file(root.join("node_modules/.vlt-lock.json")).unwrap();
+
+        let mut args = vec!["rollback", "--yes"];
+        if json {
+            args.push("--json");
+        }
+        let (code, stdout, stderr) = run_hosted(root, &args, Some(&registry));
+        assert_eq!(code, 0, "json={json}\n{stdout}\n{stderr}");
+        let restored = std::fs::read_to_string(root.join("vlt-lock.json")).unwrap();
+        assert!(
+            restored.contains(UPSTREAM_INTEGRITY) && !restored.contains("patch.socket.dev"),
+            "json={json}: the registry pin is back:\n{restored}"
+        );
+        assert!(
+            store.join("index.js").exists(),
+            "json={json}: a copy the heal cannot judge is kept"
+        );
+        if json {
+            let doc = common::envelope::parse_json_envelope(&stdout);
+            let details: Vec<&str> = doc["warnings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|w| w["code"] == "redirect_vlt_reinstall_required")
+                .filter_map(|w| w["detail"].as_str())
+                .collect();
+            assert_eq!(details, [unchecked], "{doc:#}");
+        } else {
+            assert!(
+                stderr.contains(&format!("Warning: {unchecked}")),
+                "the advisory speaks of the rollback, not of a pin:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("vlt-lock.json pins Socket-patched packages"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
 /// Human twin of `manifest_write_failure_warns_and_exits_one`: the failed
 /// manifest update prints the "Error: Failed to update the manifest:"
 /// stderr line, exit 1, manifest byte-identical — after the file restore
@@ -1234,5 +1293,69 @@ mod interactive {
             manifest_before,
             "a declined rollback must leave the manifest byte-identical"
         );
+    }
+
+    /// Someone at a terminal who names the patch to take off is given the
+    /// command that reports it, by UUID: the project no longer holds the
+    /// patch, so nothing else names it. A piped run, a dry run and a bare
+    /// rollback say nothing of the kind.
+    #[test]
+    fn a_targeted_rollback_at_a_terminal_ends_with_the_report_command() {
+        const HINT: &str = "Did this patch break something? Tell Socket: socket-patch report \
+                            aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa --message \"what happened\"";
+        // A terminal wraps the line at its 80 columns.
+        let unwrapped = |output: &str| output.replace("\r\n", "").replace('\n', "");
+
+        let fx = patched_fixture();
+        let (code, output) = pty_io::run(
+            &["rollback", "covgap-target", "--offline", "--dry-run"],
+            fx.root.path(),
+            "y\n",
+            Duration::from_secs(15),
+        );
+        assert_eq!(code, 0, "{output}");
+        assert!(!output.contains("Tell Socket"), "a dry run: {output}");
+
+        let (code, output) = pty_io::run(
+            &["rollback", "covgap-target", "--offline"],
+            fx.root.path(),
+            "y\n",
+            Duration::from_secs(15),
+        );
+        assert_eq!(code, 0, "{output}");
+        assert_eq!(
+            std::fs::read(fx.pkg_dir.join("index.js")).unwrap(),
+            fx.before
+        );
+        assert!(unwrapped(&output).contains(HINT), "{output}");
+
+        // Piped: the same rollback, and no hint.
+        let fx = patched_fixture();
+        let (code, stdout, stderr) =
+            run(fx.root.path(), &["rollback", "covgap-target", "--offline"]);
+        assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+        assert_eq!(
+            std::fs::read(fx.pkg_dir.join("index.js")).unwrap(),
+            fx.before
+        );
+        assert!(
+            !stdout.contains("Tell Socket") && !stderr.contains("Tell Socket"),
+            "{stdout}{stderr}"
+        );
+
+        // A bare rollback at a terminal: it was not about one patch.
+        let fx = patched_fixture();
+        let (code, output) = pty_io::run(
+            &["rollback", "--offline"],
+            fx.root.path(),
+            "y\n",
+            Duration::from_secs(15),
+        );
+        assert_eq!(code, 0, "{output}");
+        assert_eq!(
+            std::fs::read(fx.pkg_dir.join("index.js")).unwrap(),
+            fx.before
+        );
+        assert!(!output.contains("Tell Socket"), "a bare rollback: {output}");
     }
 }

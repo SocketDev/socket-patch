@@ -3670,6 +3670,7 @@ async fn the_hosted_rewriters_own_output_reinventories() {
             sha256: Some("c".repeat(64)),
             ..Default::default()
         },
+        npm_registry_url: None,
         registry_override: None,
     };
     let rewritten = rewrite_registry_redirect(
@@ -4382,6 +4383,11 @@ const PINNED_REFERENCES: &[(&str, &str, &str)] = &[
         "vendor/maven_repo.rs",
         "fetch_registry_bytes",
         "fetch_registry_bytes(url, MAX_POM_BYTES as u64).await",
+    ),
+    (
+        "vendor/maven_repo.rs",
+        "fetch_registry_bytes",
+        "let upstream = fetch_registry_bytes(&url, super::registry_fetch::MAX_DOWNLOAD_BYTES).await;",
     ),
     (
         "vendor/lock_inventory/mod.rs",

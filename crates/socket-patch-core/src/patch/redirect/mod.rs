@@ -51,6 +51,7 @@ mod group_equivalence_tests;
 #[cfg(test)]
 mod lock_index_equivalence_tests;
 mod maven_index;
+pub mod mirror;
 pub mod npm_allow_scripts;
 pub mod npmrc;
 mod pdm;
@@ -67,8 +68,9 @@ use crate::formats::cargo::source_replacement::{crates_io_source, ConfigLayer, C
 use crate::formats::cargo::{is_crates_io_patch_table, is_crates_io_source, CargoLock};
 use crate::formats::composer::hosted::rewrite_composer_lock;
 use crate::formats::gem::hosted::{
-    bundled_before_2_2, checksum_entry_span, converge_gem_lock_source, lock_layout,
-    merge_gem_lock_remote, refresh_merged_gem_lock_remote, DependencyPin, LockLayout,
+    bundled_before_2_2, bundler_keeps_merged_section, checksum_entry_span,
+    converge_gem_lock_source, lock_layout, merge_gem_lock_remote, refresh_merged_gem_lock_remote,
+    DependencyPin, LockLayout,
 };
 use crate::formats::gem::locked_specs as gem_locked_specs;
 use crate::formats::maven::declared_maven::{DeclaredMaven, Reads, RootDirectory};
@@ -105,7 +107,7 @@ mod pypi_takeover;
 pub use pypi_takeover::preflight_pypi_takeover;
 #[cfg(test)]
 mod python_lock_equivalence_tests;
-mod requirements;
+pub(crate) mod requirements;
 pub mod sbt;
 pub mod scala_guidance;
 pub use requirements::preflight_requirements_takeover;
@@ -276,6 +278,21 @@ pub struct DepOverride {
     pub token: String,
     pub patch_uuid: String,
     pub artifact_url: String,
+    /// The npm registry address the patch service answers this patch
+    /// under: the directory `artifact_url` is a file of, which ends in the
+    /// patch UUID (`<origin>/patch/npm/<name>/<version>/<token>/<patch
+    /// uuid>/`). `GET <address><name>` answers the one-version document of
+    /// the patched package, its `dist.tarball` the `artifact_url`, and any
+    /// other name is a 404, so it is only ever declared as a pnpm named
+    /// registry (one per patch), never as a scope or default registry.
+    /// `None` for other ecosystems and for a patch that has no such
+    /// document. Read through [`grant::npm_registry_url`], which holds it
+    /// to that shape; a reference moved onto a patch mirror keeps the
+    /// address the patch server gave, which its tarball is then no file
+    /// of.
+    #[serde(default)]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub npm_registry_url: Option<String>,
     #[serde(default)]
     pub registry_override: Option<RegistryOverride>,
     pub integrity: Integrity,
@@ -422,6 +439,11 @@ pub struct RewriteResult {
         serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
     )]
     pub bundled_skipped_uuids: std::collections::BTreeSet<String>,
+    /// The Bun lock entries reported as user tarballs that are in the
+    /// patch server's path shape for the patch being pinned
+    /// ([`BunPatchShapedPin`]). Skipped while empty, as above.
+    #[cfg_attr(test, serde(skip_serializing_if = "Vec::is_empty"))]
+    pub bun_patch_shaped_pins: Vec<BunPatchShapedPin>,
     /// Patch uuid → the yarn.lock keys of the `npm:` alias entries of its
     /// package the rewriter left untouched (`redirect_yarn_classic_alias_skipped`,
     /// `redirect_yarn_berry_alias_skipped`): that copy keeps installing the
@@ -500,6 +522,16 @@ pub struct RewriteResult {
         serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
     )]
     pub refused_sbt_uuids: std::collections::BTreeSet<String>,
+    /// Maven patch uuids whose entry is in the block of the root
+    /// `MODULE.bazel` of a Bazel workspace, written by this run or already
+    /// there ([`crate::bazel::maven::rewrite`]): the jar a
+    /// rules_jvm_external hub builds is the patched one. Confirms a Maven
+    /// purl whatever a `pom.xml` or a Gradle build beside the hub holds.
+    #[cfg_attr(
+        test,
+        serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")
+    )]
+    pub confirmed_bazel_maven_uuids: std::collections::BTreeSet<String>,
 }
 
 /// The derived `Debug` shape, with the Gradle sets shown only when
@@ -545,6 +577,10 @@ impl std::fmt::Debug for RewriteResult {
             ("refused_gradle_uuids", &self.refused_gradle_uuids),
             ("confirmed_sbt_uuids", &self.confirmed_sbt_uuids),
             ("refused_sbt_uuids", &self.refused_sbt_uuids),
+            (
+                "confirmed_bazel_maven_uuids",
+                &self.confirmed_bazel_maven_uuids,
+            ),
         ] {
             if !set.is_empty() {
                 d.field(name, set);
@@ -593,6 +629,23 @@ fn serialize_json_like(value: &Value, original: &str) -> String {
 /// silently dropped from the redirected count.
 fn registry_override_of_kind<'a>(dep: &'a DepOverride, kind: &str) -> Option<&'a RegistryOverride> {
     dep.registry_override.as_ref().filter(|ov| ov.kind == kind)
+}
+
+/// The `maven2` override of a Maven patch, and the group and the artifact
+/// the patch is pinned under: those of the grant, else those of the purl.
+/// The pom rewriter and the lane for the hubs of a Bazel workspace
+/// ([`crate::bazel::maven`]) both go by it, so that one run pins the same
+/// artifact for both builds.
+pub(crate) fn maven_coordinates(dep: &DepOverride) -> (Option<&RegistryOverride>, String, String) {
+    let ov = registry_override_of_kind(dep, "maven2");
+    let ids = ov.map(|ov| &ov.identifiers);
+    let group = ids.and_then(|ids| ids.maven_group_id.clone());
+    let artifact = ids.and_then(|ids| ids.maven_artifact_id.clone());
+    (
+        ov,
+        group.or_else(|| dep.namespace.clone()).unwrap_or_default(),
+        artifact.unwrap_or_else(|| dep.name.clone()),
+    )
 }
 
 /// Run every rewriter and merge the results (each owns distinct files).
@@ -839,7 +892,10 @@ fn rewriter_groups<'a>(
         Box::new(move |result| rewrite_composer_lock(files, overrides, result)),
         Box::new(move |result| rewrite_nuget(files, overrides, result)),
         Box::new(move |result| rewrite_gem(files, overrides, result)),
-        Box::new(move |result| rewrite_maven_pom(files, overrides, maven, result)),
+        Box::new(move |result| {
+            rewrite_maven_pom(files, overrides, maven, result);
+            crate::bazel::maven::rewrite(files, overrides, result);
+        }),
         Box::new(move |result| {
             gradle::rewrite_gradle_hosted(files, gradle_unreadable, overrides, result)
         }),
@@ -924,6 +980,7 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
         refused_vlt_uuids,
         vlt_foreign_uuids,
         bundled_skipped_uuids,
+        mut bun_patch_shaped_pins,
         alias_skipped_entries,
         vlt_drives: _,
         gradle_uuids,
@@ -933,6 +990,7 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
         confirmed_maven_reactor_uuids,
         confirmed_sbt_uuids,
         refused_sbt_uuids,
+        confirmed_bazel_maven_uuids,
     } = delta;
     result.files.extend(files);
     result.binary_files.extend(binary_files);
@@ -980,6 +1038,9 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
         .confirmed_maven_reactor_uuids
         .extend(confirmed_maven_reactor_uuids);
     result.bundled_skipped_uuids.extend(bundled_skipped_uuids);
+    result
+        .bun_patch_shaped_pins
+        .append(&mut bun_patch_shaped_pins);
     for (uuid, keys) in alias_skipped_entries {
         result
             .alias_skipped_entries
@@ -989,6 +1050,9 @@ fn merge_group_delta(result: &mut RewriteResult, delta: RewriteResult) {
     }
     result.confirmed_sbt_uuids.extend(confirmed_sbt_uuids);
     result.refused_sbt_uuids.extend(refused_sbt_uuids);
+    result
+        .confirmed_bazel_maven_uuids
+        .extend(confirmed_bazel_maven_uuids);
 }
 
 /// [`rewrite_groups_serial`], with the groups run concurrently under
@@ -1128,6 +1192,27 @@ fn warn_no_pypi_wiring(
     if wired || crate::utils::hatch::is_hatch(files) {
         return;
     }
+    // A pixi project: a requirements file or another tool's lock would
+    // pin nothing, since pixi installs from its own lock, and mostly from
+    // conda channels. A project whose own files name another lock tool (a
+    // Pipfile, a `[tool.uv]` table) is installed by that tool too, and
+    // keeps its remedy; a build backend names no such tool.
+    let pixi_files = crate::crawlers::pixi_env::PIXI_FILES;
+    if pixi_files.iter().any(|file| files.contains_key(*file))
+        && pypi_lock_step(files, false).is_none()
+    {
+        result.warnings.push(RewriteWarning {
+            code: "redirect_pypi_pixi_project".into(),
+            detail: "pixi installs this project (pixi.toml / pixi.lock), most of it from \
+                     conda channels, and hosted mode cannot point a pixi lock at Socket's \
+                     patched packages; patch the installed packages in place instead: run \
+                     `socket-patch scan --mode agent` after `pixi install`, commit \
+                     .socket/, and run `socket-patch apply` after every later `pixi \
+                     install`"
+                .into(),
+        });
+        return;
+    }
     result.warnings.push(RewriteWarning {
         code: "redirect_pypi_no_lockfile".into(),
         detail: format!(
@@ -1149,18 +1234,43 @@ fn warn_no_pypi_wiring(
 /// both remedies are offered.
 fn pypi_no_lockfile_remedy(files: &BTreeMap<String, String>) -> String {
     const PIN: &str = "pin the package in a root requirements.txt";
-    if files.contains_key("Pipfile") {
-        return "run `pipenv lock` and commit Pipfile.lock, then re-run".into();
+    if let Some(step) = pypi_named_lock_step(files) {
+        return step;
     }
-    let Some(pyproject) = files.get("pyproject.toml") else {
+    if !files.contains_key("pyproject.toml") {
         return format!("{PIN} or commit the project's lock, then re-run");
-    };
+    }
+    format!(
+        "{PIN}, or, if a lock tool installs the project, generate and commit its \
+         lock (`uv lock`, `poetry lock`, `pdm lock`), then re-run"
+    )
+}
+
+/// The lock step of the tool the project's own files name: `pipenv lock`
+/// for a Pipfile, else the lock of the tool a pyproject names with a
+/// `[tool.<tool>]` table or its build backend. `None` when they name none.
+fn pypi_named_lock_step(files: &BTreeMap<String, String>) -> Option<String> {
+    pypi_lock_step(files, true)
+}
+
+/// [`pypi_named_lock_step`], with or without the build backend as a name
+/// (`by_backend`). A build backend builds the project's own package and
+/// says nothing about which tool installs its dependencies: a pixi project
+/// packaged with `poetry-core` or `uv_build` is still installed by pixi.
+/// Only a tool's own file or table (a `Pipfile`, `[tool.uv]`,
+/// `[tool.poetry]`, `[tool.pdm]`) says that tool manages them.
+fn pypi_lock_step(files: &BTreeMap<String, String>, by_backend: bool) -> Option<String> {
+    if files.contains_key("Pipfile") {
+        return Some("run `pipenv lock` and commit Pipfile.lock, then re-run".into());
+    }
+    let pyproject = files.get("pyproject.toml")?;
     let document = pyproject.parse::<toml_edit::DocumentMut>().ok();
     let backend = document
         .as_ref()
         .and_then(|doc| doc.get("build-system"))
         .and_then(|build| build.get("build-backend"))
         .and_then(toml_edit::Item::as_str)
+        .filter(|_| by_backend)
         .unwrap_or_default();
     let names = |tool: &str| {
         document
@@ -1170,19 +1280,14 @@ fn pypi_no_lockfile_remedy(files: &BTreeMap<String, String>) -> String {
             || backend.starts_with(&format!("{tool}."))
             || backend.starts_with(&format!("{tool}_"))
     };
-    for (tool, command) in [
+    [
         ("uv", "uv lock"),
         ("poetry", "poetry lock"),
         ("pdm", "pdm lock"),
-    ] {
-        if names(tool) {
-            return format!("run `{command}` and commit its lock, then re-run");
-        }
-    }
-    format!(
-        "{PIN}, or, if a lock tool installs the project, generate and commit its \
-         lock (`uv lock`, `poetry lock`, `pdm lock`), then re-run"
-    )
+    ]
+    .into_iter()
+    .find(|(tool, _)| names(tool))
+    .map(|(_, command)| format!("run `{command}` and commit its lock, then re-run"))
 }
 
 fn rewrite_hatch(
@@ -1968,6 +2073,23 @@ fn rewrite_cargo(
     rewrite_cargo_with(files, overrides, &CratesIoSource::Registry, result);
 }
 
+/// The cargo config the cargo rewriter writes for a project with `files`,
+/// from the project: the one the project's cargo reads.
+///
+/// Cargo reads the LEGACY extensionless `.cargo/config` in preference to
+/// `config.toml` when both exist (it warns about the duplicate), so a
+/// managed `[registries.…]` block written to `config.toml` there is
+/// silently inert and the `registry = "socket-patch-…"` the rewriter puts
+/// in Cargo.toml then names an undefined registry. Same preference
+/// `vendor::cargo_config::config_path` applies on the vendor path.
+pub(crate) fn cargo_config_key(files: &BTreeMap<String, String>) -> &'static str {
+    if files.contains_key(".cargo/config") {
+        ".cargo/config"
+    } else {
+        ".cargo/config.toml"
+    }
+}
+
 /// [`rewrite_cargo`] with `cargo_outer`: where the cargo configs read for a
 /// build in the project (its own, every parent directory's and
 /// `$CARGO_HOME`'s) take crates.io from. The project's own config is also
@@ -2033,17 +2155,7 @@ fn rewrite_cargo_with(
         .get("Cargo.lock")
         .cloned()
         .map(|t| CargoHostedLock::new(to_lf("Cargo.lock", t)));
-    // Cargo reads the LEGACY extensionless `.cargo/config` in preference to
-    // `config.toml` when both exist (it warns about the duplicate), so a
-    // managed `[registries.…]` block written to `config.toml` there is
-    // silently inert and the `registry = "socket-patch-…"` this rewriter puts
-    // in Cargo.toml then names an undefined registry. Same preference
-    // `vendor::cargo_config::config_path` applies on the vendor path.
-    let cargo_config_key = if files.contains_key(".cargo/config") {
-        ".cargo/config"
-    } else {
-        ".cargo/config.toml"
-    };
+    let cargo_config_key = cargo_config_key(files);
     let mut cargo_config = files
         .get(cargo_config_key)
         .cloned()
@@ -2394,6 +2506,21 @@ fn rewrite_cargo_with(
         // 3. Plan the managed `[registries.…]` block (never fails; `None`
         // when a healthy block is already wired in).
         let config_plan = plan_cargo_config(&cargo_config, cargo_config_key, &reg, index_url);
+
+        // In a Bazel workspace, a rules_rust hub that reads these files
+        // and not the config would fail on the pin, and `bazel build` with
+        // it ([`crate::bazel::cargo`]): nothing is written for the crate.
+        // A pin that is in place already stays what it was.
+        let writes = config_plan.is_some()
+            || toml_plans.iter().any(|(_, plan)| plan.changed)
+            || matches!(lock_commit, LockCommit::Write(_));
+        if let Some(why) = files.get(crate::bazel::cargo::KEY).filter(|_| writes) {
+            result.warnings.push(RewriteWarning {
+                code: crate::bazel::cargo::UNREAD.into(),
+                detail: format!("{}@{}: {why}", dep.name, dep.version),
+            });
+            continue;
+        }
 
         // COMMIT — everything planned, nothing can fail past this point, so
         // the three files change together or not at all. Edit order matches
@@ -5903,7 +6030,10 @@ const BERRY_MANIFEST: &str = "package.json";
 /// this run's own artifact URL, or a URL on the same patch server (scheme,
 /// host and port of `artifact_url`) whose leaf names the package version.
 /// A user's own tarball for the package — a mirror, a fork — is on another
-/// origin and is never ours to rewrite.
+/// origin and is never ours to rewrite. When `artifact_url` is served under
+/// a patch mirror's base, whose host serves the project's own packages
+/// too, the URL must also sit under that base
+/// ([`crate::origin::same_hosted_base`]).
 fn berry_hosted_pin_is_ours(
     url: &str,
     name: &str,
@@ -5926,7 +6056,7 @@ fn berry_hosted_pin_is_ours(
         }
         _ => false,
     };
-    names_it && same_origin
+    names_it && same_origin && crate::origin::same_hosted_base(url, artifact_url)
 }
 
 /// Whether `value` (a `resolutions` value) is a hosted tarball pin written
@@ -6498,7 +6628,7 @@ fn rewrite_bun_lock(
                 if is_user_tarball_spec(spec, &fname, &dep.version) && spec != url_spec {
                     user_tarball_skipped = true;
                     result.bundled_skipped_uuids.insert(dep.patch_uuid.clone());
-                    result.warnings.push(RewriteWarning {
+                    let warning = RewriteWarning {
                         code: "redirect_bun_non_registry_entry_skipped".into(),
                         detail: format!(
                             "bun.lock entry `{}` installs {fname}@{} from a URL or local \
@@ -6507,7 +6637,14 @@ fn rewrite_bun_lock(
                              registry release to patch it",
                             entry.key, dep.version
                         ),
-                    });
+                    };
+                    let url = spec
+                        .strip_prefix(fname.as_str())
+                        .and_then(|rest| rest.strip_prefix('@'));
+                    if let Some(url) = url {
+                        BunPatchShapedPin::record("bun.lock", url, dep, &warning, result);
+                    }
+                    result.warnings.push(warning);
                 }
                 continue;
             }
@@ -6609,6 +6746,9 @@ fn rewrite_bun_lock(
 /// override — nothing about the patch server's URL layout is assumed — and
 /// anything that fails to parse fails the match (closed): user URL deps live
 /// on other origins, and another version's artifact has a different leaf.
+/// Under a patch mirror, whose host serves the project's own packages too,
+/// the two must also share the mirror's base
+/// ([`crate::origin::same_hosted_base`]).
 pub(crate) fn is_prior_hosted_bun_spec(spec: &str, fname: &str, current_url: &str) -> bool {
     let Some(old_url) = spec
         .strip_prefix(fname)
@@ -6632,8 +6772,54 @@ pub(crate) fn is_prior_hosted_bun_spec(spec: &str, fname: &str, current_url: &st
         Some((&url[..path_start], leaf))
     }
     match (origin_and_leaf(old_url), origin_and_leaf(current_url)) {
-        (Some(old), Some(new)) => old == new,
+        (Some(old), Some(new)) => {
+            old == new && crate::origin::same_hosted_base(old_url, current_url)
+        }
         _ => false,
+    }
+}
+
+/// A Bun lock entry a rewriter left as a user's tarball
+/// (`redirect_bun_non_registry_entry_skipped`) although its URL is in the
+/// patch server's path shape and names the uuid of the patch being pinned.
+///
+/// A Bun rewriter takes over an earlier pin only on the host it is writing
+/// ([`is_prior_hosted_bun_spec`]), so a run that writes a patch mirror
+/// meets the pin an earlier run wrote on the patch server as a URL it does
+/// not own (#2279). The rewriter knows no host but the one it writes, so
+/// it cannot tell that pin from a look-alike on a host nobody vouches for:
+/// it treats both as it treats any user tarball, and records the entry
+/// here. A caller that knows the run's patch servers may retract
+/// [`Self::warning`] for a URL on one of them and say what is true of it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BunPatchShapedPin {
+    pub patch_uuid: String,
+    /// `bun.lock` or `bun.lockb`.
+    pub file: String,
+    /// The URL the entry installs from.
+    pub url: String,
+    /// The user-tarball warning the rewriter raised for the entry.
+    pub warning: RewriteWarning,
+}
+
+impl BunPatchShapedPin {
+    /// Record the entry of `file` that installs from `url`, when `url` is
+    /// in the patch server's path shape for `dep`'s own patch.
+    pub(crate) fn record(
+        file: &str,
+        url: &str,
+        dep: &DepOverride,
+        warning: &RewriteWarning,
+        result: &mut RewriteResult,
+    ) {
+        if crate::origin::hosted_shape_uuid(url).as_deref() == Some(dep.patch_uuid.as_str()) {
+            result.bun_patch_shaped_pins.push(Self {
+                patch_uuid: dep.patch_uuid.clone(),
+                file: file.to_string(),
+                url: url.to_string(),
+                warning: warning.clone(),
+            });
+        }
     }
 }
 
@@ -7184,6 +7370,16 @@ pub fn artifact_url_spellings(artifact_url: &str) -> [String; 2] {
 pub(crate) const NUGET_CONFIG_FILE_NAMES: [&str; 3] =
     ["nuget.config", "NuGet.config", "NuGet.Config"];
 
+/// The config file the NuGet rewriter writes among `files`: NuGet reads the
+/// first of its spellings present in a directory, and a fresh
+/// `nuget.config` beside a `NuGet.config` would shadow it.
+pub(crate) fn nuget_config_path(files: &BTreeMap<String, String>) -> &'static str {
+    NUGET_CONFIG_FILE_NAMES
+        .into_iter()
+        .find(|name| files.contains_key(*name))
+        .unwrap_or(NUGET_CONFIG_FILE_NAMES[0])
+}
+
 fn default_nuget_config() -> String {
     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<configuration>\n  <packageSources>\n    <add key=\"nuget.org\" value=\"https://api.nuget.org/v3/index.json\" />\n  </packageSources>\n</configuration>\n".to_string()
 }
@@ -7412,12 +7608,7 @@ fn rewrite_nuget(
     if nuget.is_empty() {
         return;
     }
-    // NuGet reads the first of these spellings present in a directory; a
-    // fresh `nuget.config` beside a `NuGet.config` would shadow it.
-    let config_path = NUGET_CONFIG_FILE_NAMES
-        .into_iter()
-        .find(|name| files.contains_key(*name))
-        .unwrap_or(NUGET_CONFIG_FILE_NAMES[0]);
+    let config_path = nuget_config_path(files);
     // The source keys the configs below this one define (the engine reads
     // them from disk; absent in memory).
     let inherited: Option<Vec<String>> = files
@@ -7506,6 +7697,14 @@ fn rewrite_nuget(
             }
         }
     }
+
+    // What the rules_csharp hub of a Bazel workspace makes of the project
+    // (the engine reads it from the checkout; absent outside one).
+    let hub: Option<crate::bazel::nuget::Hub> = files
+        .get(crate::bazel::nuget::WITHHELD_KEY)
+        .and_then(|hub| serde_json::from_str(hub).ok());
+    // The locks of its other tags, parsed once for every dep.
+    let hub = hub.map(|hub| (hub.docs(), hub));
 
     for dep in &nuget {
         // The uuid lands in the source key, the mapping and the set-aside
@@ -7655,6 +7854,27 @@ fn rewrite_nuget(
                 continue;
             }
         };
+        // In a Bazel workspace whose rules_csharp hub would not take this
+        // pin (it does not read this config, or has the package from a
+        // lock this run does not re-pin), the build fails on the
+        // `contentHash` ([`crate::bazel::nuget::Hub::against`]). Nothing
+        // is written for a dep that every check above would let through.
+        let pinned = |lock: Option<&str>| {
+            locks.iter().any(|(rel, _, doc, _)| {
+                let held = crate::formats::nuget::lock::locked_at(doc, &id_lower, &version_norm);
+                lock.is_none_or(|lock| lock == rel) && held.count() > 0
+            })
+        };
+        let against = |(docs, hub): &(Vec<Option<Value>>, crate::bazel::nuget::Hub)| {
+            hub.against(docs, &pinned, &id_lower, &version_norm, &content_hash)
+        };
+        if let Some((code, why)) = hub.as_ref().and_then(against) {
+            result.warnings.push(RewriteWarning {
+                code: code.into(),
+                detail: format!("{}@{}: {why}", dep.name, dep.version),
+            });
+            continue;
+        }
         if !moved.is_empty() {
             result.warnings.push(RewriteWarning {
                 code: "redirect_nuget_mapping_set_aside".into(),
@@ -8013,6 +8233,9 @@ struct GemPlan {
     mixed: bool,
     /// The lock has no `CHECKSUMS` section to record the artifact's sha256.
     unchecked: bool,
+    /// An earlier run's pin: the manifest gave the gem a Socket source
+    /// already, under whatever address the patch registry had for it then.
+    prior: bool,
 }
 
 /// How the manifest gives a gem its Socket source.
@@ -8036,7 +8259,7 @@ fn gem_dependency_entry(lock: &str, line_no: usize) -> &str {
 /// and the lock resolves it from a `GEM` section naming that remote, with a
 /// source-pinned `DEPENDENCIES` entry. Bundler refuses any other pair under
 /// frozen / deployment mode, so a plan that fails this is never committed.
-fn gem_pair_agrees(
+pub(crate) fn gem_pair_agrees(
     manifest: &str,
     lock: &str,
     dep: &DepOverride,
@@ -8223,12 +8446,14 @@ fn plan_gem_redirect(
             }
             // Bundler allows ONE source per gem: an option that already
             // picks one (`git:`, `path:`, another `source:`) cannot take
-            // the Socket source beside it. When the blocking `path:` is
+            // the Socket source beside it. When the blocking `path:` (or
+            // the `source:` of a gem committed for a Bazel hub) is
             // socket-patch's OWN vendored wiring, prescribe the eject path
             // instead of leaving the user to puzzle over their own Gemfile.
             if let Some(spelling) = decl.source_selecting() {
                 let socket_vendored = decl.args.iter().any(|arg| {
-                    matches!(&arg.kind, ArgKind::Option { key, .. } if key == "path")
+                    let ours = |key: &str| key == "path" || key == "source";
+                    matches!(&arg.kind, ArgKind::Option { key, .. } if ours(key))
                         && gf[arg.start..arg.end].contains(".socket/vendor/")
                 });
                 return Err(refuse(
@@ -8398,6 +8623,42 @@ fn plan_gem_redirect(
                     &mut staged,
                 )
                 .map_err(|why| {
+                    // A multi-remote section under a manifest with several
+                    // top-level sources is what this bundler writes for
+                    // it, and `bundle lock` writes it again: the way out
+                    // is the manifest (#2162). The urls stay out of the
+                    // text: a source can carry credentials. Vendored mode
+                    // is not offered: it refuses a gem in a `group` block
+                    // or with a native extension, which this plan cannot
+                    // tell.
+                    let globals = declarations::top_level_source_count(&gf);
+                    if let Some(remotes) = why.shared_remotes.filter(|_| globals > 1) {
+                        let relock = match bundler_keeps_merged_section(&lk) {
+                            Some(bundler) => format!(
+                                "then run `bundle lock` with bundler 2.2.25 or later (bundler \
+                                 {bundler}, which wrote {lock_name}, keeps the one section)"
+                            ),
+                            None => "then run `bundle lock`".to_string(),
+                        };
+                        return refuse(
+                            "redirect_gem_lock_unconvergeable",
+                            format!(
+                                "{gemfile_name} has {globals} top-level `source` lines, and \
+                                 for such a manifest bundler locks every gem in one GEM \
+                                 section that names every source ({lock_name} lists \
+                                 {remotes} remotes over `{name} ({})`), which hosted mode \
+                                 does not rewrite; nothing was changed for {name} — keep \
+                                 the source that serves {name} as the one top-level \
+                                 `source` line and move each other one into a \
+                                 `source \"<url>\" do … end` block around the gems that \
+                                 come from it (bundler's own deprecation warning asks for \
+                                 the same), {relock}, commit {gemfile_name} \
+                                 and {lock_name} and re-run the hosted scan, or patch \
+                                 {name} with `--mode agent`",
+                                dep.version
+                            ),
+                        );
+                    }
                     refuse(
                         "redirect_gem_lock_unconvergeable",
                         format!(
@@ -8629,7 +8890,38 @@ fn plan_gem_redirect(
         staged,
         mixed,
         unchecked,
+        prior: prior_url.is_some(),
     })
+}
+
+/// The pair edit of hosted mode for the gem `dep` with `source` in the place
+/// of the patch registry's URL and `sha256` as the sum of the gem's archive:
+/// `Gemfile` and `Gemfile.lock` as the edit leaves them, and its edits.
+/// Vendored mode writes it for a gem whose lock a Bazel hub reads
+/// ([`crate::vendor::gem::bazel`]), with a relative `file:` URL of the
+/// checkout as `source`.
+pub(crate) fn plan_gem_source(
+    gemfile: &str,
+    lock: &str,
+    dep: &DepOverride,
+    source: &str,
+    sha256: &str,
+) -> Result<(String, String, Vec<FileEdit>), RewriteWarning> {
+    let sums = [(dep.version.clone(), sha256.to_string())];
+    let (files, names) = (BTreeMap::new(), ("Gemfile", "Gemfile.lock"));
+    let (gemfile, layout) = (Some(gemfile), lock_layout(lock));
+    let layout = layout.as_ref();
+    let plan = plan_gem_redirect(&files, dep, source, &sums, gemfile, lock, names, layout)?;
+    Ok((plan.gemfile, plan.lock, plan.staged.edits))
+}
+
+/// The Bundler manifest and lock that the gem rewriter edits among `files`:
+/// `gems.rb` and `gems.locked` where the project has a `gems.rb`.
+pub(crate) fn gem_pair(files: &BTreeMap<String, String>) -> (&'static str, &'static str) {
+    match files.contains_key("gems.rb") {
+        true => ("gems.rb", "gems.locked"),
+        false => ("Gemfile", "Gemfile.lock"),
+    }
 }
 
 fn rewrite_gem(
@@ -8669,11 +8961,7 @@ fn rewrite_gem(
         });
         return;
     }
-    let (gemfile_name, lock_name) = if modern {
-        ("gems.rb", "gems.locked")
-    } else {
-        ("Gemfile", "Gemfile.lock")
-    };
+    let (gemfile_name, lock_name) = gem_pair(files);
     let mut gemfile = files.get(gemfile_name).cloned();
     let mut gemfile_changed = false;
     let mut lock = files.get(lock_name).cloned();
@@ -8717,6 +9005,9 @@ fn rewrite_gem(
     // Which lock layout the project's bundler writes and accepts.
     let layout = files.get(lock_name).and_then(|lk| lock_layout(lk));
 
+    // What the calls of a rules_ruby hub hold the gems of this lock to,
+    // read once for every gem (`bazel::ruby`).
+    let held = crate::bazel::ruby::handed_over(files);
     for dep in &gem {
         let Some(ov) = registry_override_of_kind(dep, "rubygems-compact-index") else {
             result.warnings.push(RewriteWarning {
@@ -8934,6 +9225,18 @@ fn rewrite_gem(
             layout.as_ref(),
         ) {
             Ok(plan) => {
+                // In a Bazel workspace a rules_ruby hub may hold the gem to
+                // the sha256 of its upstream archive, which the build after
+                // a redirect fails on: nothing of the plan is taken, and a
+                // pin that an earlier run wrote stays as it is.
+                let said = (GEM_CHECKSUMS_HEADER_RE.is_match(lk), plan.prior);
+                let (name, version) = (&dep.name, &dep.version);
+                let against = crate::bazel::ruby::stands_against;
+                if let Some(detail) = against(&held, name, version, &checksums, lock_name, said) {
+                    let code = crate::bazel::ruby::PINNED.into();
+                    result.warnings.push(RewriteWarning { code, detail });
+                    continue;
+                }
                 if plan.gemfile_changed {
                     gemfile = Some(plan.gemfile);
                     gemfile_changed = true;
@@ -9223,6 +9526,11 @@ pub fn maven_reactor_root(files: &BTreeMap<String, String>) -> bool {
 ///   decided and not confirmed ([`RewriteResult::maven_reactor_uuids`]),
 ///   so wiring an earlier run left is not counted as a redirect, or
 ///   attested, by a substring it still matches.
+///
+/// The gate holds deps back and nothing else: the respelling of a
+/// `.mvn/maven.config` an earlier release wrote ([`heal_mvn_config`]) is
+/// decided by that file, and the rewriter proper makes it whichever deps it
+/// is handed, none included.
 fn rewrite_maven_pom(
     files: &BTreeMap<String, String>,
     overrides: &[DepOverride],
@@ -9259,11 +9567,15 @@ fn rewrite_maven_pom(
     );
     let mut wired: Vec<DepOverride> = Vec::with_capacity(overrides.len());
     for dep in overrides {
+        // An earlier run's wiring is in the poms already, or this run
+        // would write it.
+        let mut in_place = false;
         let gate = (dep.ecosystem == "maven")
             .then(|| captured(dep))
             .flatten()
             .filter(|(repo_id, _)| {
-                declares(files, repo_id) || {
+                in_place = declares(files, repo_id);
+                in_place || {
                     let mut alone = RewriteResult::default();
                     rewrite_maven_poms(files, std::slice::from_ref(dep), selection, &mut alone);
                     declares(&alone.files, repo_id)
@@ -9288,9 +9600,11 @@ fn rewrite_maven_pom(
             ),
             None => full_name(dep),
         };
+        let earlier =
+            in_place.then(|| format!("pkg:maven/{}@{}", ga.replace(':', "/"), dep.version));
         result.warnings.push(RewriteWarning {
             code: "redirect_maven_mirror_captures_repository".into(),
-            detail: maven_mirror_detail(&ga, &repo_id, mirror, wrapper),
+            detail: maven_mirror_detail(&ga, &repo_id, mirror, wrapper, earlier.as_deref()),
         });
         result.maven_reactor_uuids.insert(dep.patch_uuid.clone());
     }
@@ -9412,25 +9726,19 @@ fn rewrite_maven_poms(
     // unenforced-pin warning must fire on re-scans too.
     let mut pinned_jar_paths: Vec<String> = vec![];
 
+    // A patch whose jar a rules_jvm_external hub of a Bazel workspace
+    // builds, or may build, is decided by the lane of the hubs, which says
+    // why when it writes nothing: "no pom.xml" is not said of it.
+    let hub = crate::bazel::maven::handed(files);
+
     for dep in &maven {
-        let Some(ov) = registry_override_of_kind(dep, "maven2") else {
+        let (Some(ov), group_id, artifact_id) = maven_coordinates(dep) else {
             result.warnings.push(RewriteWarning {
                 code: "redirect_maven_missing_override".into(),
                 detail: format!("{} has no maven2 registry override", full_name(dep)),
             });
             continue;
         };
-        let group_id = ov
-            .identifiers
-            .maven_group_id
-            .clone()
-            .or_else(|| dep.namespace.clone())
-            .unwrap_or_default();
-        let artifact_id = ov
-            .identifiers
-            .maven_artifact_id
-            .clone()
-            .unwrap_or_else(|| dep.name.clone());
         let suffixed_version = ov.identifiers.maven_suffixed_version.clone();
         // The jar and served-pom sha256 a Trusted Checksums pin needs, as
         // the bare lowercase hex Maven compares; a grant hash of any other
@@ -9445,29 +9753,38 @@ fn rewrite_maven_poms(
             .as_ref()
             .is_some_and(|(jar, pom)| !is_hex64_lower(jar) || !is_hex64_lower(pom));
         let checksum_hashes = checksum_hashes.filter(|_| !bad_checksum_hashes);
-        if let Some(suffixed) = suffixed_version.as_deref().filter(|_| bad_checksum_hashes) {
-            // No pin is written for the suffixed version, so none may stay
-            // either: an earlier release wrote such a grant's hash mangled
-            // (lowercased base64), and Maven fails the build on a line
-            // whose hash does not match. Dropped whether or not the version
-            // pin lands this run (a re-run with the pin present too).
-            for ext in ["jar", "pom"] {
-                checksum_drops.push(crate::vendor::jvm::layout::artifact_path(
-                    &group_id,
-                    &artifact_id,
-                    suffixed,
-                    None,
-                    ext,
-                ));
-            }
-        }
+        // No checksum pin is written for the suffixed version of a grant
+        // whose hash is malformed, so none may stay either: an earlier
+        // release wrote such a grant's hash mangled (lowercased base64),
+        // and Maven fails the build on a line whose hash does not match.
+        // The lines go with the pin: when it lands this run, and when an
+        // earlier run's is in place (a re-run). They are queued only then.
+        // A dep this run refuses or skips has no file touched for it, this
+        // one included, which is what its warning says.
+        let stale_checksums: Vec<String> = suffixed_version
+            .as_deref()
+            .filter(|_| bad_checksum_hashes)
+            .map(|suffixed| {
+                ["jar", "pom"]
+                    .map(|ext| {
+                        crate::vendor::jvm::layout::artifact_path(
+                            &group_id,
+                            &artifact_id,
+                            suffixed,
+                            None,
+                            ext,
+                        )
+                    })
+                    .to_vec()
+            })
+            .unwrap_or_default();
 
         // The pom for the rest of this iteration; edits land in place.
         let Some(pom_text) = pom.as_mut() else {
             // A Gradle-only project is legitimately pom-less — the Gradle
             // planner is its redirect path. Otherwise say why nothing landed
             // (parity with `redirect_npm_no_lockfile`), once per run.
-            if !gradle_build_present && !warned_no_pom {
+            if !gradle_build_present && !warned_no_pom && !hub.contains_key(&dep.patch_uuid) {
                 warned_no_pom = true;
                 result.warnings.push(RewriteWarning {
                     code: "redirect_maven_no_pom".into(),
@@ -9522,6 +9839,7 @@ fn rewrite_maven_poms(
             settle_maven_plan(
                 files,
                 run,
+                stale_checksums,
                 &still_declared,
                 &repo_id,
                 (&group_id, &artifact_id, suffixed),
@@ -9905,6 +10223,7 @@ fn rewrite_maven_poms(
             settle_maven_plan(
                 files,
                 run,
+                stale_checksums,
                 &still_declared,
                 &repo_id,
                 (&group_id, &artifact_id, &suffixed_version),
@@ -10042,6 +10361,11 @@ fn rewrite_maven_poms(
                 None,
                 "jar",
             ));
+        }
+        // (A dep whose only declaration names another version is skipped:
+        // no pin landed and none is in place.)
+        if pin_landed || versioned.iter().any(|(_, _, v)| *v == suffixed_version) {
+            checksum_drops.extend(stale_checksums);
         }
 
         // The superseded generations' wiring: once no literal names an old
@@ -10621,10 +10945,17 @@ impl MavenScope {
 /// checksum lines and the filter file of a repository the plan took out
 /// (`still_declared` says whether a pom of the project still names it), and
 /// the filter file of the pin's own repository.
+///
+/// `stale_checksums` are the checksum lines a grant with a malformed hash
+/// must not leave behind. They go with the pin: when the plan wires the
+/// dep, this run or an earlier one. A plan that wires nothing drops none
+/// of them and gets no filter file and no filter line, so a dep the run
+/// does not wire has no `.mvn` file touched for it.
 #[allow(clippy::too_many_arguments)]
 fn settle_maven_plan(
     files: &BTreeMap<String, String>,
     run: ReactorRun,
+    stale_checksums: Vec<String>,
     still_declared: &dyn Fn(&str) -> bool,
     repo_id: &str,
     (group_id, artifact_id, suffixed_version): (&str, &str, &str),
@@ -10645,6 +10976,9 @@ fn settle_maven_plan(
             None,
             "jar",
         ));
+    }
+    if run.wired {
+        checksum_drops.extend(stale_checksums);
     }
     checksum_drops.extend(run.drops);
     for id in &run.unserved {
@@ -10743,9 +11077,23 @@ pub async fn hosted_maven_filter_dir(
     found
 }
 
+/// What a hosted Maven warning says this run did for a dep it did not
+/// wire: one clause, for the mirror gate and the reactor planner's refusal
+/// alike. It speaks of the run and of the dep, not of the state of the
+/// files: an earlier run's pin may still be in the poms, and the same run
+/// may respell a `.mvn/maven.config` line that no dep decides
+/// ([`heal_mvn_config`]).
+const MAVEN_WROTE_NOTHING: &str =
+    "this run wrote nothing for it (no pin in a pom, no line or file under .mvn/)";
+
 /// Why a dep is not wired behind `mirror`, and the ways forward. The
 /// settings read are the scanning machine's, which the line says: the
 /// machine that builds may be configured otherwise.
+///
+/// `earlier` is the purl of the dep when the poms already hold the wiring
+/// an earlier run wrote for it. That wiring is left in place, and a build
+/// behind the mirror fails on it: the line says so, and names the command
+/// that takes it out beside the ways to make it resolve.
 ///
 /// The second way forward is vendored mode, and only where it is one. A
 /// vendored patch gets past a mirror through `maven.repo.local.tail`,
@@ -10755,11 +11103,13 @@ pub async fn hosted_maven_filter_dir(
 /// Maven Wrapper pins an older Maven (`wrapper`, as vendored mode itself
 /// reads it) it does not offer vendored mode as it stands, but says what
 /// makes it work.
+///
 fn maven_mirror_detail(
     ga: &str,
     repo_id: &str,
     mirror: &crate::formats::maven::mirror::Mirror,
     wrapper: Option<(u32, u32, u32)>,
+    earlier: Option<&str>,
 ) -> String {
     let vendor_repo = crate::vendor::jvm::maven_reactor::REPO_ID;
     let exclude = format!(
@@ -10789,12 +11139,21 @@ fn maven_mirror_detail(
              too)"
         ),
     };
+    let left = match earlier {
+        Some(purl) => format!(
+            " The wiring an earlier run wrote for it is still in the poms and was left in \
+             place: a build behind this mirror fails to resolve the patched version until the \
+             mirror leaves the repository out or that wiring is taken out (`socket-patch \
+             rollback {purl}`)."
+        ),
+        None => String::new(),
+    };
     format!(
         "{ga}: on this machine Maven's settings send the {repo_id} repository to the mirror \
          `{id}` (<mirrorOf>{of}</mirrorOf> in {source}), which does not serve the patched \
-         artifact, so the build could not resolve it; pom.xml and .mvn/ were left as they are \
-         and the dep is not counted as redirected. {ways}. Only this machine's settings were \
-         read: the machine that builds needs the same exclusion",
+         artifact, so the build could not resolve it; {MAVEN_WROTE_NOTHING} and the dep is \
+         not counted as redirected.{left} {ways}. Only this machine's settings were read: \
+         the machine that builds needs the same exclusion",
         id = mirror.id,
         of = mirror.mirror_of,
         source = mirror.source,
@@ -10967,9 +11326,8 @@ impl MavenReactorRewrite {
             result.warnings.push(RewriteWarning {
                 code: code.into(),
                 detail: format!(
-                    "{ga}: {why}; the poms and .mvn/ were left as they are and the dep is not \
-                     counted as redirected (`scan --mode vendored` commits the patched \
-                     artifact instead)"
+                    "{ga}: {why}; {MAVEN_WROTE_NOTHING} and the dep is not counted as \
+                     redirected (`scan --mode vendored` commits the patched artifact instead)"
                 ),
             });
         };
@@ -12230,6 +12588,7 @@ mod tests {
             token: String::new(),
             patch_uuid: "11111111-1111-4111-8111-111111111111".into(),
             artifact_url: url.into(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity {
                 sha512: Some(sha512.into()),
@@ -12248,6 +12607,7 @@ mod tests {
             token: String::new(),
             patch_uuid: "11111111-1111-4111-8111-111111111111".into(),
             artifact_url: url.into(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity {
                 sha256: Some(sha256.into()),
@@ -12466,6 +12826,7 @@ mod tests {
             artifact_url:
                 "https://patch.socket.dev/patch/maven/org.slf4j/slf4j-api/1.7.36/tok/uuid/slf4j-api-1.7.36.jar"
                     .into(),
+            npm_registry_url: None,
             registry_override: Some(RegistryOverride {
                 kind: "maven2".into(),
                 index_url: "https://patch.socket.dev/patch-registry/maven/tok/uuid/maven2".into(),
@@ -13430,7 +13791,8 @@ mod tests {
 
     /// A gated dep has nothing written for it at all: not even the
     /// checksum lines a grant with a malformed hash would otherwise have
-    /// dropped. The warning says `.mvn/` was left as it is, and it is.
+    /// dropped. The warning says nothing was written for the dep, and
+    /// nothing is.
     #[test]
     fn maven_mirror_gate_touches_no_file_of_a_gated_dep() {
         let mut dep = granted_maven_override();
@@ -13465,6 +13827,149 @@ mod tests {
             warning_codes(&r),
             ["redirect_maven_mirror_captures_repository"]
         );
+        // The line speaks of this run. Nothing of an earlier one is in the
+        // poms, so it names none and no command to take it out.
+        let detail = &r.warnings[0].detail;
+        assert!(detail.contains(MAVEN_WROTE_NOTHING), "{detail}");
+        assert!(
+            !detail.contains("left in place") && !detail.contains("socket-patch rollback"),
+            "{detail}"
+        );
+    }
+
+    /// A dep this run refuses or skips has no file touched for it: no pom,
+    /// and not the checksum lines that a grant with a malformed hash drops
+    /// once its pin lands or is in place. One case for each way out of the
+    /// rewriter: the reactor planner's refusal, a version the build does
+    /// not select (a single pom, and a reactor), and a selection that
+    /// cannot be read. (The mirror gate's is the test above.)
+    #[test]
+    fn maven_dep_that_is_refused_or_skipped_touches_no_file() {
+        let mut dep = granted_maven_override();
+        dep.integrity.sha256 = Some("sha256-q83vEjRWeJA=".into());
+        let stale = format!(
+            "{}  org/slf4j/slf4j-api/{MAVEN_SUFFIXED}/slf4j-api-{MAVEN_SUFFIXED}.jar\n",
+            "c".repeat(64)
+        );
+        let project = |poms: &[(&str, &str)]| -> BTreeMap<String, String> {
+            poms.iter()
+                .map(|(rel, text)| (rel.to_string(), text.to_string()))
+                .chain([(MVN_CHECKSUMS.to_string(), stale.clone())])
+                .collect()
+        };
+        let run = |files: &BTreeMap<String, String>, picks: &[(&str, Result<&str, &str>)]| {
+            let modules: Vec<&str> = files
+                .keys()
+                .map(String::as_str)
+                .filter(|rel| rel.ends_with("pom.xml"))
+                .collect();
+            let picks: Vec<_> = picks
+                .iter()
+                .map(|(pom, pick)| (*pom, "org.slf4j", "slf4j-api", *pick))
+                .collect();
+            let selection = MavenSelection::answering(&modules, &picks);
+            rewrite_registry_redirect_with_host(
+                files,
+                std::slice::from_ref(&dep),
+                &BTreeMap::new(),
+                None,
+                false,
+                &std::collections::BTreeSet::new(),
+                &yarnrc::OuterYarnMirror::default(),
+                &CratesIoSource::Registry,
+                Some(&selection),
+            )
+        };
+        let untouched = |r: &RewriteResult, code: &str, what: &str| {
+            assert!(r.files.is_empty(), "{what}: {:?}", r.files.keys());
+            assert!(r.edits.is_empty(), "{what}: {:?}", r.edits);
+            assert_eq!(warning_codes(r), [code], "{what}");
+        };
+
+        // Control: where the pin lands the stale line goes with it.
+        let direct = pom_with_dep("\n      <version>1.7.36</version>", "");
+        let landed = run(
+            &project(&[("pom.xml", &direct)]),
+            &[("pom.xml", Ok("1.7.36"))],
+        );
+        assert!(landed.files["pom.xml"].contains(MAVEN_SUFFIXED));
+        assert!(
+            !landed.files[MVN_CHECKSUMS].contains(MAVEN_SUFFIXED),
+            "{}",
+            landed.files[MVN_CHECKSUMS]
+        );
+
+        // The reactor planner refuses the plan: a module pom is missing.
+        let headless = direct.replace(
+            "  <dependencies>",
+            "  <packaging>pom</packaging>\n  <modules>\n    <module>app</module>\n  </modules>\n  <dependencies>",
+        );
+        let files = project(&[("pom.xml", &headless)]);
+        assert!(maven_reactor_root(&files));
+        let r = run(&files, &[]);
+        untouched(&r, "redirect_maven_multimodule_unsupported", "refused");
+        assert!(
+            r.warnings[0].detail.contains(MAVEN_WROTE_NOTHING),
+            "{}",
+            r.warnings[0].detail
+        );
+
+        // The build selects another version: a single pom, and a reactor.
+        let r = run(
+            &project(&[("pom.xml", TRANSITIVE_ONLY_POM)]),
+            &[("pom.xml", Ok("2.0.9"))],
+        );
+        untouched(&r, "redirect_maven_version_not_selected", "single pom");
+        let reactor = project(&[
+            ("pom.xml", REACTOR_ROOT),
+            ("a/pom.xml", &reactor_module("a", "")),
+            ("b/pom.xml", &reactor_module("b", "")),
+        ]);
+        let r = run(
+            &reactor,
+            &[("a/pom.xml", Ok("2.0.9")), ("b/pom.xml", Ok("2.0.9"))],
+        );
+        untouched(&r, "redirect_maven_version_not_selected", "reactor");
+
+        // The pom names another version of the artifact: the dep is
+        // skipped where it stands, past every earlier way out.
+        let other = pom_with_dep("\n      <version>2.0.0</version>", "");
+        let r = run(
+            &project(&[("pom.xml", &other)]),
+            &[("pom.xml", Ok("2.0.0"))],
+        );
+        assert!(r.files.is_empty(), "mismatch: {:?}", r.files.keys());
+        assert!(r.edits.is_empty(), "mismatch: {:?}", r.edits);
+
+        // What the build selects cannot be read, and no pom names a
+        // version to replace.
+        let r = run(
+            &project(&[("pom.xml", TRANSITIVE_ONLY_POM)]),
+            &[(
+                "pom.xml",
+                Err("the pom of ch.qos.logback:logback-classic:1.4.14 is not in the local Maven repository"),
+            )],
+        );
+        untouched(&r, "redirect_maven_selection_undetermined", "undetermined");
+    }
+
+    /// `plain` as a hosted scan of an earlier release left it, and what
+    /// that scan writes today: the project wired for `dep`, with the
+    /// Trusted Checksums directory named through `${session.rootDirectory}`
+    /// where today's scan names it through the launcher's property.
+    fn wired_by_an_earlier_release(
+        plain: &BTreeMap<String, String>,
+        dep: &DepOverride,
+    ) -> (BTreeMap<String, String>, RewriteResult) {
+        use trusted_checksums::Basedir::{Launcher, Session};
+        let wired = rewrite_registry_redirect(plain, std::slice::from_ref(dep));
+        let mut earlier = plain.clone();
+        earlier.extend(wired.files.clone());
+        let value = trusted_checksums::basedir_value;
+        let old = earlier[MVN_CONFIG].replace(value(Launcher), value(Session));
+        assert_ne!(old, earlier[MVN_CONFIG]);
+        earlier.insert(MVN_CONFIG.to_string(), old);
+        (earlier, wired)
     }
 
     /// A dep the gate holds back does not keep another dep of the same
@@ -13516,6 +14021,59 @@ mod tests {
         assert!(r.warnings[0].detail.starts_with("org.slf4j:slf4j-api: "));
         assert!(r.maven_reactor_uuids.contains(MAVEN_UUID));
         assert!(!r.maven_reactor_uuids.contains(second_uuid));
+    }
+
+    /// The gate holds a dep back, never the respelling of a
+    /// `.mvn/maven.config` an earlier release wrote: that line stops Maven
+    /// 3.9.2 to 3.9.8 from starting with `-f` from outside the project
+    /// whether or not a mirror takes the Socket repository. So a project
+    /// an earlier release wired, scanned behind a mirror that now captures
+    /// its repository, gets the mirror's warning for the dep and the heal
+    /// for the config, and nothing else is written.
+    #[test]
+    fn maven_mirror_gate_does_not_hold_back_the_heal_of_an_earlier_config() {
+        let dep = granted_maven_override();
+        let plain = BTreeMap::from([(
+            "pom.xml".to_string(),
+            pom_with_dep("\n      <version>1.7.36</version>", ""),
+        )]);
+        let (mut earlier, wired) = wired_by_an_earlier_release(&plain, &dep);
+        earlier.extend([maven_mirrors(&[("corp", "*")])]);
+
+        let r = rewrite_registry_redirect(&earlier, std::slice::from_ref(&dep));
+        assert_eq!(r.files.keys().collect::<Vec<_>>(), [MVN_CONFIG]);
+        assert_eq!(r.files[MVN_CONFIG], wired.files[MVN_CONFIG]);
+        assert_eq!(
+            r.edits
+                .iter()
+                .map(|e| (e.path.as_str(), e.key.as_deref()))
+                .collect::<Vec<_>>(),
+            [(MVN_CONFIG, Some(MVN_CONFIG_HEAL_KEY))]
+        );
+        assert_eq!(
+            warning_codes(&r),
+            [
+                "redirect_maven_mirror_captures_repository",
+                "redirect_maven_trusted_checksums_maven3_only",
+            ]
+        );
+        // The mirror's line speaks of this run, which wrote nothing for
+        // the dep. The earlier run's wiring is still there: the line says
+        // that it was left, that a build behind the mirror fails on it,
+        // and how to take it out.
+        let detail = &r.warnings[0].detail;
+        for part in [
+            MAVEN_WROTE_NOTHING,
+            "The wiring an earlier run wrote for it is still in the poms and was left in place",
+            "a build behind this mirror fails to resolve the patched version",
+            "`socket-patch rollback pkg:maven/org.slf4j/slf4j-api@1.7.36`",
+        ] {
+            assert!(detail.contains(part), "{part}: {detail}");
+        }
+        // Gated, so decided and not confirmed: the wiring the earlier run
+        // left is not counted as this run's redirect.
+        assert!(r.maven_reactor_uuids.contains(MAVEN_UUID));
+        assert!(r.confirmed_maven_reactor_uuids.is_empty());
     }
 
     /// [`maven_override`] as the patch service grants it: the suffix is the
@@ -15490,11 +16048,8 @@ mod tests {
         assert_eq!(form(&run(&model_4_1)), Some(Session));
 
         // An earlier release's wiring: the same files, the session's form.
-        let mut earlier = plain.clone();
-        earlier.extend(wired.files.clone());
-        let old = earlier[MVN_CONFIG].replace(value(Launcher), value(Session));
-        assert_ne!(old, earlier[MVN_CONFIG]);
-        earlier.insert(MVN_CONFIG.to_string(), old);
+        let (earlier, rewired) = wired_by_an_earlier_release(&plain, &maven_override());
+        assert_eq!(rewired.files, wired.files);
         let healed = run(&earlier);
         assert_eq!(healed.files.keys().collect::<Vec<_>>(), [MVN_CONFIG]);
         assert_eq!(healed.files[MVN_CONFIG], wired.files[MVN_CONFIG]);
@@ -15665,6 +16220,13 @@ mod tests {
         assert_eq!(
             warning_codes(&r),
             [trade, "redirect_maven_multimodule_unsupported"]
+        );
+        // The refusal speaks of what this run did for the dep, not of
+        // `.mvn/`: the same run respelled a line there.
+        assert!(
+            r.warnings[1].detail.contains(MAVEN_WROTE_NOTHING),
+            "{}",
+            r.warnings[1].detail
         );
 
         // A root the sbt rewriter owns (no pom.xml beside the build).
@@ -16090,6 +16652,7 @@ mod tests {
             token: "tok".into(),
             patch_uuid: "uuid".into(),
             artifact_url: "https://patch.test/newtonsoft.json.13.0.3.nupkg".into(),
+            npm_registry_url: None,
             registry_override: Some(RegistryOverride {
                 kind: "nuget-v3".into(),
                 index_url: "https://patch.test/nuget/index.json".into(),
@@ -17469,6 +18032,60 @@ mod tests {
         assert!(fresh.files.is_empty());
         assert!(fresh.yarn_berry_uuids.contains(BERRY_UUID));
         assert!(fresh.confirmed_yarn_berry_uuids.is_empty());
+    }
+
+    /// Under a patch mirror, whose host serves the project's own packages
+    /// too, yarn berry and Bun take over an earlier pin only under the
+    /// mirror's base: a tarball of the same name and version in another
+    /// repository of that host is the project's own source.
+    #[test]
+    fn a_tarball_elsewhere_on_the_mirrors_host_is_not_an_earlier_pin() {
+        let base = "https://repo.example/artifactory/socket-patch";
+        let leaf = "left-pad-1.3.0.tgz";
+        let current = format!("{base}/patch/npm/left-pad/1.3.0/new/u2/{leaf}");
+        let earlier = format!("{base}/patch/npm/left-pad/1.3.0/old/u1/{leaf}");
+        let fork = format!("https://repo.example/artifactory/npm-local/left-pad/-/{leaf}");
+
+        assert!(berry_hosted_pin_is_ours(
+            &earlier,
+            "left-pad",
+            Some("1.3.0"),
+            &current
+        ));
+        assert!(berry_hosted_pin_is_ours(
+            &earlier, "left-pad", None, &current
+        ));
+        assert!(!berry_hosted_pin_is_ours(
+            &fork,
+            "left-pad",
+            Some("1.3.0"),
+            &current
+        ));
+        assert!(!berry_hosted_pin_is_ours(&fork, "left-pad", None, &current));
+
+        let spec = |url: &str| format!("left-pad@{url}");
+        assert!(is_prior_hosted_bun_spec(
+            &spec(&earlier),
+            "left-pad",
+            &current
+        ));
+        assert!(!is_prior_hosted_bun_spec(
+            &spec(&fork),
+            "left-pad",
+            &current
+        ));
+
+        // On the patch server itself the origin and the file name decide,
+        // as they always have: nothing else is served from that host.
+        let direct = current.replace(base, "https://patch.socket.dev");
+        let stale = earlier.replace(base, "https://patch.socket.dev");
+        assert!(berry_hosted_pin_is_ours(
+            &stale,
+            "left-pad",
+            Some("1.3.0"),
+            &direct
+        ));
+        assert!(is_prior_hosted_bun_spec(&spec(&stale), "left-pad", &direct));
     }
 
     /// A lock written by an earlier release carries the old
@@ -20075,6 +20692,78 @@ mod tests {
         }
     }
 
+    /// #2279: the rewriter knows no host but the one it writes, so the pin
+    /// an earlier run wrote for the SAME patch on another host (the patch
+    /// server, in a run that moves pins onto a patch mirror) is left as any
+    /// user tarball is, with the same warning. It is also recorded with
+    /// that warning, so that a caller that knows the run's patch servers
+    /// can say what is true of it. A pin of another patch in the same
+    /// shape, or a plain user tarball, is not recorded.
+    #[test]
+    fn bun_lock_pin_of_the_same_patch_on_another_host_is_recorded() {
+        let sha512 = format!("sha512-{}==", "A".repeat(86));
+        let token = "22222222-2222-4222-8222-222222222222";
+        let uuid = "11111111-1111-4111-8111-111111111111";
+        let served = |uuid: &str| {
+            format!(
+                "https://patch.socket.dev/patch/npm/is-number/6.0.0/{token}/{uuid}/\
+                 is-number-6.0.0.tgz"
+            )
+        };
+        let ovr = npm_override(
+            "is-number",
+            "6.0.0",
+            &served(uuid).replace(
+                "https://patch.socket.dev",
+                "https://repo.example/artifactory/socket-patch",
+            ),
+            &sha512,
+        );
+        assert_eq!(ovr.patch_uuid, uuid);
+        let entry =
+            |url: &str| format!("\"is-number\": [\"is-number@{url}\", {{}}, \"{sha512}\"],");
+        let run = |lock: &str| {
+            let mut files = BTreeMap::new();
+            files.insert("bun.lock".to_string(), bun_lock_file(lock, 2));
+            let mut r = RewriteResult::default();
+            rewrite_bun_lock(&files, std::slice::from_ref(&ovr), &mut r);
+            r
+        };
+
+        let r = run(&entry(&served(uuid)));
+        assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
+        assert_eq!(
+            warning_codes(&r),
+            vec!["redirect_bun_non_registry_entry_skipped"],
+            "{:?}",
+            r.warnings
+        );
+        assert!(r.bundled_skipped_uuids.contains(uuid));
+        assert_eq!(
+            r.bun_patch_shaped_pins,
+            vec![BunPatchShapedPin {
+                patch_uuid: uuid.into(),
+                file: "bun.lock".into(),
+                url: served(uuid),
+                warning: r.warnings[0].clone(),
+            }]
+        );
+
+        for other in [
+            served("99999999-9999-4999-8999-999999999999"),
+            "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz".to_string(),
+        ] {
+            let r = run(&entry(&other));
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_bun_non_registry_entry_skipped"],
+                "{other}: {:?}",
+                r.warnings
+            );
+            assert!(r.bun_patch_shaped_pins.is_empty(), "{other}");
+        }
+    }
+
     /// #580: the bundled check runs only for entries whose spec matches the
     /// patch. A bundled copy of ANOTHER package (or another version) beside
     /// the target never warns or keeps the patch out of VEX, while a bundled
@@ -20573,6 +21262,7 @@ mod tests {
             token: "tok".into(),
             patch_uuid: CARGO_UUID.into(),
             artifact_url: "https://patch.test/serde-1.0.190.crate".into(),
+            npm_registry_url: None,
             registry_override: Some(RegistryOverride {
                 kind: "cargo-sparse".into(),
                 index_url: cargo_index_url(),
@@ -21242,6 +21932,82 @@ mod tests {
         let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert!(r.confirmed_cargo_uuids.contains(CARGO_UUID));
+    }
+
+    /// In a Bazel workspace whose rules_rust hub would not read the config
+    /// that defines the pin's registry, the engine hands the reason in
+    /// under [`crate::bazel::cargo::KEY`]: a crate the rewriter would pin
+    /// is skipped with it and nothing is written. A refusal of the
+    /// rewriter's own answers first, under its own code, and a pin that an
+    /// earlier run left in place stays confirmed, with no warning and no
+    /// write, exactly as without the key.
+    #[test]
+    fn cargo_pin_is_withheld_for_a_bazel_hub_that_does_not_read_the_config() {
+        use crate::bazel::cargo::{KEY, UNREAD};
+        let toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+                    [dependencies]\nserde = \"1.0.190\"\n";
+        let plain = cargo_files(toml);
+        let pinned = rewrite_registry_redirect(&plain, &[cargo_sparse_override()]);
+        assert_eq!(pinned.files.len(), 3, "{:?}", pinned.files.keys());
+        let codes = |r: &RewriteResult| -> Vec<String> {
+            r.warnings.iter().map(|w| w.code.clone()).collect()
+        };
+
+        let mut hub = plain.clone();
+        hub.insert(
+            KEY.to_string(),
+            "the hub at MODULE.bazel:4 is in the way".into(),
+        );
+        let r = rewrite_registry_redirect(&hub, &[cargo_sparse_override()]);
+        assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.files);
+        assert!(r.confirmed_cargo_uuids.is_empty());
+        assert_eq!(codes(&r), [UNREAD]);
+        let detail = &r.warnings[0].detail;
+        assert_eq!(
+            detail,
+            "serde@1.0.190: the hub at MODULE.bazel:4 is in the way"
+        );
+
+        // Each file the rewriter would write is enough to withhold: a
+        // project without a lock (config and manifest), a pin whose
+        // registry the config no longer defines (config), and a config
+        // that defines it already (manifest and lock). Without the key
+        // each is written.
+        let config = ".cargo/config.toml";
+        let (mut lockless, mut undefined, mut defined) = (hub.clone(), hub.clone(), hub.clone());
+        lockless.remove("Cargo.lock");
+        undefined.extend(pinned.files.clone());
+        undefined.remove(config);
+        defined.insert(config.to_string(), pinned.files[config].clone());
+        for mut files in [lockless, undefined, defined] {
+            let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.files);
+            assert!(r.confirmed_cargo_uuids.is_empty());
+            assert_eq!(codes(&r), [UNREAD]);
+            files.remove(KEY);
+            let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+            assert!(!r.files.is_empty() && r.warnings.is_empty(), "{files:?}");
+        }
+
+        // The rewriter's own refusal: the crate is in the lock and in no
+        // manifest.
+        let mut undeclared = hub.clone();
+        let other = toml.replace("serde = \"1.0.190\"", "itoa = \"1\"");
+        undeclared.insert("Cargo.toml".to_string(), other);
+        let r = rewrite_registry_redirect(&undeclared, &[cargo_sparse_override()]);
+        assert_eq!(codes(&r), ["redirect_cargo_toml_dep_not_found"]);
+
+        // The three files as the earlier run left them.
+        let mut again = hub.clone();
+        again.extend(pinned.files.clone());
+        let with = rewrite_registry_redirect(&again, &[cargo_sparse_override()]);
+        again.remove(KEY);
+        let without = rewrite_registry_redirect(&again, &[cargo_sparse_override()]);
+        for r in [&with, &without] {
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.files);
+            assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+            assert!(r.confirmed_cargo_uuids.contains(CARGO_UUID));
+        }
     }
 
     /// #455 review: the offline source may come from outside the project
@@ -22934,6 +23700,90 @@ mod tests {
         out
     }
 
+    /// In a Bazel workspace the engine hands over what the rules_ruby
+    /// calls that may read the lock hold in `gem_checksums`
+    /// (`bazel::ruby`). A gem that one of them holds to another sha256 than
+    /// the one of its patched archive is left as it is, with one warning
+    /// that names the call, the entry and the sha256 to put there. The gem
+    /// beside it is redirected as it is alone, and with the patched sha256
+    /// in the entry the run is the one it is without Bazel.
+    #[test]
+    fn gem_a_bazel_hub_holds_to_another_sha256_is_left_alone() {
+        use crate::bazel::ruby::{KEY, PINNED};
+        let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    colorize (1.1.0)\n    \
+                    rake (13.2.1)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  colorize\n  rake\n\n\
+                    CHECKSUMS\n  colorize (1.1.0) sha256=aaaa\n  rake (13.2.1) sha256=bbbb\n\n\
+                    BUNDLED WITH\n   4.0.22\n";
+        let gemfile = "source \"https://rubygems.org\"\n\ngem \"rake\"\ngem \"colorize\"\n";
+        let both = [
+            gem_override("colorize", "1.1.0"),
+            gem_override("rake", "13.2.1"),
+        ];
+        let patched = "f".repeat(64);
+        let run = |held: Option<String>, overrides: &[DepOverride]| {
+            let mut files = BTreeMap::new();
+            files.insert("Gemfile".to_string(), gemfile.to_string());
+            files.insert("Gemfile.lock".to_string(), lock.to_string());
+            files.extend(held.map(|held| (KEY.to_string(), held)));
+            rewrite_registry_redirect(&files, overrides)
+        };
+        let call = "`ruby.bundle_fetch` at MODULE.bazel:15";
+        let held = |colorize: &str| {
+            let rake = format!("\"rake-13.2.1\":\"{patched}\"");
+            Some(format!(
+                "[[\"{call}\",{{\"colorize-1.1.0\":\"{colorize}\",{rake}}}]]"
+            ))
+        };
+        let plain = run(None, &both);
+        assert!(
+            plain.files.contains_key("Gemfile.lock"),
+            "{:?}",
+            plain.warnings
+        );
+        assert!(run(held(&patched), &both) == plain);
+
+        let left = run(held("aaaa"), &both);
+        assert_eq!(warning_codes(&left), [PINNED], "{:?}", left.warnings);
+        let detail = &left.warnings[0].detail;
+        let named = format!("colorize@1.1.0: {call} holds `colorize-1.1.0` to another sha256");
+        assert!(detail.starts_with(&named), "{detail}");
+        let way = format!("change `colorize-1.1.0` to `{patched}` there, or delete the gem");
+        assert!(detail.contains(&way), "{detail}");
+        let rake = run(None, &both[1..]);
+        assert_eq!((&left.files, &left.edits), (&rake.files, &rake.edits));
+
+        // A pin that an earlier run wrote stays as it is, also under the
+        // address the patch registry had for the gem then, which a run
+        // without the call brings up to date: the warning says that it
+        // stays, in place of a redirect that was skipped.
+        assert!(detail.contains("; redirect skipped (nothing rewritten)"));
+        for address in ["/tok/", "/old/"] {
+            let mut earlier = run(None, &both[..1]).files;
+            for text in earlier.values_mut() {
+                *text = text.replace("/tok/", address);
+            }
+            let refreshed = rewrite_registry_redirect(&earlier, &both[..1]);
+            assert_eq!(refreshed.files.is_empty(), address == "/tok/");
+            earlier.extend(held("aaaa").map(|held| (KEY.to_string(), held)));
+            let kept = rewrite_registry_redirect(&earlier, &both[..1]);
+            assert_eq!(warning_codes(&kept), [PINNED], "{:?}", kept.warnings);
+            assert!(kept.files.is_empty() && kept.edits.is_empty(), "{address}");
+            let stays = "; the pin an earlier run wrote is left as it is (nothing rewritten)";
+            assert!(kept.warnings[0].detail.contains(stays), "{address}");
+        }
+
+        // A `gem_checksums` that is not written out may hold either gem.
+        let unread = run(Some(format!("[[\"{call}\",null]]")), &both);
+        assert_eq!(warning_codes(&unread), [PINNED, PINNED]);
+        assert!(unread.files.is_empty() && unread.edits.is_empty());
+        // A gem that is refused without Bazel keeps that refusal alone.
+        let unlocked = run(held("aaaa"), &[gem_override("colorize", "0.8.1")]);
+        assert_eq!(
+            warning_codes(&unlocked),
+            ["redirect_gem_version_not_locked"]
+        );
+    }
+
     fn gem_override(name: &str, version: &str) -> DepOverride {
         DepOverride {
             ecosystem: "gem".into(),
@@ -22943,6 +23793,7 @@ mod tests {
             token: "tok".into(),
             patch_uuid: "uuid".into(),
             artifact_url: format!("https://patch.test/{name}-{version}.gem"),
+            npm_registry_url: None,
             registry_override: Some(RegistryOverride {
                 kind: "rubygems-compact-index".into(),
                 index_url: "https://patch.test/gem/tok/uuid/".into(),
@@ -28140,6 +28991,7 @@ snapshots:
             token: String::new(),
             patch_uuid: "44444444-4444-4444-4444-444444444444".into(),
             artifact_url: COMPOSER_ARTIFACT_URL.into(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity {
                 sha1: Some(COMPOSER_SHA1.into()),
@@ -29933,6 +30785,7 @@ packages:
                 "https://patch.socket.dev/patch-registry/golang/{}/@v/v1.4.2-socketpatch.1.zip",
                 golang_socket_module()
             ),
+            npm_registry_url: None,
             registry_override: Some(RegistryOverride {
                 kind: "goproxy".into(),
                 index_url: "https://patch.socket.dev/patch-registry/golang".into(),
@@ -33770,6 +34623,73 @@ packages:
         );
     }
 
+    /// What the engine hands over of the rules_csharp hub of a Bazel
+    /// workspace ([`crate::bazel::nuget::withheld`]): a dep the hub would
+    /// not take is skipped with the hub's word after its name and nothing
+    /// is written, where the same files without it are pinned. A dep the
+    /// rewriter refuses for another reason keeps that reason, and one in
+    /// no lock that the hub reads is pinned as without it.
+    #[test]
+    fn nuget_under_a_bazel_hub_that_would_not_take_the_pin_writes_nothing() {
+        use crate::bazel::nuget::{Hub, Read, WITHHELD_KEY};
+        let lock = ("packages.lock.json".to_string(), simple_lock("UPSTREAM=="));
+        let mut files = BTreeMap::from([lock]);
+        let pinned = rewrite_registry_redirect(&files, &[nuget_override()]);
+        let written: Vec<&str> = pinned.files.keys().map(String::as_str).collect();
+        assert_eq!(written, ["nuget.config", "packages.lock.json"]);
+
+        let hub = |why: Option<&str>, locks: Vec<Read>| {
+            let (why, ordered) = (why.map(String::from), true);
+            let hub = Hub {
+                why,
+                every: false,
+                locks,
+                ordered,
+            };
+            serde_json::to_string(&hub).expect("a hub")
+        };
+        let ours = || Read::Ours("packages.lock.json".to_string());
+        let (at, other) = ("MODULE.bazel:8".to_string(), "lib/packages.lock.json");
+        let other = Read::Other(at, other.to_string(), Some(simple_lock("UPSTREAM==")));
+        let mut refused = nuget_override();
+        (refused.patch_uuid, refused.integrity.sha512) = ("other".into(), None);
+        let missing = "Newtonsoft.Json has no sha512 integrity";
+        for (hub, code, starts) in [
+            (
+                hub(Some("MODULE.bazel:4: why"), vec![ours()]),
+                "redirect_bazel_nuget_config_undeclared",
+                "Newtonsoft.Json@13.0.3: MODULE.bazel:4: why",
+            ),
+            (
+                hub(None, vec![other, ours()]),
+                "redirect_bazel_nuget_lock_not_repinned",
+                "Newtonsoft.Json@13.0.3: MODULE.bazel:8: this `nuget.from_lock` reads \
+                 lib/packages.lock.json, which holds the package as well and which this run",
+            ),
+        ] {
+            files.insert(WITHHELD_KEY.to_string(), hub);
+            for with_config in [false, true] {
+                if with_config {
+                    files.insert("nuget.config".to_string(), default_nuget_config());
+                }
+                let r = rewrite_registry_redirect(&files, &[nuget_override(), refused.clone()]);
+                assert!(r.files.is_empty() && r.edits.is_empty(), "{r:?}");
+                let said: Vec<_> = r.warnings.iter().map(|w| (&*w.code, &*w.detail)).collect();
+                assert_eq!(said.len(), 2, "{said:?}");
+                assert_eq!(said[0].0, code);
+                assert!(said[0].1.starts_with(starts), "{said:?}");
+                assert_eq!(said[1], ("redirect_nuget_missing_sha512", missing));
+            }
+            files.remove("nuget.config");
+        }
+        // The hub reads another lock of the project: this pin is not its.
+        let elsewhere = vec![Read::Ours("src/packages.lock.json".to_string())];
+        let elsewhere = hub(Some("why"), elsewhere);
+        files.insert(WITHHELD_KEY.to_string(), elsewhere);
+        let r = rewrite_registry_redirect(&files, &[nuget_override()]);
+        assert_eq!(r.files, pinned.files);
+    }
+
     /// A PRESENT but unparseable packages.lock.json refuses the whole nuget
     /// redirect up front: landing the source + mapping while the lock kept
     /// the upstream contentHash would NU1403 every restore, with the ledger
@@ -34077,6 +34997,174 @@ packages:
             vec!["redirect_gem_unrecognized_declaration"],
             "{:?}",
             r.warnings
+        );
+    }
+
+    /// A Gemfile with more than one top-level `source` line makes bundler
+    /// 2.2 to 2.7 write ONE `GEM` section naming every one of them (the
+    /// locks below are what 2.5.22 and 2.6.9 write), and `bundle lock`
+    /// leaves that lock as it is. The gem is still refused whole, but the
+    /// warning names the Gemfile's sources as the cause and the remedy that
+    /// works: the extra source in a `source "<url>" do … end` block. It does
+    /// not blame an old bundler, does not send the user to a `bundle lock`
+    /// that changes nothing by itself, and offers agent mode only (vendored
+    /// mode refuses a gem in a `group` block or with a native extension,
+    /// which the planner cannot tell apart here). #2162.
+    #[test]
+    fn gem_lock_of_a_gemfile_with_several_top_level_sources_names_the_block_remedy() {
+        let specs = "  specs:\n    rack (2.2.8)\n    rack-test (2.1.0)\n      rack (>= 1.3)\n\n\
+                     PLATFORMS\n  ruby\n  x86_64-linux\n\n\
+                     DEPENDENCIES\n  rack (= 2.2.8)\n  rack-test (= 2.1.0)\n\n";
+        let remotes = "GEM\n  remote: https://rubygems.org/\n  remote: https://user:secret@gems.acme.example/private/\n";
+        let locks = [
+            format!("{remotes}{specs}BUNDLED WITH\n   2.5.22\n"),
+            format!(
+                "{remotes}{specs}CHECKSUMS\n  rack (2.2.8) sha256={}\n  rack-test (2.1.0) sha256={}\n\n\
+                 BUNDLED WITH\n   2.6.9\n",
+                "2".repeat(64),
+                "3".repeat(64)
+            ),
+        ];
+        let gemfiles = [
+            "source \"https://rubygems.org\"\nsource \"https://user:secret@gems.acme.example/private/\"\n\n\
+             gem \"rack\", \"2.2.8\"\n\ngroup :test do\n  gem \"rack-test\", \"2.1.0\"\nend\n",
+            // A url the Gemfile computes is a top-level source all the same.
+            "source \"https://rubygems.org\"\nsource \"https://#{ENV['GEM_USER']}:secret@gems.acme.example/private/\"\n\n\
+             gem \"rack\", \"2.2.8\"\n\ngroup :test do\n  gem \"rack-test\", \"2.1.0\"\nend\n",
+            // CRLF, and the second source in call parentheses.
+            "source 'https://rubygems.org'\r\nsource('https://user:secret@gems.acme.example/private/')\r\n\r\n\
+             gem \"rack\", \"2.2.8\"\r\n\r\ngroup :test do\r\n  gem \"rack-test\", \"2.1.0\"\r\nend\r\n",
+        ];
+        for lock in &locks {
+            for gemfile in gemfiles {
+                let lock = if gemfile.contains('\r') {
+                    lock.replace('\n', "\r\n")
+                } else {
+                    lock.clone()
+                };
+                for (gem, version) in [("rack", "2.2.8"), ("rack-test", "2.1.0")] {
+                    let (out, locked, r) = gem_redirect(gemfile, &lock, gem_override(gem, version));
+                    assert!(
+                        r.files.is_empty() && r.edits.is_empty(),
+                        "neither file may be touched: files={:?} edits={:?}",
+                        r.files.keys(),
+                        r.edits
+                    );
+                    assert_eq!((out.as_str(), &locked), (gemfile, &lock));
+                    assert_eq!(
+                        warning_codes(&r),
+                        vec!["redirect_gem_lock_unconvergeable"],
+                        "{:?}",
+                        r.warnings
+                    );
+                    let detail = &r.warnings[0].detail;
+                    assert!(
+                        detail.contains("Gemfile has 2 top-level `source` lines")
+                            && detail.contains(&format!("keep the source that serves {gem} as"))
+                            && detail.contains("`source \"<url>\" do … end` block")
+                            && detail.contains("then run `bundle lock`")
+                            && detail.contains(&format!("patch {gem} with `--mode agent`")),
+                        "the cause and the remedy that works: {detail}"
+                    );
+                    assert!(
+                        !detail.contains("bundler < 2.2")
+                            && !detail.contains("with your current bundler")
+                            && !detail.contains("--mode vendored"),
+                        "no old-bundler blame, no bare `bundle lock`, no vendored offer: {detail}"
+                    );
+                    assert!(
+                        !detail.contains("secret"),
+                        "a source's credentials stay out of the warning: {detail}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The same lock under a Gemfile with ONE top-level source is a stale
+    /// lock, which `bundle lock` does rewrite (verified on bundler 2.5.22):
+    /// that remedy stays. A second `source` in a block, or as a `source:`
+    /// option, is no top-level source.
+    #[test]
+    fn gem_stale_multi_remote_lock_keeps_the_bundle_lock_remedy() {
+        let lock = "GEM\n  remote: https://rubygems.org/\n  remote: https://gems.acme.example/\n  specs:\n    \
+                    rack (2.2.8)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack (= 2.2.8)\n\n\
+                    BUNDLED WITH\n   2.5.22\n";
+        for gemfile in [
+            "source \"https://rubygems.org\"\n\ngem \"rack\", \"2.2.8\"\n",
+            "source \"https://rubygems.org\"\nsource \"https://rubygems.org/\"\n\ngem \"rack\", \"2.2.8\"\n",
+            "source \"https://rubygems.org\"\n\ngem \"rack\", \"2.2.8\"\n\n\
+             source \"https://gems.acme.example/\" do\n  gem \"acme\"\nend\n",
+            "source \"https://rubygems.org\"\n\ngem \"rack\", \"2.2.8\"\n\
+             gem \"acme\", source: \"https://gems.acme.example/\"\n",
+            // Bundler runs one branch only.
+            "if ENV[\"MIRROR\"]\n  source \"https://gems.acme.example/\"\nelse\n  \
+             source \"https://rubygems.org\"\nend\n\ngem \"rack\", \"2.2.8\"\n",
+        ] {
+            let (_, _, r) = gem_redirect(gemfile, lock, gem_override("rack", "2.2.8"));
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
+            assert_eq!(
+                warning_codes(&r),
+                vec!["redirect_gem_lock_unconvergeable"],
+                "{:?}",
+                r.warnings
+            );
+            let detail = &r.warnings[0].detail;
+            assert!(
+                detail.contains("names 2 remotes")
+                    && detail.contains("run `bundle lock` with your current bundler")
+                    && !detail.contains("top-level"),
+                "{detail}\n{gemfile}"
+            );
+        }
+    }
+
+    /// Bundler 2.2.15 keeps the one section on `bundle lock` even once the
+    /// second source sits in a block (run against the real thing), so for
+    /// a lock an early 2.2 release wrote the remedy names a bundler that
+    /// splits it.
+    #[test]
+    fn gem_lock_of_an_early_bundler_2_2_names_a_bundler_that_splits_it() {
+        let gemfile = "source \"https://rubygems.org\"\nsource \"https://gems.acme.example/\"\n\n\
+                       gem \"rack\", \"2.2.8\"\n";
+        let lock = "GEM\n  remote: https://rubygems.org/\n  remote: https://gems.acme.example/\n  specs:\n    \
+                    rack (2.2.8)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack (= 2.2.8)\n\n\
+                    BUNDLED WITH\n   2.2.15\n";
+        let (_, _, r) = gem_redirect(gemfile, lock, gem_override("rack", "2.2.8"));
+        assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
+        let detail = &r.warnings[0].detail;
+        assert!(
+            detail.contains("Gemfile has 2 top-level `source` lines")
+                && detail.contains(
+                    "then run `bundle lock` with bundler 2.2.25 or later (bundler 2.2.15, \
+                     which wrote Gemfile.lock, keeps the one section)"
+                ),
+            "{detail}"
+        );
+    }
+
+    /// A lock refused for another reason keeps that reason, whatever the
+    /// Gemfile's sources: here the gem is listed in two `GEM` sections.
+    #[test]
+    fn gem_lock_refused_for_another_reason_is_not_blamed_on_the_sources() {
+        let gemfile = "source \"https://rubygems.org\"\nsource \"https://gems.acme.example/\"\n\n\
+                       gem \"rack\", \"2.2.8\"\n";
+        let lock = "GEM\n  remote: https://rubygems.org/\n  remote: https://gems.acme.example/\n  specs:\n    \
+                    rack (2.2.8)\n\nGEM\n  remote: https://other.example/\n  specs:\n    rack (2.2.8)\n\n\
+                    PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack (= 2.2.8)\n\nBUNDLED WITH\n   2.5.22\n";
+        let (_, _, r) = gem_redirect(gemfile, lock, gem_override("rack", "2.2.8"));
+        assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
+        assert_eq!(
+            warning_codes(&r),
+            vec!["redirect_gem_lock_unconvergeable"],
+            "{:?}",
+            r.warnings
+        );
+        let detail = &r.warnings[0].detail;
+        assert!(
+            detail.contains("more than one GEM section lists `rack (2.2.8)`")
+                && !detail.contains("top-level"),
+            "{detail}"
         );
     }
 
@@ -35254,6 +36342,7 @@ mod python_lock_warning_tests {
             token: "11111111-1111-4111-8111-111111111111".into(),
             patch_uuid: "22222222-2222-4222-8222-222222222222".into(),
             artifact_url: "https://patch.socket.dev/requests-2.28.1-py3-none-any.whl".into(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity::default(),
         };
@@ -35292,6 +36381,7 @@ mod python_lock_warning_tests {
             token: "11111111-1111-4111-8111-111111111111".into(),
             patch_uuid: "22222222-2222-4222-8222-222222222222".into(),
             artifact_url: "https://patch.socket.dev/six-1.16.0-py2.py3-none-any.whl".into(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity {
                 sha256: Some("b".repeat(64)),
@@ -35483,6 +36573,7 @@ mod python_metadata_pairing_tests {
             token: "11111111-1111-4111-8111-111111111111".into(),
             patch_uuid: "22222222-2222-4222-8222-222222222222".into(),
             artifact_url: "https://patch.socket.dev/click-8.1.7-py3-none-any.whl".into(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity::default(),
         }
@@ -35944,6 +37035,7 @@ mod hatch_tests {
             token: String::new(),
             patch_uuid: "test-uuid".into(),
             artifact_url: "https://patch.test/urllib3-1.26.18-py2.py3-none-any.whl".into(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity {
                 sha256: Some("a".repeat(64)),
@@ -36169,6 +37261,7 @@ mod superseding_repin_tests {
             artifact_url: format!(
                 "https://patch.socket.dev/patch/pypi/six/1.16.0/{grant}/{uuid}/six-1.16.0-py2.py3-none-any.whl"
             ),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity {
                 sha256: Some(sha256.into()),
@@ -36373,6 +37466,7 @@ mod owned_pin_generation_matrix {
             token: "tok".into(),
             patch_uuid: uuid.into(),
             artifact_url: format!("https://patch.test/{uuid}/cfg-if-1.0.4.crate"),
+            npm_registry_url: None,
             registry_override: Some(RegistryOverride {
                 kind: "cargo-sparse".into(),
                 index_url: format!("sparse+https://patch.test/cargo/tok-{uuid}/{uuid}/index/"),
@@ -36448,6 +37542,7 @@ mod owned_pin_generation_matrix {
             artifact_url: format!(
                 "https://patch.socket.dev/patch-registry/golang/{module}/@v/{version}.zip"
             ),
+            npm_registry_url: None,
             registry_override: Some(RegistryOverride {
                 kind: "goproxy".into(),
                 index_url: "https://patch.socket.dev/patch-registry/golang".into(),
@@ -36537,6 +37632,7 @@ mod owned_pin_generation_matrix {
             artifact_url: format!(
                 "https://patch.socket.dev/patch/maven/org.apache.commons/commons-lang3/3.12.0/{token}/{uuid}/commons-lang3-3.12.0.jar"
             ),
+            npm_registry_url: None,
             registry_override: Some(RegistryOverride {
                 kind: "maven2".into(),
                 index_url: format!("https://patch.socket.dev/patch-registry/maven/{token}/{uuid}/maven2"),
@@ -36931,6 +38027,7 @@ mod uv_old_release_advisories {
             token: String::new(),
             patch_uuid: "11111111-1111-4111-8111-111111111111".into(),
             artifact_url: URL.into(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity {
                 sha256: Some("c".repeat(64)),
@@ -37185,6 +38282,7 @@ mod uv_dynamic_dependencies {
             token: String::new(),
             patch_uuid: "11111111-1111-4111-8111-111111111111".into(),
             artifact_url: URL.into(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Integrity {
                 sha256: Some("c".repeat(64)),

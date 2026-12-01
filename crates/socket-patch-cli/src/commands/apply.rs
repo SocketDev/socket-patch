@@ -8,7 +8,8 @@ use socket_patch_core::crawlers::{
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::{
-    apply_package_patch, verify_file_patch, ApplyResult, MismatchPolicy, PatchSources, VerifyStatus,
+    apply_package_patch, verify_file_patch, ApplyFailureCause, ApplyResult, MismatchPolicy,
+    PatchSources, VerifyStatus,
 };
 use socket_patch_core::patch::apply_lock::LockGuard;
 use socket_patch_core::patch::gem_ext;
@@ -186,6 +187,9 @@ pub struct NestedApply {
     /// (`get`) checked only its own selection. `scan` already reported
     /// every protected installed package, so it passes `false`.
     pub report_user_patch_skips: bool,
+    /// The command the user ran (`scan`, `get`): what the nested run's
+    /// telemetry reports as its command.
+    pub command: &'static str,
 }
 
 impl ApplyArgs {
@@ -319,6 +323,7 @@ async fn reconcile_local_go(
                 applied_via: HashMap::new(),
                 error: Some(error),
                 sidecar: None,
+                cause: None,
             }
         })
         .collect()
@@ -379,6 +384,7 @@ fn invalid_key_failures(args: &ApplyArgs, manifest_purls: &[String]) -> Vec<Appl
                 applied_via: HashMap::new(),
                 error: Some(error),
                 sidecar: None,
+                cause: None,
             }
         })
         .collect()
@@ -567,17 +573,51 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     }
     let mut in_sync: Vec<String> = Vec::new();
     let mut not_installed: Vec<String> = Vec::new();
+    // Records with a copy `apply` does not support patching yet (a
+    // compiled conda build that does not hold the patch): their `skipped`
+    // events, one per record and copy, and how many of the records have
+    // no other copy.
+    let mut not_supported: Vec<PatchEvent> = Vec::new();
+    let mut skipped_copies: HashSet<String> = HashSet::new();
+    let mut skipped_events: HashSet<(String, String)> = HashSet::new();
+    let mut only_skipped_copies = 0usize;
     if !tree.patches.is_empty() {
-        let outcome = verify_installed_tree(&args.common, &tree).await;
+        let (outcome, compiled_conda) = verify_installed_tree(&args.common, &tree).await;
+        // A copy `apply` skips as not supported yet (a compiled conda
+        // build) is not drift: a warning, once per copy, as `apply` gives
+        // it, and a `skipped` event per record under `--json`.
+        let mut warned = HashSet::new();
+        for copy in &compiled_conda.skipped {
+            let warning = copy.warning();
+            if warned.insert(warning) && !args.common.json && !args.common.silent {
+                eprintln!("Warning: {}", copy.warning());
+            }
+            // One event per record and copy: the reason names the copy.
+            if skipped_events.insert((copy.purl.clone(), copy.detail.clone())) {
+                not_supported.push(copy.event());
+            }
+            skipped_copies.insert(copy.purl.clone());
+        }
         in_sync = outcome.applied;
         for failed in outcome.failed {
             match failed.reason.as_str() {
+                // A record whose every copy was skipped that way is not
+                // supported here, which is not the same as not installed.
+                "package_not_found" if skipped_copies.contains(&failed.purl) => {
+                    only_skipped_copies += 1;
+                }
+                // Its copy holds a sibling record's patch, and `apply`
+                // reports the copy under that record alone.
+                "package_not_found" if compiled_conda.passed_over.contains(&failed.purl) => {}
                 "package_not_found" => not_installed.push(failed.purl),
                 // A zero-file record (`no_files`) is drift, not in sync:
                 // nothing was hashed, and `apply` / `get` count such a
                 // record as failed, so `--check` must not attest it.
                 reason => {
-                    let detail = format!("{}: {}", failed.purl, describe_check_failure(reason));
+                    let mut detail = format!("{}: {}", failed.purl, describe_check_failure(reason));
+                    if reason == NO_MATCHING_VARIANT {
+                        detail.push_str(&no_variant_check_remedy(&args.common, &failed.purl));
+                    }
                     drifts.push((failed.purl, reason.to_string(), detail));
                 }
             }
@@ -605,7 +645,10 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     if drifts.is_empty() {
         if args.common.json {
             let mut env = Envelope::new(Command::Apply);
-            record_check_skips(&mut env, &in_sync, &not_installed);
+            record_check_skips(&mut env, &in_sync, &not_installed, &skipped_copies);
+            for event in not_supported {
+                env.record(event);
+            }
             for event in unchecked_events {
                 env.record(event);
             }
@@ -614,7 +657,12 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
         } else if !args.common.silent {
             println!(
                 "{}",
-                format_check_in_sync(checked, not_installed.len(), unchecked_events.len())
+                format_check_in_sync(
+                    checked,
+                    not_installed.len(),
+                    only_skipped_copies,
+                    unchecked_events.len()
+                )
             );
         }
         0
@@ -627,7 +675,10 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                         .with_reason(code.clone(), detail.clone()),
                 );
             }
-            record_check_skips(&mut env, &in_sync, &not_installed);
+            record_check_skips(&mut env, &in_sync, &not_installed, &skipped_copies);
+            for event in not_supported {
+                env.record(event);
+            }
             for event in unchecked_events {
                 env.record(event);
             }
@@ -642,9 +693,11 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                 eprintln!("  {detail}");
             }
             // A go consumer-sync drift names its own go command; apply
-            // cannot regenerate vendor/ or go.sum.
+            // cannot regenerate vendor/ or go.sum. Nor does it change a
+            // copy no release variant matches: that drift says so itself.
             if drifts.iter().any(|(_, code, _)| {
-                code != socket_patch_core::vendor::go_consumer_sync::VENDOR_MODULES_TXT_CODE
+                code != NO_MATCHING_VARIANT
+                    && code != socket_patch_core::vendor::go_consumer_sync::VENDOR_MODULES_TXT_CODE
                     && code != socket_patch_core::vendor::go_consumer_sync::REQUIREMENTS_CODE
                     && code != socket_patch_core::vendor::go_consumer_sync::NATIVE_VENDOR_CODE
             }) {
@@ -672,10 +725,15 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
 ///   best-effort once the store copy is patched, and an unpatched store
 ///   copy is drift on its own. Copies under a containment-refused
 ///   `.bundle/config` `BUNDLE_PATH` root are kept: Bundler loads them.
+/// * PyPI: a compiled conda build is judged as `apply` treats it, per copy
+///   over every record of its release (see [`CompiledCondaCopies`]): a
+///   copy that holds no record's patch is dropped — `apply` skips it as
+///   not supported yet, so it is not drift — and one that holds some
+///   record's patch is in sync for those records and judged for no other.
 async fn verify_installed_tree(
     common: &GlobalArgs,
     tree: &PatchManifest,
-) -> socket_patch_core::vex::VerifyOutcome {
+) -> (socket_patch_core::vex::VerifyOutcome, CompiledCondaCopies) {
     use socket_patch_core::crawlers::gradle_cache::expands;
     use socket_patch_core::patch::apply::select_installed_variants;
     use socket_patch_core::vex::FailedPatch;
@@ -684,6 +742,7 @@ async fn verify_installed_tree(
         crate::ecosystem_dispatch::find_manifest_package_copies_reusing(&purls, common, true, None)
             .await;
     let mut copies = crate::commands::vex::vex_copy_sets(common, tree, &found).await;
+    let compiled_conda = settle_compiled_conda_copies(tree, &mut copies).await;
 
     // Gem copy classes, decided exactly as `apply` decides them.
     let (gem_stores, refused_root): (Vec<PathBuf>, Option<PathBuf>) = if !common.global
@@ -744,6 +803,14 @@ async fn verify_installed_tree(
         let mut kept: HashMap<&str, Vec<PathBuf>> = HashMap::new();
         let mut stray: Vec<PathBuf> = Vec::new();
         for path in group_copies {
+            // A compiled conda build is settled already: in sync for the
+            // records whose patch it holds, and judged for no other.
+            if let Some(held) = compiled_conda.held.get(&(base.clone(), path.clone())) {
+                for key in keys.iter().filter(|key| held.contains(*key)) {
+                    kept.entry(key.as_str()).or_default().push(path.clone());
+                }
+                continue;
+            }
             let matched = select_installed_variants(&path, &variants).await;
             if matched.is_empty() {
                 if !expands(&path) {
@@ -765,7 +832,7 @@ async fn verify_installed_tree(
         if !stray.is_empty() {
             unmatched.push(FailedPatch {
                 purl: base,
-                reason: "no_matching_variant".to_string(),
+                reason: NO_MATCHING_VARIANT.to_string(),
             });
         }
     }
@@ -806,7 +873,116 @@ async fn verify_installed_tree(
             purl,
             reason: "not_applied".to_string(),
         }));
-    outcome
+    (outcome, compiled_conda)
+}
+
+/// How `apply --check` judges the compiled conda builds among a tree's
+/// copies, which `apply` does not support patching yet.
+#[derive(Default)]
+struct CompiledCondaCopies {
+    /// The copies that hold no record's patch: `apply` skips them. One
+    /// entry per record of the copy's release, in purl order.
+    skipped: Vec<UnsupportedCopy>,
+    /// The copies that already hold the patch of some record of their
+    /// release (an earlier release wrote it), by release (its base purl)
+    /// and copy, with those records' keys: `apply` reports them as
+    /// already patched. A copy's path is its site-packages directory,
+    /// which every other package of the environment shares, so the
+    /// release is part of the key.
+    held: HashMap<(String, PathBuf), Vec<String>>,
+    /// The other records of such a copy's release. `apply` passes over
+    /// them on that copy without a report, so they are not drift there
+    /// and not "not installed" either.
+    passed_over: HashSet<String>,
+}
+
+/// Takes the compiled conda builds out of `copies` (the copies of each
+/// PyPI record of `tree`), leaving one only under the records whose patch
+/// it already holds, and says what became of each (see
+/// [`CompiledCondaCopies`]). The decision is the copy's, over every record
+/// of its release, as `apply` makes it.
+async fn settle_compiled_conda_copies(
+    tree: &PatchManifest,
+    copies: &mut HashMap<String, Vec<PathBuf>>,
+) -> CompiledCondaCopies {
+    use socket_patch_core::patch::conda_copy::conda_build;
+    let mut settled = CompiledCondaCopies::default();
+    let mut releases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for purl in copies.keys() {
+        if Ecosystem::from_purl(purl) == Some(Ecosystem::Pypi) && tree.patches.contains_key(purl) {
+            releases
+                .entry(strip_purl_qualifiers(purl).to_string())
+                .or_default()
+                .push(purl.clone());
+        }
+    }
+    for (base, mut keys) in releases {
+        keys.sort();
+        let mut spellings: Vec<PathBuf> = keys
+            .iter()
+            .flat_map(|key| copies.get(key).cloned().unwrap_or_default())
+            .collect();
+        spellings.sort();
+        spellings.dedup();
+        // One install can be found under two spellings of its directory
+        // (conda's `lib/python3.1 -> python3.13`): it is one copy, as it is
+        // to `apply`.
+        let mut real_of: HashMap<PathBuf, PathBuf> = HashMap::new();
+        for spelling in &spellings {
+            let real = tokio::fs::canonicalize(spelling)
+                .await
+                .unwrap_or_else(|_| spelling.clone());
+            real_of.insert(spelling.clone(), real);
+        }
+        let is_copy =
+            |spelling: &PathBuf, path: &PathBuf| real_of.get(spelling) == real_of.get(path);
+        for path in crate::ecosystem_dispatch::distinct_install_dirs(&spellings).await {
+            let reason = match conda_build(&base, &path).await {
+                Some(build) => build.unsupported(&path),
+                None => None,
+            };
+            let Some(reason) = reason else {
+                continue;
+            };
+            let mut held: Vec<String> = Vec::new();
+            for key in &keys {
+                let files = &tree.patches[key].files;
+                let mut holds_patch = !files.is_empty();
+                for (file_name, file_info) in files {
+                    if verify_file_patch(&path, file_name, file_info).await.status
+                        != VerifyStatus::AlreadyPatched
+                    {
+                        holds_patch = false;
+                        break;
+                    }
+                }
+                if holds_patch {
+                    held.push(key.clone());
+                }
+            }
+            for key in &keys {
+                let keeps = held.contains(key);
+                if let Some(paths) = copies.get_mut(key) {
+                    paths.retain(|spelling| !is_copy(spelling, &path));
+                    if keeps {
+                        paths.push(path.clone());
+                    }
+                }
+                if held.is_empty() {
+                    settled.skipped.push(UnsupportedCopy {
+                        purl: key.clone(),
+                        detail: reason.clone(),
+                    });
+                } else if !keeps {
+                    settled.passed_over.insert(key.clone());
+                }
+            }
+            if !held.is_empty() {
+                settled.held.insert((base.clone(), path), held);
+            }
+        }
+    }
+    settled
 }
 
 /// The `apply --check` drift text for a verifier routing tag.
@@ -820,7 +996,7 @@ fn describe_check_failure(reason: &str) -> &'static str {
             "the patched native-extension sources were not compiled into the extension \
              Ruby loads"
         }
-        "no_matching_variant" => {
+        NO_MATCHING_VARIANT => {
             "an installed copy matches none of the manifest's release variants \
              (no matching variant found)"
         }
@@ -828,14 +1004,38 @@ fn describe_check_failure(reason: &str) -> &'static str {
     }
 }
 
+/// What follows the `no_matching_variant` drift of `base_purl` in the
+/// `apply --check` report: `apply` leaves such a copy as it is, so the
+/// report's closing `apply` remedy is not for it. A gem names the command
+/// that reinstalls the published gem, and the `apply` (with the check's
+/// own scope) to run after it.
+fn no_variant_check_remedy(common: &GlobalArgs, base_purl: &str) -> String {
+    let command = format!("socket-patch apply{}", crate::ui::scope_args(common));
+    match gem_pristine_remedy(base_purl, &format!("run `{command}`")) {
+        Some(remedy) => format!("; `apply` leaves such a copy as it is. {remedy}"),
+        None => "; `apply` leaves such a copy as it is".to_string(),
+    }
+}
+
 /// The `skipped` events of an `apply --check --json` envelope: in-sync
 /// patches as `already_patched` (apply's own tag for them) and patches with
 /// no installed copy as `package_not_installed`.
-fn record_check_skips(env: &mut Envelope, in_sync: &[String], not_installed: &[String]) {
+fn record_check_skips(
+    env: &mut Envelope,
+    in_sync: &[String],
+    not_installed: &[String],
+    skipped_copies: &HashSet<String>,
+) {
     for purl in in_sync {
+        // A copy `apply` skips as not supported yet has its own event.
+        let detail = if skipped_copies.contains(purl) {
+            "every installed copy that can be patched is patched"
+        } else {
+            "every installed copy is patched"
+        };
         env.record(
             PatchEvent::new(PatchAction::Skipped, purl.clone())
-                .with_reason("already_patched", "every installed copy is patched"),
+                .with_reason("already_patched", detail),
         );
     }
     for purl in not_installed {
@@ -879,16 +1079,27 @@ fn check_remedy(common: &GlobalArgs, user_patched: bool) -> String {
 /// uninstalled tree never reads as a vacuous "in sync". With `unchecked`
 /// records of an ecosystem this CLI does not support, the line claims "in
 /// sync" only for the patches it did check.
-fn format_check_in_sync(checked: usize, not_installed: usize, unchecked: usize) -> String {
-    let skipped = if not_installed == 0 {
-        String::new()
-    } else {
-        format!(
+fn format_check_in_sync(
+    checked: usize,
+    not_installed: usize,
+    not_supported: usize,
+    unchecked: usize,
+) -> String {
+    let mut skipped = String::new();
+    if not_installed > 0 {
+        skipped.push_str(&format!(
             "; {} not installed, skipped",
             plural(not_installed, "patch", "patches")
-        )
-    };
-    let nothing_checked = checked == 0 && not_installed == 0;
+        ));
+    }
+    // Installed, and `apply` skips it too (a compiled conda build).
+    if not_supported > 0 {
+        skipped.push_str(&format!(
+            "; {} not supported, skipped",
+            plural(not_supported, "patch", "patches")
+        ));
+    }
+    let nothing_checked = checked == 0 && not_installed == 0 && not_supported == 0;
     if unchecked == 0 {
         return if nothing_checked {
             "No patches to check.".to_string()
@@ -980,10 +1191,8 @@ async fn own_platform_variant<'v>(
     if variants.len() < 2 {
         return None;
     }
-    let platform = gem_ext::copy_platform(pkg_path).await?;
-    let own = variants
-        .iter()
-        .find(|variant| gem_ext::names_platform(variant, &platform))?;
+    let own = gem_ext::own_platform_record(pkg_path, variants.iter().map(String::as_str)).await?;
+    let own = variants.iter().find(|variant| variant.as_str() == own)?;
     if force {
         return Some(own);
     }
@@ -1022,8 +1231,8 @@ pub(crate) fn representative_file(
 ///
 /// Action mapping (in priority order):
 ///   * `!result.success`                         → `Failed`
-///   * `dry_run` and any file was Ready/Patched → `Verified`
 ///   * all `files_verified` are AlreadyPatched   → `Skipped` (already_patched)
+///   * `dry_run` and any file was Ready/Patched → `Verified`
 ///   * something was actually patched on disk    → `Applied`
 ///
 /// `files` enumerates only the files that participated in the action —
@@ -1031,14 +1240,16 @@ pub(crate) fn representative_file(
 /// for `Verified`, every file the engine confirmed could be patched.
 pub(crate) fn result_to_event(result: &ApplyResult, dry_run: bool) -> PatchEvent {
     let purl = result.package_key.clone();
-    if !result.success {
-        return PatchEvent::new(PatchAction::Failed, purl).with_error(
-            "apply_failed",
-            result
-                .error
-                .clone()
-                .unwrap_or_else(|| "unknown error".to_string()),
-        );
+    if let Some(cause) = result.failure_cause() {
+        return PatchEvent::new(PatchAction::Failed, purl)
+            .with_error(
+                "apply_failed",
+                result
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "unknown error".to_string()),
+            )
+            .with_cause(cause.as_str());
     }
 
     // A package managed by `socket-patch vendor` is skipped with its own
@@ -1071,7 +1282,18 @@ pub(crate) fn result_to_event(result: &ApplyResult, dry_run: bool) -> PatchEvent
         return PatchEvent::new(PatchAction::Verified, purl).with_files(files);
     }
 
-    let files = result
+    // Sidecar data is NOT attached here — it's surfaced at the
+    // envelope level under `Envelope.sidecars[]` by the run loop.
+    // Keeping events clean of sidecar info means each event describes
+    // only the apply action; sidecar reporting is a separate,
+    // JOIN-able list.
+    PatchEvent::new(PatchAction::Applied, purl).with_files(patched_files(result))
+}
+
+/// The files `result`'s run wrote, as an event lists them: each with the
+/// source its patched bytes came from.
+fn patched_files(result: &ApplyResult) -> Vec<PatchEventFile> {
+    result
         .files_patched
         .iter()
         .map(|f| PatchEventFile {
@@ -1083,13 +1305,7 @@ pub(crate) fn result_to_event(result: &ApplyResult, dry_run: bool) -> PatchEvent
                 .copied()
                 .map(AppliedVia::from_core),
         })
-        .collect();
-    // Sidecar data is NOT attached here — it's surfaced at the
-    // envelope level under `Envelope.sidecars[]` by the run loop.
-    // Keeping events clean of sidecar info means each event describes
-    // only the apply action; sidecar reporting is a separate,
-    // JOIN-able list.
-    PatchEvent::new(PatchAction::Applied, purl).with_files(files)
+        .collect()
 }
 
 /// True when the manifest records at least one npm patch — the only kind a
@@ -1326,6 +1542,7 @@ pub async fn run(args: ApplyArgs) -> i32 {
                     env.vex = Some(VexSummary {
                         path: vex_path().display().to_string(),
                         statements: summary.statements,
+                        affected: summary.affected,
                         format: "openvex-0.2.0".to_string(),
                         warnings: summary.warnings.clone(),
                     });
@@ -1348,7 +1565,11 @@ pub async fn run(args: ApplyArgs) -> i32 {
             match &vex_result {
                 Some(ManifestlessVex::Written(summary)) if !args.common.silent => println!(
                     "{}",
-                    crate::commands::vex::format_vex_written(summary.statements, vex_path())
+                    crate::commands::vex::format_vex_written(
+                        summary.statements,
+                        summary.affected,
+                        vex_path(),
+                    )
                 ),
                 // Errors print even under --silent (same as the main path).
                 Some(ManifestlessVex::Failed(e)) => e.print_embedded(&args.common),
@@ -1400,12 +1621,26 @@ pub async fn run(args: ApplyArgs) -> i32 {
 
 /// One patch the nested apply failed: the manifest purl, a stable code
 /// (`apply_failed`, `package_not_installed`) and the error text — the same
-/// `errorCode` / `error` pair the standalone `apply --json` reports.
+/// `errorCode` / `error` pair the standalone `apply --json` reports, and
+/// the `cause` of an `apply_failed` one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ApplyFailure {
     pub purl: String,
     pub code: String,
     pub error: String,
+    pub cause: Option<&'static str>,
+}
+
+impl ApplyFailure {
+    /// The `failed` event the standalone `apply --json` would print.
+    pub(crate) fn event(&self, purl: &str) -> PatchEvent {
+        let event = PatchEvent::new(PatchAction::Failed, purl)
+            .with_error(self.code.as_str(), self.error.as_str());
+        match self.cause {
+            Some(cause) => event.with_cause(cause),
+            None => event,
+        }
+    }
 }
 
 /// What a run of [`run_locked`] reports back. `apply` itself only needs
@@ -1452,23 +1687,41 @@ impl ApplyRunReport {
 /// the in-scope manifest purls with no installed package that the
 /// project's lockfiles do not resolve either; beside a failed result those
 /// are only the "no matching installed package" warning, never a failure.
+///
+/// A copy whose patch is incomplete (`caveats`) is a failure of its patch
+/// too, under its own code: its files were written, and what it compiles
+/// is not the patch's.
 fn collect_apply_failures(
     results: &[ApplyResult],
+    caveats: &GemCaveats,
     unmatched: &[String],
     lockfile_only: &HashSet<String>,
 ) -> Vec<ApplyFailure> {
     let mut failures: Vec<ApplyFailure> = Vec::new();
-    for r in results.iter().filter(|r| !r.success) {
+    for r in results {
+        let (code, error, cause) = match caveats.incomplete_of(r) {
+            Some(copy) => (gem_ext::NOT_REBUILT_REASON, copy.detail.clone(), None),
+            None if !r.success => (
+                if caveats.is_no_variant(r) {
+                    NO_MATCHING_VARIANT
+                } else {
+                    "apply_failed"
+                },
+                r.error
+                    .clone()
+                    .unwrap_or_else(|| "unknown error".to_string()),
+                r.failure_cause().map(ApplyFailureCause::as_str),
+            ),
+            None => continue,
+        };
         if failures.iter().any(|f| f.purl == r.package_key) {
             continue;
         }
         failures.push(ApplyFailure {
             purl: r.package_key.clone(),
-            code: "apply_failed".to_string(),
-            error: r
-                .error
-                .clone()
-                .unwrap_or_else(|| "unknown error".to_string()),
+            code: code.to_string(),
+            error,
+            cause,
         });
     }
     if !failures.is_empty() {
@@ -1479,6 +1732,7 @@ fn collect_apply_failures(
             code: "package_not_installed".to_string(),
             error: not_installed_detail(&purl).to_string(),
             purl,
+            cause: None,
         });
     }
     failures
@@ -1489,16 +1743,22 @@ fn collect_apply_failures(
 /// package; per-copy advisories remain standalone apply events.
 fn collect_apply_outcomes(
     results: &[ApplyResult],
+    caveats: &GemCaveats,
     unmatched: &[String],
     lockfile_only: &HashSet<String>,
     mut skipped: Vec<PatchEvent>,
     dry_run: bool,
 ) -> (Vec<String>, Vec<PatchEvent>) {
     let mut applied = Vec::new();
+    skipped.extend(caveats.not_in_build.iter().map(LeftCopy::event));
     for result in results {
-        let event = result_to_event(result, dry_run);
+        let event = caveats.event_of(result, dry_run);
         match event.action {
-            PatchAction::Applied | PatchAction::Verified => {
+            // Another copy of a package whose patch is incomplete somewhere
+            // does not make the package applied.
+            PatchAction::Applied | PatchAction::Verified
+                if !caveats.is_incomplete(&result.package_key) =>
+            {
                 applied.push(result.package_key.clone());
             }
             PatchAction::Skipped => skipped.push(event),
@@ -1519,7 +1779,7 @@ fn collect_apply_outcomes(
     let applied_keys: HashSet<&str> = applied.iter().map(String::as_str).collect();
     let failed_keys: HashSet<&str> = results
         .iter()
-        .filter(|r| !r.success)
+        .filter(|r| !r.success || caveats.is_incomplete(&r.package_key))
         .map(|r| r.package_key.as_str())
         .collect();
     skipped.retain(|event| {
@@ -1530,6 +1790,16 @@ fn collect_apply_outcomes(
     });
     skipped.sort_by(|a, b| (&a.purl, &a.error_code).cmp(&(&b.purl, &b.error_code)));
     skipped.dedup_by(|a, b| a.purl == b.purl && a.error_code == b.error_code);
+    // A copy skipped as not supported yet (a compiled conda build) stays
+    // unpatched whatever another copy of its record did, and its reason
+    // names it: one event per record and copy, kept beside an applied or
+    // failed copy's outcome.
+    let mut said = HashSet::new();
+    for copy in &caveats.unsupported {
+        if said.insert((copy.purl.as_str(), copy.detail.as_str())) {
+            skipped.push(copy.event());
+        }
+    }
     (applied, skipped)
 }
 
@@ -1589,6 +1859,12 @@ pub(crate) async fn run_locked(
 
     // Packages the project patched itself sit this run out (warned); every
     // other record still applies. The read-only `--check` verifies them all.
+    // Each record's patch, for telemetry: results name the package only.
+    let patch_uuids: HashMap<String, String> = manifest
+        .patches
+        .iter()
+        .map(|(purl, record)| (purl.clone(), record.uuid.clone()))
+        .collect();
     let mut manifest = manifest;
     let (user_patch_warnings, user_patch_skips) = if args.check {
         Default::default()
@@ -1707,6 +1983,8 @@ pub(crate) async fn run_locked(
             lockfile_only,
             run_warnings,
             fallback_skips,
+            unreported,
+            caveats,
             targeted,
             show_summary,
         }) => {
@@ -1721,6 +1999,22 @@ pub(crate) async fn run_locked(
             // rightly ignores it). It rides the run-warning channel so it
             // is never silent.
             let mut run_warnings = run_warnings;
+            // A Maven build whose `.mvn/maven.config` could not be read one
+            // way: no local repository was guessed at, so say why its
+            // `~/.m2` copies were not found.
+            let maven = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Maven);
+            if !args.common.is_global()
+                && (unmatched.iter().any(|purl| maven(purl))
+                    || results.iter().any(|r| maven(&r.package_key)))
+            {
+                use socket_patch_core::crawlers::maven_crawler::JvmEnv;
+                if let Some(why) = JvmEnv::for_project(&args.common.cwd).m2_undetermined {
+                    run_warnings.push(RunWarning {
+                        code: "maven_local_repository_undetermined".to_string(),
+                        detail: why,
+                    });
+                }
+            }
             // A nested apply's caller (get, scan) already reported the
             // overrides it approved; repeating them would double each line.
             // Skips are new to `get`, which checked only its selection; a
@@ -1735,6 +2029,9 @@ pub(crate) async fn run_locked(
                 .collect();
             run_warnings.extend(user_patch_warnings.iter().cloned());
             run_warnings.extend(unsupported_warning);
+            let patched = results.iter().map(|r| r.package_key.as_str());
+            run_warnings
+                .extend(super::bazel_maven_notices(&args.common, patched, false, false).await);
             run_warnings.extend(results.iter().flat_map(|r| {
                 let note = r.error.as_deref().filter(|_| r.success).unwrap_or_default();
                 socket_patch_core::patch::apply::advisory_warning_codes(note)
@@ -1801,13 +2098,36 @@ pub(crate) async fn run_locked(
                     // whose native extension cannot be rebuilt): the
                     // package's own `Error: Failed to patch` line carries
                     // the same text, and a build failure's is many lines
-                    // long (#2117).
-                    if !is_stage_failure_code(&w.code) && !restates_a_failure(w, &results) {
+                    // long (#2117). And of an incomplete patch, whose
+                    // `Error:` line says the same.
+                    if !is_stage_failure_code(&w.code)
+                        && !restates_a_failure(w, &results)
+                        && !caveats.restated_by(w)
+                    {
                         eprintln!("Warning: {}", w.detail);
                     }
                 }
                 for skip in &fallback_skips {
                     eprintln!("Warning: {}", skip.detail());
+                }
+                // A gem build that holds none of a patch's files (the JRuby
+                // build of a gem patched in its C code): nothing to do, said
+                // in plain words, each distinct one once. It is the copy's
+                // `skipped` event under `--json`.
+                let mut noted = HashSet::new();
+                for left in &caveats.not_in_build {
+                    if noted.insert((left.purl.as_str(), left.detail.as_str())) {
+                        eprintln!("Note: {}: {}", normalize_purl(&left.purl), left.detail);
+                    }
+                }
+                // A copy skipped as not supported yet (a compiled conda
+                // build) stays unpatched: a warning, once per copy.
+                let mut warned = HashSet::new();
+                for copy in &caveats.unsupported {
+                    let warning = copy.warning();
+                    if warned.insert(warning.clone()) {
+                        eprintln!("Warning: {warning}");
+                    }
                 }
                 // A package's sidecar advisory (the PyPI `RECORD`, a gem
                 // `--redownload`, `go mod verify`, a signed NuGet package,
@@ -1848,6 +2168,9 @@ pub(crate) async fn run_locked(
                     }
                 }
             }
+            // The copies under `.socket/go-patches` are as this run leaves
+            // them (a reconcile may have removed the last one).
+            run_warnings.extend(crate::commands::sync_bazelignore(&args.common, true).await);
 
             // Human per-package report BEFORE the embedded VEX runs, so
             // the VEX step's own notes follow the report instead of
@@ -1856,7 +2179,15 @@ pub(crate) async fn run_locked(
             if !args.common.json && !args.common.silent {
                 let cwd = std::fs::canonicalize(&args.common.cwd)
                     .unwrap_or_else(|_| args.common.cwd.clone());
-                let block = format_results_block(&results, args.common.dry_run, &cwd);
+                // A nested apply's caller (`scan`, `get`) has listed the
+                // packages itself: the block that names them again is left
+                // out, and the result is one short line.
+                let compact = args.nested.is_some();
+                let block = if compact {
+                    Vec::new()
+                } else {
+                    format_results_block(&results, &caveats, args.common.dry_run, &cwd)
+                };
                 let mut block = block.iter().peekable();
                 // A nested apply's caller already ended its stdout with a
                 // blank line (its listing or table), so the block's leading
@@ -1871,8 +2202,17 @@ pub(crate) async fn run_locked(
                 if args.common.verbose && !results.is_empty() {
                     print_verbose_verification(&results);
                 }
-                if show_summary {
-                    let tally = tally_results(&results);
+                if show_summary && compact {
+                    println!(
+                        "{}",
+                        format_compact_summary(
+                            &tally_results(&results, &caveats),
+                            targeted,
+                            unmatched.len()
+                        )
+                    );
+                } else if show_summary {
+                    let tally = tally_results(&results, &caveats);
                     println!();
                     if args.common.dry_run {
                         for line in format_dry_run_summary(&tally, unmatched.len()) {
@@ -1914,7 +2254,7 @@ pub(crate) async fn run_locked(
                     env.record(skip.clone());
                 }
                 for result in &results {
-                    env.record(result_to_event(result, args.common.dry_run));
+                    env.record(caveats.event_of(result, args.common.dry_run));
                     // Mismatch overwrites ride as Skipped warning events
                     // (same pattern as the vendor warnings): the package's
                     // Applied event stands, the warning is per-file.
@@ -1962,6 +2302,21 @@ pub(crate) async fn run_locked(
                             .with_reason("package_not_installed", detail),
                     );
                 }
+                // Gem copies left as they were on purpose: one Skipped event
+                // each, with the reason. Never an `applied` event with no
+                // files.
+                for left in &caveats.not_in_build {
+                    env.record(left.event());
+                }
+                // Copies skipped as not supported yet (a compiled conda
+                // build): one Skipped event per record and copy, with the
+                // reason, which names the copy.
+                let mut recorded = HashSet::new();
+                for copy in &caveats.unsupported {
+                    if recorded.insert((copy.purl.as_str(), copy.detail.as_str())) {
+                        env.record(copy.event());
+                    }
+                }
                 // Best-effort gem-env fallback-home copies left unpatched:
                 // one non-fatal Skipped event each, with the copy's path
                 // and reason. Never a Failed event — the bundle-store copy
@@ -2001,6 +2356,7 @@ pub(crate) async fn run_locked(
                                 .display()
                                 .to_string(),
                             statements: summary.statements,
+                            affected: summary.affected,
                             format: "openvex-0.2.0".to_string(),
                             // note_warning suppressed these on stderr under
                             // --json; the envelope copy is their only
@@ -2027,6 +2383,7 @@ pub(crate) async fn run_locked(
                                 "{}",
                                 crate::commands::vex::format_vex_written(
                                     summary.statements,
+                                    summary.affected,
                                     args.vex
                                         .vex
                                         .as_ref()
@@ -2055,12 +2412,35 @@ pub(crate) async fn run_locked(
             }
 
             // Track telemetry
+            let failures = if success {
+                Vec::new()
+            } else {
+                collect_apply_failures(&results, &caveats, &unmatched, &lockfile_only)
+            };
+            let reported = reported_patches(
+                &results,
+                &caveats,
+                &failures,
+                &unreported,
+                args.common.dry_run,
+                &patch_uuids,
+            );
             if success {
-                track_patch_applied(patched_count, args.common.dry_run, &telemetry()).await;
+                track_patch_applied(
+                    telemetry_command(&args),
+                    patched_count,
+                    args.common.dry_run,
+                    &reported,
+                    &telemetry(),
+                )
+                .await;
             } else {
                 track_patch_apply_failed(
+                    telemetry_command(&args),
+                    run_failure_code(&run_warnings),
                     "One or more patches failed to apply",
                     args.common.dry_run,
+                    &reported,
                     &telemetry(),
                 )
                 .await;
@@ -2078,6 +2458,7 @@ pub(crate) async fn run_locked(
             );
             let (applied, skipped) = collect_apply_outcomes(
                 &results,
+                &caveats,
                 &unmatched,
                 &lockfile_only,
                 user_patch_skips,
@@ -2093,11 +2474,6 @@ pub(crate) async fn run_locked(
                     ..ApplyRunReport::default()
                 };
             }
-            let failures = if success {
-                Vec::new()
-            } else {
-                collect_apply_failures(&results, &unmatched, &lockfile_only)
-            };
             let run_error = if let Some(Err(e)) = &vex_result {
                 Some((e.code.to_string(), e.message.clone()))
             } else if failures.is_empty() {
@@ -2139,6 +2515,78 @@ pub(crate) async fn run_locked(
     }
 }
 
+/// The command an apply run's telemetry reports: `apply`, or the `scan` /
+/// `get` whose agent mode ran it.
+fn telemetry_command(args: &ApplyArgs) -> &'static str {
+    args.nested.map_or("apply", |nested| nested.command)
+}
+
+/// The patches an apply run acted on, as its telemetry names them: the
+/// run's per-package events ([`GemCaveats::event_of`], what `--json`
+/// prints), the failures no result describes (`unreported`, once each; a
+/// record no copy matched is left out when another copy applied it, while
+/// a refusal of the whole base stands beside its applied copies), and the
+/// patches that failed
+/// the run by not being installed (`failures`), each under the patch its
+/// manifest record names.
+///
+/// `unreported` comes before `failures`: a copy no release variant matches
+/// leaves its variants unmatched too, and that copy is installed.
+///
+/// A plain fn, so the events it builds stay off the async frame of `run`.
+fn reported_patches(
+    results: &[ApplyResult],
+    caveats: &GemCaveats,
+    failures: &[ApplyFailure],
+    unreported: &[(String, ApplyFailureCause)],
+    dry_run: bool,
+    patch_uuids: &HashMap<String, String>,
+) -> Vec<socket_patch_core::telemetry::PatchOutcome> {
+    let applied: HashSet<&str> = results
+        .iter()
+        .filter(|r| r.success)
+        .map(|r| r.package_key.as_str())
+        .collect();
+    let mut named: HashSet<&str> = HashSet::new();
+    let unreported: Vec<PatchEvent> = unreported
+        .iter()
+        .filter(|(purl, cause)| {
+            !(*cause == ApplyFailureCause::NoMatchingVariant && applied.contains(purl.as_str()))
+                && named.insert(purl.as_str())
+        })
+        .map(|(purl, cause)| {
+            PatchEvent::new(PatchAction::Failed, purl.as_str()).with_cause(cause.as_str())
+        })
+        .collect();
+    let events: Vec<PatchEvent> = results
+        .iter()
+        .map(|result| caveats.event_of(result, dry_run))
+        .chain(unreported)
+        .chain(
+            failures
+                .iter()
+                .filter(|f| f.code == "package_not_installed" && !named.contains(f.purl.as_str()))
+                .map(|f| f.event(&f.purl)),
+        )
+        .collect();
+    crate::telemetry_outcomes::patch_outcomes(
+        &events,
+        socket_patch_core::telemetry::MODE_AGENT,
+        crate::telemetry_outcomes::uuid_lookup(patch_uuids),
+    )
+}
+
+/// The `error_code` of a failed apply run's telemetry: the stage that
+/// kept it from patching anything (`sources_download_failed`,
+/// `offline_missing_sources`), else `apply_failed`, with each failed
+/// patch's own cause beside it.
+fn run_failure_code(run_warnings: &[RunWarning]) -> &str {
+    run_warnings
+        .iter()
+        .find(|w| is_stage_failure_code(&w.code))
+        .map_or("apply_failed", |w| w.code.as_str())
+}
+
 /// The one apply-failure exit: `apply_failed` telemetry, then the error
 /// envelope (`--json`) or an `Error:` line that prints even under
 /// `--silent` ("errors only", never "nothing" — exit 1 with no message
@@ -2153,7 +2601,15 @@ async fn report_apply_failure(
     skipped: &[PatchEvent],
     telemetry: &TelemetryAuth,
 ) -> i32 {
-    track_patch_apply_failed(error, args.common.dry_run, telemetry).await;
+    track_patch_apply_failed(
+        telemetry_command(args),
+        &err.code,
+        error,
+        args.common.dry_run,
+        &[],
+        telemetry,
+    )
+    .await;
     if args.common.json {
         let mut env = Envelope::new(Command::Apply);
         env.dry_run = args.common.dry_run;
@@ -2204,6 +2660,7 @@ fn synthesize_vendor_owned_results(
             applied_via: HashMap::new(),
             error: None,
             sidecar: None,
+            cause: None,
         });
         matched.insert(purl);
     }
@@ -2253,6 +2710,14 @@ struct ApplyOutcome {
     /// (best-effort class): one non-fatal `Skipped` event each in the
     /// envelope, one gated stderr line each on the human path.
     fallback_skips: Vec<FallbackHomeSkip>,
+    /// Failures no result describes (no release variant matched the
+    /// installed copy, a Maven base refused as a whole), per manifest
+    /// purl: telemetry names them, as `results` name the rest.
+    unreported: Vec<(String, ApplyFailureCause)>,
+    /// The gem copies whose apply succeeded with a caveat
+    /// ([`gem_ext::GemCaveat`]): the ones with nothing of the patch in
+    /// their build, and the ones whose patch is incomplete.
+    caveats: GemCaveats,
     /// In-scope (`--ecosystems`-filtered) manifest patches: the human
     /// summary's denominator.
     targeted: usize,
@@ -2324,24 +2789,67 @@ struct ApplyTally {
     /// Owned by `socket-patch vendor` (its committed artifact is the
     /// patch; apply does no work for it).
     vendored: usize,
+    /// No copy had anything to patch: every one is a build of the package
+    /// that holds none of the code the patch changes
+    /// ([`gem_ext::GemCaveat::NotInBuild`]). Nothing is left to do.
+    not_applicable: usize,
+    /// Some copy's patch is incomplete: its files are written (or the
+    /// copy holds none of them), and the compiled code it runs is not the
+    /// patch's ([`gem_ext::GemCaveat::Incomplete`]). The package is not
+    /// patched, and is counted neither as applied nor as already patched.
+    not_in_effect: usize,
+    /// Every copy was skipped because patching it is not supported yet (a
+    /// compiled conda build). The package is not patched.
+    unsupported: usize,
 }
 
-fn tally_results(results: &[ApplyResult]) -> ApplyTally {
+fn tally_results(results: &[ApplyResult], caveats: &GemCaveats) -> ApplyTally {
     let mut by_purl: std::collections::BTreeMap<&str, Vec<&ApplyResult>> =
         std::collections::BTreeMap::new();
     let mut vendored: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut not_in_effect: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for r in results {
         if r.package_path == VENDOR_OWNED_MARKER {
             vendored.insert(r.package_key.as_str());
             continue;
         }
+        // A package with an incomplete patch on any copy is not in
+        // effect, once: its results, the incomplete one that wrote files
+        // and any other copy's, count under that heading alone.
+        if caveats.is_incomplete(&r.package_key) {
+            not_in_effect.insert(r.package_key.as_str());
+            continue;
+        }
         by_purl.entry(r.package_key.as_str()).or_default().push(r);
     }
+    // A copy with nothing of the patch in its build counts for its
+    // package only when no copy of the package says more.
+    let not_applicable: std::collections::BTreeSet<&str> = caveats
+        .not_in_build
+        .iter()
+        .map(|copy| copy.purl.as_str())
+        .filter(|purl| {
+            !by_purl.contains_key(purl) && !vendored.contains(purl) && !not_in_effect.contains(purl)
+        })
+        .collect();
+    // A skipped copy counts for its package only when no copy of the
+    // package says more.
+    let unsupported: std::collections::BTreeSet<&str> = caveats
+        .unsupported
+        .iter()
+        .map(|copy| copy.purl.as_str())
+        .filter(|purl| {
+            !by_purl.contains_key(purl) && !vendored.contains(purl) && !not_in_effect.contains(purl)
+        })
+        .collect();
     let mut tally = ApplyTally {
         vendored: vendored
             .iter()
             .filter(|k| !by_purl.contains_key(*k))
             .count(),
+        not_applicable: not_applicable.len(),
+        not_in_effect: not_in_effect.len(),
+        unsupported: unsupported.len(),
         ..ApplyTally::default()
     };
     for copies in by_purl.values() {
@@ -2382,11 +2890,50 @@ fn format_summary_line(tally: &ApplyTally, targeted: usize, not_found: usize) ->
     if tally.vendored > 0 {
         parts.push(format!("{} vendored", tally.vendored));
     }
+    if tally.not_applicable > 0 {
+        parts.push(format!("{} not applicable", tally.not_applicable));
+    }
+    if tally.not_in_effect > 0 {
+        parts.push(format!("{} not in effect", tally.not_in_effect));
+    }
+    if tally.unsupported > 0 {
+        parts.push(format!("{} not supported", tally.unsupported));
+    }
     if tally.failed > 0 {
         parts.push(format!("{} failed", tally.failed));
     }
     parts.push(format!("{not_found} not found on disk"));
     format!("Summary: {}", parts.join(", "))
+}
+
+/// [`format_summary_line`] for a nested apply, whose caller (`scan`, `get`)
+/// lists the patched packages itself: `Applied 6 patches.`, and the other
+/// buckets only when a patch landed in one
+/// (`Applied 4 of 6 patches: 1 already patched, 1 failed.`).
+fn format_compact_summary(tally: &ApplyTally, targeted: usize, not_found: usize) -> String {
+    let rest: Vec<String> = [
+        (tally.already, "already patched"),
+        (tally.vendored, "vendored"),
+        (tally.not_applicable, "not applicable"),
+        (tally.not_in_effect, "not in effect"),
+        (tally.unsupported, "not supported"),
+        (tally.failed, "failed"),
+        (not_found, "not found on disk"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect();
+    if rest.is_empty() {
+        format!("Applied {}.", plural(tally.applied, "patch", "patches"))
+    } else {
+        format!(
+            "Applied {} of {}: {}.",
+            tally.applied,
+            plural(targeted, "patch", "patches"),
+            rest.join(", ")
+        )
+    }
 }
 
 /// The dry-run summary block: what a wet run would do, per package.
@@ -2402,6 +2949,24 @@ fn format_dry_run_summary(tally: &ApplyTally, not_found: usize) -> Vec<String> {
         lines.push(format!(
             "  {} already patched",
             plural(tally.already, "package", "packages")
+        ));
+    }
+    if tally.not_applicable > 0 {
+        lines.push(format!(
+            "  {} not applicable",
+            plural(tally.not_applicable, "package", "packages")
+        ));
+    }
+    if tally.not_in_effect > 0 {
+        lines.push(format!(
+            "  {} would not take effect",
+            plural(tally.not_in_effect, "package", "packages")
+        ));
+    }
+    if tally.unsupported > 0 {
+        lines.push(format!(
+            "  {} not supported",
+            plural(tally.unsupported, "package", "packages")
         ));
     }
     if tally.failed > 0 {
@@ -2431,7 +2996,12 @@ fn format_patched_line(purl: &str, copy: Option<&str>, detail: &str) -> String {
 /// The wet run's `Patched packages:` block (empty when nothing would be
 /// listed — no header over an empty list). Dry runs report through
 /// [`format_dry_run_summary`] instead.
-fn format_results_block(results: &[ApplyResult], dry_run: bool, cwd: &Path) -> Vec<String> {
+fn format_results_block(
+    results: &[ApplyResult],
+    caveats: &GemCaveats,
+    dry_run: bool,
+    cwd: &Path,
+) -> Vec<String> {
     if dry_run {
         return Vec::new();
     }
@@ -2440,10 +3010,12 @@ fn format_results_block(results: &[ApplyResult], dry_run: bool, cwd: &Path) -> V
         *copies.entry(r.package_key.as_str()).or_default() += 1;
     }
     let mut lines: Vec<String> = Vec::new();
-    for result in results
-        .iter()
-        .filter(|r| r.success && r.package_path != VENDOR_OWNED_MARKER)
-    {
+    // A package whose patch is incomplete on some copy is no patched
+    // package: its `Error:` line says what was written and what is not in
+    // effect.
+    for result in results.iter().filter(|r| {
+        r.success && r.package_path != VENDOR_OWNED_MARKER && !caveats.is_incomplete(&r.package_key)
+    }) {
         let detail = if !result.files_patched.is_empty() {
             // Summarize the per-file strategy used by this package: if
             // everything came from the same source, show just that tag;
@@ -2523,6 +3095,150 @@ fn expected_hash_label(hash: &str) -> &str {
     }
 }
 
+/// One gem copy `apply` left as it was because its build holds none of
+/// the code the patch changes ([`gem_ext::GemCaveat::NotInBuild`]): the
+/// JRuby build of a gem that takes no file of the patch. It is a `Skipped`
+/// event of the patch, not an apply result.
+struct LeftCopy {
+    /// The manifest key of the patch.
+    purl: String,
+    /// The reason, in words.
+    detail: String,
+}
+
+impl LeftCopy {
+    fn event(&self) -> PatchEvent {
+        PatchEvent::new(PatchAction::Skipped, self.purl.clone())
+            .with_reason(gem_ext::NOT_IN_BUILD_CODE, self.detail.as_str())
+    }
+}
+
+/// One gem copy whose patch is incomplete
+/// ([`gem_ext::GemCaveat::Incomplete`]): the files of the patch are
+/// written there and stay written, and the compiled code the copy runs is
+/// not the patch's. Its [`ApplyResult`] is among the run's results, as the
+/// successful write it is (so its sidecar advisory and per-file warnings
+/// are reported like any write's); this entry is what makes the run fail
+/// and the copy read as not patched.
+struct IncompleteCopy {
+    /// The manifest key of the patch.
+    purl: String,
+    /// The result's `package_path`: which copy.
+    path: String,
+    /// What was written and what is not in effect, in words.
+    detail: String,
+}
+
+impl IncompleteCopy {
+    /// The copy's event: `failed`, with the files this run wrote.
+    fn event(&self, result: &ApplyResult) -> PatchEvent {
+        PatchEvent::new(PatchAction::Failed, self.purl.clone())
+            .with_error(gem_ext::NOT_REBUILT_REASON, self.detail.as_str())
+            .with_files(patched_files(result))
+    }
+
+    /// The run warning that says the same as this copy's `Error:` line.
+    fn warning_detail(&self) -> String {
+        format!("{}: {}", self.purl, self.detail)
+    }
+}
+
+/// `errorCode` of an installed copy of a release-variant package (a gem
+/// or PyPI release whose manifest records are qualified) whose files
+/// match no record of its release, keyed by the base purl: `apply` leaves
+/// the copy as it is and fails, and `apply --check` reports it as drift.
+const NO_MATCHING_VARIANT: &str = "no_matching_variant";
+
+/// One installed copy `apply` left as it was because its files match no
+/// record of its release in the manifest and it holds one of them with
+/// other content: an edited copy, or another build of the version. The
+/// copy IS installed, so its records are not reported as
+/// `package_not_installed`; its failed [`ApplyResult`] (keyed by the base
+/// purl, the error naming the copy) is among the run's results, and this
+/// entry gives that result its own code.
+///
+/// The result stands for every record of the base, so the human summary
+/// counts ONE failed patch for it however many records the base has.
+struct NoVariantCopy {
+    /// The base purl of the release.
+    purl: String,
+    /// The result's `package_path`: which copy.
+    path: String,
+}
+
+/// The gem copies of a run whose apply succeeded with a caveat
+/// ([`gem_ext::GemCaveat`]), and the copies no record matched.
+#[derive(Default)]
+struct GemCaveats {
+    /// Copies with nothing of the patch in their build: skipped, and
+    /// patched as far as they can be. They have no result.
+    not_in_build: Vec<LeftCopy>,
+    /// Copies whose patch is incomplete. They fail the run.
+    incomplete: Vec<IncompleteCopy>,
+    /// Copies skipped because patching them is not supported yet: a
+    /// compiled conda build of a Python package (the one entry here that
+    /// is not a gem's). They have no result and do not fail the run.
+    unsupported: Vec<UnsupportedCopy>,
+    /// Installed copies whose files match no record of their release
+    /// (gem or PyPI). Each has a failed result, keyed by the base purl.
+    no_variant: Vec<NoVariantCopy>,
+}
+
+impl GemCaveats {
+    /// The incomplete-patch entry of `result`'s copy, if it has one.
+    fn incomplete_of(&self, result: &ApplyResult) -> Option<&IncompleteCopy> {
+        self.incomplete
+            .iter()
+            .find(|copy| copy.purl == result.package_key && copy.path == result.package_path)
+    }
+
+    /// Whether some copy of the package `purl` has an incomplete patch.
+    /// That package is not in effect, whatever its other copies say: it is
+    /// never counted or listed as applied.
+    fn is_incomplete(&self, purl: &str) -> bool {
+        self.incomplete.iter().any(|copy| copy.purl == purl)
+    }
+
+    /// Whether `result` is the failure of a copy no record matched.
+    fn is_no_variant(&self, result: &ApplyResult) -> bool {
+        self.no_variant
+            .iter()
+            .any(|copy| copy.purl == result.package_key && copy.path == result.package_path)
+    }
+
+    /// [`result_to_event`], or the `failed` event of an incomplete patch
+    /// or of a copy no record matched.
+    fn event_of(&self, result: &ApplyResult, dry_run: bool) -> PatchEvent {
+        match self.incomplete_of(result) {
+            Some(copy) => copy.event(result),
+            None if self.is_no_variant(result) => {
+                PatchEvent::new(PatchAction::Failed, result.package_key.clone()).with_error(
+                    NO_MATCHING_VARIANT,
+                    result.error.clone().unwrap_or_default(),
+                )
+            }
+            None => result_to_event(result, dry_run),
+        }
+    }
+
+    /// Whether `warning` is the coded copy of an incomplete patch's
+    /// `Error:` line, which the human path already printed.
+    fn restated_by(&self, warning: &RunWarning) -> bool {
+        warning.code == gem_ext::NOT_REBUILT_REASON
+            && self
+                .incomplete
+                .iter()
+                .any(|copy| copy.warning_detail() == warning.detail)
+    }
+}
+
+/// `Error: Patch of <purl> is incomplete: <what>` (stderr, even under
+/// --silent): the files of the patch were written, and part of it is not
+/// in effect.
+fn format_patch_incomplete(purl: &str, what: &str) -> String {
+    format!("Error: Patch of {purl} is incomplete: {what}")
+}
+
 /// One gem-env fallback-home copy the fan-out skipped best-effort (a
 /// bundle-store copy applied; this shared-home copy mismatched or failed
 /// to write). Carries what the warning must name: the package, the copy's
@@ -2590,6 +3306,8 @@ async fn apply_patches_inner(
                 lockfile_only: HashSet::new(),
                 run_warnings: vec![stage_failure_warning(args.common.offline)],
                 fallback_skips: Vec::new(),
+                unreported: Vec::new(),
+                caveats: GemCaveats::default(),
                 targeted: target_manifest_purls.len(),
                 show_summary: false,
             })
@@ -2631,6 +3349,8 @@ async fn apply_patches_inner(
             lockfile_only: HashSet::new(),
             run_warnings: Vec::new(),
             fallback_skips: Vec::new(),
+            unreported: Vec::new(),
+            caveats: GemCaveats::default(),
             targeted: 0,
             show_summary: false,
         });
@@ -2704,6 +3424,8 @@ async fn apply_patches_inner(
         }
     }
     let mut fallback_skips: Vec<FallbackHomeSkip> = Vec::new();
+    let mut unreported: Vec<(String, ApplyFailureCause)> = Vec::new();
+    let mut caveats = GemCaveats::default();
     let mut go_pristine_mods: HashMap<String, PathBuf> = HashMap::new();
 
     // Multi-copy aware: npm nests genuine duplicates of one `name@version`
@@ -2786,6 +3508,8 @@ async fn apply_patches_inner(
             lockfile_only,
             run_warnings,
             fallback_skips,
+            unreported,
+            caveats: GemCaveats::default(),
             targeted: target_manifest_purls.len(),
             show_summary: true,
         });
@@ -2898,6 +3622,7 @@ async fn apply_patches_inner(
                 };
                 let out = Box::pin(apply_maven_base(&maven)).await;
                 has_errors |= out.failed;
+                unreported.extend(out.unreported);
                 matched_manifest_purls.extend(out.matched);
                 run_warnings.extend(out.warnings);
                 if out.applied {
@@ -2950,6 +3675,13 @@ async fn apply_patches_inner(
             let mut any_store_copy_applied = false;
 
             let mut any_copy_applied = false;
+            // A copy's patch was incomplete. The package was dealt with (it
+            // is not gone over again under another of its manifest keys,
+            // which would run its build a second time), and not applied.
+            let mut any_copy_incomplete = false;
+            // A copy was skipped as not supported yet (a compiled conda
+            // build). The package was dealt with, and not applied.
+            let mut any_copy_unsupported = false;
             for (pkg_path, is_store_copy) in store_copies
                 .into_iter()
                 .map(|p| (p, true))
@@ -2981,7 +3713,34 @@ async fn apply_patches_inner(
                     None
                 };
 
-                for variant_purl in &variants {
+                // A copy conda built is never a platform wheel, and takes
+                // no record at all when it holds compiled code (see
+                // `conda_copy`). The records such a copy never takes are
+                // tried last, and one of them is refused aloud only when
+                // it is the first record tried on the copy. After another
+                // record of the release, the copy has been dealt with: a
+                // pure-Python conda build patched by the pure wheel's
+                // record is done, whatever the platform wheel's record
+                // beside it says, and a copy that one record failed on has
+                // its failure. The engine still sees each record, so one
+                // whose files already hold the patch reads as already
+                // patched, as it does on any other copy.
+                //
+                // A compiled conda build is not supported yet: nothing is
+                // written to it, and the copy is skipped below with a
+                // warning instead of failing the run.
+                let conda = Box::pin(conda_copy_view(&base_purl, pkg_path, &variants)).await;
+                let mut ordered_variants: Vec<&String> = variants.iter().collect();
+                if !conda.never_takes.is_empty() {
+                    // By purl within each half, so the run reads the same
+                    // whatever order the manifest's map yields.
+                    ordered_variants.sort_by(|a, b| {
+                        (conda.never_takes.contains(*a), a.as_str())
+                            .cmp(&(conda.never_takes.contains(*b), b.as_str()))
+                    });
+                }
+
+                for variant_purl in ordered_variants {
                     if only_variant.is_some_and(|only| only != variant_purl) {
                         continue;
                     }
@@ -3029,7 +3788,9 @@ async fn apply_patches_inner(
                         // A native gem's copy does not hold every build
                         // input of its source gem (a build removes them; a
                         // precompiled gem never shipped them): those cannot
-                        // tell distributions apart.
+                        // tell distributions apart. Neither can a file the
+                        // JRuby build of a gem has no use for: such a copy
+                        // is matched by the files it takes of the record.
                         let telling =
                             gem_ext::discriminating_files(pkg_path, variant_purl, &patch.files)
                                 .await;
@@ -3046,13 +3807,18 @@ async fn apply_patches_inner(
                         }
                     }
 
+                    // A record this conda build never takes, tried after
+                    // another record of the release on the same copy.
+                    let conda_sibling = attempted && conda.never_takes.contains(variant_purl);
                     attempted = true;
                     // A gem patch to native-extension sources rebuilds the
                     // extension (#1996). One it cannot build is refused
                     // with nothing written; one whose build compiles
-                    // nothing of it is written with a warning (#2144).
+                    // nothing of it is written and is incomplete, which
+                    // fails the run (#2144). The JRuby build of a gem takes
+                    // the files that are part of it, and builds nothing.
                     let result = if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
-                        let applied = gem_ext::apply_gem_package_patch(
+                        let outcome = gem_ext::apply_gem_package_patch(
                             args.common.read_scope(),
                             variant_purl,
                             pkg_path,
@@ -3068,15 +3834,72 @@ async fn apply_patches_inner(
                             },
                         )
                         .await;
-                        // A best-effort fallback-home copy's refusal is
-                        // its per-copy skip below, not a run warning.
-                        if let Some((code, detail)) = applied
-                            .warning
-                            .filter(|_| applied.result.success || !best_effort)
-                        {
+                        // A best-effort fallback-home copy's refusal, or
+                        // its incomplete patch, is its per-copy skip below,
+                        // not a run warning.
+                        let skipped_quietly = best_effort
+                            && (!outcome.result.success
+                                || matches!(
+                                    outcome.caveat,
+                                    Some(gem_ext::GemCaveat::Incomplete(_))
+                                ));
+                        if let Some((code, detail)) = outcome.warning.filter(|_| !skipped_quietly) {
                             run_warnings.push(RunWarning { code, detail });
                         }
-                        applied.result
+                        match outcome.caveat {
+                            // A copy with nothing of the patch in its build
+                            // (the JRuby build of a gem that takes no file
+                            // of it) is the installed distribution,
+                            // handled: its own skip, with the reason, and
+                            // no result.
+                            Some(gem_ext::GemCaveat::NotInBuild(detail)) => {
+                                matched_manifest_purls.insert(variant_purl.clone());
+                                applied = true;
+                                caveats.not_in_build.push(LeftCopy {
+                                    purl: variant_purl.clone(),
+                                    detail,
+                                });
+                                continue;
+                            }
+                            // An incomplete patch on a BEST-EFFORT
+                            // fallback-home copy is that copy's non-fatal
+                            // skip, like a failure there: the bundle-store
+                            // copy applied, so the run stands.
+                            Some(gem_ext::GemCaveat::Incomplete(detail)) if best_effort => {
+                                matched_manifest_purls.insert(variant_purl.clone());
+                                fallback_skips.push(FallbackHomeSkip {
+                                    purl: base_purl.clone(),
+                                    path: pkg_path.clone(),
+                                    why: detail,
+                                });
+                                continue;
+                            }
+                            // An incomplete patch fails the run. Its files
+                            // are written and stay written, so the result
+                            // is recorded as the write it is, and the entry
+                            // here makes it read as not patched. The copy
+                            // never counts as one that applied: a
+                            // fallback-home copy after it is not best
+                            // effort, and the package is not in effect.
+                            Some(gem_ext::GemCaveat::Incomplete(detail)) => {
+                                has_errors = true;
+                                any_copy_incomplete = true;
+                                if args.prints_errors() {
+                                    eprintln!("{}", format_patch_incomplete(variant_purl, &detail));
+                                }
+                                caveats.incomplete.push(IncompleteCopy {
+                                    purl: variant_purl.clone(),
+                                    path: outcome.result.package_path.clone(),
+                                    detail,
+                                });
+                                warn_mismatch_overwrites(&outcome.result, &args.common);
+                                matched_manifest_purls.insert(variant_purl.clone());
+                                results.push(outcome.result);
+                                continue;
+                            }
+                            None => {}
+                        }
+                        outcome.result
                     } else {
                         apply_package_patch(
                             args.common.read_scope(),
@@ -3089,6 +3912,17 @@ async fn apply_patches_inner(
                         )
                         .await
                     };
+
+                    // The engine refused it, with nothing written: it is
+                    // not this copy's distribution, and the copy's outcome
+                    // is the earlier record's. It did match the copy's
+                    // file, so it is not reported as not installed either.
+                    // On a compiled conda build every record ends here, and
+                    // the copy's outcome is its skip below.
+                    if (conda_sibling || conda.unsupported.is_some()) && is_conda_refusal(&result) {
+                        matched_manifest_purls.insert(variant_purl.clone());
+                        continue;
+                    }
 
                     warn_mismatch_overwrites(&result, &args.common);
                     // A variant that reached apply is the installed distribution
@@ -3155,6 +3989,35 @@ async fn apply_patches_inner(
                     if is_store_copy {
                         any_store_copy_applied = true;
                     }
+                    // A compiled conda build is judged as a whole (as
+                    // `apply --check` settles it): one that already holds
+                    // a record's patch accounts for every record of its
+                    // release, so a sibling its files do not match is not
+                    // reported as not installed.
+                    if conda.unsupported.is_some() {
+                        for variant_purl in &variants {
+                            if manifest.patches.contains_key(variant_purl) {
+                                matched_manifest_purls.insert(variant_purl.clone());
+                            }
+                        }
+                    }
+                } else if let Some(reason) = &conda.unsupported {
+                    // A compiled conda build that does not already hold the
+                    // patch: not supported yet, so the copy is skipped. The
+                    // skip accounts for every record of the release, whether
+                    // or not the copy's files match it, and does not fail
+                    // the run. (A record that failed on it for another
+                    // reason was flagged above.)
+                    for variant_purl in &variants {
+                        if manifest.patches.contains_key(variant_purl) {
+                            matched_manifest_purls.insert(variant_purl.clone());
+                            caveats.unsupported.push(UnsupportedCopy {
+                                purl: variant_purl.clone(),
+                                detail: reason.clone(),
+                            });
+                        }
+                    }
+                    any_copy_unsupported = true;
                 } else if best_effort {
                     // Nothing applied on a best-effort fallback-home copy.
                     // Attempted-but-failed variants already recorded their
@@ -3178,21 +4041,61 @@ async fn apply_patches_inner(
                     // variant fails loudly instead of silently staying
                     // vulnerable behind a sibling copy's success.
                     has_errors = true;
-                    if !attempted && args.prints_errors() {
+                    if !attempted {
                         // No variant matched the installed distribution at all —
                         // the package on disk isn't any known release variant.
                         // (Attempted-but-failed variants already printed their own
                         // per-variant failure line above.) Errors print even
                         // under --silent.
-                        eprintln!(
-                            "{}",
-                            format_patch_failure(&base_purl, "no matching variant found")
-                        );
+                        let records: Vec<(&str, &HashMap<String, PatchFileInfo>)> = variants
+                            .iter()
+                            .filter_map(|v| manifest.patches.get(v).map(|p| (v.as_str(), &p.files)))
+                            .collect();
+                        let NoVariant {
+                            reason,
+                            other_content,
+                        } = no_variant_reason(&base_purl, pkg_path, &records).await;
+                        if args.prints_errors() {
+                            eprintln!("{}", format_patch_failure(&base_purl, &reason));
+                        }
+                        // A copy holding a file of the patch with other
+                        // content is installed: the failure is its own
+                        // result, and no record of the release is reported
+                        // as not installed (as `apply --check` judges it).
+                        if other_content {
+                            for (variant_purl, _) in &records {
+                                matched_manifest_purls.insert((*variant_purl).to_string());
+                            }
+                            // The result below is keyed by the base purl, which
+                            // names no one record: telemetry names each.
+                            unreported.extend(records.iter().map(|(variant_purl, _)| {
+                                (
+                                    (*variant_purl).to_string(),
+                                    ApplyFailureCause::NoMatchingVariant,
+                                )
+                            }));
+                            let path = pkg_path.display().to_string();
+                            caveats.no_variant.push(NoVariantCopy {
+                                purl: base_purl.clone(),
+                                path: path.clone(),
+                            });
+                            results.push(ApplyResult {
+                                package_key: base_purl.clone(),
+                                package_path: path,
+                                success: false,
+                                files_verified: Vec::new(),
+                                files_patched: Vec::new(),
+                                applied_via: HashMap::new(),
+                                error: Some(reason),
+                                sidecar: None,
+                                cause: Some(ApplyFailureCause::NoMatchingVariant),
+                            });
+                        }
                     }
                 }
             }
 
-            if any_copy_applied {
+            if any_copy_applied || any_copy_incomplete || any_copy_unsupported {
                 applied_base_purls.insert(base_purl.clone());
             }
         } else {
@@ -3335,6 +4238,8 @@ async fn apply_patches_inner(
         lockfile_only,
         run_warnings,
         fallback_skips,
+        unreported,
+        caveats,
         targeted: target_manifest_purls.len(),
         show_summary: true,
     })
@@ -3461,12 +4366,14 @@ struct MavenApplied {
     failed: bool,
     /// Some copy ended patched.
     applied: bool,
+    /// See [`ApplyOutcome::unreported`].
+    unreported: Vec<(String, ApplyFailureCause)>,
 }
 
 impl MavenApplied {
     /// A refusal of `purl` with nothing written: a Failed event carrying
     /// `code` and a run warning with the same code.
-    fn refuse(&mut self, purl: &str, path: &Path, code: &str, detail: String) {
+    fn refuse(&mut self, purl: &str, path: &Path, code: &'static str, detail: String) {
         self.results.push(ApplyResult {
             package_key: purl.to_string(),
             package_path: path.display().to_string(),
@@ -3476,6 +4383,7 @@ impl MavenApplied {
             applied_via: HashMap::new(),
             error: Some(format!("{code}: {detail}")),
             sidecar: None,
+            cause: Some(ApplyFailureCause::Coded(code)),
         });
         self.warn(code, detail);
         self.failed = true;
@@ -3591,6 +4499,12 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
             ),
         );
         out.failed = true;
+        out.unreported.extend(variants.iter().map(|v| {
+            (
+                (*v).clone(),
+                ApplyFailureCause::Coded("gradle_ro_cache_shadows"),
+            )
+        }));
     }
     if copies.consumed.is_empty() {
         if copies.read_only.is_empty() {
@@ -3702,10 +4616,19 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
             };
             match Box::pin(jvm_jar::apply_jar_swap(&swap, &dirs, m.service)).await {
                 Err(refusal) => out.refuse(variant, &dirs[0], refusal.code, refusal.message),
-                Ok(results) => {
-                    for mut result in results {
+                Ok(swapped) => {
+                    for copy in swapped {
+                        let jvm_jar::SwappedCopy {
+                            mut result,
+                            refusal,
+                        } = copy;
                         check_derived_copies(&mut out, &mut result, &jar_leaf, args, m.derived)
                             .await;
+                        // A copy's own coded refusal is a run warning too,
+                        // as a whole-swap one is.
+                        if let Some(refusal) = refusal {
+                            out.warn(refusal.code, refusal.message);
+                        }
                         out.record(args, result);
                     }
                 }
@@ -3840,6 +4763,11 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
     let gradle_only = copies.consumed.iter().all(|c| gradle_cache::expands(c));
     if !attempted && !out.failed && !gradle_only {
         out.failed = true;
+        out.unreported.extend(
+            variants
+                .iter()
+                .map(|v| ((*v).clone(), ApplyFailureCause::NoMatchingVariant)),
+        );
         if args.prints_errors() {
             eprintln!(
                 "{}",
@@ -3922,6 +4850,7 @@ async fn check_derived_copies(
             list(&stale)
         );
         result.success = false;
+        result.cause = Some(ApplyFailureCause::Coded("gradle_transform_copy_stale"));
         result.error = Some(format!("gradle_transform_copy_stale: {detail}"));
         out.warn("gradle_transform_copy_stale", detail);
     }
@@ -4037,6 +4966,181 @@ fn print_lockfile_only_note(
 /// `Error: Failed to patch <purl>: <why>` (stderr, even under --silent).
 fn format_patch_failure(purl: &str, why: &str) -> String {
     format!("Error: Failed to patch {purl}: {why}")
+}
+
+/// What the conda rule (`socket_patch_core::patch::conda_copy`) says
+/// about one installed copy. Both fields are empty for a copy that is not
+/// a conda build.
+#[derive(Default)]
+struct CondaCopyView {
+    /// The records the copy never takes: a platform wheel's always, and
+    /// every record when the build holds compiled code.
+    never_takes: HashSet<String>,
+    /// Why the copy is skipped whatever the record: it is a compiled
+    /// conda build, which is not supported yet.
+    unsupported: Option<String>,
+}
+
+/// [`CondaCopyView`] of the copy of `base_purl` at `pkg_path`, for the
+/// records `variants` of its release.
+async fn conda_copy_view(base_purl: &str, pkg_path: &Path, variants: &[String]) -> CondaCopyView {
+    use socket_patch_core::patch::conda_copy::{conda_build, static_refusal_for};
+    let Some(build) = conda_build(base_purl, pkg_path).await else {
+        return CondaCopyView::default();
+    };
+    CondaCopyView {
+        never_takes: variants
+            .iter()
+            .filter(|variant| static_refusal_for(&build, variant, pkg_path).is_some())
+            .cloned()
+            .collect(),
+        unsupported: build.unsupported(pkg_path),
+    }
+}
+
+/// One copy `apply` skipped because patching it is not supported yet: a
+/// compiled conda build of a Python package. It is a `Skipped` event of
+/// each record of its release, with the rule's code, and a warning. It is
+/// never a failure, and never an apply result.
+struct UnsupportedCopy {
+    /// The manifest key of the patch.
+    purl: String,
+    /// The reason, in words; it starts with the rule's code and names the
+    /// copy.
+    detail: String,
+}
+
+impl UnsupportedCopy {
+    fn event(&self) -> PatchEvent {
+        PatchEvent::new(PatchAction::Skipped, self.purl.clone()).with_reason(
+            socket_patch_core::patch::conda_copy::REFUSAL_CODE,
+            self.detail.as_str(),
+        )
+    }
+
+    /// The warning of the copy: `<base purl>: <reason>`, the same for
+    /// every record of the release.
+    fn warning(&self) -> String {
+        format!(
+            "{}: {}",
+            normalize_purl(strip_purl_qualifiers(&self.purl)),
+            self.detail
+        )
+    }
+}
+
+/// Whether the engine refused `result`'s record because conda built the
+/// copy (the error of `socket_patch_core::patch::conda_copy`'s rule).
+fn is_conda_refusal(result: &ApplyResult) -> bool {
+    !result.success
+        && result.error.as_deref().is_some_and(|error| {
+            error.starts_with(socket_patch_core::patch::conda_copy::REFUSAL_CODE)
+        })
+}
+
+/// Why no release variant in the manifest matched the installed copy of
+/// `purl` at `pkg_path`, whose `records` are the manifest's for that
+/// release, and whether the copy holds one of the patch's files with
+/// other content ([`NoVariant::other_content`]).
+///
+/// A copy with such a file is installed, and the text says so: it names
+/// the copy and the file that holds neither side of any record. A gem
+/// copy differs because it was edited after it was installed (which
+/// `bundle install` keeps) or because it is another build of the
+/// version; the text names the command that reinstalls the published gem.
+///
+/// A Python copy in a conda prefix (a conda or pixi environment) is often
+/// a conda build, which is not always the PyPI release byte for byte: a
+/// recipe may change the sources, and a compiled extension module is
+/// built for conda. Such a copy is installed, but a patch made from the
+/// PyPI release cannot be applied to it; the text names the copy, since a
+/// project may hold one per environment, and only offers the conda build
+/// as a cause, since pip and uv install PyPI wheels into a conda prefix
+/// too.
+async fn no_variant_reason(
+    purl: &str,
+    pkg_path: &Path,
+    records: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> NoVariant {
+    // The file each record is matched by, as the apply loop judged it,
+    // where the copy holds it with other content.
+    let mut differs: std::collections::BTreeSet<&str> = Default::default();
+    for (key, files) in records {
+        let telling = gem_ext::discriminating_files(pkg_path, key, files).await;
+        let Some((name, info)) = representative_file(&telling) else {
+            continue;
+        };
+        if verify_file_patch(pkg_path, name, info).await.status == VerifyStatus::HashMismatch {
+            // The record's own key outlives `telling`.
+            if let Some((name, _)) = files.get_key_value(name.as_str()) {
+                differs.insert(name.strip_prefix("package/").unwrap_or(name));
+            }
+        }
+    }
+    let other_content = !differs.is_empty();
+    let python_copy_in_conda = Ecosystem::from_purl(purl) == Some(Ecosystem::Pypi)
+        && socket_patch_core::crawlers::pixi_env::conda_prefix_of(pkg_path).is_some();
+    if python_copy_in_conda {
+        return NoVariant {
+            reason: format!(
+                "no matching variant found: the copy in {} is in a conda environment and its \
+                 files match none of the releases the patch was made for (a conda package can \
+                 differ from the PyPI release it repackages), so it was left as it is",
+                pkg_path.display()
+            ),
+            other_content,
+        };
+    }
+    if !other_content {
+        return NoVariant {
+            reason: "no matching variant found".to_string(),
+            other_content,
+        };
+    }
+    let mut reason = format!(
+        "no matching variant found: the copy in {} is installed, but {} there holds neither \
+         the original nor the patched content of a release the patch was made for, so it \
+         was left as it is",
+        pkg_path.display(),
+        differs.into_iter().collect::<Vec<_>>().join(", ")
+    );
+    if let Some(remedy) = gem_pristine_remedy(purl, "apply the patch again") {
+        reason.push_str(&format!(
+            ". The gem was edited after it was installed, or it is another build of this \
+             version (one a private gem server rebuilt, or one for another platform). \
+             {remedy}"
+        ));
+    }
+    NoVariant {
+        reason,
+        other_content,
+    }
+}
+
+/// What [`no_variant_reason`] found of a copy no record matched.
+struct NoVariant {
+    /// The text after `Failed to patch <purl>: `.
+    reason: String,
+    /// The copy holds a file of the patch whose content is neither side of
+    /// any record: the package is installed there, edited or as another
+    /// build. `false` when the copy holds none of the files the records
+    /// are matched by (a qualified record cannot be told to belong to
+    /// such a copy, so it stays `package_not_installed`).
+    other_content: bool,
+}
+
+/// For a gem `purl`: how an edited copy gets the published gem's files
+/// back, and what to do `then` (the `apply` that can now patch it).
+/// `bundle install` keeps an installed gem as it is, edits included.
+fn gem_pristine_remedy(purl: &str, then: &str) -> Option<String> {
+    let gem = strip_purl_qualifiers(purl)
+        .strip_prefix("pkg:gem/")?
+        .split('@')
+        .next()?;
+    Some(format!(
+        "If it was edited, `bundle pristine {gem}` (or `gem pristine {gem}`) restores the \
+         published gem; then {then}."
+    ))
 }
 
 /// The failing "no targeted patch matched an installed package" report:
@@ -4210,6 +5314,7 @@ mod tests {
             applied_via,
             error: None,
             sidecar: None,
+            cause: None,
         }
     }
 
@@ -4226,6 +5331,7 @@ mod tests {
         let missing = "pkg:npm/missing@1.0.0".to_string();
         let (applied, skipped) = collect_apply_outcomes(
             &[unchanged_copy, changed_copy, vendored, already_patched],
+            &GemCaveats::default(),
             std::slice::from_ref(&missing),
             &HashSet::from([missing.clone()]),
             Vec::new(),
@@ -4261,6 +5367,132 @@ mod tests {
         assert_eq!(v["action"], "failed");
         assert_eq!(v["errorCode"], "apply_failed");
         assert_eq!(v["error"], "hash mismatch");
+        // No cause was set and the verified file was ready.
+        assert_eq!(v["cause"], "unclassified");
+    }
+
+    /// Telemetry names the failures no package result describes (no
+    /// release variant matched, a Maven base refused as a whole) and the
+    /// patches that failed the run by not being installed, each under its
+    /// record's UUID and code.
+    #[test]
+    fn reported_patches_name_the_failures_with_no_result() {
+        let uuids = HashMap::from([
+            (
+                "pkg:pypi/w@1.0?artifact_id=a".to_string(),
+                "u-wheel".to_string(),
+            ),
+            ("pkg:maven/g/a@1.0".to_string(), "u-maven".to_string()),
+            ("pkg:npm/gone@1.0.0".to_string(), "u-gone".to_string()),
+        ]);
+        let failures = [ApplyFailure {
+            purl: "pkg:npm/gone@1.0.0".to_string(),
+            code: "package_not_installed".to_string(),
+            error: "No installed package matches this PURL".to_string(),
+            cause: None,
+        }];
+        let unreported = [
+            (
+                "pkg:pypi/w@1.0?artifact_id=a".to_string(),
+                ApplyFailureCause::NoMatchingVariant,
+            ),
+            (
+                "pkg:maven/g/a@1.0".to_string(),
+                ApplyFailureCause::Coded("gradle_ro_cache_shadows"),
+            ),
+        ];
+        let reported = reported_patches(
+            &[],
+            &GemCaveats::default(),
+            &failures,
+            &unreported,
+            false,
+            &uuids,
+        );
+        let named: Vec<(&str, &str, Option<&str>)> = reported
+            .iter()
+            .map(|p| (p.uuid.as_str(), p.outcome, p.code.as_deref()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("u-wheel", "failed", Some("no_matching_variant")),
+                ("u-maven", "failed", Some("gradle_ro_cache_shadows")),
+                ("u-gone", "failed", Some("package_not_installed")),
+            ]
+        );
+    }
+
+    /// A copy no variant matches leaves its variants unmatched too: they
+    /// are reported as not matching (the copy is installed), not as not
+    /// installed; once each however many copies missed; and never a
+    /// variant another copy applied.
+    #[test]
+    fn an_unmatched_variant_is_not_reported_as_not_installed() {
+        let wheel = "pkg:pypi/w@1.0?artifact_id=a".to_string();
+        let other = "pkg:pypi/w@1.0?artifact_id=b".to_string();
+        let uuids = HashMap::from([
+            (wheel.clone(), "u-a".to_string()),
+            (other.clone(), "u-b".to_string()),
+        ]);
+        let failures = [ApplyFailure {
+            purl: wheel.clone(),
+            code: "package_not_installed".to_string(),
+            error: "No installed package matches this PURL".to_string(),
+            cause: None,
+        }];
+        let unreported = [
+            (wheel.clone(), ApplyFailureCause::NoMatchingVariant),
+            (other.clone(), ApplyFailureCause::NoMatchingVariant),
+            (wheel.clone(), ApplyFailureCause::NoMatchingVariant),
+        ];
+        let mut applied_b = failed_result(&other, None);
+        applied_b.success = true;
+        let reported = reported_patches(
+            &[applied_b],
+            &GemCaveats::default(),
+            &failures,
+            &unreported,
+            false,
+            &uuids,
+        );
+        let failed: Vec<(&str, Option<&str>)> = reported
+            .iter()
+            .filter(|p| p.outcome == "failed")
+            .map(|p| (p.uuid.as_str(), p.code.as_deref()))
+            .collect();
+        assert_eq!(failed, [("u-a", Some("no_matching_variant"))]);
+
+        // A refusal of the whole base fails the run though its writable
+        // copies were patched: it is reported beside them.
+        let refused = [(
+            other.clone(),
+            ApplyFailureCause::Coded("gradle_ro_cache_shadows"),
+        )];
+        let mut applied_b = failed_result(&other, None);
+        applied_b.success = true;
+        let reported = reported_patches(
+            &[applied_b],
+            &GemCaveats::default(),
+            &[],
+            &refused,
+            false,
+            &uuids,
+        );
+        let failed: Vec<(&str, Option<&str>)> = reported
+            .iter()
+            .filter(|p| p.outcome == "failed")
+            .map(|p| (p.uuid.as_str(), p.code.as_deref()))
+            .collect();
+        assert_eq!(failed, [("u-b", Some("gradle_ro_cache_shadows"))]);
+    }
+
+    /// A run stopped before patching anything reports that stage.
+    #[test]
+    fn run_failure_code_is_the_stage_that_stopped_the_run() {
+        assert_eq!(run_failure_code(&[]), "apply_failed");
+        let stage = RunWarning::new(SOURCES_DOWNLOAD_FAILED, "x");
+        assert_eq!(run_failure_code(&[stage]), SOURCES_DOWNLOAD_FAILED);
     }
 
     #[test]
@@ -4325,6 +5557,7 @@ mod tests {
             applied_via,
             error: None,
             sidecar: None,
+            cause: None,
         };
 
         let event = result_to_event(&result, false);
@@ -4366,6 +5599,7 @@ mod tests {
             applied_via: HashMap::new(),
             error: None,
             sidecar: None,
+            cause: None,
         }
     }
 
@@ -4510,6 +5744,7 @@ mod tests {
             applied_via,
             error: None,
             sidecar: None,
+            cause: None,
         };
         let event = result_to_event(&result, false);
         let v: serde_json::Value =
@@ -4561,6 +5796,33 @@ mod tests {
             format_summary_line(&failed, 1, 0),
             "Summary: 0 of 1 targeted patch applied, 0 already patched, 1 failed, 0 not found on disk"
         );
+        // The compact form names only the buckets a patch landed in.
+        let all = ApplyTally {
+            applied: 6,
+            ..ApplyTally::default()
+        };
+        assert_eq!(format_compact_summary(&all, 6, 0), "Applied 6 patches.");
+        assert_eq!(format_compact_summary(&one, 1, 0), "Applied 1 patch.");
+        assert_eq!(
+            format_compact_summary(&mixed, 4, 1),
+            "Applied 1 of 4 patches: 2 already patched, 1 not found on disk."
+        );
+        assert_eq!(
+            format_compact_summary(&failed, 1, 0),
+            "Applied 0 of 1 patch: 1 failed."
+        );
+        // A patch written but not in effect never reads as applied, and
+        // one with nothing to patch in this build is named too.
+        let partial = ApplyTally {
+            applied: 1,
+            not_in_effect: 1,
+            not_applicable: 1,
+            ..ApplyTally::default()
+        };
+        assert_eq!(
+            format_compact_summary(&partial, 3, 0),
+            "Applied 1 of 3 patches: 1 not applicable, 1 not in effect."
+        );
     }
 
     #[test]
@@ -4575,7 +5837,7 @@ mod tests {
                 true,
             ),
         ];
-        let t = tally_results(&results);
+        let t = tally_results(&results, &GemCaveats::default());
         assert_eq!(t.applied, 1);
         assert_eq!(t.already, 0);
         assert_eq!(t.failed, 0);
@@ -4592,7 +5854,7 @@ mod tests {
         let mut vendored = sample_applied(VerifyStatus::Ready);
         vendored.package_key = "pkg:npm/vend@1.0.0".into();
         vendored.package_path = VENDOR_OWNED_MARKER.into();
-        let t = tally_results(&[already, failed, vendored]);
+        let t = tally_results(&[already, failed, vendored], &GemCaveats::default());
         assert_eq!(
             t,
             ApplyTally {
@@ -4601,6 +5863,9 @@ mod tests {
                 can_patch: 0,
                 failed: 1,
                 vendored: 1,
+                not_applicable: 0,
+                not_in_effect: 0,
+                unsupported: 0,
             }
         );
         assert_eq!(
@@ -4608,7 +5873,399 @@ mod tests {
             "Summary: 0 of 3 targeted patches applied, 1 already patched, 1 vendored, 1 failed, \
              0 not found on disk"
         );
-        assert_eq!(tally_results(&[]), ApplyTally::default());
+        assert_eq!(
+            tally_results(&[], &GemCaveats::default()),
+            ApplyTally::default()
+        );
+    }
+
+    const GEM_PURL: &str = "pkg:gem/nokogiri@1.18.10?platform=ruby";
+
+    /// A gem copy with nothing of the patch in its build (the JRuby build
+    /// of a gem that takes no file of it).
+    fn not_in_build() -> GemCaveats {
+        GemCaveats {
+            not_in_build: vec![LeftCopy {
+                purl: GEM_PURL.to_string(),
+                detail: "not part of it".to_string(),
+            }],
+            ..GemCaveats::default()
+        }
+    }
+
+    /// The result of a gem copy whose patch is incomplete, and the caveat
+    /// that says so: the result itself is a successful write.
+    fn incomplete(written: bool) -> (ApplyResult, GemCaveats) {
+        let mut result = copy_at(
+            "/p/vendor/bundle/ruby/3.4.0/gems/nokogiri-1.18.10",
+            if written {
+                VerifyStatus::Ready
+            } else {
+                VerifyStatus::AlreadyPatched
+            },
+            written,
+        );
+        result.package_key = GEM_PURL.to_string();
+        let caveats = GemCaveats {
+            incomplete: vec![IncompleteCopy {
+                purl: GEM_PURL.to_string(),
+                path: result.package_path.clone(),
+                detail: "the patch's files were written, but not built".to_string(),
+            }],
+            ..GemCaveats::default()
+        };
+        (result, caveats)
+    }
+
+    /// A copy with nothing of the patch in its build is a `skipped` event
+    /// with its reason: never an `applied` (or `verified`) event with no
+    /// files.
+    #[test]
+    fn a_copy_with_nothing_of_the_patch_is_a_skip_with_its_reason() {
+        let caveats = not_in_build();
+        let v = serde_json::to_value(caveats.not_in_build[0].event()).unwrap();
+        assert_eq!(v["action"], "skipped");
+        assert_eq!(v["errorCode"], "not_in_platform_build");
+        assert_eq!(v["reason"], "not part of it");
+        assert_eq!(v["purl"], GEM_PURL);
+        // For a nested caller it is a skip of the patch as well.
+        let (applied, skipped) =
+            collect_apply_outcomes(&[], &caveats, &[], &HashSet::new(), Vec::new(), false);
+        assert!(applied.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(
+            skipped[0].error_code.as_deref(),
+            Some("not_in_platform_build")
+        );
+        assert!(collect_apply_failures(&[], &caveats, &[], &HashSet::new()).is_empty());
+    }
+
+    /// An incomplete patch is a `failed` event under its own code, wet or
+    /// dry, that lists the files this run wrote: never a clean `applied`.
+    /// Any other result keeps the event it had.
+    #[test]
+    fn an_incomplete_patch_is_a_failed_event_that_lists_what_was_written() {
+        for dry_run in [false, true] {
+            let (result, caveats) = incomplete(true);
+            let v = serde_json::to_value(caveats.event_of(&result, dry_run)).unwrap();
+            assert_eq!(v["action"], "failed", "dry_run={dry_run}");
+            assert_eq!(v["errorCode"], "native_extension_not_rebuilt");
+            assert_eq!(v["error"], "the patch's files were written, but not built");
+            assert_eq!(v["purl"], GEM_PURL);
+            assert_eq!(v["files"][0]["path"], "package/index.js");
+            assert_eq!(v["files"].as_array().map(Vec::len), Some(1));
+            // The same result without the caveat is the write it is.
+            let plain = GemCaveats::default().event_of(&result, false);
+            assert_eq!(serde_json::to_value(plain).unwrap()["action"], "applied");
+            // Another copy of the package is not this copy.
+            let mut other = result.clone();
+            other.package_path = "/elsewhere/gems/nokogiri-1.18.10".to_string();
+            let event = serde_json::to_value(caveats.event_of(&other, false)).unwrap();
+            assert_eq!(event["action"], "applied");
+        }
+        // A second run finds the files written: still incomplete, and it
+        // wrote nothing itself.
+        let (result, caveats) = incomplete(false);
+        let v = serde_json::to_value(caveats.event_of(&result, false)).unwrap();
+        assert_eq!(v["action"], "failed");
+        assert_eq!(v["errorCode"], "native_extension_not_rebuilt");
+        assert!(v
+            .get("files")
+            .is_none_or(|f| f.as_array().is_some_and(Vec::is_empty)));
+    }
+
+    /// For a nested caller (`get`, `scan --mode agent`) an incomplete
+    /// patch is a failure of the patch with its code and words, and never
+    /// one of the packages the apply patched.
+    #[test]
+    fn an_incomplete_patch_is_a_failure_of_the_nested_apply() {
+        let (result, caveats) = incomplete(true);
+        let results = [result];
+        let failures = collect_apply_failures(&results, &caveats, &[], &HashSet::new());
+        assert_eq!(
+            failures,
+            vec![ApplyFailure {
+                purl: GEM_PURL.to_string(),
+                code: "native_extension_not_rebuilt".to_string(),
+                error: "the patch's files were written, but not built".to_string(),
+                cause: None,
+            }]
+        );
+        let (applied, skipped) =
+            collect_apply_outcomes(&results, &caveats, &[], &HashSet::new(), Vec::new(), false);
+        assert!(applied.is_empty(), "{applied:?}");
+        assert!(skipped.is_empty());
+        // Without the caveat the same result is a patched package.
+        let (applied, _) = collect_apply_outcomes(
+            &results,
+            &GemCaveats::default(),
+            &[],
+            &HashSet::new(),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(applied, [GEM_PURL]);
+    }
+
+    /// The human path prints an incomplete patch once, as its `Error:`
+    /// line: the coded warning that says the same is for the envelope, and
+    /// the package is not listed among the patched ones.
+    #[test]
+    fn an_incomplete_patch_is_printed_once_and_not_listed_as_patched() {
+        let (result, caveats) = incomplete(true);
+        let detail = &caveats.incomplete[0].detail;
+        assert_eq!(
+            format_patch_incomplete(GEM_PURL, detail),
+            format!("Error: Patch of {GEM_PURL} is incomplete: {detail}")
+        );
+        let restated = RunWarning::new(
+            "native_extension_not_rebuilt",
+            format!("{GEM_PURL}: {detail}"),
+        );
+        assert!(caveats.restated_by(&restated));
+        for other in [
+            RunWarning::new("native_extension_not_rebuilt", "another package: x"),
+            RunWarning::new("native_extension_rebuilt", format!("{GEM_PURL}: {detail}")),
+        ] {
+            assert!(!caveats.restated_by(&other), "{}", other.detail);
+        }
+        assert!(!GemCaveats::default().restated_by(&restated));
+        assert!(format_results_block(
+            std::slice::from_ref(&result),
+            &caveats,
+            false,
+            Path::new("/p")
+        )
+        .is_empty());
+        assert!(
+            !format_results_block(&[result], &GemCaveats::default(), false, Path::new("/p"))
+                .is_empty()
+        );
+    }
+
+    /// The summary accounts for both under their own headings: "not
+    /// applicable" when the code is not in the build (nothing left to do),
+    /// "not in effect" when the patch is incomplete. An incomplete patch
+    /// is never counted as applied or already patched, whatever its result
+    /// wrote.
+    #[test]
+    fn tally_tells_nothing_to_do_from_not_in_effect() {
+        let t = tally_results(&[], &not_in_build());
+        assert_eq!(
+            t,
+            ApplyTally {
+                not_applicable: 1,
+                ..ApplyTally::default()
+            }
+        );
+        assert_eq!(
+            format_summary_line(&t, 1, 0),
+            "Summary: 0 of 1 targeted patch applied, 0 already patched, 1 not applicable, \
+             0 not found on disk"
+        );
+        assert_eq!(
+            format_dry_run_summary(&t, 0),
+            vec![
+                "Patch verification complete:",
+                "  0 packages can be patched",
+                "  1 package not applicable",
+            ]
+        );
+
+        for written in [true, false] {
+            let (result, caveats) = incomplete(written);
+            let t = tally_results(std::slice::from_ref(&result), &caveats);
+            assert_eq!(
+                t,
+                ApplyTally {
+                    not_in_effect: 1,
+                    ..ApplyTally::default()
+                },
+                "written={written}"
+            );
+            assert_eq!(
+                format_summary_line(&t, 1, 0),
+                "Summary: 0 of 1 targeted patch applied, 0 already patched, 1 not in effect, \
+                 0 not found on disk"
+            );
+            assert_eq!(
+                format_dry_run_summary(&t, 0),
+                vec![
+                    "Patch verification complete:",
+                    "  0 packages can be patched",
+                    "  1 package would not take effect",
+                ]
+            );
+            // Without the caveat the same result counts as what it wrote.
+            let plain = tally_results(&[result], &GemCaveats::default());
+            assert_eq!(
+                (plain.applied, plain.already),
+                (usize::from(written), usize::from(!written))
+            );
+        }
+
+        // A copy with nothing of the patch beside an incomplete one: the
+        // package is not done. Beside a patched one: it is applied.
+        let (result, mut caveats) = incomplete(true);
+        caveats.not_in_build = not_in_build().not_in_build;
+        let t = tally_results(std::slice::from_ref(&result), &caveats);
+        assert_eq!((t.not_applicable, t.not_in_effect), (0, 1));
+        let t = tally_results(&[result], &not_in_build());
+        assert_eq!((t.applied, t.not_applicable, t.not_in_effect), (1, 0, 0));
+    }
+
+    /// A package with an incomplete patch on one copy is not in effect,
+    /// once, whatever its other copies say: a copy that applied cleanly
+    /// does not make it applied in the summary, list it under the patched
+    /// packages, or hand it to a nested caller as applied. Each copy keeps
+    /// its own event.
+    #[test]
+    fn a_package_with_an_incomplete_copy_is_never_applied() {
+        let (incomplete_copy, caveats) = incomplete(true);
+        let mut fine = copy_at(
+            "/p/vendor/bundle/ruby/3.4.0/gems/nokogiri-1.18.10-arm64-darwin",
+            VerifyStatus::Ready,
+            true,
+        );
+        fine.package_key = GEM_PURL.to_string();
+        for results in [
+            vec![fine.clone(), incomplete_copy.clone()],
+            vec![incomplete_copy.clone(), fine.clone()],
+        ] {
+            let t = tally_results(&results, &caveats);
+            assert_eq!(
+                t,
+                ApplyTally {
+                    not_in_effect: 1,
+                    ..ApplyTally::default()
+                }
+            );
+            assert_eq!(
+                format_summary_line(&t, 1, 0),
+                "Summary: 0 of 1 targeted patch applied, 0 already patched, 1 not in effect, \
+                 0 not found on disk"
+            );
+            assert!(format_results_block(&results, &caveats, false, Path::new("/p")).is_empty());
+            let (applied, skipped) =
+                collect_apply_outcomes(&results, &caveats, &[], &HashSet::new(), Vec::new(), false);
+            assert!(applied.is_empty(), "{applied:?}");
+            assert!(skipped.is_empty());
+            let failures = collect_apply_failures(&results, &caveats, &[], &HashSet::new());
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].code, "native_extension_not_rebuilt");
+        }
+        // The copies' own events stay what each copy is.
+        let event = |result: &ApplyResult| {
+            serde_json::to_value(caveats.event_of(result, false)).unwrap()["action"].clone()
+        };
+        assert_eq!(event(&fine), "applied");
+        assert_eq!(event(&incomplete_copy), "failed");
+        // Another package is not touched by it.
+        let other = copy_at("/p/node_modules/nuxt", VerifyStatus::Ready, true);
+        let t = tally_results(&[other.clone(), incomplete_copy], &caveats);
+        assert_eq!((t.applied, t.not_in_effect), (1, 1));
+        assert!(!format_results_block(&[other], &caveats, false, Path::new("/p")).is_empty());
+    }
+
+    /// A copy skipped as not supported yet (a compiled conda build) counts
+    /// for its package once, under its own heading, and only when no other
+    /// copy of the package has a result. It is a `skipped` event with the
+    /// rule's code, and one warning per copy however many records the
+    /// release has.
+    #[test]
+    fn a_copy_skipped_as_not_supported_has_its_own_bucket_event_and_warning() {
+        let code = socket_patch_core::patch::conda_copy::REFUSAL_CODE;
+        let detail = format!("{code}: conda built the copy in /env with compiled code");
+        let pure = "pkg:pypi/pillow@12.3.0?artifact_id=py3-none-any-whl";
+        let platform = "pkg:pypi/pillow@12.3.0?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl";
+        let skipped = |purl: &str| UnsupportedCopy {
+            purl: purl.to_string(),
+            detail: detail.clone(),
+        };
+        let caveats = GemCaveats {
+            unsupported: vec![skipped(pure), skipped(platform)],
+            ..GemCaveats::default()
+        };
+
+        let t = tally_results(&[], &caveats);
+        assert_eq!(
+            t,
+            ApplyTally {
+                unsupported: 2,
+                ..ApplyTally::default()
+            }
+        );
+        assert_eq!(
+            format_summary_line(&t, 2, 0),
+            "Summary: 0 of 2 targeted patches applied, 0 already patched, 2 not supported, \
+             0 not found on disk"
+        );
+        assert_eq!(
+            format_compact_summary(&t, 2, 0),
+            "Applied 0 of 2 patches: 2 not supported."
+        );
+
+        // Another copy of the package (a venv's) that took the patch says
+        // more than the skip.
+        let applied = ApplyResult {
+            package_key: platform.to_string(),
+            package_path: "/venv/site-packages".to_string(),
+            success: true,
+            files_verified: Vec::new(),
+            files_patched: vec!["PIL/TarIO.py".to_string()],
+            applied_via: HashMap::new(),
+            error: None,
+            sidecar: None,
+            cause: None,
+        };
+        let t = tally_results(std::slice::from_ref(&applied), &caveats);
+        assert_eq!((t.applied, t.unsupported), (1, 1));
+
+        // The outcomes a nested caller (`scan`, `get`) reads keep each
+        // skipped copy's event, beside the applied copy of the same
+        // record and once per copy.
+        let mut two_envs = GemCaveats {
+            unsupported: vec![skipped(platform), skipped(platform)],
+            ..GemCaveats::default()
+        };
+        two_envs.unsupported[1].detail = format!("{code}: conda built the copy in /other-env");
+        let (applied_keys, skips) = collect_apply_outcomes(
+            std::slice::from_ref(&applied),
+            &two_envs,
+            &[],
+            &HashSet::new(),
+            Vec::new(),
+            false,
+        );
+        assert_eq!(applied_keys, [platform]);
+        assert_eq!(skips.len(), 2, "{skips:?}");
+        assert!(skips
+            .iter()
+            .all(|skip| skip.error_code.as_deref() == Some(code)
+                && skip.purl.as_deref() == Some(platform)));
+
+        let event = serde_json::to_value(caveats.unsupported[0].event()).unwrap();
+        assert_eq!(event["action"], "skipped");
+        assert_eq!(event["errorCode"], code);
+        assert_eq!(
+            caveats.unsupported[0].warning(),
+            caveats.unsupported[1].warning()
+        );
+        assert!(caveats.unsupported[0]
+            .warning()
+            .starts_with(&format!("pkg:pypi/pillow@12.3.0: {code}: ")));
+
+        // `apply --check` names it apart from a package that is not
+        // installed.
+        assert_eq!(
+            format_check_in_sync(1, 1, 2, 0),
+            "Patches are in sync (1 patch checked; 1 patch not installed, skipped; \
+             2 patches not supported, skipped)."
+        );
+        assert_eq!(
+            format_check_in_sync(0, 0, 1, 0),
+            "Patches are in sync (0 patches checked; 1 patch not supported, skipped)."
+        );
     }
 
     #[test]
@@ -4619,6 +6276,9 @@ mod tests {
             failed: 1,
             applied: 0,
             vendored: 0,
+            not_applicable: 1,
+            not_in_effect: 2,
+            unsupported: 1,
         };
         assert_eq!(
             format_dry_run_summary(&t, 3),
@@ -4626,6 +6286,9 @@ mod tests {
                 "Patch verification complete:",
                 "  1 package can be patched",
                 "  2 packages already patched",
+                "  1 package not applicable",
+                "  2 packages would not take effect",
+                "  1 package not supported",
                 "  1 package cannot be patched",
                 "  3 packages not found on disk",
             ]
@@ -4645,11 +6308,18 @@ mod tests {
         let mut failed = sample_applied(VerifyStatus::Ready);
         failed.success = false;
         failed.files_patched.clear();
-        assert!(format_results_block(&[failed], false, Path::new("/p")).is_empty());
-        assert!(format_results_block(&[], false, Path::new("/p")).is_empty());
+        assert!(
+            format_results_block(&[failed], &GemCaveats::default(), false, Path::new("/p"))
+                .is_empty()
+        );
+        assert!(
+            format_results_block(&[], &GemCaveats::default(), false, Path::new("/p")).is_empty()
+        );
         // Dry runs report through the verification block instead.
         let ok = sample_applied(VerifyStatus::Ready);
-        assert!(format_results_block(&[ok], true, Path::new("/p")).is_empty());
+        assert!(
+            format_results_block(&[ok], &GemCaveats::default(), true, Path::new("/p")).is_empty()
+        );
     }
 
     #[test]
@@ -4663,7 +6333,12 @@ mod tests {
             r
         };
         assert_eq!(
-            format_results_block(&[ok, already], false, Path::new("/tmp")),
+            format_results_block(
+                &[ok, already],
+                &GemCaveats::default(),
+                false,
+                Path::new("/tmp")
+            ),
             vec![
                 "",
                 "Patched packages:",
@@ -4684,7 +6359,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            format_results_block(&results, false, Path::new("/p")),
+            format_results_block(&results, &GemCaveats::default(), false, Path::new("/p")),
             vec![
                 "",
                 "Patched packages:",
@@ -4726,33 +6401,33 @@ mod tests {
 
     #[test]
     fn check_in_sync_line() {
-        assert_eq!(format_check_in_sync(0, 0, 0), "No patches to check.");
+        assert_eq!(format_check_in_sync(0, 0, 0, 0), "No patches to check.");
         assert_eq!(
-            format_check_in_sync(1, 0, 0),
+            format_check_in_sync(1, 0, 0, 0),
             "Patches are in sync (1 patch checked)."
         );
         assert_eq!(
-            format_check_in_sync(3, 0, 0),
+            format_check_in_sync(3, 0, 0, 0),
             "Patches are in sync (3 patches checked)."
         );
         // A check that skipped uninstalled packages says so, never a bare
         // vacuous "in sync".
         assert_eq!(
-            format_check_in_sync(0, 2, 0),
+            format_check_in_sync(0, 2, 0, 0),
             "Patches are in sync (0 patches checked; 2 patches not installed, skipped)."
         );
         // Records of an unsupported ecosystem were not checked: "in sync"
         // is claimed only for the ones that were.
         assert_eq!(
-            format_check_in_sync(0, 0, 3),
+            format_check_in_sync(0, 0, 0, 3),
             "No patches checked: 3 patches not checked (unsupported ecosystem)."
         );
         assert_eq!(
-            format_check_in_sync(1, 0, 1),
+            format_check_in_sync(1, 0, 0, 1),
             "1 checked patch is in sync; 1 patch not checked (unsupported ecosystem)."
         );
         assert_eq!(
-            format_check_in_sync(2, 1, 2),
+            format_check_in_sync(2, 1, 0, 2),
             "2 checked patches are in sync; 1 patch not installed, skipped; 2 patches not \
              checked (unsupported ecosystem)."
         );
@@ -4913,6 +6588,7 @@ mod tests {
             applied_via: HashMap::new(),
             error: error.map(str::to_string),
             sidecar: None,
+            cause: None,
         }
     }
 
@@ -4924,7 +6600,8 @@ mod tests {
             failed_result("pkg:npm/b@1.0.0", None),
             sample_applied(VerifyStatus::Ready),
         ];
-        let failures = collect_apply_failures(&results, &[], &HashSet::new());
+        let failures =
+            collect_apply_failures(&results, &GemCaveats::default(), &[], &HashSet::new());
         assert_eq!(
             failures,
             vec![
@@ -4932,11 +6609,13 @@ mod tests {
                     purl: "pkg:npm/a@1.0.0".to_string(),
                     code: "apply_failed".to_string(),
                     error: "Permission denied (os error 13)".to_string(),
+                    cause: Some("unclassified"),
                 },
                 ApplyFailure {
                     purl: "pkg:npm/b@1.0.0".to_string(),
                     code: "apply_failed".to_string(),
                     error: "unknown error".to_string(),
+                    cause: Some("unclassified"),
                 },
             ]
         );
@@ -4949,19 +6628,22 @@ mod tests {
             "pkg:npm/opt@1.0.0".to_string(),
         ];
         let lockfile_only = HashSet::from(["pkg:npm/opt@1.0.0".to_string()]);
-        let failures = collect_apply_failures(&[], &unmatched, &lockfile_only);
+        let failures =
+            collect_apply_failures(&[], &GemCaveats::default(), &unmatched, &lockfile_only);
         assert_eq!(
             failures,
             vec![ApplyFailure {
                 purl: "pkg:npm/gone@1.0.0".to_string(),
                 code: "package_not_installed".to_string(),
                 error: "No installed package matches this PURL".to_string(),
+                cause: None,
             }],
             "a lockfile-resolved purl never fails the run (#403)"
         );
         // Beside a real failure, an uninstalled patch is only a warning.
         let results = vec![failed_result("pkg:npm/a@1.0.0", Some("boom"))];
-        let failures = collect_apply_failures(&results, &unmatched, &lockfile_only);
+        let failures =
+            collect_apply_failures(&results, &GemCaveats::default(), &unmatched, &lockfile_only);
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert_eq!(failures[0].purl, "pkg:npm/a@1.0.0");
     }

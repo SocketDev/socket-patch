@@ -41,6 +41,10 @@ reach (their own `vendor/bundle` or `.venv`, for example), it lists them in the 
 warning with the command to run for one of them
 (`socket-patch scan --mode agent --cwd <dir>`). Run it once per directory.
 
+A scan of several project directories crawls them all at once and asks the patch
+service about each package once for the whole run, then reports the directories one
+by one, in order.
+
 What that scan patched can be seen and undone from the same directory. `list` shows
 the patches of the current directory (headed `== . ==`, as in the scan) and of each
 patched project directory below it, and `rollback` with no target rolls all of them
@@ -79,16 +83,69 @@ publication date. Reruns upgrade existing patches only when a better-ranked patc
 is available. See the [ranking contract](../crates/socket-patch-cli/CLI_CONTRACT.md#which-patch-gets-selected)
 for tie-breaking and upgrade rules.
 
-One patch is applied per package version. When a package has several patches for
-different advisories, `scan` applies the top-ranked one and names the rest:
+One patch is applied per package version. When a package version has several
+advisories, Socket publishes a merged patch that fixes them together: one for its
+critical advisories, which is free, and one for all of them, which needs a paid plan
+(see [free and paid patches](configuration.md#free-and-paid-patches)). A merged patch
+is published after the single patches it combines. Until it is ready, `scan` applies
+the top-ranked single patch. Each patched package gets one row (its severity, what
+the patch fixes, and how many advisories stay unpatched), and the run closes with its
+totals:
 
 ```text
 Switched 1 package to hosted patches; rewrote 1 file.
-  pkg:pypi/urllib3@1.26.18: fixes CVE-2025-66418; still unpatched: CVE-2025-66471, CVE-2026-21441
-Only one patch is applied per package version. Upgrade the package to fix the advisories still unpatched.
+  CRITICAL  crypto-js@3.1.2  CVE-2026-71851  1 unpatched
+
+Patched 1 package, fixing 1 vulnerability (1 critical).
+Saved about 2 hours of engineering time (1 package upgrade at ~2 hours).
+1 vulnerability left to patch (50%): 1 awaits a merged patch.
+1 merged patch is not ready yet: Socket is still processing it.
+Run `socket-patch scan` again later to apply it.
 ```
 
-`scan --json` lists the same ids as `packages[].fixedIds` and `packages[].unfixedIds`.
+The `left to patch` line says why each advisory is left:
+
+| Reason | What it means | What to do |
+| --- | --- | --- |
+| `await a merged patch` | Another patch you can download fixes it, and Socket is still processing the merged patch that fixes it together with the one applied | Run `socket-patch scan` again later; a rerun moves the package to the merged patch |
+| `need a paid Socket plan` | Only the paid tier fixes it: a paid patch, or the paid tier's merged patch when the fix is a free patch for an advisory that is not critical | Use a token for an organization on a paid Socket plan |
+| `need a package upgrade` | A patch you can download fixes it, but the patch selected for the package leaves it out, for example under a [selection filter](selection-filter.md) | Upgrade the package |
+| `in packages this run did not patch` | The run did not patch the package: a skip, a failure, a rollout limit or a policy | Read the run's output for that package |
+
+`get` reports a merged patch that is not ready the same way, under the patch it
+selected, and names the package and the advisories that stay unpatched until then.
+
+`--verbose` names the unpatched advisories under the row, grouped by reason
+(`waiting on a merged patch: <ids>`, `needs a paid Socket plan: <ids>`), and
+`scan --json` lists the same ids as `packages[].fixedIds`, `packages[].unfixedIds`
+and `packages[].mergePendingIds` (the unfixed ids waiting on a merged patch). With
+several project directories the totals count every one (`Patched 22 packages in 3
+projects, ...`): a package patched in three projects counts three times. "Left to
+patch" counts only advisories Socket has a patch for; it says nothing about
+vulnerabilities with no patch.
+
+The `Saved about N hours` line is an estimate of the upgrade work the patches stood
+in for: two hours for each patched package in each project directory. The two hours
+are an assumption (finding a fixed release, moving to it, fixing what else changed,
+review), not a measurement of your project.
+
+On a terminal, `scan` also shows what Socket measured about each patch (the exploits
+of the fixed advisories blocked, the package's own tests passing) in its row and in a
+`Verified:` closing line. `socket-patch show <patch>` prints the full measurements and
+the patch's diff.
+
+A package your project already patches itself (pnpm `patchedDependencies`, a Yarn
+`patch:` entry, patch-package, a Cargo `[patch]`, a Go `replace`, Composer patches) is
+left alone, and the scan says so in one note that names the files and the first few
+packages:
+
+```text
+Note: skipped 3 packages covered by this project's own patches (pnpm-workspace.yaml): next@16.4.5, next-auth@4.24.15, ts-node@10.9.2.
+  --allow-patch-conflicts patches them too.
+```
+
+`--verbose` lists every package of a longer note. `--allow-patch-conflicts` applies
+Socket's patch on top of yours; review and test the result.
 
 ## CI and automation
 
@@ -206,7 +263,34 @@ socket-patch vex --json --output socket.vex.json
 
 The document marks vulnerabilities covered by verified Socket patches as
 `not_affected`. It does not assess other vulnerabilities. A VEX-aware scanner must
-be configured to consume the resulting file.
+be configured to consume the resulting file:
+
+```sh
+trivy fs --vex socket.vex.json --show-suppressed .
+grype dir:. --vex socket.vex.json --show-suppressed
+```
+
+Each statement names the project as its product, with the patched packages as its
+subcomponents, and names each patched package again as a product of its own, which
+is how Trivy and Grype look a finding up. A gem built for a platform is also named
+as Trivy reports it (`name@version`) and as Grype and Syft report it
+(`name@version-platform`). A form that would also stand for an unpatched copy, or a
+copy the document leaves out, is left out, so the scanner keeps reporting that copy.
+Scanners match a package wherever they find it, so use the document only on the
+project it was made for.
+
+For Grype, `--grype-config` lists the document in the project's Grype config, so a
+plain `grype dir:.` reads it:
+
+```sh
+socket-patch vex --output socket.vex.json --grype-config
+```
+
+It creates `.grype.yaml` or adds `socket.vex.json` to its `vex-documents` list,
+leaving the rest of the file as it was. Run Grype from that directory. Grype fails a
+scan whose listed document is missing, so generate the document in CI before Grype
+runs, or commit it and regenerate it whenever the patches change; a run that ends
+with no document takes the entry out again.
 
 | Patch mode | Evidence used by VEX |
 | --- | --- |
@@ -224,10 +308,39 @@ ledger when offline attestation is required. A reference no longer used by the
 project is excluded even with `--no-verify`; that flag bypasses file-hash checks,
 not reference validation. A patch record alone does not prove it is consumed.
 
+A patch that cannot be attested is left out of the document, and the run says which
+and why on stderr, one line per reason:
+
+```text
+Warning: omitting 82 packages from VEX: the patched files still hold the original content (not_applied): @sigstore/core@1.1.0, @sigstore/core@2.0.0, @simple-git/argv-parser@1.1.1 and 79 more (--verbose lists them all)
+Error: No applied patches with vulnerability metadata to attest.
+The patched packages are not installed yet: the installed copies still hold their original files. Reinstall from the lockfile (hosted or vendored patches) or run `socket-patch apply` (agent-mode patches), then run `socket-patch vex` again.
+```
+
+For a hosted gem the last line names `socket-patch scan` instead of a reinstall.
+Bundler keeps a gem it has already installed, so a checkout that had its gems before
+it pulled the hosted `Gemfile.lock` still runs the upstream copies, and
+`bundle install`, `bundle install --redownload` and `bundle pristine` don't change
+that. The scan replaces the installed copies; see
+[Ruby gems: gems already installed](ecosystems.md#ruby-gems-gems-already-installed).
+In a project that also holds agent-mode or vendored patches, where a scan with no
+`--mode` is not a hosted one, the line names the files to remove before
+`bundle install` instead.
+
+`--verbose` prints a line per patch, and `--json` reports each one as its own
+`skipped` event. Warnings of one kind are folded the same way: the first in full,
+then a line naming the packages the rest are about.
+
 `--no-verify` (or `SOCKET_VEX_NO_VERIFY` in the environment) attests without checking
 any file, so it also attests an agent-mode patch whose files are unpatched or missing.
 It never does so silently: the run warns how many statements it emitted that way, and
 each one ends its impact statement with `; not verified on disk`.
+
+In a Bazel workspace (experimental) the document describes what Bazel builds from the
+project's lock, and says `affected` of a package whose patch is only in the installed copy (see
+[Bazel workspaces: VEX](ecosystems.md#bazel-workspaces-vex)). `--no-bazel` (`--vex-no-bazel`
+on `scan`, `apply` and `vendor`, or `SOCKET_VEX_NO_BAZEL` in the environment) makes it describe
+what the package manager installed; use it when the installed tree is what you ship.
 
 The product identifier is inferred from the Git origin or project metadata. Use
 `--product <identifier>` when inference is unavailable or unsuitable. A project
@@ -263,22 +376,73 @@ scala-cli resolve into (restart a running sbt server, Bloop or Metals after
 [ecosystem caveats](ecosystems.md) before using agent mode in shared environments.
 The removed `setup` command is covered in the [migration guide](migrating-to-v5.md).
 
+What socket-patch does in a Bazel workspace is experimental
+([Bazel workspaces: what is supported](ecosystems.md#bazel-workspaces-what-is-supported)).
+Agent mode is not supported for a package that Bazel builds: Bazel takes its packages from
+what its rulesets read, and runs no `socket-patch apply`. Use hosted mode there, or vendored
+mode where [Bazel workspaces: what is supported](ecosystems.md#bazel-workspaces-what-is-supported)
+lists it.
+
 ## Inspect, undo, and repair
 
 | Command | Effect |
 | --- | --- |
-| `list` | Show agent records, vendor records, and hosted pins; an empty project succeeds |
+| `list` | Show agent records, vendor records, and hosted pins; an empty project succeeds. On a terminal: a full-screen table of the patches, with what was measured about each, to open one from (see below) |
+| `show <UUID\|PURL\|NAME\|CVE\|GHSA>` | Look inside one patch without applying it: the advisories it fixes, what Socket measured about it (exploits blocked, tests passing, size, run-time cost), the files it changes and their diffs |
 | `rollback [NAME\|PURL\|UUID\|PATH]...` | Restore selected patches, or all patches when no target is given, and remove their local state |
 | `remove <NAME\|PURL\|UUID>` | Restore and remove matching patches; a name or versionless PURL selects every recorded version |
+| `report <UUID\|PURL\|NAME>...` | Tell Socket that a patch broke the build, the tests or the application |
 | `vendor --revert` | Undo vendoring from its recorded edits and remove the vendored artifacts |
-| `repair` | Restore missing or corrupt agent patch data and vendored artifacts using existing records, and clean unused data |
+| `repair` | Restore missing or corrupt agent patch data and vendored artifacts using existing records, and clean unused data, including the pnpm registry entries of hosted patches that no lockfile uses any more |
 | `scan --mode agent --prune` | Patch discovered packages and remove records for dependencies that left the project |
+| `scan` (hosted mode) | Also removes, on every run, the pnpm registry entries of hosted patches that are no longer needed |
+
+`show` reads the patch from the patch service and changes nothing. In a terminal it
+opens the patch full-screen: the fixes, what Socket measured (exploits blocked, tests
+passing before and after, size, run-time cost) and then the diff of every file. Scroll
+with the arrow keys or `j`/`k`, page with PgUp/PgDn, step between files with `n` and
+`p`, shift long lines with the left and right arrows, and leave with `q`. `--stat`
+stops after the summary, `--file <path>` picks files, and `--no-pager` (or a pipe)
+prints everything at once.
+
+In a terminal, `list` shows the project's patches as a full-screen table: severity
+(colored), package, the advisories fixed, and, filled in from the patch service as it
+answers, exploits blocked, tests passing, lines changed, run-time cost and the date
+the patch was published. Move with the arrow keys or `j`/`k`, page with PgUp/PgDn,
+press Enter to open a patch (the same page `show` opens) and `q` or Esc to leave. The
+table follows the terminal's size, and leaving it prints the rows so the listing
+stays on screen. `list --verbose`, `list --yes` and a piped `list` print every
+patch's full entry instead and ask the patch service nothing; so does `--offline`,
+which browses what the project records.
+
+If a patch breaks your project, tell Socket so the patch can be fixed or withdrawn:
+
+```sh
+socket-patch report lodash --reason tests --message "jest: TypeError in merge()"
+```
+
+`--reason` is `build`, `tests`, `runtime` or `other` (the default), and `--message`
+adds one in your own words. A package name or PURL names the patch this project holds
+for it; a patch UUID names any patch, so you can report one after rolling it back (a
+`rollback` of named patches prints the command). The report carries the patch's id,
+its ecosystem and patch mode, the reason, your message, and the CLI's version and
+platform: no package names, paths or file contents. It is sent because you ran it,
+so the telemetry opt-outs do not apply to it; `--offline` sends nothing, and
+`--dry-run` shows the whole report as it would be sent. One report names up to 50
+patches. `report` changes nothing in the project.
 
 Use `--dry-run` to preview. `rollback --preserve-state` and
 `remove --preserve-state` restore dependencies while keeping local patch records
 and artifacts for later reuse. Hosted pins have no local state to preserve.
 `remove --skip-rollback` removes tracking without restoring installed files and
 cannot be combined with `--preserve-state`.
+
+Hosted mode keeps its state in the lockfiles, so there is no `.socket/` data for
+`--prune` to sweep in that mode (`scan --mode hosted --prune` says so). What a
+hosted patch adds beside the lock, its `socket-<id>` named registry and its
+override in a pnpm project, is cleaned up automatically once no lockfile uses it: by every
+hosted `scan`, by `repair` (offline, from the files alone), and by `scan --prune`
+in the other modes. See [pnpm hosted mode](ecosystems.md) for the details.
 
 Hosted reversal resolves original registry entries; it does not replay saved file
 snapshots. It needs upstream access and can refuse an unsupported or drifted entry.

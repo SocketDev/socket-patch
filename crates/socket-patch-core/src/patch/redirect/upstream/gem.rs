@@ -42,7 +42,9 @@
 //! In every state a `CHECKSUMS` entry is re-pinned to the upstream sha256
 //! from the rubygems.org compact index (`info/<name>`, what bundler itself
 //! records; other upstream remotes are refused: their index may need
-//! credentials and is not the default registry) — each platform build's
+//! credentials and is not the default registry, unless `SOCKET_RUBYGEMS_URL`
+//! names that very server, which then stands in for rubygems.org, #2230)
+//! — each platform build's
 //! entry to that build's own sha256, the index's `<version>-<platform>`
 //! line — and the `DEPENDENCIES`
 //! source pin (`name (…)!`) loses its `!` — unless the declaration sits
@@ -1058,8 +1060,10 @@ fn lock_checksum(lock: &str, name: &str, token: &str) -> Option<String> {
 /// fails every install against the restored upstream checksum (#1260).
 /// The upstream sha is the restored lock's `CHECKSUMS` entry, else the
 /// rubygems.org compact index (already fetched when the restore re-pinned
-/// `CHECKSUMS`). Read-only, like scan's guard: the file is named, never
-/// deleted.
+/// `CHECKSUMS`) for a gem the lock resolves from rubygems.org
+/// ([`rubygems_locked`]); the archive of a gem from another gem server
+/// with no `CHECKSUMS` entry is named as one that could not be checked.
+/// Read-only, like scan's guard: the file is named, never deleted.
 async fn stale_cache_warning(
     root: &std::path::Path,
     purl: &str,
@@ -1076,6 +1080,14 @@ async fn stale_cache_warning(
     let got = crate::vendor::file_sha256_hex(&archive).await;
     let upstream = match lock.and_then(|l| lock_checksum(l, name, token)) {
         Some(sha) => Ok(sha),
+        // The registry is asked only about a gem that is its own: one the
+        // lock resolves from another gem server is not named to it, and
+        // its answer for a gem of that name would be another gem's (#2230).
+        None if lock.is_some_and(|l| !rubygems_locked(l, name, token)) => Err(
+            "the lock pins no CHECKSUMS sha256 for it and resolves it from a gem server \
+             other than the gem registry"
+                .to_string(),
+        ),
         None => client.rubygems_sha256(name, token).await,
     };
     let fix = "delete it, then run `bundle cache` to cache the upstream gem in its place \
@@ -1106,10 +1118,13 @@ async fn stale_cache_warning(
 
 /// [`STALE_CACHE`] for a gem a vendored unwind (`remove`, `rollback`,
 /// `vendor --revert`, `scan --prune`, `vendor`'s reconcile) put back on its
-/// upstream `GEM` entry at `root` (#1594). The archive a `bundle cache`
-/// took while a hosted pin was live survives a hosted → vendored takeover
-/// (the path source shadows it), so once the vendored copy is unwired
-/// bundler installs from it again. Judged like the hosted restore's check,
+/// upstream `GEM` entry at `root` (#1594): one warning per archive. The
+/// archive a `bundle cache` took while a hosted pin was live survives a
+/// hosted → vendored takeover (the path source shadows it), so once the
+/// vendored copy is unwired bundler installs from it again. Judged like
+/// the hosted restore's check, build by build: the ruby-platform gem's
+/// archive, and that of each platform build the lock names (a gem vendored
+/// from prebuilt platform gems is back on its platform entries, #2174),
 /// against the lock's `CHECKSUMS` entry, else the rubygems.org compact
 /// index (unless `offline`). A gem locked from another remote with no
 /// `CHECKSUMS` sha can't be judged, and is most likely a private gem cached
@@ -1118,24 +1133,50 @@ pub(super) async fn unwound_stale_cache(
     root: &std::path::Path,
     purl: &str,
     offline: bool,
-) -> Option<(&'static str, String)> {
-    let (_, name, version) = crate::utils::purl::purl_parts(purl)?;
+) -> Vec<(&'static str, String)> {
+    let Some((_, name, version)) = crate::utils::purl::purl_parts(purl) else {
+        return Vec::new();
+    };
     let mut lock = None;
     for file in BUNDLER_LOCKS {
         // Guarded: a FIFO or device squatting the lock path must not block.
         if let Ok(text) = crate::utils::fs::read_regular_to_string(&root.join(file)).await {
-            lock = Some(text);
+            lock = Some(to_lf(&text).into_owned());
             break;
         }
     }
+    let mut tokens = vec![version.clone()];
     if let Some(text) = &lock {
-        if lock_checksum(text, &name, &version).is_none() && !rubygems_locked(text, &name, &version)
-        {
-            return None;
+        let named = crate::formats::gem::parse(text)
+            .locked_builds(&name, &version)
+            .ids(&name, &version);
+        tokens.extend(
+            named
+                .iter()
+                .filter(|id| id.platform.is_some())
+                .map(GemId::token),
+        );
+    }
+    // A gem none of whose builds the lock pins a sha256 for or resolves
+    // from rubygems.org is not judged. One that is has its ruby-platform
+    // archive judged too, whether or not the lock names that build: the
+    // hosted restore does the same, and bundler takes the archive as soon
+    // as the `ruby` platform is added back.
+    if let Some(text) = &lock {
+        let judged = |token: &String| {
+            lock_checksum(text, &name, token).is_some() || rubygems_locked(text, &name, token)
+        };
+        if !tokens.iter().any(judged) {
+            return Vec::new();
         }
     }
     let client = UpstreamClient::new(offline);
-    stale_cache_warning(root, purl, &name, &version, lock.as_deref(), &client).await
+    let mut warnings = Vec::new();
+    for token in tokens {
+        warnings
+            .extend(stale_cache_warning(root, purl, &name, &token, lock.as_deref(), &client).await);
+    }
+    warnings
 }
 
 /// What is known of the upstream archive of a gem that is back on its
@@ -1379,10 +1420,26 @@ async fn restore_one(
                 LockEdit::Done(next) => next,
                 LockEdit::NeedsSha { remote, tokens } => {
                     let remote = remote.ok_or("its upstream GEM remote is ambiguous")?;
-                    if !same_remote(&remote, RUBYGEMS_REMOTE) {
+                    // rubygems.org, or the server `SOCKET_RUBYGEMS_URL`
+                    // names in its place (a private mirror, #2230): the
+                    // sha256 below is read from that one.
+                    if !super::is_rubygems_remote(&remote) {
+                        let server = crate::utils::redact::strip_url_userinfo(&remote);
+                        let server = server.trim_end_matches('/');
+                        // The setting is refused for a server reached over
+                        // plain http ([`super::rubygems_secure_base`]): it
+                        // is no way out for that one.
+                        let setting = match crate::utils::http::insecure_transport(server) {
+                            Some(_) => String::new(),
+                            None => format!(
+                                " unless a re-run with `SOCKET_RUBYGEMS_URL={server}` names \
+                                 that server as the gem registry (with its credentials in the \
+                                 URL if it needs them)"
+                            ),
+                        };
                         return Err(format!(
-                            "its upstream GEM remote {remote} is not rubygems.org, so its CHECKSUMS \
-                             sha256 cannot be re-derived"
+                            "its upstream GEM remote {server} is not rubygems.org, so its CHECKSUMS \
+                             sha256 cannot be re-derived{setting}"
                         ));
                     }
                     // One `info/<name>` document lists every build.
@@ -1972,6 +2029,7 @@ mod tests {
             token: "tok".into(),
             patch_uuid: UUID.into(),
             artifact_url: "https://patch.test/rails-7.0.0.gem".into(),
+            npm_registry_url: None,
             registry_override: Some(RegistryOverride {
                 kind: "rubygems-compact-index".into(),
                 index_url: IDX.into(),
@@ -2263,6 +2321,7 @@ mod tests {
                 token: "tok".into(),
                 patch_uuid: UUID.into(),
                 artifact_url: "https://patch.test/rails-7.0.0.gem".into(),
+                npm_registry_url: None,
                 registry_override: Some(crate::patch::redirect::RegistryOverride {
                     kind: "rubygems-compact-index".into(),
                     index_url: IDX.into(),
@@ -2332,6 +2391,7 @@ mod tests {
                 token: "tok".into(),
                 patch_uuid: UUID.into(),
                 artifact_url: "https://patch.test/rails-7.0.0.gem".into(),
+                npm_registry_url: None,
                 registry_override: Some(crate::patch::redirect::RegistryOverride {
                     kind: "rubygems-compact-index".into(),
                     index_url: IDX.into(),
@@ -2792,6 +2852,7 @@ mod tests {
                 token: "tok".into(),
                 patch_uuid: UUID.into(),
                 artifact_url: "https://patch.test/rails-7.0.0.gem".into(),
+                npm_registry_url: None,
                 registry_override: Some(crate::patch::redirect::RegistryOverride {
                     kind: "rubygems-compact-index".into(),
                     index_url: IDX.into(),
@@ -3051,6 +3112,7 @@ mod tests {
         );
         let (code, detail) = unwound_stale_cache(tmp.path(), "pkg:gem/rails@7.0.0", true)
             .await
+            .pop()
             .expect("the patched archive is named");
         assert_eq!(code, STALE_CACHE);
         let path = tmp
@@ -3063,6 +3125,63 @@ mod tests {
         assert!(detail.contains("non-upstream"), "{detail}");
     }
 
+    /// #2174: a gem vendored from prebuilt platform gems is back on its
+    /// platform entries, and `bundle cache` keeps each build under
+    /// `<name>-<version>-<platform>.gem`. The patched archive of a locked
+    /// platform build is named; an upstream one, and the archive of a
+    /// platform build the lock does not name, are not. A ruby-platform
+    /// archive is judged beside them, as the hosted restore judges it.
+    #[tokio::test]
+    async fn vendored_unwind_names_a_patched_platform_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let upstream_sha = sha_hex(b"upstream gem");
+        std::fs::write(
+            tmp.path().join("Gemfile.lock"),
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    \
+                 nokogiri (1.18.10-arm64-darwin)\n    nokogiri (1.18.10-x86_64-linux-gnu)\n\n\
+                 PLATFORMS\n  arm64-darwin\n  x86_64-linux-gnu\n\n\
+                 DEPENDENCIES\n  nokogiri (= 1.18.10)\n\n\
+                 CHECKSUMS\n  nokogiri (1.18.10-arm64-darwin) sha256={upstream_sha}\n  \
+                 nokogiri (1.18.10-x86_64-linux-gnu) sha256={upstream_sha}\n\n\
+                 BUNDLED WITH\n   2.6.9\n"
+            ),
+        )
+        .unwrap();
+        let cache = tmp.path().join("vendor").join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let patched = cache.join("nokogiri-1.18.10-x86_64-linux-gnu.gem");
+        std::fs::write(&patched, b"patched gem").unwrap();
+        std::fs::write(
+            cache.join("nokogiri-1.18.10-arm64-darwin.gem"),
+            b"upstream gem",
+        )
+        .unwrap();
+        std::fs::write(cache.join("nokogiri-1.18.10-java.gem"), b"patched gem").unwrap();
+        let hits = unwound_stale_cache(tmp.path(), "pkg:gem/nokogiri@1.18.10", true).await;
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].0, STALE_CACHE);
+        assert!(
+            hits[0].1.contains(&patched.display().to_string()),
+            "{hits:?}"
+        );
+        assert!(hits[0].1.contains("non-upstream"), "{hits:?}");
+
+        // The lock pins no sha256 for the ruby-platform gem, and the run is
+        // offline: its archive is named as unchecked, beside the platform's.
+        let ruby = cache.join("nokogiri-1.18.10.gem");
+        std::fs::write(&ruby, b"patched gem").unwrap();
+        let hits = unwound_stale_cache(tmp.path(), "pkg:gem/nokogiri@1.18.10", true).await;
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(
+            hits.iter().any(|(_, detail)| {
+                detail.contains(&format!("{},", ruby.display()))
+                    && detail.contains("could not be checked")
+            }),
+            "{hits:?}"
+        );
+    }
+
     /// #1594: an upstream archive, or none at all, is healthy.
     #[tokio::test]
     async fn vendored_unwind_keeps_quiet_about_an_upstream_or_missing_archive() {
@@ -3073,10 +3192,10 @@ mod tests {
             Some(b"upstream gem"),
         );
         let hit = unwound_stale_cache(tmp.path(), "pkg:gem/rails@7.0.0", true).await;
-        assert_eq!(hit, None);
+        assert_eq!(hit, Vec::new());
         let tmp = unwound_project("https://rubygems.org/", Some(&upstream_sha), None);
         let hit = unwound_stale_cache(tmp.path(), "pkg:gem/rails@7.0.0", true).await;
-        assert_eq!(hit, None);
+        assert_eq!(hit, Vec::new());
     }
 
     /// #1594 on a lock without `CHECKSUMS`: offline, the upstream sha can't
@@ -3086,6 +3205,7 @@ mod tests {
         let tmp = unwound_project("https://rubygems.org/", None, Some(b"patched gem"));
         let (code, detail) = unwound_stale_cache(tmp.path(), "pkg:gem/rails@7.0.0", true)
             .await
+            .pop()
             .expect("the unchecked archive is named");
         assert_eq!(code, STALE_CACHE);
         assert!(detail.contains("could not be checked"), "{detail}");
@@ -3110,7 +3230,7 @@ mod tests {
         )
         .await
         .expect("a FIFO lock must not block the check");
-        assert!(hit.is_some_and(|(_, d)| d.contains("could not be checked")));
+        assert!(hit.len() == 1 && hit[0].1.contains("could not be checked"));
     }
 
     /// #1594: a gem locked from a private remote with no `CHECKSUMS` sha
@@ -3120,7 +3240,7 @@ mod tests {
     async fn vendored_unwind_skips_an_unchecked_private_gem() {
         let tmp = unwound_project("https://gems.example.com/", None, Some(b"private gem"));
         let hit = unwound_stale_cache(tmp.path(), "pkg:gem/rails@7.0.0", true).await;
-        assert_eq!(hit, None);
+        assert_eq!(hit, Vec::new());
         // A CHECKSUMS sha still judges it, whatever the remote.
         let upstream_sha = sha_hex(b"upstream gem");
         let tmp = unwound_project(
@@ -3129,7 +3249,7 @@ mod tests {
             Some(b"patched gem"),
         );
         let hit = unwound_stale_cache(tmp.path(), "pkg:gem/rails@7.0.0", true).await;
-        assert!(hit.is_some_and(|(_, d)| d.contains("non-upstream")));
+        assert!(hit.len() == 1 && hit[0].1.contains("non-upstream"));
     }
 
     /// A gem restored in both a `Gemfile` and a `gems.rb` pair shares one

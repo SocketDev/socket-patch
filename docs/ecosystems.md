@@ -12,17 +12,22 @@ For what the three modes *are* and how to choose between them, see
 The backticked slug in each row is the value `-e`/`--ecosystems` accepts (e.g.
 `--ecosystems npm,pypi,golang`).
 
+For a project that Bazel builds, see
+[Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported): the table
+below is about what a package manager installs and builds.
+
 | Ecosystem | agent (`--mode agent`) | vendored (`--mode vendored`) | hosted (`--mode hosted`) |
 |-----------|------------------------|------------------------------|--------------------------|
 | npm (`npm`) — pnpm / yarn / berry / bun / vlt | ✅ any install layout, vlt's `node_modules/.vlt` store included (every store copy, copy-on-write) | ✅ seven lockfile flavors: package-lock, yarn classic, yarn berry (node-modules linker; PnP refused), pnpm v9, pnpm legacy v5.4/v6.0 (`pnpm 7/8` — frozen installs are path-bound because those majors absolutize `file:` override specifiers; moved checkouts run one `pnpm install --offline --no-frozen-lockfile`, surfaced as `vendor_pnpm_legacy_absolute_specifier`), bun text `bun.lock` lockfileVersion 0/1/2/3 and native binary `bun.lockb` revisions 1/2/3 (binary locks stay binary; text workspace vendoring requires lockfileVersion 2 — see [Bun compatibility](testing/bun-compatibility.md)), vlt `vlt-lock.json` lockfileVersion 0/1 (patched package directories for direct dependencies of the root or a workspace member; transitive targets refused — see [vlt notes](#npm-vlt-notes)). Rush monorepos on pnpm 9 and newer are wired through `pnpm-config.json` and each directly-depending project's `package.json` — see [Rush notes](#npm-rush-monorepos) | ✅ package-lock / npm-shrinkwrap, pnpm-lock.yaml and legacy shrinkwrap.yaml (pnpm majors 1–12; block and flow resolutions), yarn classic, yarn berry, bun, vlt (`vlt-lock.json` without `lockfileVersion`, 0 or 1) — pnpm, berry, bun and vlt carry constraints, see [npm hosted-mode notes](#npm-hosted-mode-notes) and [vlt notes](#npm-vlt-notes) |
-| PyPI (`pypi`) — uv / poetry / pdm / pipenv / pip | ✅ in place | ✅ uv project/script locks, PEP 751 `pylock.toml` / `pylock.<name>.toml`, poetry, pdm, pipenv (Pipenv 2018 or later — every `Pipfile.lock` category is rewired, lock-only checkouts included; Pipenv 2023+ does not hash-check local wheels — `vendor_integrity_unverified`; Pipenv 2023.7.9+ exports the vendored wheel without a hash, so `pipenv requirements --hash` output fails pip's hash-checking mode — `pypi_pipenv_hash_export_unsupported`; a venv still holding the upstream release is reported as `pypi_pipenv_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)), and requirements.txt. Native uv vendoring requires uv ≥ 0.2.35 (the `[[package]]` lock grammar); hosted mode covers native `uv.lock` from uv 0.1.45 (the first release whose `uv lock` writes one) and requirements from uv 0.0.5; see [uv compatibility](testing/uv-compatibility.md). | ✅ requirements.txt including hash continuations, uv project/script locks, and PEP 751 locks. Version/source ambiguity is refused; see [uv compatibility](testing/uv-compatibility.md). Poetry 1.x and 2.x locks are supported; Poetry 0.x ignores URL sources and is refused. See [Poetry compatibility](testing/poetry-compatibility.md). Pipenv `Pipfile.lock` (pipfile-spec 6 — Pipenv 7 and later; `path` references for 7–11, `file` from 2018; lock-only checkouts and Pipenv's out-of-tree venv are discovered; a warm venv that Pipenv will not reinstall over warns `redirect_pypi_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)). `pdm.lock` is supported for the lock formats PDM 0.12–1.4 and 2.8.1+ write (`lock_version` 2 / 4.3–4.5.1); the identity-losing 3.1 / 4.0–4.2 formats (PDM 1.8–2.7) are refused. PDM 2.8.0 writes an indistinguishable `4.3` lock but shares that identity-loss bug, so a rewritten 2.8.0 lock crashes `pdm sync` — upgrade to ≥ 2.8.1. See [PDM compatibility](testing/pdm-compatibility.md). |
-| Cargo (`cargo`) | ✅ in-place + `.cargo-checksum.json` rewrite (shared registry-cache caveat — see [Cargo: shared registry cache](#cargo-shared-registry-cache)) | ✅ `[patch.crates-io]` path entry in the root `Cargo.toml` (v5; per-version Socket keys; pre-v5 `.cargo/config*` wiring migrates on re-run) | ✅ per-patch sparse registry (`[registries.socket-patch-<uuid>]` + Cargo.lock source/checksum); needs cargo 1.68+ (sparse registries) — a project whose `rust-version` or `rust-toolchain[.toml]` declares an older cargo is refused (`redirect_cargo_old_cargo`), use `--mode vendored`; direct dependencies only — a crate another dependency also pulls in is refused, use `--mode vendored`; a crate the user overrides with `[patch]` (path, git or another registry) is refused too, the override is left alone; a `cargo vendor` or `cargo local-registry` project (crates.io replaced by an on-disk source in the project's, a parent directory's or `$CARGO_HOME`'s `.cargo/config*`) is refused, use agent mode; with no `Cargo.lock` the graph is unknown, so only a project whose sole dependency is the patched crate is redirected |
-| RubyGems (`gem`) | ✅ in place | ✅ Gemfile + Gemfile.lock path pair (a CRLF `Gemfile.lock`, as a `core.autocrlf` checkout leaves it, is edited and reverted in its own line ending, and a lock mixing CRLF and LF fails closed; `Gemfile` spelling only — a `gems.rb` twin, which bundler ≥ 2 loads instead, or a `BUNDLE_GEMFILE`-configured manifest makes vendoring refuse with `gemfile_not_loaded` before any write) | ✅ a `source:` option on the gem's own declaration, the lock converged to match (see [Ruby gems: hosted mode](#ruby-gems-hosted-mode)) — edits `gems.rb` + `gems.locked` or `Gemfile` + `Gemfile.lock`, whichever the project holds (a `Gemfile` + `gems.rb` twin is refused with `redirect_gem_twin_manifest_ambiguous`: bundler 1.x loads the `Gemfile`, bundler ≥ 2 loads `gems.rb`, and nothing in the project says which bundler installs it; bundler 4's `BUNDLE_LOCKFILE` (environment, app config or global config) naming any other lock is refused with `redirect_gem_bundle_lockfile_unsupported`, as is vendoring with `gemfile_not_loaded`; spellings that diverge beyond Socket's own edits fail closed with `redirect_gem_gemfile_spellings_diverge`; `BUNDLE_GEMFILE` from `.bundle/config` (which outranks the environment, as in bundler), the environment, or the global `~/.bundle/config` / `$BUNDLE_USER_CONFIG` (lowest, as in bundler) is followed when it names the project's `Gemfile` / `gems.rb`, and any other configured manifest is refused with `redirect_gem_bundle_gemfile_unsupported`); a Bundler all-source, exact-source or hostname mirror in app config or the scan environment can capture the patch registry, so the redirect is refused with `redirect_gem_mirror_overrides_source` without printing mirror URLs (scope mirrors to `mirror.https://rubygems.org`; user-global config and mirrors set only in a later install environment are not inspected); the `CHECKSUMS` pin needs bundler ≥ 2.6 (an older lock is still pinned by source and installs frozen; the run says once, with `redirect_gem_no_checksums_section`, that it cannot record the checksums); a stale pre-redirect materialization that `bundle install` would reuse instead of refetching is replaced with the verified patched gem when it is the project's own, else flagged `redirect_gem_stale_install` with the remedy (see "Ruby gems: gems already installed" below and CLI_CONTRACT.md's "Gem stale-install guard") |
+| PyPI (`pypi`) — uv / poetry / pdm / pipenv / pip | ✅ in place | ✅ uv project/script locks, PEP 751 `pylock.toml` / `pylock.<name>.toml`, poetry, pdm, pipenv (Pipenv 2018 or later — every `Pipfile.lock` category is rewired, lock-only checkouts included; Pipenv 2023+ does not hash-check local wheels — `vendor_integrity_unverified`; Pipenv 2023.7.9+ exports the vendored wheel without a hash, so `pipenv requirements --hash` output fails pip's hash-checking mode — `pypi_pipenv_hash_export_unsupported`; a venv still holding the upstream release is reported as `pypi_pipenv_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)), and requirements.txt. Native uv vendoring requires uv ≥ 0.2.35 (the `[[package]]` lock grammar); hosted mode covers native `uv.lock` from uv 0.1.45 (the first release whose `uv lock` writes one) and requirements from uv 0.0.5; see [uv compatibility](testing/uv-compatibility.md). Declined where a rules_python hub of a Bazel workspace reads the file, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ requirements.txt including hash continuations, uv project/script locks, and PEP 751 locks. Version/source ambiguity is refused; see [uv compatibility](testing/uv-compatibility.md). Poetry 1.x and 2.x locks are supported; Poetry 0.x ignores URL sources and is refused. See [Poetry compatibility](testing/poetry-compatibility.md). Pipenv `Pipfile.lock` (pipfile-spec 6 — Pipenv 7 and later; `path` references for 7–11, `file` from 2018; lock-only checkouts and Pipenv's out-of-tree venv are discovered; a warm venv that Pipenv will not reinstall over warns `redirect_pypi_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)). `pdm.lock` is supported for the lock formats PDM 0.12–1.4 and 2.8.1+ write (`lock_version` 2 / 4.3–4.5.1); the identity-losing 3.1 / 4.0–4.2 formats (PDM 1.8–2.7) are refused. PDM 2.8.0 writes an indistinguishable `4.3` lock but shares that identity-loss bug, so a rewritten 2.8.0 lock crashes `pdm sync` — upgrade to ≥ 2.8.1. See [PDM compatibility](testing/pdm-compatibility.md). |
+| pixi (`pypi`) — the Python packages of a pixi project, from conda channels or PyPI | ✅ in place, in every environment under `.pixi/envs`: PyPI wheels and pure-Python conda packages (compiled conda packages are not supported yet and are skipped) — see [PyPI: pixi projects](#pypi-pixi-projects) | ❌ refused (`pypi_no_requirements` / `pypi_pyproject_only`, which name agent mode) | ❌ nothing rewritten (`redirect_pypi_pixi_project` names agent mode) |
+| Cargo (`cargo`) | ✅ in-place + `.cargo-checksum.json` rewrite (shared registry-cache caveat — see [Cargo: shared registry cache](#cargo-shared-registry-cache)) | ✅ `[patch.crates-io]` path entry in the root `Cargo.toml` (v5; per-version Socket keys; pre-v5 `.cargo/config*` wiring migrates on re-run) | ✅ per-patch sparse registry (`[registries.socket-patch-<uuid>]` + Cargo.lock source/checksum); needs cargo 1.68+ (sparse registries) — a project whose `rust-version` or `rust-toolchain[.toml]` declares an older cargo is refused (`redirect_cargo_old_cargo`), use `--mode vendored`; direct dependencies only — a crate another dependency also pulls in is refused, use `--mode vendored`; a crate the user overrides with `[patch]` (path, git or another registry) is refused too, the override is left alone; a `cargo vendor` or `cargo local-registry` project (crates.io replaced by an on-disk source in the project's, a parent directory's or `$CARGO_HOME`'s `.cargo/config*`) is refused, use agent mode; with no `Cargo.lock` the graph is unknown, so only a project whose sole dependency is the patched crate is redirected; in a Bazel workspace a crate is not pinned while a rules_rust hub reads the project's Cargo files without its cargo config (`redirect_cargo_bazel_config_unread`), see [Bazel workspaces: Cargo](#bazel-workspaces-cargo) |
+| RubyGems (`gem`) | ✅ in place | ✅ Gemfile + Gemfile.lock path pair (a CRLF `Gemfile.lock`, as a `core.autocrlf` checkout leaves it, is edited and reverted in its own line ending, and a lock mixing CRLF and LF fails closed; a gem locked as precompiled platform gems is vendored from prebuilt patched platform gems, see [Ruby gems: native extensions](#ruby-gems-native-extensions); `Gemfile` spelling only — a `gems.rb` twin, which bundler ≥ 2 loads instead, or a `BUNDLE_GEMFILE`-configured manifest makes vendoring refuse with `gemfile_not_loaded` before any write); declined where a rules_ruby hub of a Bazel workspace reads the pair, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ a `source:` option on the gem's own declaration, the lock converged to match (see [Ruby gems: hosted mode](#ruby-gems-hosted-mode)) — edits `gems.rb` + `gems.locked` or `Gemfile` + `Gemfile.lock`, whichever the project holds (a `Gemfile` + `gems.rb` twin is refused with `redirect_gem_twin_manifest_ambiguous`: bundler 1.x loads the `Gemfile`, bundler ≥ 2 loads `gems.rb`, and nothing in the project says which bundler installs it; bundler 4's `BUNDLE_LOCKFILE` (environment, app config or global config) naming any other lock is refused with `redirect_gem_bundle_lockfile_unsupported`, as is vendoring with `gemfile_not_loaded`; spellings that diverge beyond Socket's own edits fail closed with `redirect_gem_gemfile_spellings_diverge`; `BUNDLE_GEMFILE` from `.bundle/config` (which outranks the environment, as in bundler), the environment, or the global `~/.bundle/config` / `$BUNDLE_USER_CONFIG` (lowest, as in bundler) is followed when it names the project's `Gemfile` / `gems.rb`, and any other configured manifest is refused with `redirect_gem_bundle_gemfile_unsupported`); a Bundler all-source, exact-source or hostname mirror in app config or the scan environment can capture the patch registry, so the redirect is refused with `redirect_gem_mirror_overrides_source` without printing mirror URLs (scope mirrors to `mirror.https://rubygems.org`; user-global config and mirrors set only in a later install environment are not inspected); the `CHECKSUMS` pin needs bundler ≥ 2.6 (an older lock is still pinned by source and installs frozen; the run says once, with `redirect_gem_no_checksums_section`, that it cannot record the checksums); a stale pre-redirect materialization that `bundle install` would reuse instead of refetching is replaced with the verified patched gem when it is the project's own, else flagged `redirect_gem_stale_install` with the remedy (see "Ruby gems: gems already installed" below and CLI_CONTRACT.md's "Gem stale-install guard"). In a Bazel workspace whose rules_ruby call holds the gem to another sha256 in `gem_checksums`, or has a `gem_checksums` that is not written out in the call, nothing is written for it (`redirect_bazel_gem_checksums_pinned`); see [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems) |
 | Go (`golang`) | ✅ `go.mod` `replace` → `.socket/go-patches/` — see [Go: directory replaces and go.sum](#go-directory-replaces-and-gosum) | ✅ `replace` → the committed vendor tree | ✅ (free tier) fork-style `replace` → `patch.socket.dev/gopatch/<uuid>` + committed `go.sum` pin; see [Go notes](#go-directory-replaces-and-gosum). Paid hosted patches are unsupported; `redirect_golang_unsupported` names the vendored remedy |
 | Maven (`maven`) — Maven and Gradle | ✅ in place in every copy the build consumes: each `~/.m2` copy it reads and each Gradle `files-2.1` copy; `~/.m2` `.sha1`/`.md5` sidecars are rewritten, Gradle copies get advisories; jar-member records swap in the patch service's whole jar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) | ✅ suffixed Maven repository (`<version>-socket.<hex8>` pin + `.mvn/maven.config` + fallback file repository) for every pom root, single-module or reactor, or Gradle 6.8+ same-GAV repository with settings wiring and SHA-256 checks (a root with both `pom.xml` and a Gradle build wires both); see [JVM vendoring](design/maven-vendoring.md) and [Gradle](#gradle) | ✅ fail-closed by a Socket-only `<version>-socket.<hex8>` suffix: pom projects get a pinned `<version>` (`${property}` versions are refused); Gradle 6.8+ builds get an owned settings script, lock-entry rewrites and a resolution tripwire — see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) |
 | sbt / Mill / scala-cli (`maven`) | ✅ Coursier caches (sbt 1.3+, sbt 2, Mill, scala-cli) and Ivy caches (sbt 0.13–1.2, `useCoursier := false`) patched in place, Coursier checksum sidecars resynced — see [Scala build tools](#scala-build-tools-sbt-mill-scala-cli) | ✅ sbt 0.13.18+: generated `socket-patch-vendor.sbt` over the committed suffixed `.socket/vendor/maven2` tree; scala-cli directory builds: owned `socket-patch.scala` + same-GAV `.socket/vendor/coursier` tree (Linux / macOS); Mill: not wired (agent or hosted guidance) | ✅ sbt 0.13.18+: one generated `socket-patch.sbt`, gated on sbt's own `sbt update` records; Mill / scala-cli: paste-able snippets only (`redirect_mill_manual_snippet`, `redirect_scala_cli_manual_snippet`) |
-| NuGet (`nuget`) | ✅ in-place patching deletes `.nupkg.metadata` and advises on the `.nupkg.sha512` tamper-evidence sidecar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) | ✅ committed folder feed (its `.gitignore` re-includes the nupkg against `*.nupkg` rules) + `packageSourceMapping` + `packages.lock.json` contentHash pin | ✅ `nuget.config` source + source-mapping, `packages.lock.json` contentHash rewrite. See the locked-mode note in [Maven & NuGet caveats](#maven--nuget-caveats) |
-| Composer (`composer`) | ✅ in place (`vendor/`) | ✅ `composer.lock` `dist: path` rewrite | ✅ `composer.lock` dist url + shasum rewrite; the entry's `source` and `dist.mirrors` are removed. See [composer-compatibility.md](testing/composer-compatibility.md) |
+| NuGet (`nuget`) | ✅ in-place patching deletes `.nupkg.metadata` and advises on the `.nupkg.sha512` tamper-evidence sidecar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) | ✅ committed folder feed (its `.gitignore` re-includes the nupkg against `*.nupkg` rules) + `packageSourceMapping` + `packages.lock.json` contentHash pin. In a Bazel workspace whose rules_csharp `nuget.from_lock` reads the project's lock, also a block in the root `MODULE.bazel`, or the package is declined (`vendor_nuget_bazel_workspace`); see [Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub) | ✅ `nuget.config` source + source-mapping, `packages.lock.json` contentHash rewrite. See the locked-mode note in [Maven & NuGet caveats](#maven--nuget-caveats). In a Bazel workspace whose rules_csharp `nuget.from_lock` hub would not take the pin (it reads the lock and not that `nuget.config`, or has the package from a lock the run does not re-pin), nothing is written (`redirect_bazel_nuget_config_undeclared`, `redirect_bazel_nuget_lock_not_repinned`); see [Bazel workspaces: NuGet](#bazel-workspaces-nuget) |
+| Composer (`composer`) | ✅ in place (`vendor/`) | ✅ `composer.lock` `dist: path` rewrite; declined in a Bazel workspace, see [Bazel workspaces: Composer](#bazel-workspaces-composer) | ✅ `composer.lock` dist url + shasum rewrite; the entry's `source` and `dist.mirrors` are removed. See [composer-compatibility.md](testing/composer-compatibility.md) |
 | Deno (`deno`) | ✅ in place (the only mode for Deno) | ❌ refused (`vendor_unsupported_ecosystem`) | ❌ not supported |
 
 > **Maven / NuGet sidecar caveat**: Maven and NuGet are fully enabled in every mode.
@@ -41,13 +46,15 @@ The backticked slug in each row is the value `-e`/`--ecosystems` accepts (e.g.
 
 The matrix above lists what each mode handles. This table says how much that support
 is worth for v5.x. v5 removes no format or mode: everything in the matrix works in v5.0
-and keeps working through v5.x.
+and keeps working through v5.x. The Experimental tier is the exception: what it covers is
+new in v5.x and can change.
 
 | Tier | Meaning |
 |---|---|
 | **Supported** | The default. Covered by CI. A regression is a release blocker. |
 | **Beta** | Works for the build shapes documented on this page and is tested in CI. Some shapes outside them are refused, and the open issues for that ecosystem describe shapes that are patched incompletely. Preview with `--dry-run` and confirm with a real build before you commit the result. |
 | **Legacy** | A format that the package manager itself has retired. socket-patch keeps reading and writing it in v5 and still fixes its bugs, but adds no new features for it. Prefer the upgrade path in the table below. |
+| **Experimental** | New, and tested in CI only on the build shapes its section lists. What a command does, what it writes and how it words a refusal can change in any v5.x release, and a regression is not a release blocker. Preview with `--dry-run` and confirm with a real build before you commit the result. |
 | **Not supported** | Refused with an error code that names the remedy. |
 
 | Ecosystem / format | agent | vendored | hosted |
@@ -62,6 +69,7 @@ and keeps working through v5.x.
 | Gradle | Supported, with the [`files-2.1` advisories](#gradle) | Beta (Gradle 6.8+) | Beta (Gradle 6.8+) |
 | sbt / Mill / scala-cli | Beta | Beta (sbt and scala-cli directory builds; Mill is not wired) | Beta (Mill and scala-cli get manual snippets only) |
 | Deno | Supported | Not supported | Not supported |
+| A project in a Bazel workspace: everything socket-patch does differently there, `vex` included (see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported)) | No tier: agent mode is not for a Bazel build | Experimental where that section's table says Supported; elsewhere what the table says | Experimental, the same |
 
 **Hosted and vendored Maven and Gradle are Beta in v5.** Each wiring is built to fail
 closed: hosted mode and vendored Maven pin a Socket-only `-socket.<hex8>` version, and
@@ -91,7 +99,10 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   and do not make a format refuse that v5.0 accepts. Bug fixes can still refuse a
   specific input that would otherwise produce a wrong result. Each refusal has an error
   code and a remedy.
-- **A tier can move up** (Beta to Supported) in any release. A move down, or a new
+- **The Experimental tier is outside that rule.** What it covers was not in v5.0. A v5.x
+  release can change what its commands do, write, refuse and report there, and says so in
+  the release notes.
+- **A tier can move up** (Experimental to Beta, Beta to Supported) in any release. A move down, or a new
   Legacy entry, is announced in the release notes and on this page.
 - **Removing write support for a Legacy format** can happen only in a major release.
   The removed path becomes a refusal with an error code and a re-lock remedy. socket-patch
@@ -227,8 +238,210 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   which pnpm applies through `overrides` without a lock; `vex` attests such a
   vendored pin only while the override map that pnpm reads still routes the
   package to its artifact, and omits it otherwise (`vex_lock_not_read`).
-  For 9.0 root or member locks, the CLI configures `trustLockfile: true` in
-  the root `pnpm-workspace.yaml` unless opted out with `--no-trust-lockfile-config` or
+  **One mode for a package and its dependency.** pnpm 12.23 and newer refuse
+  a lock in which a package fetched from a hosted patch depends on a local
+  file (`ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`), on every install, frozen or
+  not. A vendored patch is a local file, so a package patched in hosted mode
+  cannot depend on a package patched in vendored mode. Whichever run would
+  create that pair is refused before anything is written, on every pnpm:
+  hosted mode leaves the package unpinned and warns
+  `redirect_pnpm_local_dependency`, and vendored mode refuses the dependency
+  with `vendor_lock_entry_unsupported`. Patch both in one mode:
+  `socket-patch scan --mode hosted` takes a vendored dependency over, and
+  `socket-patch vendor` moves every hosted patch to vendored mode in one run
+  (`scan --mode vendored` moves a package in one run and its dependency in
+  the next). A package on the default registry can depend on a vendored one
+  as before.
+  pnpm >=11 checks every lock entry that records a tarball URL against a
+  registry, so a hosted pin needs a setting in the root `pnpm-workspace.yaml`.
+  For 9.0 root or member locks the CLI writes one of two, unless opted out
+  with `--no-trust-lockfile-config`.
+  **The registry route.** The patch service answers an npm registry document
+  for each patch, in the directory the patch's tarball is served from. That
+  directory is the patch's registry address: it never changes for the life of
+  the patch and answers for that one package only. When every hosted pin of
+  those locks has such an address (the patch service granted it one in this
+  run, or an earlier run routed the pin and the files still route it), and
+  every pnpm pin of the project (the same sources as the pnpm 9.0–10.4 rule
+  below, at least one present) proves pnpm 11.20 or newer, the CLI declares
+  one named registry per patch and routes each patched release to its own:
+
+  ```yaml
+  namedRegistries:
+    socket-1417d719: https://patch.socket.dev/patch/npm/@a2ui/web_core/0.9.2/<token>/1417d719-…/
+    socket-58f14d5a: https://patch.socket.dev/patch/npm/picomatch/2.3.1/<token>/58f14d5a-…/
+  overrides:
+    '@a2ui/web_core@0.9.2': 'socket-1417d719:0.9.2'
+    'picomatch@2.3.1': 'socket-58f14d5a:2.3.1'
+  ```
+
+  The declaration lets pnpm verify the patched entries against the patch
+  server while it keeps verifying every other entry, so nothing is trusted
+  blindly. The override makes pnpm resolve the package there whenever it
+  resolves again, so `pnpm add`, `pnpm update` and `pnpm dedupe` keep the
+  patched tarball. pnpm writes an overridden release under its own key
+  (`picomatch@socket-58f14d5a:2.3.1`) and records the overrides in the lock,
+  so the CLI rewrites `pnpm-lock.yaml` to exactly that shape; a real pnpm
+  re-locks it without changing a byte. Commit both files.
+
+  A registry is named after its patch: `socket-` and the first eight hex
+  digits of the patch UUID. If two patches of the project start with the same
+  eight digits, or the project already has a registry of its own under that
+  name, the name takes four more digits at a time until it is free.
+
+  **Install scripts you approved.** pnpm 12 matches an `allowBuilds`
+  approval against the id it installs a package as, and installs a routed
+  release as `picomatch@socket-58f14d5a:2.3.1`. An approval under the name
+  (`picomatch: true`, `'picomatch@2.3.1': true`) would stop applying, and
+  every install would fail with `ERR_PNPM_IGNORED_BUILDS`. pnpm 11 matches
+  the name and refuses a file that holds the id's key, so no set of entries
+  installs on both. The CLI therefore goes by the pnpm your package.json pins
+  (`packageManager`, `devEngines.packageManager` or `engines.pnpm`):
+
+  - pinned to pnpm 12 or later: your approval is repeated under the id, in
+    the same map; your own entry is left as it is. Commit the line with the
+    rest:
+
+    ```yaml
+    allowBuilds:
+      picomatch: true
+      'picomatch@socket-58f14d5a:2.3.1': true # socket-patch: the approval of picomatch, as pnpm 12 reads it
+    ```
+
+  - pinned to pnpm 11: nothing is added, the name still matches.
+  - not pinned, or pinned to a range that admits both (`>=11.20`): the project
+    stays on `trustLockfile`, where the approval keeps applying, and the
+    warning says so. Pin pnpm and re-run the scan to switch over.
+
+  The added line follows your decision (it goes when you remove the approval
+  or turn it into `false`) and leaves with the route. Its comment is what
+  marks it as the CLI's: an entry under the same key without it, such as the
+  one `pnpm approve-builds` writes, is yours and is never changed or
+  removed. A denial (`false`) applies by name on every pnpm and needs
+  nothing.
+
+  When a patch is replaced by a newer one for the same release, the new patch
+  has a new UUID, so its registry has a new name and a new address. The next
+  scan then changes the `namedRegistries` line, the override's value and, in
+  the lock, the `overrides:` record and every key and reference of that
+  release (`picomatch@socket-58f14d5a:2.3.1` becomes
+  `picomatch@socket-<new id>:2.3.1`), along with the tarball and its
+  integrity. Expect that diff, and commit it like any other scan result.
+
+  What is yours stays yours. Your own `namedRegistries` and `overrides`
+  entries are kept byte for byte, including a registry of yours named
+  `socket` or one that happens to have a name of the CLI's shape: a registry
+  is the CLI's only when its name is `socket-` plus the leading digits of a
+  patch UUID and its address is that patch's directory on the patch server.
+  If you override a package the CLI would route (by any selector for that
+  package), your override is left alone and the run uses `trustLockfile`
+  instead, and says so. A package you install from a registry of your own
+  is yours whatever the registry is called: `leaf@socket:1.0.0` from a
+  registry you named `socket` is never taken for npm's `leaf@1.0.0`.
+
+  The route is cleaned up automatically when a patch is no longer needed, so
+  nothing of it is left for you to delete. Cleanup is per patch: a patch's
+  registry, its override, the approval repeated for it and the lock's record
+  of that override go together.
+  They are unused once no lockfile resolves that release through the
+  registry: you removed the dependency, upgraded it past the patched release,
+  the patch was withdrawn or replaced, you ran `remove`, or the project left
+  hosted mode. These commands take unused entries out:
+
+  - `socket-patch scan` in hosted mode, on every run and with no extra flag.
+    It drops the registry and the override of a package that left the lock
+    from the workspace file and the lock together, and restores a withdrawn
+    patch's release to the public registry.
+  - `socket-patch repair`, in its cleanup phase. It reads only
+    `pnpm-workspace.yaml` and the pnpm locks, so it works offline
+    (`repair --offline`) and in CI without a token. It cannot know that a
+    patch was withdrawn; that is the next scan's to restore.
+    `repair --download-only` skips the cleanup.
+    If your patches come from a patch server other than Socket's own, tell
+    this command and `scan --prune` which one with `--patch-server-url`
+    (or `SOCKET_PATCH_SERVER_URL`): they have no patch service answer to
+    recognise it by. Without it they leave that server's registries
+    alone, and say so, naming the host and that setting.
+  - `socket-patch scan --prune` in any other mode or with no `--mode`, in the
+    same pass that prunes `.socket/`.
+  - `rollback`, `remove` and a switch to `--mode vendored`, for the packages
+    they restore: the lock keys, the importer specifiers and the upstream
+    resolution come back, and the package's registry, its override and the
+    lock's record of it go in the same run. Other patches are not touched.
+
+  `--prune` with `--mode hosted` adds nothing to remove: hosted mode keeps no
+  `.socket/` state, which is what the flag sweeps in the other modes (the run
+  says so), and the registry entries already go on every hosted scan. With
+  the flag, `--json` output also counts them in `gc.removedRegistryEntries`.
+
+  Every one of these lists what it removes (one line per entry, or one
+  `registry_entry_unused` event under `--json`), and `--dry-run` lists the
+  same and writes nothing. A registry's address is never printed, because it
+  contains your access token for the patch. The workspace file and the lock
+  always change together, so `pnpm install --frozen-lockfile` keeps passing.
+  With several locks under one workspace file
+  (`sharedWorkspaceLockfile: false`) an entry goes only when none of them
+  uses it. Your own registries and overrides are never touched. A
+  `pnpm-workspace.yaml` the CLI created is deleted, by whichever of these
+  commands takes the last of the route out, once nothing else is in it; a
+  file of yours gets its own bytes back. If a later scan finds that the
+  project no longer qualifies (for example a new patch that has no registry
+  address yet), it converts the project back to `trustLockfile` in the same
+  run rather than leave a lock that is half routed. A scan that is granted
+  only some of the project's patches (a scan of one subtree, a search that
+  lists fewer patches) does not do that: the packages it was not granted stay
+  routed as they are.
+
+  Switching the project to agent mode (`scan --mode agent`) does not undo
+  hosted patches: the lockfile keeps installing them through their
+  registries, so the route stays too, and the run warns
+  `hosted_wiring_retained` with the packages it concerns. To leave hosted
+  mode, run `socket-patch rollback` (or `remove <package>`), or switch with
+  `scan --mode vendored`; each takes the pins and their route out together.
+  Anything left unused afterwards is removed by `repair` or `scan --prune`.
+
+  Two things to know before you rely on the route. While a release is
+  routed, its override holds every dependent whose range admits the patched
+  version at exactly that version, so `pnpm update` does not move the package
+  past it until a later scan finds a patch for the newer release or you run
+  `socket-patch remove <package>`. It also reaches a dependent that is
+  locked on a newer release today: if one package needs `leaf` at exactly
+  the patched `1.0.0` and another asks for `^1.0.0` and is locked on `1.5.0`,
+  the scan routes `1.0.0`, leaves the other on `1.5.0`, and tells you so in
+  a note; the next `pnpm update` or `pnpm dedupe` (and `pnpm add` on pnpm
+  11) then moves that package to the patched `1.0.0` as well. Installs from
+  the committed lock are not affected. And two lock shapes stay on
+  `trustLockfile`, because pnpm 11 and pnpm 12 lock them differently or
+  resolve them around an override: a package installed both with and without
+  the patched release as its peer, and a patched release that is another
+  package's optional peer.
+
+  A `trustLockfile: true` that an earlier run wrote is removed in the run that
+  takes the route, when the file is still exactly what that run wrote (the
+  file it creates, or a comments-only file plus the lines it adds); any other
+  one is left alone, and the warning says the hosted patches no longer need
+  it. A `trustLockfile: false` or a `pnpm_config_trust_lockfile` variable does
+  not matter here. An address is only ever declared as a named registry: it
+  answers for its one patched package and nothing else. Its version document
+  is dated by the upstream release (or undated when that is unknown), so
+  pnpm's default `minimumReleaseAge` does not hold back a new patch. A pin
+  proves pnpm 11.20 when the lowest version it admits is 11.20 or higher
+  (`11.28.13`, `^11.20.0`, `>=12`). Older pnpm 11 releases write a different
+  lock for the same override, and a registry declaration without the override
+  loses patched packages when pnpm resolves again (the measurements are in
+  [pnpm hosted compatibility](testing/pnpm-compatibility.md)).
+  **`trustLockfile: true`.** In every other case the CLI configures
+  `trustLockfile: true`, which switches pnpm's lockfile verification off for
+  the whole lock. When the patch service gave at least one pin a registry
+  address, the warning names what kept the project off the registry route: the
+  packages that have no address (one is enough), pnpm pins that do not prove
+  11.20, a Bazel hub that reads the lock in a shape that is not routed
+  ([Bazel workspaces: npm](#bazel-workspaces-npm)), an override of yours for a
+  patched package, a workspace file or a lock entry the edit cannot follow. A project with no pnpm pin is told that
+  pinning pnpm 11.20 or later (for example with `packageManager`) and
+  re-running the scan switches it to the registry route (not under
+  `--no-trust-lockfile-config`, which writes neither setting). The key goes in
+  the root `pnpm-workspace.yaml` unless
   explicitly disabled by the project or, for pnpm >=11, by a
   `pnpm_config_trust_lockfile=false` environment variable the scan runs with
   (pnpm reads it ahead of the file, so nothing is written and the warning names
@@ -236,9 +449,8 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   `true` or `false` (pnpm 12 trims surrounding spaces first, pnpm 11 does
   not); any other value (empty, `null`, `undefined`, `0`) is ignored for the
   file, so the CLI ignores it too and writes the key.
-  pnpm >=11 needs this for hosted URLs.
   This skips registry re-verification for the whole lock; tarball integrity
-  remains enforced. pnpm <=10 does not need the setting. An existing
+  remains enforced. pnpm <=10 needs neither setting. For both, an existing
   `pnpm-workspace.yaml` with no keys (empty or only comments) gets the
   root-only `packages:` list with the key, because pnpm 8–10.4 refuse a
   workspace file that has keys but no `packages`. When the lock lists
@@ -251,6 +463,13 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   upgrading to pnpm >=11. When no pin says which pnpm runs, the file is
   created, and pnpm 9.0–10.4 then need `pnpm add -w <pkg>`. Vendored mode
   follows the same rule for its `overrides:` mirror.
+  Known limit on Windows: in a project that has a `pnpm-workspace.yaml` (the
+  one the CLI created counts), pnpm 11 started from a directory spelled with
+  an 8.3 short name (`C:\Users\LONGNA~1\app`) records what `pnpm add`,
+  `pnpm remove` and `pnpm update` change under a second `importers:` entry of
+  the lock, keyed `../…`, and leaves the project's own entry (`.`) as it was;
+  this is pnpm's own behaviour, and running pnpm from the directory's long
+  name (`C:\Users\longname\app`) avoids it.
   **Vendored build approvals (#1597):** pnpm 10.34.2+ and 11.5.3+ match
   `allowBuilds` / `onlyBuiltDependencies` against the id a package installs
   as, and a vendored package installs as `name@file:.socket/vendor/npm/…`.
@@ -533,8 +752,8 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
     them where they are installed.
   - **A hosted or vendored package disappears from `bun audit` and `bun outdated`.** Bun
     checks registry resolutions only, so it stops reporting the package at all, including
-    advisories the applied patch does not fix. `socket-patch scan` lists those as
-    `still unpatched`.
+    advisories the applied patch does not fix. `socket-patch scan` counts those on the
+    package's row (`2 unpatched`) and names them under `--verbose`.
 
   In vendored mode the patched tarballs are files in the repository, so a build that
   copies only `package.json` and `bun.lock` before `bun install` (a common Dockerfile
@@ -765,8 +984,9 @@ On pnpm >=11 a repointed lock does not install under Rush's default flow: `rush 
 either fails (`ERR_PNPM_TARBALL_URL_MISMATCH` /
 `ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION`) or, on pnpm 11, exits 0 after silently
 re-resolving the patched entries to the upstream registry. Rush runs pnpm in `common/temp`
-with a `pnpm-workspace.yaml` it generates, so the `trustLockfile` auto-config is not written
-in a Rush repo; the `redirect_pnpm_trust_lockfile` warning gives the Rush remedy instead
+with a `pnpm-workspace.yaml` it generates, so neither the registry route nor
+`trustLockfile` are written in a Rush repo; the `redirect_pnpm_trust_lockfile` warning gives
+the Rush remedy instead
 (verified with Rush 5.180.0):
 
 - pnpm 12: install with `pnpm_config_trust_lockfile=true rush install` (set it in CI too).
@@ -950,6 +1170,195 @@ so they do not depend on the order.
 socket-patch release that adds vlt support: an older release does not understand them.
 Hosted vlt pins need no ledger (v5.0): `rollback` restores them from the npm registry.
 
+## PyPI: projects without a virtualenv
+
+A Python project with no environment of its own (no `.venv` or `venv`, no
+activated environment, no environment its manager created) installs into
+the interpreter on `PATH`. socket-patch reads that interpreter: it asks
+`python3` (else `python`, else `py`), run from the project directory, for
+its site-packages and user site, and reads only those directories.
+
+An interpreter on `PATH` that sits in a virtualenv (a Docker image's
+`ENV PATH=/opt/venv/bin:$PATH`) or in a conda environment other than the
+root is the project's own environment, like an activated one, and
+everything in it is the project's.
+
+Any other interpreter is shared, the conda root (`base`) included.
+Homebrew formulae, distro packages, conda's own dependencies and other
+projects install into it too, so a package being installed there does not
+make it this project's. `scan` keeps only:
+
+- the packages the project declares: every requirement in a
+  `*requirements*.txt` or `*requirements*.in` file at the top level or one
+  directory down (`docs/requirements.txt`), in a `.txt` or `.in` file of a
+  top-level `requirements/` directory and in their `-r` includes, plus the
+  `[project]` `dependencies` and `optional-dependencies` and the
+  `[dependency-groups]` of `pyproject.toml`;
+- the installed packages those require, through their `Requires-Dist`
+  metadata. A requirement behind an extra counts only when that extra is
+  asked for (`requests[socks]`). Other markers, such as a platform test,
+  are not evaluated;
+- the packages `.socket/manifest.json` records a patch for, declared or
+  not: `socket-patch get <name>` patched them on purpose.
+
+A project that declares nothing, or whose declared packages are not
+installed, has no packages there. Install them first
+(`pip install -r requirements.txt`), preferably into a virtualenv. When
+the interpreter does hold packages and the project declares none of them,
+the scan ends with `No packages found: the N packages installed in the
+Python on PATH are not ones this project declares`.
+
+The filter is skipped, and every package in the interpreter is reported,
+when nothing states the project's dependencies (its only marker is a
+`pyproject.toml` that configures tools, and it has no requirements file in
+the places above) and when socket-patch cannot read every declaration: a `setup.py` or
+`setup.cfg`, a `poetry.lock`, `pdm.lock`, `uv.lock` or PEP 751 lock,
+`dynamic` dependencies, dependencies in a `[tool.poetry]`, `[tool.pdm]`,
+`[tool.uv]`, `[tool.rye]` or `[tool.flit]` table, Hatch environments
+(`hatch.toml` or a `[tool.hatch.envs]` table), a requirement on a local
+directory other than the project itself or on an archive that is not a
+wheel, a `${VAR}` in a requirements line, or a declaration that cannot be
+read.
+
+The other interpreters on the machine, and the environments tools keep for
+themselves (`uv tool install`, pipx apps, the Poetry installer, PDM's
+global project), are never read for a project. Use `--global` to patch
+those.
+
+`apply`, `rollback` and `vex` find the packages of recorded patches by name
+and version in the same interpreter, and `socket-patch get <name>` and
+`socket-patch show <name>` resolve a name among everything installed there. The filter applies to `scan`
+discovery only.
+
+`scan --prune` does not drop the record of a patch whose package is no
+longer reported while an installed copy is still patched
+(`pypi_installed_patch_kept`): the record holds the only data that can
+restore that copy. `socket-patch rollback <purl>` restores it and drops the
+record; add `--global` when the copy is in another interpreter or a tool's
+environment. Copies outside the interpreter are looked for only when the
+project installs into a shared one. A `--prune` that is skipped because
+the scan found nothing reports the same warning, and drops no record.
+
+## PyPI: pixi projects
+
+[pixi](https://pixi.sh) installs a project's packages into conda environments of its
+own, one per environment of the workspace, under `.pixi/envs/<name>`. Most Python
+packages of a pixi project come from conda channels (conda-forge repackages the PyPI
+release), and the rest are PyPI wheels pixi installs with uv. Both kinds land in the
+environment's `site-packages` with their `.dist-info` (or `.egg-info`) metadata, and
+both are patched in place by **agent mode**:
+
+```sh
+pixi install                       # or any pixi command that installs the environment
+socket-patch scan --mode agent     # records the patches in .socket/ and applies them
+git add .socket && git commit      # keep the patches
+# afterwards, locally and in CI:
+pixi install && socket-patch apply
+```
+
+- **Discovery needs no activation.** `scan`, `apply`, `rollback`, `remove`, `repair`
+  and `vex` find every environment under `.pixi/envs/` from the project root, without
+  `pixi run` or `pixi shell`. With pixi's `detached-environments` setting the
+  environments live under pixi's cache and `.pixi/envs` is a link to them, which is
+  followed (pixi leaves no such link on Windows; run socket-patch through `pixi run`
+  there, which names the activated environment). A venv another tool keeps in the same
+  project (`./.venv`, an activated `VIRTUAL_ENV`) is still crawled, ahead of pixi's
+  environments. `scan --global` also reads the tool environments `pixi global install`
+  creates under `$PIXI_HOME/envs` (default `~/.pixi/envs`).
+- **A project only pixi installs never falls back to the Python on `PATH`.** With a
+  `pixi.toml` or `pixi.lock` at the root and no environment installed, nothing is
+  installed for the project; the scan says so instead of crawling the system
+  interpreter. A file pip installs from beside pixi's files keeps that fallback,
+  because the interpreter on `PATH` may then hold the project's packages (a container
+  image that runs `pip install -r requirements.txt`, a library that keeps pixi for
+  development and is `pip install`ed in CI): a `requirements.txt`, `setup.py` or
+  `setup.cfg`, or a `pyproject.toml` with a `[build-system]` table. A `pyproject.toml`
+  that only holds project metadata or tool settings does not.
+- **Environments are a project's only beside pixi's files.** `.pixi/envs` is read
+  where a `pixi.toml` or `pixi.lock` is. In the home directory the same path holds
+  the tool environments of `pixi global install`, which only `--global` reads.
+- **From a workspace member directory, use `pixi run`.** The environments are under the
+  workspace root's `.pixi/envs`. Run from a member directory (one with a `pixi.toml` of
+  its own and no environments of its own), socket-patch uses the environment `pixi
+  run` or `pixi shell` activated for that workspace; without an activation it finds
+  none there. A directory below the root that is not a pixi project (another tool's
+  project in the same tree) is not given the workspace's environment.
+- **A venv layered on a pixi environment** (`--system-site-packages`, built on the
+  environment's Python) hides, for its own interpreter, the packages it installs too.
+  The environment's copies are still patched: `pixi run` imports them.
+- **A conda build is patched only as the PyPI release it repackages.** A patch is
+  made from a PyPI release and records the hash of each file it replaces there. A
+  copy conda built (its `INSTALLER` says `conda`, or it has none) takes that patch
+  only when all of this holds, and no flag changes it, `--force` and
+  `--allow-patch-conflicts` included:
+  - the copy holds no compiled code: its `WHEEL` says `Root-Is-Purelib: true`, or,
+    for an install without one (`.egg-info`), the conda package's own file list
+    (its record in the environment's `conda-meta`) holds no shared library. When no
+    record there lists the copy, the files of its top-level modules are looked at
+    instead, and a shared library among them counts as its own;
+  - the patch is not for a platform wheel;
+  - every file the patch replaces has the release's bytes, and the patch replaces at
+    least one file. A file that differs (a recipe that changes the source) is never
+    overwritten, and nothing of the copy is changed.
+
+- **Compiled conda packages are not supported yet, and are skipped.** A compiled
+  conda package (`pillow`, `numpy`, `brotli-python`) is built separately from the
+  PyPI wheel and links conda's own libraries, so it is never that release, even
+  when the Python file a patch touches is identical. Nothing is written to one, and
+  it never fails a run:
+  - `scan --mode agent` and `get <purl>` leave its patch out when every installed
+    copy of the package is one, with the warning `conda_build_not_pypi_release`;
+    nothing is recorded and the exit status is unchanged. A package that also has a
+    copy pip or uv installed keeps its patch, for that copy. (`get <uuid>` names one
+    patch, so it records it; its apply then skips the copy.)
+  - `apply` skips the copy when its patch is in the manifest already (recorded on
+    another machine, or for another copy of the package): a `Warning:` line with the
+    same code, `N not supported` in the summary, a `skipped` event under `--json`,
+    and the exit status unchanged. `apply --check` does not report the copy as out
+    of sync.
+  - The package stays unpatched in that environment, so `vex` does not attest it
+    as patched there.
+
+  A pure-Python conda build that cannot take a patch already in the manifest still
+  makes `apply` fail for that copy: with `conda_build_not_pypi_release` for a
+  platform wheel's record on its own (the error names `socket-patch remove`, which
+  drops the record), or with `no matching variant found` when a replaced file
+  differs. A copy that already holds the patch, as one an earlier release patched
+  does, has nothing written to it and is reported as already patched, compiled or
+  not. A release with a platform wheel beside its
+  pure-Python one has a record for each: on a pure-Python conda build the pure
+  wheel's record patches the copy, and the platform wheel's is not an error there
+  (it reads as already patched, as its file is). A copy that fails is reported
+  once. `--strict` is as strict as anywhere else. A wheel
+  that pip or uv installed into the environment (`[pypi-dependencies]`, or `pip
+  install` in a conda environment) is the PyPI release itself and is patched as
+  anywhere else. **Not compared:** the files a patch leaves alone. A patch record
+  holds no hashes for them, so a recipe that changes another module of an otherwise
+  identical build is not seen. In one project's 51 pure-Python conda-forge packages,
+  45 were the PyPI wheel byte for byte and 6 differed in a file (a generated version
+  file in most; one module in `setuptools`).
+- **What undoes a patch.** `pixi install` and `pixi run` leave an installed
+  environment's files alone, so a patch survives them. `pixi reinstall`, `pixi clean`,
+  a deleted `.pixi/` and any change that makes pixi relink the package restore the
+  upstream files; `socket-patch apply` puts the patch back. pixi links an
+  environment's files from its package cache: a patch replaces the environment's file
+  with a new one, so the cache and every other environment built from it keep the
+  upstream bytes.
+- **Hosted and vendored mode do not support pixi.** pixi installs from its own lock
+  (`pixi.lock`), and a package a conda channel provides cannot be pointed at a patched
+  PyPI wheel: pixi keeps the conda package and ignores a PyPI source for the same
+  name. `scan` in its default hosted mode therefore changes nothing in a pixi project
+  and warns `redirect_pypi_pixi_project`, which names the agent-mode steps above
+  (exit 0). `scan --mode vendored` refuses each patch (`pypi_no_requirements`, or
+  `pypi_pyproject_only` when the project keeps a `pyproject.toml`), writes nothing and
+  exits 1; its message names agent mode too. `pixi.lock` is not read as a lockfile: a
+  fresh checkout has no packages until `pixi install` has run. A project that also
+  has a lock another tool installs from (a `uv.lock` for a `.venv` beside pixi's
+  environments) is still rewired for that tool; the copy in the pixi environment is
+  then reported as `redirect_pypi_stale_install`, whose remedy names agent mode.
+- **Tested against real pixi.** `scripts/backtest-pixi.py` runs these flows on pinned
+  pixi releases; see [pixi compatibility](testing/pixi-compatibility.md).
+
 ## Maven & NuGet caveats
 
 Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
@@ -988,8 +1397,9 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   A `${property}` groupId or artifactId is resolved from the pom's own `<properties>`
   before matching, so `<groupId>${ct.group}</groupId>` is rewritten like a literal. One
   the pom does not define (a parent's) may be the patched GA, and then its own version
-  wins: the dep is refused with nothing written (`redirect_maven_coordinate_unresolved`),
-  and `vex` does not attest a pin past such a declaration.
+  wins: the dep is refused and the run writes nothing for it
+  (`redirect_maven_coordinate_unresolved`), and `vex` does not attest a pin past such a
+  declaration.
   The grant serves the main jar only: a `<classifier>` variant keeps its version
   (`redirect_maven_classifier_unsupported`), and the literal-or-pin decision is made from
   the classifier-less declarations. A `sources` / `javadoc` variant at the patched release
@@ -1005,7 +1415,7 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   cached `maven-metadata-*.xml` lists. When the build selects another version (a newer
   or older one nearer the root, the project's own declaration, an excluded path, a
   range), or does not resolve the artifact at all, the patch for that base version has
-  nothing to patch: nothing is written, the run exits 0, and one line names the version
+  nothing to patch: the run writes nothing for it, exits 0, and one line names the version
   Maven selects instead (`redirect_maven_version_not_selected`, vendored
   `vendor_maven_version_not_selected`). A patch for the version that is selected is
   still looked up and applied. When the selection cannot be read (most often because
@@ -1038,11 +1448,11 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   Checksums stay in the project root's `.mvn/`, which Maven also reads when it is
   started in a module directory or with `-f`; a module with a `.mvn` of its own is
   reported (`redirect_maven_trusted_checksums_unenforced`), since a Maven started there
-  reads that one. A reactor one of whose poms cannot be read is left untouched
-  (`redirect_maven_multimodule_unsupported`, with the reason). A pom that is there but is
-  not UTF-8 text (re-saved as Latin-1 or UTF-16, say) is never taken for a missing one:
-  the scan refuses the run and names it (`candidate_file_unreadable`), `vex` reports it
-  as unreadable and attests no pin of that reactor, and `rollback` / `remove` change
+  reads that one. When a pom of a reactor cannot be read, the run writes nothing for the
+  patch (`redirect_maven_multimodule_unsupported`, with the reason). A pom that is there
+  but is not UTF-8 text (re-saved as Latin-1 or UTF-16, say) is never taken for a missing
+  one: the scan refuses the run and names it (`candidate_file_unreadable`), `vex` reports
+  it as unreadable and attests no pin of that reactor, and `rollback` / `remove` change
   nothing until it is UTF-8 again, since it may hold part of a pin. The plan for a patch is
   written whole or not at all: a pom is never left naming a patched version without the
   repository that serves it, its checksum lines, and wiring a rollback can find. So a
@@ -1169,8 +1579,9 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   `originAware=false` and `failIfMissing=false`, so one checksum matches the artifact
   from any repository and a dependency with no committed checksum still resolves — only a
   *mismatch* fails. A grant whose sha256 is not 64 hex digits writes no checksum line
-  (and drops any line an earlier run wrote for that suffixed version) and warns
-  `redirect_maven_trusted_checksums_invalid_hash`. `vex` takes a pin's checksum as the
+  and warns `redirect_maven_trusted_checksums_invalid_hash`; a line an earlier run wrote
+  for that suffixed version goes once the pin lands or is in place, and stays untouched
+  for a dep the run refuses or skips. `vex` takes a pin's checksum as the
   content the project pins only when the pin is known to be enforced: `maven.config`
   enforces the file as Maven 3.9+ reads it (all five settings above with the values
   hosted writes, the directory in either form; `failIfMissing` aside), and the Maven the
@@ -1302,8 +1713,8 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   included. The patch resolves only at its suffixed version, which the mirror does not
   hold, so a project wired behind such a mirror **fails to build**. `scan --mode hosted`
   therefore reads the Maven settings of the machine it runs on before it writes a Maven
-  pin, and wires nothing for a patch whose repository a mirror would take over: the
-  poms and `.mvn/` stay as they are, the scan exits 0, and
+  pin, and wires nothing for a patch whose repository a mirror would take over: the run
+  writes nothing for it (no pin in a pom, no line or file under `.mvn/`), exits 0, and
   `redirect_maven_mirror_captures_repository` names the mirror, the settings file that
   declares it, and the two ways forward:
   - **Leave the repository out of the mirror.** Add `!socket-patch-<uuid>` to its
@@ -1337,7 +1748,9 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   behind a mirror that takes every repository, and a project skipped here may have built
   there. The in-memory engine (a Socket-opened pull request) reads no settings at all.
   A project an earlier scan wired is left as it is and reported the same way, and is no
-  longer counted as redirected or attested by that scan's `--vex`. The skip is only for
+  longer counted as redirected or attested by that scan's `--vex`. Its warning also says
+  that the earlier wiring is still in the poms, that a build behind the mirror fails on
+  it, and how to take it out (`socket-patch rollback <purl>`). The skip is only for
   a patch that would get the repository: one the scan would not wire anyway (the build
   selects another version) is reported under its own reason.
 * **Gradle (hosted Maven).** Gradle builds get automated wiring, not a pasted snippet:
@@ -1352,6 +1765,307 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   warning; the feed + source mapping still force the patched copy).
 
 * **NuGet package signatures.** The server constructs the patched `.nupkg` and removes invalidated upstream signatures. The CLI verifies and stores the served archive without repacking it. Vendoring uses a folder feed with source mapping; installations requiring signed packages need an appropriate server artifact and signing policy.
+
+## Bazel workspaces: NuGet
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+rules_csharp's `nuget.from_lock` tag (in `MODULE.bazel`) downloads every package of a
+`packages.lock.json` and fails the build on a file that does not match the lock's `contentHash`.
+All the `nuget.from_lock` tags of a workspace make one hub (rules_csharp 0.5.0):
+
+- It has one list of package sources, which it asks before nuget.org. Each tag in turn puts
+  its `feeds` in the place of that list, and then the sources of the `nuget.config` it names
+  as `nuget_config`. So the last tag that has either decides.
+- It holds a package to the `contentHash` of the first lock that names it.
+
+Hosted mode re-pins the `contentHash` of a patched package in the project's locks and names the
+Socket source of the patch in the project's `nuget.config`. A hub that reads a re-pinned lock
+and not that file downloads the upstream package and refuses it. A hub that reads the file and
+has the package from a lock the run did not re-pin downloads the patched package and refuses
+that. Either way the next `bazel build` fails with "the downloaded package does not match its
+contentHash in packages.lock.json".
+
+So `scan --mode hosted` and `get --mode hosted` read the tags, and write nothing for a NuGet
+package that the hub would not take: no `nuget.config`, no re-pinned lock. The package is
+`skipped` (`redirect_unconfirmed`), the run exits 0 as for any other package hosted mode does
+not pin, and one warning per package names the tag by its file and line and the way on.
+
+### The hub does not read the config
+
+`redirect_bazel_nuget_config_undeclared`. The common case is a tag that names no
+`nuget_config`, and the warning names the attribute to put on it:
+
+```starlark
+nuget.from_lock(
+    nuget_config = "//:nuget.config",
+    packages_lock_json = "//:packages.lock.json",
+)
+```
+
+With the attribute, the same command names the Socket source in that `nuget.config`, which it
+creates where the project has none, and re-pins the lock, and the next build takes the patched
+package from the Socket source (rules_csharp 0.5.0 on Bazel 9.3.2, 8.8.2 and 7.7.2). That
+build updates `MODULE.bazel.lock`, which records the two files: commit all three with
+`MODULE.bazel`. The label is the one of the project's own config, in the package of the lock's
+label: the file of NuGet's spellings (`nuget.config`, `NuGet.config`, `NuGet.Config`) that the
+project directory holds, as the directory spells it, or `nuget.config` where it holds none.
+Where the tag does not name its lock as a label in a plain string, or the config lies outside
+the package of that label, the warning names the file and leaves the label to you.
+
+The other cases, each with its own way on in the warning:
+
+- **The tag that decides names another file.** Where that file is a NuGet config in a directory
+  above the project, as with one `nuget.config` for several projects, run the command in that
+  directory (`--cwd`): hosted mode then writes the file the tag reads. Otherwise put the
+  attribute on that tag and name in the project's config the package sources of the other file
+  that the build needs, because the hub takes its sources from one file.
+- **The tag that decides has `feeds` and no `nuget_config`.** Put the attribute on it and name
+  its feeds in the project's config: the sources of a `nuget_config` stand in the place of
+  `feeds`.
+- **A tag has `feeds`, and the config names no package source.** A config without a source
+  leaves the `feeds` of the tags as they are; the first source in it takes their place. So
+  hosted mode does not name the Socket source there until the config names those feeds: name
+  them and run the command again.
+- **A tag is not written out:** it stands in a comprehension or a condition, passes `**`, or
+  has a `nuget_config` that is a constant or an expression. socket-patch evaluates nothing, so
+  it cannot tell which file the hub reads, and a build that may break outranks a patch that is
+  missed and explained. Write the tag as a call of its own, with the attribute in a plain
+  string.
+
+### Another lock holds the package
+
+`redirect_bazel_nuget_lock_not_repinned`. A hosted run re-pins the locks of the projects in the
+directory it runs in. Where another tag reads a lock outside that run which holds the package
+at the same version with another `contentHash`, and the hub reads that lock first, the hub
+would hold the patched package to the upstream `contentHash`. Hosted mode then writes nothing
+for the package and names the tag and the lock. Run the command in a directory above both
+locks (`--cwd`) that holds a solution file or a `nuget.config`, which is what makes hosted mode
+look for projects below it: there it re-pins the lock of every project. Where the tags are in
+more than one file their order is not known, and such a lock stands against the pin wherever
+its tag is; a lock that cannot be read counts as one that holds the package. So does the lock
+of a tag that does not name it as a label in a plain string, beside a tag that names a lock of
+the project: the warning says to write that label out.
+
+### What is read, and what is not
+
+The tags are read from the checkout: the root `MODULE.bazel` and the files it includes, under
+whatever name the file gives the `nuget` extension of `rules_csharp`, and the locks the tags
+name. Nothing is evaluated and no Bazel is run.
+
+- **Nothing changes** for a project in no Bazel workspace (the rule is under
+  [Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore)), for one that restores
+  into no lock file, and for one whose locks no `nuget.from_lock` call names, which Bazel does
+  not build. A tag whose `packages_lock_json` is not a label in a plain string may name any
+  lock, and counts as one that names the project's where no tag names a lock of the project.
+  Nothing changes either for a package that no lock of the project which a tag reads holds:
+  the hub does not build it from this project.
+- **Hosted mode writes** when every `nuget.from_lock` is a call of its own and the last one
+  that has a `nuget_config` or `feeds` names the project's config as a label in a plain string
+  (`//:nuget.config`, `@//:nuget.config`, or with the root module's own name; in another case
+  too, unless the directory holds both spellings, or one that is not NuGet's on a disk that
+  does not fold case, beside which hosted mode writes a file of its own). Where the tags are
+  in more than one file,
+  every tag that has either must name the config. A tag that reads another lock and names the
+  config serves, unless its lock holds the package as above.
+- **A part of `MODULE.bazel` that socket-patch cannot read** (a `bazel_dep` whose name is an
+  expression, an `include` it cannot follow) can hide a tag and changes nothing else: where
+  the tags that are read show that the hub reads the config, hosted mode writes.
+- **Not seen:** a tag of another Bazel module, whose sources and locks the hub takes as well; a
+  tag that an unreadable part of `MODULE.bazel` hides; a lock in another repository; what the
+  command line or an rc file tells Bazel; and what a directory of `local_package_dirs` holds.
+  The hub asks those directories before every source, so with the upstream package in one the
+  build fails on a re-pinned lock (measured on Bazel 9.3.2). The warning says so in a workspace
+  that has the attribute; where the tags show that the hub reads the config, hosted mode
+  writes as it does without Bazel.
+- **Not covered:** a release of rules_csharp after 0.5.0 that gives each `name` of
+  `nuget.from_lock` a hub of its own, where the two rules above hold per name and the tags are
+  still read as one hub; a Bazel workspace below the directory of the run, whose tags are not
+  read while the locks of its projects are re-pinned with the others; a project below the root
+  of a workspace that is in no git checkout, because a workspace is looked for only up to the
+  root of the project's checkout; and a project whose own locks no tag reads while a tag names
+  its `nuget.config` and reads another lock that holds the package. Hosted mode writes in each
+  as it does without Bazel.
+- A pin that an earlier release wrote in such a workspace stays in the two files: `socket-patch
+  rollback` takes it out, and the attribute makes the build read it.
+- **A package of the project is vendored.** The block of vendored mode (below) is the hub's
+  last tag, and its `feeds` stand in the place of the config's sources. Hosted mode then
+  writes nothing for another package of the project and says so: vendor that package too, or
+  take the vendored ones out and run the command again.
+
+### Vendored mode under a rules_csharp hub
+
+Vendored mode commits the patched package under `.socket/vendor/nuget/<uuid>/`, names that
+folder as a package source in `nuget.config`, and re-pins the lock. NuGet takes a folder as a
+source. The hub reads the same line as the URL of a feed: after a vendored run that exited 0,
+the next `bazel build` crashed Bazel 9.3.2 in the module extension and failed on 8.8.2 and
+7.7.2 with `Bad URL: .socket/vendor/nuget/...`.
+
+So in the root of a Bazel workspace whose `nuget.from_lock` reads the project's lock, `scan
+--mode vendored`, `get --mode vendored` and `vendor` write three things differently:
+
+- The package lies where a feed of the hub has one:
+  `.socket/vendor/nuget/<uuid>/<id>/<version>/<id>.<version>.nupkg`, with the id in lower case.
+  It is the one copy.
+- `nuget.config` names that directory, `.socket/vendor/nuget/<uuid>/<id>/<version>`, so
+  `dotnet restore` outside Bazel takes the same file.
+- One block is appended to the root `MODULE.bazel`, after one blank line:
+
+```starlark
+# >>> socket-patch: NuGet patches for Bazel (managed block: socket-patch writes and removes it) >>>
+socket_patch_nuget = use_extension("@rules_csharp//csharp:extensions.bzl", "nuget")
+socket_patch_nuget.from_lock(
+    feeds = [
+        "file:.socket/vendor/nuget/<uuid>",
+        "https://api.nuget.org/v3/index.json",
+    ],
+    packages_lock_json = "//:packages.lock.json",
+)
+# <<< socket-patch <<<
+```
+
+The block is a second `nuget.from_lock` of the same hub, after every tag of yours, so its
+`feeds` are the ones the hub asks: first the folder of each vendored patch, which Bazel reads
+from the root of the workspace, then the sources the hub had without the block (those of your
+tag's `nuget_config`, or else its `feeds`). It carries the label of your `use_extension`, your
+`packages_lock_json`, and your hub's `name` where the tag gives one. No call of yours is
+edited, and nothing is written to `.bazelrc` or `.bazelignore`: the folder holds no BUILD
+file, and `bazel query //...` lists what it listed.
+
+The build then takes the committed package and asks no host for it: with the patch host
+unreachable, from a new output base, with the package in no repository cache (rules_csharp
+0.5.0 on Bazel 9.3.2, 8.8.2 and 7.7.2). A committed package that is changed or missing fails
+the build, over the lock's `contentHash` or the sha256 that `MODULE.bazel.lock` records; it is
+never replaced by the upstream package. The one exception is a machine whose repository cache
+holds the package under the sha256 that `MODULE.bazel.lock` records: Bazel builds the cached
+file there, which is the patched one, and does not read the folder. `vendor --check` catches a
+changed or missing copy on every machine. Commit `.socket/vendor`, `nuget.config`, the lock
+and `MODULE.bazel` together.
+
+`vendor --revert`, `rollback` and `remove` take the folder of a patch out of the block, and
+the block goes with its last folder: `MODULE.bazel` is then byte for byte what it was. With
+one vendored patch every other file is too. With several, `nuget.config` can keep the source
+mapping that the first of them created, as it does without Bazel: `vendor --revert` and
+`rollback` leave it, and so does `remove` in the order the patches were vendored.
+
+A block that was changed by hand is not taken out, and then nothing is: the three commands
+fail (`revert_failed`, `vendor_revert_failed`), name the line of the block and leave every
+file as it is. With the lock restored beside such a block, the hub would hold the committed
+package to the upstream `contentHash` and the build would fail. Put the block back as
+socket-patch wrote it, or delete it, and run the command again.
+
+A `nuget.config` that was written anew since the vendored run, and still names the folder, is
+left as it is with a warning (`vendor_lock_entry_drifted`), as without Bazel. Its lock pin and
+its package stay with it, and so does the block: the hub takes the package through the block
+alone, and `dotnet restore` and the Bazel build both keep the patched package.
+
+`vendor --check`, `list` and `vex` see the package as any vendored NuGet package. A later
+vendored run keeps the block in step with your tag: a source you add to `nuget.config`
+reaches the hub once socket-patch has run again. A later patch of the same package takes the
+place of the earlier one's folder in the block.
+
+**Where it declines.** The block is written only where the checkout shows that it works.
+Elsewhere every command that would vendor the package reports it `failed` with
+`vendor_nuget_bazel_workspace` and exits 1; it downloads nothing and writes nothing, and a
+package that is pinned hosted stays pinned. With `--dry-run`, `scan` and `get` list the package
+and exit 0. The message names the reason, with the file and line where there is one, and
+`--mode hosted`. The reasons:
+
+- The project is not the root of its Bazel workspace, or another Bazel workspace lies above
+  it in the checkout.
+- The workspace has more than one `nuget.from_lock`, or socket-patch cannot read with
+  certainty which tags it has.
+- The tag is not a call of its own with every argument written out, or it is called on a
+  `use_extension` that is isolated or a dev dependency.
+- The tag has `local_package_dirs`: the hub asks those directories before every feed, and
+  with the upstream package in one the build fails on the re-pinned lock. Or it has `netrc`
+  or `auth_patterns`, which the block was not built with.
+- Its `nuget_config` cannot be read, or a package source cannot stand in a string.
+- The tag has `feeds` and names a `nuget_config` that has no package source. Vendored mode
+  names its folder in that file, and rules_csharp takes the sources of a `nuget_config` in
+  place of `feeds`: a later run would write the block without those feeds. Name the feeds in
+  the file.
+- `MODULE.bazel.lock` does not show that Bazel selected rules_csharp 0.5.0. Build once, so
+  that Bazel writes its lock.
+- The checkout does not name Bazel 9.3.2, 8.8.2 or 7.7.2 in `.bazelversion` or `.bazeliskrc`.
+  The block rests on Bazel reading a relative `file:` URL from the root of the workspace,
+  which Bazel does not document, and Bazel 9.1.0 has other code for such a URL than its
+  neighbours. So no other release is taken, and a checkout that names none is declined.
+- An rc file of the checkout names `--repository_disable_download` or `--vendor_dir`, or a
+  directory at the root is a vendor directory of Bazel's (it holds `VENDOR.bazel`).
+- An rc file of the checkout names a remote downloader (`--experimental_remote_downloader`),
+  which takes no `file:` feed. By Bazel's source, 7.7.2 hands it the folder, which it cannot
+  read, and 8.8.2 and 9.3.2 download every package of the lock without it. That is read and
+  not built.
+- `MODULE.bazel` is a symbolic link, or its block was changed by hand.
+- `MODULE.bazel` holds the block, and the `nuget.from_lock` it was written beside is gone.
+  The block is a `nuget.from_lock` of the hub itself: it still hands the lock to
+  rules_csharp, with the folders of the packages vendored before as its feeds, and a package
+  vendored now would not be among them. Put the tag back, or take the vendored packages out
+  with `socket-patch vendor --revert`, and run the command again.
+- No tag that reads the lock is found, and one may be hidden. `MODULE.bazel`, or a file it
+  includes, is there and is not read as a whole: a link that leads out of the workspace, a
+  file over 1 MiB, one that is not UTF-8 or cannot be parsed, an `include` that is not
+  followed. Or the workspace names rules_csharp, and a part of those files cannot be read
+  with certainty: an `include` of a file that does not exist, a use of the extension that is
+  no call of a tag. A hub that such a part declares does not get the package, and its build
+  fails: on the upstream package, which no longer matches the re-pinned lock, or on the
+  folder that `nuget.config` names, which it reads as a URL. The message names what could
+  not be read.
+- A lock spells the package's version otherwise than NuGet writes it (`1.2.3.0` for `1.2.3`).
+  The hub asks its feeds for the version as the lock spells it, and the folder of the patch
+  holds the version as `dotnet restore` writes it. Run `dotnet restore`, which rewrites the
+  lock.
+
+`--allow-vendored-in-bazel` (or `SOCKET_ALLOW_VENDORED_IN_BAZEL=1`) lifts the decline. The
+package is then vendored as in a project without Bazel, which the hub does not take: that is
+for a project whose lock a tag names and which Bazel does not build. A package that was
+vendored that way, or by an earlier release, stays as it is on later runs, without a block;
+`vendor --revert` and a new vendored run give it the layout above.
+
+Nothing changes for a NuGet project in no Bazel workspace, and for one whose locks neither a
+`nuget.from_lock` nor the block reads, where no tag can be hidden: the package lies in the
+folder of the patch, and no line of `MODULE.bazel` is written. That includes a workspace that
+does not name rules_csharp and whose files are all read as a whole: a part of them that
+cannot be read with certainty is then about no hub. For a project that Bazel does not build
+and that is declined all the same, pass `--allow-vendored-in-bazel`, or set
+[`SOCKET_NO_BAZEL`](#bazel-workspaces-a-project-that-bazel-does-not-build).
+
+**Limits.**
+
+- The block works in the root module only. In a workspace that depends on this one as a
+  module, Bazel reads the folder from the other root and the build fails. Hosted mode works
+  there.
+- A module this workspace depends on may have a `nuget.from_lock` of its own with
+  `nuget_config` or `feeds`. The hub takes that tag after the block and drops the block's
+  feeds, and the build fails on the re-pinned lock. Hosted mode fails the same way there.
+- A build with `--nofetch` in an output base that built the unpatched project, and a build
+  from a vendor directory made before the patch (`--vendor_dir` with `--nofetch`), build the
+  unpatched package and exit 0, with a warning of Bazel's. Such a build still rewrites
+  `MODULE.bazel.lock` to the pins of the patched package. Fetch again, or run `bazel vendor`
+  again. socket-patch sees `--vendor_dir` and `--repository_disable_download` in an rc file
+  and a vendor directory at the root of the workspace; it does not see `--nofetch`, in an rc
+  file or on a command line.
+- A checkout that is deleted and made again at the same path under a running Bazel server
+  does not find the committed package until the server has restarted (`bazel shutdown`). The
+  build fails; it does not take the upstream package.
+- `MODULE.bazel.lock` is stale right after the run, as after a hosted run: a build with
+  `--lockfile_mode=error` fails until a build that may update the lock has run and the lock
+  is committed. That build needs a registry for the other packages and no patch host.
+- When the module extension runs, Bazel prints three `WARNING: Download from file:...` lines
+  for every other package of the lock, which the folder does not hold, for each vendored
+  patch.
+- A source you add to `nuget.config` reaches the hub only after socket-patch has run again.
+- An earlier release of socket-patch does not know the layout or the block. On a checkout
+  that this one vendored, its `vendor --check` fails (`vendor_check_failed`), its vendored
+  run writes a second copy of the package in the folder of the patch, and its
+  `vendor --revert` exits 0, restores the lock and leaves the block and the package: the Bazel
+  build then fails on the lock's `contentHash` (measured on Bazel 9.3.2). Undo with the
+  release that vendored.
+- Measured on macOS arm64, with packages that carry no signature.
+
+[`e2e_bazel_build/nuget.rs`](../crates/socket-patch-cli/tests/e2e_bazel_build/nuget.rs) runs
+the vendored flow on a real Bazel: `nuget::vendored_from_lock`.
 
 ## Gradle
 
@@ -1377,10 +2091,43 @@ then `.gradle` in the account's home directory. On Unix that is the passwd entry
 `$HOME`; when they differ, scan notes `gradle_user_home_differs`.
 
 `~/.m2` here means the Maven local repository, found the way Maven finds it:
-`MAVEN_REPO_LOCAL`, then `-Dmaven.repo.local` in `MAVEN_ARGS` or `MAVEN_OPTS`, then
+`MAVEN_REPO_LOCAL`, then `-Dmaven.repo.local` in `MAVEN_ARGS` (the command line), in
+the project's `.mvn/maven.config`, or in `MAVEN_OPTS`, in that order, then
 `<localRepository>` in `~/.m2/settings.xml`, then in the install's `conf/settings.xml`
 (`MAVEN_HOME` or `M2_HOME`), then `.m2/repository` in `user.home`. `M2_HOME` itself
 never names a local repository. On Windows `user.home` is `USERPROFILE`, not `HOME`.
+
+`.mvn/maven.config` is read only for a Maven build, where Maven itself reads it: a
+project with a `pom.xml` and no Gradle or Scala-tool build beside it. A Gradle
+build's `mavenLocal()` never reads the file, so a Gradle project below a directory
+that holds one keeps the environment's repository. The file is the one Maven's
+launcher finds from the project directory: in the nearest directory at or above it
+that holds a `.mvn` directory. It is read the way the project's Maven reads it:
+
+- Maven before 3.9 splits the whole file on whitespace and fills in nothing.
+- Maven 3.9 and later takes each line as one argument (`#` starts a comment), so a
+  value runs to the end of its line, and from 3.9.2 fills in
+  `${session.rootDirectory}`, `${session.topDirectory}`, `${user.home}` and
+  `${env.NAME}`.
+
+For both, the last `-Dmaven.repo.local=` wins, a placeholder nothing defines stays in
+the path as written, and a relative path (an empty one included) is taken from the
+project directory, where Maven runs. The Maven Wrapper's version says which reading
+applies. Without a wrapper, when the two readings differ, the one whose directory
+exists is used. When both exist no repository is guessed at: nothing in `~/.m2` is
+scanned or patched and the run warns `maven_local_repository_undetermined`; set
+`MAVEN_REPO_LOCAL` to choose. A `--global` run reads no project's config. Maven
+before 3.9 does not read `MAVEN_ARGS`; socket-patch reads it whatever Maven is
+installed.
+
+This means a project's `.mvn/maven.config` chooses where agent mode writes. It can
+point `apply`, `rollback` and `remove` at any directory laid out as a Maven
+repository, including one outside the project and outside your home directory, exactly
+as it points Maven there when the project is built. In that directory socket-patch
+does what it does in `~/.m2`: it replaces a jar that matches the known original of a
+patch with the patch service's build of it, rewrites the checksum files beside it
+(`.sha1`, `.md5`), and restores both on rollback. Set `MAVEN_REPO_LOCAL` to name the
+repository yourself, whatever the project's config says.
 
 A Gradle-only build reads `~/.m2` only through `mavenLocal()`. Scan looks for it in
 every settings, build, `buildSrc`, included-build, applied and init script, including
@@ -1395,8 +2142,24 @@ cannot be read literally, `~/.m2` stays in the scan and scan notes
 `apply` patches every copy the build consumes. Gradle keeps one hash directory per
 download of a version, and each one holding the patched files is patched. Records
 keyed by members inside a jar swap in the patch service's build of the whole jar, so
-they need network access (`jvm_agent_service_required` offline). The original is
-backed up under `.socket/jvm-originals/` and `rollback` restores from it. `rollback`
+they need network access (`jvm_agent_service_required` offline). Before the swap the
+service's jar is compared with the installed one member by member: everything the
+JVM would load outside the patched members and signature files must be identical, or
+that copy is left alone (`jvm_agent_service_jar_mismatch`, naming the members). A
+signed jar the patch service signed again (a security provider such as Bouncy
+Castle's) may also differ in its manifest, as that signing leaves it: digest lines
+changed for the patched members and added for the others, and sections added for
+entries the manifest did not list. Nothing else of the manifest may differ; the CLI
+contract has the rule. Jars
+of up to 200,000 entries and 1 GiB inflated are handled; one past that is
+`jvm_jar_too_large`. The original is
+backed up under `.socket/jvm-originals/` and `rollback` restores from it. A `~/.m2`
+jar that another project (or an earlier workspace over a cached `~/.m2`) patched has
+no backup in this project: online, `rollback` downloads the original from the
+registry and uses it only when it matches the registry's checksum and is the jar the
+copy was patched from; otherwise it fails with `jvm_jar_backup_missing` and says how
+to recover (roll back from the project that applied the patch, or delete the version
+directory so the build downloads the jar again). `rollback`
 and `remove` restore every patched writable copy, including a `~/.m2` copy the build
 no longer reads (an earlier apply patched it while `mavenLocal()` was declared).
 Such a copy never fails the run: one another build re-patched or rebuilt, or whose
@@ -1510,6 +2273,11 @@ classifier jars the tree serves, get a checksum. Refusals use `vendor_jvm_shape_
 `.gitignore` (`!*`) so a `*.jar` rule (GitHub's stock Java.gitignore) cannot drop the
 vendored jars from the commit; a rule that ignores `.socket/` itself is refused
 (`vendor_artifact_gitignored`) before anything is written.
+
+In a Bazel workspace whose rules_jvm_external hub builds the artifact from a lock, vendored
+mode also commits the jar for that hub, and it is the only thing it does in a checkout that
+has no Maven, Gradle, sbt or scala-cli build: see
+[Bazel workspaces: Maven](#bazel-workspaces-maven).
 
 ### VEX
 
@@ -1682,6 +2450,1196 @@ the repository list, so it is left as a
   version, and always for a build whose projects cannot be read statically
   (`projectMatrix`, `crossProject`, a computed `Project(...)`). The note
   names the cause and its remedy.
+
+## Bazel workspaces: what is supported
+
+**Everything socket-patch does differently because a project is in a Bazel workspace is
+experimental** (see the [v5 support tiers](#v5-support-tiers)): the modes this section
+describes, what `vex` says there, the `.bazelignore` lines, and the refusals and warnings
+that only a Bazel workspace brings, also for a project in the workspace that Bazel does not
+build. It is new, each ruleset is an integration of its own, and a Bazel build fails late:
+a command can exit 0 and the build after it can still fail or take the unpatched package,
+in any shape the table below does not list as Supported (the known problems name some). So
+what the commands do there, the files they write and the words of their refusals can
+change in any v5.x release. After a command, build with Bazel before you commit the result.
+None of it applies to a project that is in no Bazel workspace: there socket-patch does what
+the rest of this page says.
+
+A Bazel build takes each package from what a ruleset reads in the checkout (a lock, a call in
+`MODULE.bazel`), in a repository of Bazel's own, and not from the copies a package manager
+installed. So the [matrix at the top](#mode--ecosystem-matrix) does not carry over to a
+project that Bazel builds: this table takes its place there. A project that sits in a Bazel
+workspace and that Bazel does not build keeps the matrix at the top.
+
+| Ecosystem, and how Bazel takes its packages | Hosted | Vendored | Agent | VEX |
+|---|---|---|---|---|
+| npm: aspect_rules_js `npm.npm_translate_lock` over a pnpm lock | Supported with `pnpm-workspace.yaml` in the `data` of a hub that runs pnpm 11 or later | Supported | Not supported | Supported |
+| PyPI: rules_python `pip.parse` over a requirements file | Supported | Supported with rules_python 2.5.0 | Not supported | Supported |
+| Go: gazelle `go_deps.from_file` over `go.mod` | Supported | Supported | Not supported | Supported with a hosted or vendored patch |
+| RubyGems: rules_ruby `ruby.bundle_fetch` over `Gemfile.lock` | Supported with no `gem_checksums` on the call, or with one written out in the call that does not name the gem or holds it to the patched gem's sha256 | Supported with the Bazel release named in `.bazelversion` | Not supported | Supported |
+| Cargo: rules_rust `crate.from_cargo` over `Cargo.lock` | Supported with `cargo_config` on the hub | Supported | Not supported | Supported |
+| NuGet: rules_csharp `nuget.from_lock` over `packages.lock.json` | Supported with `nuget_config` on the tag | Supported with the Bazel release in `.bazelversion` | Not supported | Supported; for a hosted patch, with no restored copy on the machine |
+| Composer: a rule of your own that runs `composer install` from `composer.lock` | Supported | Not supported | Not supported | Supported with a hosted patch |
+| Maven: rules_jvm_external `maven.install` with a `lock_file` | Supported with Bazel 7.4.0 or later | Supported with Bazel 7.4.0 or later | Not supported | Supported |
+
+These words are the table's own, not the [v5 support tiers](#v5-support-tiers). In
+particular "Not supported" does not mean that the command refuses: in several cells it runs,
+exits 0 and leaves a build that fails (the known problems below). What a cell says:
+
+- **Supported**, for hosted and vendored mode: after the one command of the mode
+  (`scan --mode hosted` or `scan --mode vendored`; for Maven
+  `get <purl> --mode hosted` or `get <purl> --mode vendored` at the Bazel root), the next
+  `bazel build` takes the patched package with no other step, and the undo (`rollback`,
+  `vendor --revert`) brings the upstream build back. The one exception is a build that may
+  not update Bazel's own lock (see below). A test builds exactly that on a real Bazel, for
+  the shape the list below names.
+- **Not supported**: socket-patch promises nothing about what a Bazel build holds after the
+  mode ran, so do not use it for a package that Bazel builds. In most of these cells the
+  patch does not reach the build, or the build breaks (see the known problems below).
+  Vendored mode for PyPI and Composer declines instead: the command exits 1 and
+  writes nothing. For PyPI that is where the call of the row reads a file the
+  run would rewrite
+  ([Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode)),
+  for Composer in every Bazel workspace ([Bazel workspaces: Composer](#bazel-workspaces-composer)).
+  For PyPI it declines outside the condition of its cell, which
+  [Bazel workspaces: PyPI vendored mode as a download cache](#bazel-workspaces-pypi-vendored-mode-as-a-download-cache)
+  spells out.
+  Vendored mode for RubyGems declines the same way wherever the condition of its cell, or
+  another one of
+  [Bazel workspaces: RubyGems vendored mode](#bazel-workspaces-rubygems-vendored-mode), does
+  not hold.
+- **Supported**, for VEX: `socket-patch vex` and `--vex` say `not_affected` of a package the
+  Bazel build takes patched, and `affected` of one whose patch Bazel does not build.
+  [Bazel workspaces: VEX](#bazel-workspaces-vex) has the cases and the limits; a gem vendored
+  with `--allow-vendored-in-bazel` is one of the limits. The NuGet cell names another: of a
+  hosted patch `vex` writes no document on a machine whose NuGet folder still holds the
+  unpatched package (the last list below). For Maven,
+  [Bazel workspaces: Maven](#bazel-workspaces-maven) says what `vex` checks of the hub before
+  it attests an entry, and that it says `affected` of a patch that only a Maven or Gradle
+  build holds while a pinned hub fetches the jar.
+- **Supported with a condition**, for VEX: under the condition the cell names, the document
+  says `not_affected` of a package the Bazel build takes patched, and a test holds it to
+  that. It does not say `affected` of a
+  package whose patch is in no build of Bazel's, one that is only in an installed copy, say:
+  of that package it still says `not_affected`. Do not publish that document.
+
+**Agent mode is not supported for Bazel builds, in any ecosystem.** Agent mode is made for
+the copies a package manager installed: `socket-patch apply` patches them after each install.
+A Bazel build takes its packages from what its rulesets read and runs no such step. Whether
+an agent-mode patch reaches a Bazel build differs from one ruleset to the next, and no
+release promises it for any of them. Use hosted mode for a package that Bazel builds, or
+vendored mode where the table lists it. Agent mode stays what it is for whatever uses the
+installed copies outside Bazel.
+
+What the table was tested with:
+
+- **Bazel** 9.3.2, 8.8.2 and 7.7.2 on Linux, and 9.3.2 on macOS (not Composer); Maven also
+  on 7.4.0. Every row is a workspace under Bzlmod (`MODULE.bazel`): nothing is tested for
+  dependencies that a `WORKSPACE` file declares.
+- **npm**: aspect_rules_js 3.6.0, `npm.npm_translate_lock(pnpm_lock = "//:pnpm-lock.yaml")`
+  without `update_pnpm_lock`, and a lock of `lockfileVersion: '9.0'`. Hosted mode there both
+  with the pin it writes beside `trustLockfile: true` and with the lock it routes through a
+  named registry, and with that pin beside a `patches` entry of the hub for the package.
+  Hosted mode also with `update_pnpm_lock = True`, where rules_js runs a
+  pnpm of its own: with the pnpm it picks itself (10.34.9) and no `data`, and with pnpm
+  11.28.10 and `pnpm-workspace.yaml` in `data`, pinned and routed, that pnpm stated by
+  `pnpm_version`, by `pnpm_version_from` and by a `use_pnpm` label.
+  [Bazel workspaces: npm](#bazel-workspaces-npm) says what hosted mode does on such a hub.
+- **PyPI**: rules_python 2.5.0-rc4, `pip.parse(requirements_lock = "//:requirements.txt")`,
+  and a root `requirements.txt` with hashes. Vendored mode pins the wheel by its URL, as
+  hosted mode does, commits it, and makes Bazel take the committed copy with a `--distdir`
+  line in [`.bazelrc`](#bazel-workspaces-pypi-vendored-mode-as-a-download-cache); the test
+  builds it with the patch host stopped.
+- **Go**: gazelle 0.54.0 with rules_go 0.65.0 (Bazel 9 and 8) and gazelle 0.45.0 with
+  rules_go 0.53.0 (Bazel 7), `go_deps.from_file(go_mod = "//:go.mod")` with
+  `go_deps.config(check_direct_dependencies = "error")`, and the module required directly in
+  `go.mod`. Vendored mode keeps its copy out of Bazel's packages with
+  [`.bazelignore`](#bazel-workspaces-bazelignore). Hosted mode for Go has the limit of the
+  matrix at the top: free-tier patches.
+- **RubyGems**: rules_ruby 1.0.0-rc2, `ruby.bundle_fetch` with `gemfile` and `gemfile_lock`,
+  with no `gem_checksums` or with one written out in the call that does not name the gem or
+  holds it to the sha256 of the patched gem, and a `Gemfile.lock` that has a `CHECKSUMS`
+  section. That section is what holds the patched gem to its sha256, in Bundler's step of
+  the build: with a lock that has none the build takes whatever the patch registry serves.
+  A gem that `gem_checksums` names is left as it is until its entry holds the sha256 of the
+  patched gem, and so is every gem beside a `gem_checksums` that is not written out in the
+  call: see [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems). Vendored mode:
+  that call with no `gem_checksums` and that lock, with the project at the Bazel root and
+  the Bazel release in `.bazelversion`; the files it writes were built with Bundler 2.6.9 in
+  the lock as well, written by hand;
+  [Bazel workspaces: RubyGems vendored mode](#bazel-workspaces-rubygems-vendored-mode) has
+  every condition.
+- **Cargo**: rules_rust 0.75.0 (Bazel 9 and 8) and 0.56.0 (Bazel 7), `crate.from_cargo` with
+  `cargo_lockfile = "//:Cargo.lock"`, `manifests = ["//:Cargo.toml"]` and
+  `cargo_config = "//:.cargo/config.toml"`, and no cargo-bazel lock (`lockfile`).
+- **NuGet**: rules_csharp 0.5.0, `nuget.from_lock` with
+  `packages_lock_json = "//:packages.lock.json"` and `nuget_config = "//:nuget.config"`.
+  `scan` finds a NuGet package only where a restore unpacked it (NuGet's global packages
+  folder, a folder that an `obj/project.assets.json` records, or a `packages` folder): on a
+  machine where only Bazel ever ran it finds none, exits 0 and writes nothing. Vendored mode
+  was tested for that one tag, with the project at the root of the workspace, a
+  `.bazelversion` that names one of the three releases, and the `MODULE.bazel.lock` of a
+  build. It keeps a block in `MODULE.bazel` there, and where the checkout does not show that
+  the block works it declines the package and writes nothing:
+  [Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub) has the block, every
+  reason to decline and the limits.
+- **Composer**: no ruleset builds PHP, so the two shapes are rules a project writes itself: a
+  repository rule that runs `composer install` from the committed `composer.lock` and takes
+  the lock with `rctx.read`, and a genrule that runs it in a build action. Composer 2 and PHP
+  are the machine's own. Run the command in the project's directory. A project that commits
+  its `vendor/` tree for Bazel to read is not one of the two.
+- **Maven**: rules_jvm_external 7.2 (Bazel 9), 6.9 (Bazel 8) and 6.5 (Bazel 7), a hub with a
+  `lock_file`. [Bazel workspaces: Maven](#bazel-workspaces-maven) says what the command
+  writes and when it declines; a hosted `scan` at the Bazel root finds a hub's artifacts, a
+  vendored one does not. Vendored mode keeps the committed jar out of Bazel's packages with
+  [`.bazelignore`](#bazel-workspaces-bazelignore). Bazel checks no digest of that jar when
+  it builds: `socket-patch vendor --check` does, so run it in CI.
+
+A ruleset, a release of one or a way of calling it that the list does not name is not tested.
+Treat it as not supported until a build after the command has shown you the patched package.
+
+Bazel's own lock: a command or an undo leaves `MODULE.bazel.lock` stale for PyPI on Bazel 8.5
+and later (hosted and vendored mode), for NuGet, and for Cargo under rules_rust 0.75.0. A build that may not update the
+lock (`--lockfile_mode=error`) fails until one that may, or
+`bazel mod deps --lockfile_mode=update`, has rewritten it. Commit the rewritten lock with the
+patch. The same holds for the file of hashes that rules_js keeps under `.aspect/` for a hub
+with `update_pnpm_lock`: a build that may not update it (`ASPECT_RULES_JS_FROZEN_PNPM_LOCK`)
+fails until one that may has rewritten it.
+
+Known problems. In each of these a command exits 0 today and the next Bazel build fails:
+
+- **Vendored mode for Composer, where its refusal is lifted or does not apply.** In a Bazel
+  workspace vendored mode declines a Composer package:
+  [Bazel workspaces: Composer](#bazel-workspaces-composer) has the refusal, what lifts it and
+  the cases it does not see. In those cases the command exits 0, and a Composer that a Bazel
+  rule runs in another directory fails the build with `Source path ... is not found`. Run
+  `socket-patch vendor --revert`, then `socket-patch scan --mode hosted`. A test of this
+  repository builds that failure on the three Bazel releases.
+- **Vendored mode for NuGet, where its refusal is lifted or does not see the cause.** For a
+  package of a rules_csharp hub, vendored mode keeps a block in `MODULE.bazel` or declines:
+  [Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub) has both. With
+  `--allow-vendored-in-bazel`, and for a package that an earlier release vendored, the folder
+  stands in `nuget.config` alone, rules_csharp reads it as a URL, and the build fails
+  (`Bad URL`, or a crash of Bazel 9.3.2; measured on the three Bazel releases). Run
+  `socket-patch vendor --revert`, then `socket-patch scan --mode vendored` without the
+  switch, or `--mode hosted`. With the block, the build fails in two shapes that the checkout
+  does not show: a workspace that depends on this one as a module, and a module this one
+  depends on that has a `nuget.from_lock` with sources of its own. It also fails after the
+  `vendor --revert` of an earlier release, which leaves the block and the package beside the
+  restored lock: undo with the release that vendored.
+- **A hosted Cargo pin that is already in the files, on a hub without `cargo_config`**, which
+  is the hub as the rules_rust README shows it: the hub's cargo does not see the patch
+  registry that `.cargo/config.toml` defines
+  (`registry index was not found in any configuration`). Hosted mode writes no such pin any
+  more (see the next list), and it leaves one that is there as it is and reports it applied.
+  Add `cargo_config = "//:.cargo/config.toml"` to the `crate.from_cargo` call and commit that
+  file, or run `socket-patch rollback`.
+- **Cargo on a hub with a cargo-bazel lock** (`lockfile`), in hosted and vendored mode: the
+  build stops at ``The current `lockfile` is out of date`` until the repin that message names
+  (`CARGO_BAZEL_REPIN=true bazel build ...`). After it the build is the patched one; in
+  hosted mode the hub needs `cargo_config` as well.
+- **A hosted NuGet pin that is already in the files, under a tag without `nuget_config`**:
+  Bazel asks nuget.org alone and the package fails the lock
+  (`does not match its contentHash in packages.lock.json`). Hosted mode writes no such pin
+  any more (see the next list), and it leaves one that is there as it is and warns
+  (`redirect_bazel_nuget_config_undeclared`). Give the tag
+  `nuget_config = "//:nuget.config"` and commit that file, which is the shape the table
+  lists; or run `socket-patch rollback`, which restores the lock and leaves the
+  `nuget.config` it created behind.
+- **`rollback` of a hosted gem whose `gem_checksums` entry you changed** to the sha256 of
+  the patched gem, as the scan's warning says to: the undo restores `Gemfile` and
+  `Gemfile.lock` and leaves the call, which then holds the upstream gem to the wrong sha256
+  (`Bundler found mismatched checksums`, or `Checksum was ... but wanted ...` on a machine
+  with an empty repository cache). Put the old sha256 back in the entry. See
+  [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems).
+- **A hosted gem that a call socket-patch does not read holds in `gem_checksums`** (a part
+  of `MODULE.bazel` it cannot read, and the cases under *Not seen* and *Not covered* of
+  [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems)): the scan pins the gem as it
+  does without Bazel, and the build fails in the same two ways, or, with a lock that has no
+  `CHECKSUMS` section, keeps the upstream gem. Change the entry by hand to the sha256 of
+  the patched gem (the scan wrote it for the gem in the lock's `CHECKSUMS` section, where
+  the lock has one), or run `socket-patch rollback`.
+- **A vendored gem that `gem_checksums` pins, after an undo.** Vendored mode declines such a
+  gem until the entry holds the sha256 of the patched gem, which you write. No undo puts the
+  old value back: after `vendor --revert`, `rollback` or `remove` the lock names the upstream
+  gem again and the build fails on the entry (`Checksum was ... but wanted ...`) until it
+  holds the upstream sha256 again or is deleted. The undo says so in a warning
+  (`vendor_gem_bazel_checksum_left`).
+- **Vendored npm on a hub with `update_pnpm_lock = True`** (measured with pnpm 9 and 10):
+  the pnpm that Bazel runs does not see `.socket/vendor`. Use hosted mode there.
+- **`rollback` of a hosted npm pin on such a hub that an earlier release wrote, where the
+  `pnpm-workspace.yaml` the hub lists holds only what hosted mode writes**: the undo removes
+  the file, and the call then names a missing one. Put the file back with a comment line in
+  it. Hosted mode pins nothing beside such a file now.
+- **Vendored Go with gazelle 0.36.0 or older**: `go_deps` rejects the directory `replace`
+  (`local file path not supported in replace directive`). Use hosted mode, or a gazelle of
+  the list above.
+
+In these a command exits 0 and the Bazel build passes on the unpatched package:
+
+- **Hosted Cargo on a hub without `cargo_config`.** The hub's cargo would not see the patch
+  registry, so hosted mode writes nothing for the crate and warns
+  (`redirect_cargo_bazel_config_unread`). Commit `.cargo/config.toml`, add
+  `cargo_config = "//:.cargo/config.toml"` to the `crate.from_cargo` call and run the command
+  again, or use vendored mode: see [Bazel workspaces: Cargo](#bazel-workspaces-cargo).
+- **Hosted NuGet on a tag without `nuget_config`.** Bazel would ask nuget.org alone, so
+  hosted mode writes nothing for the package and warns
+  (`redirect_bazel_nuget_config_undeclared`). Give the tag
+  `nuget_config = "//:nuget.config"` and run the command again: see
+  [Bazel workspaces: NuGet](#bazel-workspaces-nuget).
+- **Hosted NuGet on a machine without a restore.** `scan` reads no package out of
+  `packages.lock.json`, so where only Bazel ever ran it finds none and writes nothing. Run it
+  where `dotnet restore` has run.
+- **Vendored NuGet in a build that may not fetch.** `--nofetch` in an output base that built
+  the unpatched project, and `--vendor_dir` with `--nofetch` over a vendor directory made
+  before the patch, build the package Bazel already has, with a warning of Bazel's. Fetch
+  again, or run `bazel vendor` again. Vendored mode declines where it sees a vendor directory
+  at the root of the workspace or `--vendor_dir` in an rc file; it does not see `--nofetch`,
+  in an rc file or on a command line.
+- **Go, when another Bazel module of the build requires a higher version** of the patched
+  module: gazelle builds that version and drops the replacement. With
+  `go_deps.config(check_direct_dependencies = "error")` and the module required directly in
+  `go.mod`, as in the list above, gazelle fails the build instead.
+- **Hosted PyPI, when `pip.parse` takes the requirements of the build's platform from
+  another file** than the one socket-patch rewrote (`requirements_by_platform`,
+  `requirements_linux` and its siblings).
+- **Hosted npm on Bazel 7, where the hub has a `patches` entry for the package** and Bazel
+  has built the package before. For such a package rules_js unpacks the tarball when it
+  fetches it and hands the build a directory (3.6.0, read in its source; without the entry
+  it hands over the tarball), and Bazel 7 does not look into a source directory. So after
+  the scan Bazel 7 fetches the patched tarball and keeps the output it built from the
+  upstream one, and after `rollback` it keeps the patched output the same way. Run
+  `bazel clean` after the scan and after `rollback`. A machine that has not built the
+  package builds the patched one, and so do Bazel 8 and 9. `vex` reads the lock and says
+  `not_affected` in the meantime. A test builds this on Bazel 7.7.2. rules_js unpacks a
+  package with lifecycle hooks the same way, which was not measured.
+- **RubyGems, where Bazel does not fetch the hub again**: a hub pinned in a vendor directory
+  (`VENDOR.bazel`) that was made before the patch, and a build with `--nofetch` after an
+  earlier fetch, keep the gems they have, in every mode. Measured by hand on Bazel 9.3.2;
+  no test here runs it, and `vex` does not see it.
+
+[Bazel workspaces: VEX](#bazel-workspaces-vex) lists what the document says in such cases.
+
+And six that concern neither:
+
+- **Vendored PyPI is a download cache, not a lock that names the copy.** The line of
+  `requirements.txt` is the hosted one, so pip outside Bazel asks the patch host for the
+  wheel; Bazel replaces a changed or missing copy from the patch host, without a message,
+  when it can reach it (it never builds other bytes than the pinned wheel's); and a
+  downloader config that blocks the patch host fails the build although the copy is
+  committed, which is why vendored mode declines where an rc file of the checkout names
+  one or imports a file from outside the checkout. `socket-patch vendor --check` is what
+  holds the committed wheel to the patch: run it in CI.
+- **Vendored Cargo under rules_rust 0.75.0, with the `.bazelignore` line of the copies
+  commented out**: a build writes a `BUILD.bazel` into the committed copy, and right after it
+  `vendor --check` exits 1 (`vendor_inventory_mismatch`) and `vex` leaves the patch out,
+  although the build is the patched one. A second `scan --mode vendored` puts the copy right.
+  Under the line, which the scan writes, that file is no change of the copy: the check passes
+  and `vex` attests the crate. See
+  [Bazel workspaces: the build file in a vendored crate](#bazel-workspaces-the-build-file-in-a-vendored-crate)
+  for the other cases without the line.
+- **`vex` for a hosted NuGet patch**, on a machine whose NuGet folder still holds the
+  unpatched package, as the one that ran the scan does: it writes no document and exits 1
+  (`not_applied`), although the Bazel build is the patched one. Where that folder holds
+  nothing, as on a runner that only ran Bazel, it attests the package.
+- **Hosted NuGet prints the access token of the patch in the build's output.** rules_csharp
+  asks the Socket source for every package of the lock, and Bazel prints a warning with that
+  source's URL, the token in it, for each package the source does not hold.
+- **Vendored RubyGems and Bundler outside Bazel.** The lock names the committed gem by a
+  relative `file:` URL, which Bundler by itself does not install from: `bundle install` on a
+  machine that has not installed the gem fails, and so does every `bundle lock --update`,
+  until `vendor --revert`. On a machine that installed the gem before the patch, Bundler
+  keeps that installed copy: `bundle install` passes there and the program runs the
+  unpatched gem, with no error. The run says both in a warning. Hosted mode serves both
+  builds.
+- **Vendored RubyGems in an output base that fetched the gems before.** Bazel does not watch
+  the committed gem. When the gem alone changes afterwards (another commit with the same
+  `Gemfile.lock`, a damaged file), such an output base keeps building what it fetched, never
+  the changed bytes, until it fetches the hub again: after a change of `Gemfile.lock`, or
+  after `bazel clean --expunge`. The same holds the other way: an output base that fetched a
+  damaged gem keeps failing after `repair` put the gem right, until it fetches the hub
+  again.
+
+### Bazel workspaces: a project that Bazel does not build
+
+Whether Bazel builds a project is not in the checkout's files. socket-patch takes every project
+for one of a Bazel workspace when its directory, or one above it up to the root of its git
+checkout, holds a Bazel workspace file
+([the lookup](#bazel-workspaces-bazelignore)): a PHP or Maven service of a monorepo whose other
+parts Bazel builds, and a checkout that kept a `WORKSPACE` file from a trial, are such
+projects too. What the sections below then do for it:
+
+- Composer: vendored mode is declined until the lock names a vendored copy
+  ([Bazel workspaces: Composer](#bazel-workspaces-composer)).
+- RubyGems: where a `ruby.bundle_fetch` call reads the project's `Gemfile` and lock and the
+  checkout shows that it builds, vendored mode commits the gem as its archive, for the hub
+  ([Bazel workspaces: RubyGems vendored mode](#bazel-workspaces-rubygems-vendored-mode)).
+- PyPI and RubyGems: vendored mode is declined where a hub call of the workspace reads the
+  project's lock, or may read it
+  ([Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode)).
+  For a PyPI package it writes the wheel as a download cache of Bazel instead, with a line
+  in the `.bazelrc` at the Bazel root, where the checkout shows that this works
+  ([Bazel workspaces: PyPI vendored mode as a download cache](#bazel-workspaces-pypi-vendored-mode-as-a-download-cache)).
+- NuGet: for a package whose lock a rules_csharp `nuget.from_lock` reads, vendored mode
+  keeps a block in the root `MODULE.bazel`, or declines the package where it cannot show
+  that the block works. It also declines a package whose lock such a tag may read, behind a
+  part of the workspace files that is not read
+  ([Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub)).
+- Go, Cargo and Maven: the `.bazelignore` at the Bazel root gets two lines for each kind of
+  copy under `.socket` that a run wrote: the Go module copies, the vendored crates of a crate
+  hub, the jars that vendored mode keeps for a rules_jvm_external hub
+  ([Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore)).
+- npm: hosted mode writes nothing for a root pnpm lock whose rules_js hub may hide
+  `pnpm-workspace.yaml` from its pnpm, and routes a pnpm lock that a hub reads, or may read,
+  through a named registry only where the hub's build takes a routed lock
+  ([Bazel workspaces: npm](#bazel-workspaces-npm)).
+- Hosted mode leaves a crate, a NuGet package or a gem unpinned, with a warning, when a hub
+  call of the workspace may read the project's lock and is not written out plainly.
+- Maven: hosted and vendored mode patch a pinned rules_jvm_external hub that builds the
+  artifact, with an entry in the root `MODULE.bazel` (vendored mode also commits the jar
+  under `.socket/vendor/maven/`), and a run that does not patch such a hub says so, per
+  patch, when the hub builds the artifact, or may
+  ([Bazel workspaces: Maven](#bazel-workspaces-maven)).
+- VEX: a package is attested `affected` when a hub call names the project's lock, and a
+  Maven artifact when a pinned rules_jvm_external hub fetches its jar, whichever project of
+  the workspace holds the patch ([Bazel workspaces: VEX](#bazel-workspaces-vex)).
+
+`SOCKET_NO_BAZEL=1` in the environment switches all of it off (`1`, `true`, `yes`, `on`, `y`
+or `t`, in any case, as for the other switches that are read from the environment alone; an
+empty or any other value does not). Every command then does what it does for a project in no
+Bazel workspace: the same files, the same output, the same exit code, and no word about the
+variable. The in-memory engine asks its host for no Bazel file. A program that socket-patch
+starts inherits the variable, so a socket-patch which that program starts (a hook of a
+package manager) does the same. There is no flag for it: `vex --no-bazel` is the VEX
+step's own option and switches nothing else off. Set it only for a project that Bazel does
+not build. For one that Bazel builds, what it switches off is what keeps a command that exits
+0 from leaving a build that fails, or one that is not patched.
+
+The variable is for the whole run, and whether Bazel builds a project is a fact of each
+project. A bare `scan` covers every project of a checkout, so with the variable set a project
+that Bazel does build is treated the same: it loses every guard above, and the run still
+exits 0. Set it for runs in the directory of the project that Bazel does not build, not for a
+run over a checkout that also holds projects Bazel builds. There is no setting per project.
+
+A Maven patch shows what that means. With the variable set, `vendor` beside a Maven or Gradle
+build vendors for that build alone, as in a checkout without the workspace file: it edits the
+poms, writes the tree under `.socket/vendor/`, exits 0, writes nothing for a hub and says
+nothing of one. A Bazel build that is there after all then keeps the upstream jar of a patch
+the run reported as vendored. In a checkout that only Bazel builds, `vendor` refuses the patch
+for want of a build (`vendor_jvm_shape_unsupported`), as in any tree without a `pom.xml` or a
+Gradle build, and a hosted run leaves it unpinned.
+
+What an earlier run wrote for Bazel is still listed and undone with the variable set:
+
+- The block that hosted and vendored mode keep in the root `MODULE.bazel`
+  ([Bazel workspaces: Maven](#bazel-workspaces-maven)): `list`, `vex`, a scan, `vendor --check`
+  and `repair` read its entries as they do without the variable, an entry of hosted mode as a
+  hosted pin and one of vendored mode as the wiring of the jar committed under
+  `.socket/vendor/maven/<patch id>/`. An entry that no pinned hub takes any more still
+  attests nothing in `vex`, and `vendor --check` still names a vendored one. `rollback`
+  and `remove` take a hosted entry out; they and `vendor --revert` take a vendored entry out
+  with its directory and its ledger entry, and the checkout is as it was before the patch.
+  `repair` puts back a lost directory of a patch that only a hub takes. No entry is written or
+  replaced: `vendor` leaves a hosted entry where it is, a hosted run leaves a patch that
+  vendored mode keeps for a hub alone vendored, and a hosted scan takes no stale entry out.
+  Beside a Maven or Gradle build the hub's directory is a copy that only a `vendor` run
+  without the variable writes: one that was lost stays lost, `vendor --check` names it, and
+  the undo still takes its entry out.
+- The block that vendored mode keeps there for the NuGet packages of a rules_csharp hub
+  ([Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub)): `vendor --revert`,
+  `rollback` and `remove` take the folder of a patch out of it, and the block with its last
+  folder, as they do without the variable. No folder is added: a vendored run writes a
+  package as in a checkout without the workspace file.
+- A gem committed for a rules_ruby hub
+  ([Bazel workspaces: RubyGems vendored mode](#bazel-workspaces-rubygems-vendored-mode)):
+  `list` shows it as vendored and `vendor --check` holds it to the patch. `vendor --revert`,
+  `rollback` and `remove` put the `Gemfile` and its lock back and remove the committed gem,
+  and warn as they do without the variable where the `gem_checksums` of a call still hold
+  the gem to the patched one. No gem is committed this way.
+- The `.bazelignore` lines: no pair is added, and the pair of a copy that is gone is removed
+  by the command that removed the copy (`rollback`, `remove`, `vendor --revert`, `repair`, a
+  scan).
+- A PyPI wheel committed as a download cache
+  ([Bazel workspaces: PyPI vendored mode as a download cache](#bazel-workspaces-pypi-vendored-mode-as-a-download-cache)):
+  `list` shows it as vendored and `vendor --check` holds it to the patch. `vendor --revert`,
+  `rollback` and `remove` put the pin of `requirements.txt` back, remove the wheel and take
+  its line out of the `.bazelrc` at the Bazel root. No line is added.
+
+## Bazel workspaces: npm
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+aspect_rules_js reads the pnpm lock itself, so a hosted pin in `pnpm-lock.yaml` is what the
+build links, and no pnpm runs. One wiring differs. With `update_pnpm_lock = True` on
+`npm.npm_translate_lock`, rules_js runs a pnpm of its own during the build whenever the lock
+or a `package.json` is not what the hashes it keeps under `.aspect/` say:
+`pnpm install --lockfile-only`, in a directory that holds the lock, the `package.json` files
+and what the call lists as `data`, and nothing else of the checkout.
+
+pnpm 11 and later reject a lock that names the patch server unless `pnpm-workspace.yaml`
+holds `trustLockfile: true`, which hosted mode writes. A hub that does not list that file
+hides the setting from its pnpm, and the build fails (`ERR_PNPM_TARBALL_URL_MISMATCH`). For
+such a hub hosted mode therefore writes nothing for the project's root pnpm lock:
+`scan --mode hosted` and `get --mode hosted` exit 0, report each npm package of that lock as
+skipped (`redirect_unconfirmed`) and warn `redirect_pnpm_bazel_workspace_hidden`. A project
+that also has a lock of npm's gets no pin there either: a package that the unpinned pnpm
+lock still names is skipped as `redirect_unattributable`. The members' own locks of a
+workspace that keeps one lock per member (`sharedWorkspaceLockfile: false`) are pinned as
+without Bazel: the hub reads the root lock alone. The build stays the unpatched one that
+passes. The warning names the call by its file and line, as the file writes it, and the line
+to add to it; for a project below the Bazel root it says that its paths are from that root:
+
+```starlark
+npm.npm_translate_lock(
+    name = "npm",
+    data = ["//:pnpm-workspace.yaml"],
+    pnpm_lock = "//:pnpm-lock.yaml",
+    update_pnpm_lock = True,
+)
+```
+
+Run the command again after that: it pins the lock, and the next build takes the patched
+package. rules_js asks for this `data` itself (`docs/pnpm.md`, "update_pnpm_lock").
+
+**Named registries for a lock that a hub reads.** For pnpm 11.20 and later hosted mode
+can route a patched release through a named registry of `pnpm-workspace.yaml` in place of
+`trustLockfile` (see pnpm above). For a lock that a rules_js hub reads it does so in two
+shapes of the hub, in which a build took the routed lock on Bazel 9.3.2, 8.8.2 and 7.7.2
+with rules_js 3.6.0: the build holds the patched package, a second build changes no file,
+and `rollback` brings the upstream build and the files of before back. The project has to
+be at the root of the Bazel workspace and have one pnpm lock, the root one, and every call
+that reads it has to name it in a plain string, pass nothing but the attributes of the
+calls that were built (`name`, `pnpm_lock`, `data`, `update_pnpm_lock`, `use_pnpm`), and
+be one of the two:
+
+- **A hub that runs no pnpm**: the call has no `update_pnpm_lock`, or `False`. The lock
+  reader of rules_js builds a routed lock as it builds a pinned one, and a build that may
+  update nothing passes right after the scan.
+- **A hub whose pnpm reads the registries**: `update_pnpm_lock = True`, a `data` that
+  lists the `pnpm-workspace.yaml` beside the lock, and a pnpm that the root module states
+  as a release of 11.20.0 or later, in one of the ways the list below reads (`pnpm_version`,
+  `pnpm_version_from`, a `use_pnpm` that is followed to a tag). That pnpm asks the patch's
+  registry about the package and writes the lock back as it is. The first build after the
+  scan rewrites the hashes under `.aspect/`, as after any change of the lock. Measured
+  with pnpm 11.20.0, 11.28.10 and 12.17.0; a test builds 11.28.10 stated in each of the
+  three ways.
+
+Under such a hub the scan routes the lock exactly as it does for the same project without
+Bazel, its files and its messages, and `rollback` undoes it the same way. One file is the
+exception: where the `pnpm-workspace.yaml` that a hub of the second shape lists says
+`trustLockfile: false`, or is YAML that a line cannot be added to, hosted mode writes
+nothing, as before (see the cases below), although a routed lock needs no setting. Take
+the `trustLockfile: false` out, or set it to `true`, and scan again. Every other hub
+keeps the project on the pin with `trustLockfile: true`, exactly as on a patch service
+that offers no registry, and the `redirect_pnpm_trust_lockfile` warning names the call and
+what kept it off the route ("…
+because a Bazel hub reads the pnpm lock (MODULE.bazel:7), and the pnpm it runs for
+`update_pnpm_lock` is not stated as 11.20 or later (pnpm 11.19.0): a lock that a hub reads
+is routed only where the call of the hub passes nothing but `name`, `pnpm_lock`, `data`,
+`update_pnpm_lock` and `use_pnpm`, and either leaves `update_pnpm_lock` off, or lists
+pnpm-workspace.yaml in its `data` and states a pnpm of 11.20 or later …"). What keeps a
+hub off the route:
+
+- A `pnpm_lock` that is not written out in a plain string, or that names a workspace
+  member's own lock, and a project below the root of the Bazel workspace: no build of
+  these was run.
+- A project that keeps a lock per workspace member (`sharedWorkspaceLockfile: false`),
+  whichever of its locks the hub names ("… and the project has workspace members with pnpm
+  locks of their own, a layout that no routed lock was built with …"). The route records
+  its overrides in every lock of the project, and the pnpm of a hub resolves in a directory
+  that holds the one lock its call names: no build of that was run either.
+- Any other attribute on the call than the five above, and a `*` or `**`, which may pass
+  one ("… and its `patches` is an attribute that no routed lock was built with …"). A
+  routed lock holds the patched release under another version (`socket-<id>:1.0.0`), so a
+  `patches` entry that is keyed by the package's name and version names no package of it,
+  and rules_js fails the build on such an entry (``Patch file key … does not match any
+  npm packages``, measured on the three Bazel releases); the pin keeps the package's key
+  and builds, which a test holds (for Bazel 7 see the known problems of
+  [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported)). With
+  `npm_package_lock`, `yarn_lock` or `preupdate` a pnpm writes the lock anew, and the
+  other attributes that are keyed by a name and a version (`bins`, `lifecycle_hooks`,
+  `package_visibility`, `public_hoist_packages`, `replace_packages`,
+  `custom_postinstalls`) would stop naming the package: none of these was built with a
+  routed lock. Nor was any other attribute, `npmrc` and `verify_node_modules_ignored`
+  among them, so a hub with one keeps the pin until a build is run for it.
+- An `update_pnpm_lock` that is not written out as `True` or `False`.
+- A `data` that is not a list of strings that holds the label of the file. The pnpm of
+  such a hub fails the build on a routed lock (`ERR_PNPM_MISSING_NAMED_REGISTRY`, measured
+  on the three Bazel releases with pnpm 11.28.10).
+- A pnpm that is not stated as 11.20 or later: the one rules_js picks, one stated in a way
+  that is no version, and an older one. With the file listed such a pnpm builds the routed
+  lock only until it resolves again. Once a `package.json` asks for another package, pnpm
+  11.19.0 puts the upstream release back in the lock without a word, and pnpm 10.34.9
+  fails the build (`ERR_PNPM_SPEC_NOT_SUPPORTED_BY_ANY_RESOLVER`); pnpm 11.20.0, 11.28.10
+  and 12.17.0 keep the patched release (measured on Bazel 9.3.2). A prerelease
+  (`11.20.0-rc.1`) and a number of fewer than three parts (`11.20`) do not count as stated
+  either.
+- A pnpm that is not shown to be the one the root module states. The route takes a stated
+  release for the pnpm of the hub only where its repository is one of the use of the pnpm
+  extension that every module shares: the hub has no `use_pnpm`, or a `use_repo` on the
+  name of a proxy of that extension takes the repository by its name. A `use_repo` on
+  another extension's proxy can take a repository under the name of a `pnpm.pnpm` tag, a
+  use of the extension with `isolate = True`, or with an `isolate` that is not written
+  out, has tags and repositories of its own, and an `inject_repo` on the extension is not
+  read. Nor does a release count that a use of the extension with `dev_dependency` states
+  ("… a use of the pnpm extension with `dev_dependency` states a release for it, and Bazel
+  drops such a use under `--ignore_dev_dependency` …"): a build under that option has no
+  such tag (read in Bazel's source at 7.7.2, 8.8.2 and 9.3.2; not built), so its hub runs
+  the pnpm that rules_js picks, a pnpm 10 at 3.6.0, which builds a routed lock only until
+  it resolves again. The pin is not held to any of this: for it such a release counts as
+  it did, and it builds with either pnpm, because its setting is in the file the hub
+  lists.
+- A call that Bazel may not run as it is written: the hub's own, the `use_repo` that takes
+  its pnpm, or a `pnpm.pnpm` tag that states the release, where the call is no statement of
+  its own (behind a condition, in a comprehension), and such a tag whose `name` is not
+  written out in a plain string, which may make another repository ("… a tag that states a
+  release for it is not a statement of its own, so it may not run as it is written …").
+  The hub can then run the pnpm that rules_js picks. The pin reads each of these calls as
+  it is written, as before.
+
+The route is taken only where it is certain which hubs read the lock, so what the reader
+could not see counts as a hub that may read it in another shape, also beside a call in one
+of the two: a file that `MODULE.bazel` includes and that is missing or unreadable, a use
+of the extension that is not a plain call of a tag, and a `WORKSPACE` file that cannot be
+read or that brings in rules_js (a `load` from `@aspect_rules_js`, a `load` of
+`npm_translate_lock`, or a call of that rule), whose repositories are not looked through.
+A `WORKSPACE` file that is about something else blocks nothing. Unlike the answer above,
+which passes over what it cannot see so that no project loses a patch, declining the route
+costs nothing: the project gets the same pin as before, and the warning names what was not
+read ("… because a Bazel hub may read the pnpm lock (WORKSPACE:3: it brings in rules_js,
+…), in a shape that was not read …"). For a project below the Bazel root the warning says,
+as the one above does, that its paths are from that root. A project that was routed and
+whose hub is no longer in one of the two shapes leaves the route on its next scan, the
+lock and the workspace file together. One that was pinned and whose hub now is in one
+moves to the route, and a `trustLockfile: true` that the earlier run wrote goes as it does
+without Bazel.
+
+Where hosted mode writes nothing for the root lock (the hub above), a route of an earlier
+run is left exactly as it is, in the workspace file and in every lock, and a
+`pnpm-workspace.yaml` that holds nothing but such a route counts as a file that holds only
+what hosted mode writes. That holds for every hosted scan, whatever it was granted: one
+with a patch for a package of the lock, one with none and one that crawled nothing all
+leave the files and give the same warning. `repair`, `scan --prune` with no mode,
+`rollback` and `remove` settle a route from the lockfiles alone and work as without Bazel.
+They read no Bazel file, for this route as for any other hosted pin: under a hub whose
+`data` lists a `pnpm-workspace.yaml` that a routed scan created, they still delete that
+file with the last of the route, and the build is then handed a missing file. Put a
+comment line in the file first, as the warning of a hosted scan says; a hosted scan itself
+never deletes the file under a hub that reads, or may read, the lock.
+
+The file the hub lists has to be one that a pin and its undo leave standing, so hosted mode
+also writes nothing for a hub that lists it in three cases, and the warning then names what
+the file needs and no label:
+
+- **The file would hold only what hosted mode writes**: there is none, or it is empty, or
+  holds only `packages:` and `- '.'`, or is the file an earlier hosted run created. Hosted
+  mode would create or fill it, but `rollback` removes a file that holds nothing else (it
+  cannot tell it from one hosted mode created), and the call would then name a file that is
+  not there, which fails the build. Put a comment line in the file, creating it where there
+  is none. The same step comes first, before the label, where the hub does not list the
+  file yet.
+- **Hosted mode does not write the setting to the file**: it says `trustLockfile: false`
+  (or any value but `true`), which hosted mode leaves as it is, or it is YAML that a line
+  cannot be added to (a flow-style root, several documents). The pnpm of the hub would read
+  the file and still reject the lock. Set `trustLockfile: true` in it yourself, or take a
+  `trustLockfile: false` out: hosted mode then writes the setting with a pin, and none
+  where it routes the lock. This case comes before the route, so it holds also where the
+  lock would be routed.
+- **Hosted mode is told not to write to the file** (`--no-trust-lockfile-config`), and the
+  file does not hold `trustLockfile: true` already. The option keeps the setting out of
+  the file, and the registries of the route with it, so the pin would be one that the pnpm
+  of the hub rejects (`ERR_PNPM_TARBALL_URL_MISMATCH`, measured on the three Bazel
+  releases with pnpm 11.28.10). Drop the option, or set `trustLockfile: true` in the file
+  yourself. A project that an earlier run routed is not this case as long as the file
+  holds the route of every pin: the run then has nothing to write there and needs no
+  setting, and it reports the packages as applied, as it does without Bazel (a test builds
+  it). Where it would have to add to the route, it writes nothing and warns as above. A
+  scan under the option that crawls nothing is not this case either: it adds no pin, so it
+  takes out what a route left and no lock uses, in the lock and in the file together, as
+  it does without Bazel, and says nothing of the hub. A hub that runs no pnpm, or one that
+  is known to be older than 11, is pinned under the option as it is without Bazel: no pnpm
+  of the build asks for the setting.
+
+Hosted mode withholds when one call names the project's `pnpm-lock.yaml` in a plain string
+and all three hold for it:
+
+- `update_pnpm_lock` is `True`, or is not written out as `True` or `False`.
+- `data` is not a list of strings that holds the label of the `pnpm-workspace.yaml` beside
+  the lock, or it is and the file is one of the three cases above.
+- The pnpm it runs is stated as 11 or later, or in a way that is no version (`latest`, a
+  constant, a `package.json` that cannot be read). That pnpm is the repository `use_pnpm`
+  names, `@pnpm` without one, and a `pnpm.pnpm` tag of that `name` states its release: in
+  `pnpm_version`, or in the `packageManager` of the `package.json` that `pnpm_version_from`
+  names; of several tags the newest release counts. Where the workspace states none,
+  rules_js runs one it picks: its newest pnpm 8 through 2.9.3, its newest pnpm 10 from
+  3.0.0 through 3.6.0 and at 4.0.0-alpha.0 and 4.0.0-alpha.1 (read in its source). Those
+  take a pinned lock, so nothing is withheld for a release of aspect_rules_js of 1, 2 or 3
+  and for those two: the release the root module asks for with `bazel_dep`, or pins with a
+  `single_version_override`, and the one `MODULE.bazel.lock` selected, where that file is
+  there. For any later release, for a version that is not written out and for a ruleset
+  that an override takes from elsewhere than a registry, the choice is not known and
+  counts as a pnpm that may be 11 or later; a `pnpm.pnpm` tag that states the release
+  settles it.
+  A `use_pnpm` is followed to such a tag only where a `use_repo` takes its repository by
+  position, under the tag's own name. One that names a repository `use_repo` renames
+  (`use_repo(pnpm, eleven = "pnpm")`, which runs the pnpm of the tag `pnpm`), or a
+  repository of another extension or rule under a name that no tag has, is read as no
+  version.
+
+What is not written out counts against writing, because a failing build is worse than a
+patch that a warning explains. So a hub whose `data` is a constant gets no new hosted pin
+until the list is written out in the call, also where the constant lists the file and the
+build would take the pin (measured); the warning then says to write `data` out as a list
+that holds the label. A hub whose `update_pnpm_lock` is a constant is taken as one that
+keeps the lock up to date, whatever the constant holds. A lock that is pinned already stays
+pinned. Everything else is as it is without Bazel: a hub without `update_pnpm_lock`, one
+that runs pnpm 10, one that lists a file of your own that takes the setting, a project whose
+lock no call names, and a project in no Bazel workspace.
+
+Not read, so that the lock is pinned as it is without Bazel: a `WORKSPACE` file; a hub in a
+workspace file that cannot be read; a pnpm release that another Bazel module of the build
+asks for; and a repository named `pnpm` that another extension makes and a `use_pnpm`
+names. Where the pnpm of such a build is 11 or later and does not read the setting, the
+build fails as above. Not read either is a `trustLockfile` that reaches the pnpm of the
+build another way (`pnpm_config_trust_lockfile` in Bazel's environment): hosted mode
+withholds there as well. Not read either: a hub that names the lock of a workspace member
+(`pnpm_lock = "//packages/a:pnpm-lock.yaml"`), which is pinned as without Bazel. The
+in-memory engine reads the Bazel files beside the lock or beside a `pnpm-workspace.yaml`
+(`MODULE.bazel`, the `*.MODULE.bazel` files it can include and the `WORKSPACE` files) and
+gives the answer of a checkout with the same files; it sees no Bazel root above the
+project, for the pin and for the route through a named registry alike (a project in a
+directory of a Bazel workspace is routed in memory where a checkout is not), and no
+`MODULE.bazel.lock`, and a `pnpm_version_from` file that is not among the project's own
+manifests reads there as a release that is not written out, so a lock that a checkout pins
+can be left as it is in memory, and one that a checkout routes can be pinned there.
+
+## Bazel workspaces: Maven
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+A rules_jvm_external hub (`maven.install` in `MODULE.bazel`) builds the jars that its own lock,
+`maven_install.json`, names, each at the sha256 the lock holds. It reads no `pom.xml` and no
+Gradle file. A lock with `m2local` takes a jar that none of its repositories lists from the
+Maven local repository, at the lock's sha256 too. So a patch in a `pom.xml`, a Gradle build or
+an installed jar does not reach what Bazel builds.
+
+Hosted mode patches a pinned hub. The hub fetches each jar through a repository of its own,
+and Bazel's `override_repo` (7.4.0 and later) puts another repository in its place. A hosted
+`socket-patch scan` or `socket-patch get <purl> --mode hosted`, run at the Bazel root, appends
+one block to the root `MODULE.bazel`, after one blank line:
+
+```
+# >>> socket-patch: Maven patches for Bazel (managed block: socket-patch writes and removes it) >>>
+socket_patch_http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+socket_patch_maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
+
+# pkg:maven/<group>/<artifact>@<version>, Socket patch <uuid>
+socket_patch_http_file(
+    name = "socket_patch_<repository>",
+    downloaded_file_path = "v1/<group path>/<artifact>/<version>/<artifact>-<version>.jar",
+    sha256 = "<sha256 of the patched jar>",
+    urls = ["<the patched jar on the Socket patch host>"],
+)
+
+# If Bazel stops at the next line ("does not generate repository"), the hub's lock no longer pins
+# <group>:<artifact> at <version>: run `socket-patch rollback pkg:maven/<group>/<artifact>@<version>`.
+# Do not change it to inject_repo(): the build would pass without the patch.
+override_repo(
+    socket_patch_maven,
+    <repository> = "socket_patch_<repository>",
+)
+# <<< socket-patch <<<
+```
+
+`<repository>` is the name the ruleset gives the artifact's repository: group, artifact and
+version joined by `_`, with `_` for each `.` and `-`. The label of `use_extension` is the one
+the checkout's own hub is made with. There is one entry per patch, from its `# pkg:maven/` line
+to the `)` of its `override_repo`, and the entries stand in the order of their repository names.
+
+- **What changes.** `MODULE.bazel` alone. The hub, `maven_install.json`, every label, the
+  artifact's dependencies and `MODULE.bazel.lock` stay as they are: a build under
+  `--lockfile_mode=error` passes, the ruleset's relock (`REPIN=1 bazel run @<hub>//:pin`) leaves
+  the lock as it is, and `bazel mod tidy` leaves the block as it is. Commit `MODULE.bazel`. The
+  URL holds the token of the patch, as a hosted pin in `pom.xml` does.
+- **The build.** Bazel downloads the patched jar from the Socket patch host and checks its
+  sha256. A machine that cannot reach the host, or a host that serves other bytes, fails the
+  build: it never falls back to the upstream jar.
+- **A project that Maven or Gradle builds too.** The same run pins both: `pom.xml` (or the
+  Gradle files) and `MODULE.bazel`. The patch counts as `applied` when either build took it,
+  and the warning below says when the Bazel build did not.
+- **The undo.** `socket-patch rollback` and `socket-patch remove` take the entry out, and with
+  the last entry the block and the blank line before it: the file is then byte for byte what it
+  was. A new block is written in the line break of the file, the more frequent one when the
+  file has both. `socket-patch list` shows the pin with `MODULE.bazel` as its file, and
+  `socket-patch vex` attests it while a pinned hub fetches the jar at the entry's version and
+  no rc file of the checkout switches the entry off, on whatever line, or cannot be read.
+- **A version bump of a patched artifact.** The relock passes. Then every Bazel command that
+  evaluates the hub stops at the entry's `override_repo(` with `does not generate repository
+  "<repository>", yet it is overridden via override_repo()`, until `socket-patch rollback
+  <purl>` has taken the entry out; the comment above that line says so. A dependency bot's bump
+  of a patched artifact stays red until then. `socket-patch vex` attests nothing for such an
+  entry. Bazel has nothing softer: with `inject_repo`, which its message suggests, the build
+  passes on the upstream jar.
+- **A block that was changed by hand**, also in its first line alone, is neither written to
+  nor trusted: the run gives `maven_bazel_unreadable` with its line, and `rollback`, `remove`
+  and `list` refuse (`hosted_wiring_contested`) and name `git checkout -- MODULE.bazel`. A
+  block is socket-patch's when it is, byte for byte, what socket-patch writes for the patches
+  it names, in one kind of line break.
+
+Vendored mode patches a pinned hub through the same block, with the jar in the checkout.
+`socket-patch get <purl> --mode vendored`, `scan --mode vendored` and `vendor`, run at the Bazel
+root, download the patched jar once, from Socket's patch service, and write:
+
+```
+.socket/vendor/maven/<patch uuid>/REPO.bazel          # makes the directory a Bazel repository
+.socket/vendor/maven/<patch uuid>/file/BUILD.bazel    # one public filegroup named `file`
+.socket/vendor/maven/<patch uuid>/file/<artifact>-<version>.jar
+.socket/vendor/maven/<patch uuid>/.gitignore          # `!*`: a `*.jar` rule must not drop the jar
+```
+
+and, in the block, an entry whose repository is that directory:
+
+```starlark
+socket_patch_local_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:local.bzl", "local_repository")
+
+# pkg:maven/<group>/<artifact>@<version>, Socket patch <uuid>
+socket_patch_local_repository(
+    name = "socket_patch_<repository>",
+    path = ".socket/vendor/maven/<uuid>",
+)
+```
+
+with the same comment and `override_repo` as a hosted entry. The hub takes the jar of a
+repository by its target `//file`, which is what the BUILD file gives it. Bazel's
+`local_repository` (in `@bazel_tools` at 7.4.0, 7.7.2, 8.8.2 and 9.3.2) links to the directory
+where it is, by its path from the workspace root: nothing is downloaded or copied, the
+repository cache holds no copy of the jar, and a checkout builds patched with no host to ask.
+
+- **What changes.** `MODULE.bazel`, the directory, one line of `.bazelignore` (below) and the
+  vendor ledger, `.socket/vendor/state.json`. Commit all of it. `MODULE.bazel.lock` and
+  `maven_install.json` stay as they are, as in hosted mode. No token is written anywhere.
+- **`.bazelignore`.** A BUILD file under `.socket` is a package of the workspace (`bazel query
+  //...` lists `//.socket/vendor/maven/<uuid>/file:file`), so the command names
+  `.socket/vendor/maven` in the root's `.bazelignore`, under a comment line of its own, by the
+  rules of [Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore). The build is the
+  same with the line and without it.
+- **Nothing checks the jar at build time.** An `http_file` checks a sha256; a repository over a
+  directory has none to check, and Bazel builds whatever jar is committed there. The check is
+  `socket-patch vendor --check`. It fails when the jar that Bazel builds is not, byte for byte,
+  the vendored jar whose sha256 the ledger records; when `REPO.bazel` or `file/BUILD.bazel` is
+  not the file socket-patch wrote; when the block no longer names the directory, or was changed
+  by hand; and when the entry is one a build stops at or may pass without (no pinned hub takes
+  the jar at that version any more, for which it names `socket-patch rollback <purl>`, or an
+  rc file switches the entry off). Run it in CI. `socket-patch vex` hashes the same jar before
+  it attests the patch. A later `vendor` takes the committed jar as it is only when the ledger
+  records its bytes: any other jar at that path, also one that carries the patch's files, is
+  replaced by the patch's own. `socket-patch repair` puts back a jar that is lost or changed,
+  and with it the other files of a directory that was lost whole.
+- **One entry per jar.** A vendored run puts its entry in the place of a hosted one for the
+  same jar, and a hosted run in the place of a vendored one. The hosted run removes what
+  vendored mode kept for the hub: the directory, its `.bazelignore` line and, for a patch that
+  only the hub took, the ledger entry. Neither leaves both. Beside a Maven build the vendored
+  tree of that build stays through a hosted run, as it does without the workspace. The entry
+  of a later patch of the jar takes the place of the earlier one in the same way: the run
+  that writes it removes each directory under `.socket/vendor/maven` that `MODULE.bazel` no
+  longer names and no ledger entry records (`cleanup_failed` when it cannot).
+- **A project that Maven or Gradle builds too.** That build is vendored exactly as without the
+  workspace (the suffixed tree under `.socket/vendor/maven2`, the pom pin, and so on), and the
+  hub gets a copy of the same jar in its own directory. The ledger entry is the Maven or
+  Gradle one, and the hub's copy is that entry's jar byte for byte: `vendor --check` holds the
+  copy to the same sha256, and the entry of the block to the rules above. A later `vendor`
+  that finds the copy missing or changed, or the entry gone, writes them again and says so
+  (`vendor_artifact_rebuilt`). The hub's directory has to survive the commit like the tree
+  beside it: where a rule of the checkout makes git ignore it, the run writes nothing for
+  the hub and warns `maven_bazel_hub_unpatched` with that rule.
+- **The undo.** `vendor --revert`, `rollback` and `remove` take the entry out, then the
+  directory, and the `.bazelignore` line goes with the last directory: every file is the one of
+  before, byte for byte, but for a `.bazelignore` that was an empty file of yours, which is
+  deleted with the last line, as for the Go lines. A `MODULE.bazel` that names the directory
+  outside an entry of the block (a block changed by hand) fails the undo before anything is
+  removed, because Bazel stops at a `local_repository` whose directory is gone.
+  Beside a Maven or Gradle build the undo writes that build's files and `MODULE.bazel`
+  together: one that cannot be written fails the undo with every file as it was, and the
+  vendored tree, the hub's directory and the ledger entry go only after all of them are
+  written. A run that is killed between two of those files has removed nothing and leaves
+  `.socket/vendor/.commit-journal.json`: the next socket-patch command in the project
+  finishes the files from it, and the undo run again removes the rest.
+- **Where no entry can be written**, the reasons and codes are those of hosted mode below,
+  but for `maven_bazel_download`: the jar is in the checkout, so an option about downloads
+  does not stand against it. In a tree only Bazel builds the patch then fails with that code
+  (exit 1, as a vendored refusal does) and nothing is written; beside a Maven or Gradle build
+  that was vendored, it is a warning with that code and the patch is `applied`. A `vendor`
+  over a hosted entry it would not replace is refused whole, before it asks any service, and
+  the entry stays (`kept hosted: ...`). `--allow-vendored-in-bazel` does not lift these
+  declines: they say that no entry could be shown to work, and there is nothing else to
+  write for a hub.
+
+Everything is read from the checkout: the root `MODULE.bazel` and the files it includes, for
+the tags of the `maven` extension of `rules_jvm_external` under whatever name the file gives
+the ruleset and the extension (a hub is the `install`, `artifact` and `from_toml` tags of one
+`name`); the lock each hub names with `lock_file` (format 2 or 3, up to 16 MiB, each lock once
+for all the hubs that name it; each other file up to 1 MiB); `.bazeliskrc`, `.bazelversion`, `MODULE.bazel.lock` and `.bazelrc` with the files
+it imports (`import`, `try-import` and `try-import-if-bazel-version`, whose condition is not
+evaluated; a path under `%workspace%/`, or a relative one, which is read from the Bazel root).
+An rc file is read as Bazel reads one: a `\` before a line break joins two lines, a `#`
+outside quotes starts a comment, a word loses its quotes and the `\` before an escaped
+character, and the first word of a line is its command, not an option.
+Nothing is evaluated and no Bazel is run. When the project is in
+no Bazel workspace (the rule is under
+[Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore)), or no hub holds the artifact
+as a jar without a classifier at the patch's version and every hub was read, nothing is read
+further, said or written: the run is the one it was.
+
+A hosted `scan` at the Bazel root takes the jars that the pinned hubs fetch for packages of
+the project, beside the ones it finds installed, so it finds their patches in a tree that has
+no `pom.xml` and no Gradle build. A hub's jar is the one without a classifier of an artifact in
+the hub's lock, when the lock has a sha256 for it, does not skip it, and lists it under a
+repository (or takes it from the Maven local repository under `m2local`). Its version is the
+lock's: the one Bazel builds, whatever a `pom.xml` beside the hub selects. A jar whose
+repository has no known name is a package too: a patch found for it gets no entry, and
+`maven_bazel_artifact` below says why.
+
+- **In the output.** Such a package counts in `scannedPackages`, and unless a crawl found that
+  version installed also in `lockfileOnlyPackages`, with `notInstalled` on its `packages[]`
+  entry. A hosted `get <advisory>` keeps the releases that a pinned hub fetches the same way,
+  and names a hub that was not read only when the advisory has a patch of a Maven artifact.
+- **What was not read.** No jar is guessed. When something of the hubs could not be read with
+  certainty (a hub without a `lock_file`, a lock or a tag that cannot be read, a `maven_install`
+  of a `WORKSPACE` file that Bazel may read, a block that was changed by hand), the scan says so
+  once, with the file, the line and the reason: `maven_bazel_hub_not_read` in `warnings[]`, a
+  `Warning:` line for a person, who reads "No packages found (see the warning)." when there is
+  no package at all. The jars of the hubs that were read are still looked up. A patch found
+  for one of them gets no entry while the doubt stands (`maven_bazel_not_pinned` or
+  `maven_bazel_unreadable` below). The warning is for a workspace that has to do with the
+  ruleset: a call in `MODULE.bazel` or a file it includes names `rules_jvm_external`, the
+  `WORKSPACE` file calls `maven_install`, or a `maven_install.json` lies at the Bazel root. In
+  another Bazel workspace a file that cannot be read is about no hub, and the scan is the one
+  without the workspace. The block of hosted mode in `MODULE.bazel` is a fourth such sign. A
+  hub that is declared only in a file that could not be read, in a workspace with none of
+  the four, is not scanned, and the scan does not say so: `get <purl> --mode hosted` and
+  `apply` warn there (`maven_bazel_unreadable` below).
+- **How much is read.** A scan takes its packages from up to 64 MiB of hub locks in one
+  workspace. The first lock that does not fit is not taken, no lock after it is read, and the
+  warning above names it ("the locks of the workspace are larger than 64 MiB in all"). That
+  bound is the scan's alone: a patch that is found is pinned as `get <purl>` pins it, which
+  reads each lock it needs up to 16 MiB.
+- **A stale entry.** When the lock of a hub moves on (a version bump, an artifact that was
+  removed), the entry for the release it held is stale: Bazel stops at it ("does not generate
+  repository"). A hosted scan takes such an entry out as `socket-patch rollback <purl>` does,
+  before it pins the patch of the release the lock holds now. It reports a `rolledBack` event
+  (`verified` in a dry run) with the reason `maven_bazel_entry_stale`, and a person reads a
+  `Note:` and "Restored <purl> to its upstream registry entry". With the last entry the block
+  goes, and `MODULE.bazel` is the file of before its first patch. An entry is stale only when
+  every hub was read and none fetches the jar at the entry's version: while something is in
+  doubt it stays. The `socket.yml` policy holds such an entry as it holds a package of the
+  run: a scan of a root that the policy filters, or one whose policy filters the package,
+  leaves it. Only the entry goes. A pin of the same patch that another build of the checkout
+  holds stays (a `pom.xml`; the hosted Gradle pin, also where the Gradle build has no such
+  artifact), since nothing in the checkout says that the other build is done with the
+  release: `socket-patch list` shows it and `socket-patch rollback <purl>` takes it out.
+  While a Gradle pin of the old release stays, the Gradle lane declines a patch of another
+  release of the artifact (`redirect_gradle_version_conflict`); the entry of the block is
+  written all the same.
+- **Beside another build.** A hub's jar with a patch is a patch of the run like any other, so a
+  hosted scan writes for it what `get <purl> --mode hosted` writes in that checkout. Beside a
+  Gradle build that is the Gradle pin too (`settings.gradle` and three files under
+  `.socket/gradle/`, with the warnings of that pin), whether or not the Gradle build has the
+  artifact. Beside a `pom.xml`, the pom lane pins the release Maven selects and says of any
+  other what it always says: `redirect_maven_version_not_selected` where Maven selects another
+  release, `redirect_maven_selection_undetermined` where it cannot tell. Those two speak of
+  `pom.xml` alone: the hub's jar has its entry.
+- **A root above other projects.** A bare `scan` covers the project directories below `--cwd`,
+  and `--cwd` when it is a project. The root of a Bazel workspace needs no lockfile or build
+  file of its own for that: a hosted scan covers it, under the heading `== . ==`, when its hubs
+  have jars, something of them was not read, or the block has a stale entry. That section is a
+  scan of `--cwd` like any other: it also counts the packages a crawl from the root finds
+  installed in the projects below.
+- **Not for another scan.** A scan in vendored or agent mode, one whose `--ecosystems` leaves
+  Maven out, a `--global` one, and one of a project below the Bazel root take no package from a
+  hub, give no `maven_bazel_hub_not_read` and take no stale entry out: their packages are those
+  of the scan without the workspace.
+
+A hosted run writes no entry where it cannot show from the checkout that the block works. It
+then gives one warning, which says why and that the Bazel build keeps the upstream jar. In a
+tree that only Bazel builds the patch is `skipped` (`redirect_unconfirmed`) and the warning
+stands in the place of `redirect_maven_no_pom`; beside a `pom.xml` or Gradle pin that landed,
+the patch is `applied` and the warning stands beside it. The exit code is 0 either way.
+
+The last sentence of the warning says what the block of the root holds for the jar, also for a
+project below the root, whose warning names the file as "the MODULE.bazel at the root":
+
+- nothing: "socket-patch wrote nothing to MODULE.bazel for it, so the Bazel build keeps the
+  upstream jar";
+- the entry of this patch, from an earlier run: that entry stays, the patch is `applied`, and
+  the warning ends "socket-patch left the entry that MODULE.bazel holds for it as it is". When
+  the reason is one that leaves an entry without effect (`maven_bazel_no_effect`: an rc file
+  that switches the block off, a `maven.override` of the jar), the patch is not `applied`, and
+  the warning goes on "and while that stands the entry has no effect: the Bazel build keeps
+  the upstream jar";
+- the entry of another patch of the same jar: it is not this run's to take out, and the
+  warning ends "socket-patch wrote nothing to MODULE.bazel for it: the entry of patch <id>
+  remains there, and where the block is in effect the Bazel build takes that patch's jar".
+
+| Code | When |
+|---|---|
+| `maven_bazel_not_at_root` | The project is below the root of its Bazel workspace. The block belongs in the root's `MODULE.bazel`: run the command there. |
+| `maven_bazel_not_pinned` | A hub has no `lock_file` (also one that only `maven.artifact` or `maven.from_toml` tags make): Bazel resolves its jars when it builds. Also beside a pinned hub that holds the artifact, because the hub without a lock may build the upstream jar. Give it a `lock_file` and pin it. |
+| `maven_bazel_unreadable` | Something could not be read with certainty: a `maven.install` whose `name` or `lock_file` is not a plain string, `install` tags of one hub that name different locks, a construct of `MODULE.bazel` the reader does not follow, a lock that is missing, empty, not format 2 or 3, larger than 16 MiB or no JSON, a `WORKSPACE` file that calls `maven_install` while Bazel may read it, a hub on a `use_extension` with `isolate`, an rc file that cannot be read (also one that an import takes from outside the workspace by a relative path, and one with a line whose reading Bazel's own source calls an oversight: a quote that is never closed, a `\` with nothing after it; the warning names the line), a `MODULE.bazel` that is a symbolic link, or a block that was changed by hand. |
+| `maven_bazel_release` | The Bazel or the ruleset release is not known to be one the block works with. Bazel: `.bazeliskrc` or `.bazelversion` names a release before 7.4.0, or neither names a release of three numbers and `MODULE.bazel.lock` is missing or older than the format Bazel 7.5.0 writes (add a `.bazelversion`). Ruleset: `MODULE.bazel.lock` does not hold the `source.json` of exactly one rules_jvm_external release (build once), that release is not one of 6.4 to 7.2 (update socket-patch), or the lock holds another release than `MODULE.bazel` now takes: an older one than its `bazel_dep` asks for, or any other than the one a `single_version_override` of the ruleset pins (build once). Versions are compared as Bazel compares them (`7.2` is below `7.2.1`). The `bazel_dep` line alone is not taken: Bazel can select a newer release, and a `single_version_override` with a version that the lock agrees with can pin an older one. An `archive_override`, `git_override`, `local_path_override` or `multiple_version_override` of the ruleset, and a `single_version_override` whose version is no plain string, leave the release unknown: the warning names the override's line. |
+| `maven_bazel_artifact` | The repository of this jar has no known name (a character other than letters, digits, `.`, `_` and `-` in its group, artifact or version), the lock lists no repository for the jar (it comes from the Maven local repository under `m2local`), or the patch comes without its served version or a sha256. |
+| `maven_bazel_no_effect` | The build would pass on the upstream jar with the block in place: the root has a `maven.override` for the artifact, or an rc file of the checkout names `--ignore_dev_dependency` without switching it off, or names `enable_bzlmod` other than switched on (`--noenable_bzlmod`, `--enable_bzlmod=false`, and Bazel's other words for it: `0`, `no`, `f`, `n`, in any case) while the checkout names no Bazel 9 or later. |
+| `maven_bazel_download` | Hosted mode only. An rc file of the checkout names a downloader config, `--repository_disable_download` or `--vendor_dir`: Bazel may not be able to download the patched jar. Vendored mode keeps the jar in the checkout. |
+
+A vendored run that writes no entry for a jar a hub builds leaves the block as it is: a hosted
+entry that is there stays, and the Bazel build keeps the patched jar. Beside a Maven or Gradle
+build it warns, once per artifact, with the code and the reason of the table, or with
+`maven_bazel_hub_unpatched` when it could have written the entry and vendored nothing for the
+package (the Maven or Gradle build failed first). It also warns `maven_bazel_no_effect` for
+an entry that is there and that the checkout leaves without effect: the Bazel build takes the
+upstream jar past it. A dry run warns of the declines alone.
+
+Agent mode patches no hub, and leaves the block as it is. An `apply` that has a Maven patch
+(also `get` and `scan` in agent mode) reads the same files and says when a hub builds the
+artifact:
+
+- `maven_bazel_hub_unpatched`: a pinned hub fetches the jar of the artifact at the patch's
+  version, and the block holds no entry for it. One warning per artifact names the lock, the
+  hub, the file and line of its `maven.install`, and the hosted command that patches a pinned
+  hub. The events, the exit code and every file the command writes are those of the same run
+  without the workspace.
+- `maven_bazel_unreadable`: whether a hub builds the jar could not be told, for one of the
+  reasons above that concern reading the hubs. The warning names the file, the line and the
+  reason.
+- Nothing is said, in any mode, of a jar that no hub fetches in a workspace that has nothing
+  to do with the ruleset (the four signs under "What was not read" above) and whose files
+  were all read: there an `include` of a file that does not exist, and a statement other than
+  an `include` that the reader does not follow, are about no hub, and the run is the one
+  without the workspace. A file that is there and was not read as a whole (not UTF-8, over
+  1 MiB, a link out of the workspace, text the reader cannot parse, a `WORKSPACE` file that
+  cannot be read) may be the one that names the ruleset, and keeps the warning. So does the
+  file of an `include` that the reader does not follow: Bazel 9 takes
+  `include("//:x.MODULE.bazel", dev_dependency = True)`, and that file is not read.
+- Nothing is said for a jar the block patches, under `--global`, and by a `vendor` whose
+  `--ecosystems` leaves Maven out.
+
+`socket-patch vex` and `--vex` say `affected` of an artifact whose patch the hub does not
+take, whichever mode holds it: an installed jar that agent mode patched, a pin of a
+`pom.xml` or a Gradle file, a copy vendored for such a build, while a pinned hub fetches
+the jar at that version and the block holds no entry of that patch for it, or holds one
+that does not reach the hub because the hub's `use_extension` is isolated. The statement
+names the lock, the `maven.install` and its line, and the command of hosted and of vendored
+mode that patches the hub or, where those modes write no entry, the code of the table above
+with its reason ([Bazel workspaces: VEX](#bazel-workspaces-vex)). So the document after a
+command that gave such a code still says `affected`. It is about the hub that fetches the
+jar, also beside another hub that was not read, where the first warning above is given.
+It stays `not_affected`, as without Bazel, where that hub is in doubt (an override of the
+artifact, a block that was changed by hand and still overrides a repository) and where the
+checkout does not say that Bazel reads `MODULE.bazel` as it stands (a Bazel before 7.0, a
+`WORKSPACE` file beside no named release, an rc file that names `enable_bzlmod` or
+`--ignore_dev_dependency`).
+
+The Bazel release is the one that `.bazeliskrc` (`USE_BAZEL_VERSION`) or else `.bazelversion`
+at the Bazel root names, read as bazelisk reads them: the last `USE_BAZEL_VERSION` line counts,
+without the blanks around the name and the value, and an empty one leaves it to the first line
+of `.bazelversion`, taken as it is written. Only one release of three numbers (`9.3.2`) names a
+release: with `latest`, `9.x`, a release candidate, a fork's release, or a file that cannot be
+read, the `WORKSPACE` file counts as one Bazel may read, and the Bazel release is taken from
+`MODULE.bazel.lock`.
+
+Limits:
+
+- Not patched: a hub without a lock, a `maven_install` of a `WORKSPACE` file, Bazel before
+  7.4.0, rules_jvm_external before 6.4 or after 7.2, and a hub in agent mode. Each is said as
+  above.
+- Vendored mode, beside a Maven or Gradle build: the hub gets its jar only in a run that
+  vendored the patch for that build. An artifact that the build does not use at the patch's
+  version (`vendor_maven_version_not_selected`) and the hub does is skipped as before; hosted
+  mode patches that hub. A `vendor` there does not eject a hosted pin that only the block
+  wires: the entry stays hosted, unless the same run vendors that patch for the Maven or
+  Gradle build (a patch of the manifest, or a pin that the build's own files hold too). The
+  hub's entry is then the vendored one, and `vendor --revert` takes it out. And
+  `socket-patch vex` hashes the jar of the Maven or Gradle tree, as before, not the hub's copy
+  of it, which `vendor --check` holds to the same bytes.
+- Not looked at: a patch of a jar with a classifier, or of another packaging than `jar`. A lock
+  names the plain jar by group and artifact alone, so such a patch gets no entry and no word
+  about the hub: the run is the one without the workspace.
+- A hosted `scan` at the Bazel root finds the artifacts of the pinned hubs and takes a stale
+  entry of hosted mode out; `rollback` and `remove` take out a stale entry of either mode.
+  `get <purl> --mode hosted` pins the purl it is given and leaves a stale entry of another
+  release where it is, so the build still stops there until one of those three ran.
+- A vendored `scan` does not look for the artifacts of a hub: it vendors a hub's jar when the
+  package is one it found elsewhere (a `pom.xml`, a Gradle build). `get <purl> --mode vendored`
+  takes any purl, and `vendor` takes the patches of a manifest and, in a checkout that only
+  Bazel builds, the hosted patches of the block: there a hosted `scan` and then `vendor`
+  vendor what the hubs build. No scan takes a stale entry of vendored mode out: `vendor
+  --check` names it, and `rollback` or `remove` take it out with its directory.
+- The in-memory hosted engine (GitHub App) reads no hub and writes no block.
+- Not seen: a hub or a `maven.override` that another Bazel module declares (its hub takes the
+  root's entry where it pins the same version, so an entry that is stale for the root's hubs
+  may still patch that one: a hosted scan takes it out all the same), a hub that the root only
+  takes with `use_repo` and other modules fill, a `maven_install` inside a function of a `.bzl`
+  file, a jar that reaches Bazel without a hub (`http_jar`, a checked-in jar, the target of a
+  `maven.override`), what the command line or an rc file outside the checkout tells Bazel
+  (`--ignore_dev_dependency`, `--override_repository`; the machine's and the home directory's
+  rc files, and one that an rc file imports by an absolute path), a second `override_repo` or
+  `inject_repo` of the same repository outside the block, and a `USE_BAZEL_VERSION` of the
+  environment or of the `.bazeliskrc` in the home directory, which a bazelisk asks before
+  `.bazelversion`.
+- A scanner that reads only `maven_install.json` keeps reporting the advisory: the lock names
+  the upstream version on purpose. The patch shows in `MODULE.bazel` and in `socket-patch vex`.
+- An agent `get` that fails before it patches anything says what it said before: in a tree
+  that only Bazel builds that is `package_not_installed`. A vendored `get` of a jar that no hub
+  builds there fails with `vendor_jvm_shape_unsupported`, as before. So does a `vendor` that is
+  refused before it vendors anything (a ledger that cannot be read, or one that git ignores).
+- `socket-patch vex` holds every Maven patch to the hubs (above), and a `maven_install.json`
+  names no project. So a project of the workspace that Maven or Gradle builds and Bazel
+  does not gets `affected` too, beside a hub that pins the same artifact at the same
+  version. `--no-bazel` is for the repository that ships what Maven or Gradle builds, and
+  [`SOCKET_NO_BAZEL=1`](#bazel-workspaces-a-project-that-bazel-does-not-build) for the
+  project that Bazel does not build at all.
+
+## Bazel workspaces: Cargo
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+A crate_universe hub of rules_rust (`crate.from_cargo` in `MODULE.bazel`, `crates_repository`
+in a `WORKSPACE` file) builds its crates from the `Cargo.toml` files and the `Cargo.lock` it
+names. Its tool, cargo-bazel, links what stands beside each of those `Cargo.toml` files into a
+directory of its own, writes a root manifest of its own there and runs cargo there. Of the
+cargo configs of the checkout that cargo gets one: the file the hub names as `cargo_config`,
+and none when the hub names none (rules_rust 0.56.0 and 0.75.0). The hub of the rules_rust
+README names none.
+
+Hosted mode pins a crate in three files: it defines a registry in the project's
+`.cargo/config.toml`, names it on the dependency in `Cargo.toml`
+(`registry = "socket-patch-<uuid>"`) and repoints the entry of `Cargo.lock`. On a hub with
+`cargo_config = "//:.cargo/config.toml"` the next `bazel build` builds the patched crate, and
+vendored mode builds patched there too (both tested on real Bazel 9.3.2 and 8.8.2 with
+rules_rust 0.75.0 and on 7.7.2 with 0.56.0, for a hub without a cargo-bazel lock).
+
+A hub that reads the manifest and not that config fails on the pin, and every `bazel build`
+that needs the hub fails with it:
+
+```
+error: failed to parse manifest at .../Cargo.toml
+Caused by:
+  registry index was not found in any configuration: `socket-patch-<uuid>`
+```
+
+So in a Bazel workspace `scan --mode hosted` and `get --mode hosted` write no pin for a crate
+while such a hub is in the way. Nothing is written for the crate, it is `skipped`
+(`redirect_unconfirmed`), the exit code is 0 as for the other crates hosted mode leaves out,
+and one warning per crate says why (`redirect_cargo_bazel_config_unread`):
+
+```
+Warning: cfg-if@1.0.4: the rules_rust hub at MODULE.bazel:10 reads the Cargo files of this project, and it names no `cargo_config`. cargo-bazel hands the cargo it runs no cargo config but the one its hub names, and without .cargo/config.toml, where hosted mode defines the patch registry, that cargo fails on the pinned Cargo.toml (`registry index was not found in any configuration`) and `bazel build` with it; dependency skipped (nothing rewritten). Commit .cargo/config.toml (where the project has none, create it with a comment line in it: `rollback` deletes a config it leaves empty, and a hub that names a missing file fails), give the hub `cargo_config = "//:.cargo/config.toml"`, the label of that file as one string, and run this command again; or use `--mode vendored`, which commits the patched crate and needs no registry
+```
+
+The two ways on, both tested on the hub of the README on the three releases, from the refused
+scan to the patched build:
+
+- Commit `.cargo/config.toml` and give the hub the attribute, then run the same command: it
+  pins the crate, and the build is the patched one. The file comes first. A project that has
+  none creates it with a comment line in it: a hub that names a missing file fails, and
+  `rollback` deletes a cargo config it leaves empty, which a comment line prevents. The
+  warning writes the label in the package of the hub's own labels: for a hub that names
+  `//:svc/app/Cargo.toml` it is `//:svc/app/.cargo/config.toml`.
+- Use `--mode vendored`. It commits the patched crate under `.socket/vendor/cargo`, points a
+  `[patch.crates-io]` entry at it and needs no registry.
+
+Where the reason is a line that may hide a hub, the hub that is seen may name the config
+already, and there may be no other. The warning then names that line and no attribute:
+
+```
+Warning: cfg-if@1.0.4: MODULE.bazel:17: `crate` is used other than to call a tag, so a rules_rust hub that socket-patch cannot read may take the Cargo files of this project. [...] dependency skipped (nothing rewritten). Write that line as the call of a tag (`crate.from_cargo(...)`) or as `use_repo(...)` and run this command again: it then pins the crate, or names the hub that is in the way; or use `--mode vendored`, which commits the patched crate and needs no registry
+```
+
+A hub that names the config is still in the way while that file is there and holds nothing
+but white space. The pin would be written into it, a later `rollback` would delete the file it
+leaves empty, and the hub would fail on the missing file. The warning asks for a comment line:
+
+```
+Warning: cfg-if@1.0.4: the rules_rust hub at MODULE.bazel:10 reads the Cargo files of this project and names .cargo/config.toml, which holds nothing: the `rollback` of a pin deletes a cargo config it leaves empty, and the hub then fails on the missing file, and `bazel build` with it; dependency skipped (nothing rewritten). Put a comment line in .cargo/config.toml and run this command again; or use `--mode vendored`, which commits the patched crate and needs no registry
+```
+
+A vendored crate that a hosted scan would take over stays vendored and patched
+(`redirect_takeover_kept_vendored`). A pin that an earlier run wrote stays as it is: the
+command reports it applied, as before, and writes nothing. On such a hub that build is
+failing already: give the hub the attribute, or `socket-patch rollback`.
+
+Everything is read from the checkout, and nothing is evaluated: `MODULE.bazel` and the files
+it includes, for the `from_cargo` tags of the `crate` extension of rules_rust
+(`//crate_universe:extensions.bzl`, and `extension.bzl`, which hands it on) under whatever
+name the file gives the ruleset and the extension; the `WORKSPACE` file, for calls of
+`crates_repository`, also under the name a `load` of that file gives the rule; `.bazeliskrc`
+and `.bazelversion`, for the Bazel release; and the cargo config a hub names, for whether it
+holds anything.
+
+- A hub concerns the project when a label of its `cargo_lockfile` or its `manifests` is the
+  project's `Cargo.lock`, its `Cargo.toml` or the `Cargo.toml` of a workspace member below
+  it. `@<name of the root module>//` is the checkout, and so is `@<name>//` in a `WORKSPACE`
+  file whose `workspace(name = "<name>")` says so. Where that name is not written out as a
+  string, any `@name//` label of a lock or a manifest may be the checkout, and none is taken
+  for the checkout as a `cargo_config`. A label of another repository is no file of the
+  project.
+- A hub that concerns the project is in the way unless its `cargo_config` is one string, the
+  label of the config hosted mode writes: the project's `.cargo/config.toml`, or its
+  `.cargo/config` where the project has that file. Another config is not enough, whatever it
+  holds: the registry is defined in the project's own, and the settings of the other file
+  belong there. A list of one label is not one string.
+- A reading that is not certain withholds the pin where a hub, or a use of the extension
+  through a name bound to it, is seen: a patch that waits for one line of yours weighs less
+  than a build that fails.
+  - A `cargo_lockfile` or `manifests` that is not written out as a string or a list of strings
+    (a constant, a concatenation, an attribute left to `**`): the hub may read the project's
+    files. Its warning says "may read".
+  - A `cargo_config` that is not written out as one string is not taken for the right file.
+  - A call that is not a statement of its own (in a conditional, in a comprehension) counts:
+    it may run.
+  - A use of the extension that may hide a call (the name bound to it used for anything but
+    a tag or `use_repo`): a hub that cannot be read may take the project's files. The warning
+    names the line to rewrite.
+  - A `crates_repository` of the `WORKSPACE` file counts when no `crate.from_cargo` hub of the
+    module files concerns the project, unless `.bazeliskrc` or `.bazelversion` names Bazel
+    9.0.0 or later, which never reads that file. Bazel 7 reads it beside the module files, and
+    Bazel 8 when it is told to. So a `WORKSPACE` file that a move to Bzlmod left behind can
+    withhold a pin on Bazel 8 where the module files make no hub for the project: give its
+    call the attribute, or delete the call.
+- Nothing changes where no hub is seen to concern the project: in no Bazel workspace (the rule
+  is under [Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore)), in a workspace
+  without a crate_universe hub, for a hub that names the config, for a hub whose labels are all
+  written out and name other files (another project of the checkout, another repository), and
+  for a tag of the same name of another ruleset. The run is then the one it was: the same
+  output, and the same files byte for byte.
+
+Limits:
+
+- Not seen, so that the run is the one it was and a hub without the config fails as before:
+  - a hub that another Bazel module declares;
+  - a `crates_repository` inside a `.bzl` file that the `WORKSPACE` file loads, or called
+    under a name that no `load` of the `WORKSPACE` file gives it;
+  - where no hub is seen: a tag called on `use_extension(...)` itself, with no name bound to
+    it; a `MODULE.bazel` that cannot be read (a link that leads out of the Bazel root, a file
+    past the reader's bounds); and what else the module files hide from every reading (a file
+    they include that cannot be read, a `use_extension` that is not written out);
+  - what Bazel is told by flags and rc files. None is read, in the checkout or outside it:
+    `--noenable_bzlmod` has Bazel read the `WORKSPACE` file in place of module files that make
+    a hub;
+  - a Bazel root above a project that is in no git checkout: there only the project's own
+    directory is looked at for a workspace file.
+- Not read: a project the in-memory hosted engine rewrites. It is handed the project's files
+  and reads no Bazel file, so its run is the one it was.
+- Not looked at: `crate.from_specs` hubs, which take no `Cargo.toml`, and `crates_vendor`
+  targets.
+- A hub with a cargo-bazel lock (`lockfile`) asks for a repin after every change of
+  `Cargo.lock`, a pin of either mode included (`CARGO_BAZEL_REPIN=true bazel build ...`). That
+  is the ruleset's own rule, and this check does not look at it.
+- `socket-patch vex` attests a hosted pin from the three files alone. It does not look at the
+  hub.
+- A hub that names a cargo config which is not there yet gets the pin, which creates the
+  file. A later `rollback` deletes the file again, and the hub fails on the missing file as it
+  did before the pin. Create the file with a comment line in it first.
 
 ## Cargo: shared registry cache
 
@@ -1887,6 +3845,115 @@ version = "1.0.4+socket.<uuid>"
   hosted pin left there. Hosted scan and `vendor` refuse the same directories
   (`cargo_manifest_not_workspace_root`).
 
+## Bazel workspaces: the build file in a vendored crate
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+A rules_rust crate hub (`crate.from_cargo`) builds a vendored crate from its copy under
+`.socket/vendor/cargo`: the build after `scan --mode vendored` is the patched one, with no
+repin. From rules_rust 0.59.0 on, the hub's tool, cargo-bazel, also writes a `BUILD.bazel`
+into the copy's own directory each time Bazel evaluates the hub, as it does for every crate
+a Cargo workspace takes from a path. The scan recorded no such file, and Bazel reads it as
+a package of your workspace.
+
+socket-patch does two things about that file, both only where the Bazel workspace has a hub
+of the project's crates: `MODULE.bazel` at the Bazel root (see
+[`.bazelignore`](#bazel-workspaces-bazelignore) for where that is, and for the checkouts in
+which no root is looked for), or a file it includes, calls `from_cargo` on the extension
+`crate` of `@rules_rust//crate_universe:extensions.bzl` (or of `extension.bzl`, its older
+name), and that call
+
+- is a statement of its own: one in a comprehension, behind an `and` or in a condition may
+  never run, and is passed over;
+- names the project's `Cargo.lock` as its `cargo_lockfile`, or the project's root
+  `Cargo.toml` among its `manifests`, by a label of your own repository that is written
+  out as a string (`"//:Cargo.lock"`, `"//services/api:Cargo.toml"`).
+
+A hub that names the files of another Cargo workspace of the checkout, or names its files
+through a constant, is not taken for a hub of this project: socket-patch then does neither
+of the two things, and what follows a build is what is described under "Limits".
+
+**Bazel is kept out of the copies.** While the project has vendored crates, the
+`.bazelignore` at the Bazel root holds the line `.socket/vendor/cargo` (after the project's
+path from that root, for a project below it), under the comment line
+`# socket-patch: patched crate copies, not Bazel packages (to opt out, comment out the next line)`.
+`scan --mode vendored` writes the two lines and `vendor --revert` takes them away; every
+rule of the Go lines in [Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore)
+holds for them: which commands bring the file in line, what covers a directory, the opt-out,
+the warning `bazelignore_not_updated`. A command whose `--ecosystems` leaves `cargo` out
+adds no line. What the line is for, measured with rules_rust 0.75.0 on Bazel 9.3.2 and 8.8.2
+(with rules_rust 0.56.0, on 7.7.2, a build writes no file):
+
+- The hub does not build the crate from the file in the checkout. It reads the copy by its
+  path, copies the directory into a repository of its own and renders the build file there
+  again. So the build with the line is the same patched one, and another file under the
+  same banner does not change what the crate is built from.
+- Without the line the file makes the copy a package of your workspace: `bazel query //...`
+  lists its targets, and `bazel build //...` builds those not tagged `manual` (cargo-bazel
+  tags the crate's library so). That package names repositories only the hub sees, so for a
+  vendored crate with a dependency the commands that analyse every target fail on it:
+  `bazel cquery //...` and `bazel query 'deps(//...)'` end with `No repository visible as
+  '@crates__<dependency>' from main repository`, or with the same words about `@platforms`,
+  which the file names too: Bazel reports the first of the two that it meets. With the line
+  both pass, and `//...` holds your own targets alone.
+
+**Under that line, the file is no change of the copy.** `vendor --check` passes, `vex`
+attests the crate, `repair` has nothing to restore, and a second `scan --mode vendored`
+reports the copy `already_vendored` and downloads nothing. socket-patch never writes the
+file, and removes it only with the copy: on `vendor --revert`, or when it replaces a copy
+that is changed in another way. Only this file is left out of the comparison with the
+ledger's inventory:
+
+- a regular file named `BUILD.bazel` in the copy's own directory that the inventory does
+  not list (a build file the crate ships is listed, and is held to the crate's bytes);
+- that starts with the banner of every file cargo-bazel renders: a line of `#`, the line
+  `# @generated`, and a line that starts with `# DO NOT MODIFY: This file is auto-generated
+  by a crate_universe tool.`;
+- in a project whose Bazel workspace has a hub of its crates, as above;
+- in a copy that a line of the root's `.bazelignore` covers: the line socket-patch writes,
+  or one of your own for the directory or one above it (`.socket`).
+
+In any other case a file like it is a changed copy, as before (`vendor_inventory_mismatch`).
+Every recorded file is still held to its bytes, any other file the scan did not record is
+still a changed copy, and a download that `repair` or a scan stages for a copy is held to
+the inventory alone. Of the build file itself socket-patch reads the banner and nothing
+after it: the rest differs from one machine and one ruleset release to the next, so no
+recorded copy of it could be compared. That is why the line is part of the rule: a
+`BUILD.bazel` that someone else puts into a copy under the same banner is let through only
+where Bazel reads no package there, and where Bazel does read it, it is a changed copy.
+
+Limits:
+
+- With the path line commented out (the opt-out), or where the line could not be written
+  (`bazelignore_not_updated`), or in a checkout vendored by an earlier release until a
+  command that writes the line has run (`scan --mode vendored`, `repair`, `apply`), the copy
+  is a package again and cargo-bazel's file is a changed copy again: after the next build
+  those two commands fail, `vendor --check` exits 1, `vex` leaves the patch out, and the
+  next vendored scan downloads the crate again.
+- Both parts need the Bazel root, which is looked for as the `.bazelignore` section says:
+  above the project's own directory only up to the root of its git checkout, and only when
+  that checkout's `.git` belongs to you, to root, or to the user `sudo` ran for. A project
+  that is a checkout of its own below the root (a submodule), or a checkout that a CI
+  container mounts from another user, has no Bazel root for socket-patch: both parts are
+  off there, and the commands above fail after a build although they pass on a developer's
+  machine.
+- A workspace whose module files make no hub of the project's crates gets neither: no line
+  is written, and a `BUILD.bazel` in a copy is a changed copy. That holds for a hub of the
+  older `WORKSPACE` system (`crates_repository`) and for rules_rust's `crates_vendor`. By
+  rules_rust's source, which no build here has run, `crates_vendor` with `mode = "local"`
+  renders build files into the checkout that name a path crate by its package: there the
+  file in the copy is what Bazel builds the crate from, and a `.bazelignore` line would take
+  the crate out of the build. A workspace that has both such a vendor target and a hub over
+  the same Cargo workspace must comment the line out.
+- Bazel leaves an ignored directory out of every `glob()` of a package above it. A target
+  that hands the project's files to a `cargo` of its own through such a glob no longer
+  receives the copies. From rules_rust 0.59.0 on, the build file that cargo-bazel writes
+  into a copy takes that copy out of the glob in the same way.
+- Not covered: a crate that ships a `BUILD.bazel` of its own. By its source, which no build
+  here has run for such a crate, cargo-bazel writes its file over that one. The inventory
+  lists the crate's, so the copy reads as changed after a build, as it did before, until a
+  second `scan --mode vendored` or `repair` restores the crate's file.
+
 ## Go: directory replaces and go.sum
 
 Both Go modes work through a `go.mod` `replace` directive pointing at a committed
@@ -1983,6 +4050,139 @@ with the command that does, and
 | --- | --- | --- |
 | `go_vendor_modules_txt_out_of_sync` | A committed `vendor/` directory (`go mod vendor`; `go work vendor` for a workspace) whose `vendor/modules.txt` does not record a socket `replace`, or still records one that was removed. go builds with `-mod=vendor` and fails with "inconsistent vendoring" | `go mod vendor` (or `go work vendor`), then commit `vendor/` |
 | `go_requirements_out_of_sync` | The patched module's own `go.mod` requires a dependency at a version above the one the project's `go.mod` lists (agent and vendored modes; `apply` also reports a requirement the patch added). The default `-mod=readonly` build fails with "updates to go.mod needed" or "missing go.sum entry" | `go mod tidy`, then commit `go.mod` and `go.sum` |
+
+### Bazel workspaces: `.bazelignore`
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+In a Bazel workspace the module copies of vendored and agent mode are directories that Bazel
+and gazelle walk like any other. A BUILD file in a copy (one the module ships, or the one
+`bazel run //:gazelle` writes there) is then a package of the workspace, gazelle's `go_deps`
+copies the directory with that file, and every target that uses the module fails to load
+(`No repository visible as '@rules_go'`). So socket-patch keeps the copies out of the
+workspace's packages with `.bazelignore`. Agent mode is
+[not supported for Bazel builds](#bazel-workspaces-what-is-supported); its copies get the
+line all the same, so that they cannot break the workspace.
+
+A project is in a Bazel workspace when its directory, or one above it up to the root of its git
+checkout, holds a regular file `MODULE.bazel`, `REPO.bazel`, `WORKSPACE` or `WORKSPACE.bazel`
+(the names Bazel itself looks for); the nearest such directory is the Bazel root. On a disk
+that folds case a regular file named `workspace` or `Module.bazel` counts too, as it does for
+Bazel itself;
+[`SOCKET_NO_BAZEL=1`](#bazel-workspaces-a-project-that-bazel-does-not-build) is the way out
+for a checkout where such a file is no workspace. No project is in a Bazel workspace for a
+run with that variable, which adds no line and still takes away the pair of a copy that is
+gone. The checkout
+is the one the `socket.yml` lookup takes for the repository root: on Unix its `.git` belongs to
+you, to root, or to the user `sudo` ran for (a root process takes any owner's). A project in no
+such checkout is looked for in its own directory only: nothing above it is read or written. In
+a Bazel workspace, every command that can write or remove a copy (`scan`, `get`, `apply`,
+`vendor`, `vendor --revert`, `rollback`, `remove`, `repair`) ends by bringing the root's
+`.bazelignore` in line with the copies on disk, unless it is a dry run. A command whose
+`--ecosystems` leaves `golang` out adds no line; it still takes away the pair of a copy that is
+gone:
+
+- While `<project>/.socket/vendor/golang` (vendored mode) or `<project>/.socket/go-patches`
+  (agent mode) exists, the file names that directory by its path from the Bazel root, on a line
+  of its own under the comment line
+  `# socket-patch: patched Go module copies, not Bazel packages (to opt out, comment out the next line)`.
+  The two lines are added at the end of the file, in its line breaks, and the file is created
+  when it is missing. Nothing is added when a line already covers the directory: its path or a
+  directory above it. Bazel reads a line literally, so a pattern, or a line with a space before
+  or after it, covers nothing.
+- Once the directory is gone, the pair is removed, and the file is the one of before, byte for
+  byte: a last line that had no line break has none again. A file that is left empty is
+  deleted, also when it was an empty file of yours. socket-patch knows its pair by the start
+  of the comment line, `# socket-patch:`: a path line under a line that starts so is its own,
+  whatever the rest of that line says, and a line without one above it is never changed. Only a
+  directory that is not there is gone: one that cannot be looked at (a directory above it that
+  you may not search) keeps its pair, and gets none. `rollback --preserve-state` keeps a
+  vendored copy on disk, and with it the line.
+- To keep the copies visible to Bazel (see the first limit below), comment the path line out
+  and leave the comment line above it: `# .socket/vendor/golang`. socket-patch then adds no
+  line for that directory, gives no warning about it, and never touches the two lines again.
+  The commented path may end in one `/` or start with `./`. Deleting both lines is no opt-out:
+  the next command writes them back. Neither is commenting out both lines, or a path line
+  changed in any other way (a space after it, a second `#`, a blank line above it).
+
+Commit `.bazelignore` with `go.mod` and the copy. A command that changed the file says so
+(`Updated <path>` or `Removed <path>`, on stdout, not under `--json` or `--silent`). With a
+`--manifest-path` into another project, the agent copies are those of `--cwd` and the vendored
+ones those of the manifest's project, and the command brings the file of each project's Bazel
+root in line. Bazel 8 and 9 also take `ignore_directories` in `REPO.bazel`, which socket-patch
+does not read: a workspace that ignores `.socket` there gets the line as well, and both
+together are fine.
+
+When the file cannot be written (a symbolic link or a directory in its place, a read-only
+directory, a read-only file, which is neither replaced nor deleted), the command still succeeds
+and warns `bazelignore_not_updated` with the line to add, or, for a copy that is gone, that its
+two lines can be deleted.
+
+The same commands keep one more pair by the same rules, for Maven: while
+`<project>/.socket/vendor/maven` exists, which holds the jars vendored mode commits for a
+rules_jvm_external hub ([Bazel workspaces: Maven](#bazel-workspaces-maven)), the file names it
+under the comment line
+`# socket-patch: patched Maven jars for a Bazel hub, not Bazel packages (to opt out, comment out the next line)`.
+A command whose `--ecosystems` leaves `maven` out adds no such line. The opt-out, the removal
+and the warning are as above; a command that changed the file for it says `Updated <path>` or
+`Removed <path>` with what the line is for.
+
+Side effects and limits:
+
+- Bazel leaves an ignored directory out of every `glob()` of a package above it as well. A
+  target that hands the project's Go files to a `go` command of its own through such a glob (a
+  `genrule` that runs `go build`, a source archive, an image layer) no longer receives the
+  copies, and its `go build` fails in the sandbox:
+  `replacement directory ./.socket/vendor/golang/... does not exist` (Bazel 9.3.2). Without the
+  line the same target builds until the first `bazel run //:gazelle`, whose BUILD file in the
+  copy takes the copy out of the glob in the same way. With the line it builds when it names
+  the files of the copy one by one beside the glob, or runs outside the sandbox. Such a
+  workspace can opt out as above.
+- Only Go module copies are covered, and the vendored crates of a workspace with a
+  rules_rust crate hub, which have a comment line of their own (see
+  [Bazel workspaces: the build file in a vendored crate](#bazel-workspaces-the-build-file-in-a-vendored-crate)).
+  The unpacked packages other ecosystems keep under `.socket/vendor/` get no line.
+- A Bazel root that socket-patch does not look for gets no line, and no warning is given: add
+  the line by hand, with the directory's path from that root. That is a root above the root of
+  the project's git checkout (the project is a git submodule, or several checkouts sit below
+  one Bazel workspace), and a root above a project that is in no git checkout (a Docker build
+  context, an unpacked source archive) or in a checkout of another user. Nothing outside the
+  checkout, or above such a project, is read.
+- The Bazel root is the nearest directory with a workspace file. When that workspace is nested
+  in a larger one (`outer/MODULE.bazel`, `outer/inner/MODULE.bazel`, the project in `inner`),
+  the line is in `inner/.bazelignore`, which only a Bazel or gazelle run from `inner` reads. A
+  run from `outer` takes `inner` for part of its own tree (Bazel 9.3.2, gazelle 0.54.0):
+  `bazel build //...` loads the packages under `inner`, a BUILD file in the copy among them,
+  and `bazel run //:gazelle` writes a `BUILD.bazel` into the copy, after which the build in
+  `inner` fails as above. Unless `outer/.bazelignore` already names `inner`, add the line there
+  with the path from the outer root: `inner/.socket/vendor/golang`.
+- A project patched by an earlier socket-patch gets its line from the next `scan` or `get`
+  that patches in the project's mode, `repair`, `rollback`, `remove` or `vendor --revert`, and
+  from `apply` or `vendor` where the project has a manifest (a project that is only vendored
+  has none, and both end before this step). A `scan` that writes nothing else (hosted mode with
+  nothing to pin, `patches.enabled: false` in `socket.yml`) does not write this file either,
+  and `list`, `vex` and the `--check` audits never do. So the first such command after an
+  upgrade changes `.bazelignore` in a workspace that already has a copy: commit it. The line
+  does not undo what gazelle wrote before: a gazelle run may have left a `BUILD.bazel` inside
+  the copy, and the build stays broken until that file is gone. In vendored mode the next
+  `scan --mode vendored` rebuilds the copy; in agent mode delete the `BUILD.bazel` files under
+  `.socket/go-patches` by hand.
+- `scan --prune` removes vendored copies the project no longer uses after the scan's own step
+  has brought the file in line, and then takes away the pair of a copy it removed. A warning
+  the scan gave for that copy before is then out of date, and a file that pass cannot write is
+  reported by the next command.
+- Two projects under one Bazel root share the file. Each command edits it under an advisory
+  lock on the root directory itself (no lock file is made anywhere, and a command with nothing
+  to change takes no lock), so commands that run at the same moment each keep their lines.
+  Without the lock (on Windows, where a directory cannot be locked this way; on a file system
+  without such locks; when the lock stays held for a second) a pair that one project adds while
+  another project's pair is removed can be lost until the next command in that project. Pairs
+  that are only added are safe without it: each is one write at the end of the file. A command
+  that fails after it removed a copy can leave the pair of that copy behind, which ignores
+  nothing; the next command removes it.
+- A project directory whose path from the Bazel root starts with `#` or white space, or holds
+  `*`, `?` or `[`, cannot be named in `.bazelignore`: the line is written, and Bazel or gazelle
+  does not honour it.
 
 ### Go workspaces (go.work)
 
@@ -2158,6 +4358,560 @@ Important limits:
 The implemented hosted shape and fresh-checkout behavior are exercised by
 [`e2e_golang_hosted_build.rs`](../crates/socket-patch-cli/tests/e2e_golang_hosted_build.rs).
 
+## Bazel workspaces: Composer
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+No Bazel ruleset builds PHP or takes Composer packages, so a PHP project in a Bazel workspace
+brings its packages into the build with a few lines of its own: a repository rule or a genrule
+that runs `composer install` from the committed `composer.lock`, or a committed `vendor/` tree
+that Bazel reads as source files. Hosted mode patches the first two when Bazel runs the rule
+or the action again: Composer runs on the lock that socket-patch rewrote and fetches the
+patched archive. For the third, see vendored mode with the flag below. Agent mode is not
+supported in a Bazel workspace.
+
+Vendored mode is declined there by default. It makes `composer.lock` name the patched copy by
+a path relative to the directory Composer runs in
+(`.socket/vendor/composer/<uuid>/<vendor>/<name>@<version>`). A rule or a build action runs
+Composer in a directory of Bazel's that holds `composer.json` and `composer.lock` and nothing
+else, so Composer fails with `Source path "..." is not found for package ...`, and the build
+fails with it, after a command that exited 0 (Bazel 9.3.2, 8.8.2 and 7.7.2). What a workspace's
+rules do with the lock cannot be read from its files: a rule may take the lock through a glob,
+or live in another module, and a committed `vendor/` tree does not show that no rule runs
+Composer somewhere else as well. So socket-patch does not try to.
+
+A project is in a Bazel workspace by the lookup of
+[Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore): its directory, or one above
+it up to the root of its git checkout, holds `MODULE.bazel`, `REPO.bazel`, `WORKSPACE` or
+`WORKSPACE.bazel`. There, every command that would vendor a Composer package reports the
+package `failed` with `vendor_composer_bazel_workspace` and exits 1: `scan --mode vendored`,
+`get --mode vendored` and `vendor`. It writes nothing and downloads no patch, and a
+package that is pinned hosted stays pinned. With `--dry-run`, `scan` and `get` list the package
+as one the run would refuse and exit 0; `vendor --dry-run` reports the refusal and exits 1, as
+it does for any package it could not vendor. The message names the Bazel root and the mode
+that writes no such path: `--mode hosted`.
+
+Vendored mode goes on when you say so, with `--allow-vendored-in-bazel` or
+`SOCKET_ALLOW_VENDORED_IN_BAZEL=1`. That is for a project where Composer only runs in the
+project's directory, or where the build finds the copy all the same:
+
+- A project that Bazel does not build: a Dockerfile runs `composer install` in it.
+- A project that commits its `vendor/` tree, when no rule of the workspace installs from the
+  lock as well. The build is the patched one after your next `composer install` in the
+  project, which copies the package from `.socket/vendor`, as in a project without Bazel.
+- A project whose rule brings the project's `.socket` directory to where it runs Composer.
+
+socket-patch checks none of these. The switch is not Composer's alone: it lets vendored mode
+write for any package it would decline because the project is in a Bazel workspace, where the
+build may not find the vendored copy. PyPI and RubyGems have such a refusal too, for a project
+whose lock a hub of the workspace reads: see
+[Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode).
+So has NuGet, for a package of a rules_csharp hub whose block cannot be shown to work
+(`vendor_nuget_bazel_workspace`, see
+[Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub)).
+
+`vendor --revert` is never declined. Neither is a package of a project that uses vendored
+mode already, by a release before this refusal or with the flag:
+
+- any package, once `packages` of `composer.lock` names a copy under `.socket/vendor/composer`;
+- a package of `packages-dev`, once `packages-dev` names one.
+
+Every later run for such a package goes on without the flag: a newer patch, the first patch of
+another package, and a `scan` or `get` with no `--mode`, which runs in vendored mode there.
+This is safe by the rule above. Either no Bazel rule installs from that lock, and then
+vendored mode works there as it did before the refusal existed; or one does, and its build
+already fails on a path in a section it installs, which one more path there does not change.
+The section matters because a rule may run `composer install --no-dev`, which reads `packages`
+alone: while only `packages-dev` names a copy, such a build passes, and a package of
+`packages` is declined until the run has the flag. `vendor --revert` takes every such path
+out again, and the next vendored run is then declined like a first one.
+
+Limits:
+
+- A project in a Bazel workspace that Bazel does not build, and one that commits its `vendor/`
+  tree, are declined like any other until their lock names a vendored copy as above, or the
+  run has the flag or
+  [`SOCKET_NO_BAZEL`](#bazel-workspaces-a-project-that-bazel-does-not-build).
+- A Bazel root that the lookup does not reach is not seen, and vendored mode goes on there as
+  before: one above the git checkout (a project that is a checkout of its own, such as a
+  submodule, in a Bazel repository), one above a project that is in no checkout or whose
+  checkout's `.git` belongs to another user, and the home directory itself for a project
+  below it.
+- Hosted mode, which the message names, changes `composer.lock` and nothing else. It patches
+  the build when Bazel runs Composer on that lock again. A repository rule that links the lock
+  with `rctx.symlink` is not run again on Bazel 8 and 9 until its repository is fetched again,
+  and a workspace that takes the package without the lock (an `http_archive` of its archive)
+  never reads it: there the hosted run exits 0 and the build stays the unpatched one.
+
+[`e2e_bazel_build/composer.rs`](../crates/socket-patch-cli/tests/e2e_bazel_build/composer.rs)
+runs these flows on a real Bazel.
+
+## Bazel workspaces: PyPI and RubyGems vendored mode
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+Two rulesets hand a lock of the checkout to Bazel through one call, a hub: rules_python's
+`pip.parse` reads requirements files, and rules_ruby's `ruby.bundle_fetch` reads a `Gemfile` and
+its lock. Each fetches what the file names into repositories of Bazel's own and builds from
+there. Vendored mode makes that file name the patched copy by a path under `.socket/vendor`,
+and neither ruleset builds from such a file:
+
+- **PyPI.** The package's line of `requirements.txt` becomes
+  `./.socket/vendor/pypi/<uuid>/<wheel> --hash=sha256:...`. rules_python 2.5.0-rc4 makes the
+  name of a repository from that path, and the build of everything the hub serves fails with
+  `invalid user-provided repo name 'pip_311__/_socket/vendor/pypi/<uuid>/<wheel>'`.
+- **RubyGems.** The gem's declaration in `Gemfile` gets a `path:` and its entry of
+  `Gemfile.lock` moves into a `PATH` section. rules_ruby 1.0.0-rc2 copies the two files into a
+  repository of Bazel's and runs `bundle install` there, which fails with
+  `The path .../.socket/vendor/gem/<uuid>/<name>-<version> does not exist.`
+
+Both were measured on Bazel 9.3.2, 8.8.2 and 7.7.2, after a `scan --mode vendored` that exited
+0 and reported the package vendored. So vendored mode now declines such a package, where the
+files of the workspace show that a hub reads the file it would rewrite. For a PyPI package it
+first asks whether the checkout shows that another form works, in which the build takes the
+committed wheel, and writes that one where it does:
+[Bazel workspaces: PyPI vendored mode as a download cache](#bazel-workspaces-pypi-vendored-mode-as-a-download-cache).
+For a gem it writes another form there, which rules_ruby builds, and declines only where
+that form is not known to build:
+[Bazel workspaces: RubyGems vendored mode](#bazel-workspaces-rubygems-vendored-mode).
+What follows is what happens everywhere else.
+
+**What is read.** The project is in a Bazel workspace by the lookup of
+[Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore). There socket-patch reads
+`MODULE.bazel` and the files it includes, and the `WORKSPACE` file, as
+[Bazel workspaces: VEX](#bazel-workspaces-vex) describes; nothing is evaluated and no Bazel is
+run. A package is declined when one of these calls names, by a label written out as a string,
+a file of the package's project that the vendored run for that package would point at a copy:
+
+| Call | Attributes | Files of the project that count |
+|---|---|---|
+| rules_python `pip.parse` | `requirements_lock`, `requirements_by_platform`, `requirements_darwin`, `requirements_linux`, `requirements_windows`, `uv_lock` | `requirements.txt` and each file it includes with `-r` (in the project), as one set, where the run writes a requirements file; `uv.lock` in a uv project |
+| rules_ruby `ruby.bundle_fetch` | `gemfile_lock`, `gemfile` | `Gemfile`, `Gemfile.lock` |
+| any call of the `WORKSPACE` file that passes one of those attributes (`pip_parse`, `rb_bundle_fetch`) | the same; a label `@<name>//...` names the main repository where the file says `workspace(name = "<name>")` | the same |
+
+The `WORKSPACE` file counts unless the checkout names a Bazel release of 9 or later, which
+never reads one: a file that a move to Bzlmod left behind can still name the lock, and
+stands in no build's way. The release is the one `.bazelversion` names, or
+`USE_BAZEL_VERSION` in `.bazeliskrc`, and only three numbers name one (`9.3.2`). With an
+older release, with `latest` or a release candidate, and with neither file, the
+`WORKSPACE` file counts, because a Bazel 7 or 8 may build the checkout. Where it does not
+count, it is no reason to decline and no doubt, whatever it holds.
+
+Which files a run writes depends on the tool that locks the Python project, as in the matrix
+at the top:
+
+- A project with no tool lock is wired through its requirements files, and so is one
+  whose only tool lock is a `poetry.lock` or `pdm.lock` that resolves no package. They count
+  as one set: a package is declined when the hub reads any file of the set, also one that
+  does not pin it, because that file can bring in the rewritten one with `-r`.
+- A uv, Pipenv or PEP 751 lock is wired together with a pin of the same package in the
+  requirements files beside it. So those files count for a package they name, and not for
+  one they do not name.
+- A Poetry or PDM lock is wired alone. A hub that reads the requirements file exported from
+  it stands in no run's way, and the package is vendored as it is without Bazel. Bazel goes on
+  building the registry's package from that file; `socket-patch vex` does not say so yet (see
+  the limits of [Bazel workspaces: VEX](#bazel-workspaces-vex)). The one exception is a
+  requirements file that holds the package by a URL, which is what a hosted pin is: a
+  vendored run that takes the pin over restores that line, so the files count and the
+  package is declined.
+
+Every such call counts, also one that may not run (in a comprehension, behind an `and`). The
+refusal is for every package whose run would write a file the call names, since the lock is
+the project's, with one exception: a package that is already vendored (see below).
+
+**What an uncertain reading does.** Where something of the workspace's files cannot be read
+with certainty, and a call of the hub may be behind that, every package whose run would write
+one of the files above is declined, in every project of the workspace, because the call may
+read its lock. That is:
+
+- a call of the hub whose file is not a plain string (a constant, a concatenation), or one
+  that passes `*` or `**`;
+- a hub proxy that is handed to anything but `use_repo` or `inject_repo`;
+- a module file that is missing or cannot be read, or a statement of one that cannot be
+  read, where the workspace calls the hub or a file that was read names its ruleset (a
+  `bazel_dep` on rules_python or rules_ruby, or a `use_extension` of the hub's `.bzl` file);
+- a root `MODULE.bazel` that cannot be read at all, or a `WORKSPACE` file that cannot be
+  and counts (see above).
+
+A file cannot be read here when one byte of it is not UTF-8 (a name in a comment is enough),
+or when it is larger than 1 MiB; Bazel builds both. Going on there can leave a broken build
+behind a command that exited 0; declining costs a vendored run, which the switch below brings
+back. A workspace whose root `MODULE.bazel` and `WORKSPACE` file were read (or are not
+there, or the `WORKSPACE` file does not count), and in which no file that was read calls
+the hub or names its ruleset, is never declined for it, whatever else cannot be read.
+
+**What you see.** Every command that would vendor the package reports it `failed` with
+`vendor_pypi_bazel_hub` or `vendor_gem_bazel_hub` and exits 1: `scan --mode vendored`,
+`get --mode vendored` and `vendor`. It writes nothing and downloads no patch, and a
+package that is pinned hosted stays pinned (`vendor` reports `eject_refused`). With
+`--dry-run`, `scan` and `get` list the package as one the run would refuse and exit 0;
+`vendor --dry-run` reports the refusal and exits 1. The message names the call with its file
+and line, the lock, and the mode to use instead:
+
+```
+`pip.parse` (MODULE.bazel:15) of the Bazel workspace at /repo names requirements.txt; vendored mode makes the lock name the patched copy by a path under .socket/vendor, and rules_python fails the build on such a lock; use `--mode hosted`, which names the patched package by a URL that rules_python fetches, or pass `--allow-vendored-in-bazel` if no build takes the packages of this project from rules_python
+```
+
+For an uncertain reading the message names the file, the line and the reason where the
+call stands. For a PyPI package whose hub was read with certainty the message goes on with
+why the download cache is not written
+([the conditions](#bazel-workspaces-pypi-vendored-mode-as-a-download-cache)). Hosted mode pins the patch in the same file, as a wheel URL with its sha256 or
+as a gem source, and both rulesets build it: that is tested on the three Bazel releases, in
+the checkout where vendored mode was declined. For a gem that holds for a
+`ruby.bundle_fetch` without `gem_checksums`, as the message for a gem says. Where a
+`gem_checksums` of the call holds the gem to another sha256, or is not written out in the
+call, hosted mode writes nothing for the gem and its warning names the way on: see
+[Bazel workspaces: RubyGems](#bazel-workspaces-rubygems).
+
+**Where nothing changes.** A project in no Bazel workspace, a workspace that calls neither
+hub, and a package whose run writes no file that a call names are vendored as before, with
+the same output and the same files: a Python or Ruby project beside the one whose lock the
+hub reads, a Poetry or PDM project whose exported requirements file the hub reads, or a
+project that keeps a `requirements.txt` for pip while the hub reads a `requirements_lock.txt`
+that socket-patch does not rewrite. In the last two cases Bazel goes on building the
+unpatched package from its own file, as before.
+
+Vendored mode goes on when you say so, with `--allow-vendored-in-bazel` or
+`SOCKET_ALLOW_VENDORED_IN_BAZEL=1`: for a hub that no build of yours uses, for a `WORKSPACE`
+file that your Bazel does not read while the checkout does not say so (Bazel 8 reads it
+only with `--enable_workspace`; for Bazel 9, naming the release in `.bazelversion` is
+enough, and no switch is needed), or for a `ruby.bundle_fetch` to which you add every file
+of the vendored gem as `srcs`, which rules_ruby copies beside the Gemfile (no test here
+builds that). socket-patch checks none of these. It is the switch of
+[Bazel workspaces: Composer](#bazel-workspaces-composer). With it a gem is vendored by its
+path, as in every other project, also where the form of the next section would be written
+without it.
+
+`vendor --revert` is never declined. Neither is a package that is already vendored: where
+the file that the call names already names the copy of the same patch
+(`.socket/vendor/pypi/<uuid>/`, `.socket/vendor/gem/<uuid>/`), a vendored run adds nothing to
+what the hub reads. So a project that was vendored with the switch, or by an earlier release,
+keeps passing its runs without the switch, a `scan` or `get` with no `--mode` included, which
+runs in vendored mode there. A new patch for that package, or another package, is declined
+until the run has the switch. Where the calls name more than one file of the project, each
+of them that holds the package has to name the copy: a `uv.lock` that was locked again
+beside a vendored requirements file does not, and the package is declined. Where the reading
+is uncertain no file is known to be the hub's, so nothing is let through: every vendored run
+there needs the switch.
+
+Passing such a run does not mean that the build is the patched one. A build that takes the
+project's packages from the hub fails on a vendored PyPI package, and on a vendored gem
+unless the call lists the copy's files. For a PyPI package `vex` says of that state that the
+package is `affected` ([Bazel workspaces: VEX](#bazel-workspaces-vex)); the way out is
+`vendor --revert`, then `scan --mode hosted`.
+
+Limits:
+
+- Not seen, so vendored mode goes on as before and the build can break: a hub call in a
+  `.bzl` file that a `WORKSPACE` file loads, a hub that another Bazel module declares,
+  another tag or another ruleset that reads the same file under Bzlmod (rules_ruby's older
+  `ruby.bundle`, rules_pycross, aspect_rules_py), a `WORKSPACE` call that hides its
+  arguments behind `**`, the `pip_install(requirements = ...)` of an older rules_python in a
+  `WORKSPACE` file, a Bazel root that the lookup does not reach, a `WORKSPACE` file of a
+  checkout that names Bazel 9 or later while an older Bazel builds it (`USE_BAZEL_VERSION`
+  in the environment outranks both files and is not read), and a hub whose call and whose
+  `bazel_dep` are both in an included file that cannot be read, while the files that were
+  read name neither.
+- Declined although the build would pass: a `WORKSPACE` file that names the lock while the
+  Bazel in use does not read that file and the checkout names no release of 9 or later, a
+  hub call that never runs, and a workspace that does not use the ruleset while its root
+  `MODULE.bazel` or its `WORKSPACE` file cannot be read here, or while a file that was read
+  names the ruleset and another cannot be read.
+- Declined although the run would write nothing to the file the call names: a package that
+  is already vendored where the file that names its copy is not the one the call names (a
+  requirements file that the named one includes with `-r`; the `Gemfile` when the call names
+  the lock too and the lock does not name the copy), any already vendored package where the
+  reading is uncertain, a package of a uv, Pipenv or PEP 751 project that the
+  requirements file names in a form that is not wired with the lock (a range, extras), and a
+  package of a project with no tool lock where the hub reads a file of the requirements set
+  that neither pins the package nor brings in the file that does.
+- Only the `Gemfile` spelling is looked for, as vendored mode wires no `gems.rb` project.
+- A `pip.parse` that names a `uv.lock` is declined by the rule above, not by a measurement:
+  no build was run on a vendored `uv.lock`.
+- `repair` is not gated: it replaces a damaged copy of a package that is vendored already,
+  and leaves the lock as it is.
+
+[`e2e_bazel_build/pypi.rs`](../crates/socket-patch-cli/tests/e2e_bazel_build/pypi.rs) and
+[`ruby.rs`](../crates/socket-patch-cli/tests/e2e_bazel_build/ruby.rs) run the refusal, the
+switch and hosted mode on a real Bazel.
+
+## Bazel workspaces: PyPI vendored mode as a download cache
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+Where a rules_python `pip.parse` hub reads the project's `requirements.txt`, the path line of
+vendored mode breaks the build
+([Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode)).
+The line of hosted mode does not: the hub fetches a wheel that a requirement names by its URL
+with Bazel's own downloader, by the sha256 of the line. And before Bazel downloads a file
+that has a checksum, it looks in every `--distdir` for a file of that name and checksum. So
+in such a project `scan --mode vendored` (and `get --mode vendored`, and `vendor`) writes
+three things:
+
+1. **The package's line of `requirements.txt`, exactly as hosted mode writes it**:
+   `<name> @ <URL of the patched wheel on the patch host> --hash=sha256:<hex>`.
+2. **The patched wheel**, downloaded once, at `.socket/vendor/pypi/<uuid>/<wheel>`, under the
+   file name its URL ends in, with the files vendored mode keeps beside every wheel and its
+   entry in `.socket/vendor/state.json`.
+3. **One line in the `.bazelrc` at the Bazel root**, under a comment line of socket-patch's
+   own:
+
+   ```
+   # socket-patch: the committed copy of a patched wheel, for Bazel's downloads (to opt out, comment out the next line)
+   common --distdir=.socket/vendor/pypi/<uuid>
+   ```
+
+   The directory is written from the Bazel root (`svc/.socket/vendor/pypi/<uuid>` for a
+   project in `svc`): Bazel reads a relative `--distdir` from the workspace root, from any
+   directory a command runs in, and does not expand `%workspace%` in this option.
+
+Commit all of it. The build then takes the committed wheel and asks no host. Measured with
+rules_python 2.5.0-rc4 on Bazel 9.3.2, 8.8.2 and 7.7.2: a fresh clone builds the patched
+package with the patch host stopped, a new output base and no copy of the wheel in Bazel's
+repository cache, also from a sub-directory and beside a `--distdir` of your own.
+[`e2e_bazel_build/pypi.rs`](../crates/socket-patch-cli/tests/e2e_bazel_build/pypi.rs) builds
+that on the three releases, in a checkout whose `.bazelrc` has a `--distdir` line of its own.
+
+Each patch gets a line for its own directory. A `--distdir` is one flat directory that Bazel
+searches by file name, two patches of one release have wheels of one name, and the directory
+of a patch is what vendored mode writes, checks and removes as a unit.
+
+**When it is written.** Only where the files of the checkout show that it works. Each
+condition that fails declines the package with `vendor_pypi_bazel_hub`, as before, and the
+message ends with the one that failed:
+
+- The project pins in `requirements.txt` alone (no uv, Pipenv, Poetry, PDM or PEP 751 lock
+  holds the package), and that file is in pip's hash-checking mode: Bazel takes a committed
+  file only for a download that has a checksum.
+- The package's requirement is one exact pin with its hashes, which is what hosted mode
+  rewrites; extras, an environment marker, an option, a comment or an indent on it decline,
+  because the form was measured with the plain line.
+- A `pip.parse` names that file by `requirements_lock`, and names no other file of the
+  project by any attribute (a `requirements_linux` or `requirements_by_platform` beside it
+  would build some platform from a file that is not written). Every call of the hub is
+  written out and runs, nothing of the module files is in doubt, and no `WORKSPACE` file
+  that counts defines repositories. One counts unless the checkout names a Bazel release of
+  9 or later, which never reads it, as for
+  [the refusal](#bazel-workspaces-pypi-and-rubygems-vendored-mode).
+- Bazel selected rules_python 2.5.0 (or 2.5.0-rc4, the same commit). socket-patch reads that
+  as it reads the release of rules_jvm_external: from the one `source.json` of the ruleset
+  that `MODULE.bazel.lock` records, checked against what `MODULE.bazel` asks for. A checkout
+  without that lock, or with a stale one, is declined: build once, so that Bazel writes it.
+  Other releases fetch a wheel through other code, which no build here has run.
+- The checkout names Bazel 7, 8 or 9 (`.bazeliskrc`, `.bazelversion`); or it names none and
+  its `MODULE.bazel.lock` has a version that Bazel 7.5.0 to 9.3.2 write.
+- No rc file of the checkout (`.bazelrc` and what it imports) names a downloader config
+  (`--downloader_config`, `--experimental_downloader_config`), `--repository_disable_download`
+  or a remote downloader, and all of them can be read. Bazel refuses a download that such a
+  config blocks before it looks in a `--distdir`. An `import` or `try-import` of an absolute
+  path declines as well: that file is outside the checkout, socket-patch does not read it,
+  and it is where the settings of a site's mirror usually are.
+- The line can be written: `.bazelrc` is no symbolic link and not read-only, and the
+  project's path from the Bazel root holds no blank, quote, backslash or `#`.
+
+Three more are seen only later. A requirement that names the package by a URL of the user's
+own, and not by a version, is declined before anything is fetched (no scan finds a package in
+such a line; `get` for the release does). A hub that names a file which brings
+`requirements.txt` in with `-r` is declined, whichever of several hubs is written first. And
+what the patch service serves must be a wheel for every platform (`-none-any.whl`): for a
+source distribution or a wheel of one platform the run fails after its download
+(`apply_failed`, with an error that starts `vendor_pypi_bazel_hub:`), writes no line and
+keeps a wheel that an earlier run committed.
+
+With `--allow-vendored-in-bazel` vendored mode writes the path line instead, here too: the
+switch says that no build takes the project's packages from the hub.
+
+**What it does not do.** The command says the first two in a warning
+(`vendor_pypi_bazel_download_cache`) when it writes the form:
+
+- pip outside Bazel reads the same line, and asks the patch host for the wheel. It does not
+  take the committed copy.
+- With the patch host unreachable, a changed or missing copy fails the build. With the host
+  reachable, Bazel passes over such a copy without a message and downloads the pinned wheel:
+  it never builds other bytes, and it never says that the committed copy is wrong.
+  `socket-patch vendor --check` is what holds the committed wheel to the patch, so run it
+  in CI. A machine whose repository cache already holds the wheel does not read the copy at
+  all.
+- A relock (`pip-compile`, a version bump) writes the registry's pin back over the line. The
+  build is then green and unpatched, and the copy and its `.bazelrc` line stay behind
+  without effect. `socket-patch vendor --check` fails on that, and the next scan pins the
+  package again. That scan asks the patch service for the wheel once more, also where the
+  committed copy is intact: the line holds the URL the service grants, and a run takes it
+  from the grant.
+- A downloader config that the files of the checkout do not show is not seen: one given on
+  the command line, in the rc file of the home directory or of the machine, or in a file
+  that a `try-import` names and this checkout does not have (a `user.bazelrc` that is not
+  committed). Where it blocks the patch host the build fails although the copy is
+  committed, as it fails on a hosted pin.
+- A build that may not update Bazel's lock (`--lockfile_mode=error`) fails right after the
+  command on Bazel 8.5 and later, until a build that may update `MODULE.bazel.lock` has
+  run, as in hosted mode. Commit the updated lock with the patch.
+- A Bazel command that reads no workspace rc file (`--ignore_all_rc_files`,
+  `--noworkspace_rc`) does not see the line, and asks the patch host (by Bazel's
+  documentation of the two options; not run).
+- Not measured: a second Python version in the hub, Linux and Windows (every run was on
+  macOS; CI runs the test on Linux), and remote execution.
+
+**The `.bazelrc` lines.** They are kept as the `.bazelignore` lines of
+[Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore) are, by the same commands
+(every one that can write or remove a copy ends by bringing the file in line, unless it is a
+dry run; one whose `--ecosystems` leaves `pypi` out adds no line). A line is added at the
+end of the file for the directory of each such wheel while it exists, and the pair is taken
+away once the directory is gone, which leaves the file as it was, byte for byte; a `.bazelrc`
+left empty is removed, also when it was an empty file of yours. Your own lines are never
+touched. To decline a line, put a `#` before it and leave socket-patch's comment above it:
+nothing is added for that directory again, and the two lines stay yours. A `.bazelrc` that is
+a link or read-only declines the package before anything is written (the conditions above).
+A file that cannot be written when the command gets to it (it became read-only since, the
+root directory takes no new file, or an undo finds its pair in a file it may not change) is
+a warning, `bazelrc_not_updated`, that names the line to add or the pair that can be
+deleted; without the line the build downloads the wheel from the patch host, as in hosted
+mode.
+
+**The other commands.** `list` shows the package as vendored, and `vex` attests it as a
+vendored package whose committed wheel holds the patch (`not_affected`): the hub builds that
+wheel, by the sha256 of the line. `vendor --check` verifies the committed wheel against the
+patch and that `requirements.txt` still holds the line. `vendor --revert`, `rollback` and
+`remove` put the pin back as it was, delete the directory and take the pair out of
+`.bazelrc`; none of them needs a host. A later run in the same mode writes nothing, while
+`requirements.txt` holds the line as the run wrote it. A line that has been changed since
+(by hand: a comment after it, its hash moved to a line of its own) declines the package
+with `vendor_pypi_bazel_hub` before anything is fetched, and the committed wheel and its
+`.bazelrc` line stay: put the line back, or run `socket-patch vendor --revert` and vendor
+again. A `scan --mode hosted` takes the package over: the line stays, and the copy and its
+`.bazelrc` pair go. A newer patch of the package replaces the line, the wheel and the pair.
+
+## Bazel workspaces: RubyGems vendored mode
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+For a gem whose `Gemfile` and lock a `ruby.bundle_fetch` call reads, vendored mode commits
+the patched gem as the archive the patch service serves, and names it in the two files as
+hosted mode names a patch registry, with a relative `file:` URL in the registry's place:
+
+```
+gem "rack", "~> 2.2", source: "file:.socket/vendor/gem/<uuid>/"     # Gemfile
+
+GEM                                                                 # Gemfile.lock
+  remote: file:.socket/vendor/gem/<uuid>/
+  specs:
+    rack (2.2.3)
+
+DEPENDENCIES
+  rack (~> 2.2)!
+
+CHECKSUMS
+  rack (2.2.3) sha256=<the patched gem>
+
+.socket/vendor/gem/<uuid>/gems/rack-2.2.3.gem                       # the patched gem
+```
+
+rules_ruby asks Bazel for `<remote>gems/<name>-<version>.gem`. Bazel's server runs in the
+root of the workspace and opens the relative URL from there, which Bazel documents nowhere,
+and Bundler, in the `bundle install` step of the build, holds the file to the lock's
+`CHECKSUMS` line. No file of Bazel's is written, and `MODULE.bazel.lock` stays as it is. The
+directory of the patch also holds the marker of the patch and a `.gitignore` (`!*`) and
+`.gitattributes` of its own: stock ignore templates name `*.gem`.
+
+Built on Bazel 9.3.2, 8.8.2 and 7.7.2 with rules_ruby 1.0.0-rc2, and with Bundler 4.0.15
+and 2.6.9 in the lock, which is the Bundler the hub installs and runs: the build is the
+patched one on a machine that reaches no patch host, and one changed byte of the committed
+gem fails the build of a machine that fetches the hub anew (`Bundler found mismatched
+checksums`). By hand, and by no test here: a gem that the `Gemfile` does not declare builds
+patched (9.3.2), and a build without the committed gem fails.
+
+**Where it is written.** Only for a gem whose `Gemfile` or `Gemfile.lock` a call of the hub
+names, read as
+[Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode)
+says, and only where each of these holds. All are read from the files of the checkout; no
+Bazel is run. Where one does not hold the gem is declined with `vendor_gem_bazel_hub`,
+nothing is written, and the message names it:
+
+- **The checkout names a Bazel release that opens such a URL.** `.bazelversion`, or
+  `USE_BAZEL_VERSION` in `.bazeliskrc`, names a release of Bazel 7, 8 or 9 other than 9.1.0.
+  Bazel's own history says that the downloader of 9.1.0 fails on such a URL and that 9.1.1
+  and 9.2.0 fixed it (read, not run). A checkout that names no release, or one that is not
+  three numbers (`latest`, `8.x`), is declined: 9.1.0 may build it, or a release to come.
+  What the environment of a machine names (`USE_BAZEL_VERSION` in a shell) is not seen.
+- **No rc file of the checkout takes the download from Bazel's own downloader.** `.bazelrc`
+  and the files it imports name none of `--experimental_remote_downloader` (a remote
+  downloader is handed the URL in the place of Bazel's own), `--repository_disable_download`
+  and `--vendor_dir` (a hub pinned in a vendor directory keeps the gems it has), however the
+  option is set, and each of those files can be read. An rc file of the machine or of the
+  home directory, and the command line, are not seen.
+- **The project is the root of the Bazel workspace.** Bazel opens the URL from the root, and
+  the committed gem lies under the project.
+- **The workspace is read with certainty**: its module files are, no `WORKSPACE` file
+  that counts defines a repository (one does not count where the checkout names a Bazel
+  release of 9 or later, as in
+  [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode)),
+  every `ruby.bundle_fetch` call writes out the files it reads, and a call that reads the
+  `Gemfile` or the lock of the project reads both.
+- **Something holds the gem to its bytes, in the hub of every call that reads the two
+  files**: the lock has a `CHECKSUMS` section, or the `gem_checksums` of each such call
+  have an entry for the gem. With neither, any bytes at that path would build in that hub.
+  `bundle lock --add-checksums` writes the section (Bundler 2.6 or later). `gem_checksums`
+  have to be written out as a dict of strings.
+- **Every `gem_checksums` entry for the gem holds it to the patched gem.** rules_ruby hands
+  that sha256 to Bazel, which fails the download of any other bytes. An entry for the
+  upstream gem, in any call that reads the two files, declines the gem once the patched
+  one is downloaded, and the message names the call, the entry and the sha256 to write
+  there. socket-patch does not edit the call: write the value, and run the command again.
+  A dry run downloads no gem, so it cannot see this condition and lists the gem as one the
+  run would vendor. No undo puts the old value back: after `vendor --revert`, `rollback` or
+  `remove` the build fails on the entry (`Checksum was ... but wanted ...`) until it holds
+  the upstream sha256 again or is deleted, and the undo says so in a warning
+  (`vendor_gem_bazel_checksum_left`).
+- **The lock names a Bundler that a hub was built with** (`BUNDLED WITH`): 2.6 or later of
+  the 2 line, or one of the 4 line. rules_ruby installs the Bundler of the lock in the hub
+  and runs it there. Built with 2.6.9 and 4.0.15, which both hold the gem to the lock's
+  `CHECKSUMS` line; an older one, and a lock that names none, is declined.
+- **The lock holds the gem as its ruby-platform entry** and not as platform gems.
+
+Before any of these, the gem meets what vendored mode refuses for every gem
+([Ruby gems: gems vendored mode refuses](#ruby-gems-gems-vendored-mode-refuses)): a native
+extension, a declaration that cannot be edited and the rest answer as they do outside Bazel.
+
+**What it costs.** The run says both in a warning (`vendor_gem_bazel_file_source`):
+
+- **Bundler by itself does not install from that source.** `bundle install` on a machine
+  that has not installed the gem fails, and so does every `bundle lock --update` (measured
+  with Bundler 4.0.15). On a machine that installed the gem before the patch, Bundler keeps
+  that installed copy: `bundle install` passes there and the program runs the unpatched
+  gem, with no error. The checkout then builds its gems through Bazel only. Hosted mode
+  serves both builds. A run that vendored nothing but such gems names the Bazel build as
+  its next step, and no reinstall.
+- **Bazel does not watch the committed gem.** An output base that fetched the hub before
+  keeps building what it fetched when the gem alone changes afterwards, never the changed
+  bytes. A change of `Gemfile.lock` fetches the hub again, and so does a new output base.
+  An output base that fetched a damaged gem likewise keeps failing after `repair`, until
+  it fetches the hub again (`bazel clean --expunge`).
+
+**The other commands.** A later run passes and writes nothing. `vendor --check` holds the
+committed gem to the patch, by its patched files, and to the sha256 of the ledger, and
+`repair` downloads it again. `vendor --revert`, `rollback` and `remove` take the source off
+the `Gemfile`, put the lock's entry back into its section where Bundler sorts it, with its
+`DEPENDENCIES` entry and its `CHECKSUMS` line as they were, and delete the directory of the
+patch: byte for byte for a lock whose entries are in Bundler's own order. A file of the two
+that names the source nowhere has been put back already, by hand or by git, and the other
+goes back by itself. A file that still names it and whose `source:` or `GEM` section is no
+longer what the run wrote leaves both alone with the gem (`vendor_lock_entry_drifted`); the
+gem's `CHECKSUMS` line is put back as it was whatever it holds by then. A newer patch of the gem takes the source over in place, and a vendored
+scan takes over a hosted pin of the gem. `list` and `vex` show the gem as vendored; `vex`
+says `not_affected` of it, and the flow below holds that document to the patched build.
+`vex` holds the committed gem to its patched files; only `vendor --check` holds it to its
+bytes as well, which a fresh build does too.
+
+With `--allow-vendored-in-bazel` vendored mode writes what it writes in every other project,
+the unpacked copy named by its path, which this hub does not build.
+
+Not covered: `rb_bundle_fetch` in a `WORKSPACE` file, a project below the Bazel root, a gem
+locked as platform gems and a lock of a Bundler older than 2.6, which are declined; Windows,
+releases of rules_ruby other than 1.0.0-rc2, and a Bundler inside the hub other than 4.0.15
+and 2.6.9, which were not run.
+[`ruby.rs`](../crates/socket-patch-cli/tests/e2e_bazel_build/ruby.rs) builds the form on a
+real Bazel, written by hand and written by the command.
+
 ## Ruby gems: hosted mode
 
 `scan --mode hosted` makes Bundler install a patched gem from that patch's own gem source on
@@ -2255,7 +5009,7 @@ wire is skipped, neither file changes for it, and the warning says why and what 
 | `redirect_gem_declared_more_than_once` | the Gemfile declares it more than once. Merge the declarations into one. |
 | `redirect_gem_declaration_not_visible` | the lock lists it as a direct dependency, but it is declared where the scan cannot edit: an `eval_gemfile`d file, a loop, a gemspec. Declare it with a literal `gem "<name>"` line in the Gemfile, in place of any other `gem` call that declares it (a gemspec's development dependency stays), or patch it with `--mode agent`. Vendored mode refuses it for the same reason. |
 | `redirect_gem_dependency_not_locked` | the Gemfile declares it and the lock's `DEPENDENCIES` does not list it. Run `bundle lock` and re-run. |
-| `redirect_gem_lock_unconvergeable` | the lock cannot be brought in line with the Gemfile: it has no `BUNDLED WITH` section to say which layout its Bundler accepts, or a Bundler < 2.2 lock lists its sources in an order the Gemfile's `source` lines do not explain. Run `bundle lock` with your current Bundler and re-run. |
+| `redirect_gem_lock_unconvergeable` | the lock cannot be brought in line with the Gemfile: it has no `BUNDLED WITH` section to say which layout its Bundler accepts, or a Bundler < 2.2 lock lists its sources in an order the Gemfile's `source` lines do not explain. Run `bundle lock` with your current Bundler and re-run. Also a Gemfile with more than one top-level `source` line: Bundler 2.2 to 2.7 lock all its gems in one `GEM` section that names every source, which hosted mode does not rewrite, and `bundle lock` writes the same lock again. Keep the source that serves the gem as the one top-level `source` and move each other one into a `source "<url>" do … end` block around the gems that come from it (Bundler's own deprecation warning asks for the same), then run `bundle lock` and re-run; or use `--mode agent`. A Bundler 2.2 release before 2.2.25 keeps the one section even then, so run that `bundle lock` with a later Bundler; the warning says so when the lock was written by one. |
 | `redirect_gem_platform_unsupported` | the lock holds a platform-specific build of the gem (`nokogiri (1.18.10-x86_64-linux-gnu)`) that the patch has no patched build for. The warning names the builds the lock holds, the ones that are missing, and what the patch registry serves. See "Precompiled platform gems" below. |
 
 `--mode agent` can still patch a gem hosted mode skips. `--mode vendored` can too, unless it
@@ -2346,14 +5100,42 @@ that deletes it, `gem cleanup`): with no archive to compare, the installed files
 against the patch itself, in both directions. If the patch can't be looked up during a `rollback`
 or `remove`, the copy is left alone and the run warns (`upstream_gem_stale_install`), naming the
 files to remove before `bundle install`.
+
+A project whose `Gemfile` names a private gem server as its source (`source
+"https://gems.example.com"`) locks its gems under that server, not rubygems.org. `rollback` and
+`remove` do not ask a server they were not told about, so for such a gem:
+
+- On a lock with a `CHECKSUMS` section they need the upstream gem's sha256 to restore the lock, and
+  refuse until `SOCKET_RUBYGEMS_URL` names that server (its credentials go in the URL, and are
+  never printed):
+
+  ```sh
+  SOCKET_RUBYGEMS_URL=https://gems.example.com socket-patch rollback pkg:gem/rack@3.1.8
+  ```
+
+  The checksum is then read from the server's compact index (`info/<name>`), the `Gemfile` and
+  lock come back byte for byte, and the installed copy is replaced with the upstream gem
+  downloaded from that server. The index may write the sha256 as hex, as rubygems.org does, or
+  as base64, as a static index built with `gem generate_index` does; Bundler reads both too.
+- On a lock without `CHECKSUMS` (Bundler 2.5 and older) the pair is restored without the setting.
+  Nothing then gives the upstream gem's sha256, so the installed copy is checked against the patch
+  itself: a copy that still holds the patched build is left as it is and named by
+  `upstream_gem_stale_install`, with the files to remove before `bundle install` (Bundler keeps
+  the copy otherwise). With the setting, the copy is replaced as above.
+
 Vendoring a gem that was hosted (`vendor`, `scan --mode vendored`) leaves the installed copies as
 they are: Bundler loads the vendored copy from then on. When that vendored gem is later unwound
 (`rollback`, `remove`, `vendor --revert`), Bundler loads the installed copy again, so the unwind
-puts the upstream gem back there too. The same holds for a gem that agent mode patched in place
+puts the upstream gem back there too (for a gem locked as precompiled platform gems, the upstream
+platform gem of the build that is installed). The same holds for a gem that agent mode patched in place
 before `scan --mode vendored` (or `get --mode vendored`) took it over: the unwind reinstalls the
 upstream gem over the patched files in the project's own gem home, and warns about a copy it
 leaves (a shared gem home, `--no-gem-install-refresh`). A gem that was only ever vendored still
-has the upstream build installed, and its unwind changes nothing in the gem home.
+has the upstream build installed, and its unwind changes nothing in the gem home. When
+`rollback` can prove that (the installed copy's archive in the gem home is the upstream gem
+from rubygems.org, and the files the patch changes are unpatched), it does not count the gem in
+its "keeps its patched bytes in installed trees" note or its `reinstall_required` warning:
+there is nothing to reinstall.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only
@@ -2365,6 +5147,23 @@ a precompiled build to the `ruby` platform build, `gems/nokogiri-1.16.0-x86_64-l
 to the patched `gems/nokogiri-1.16.0/`. RubyGems and Bundler load a gem by its
 `specifications/` entry, so nothing loads that directory, and `socket-patch vex` and
 `apply --check` don't count it as an installed copy. `bundle clean --force` deletes it.
+
+`bundle install` installs into the gem home of the Ruby that runs it. After a Ruby upgrade
+`vendor/bundle` can still hold the tree of the earlier Ruby (`vendor/bundle/ruby/3.2.0` next to
+`ruby/3.3.0`), and a gem with a native extension in that tree can only be rebuilt by the Ruby
+that installed it. When the scan finds no such Ruby, its warning names the gem directory to
+remove as well (`rm -rf <gem directory> <gemspec> <archive> && bundle install`), so no unpatched
+copy is left behind whichever Ruby runs `bundle install`; to keep the tree, re-run the scan with
+that Ruby first on `PATH`. A gem directory that already lost its gemspec, and that the scan
+tried and failed to replace, is reported the same way: the warning names the directory to
+remove, and no re-run, which could not replace it.
+
+A scan that leaves a copy for another reason (`--no-gem-install-refresh`,
+`--no-gem-native-rebuild`, a patched gem it could not download, a build that failed) does not
+know which Ruby will run `bundle install`. When the stale copy's tree has another Ruby's beside
+it, the warning names the gem directory to remove there too, which leaves no unpatched copy
+whichever Ruby that is. With one tree only, and for a default gem of the Ruby, the command stays
+`rm -f <gemspec> <archive> && bundle install`.
 
 Gems in a gem home **outside** the project (the system gems, `~/.gem`, an rbenv or asdf home) are
 not touched: another project on the machine may use the same copy. The run prints one warning
@@ -2416,6 +5215,18 @@ other ecosystems (npm, PyPI, Cargo, Go, Composer, Gradle) to hosted mode. Once a
 patches of two modes, a `scan` with no `--mode` stops and asks which mode to use, so pass `--mode`
 on later runs.
 
+A later `scan --mode vendored` doesn't refuse a gem with a native extension again once it holds
+the selected patch in hosted or agent mode: `Gemfile.lock` pins the patch hosted, or the manifest
+records it for agent mode, and every installed copy of the gem holds it. It skips the gem with
+`vendor_gem_patched_in_other_mode`, a line that names the mode (`Skipping pkg:gem/json@2.9.1: json
+builds a native extension, which vendored mode cannot vendor; it stays patched in hosted mode
+(patch <uuid>)`), counts it as patched in the closing totals, and exits 0 when nothing else
+failed. The hosted pin or the agent-mode patch stays exactly as it was. The gem is refused again,
+and the run exits 1, when it holds no patch, when it holds a different one from the patch the scan
+selects (after the patch service published a newer one, say), or when an installed copy doesn't
+hold the patch yet (a hosted pin whose gem was not reinstalled). Patch the gem again in the mode
+it is in, as the refusal says, and the next vendored scan skips it.
+
 ## Ruby gems: native extensions
 
 Some gem fixes change only what a native extension is built from: its C sources
@@ -2428,7 +5239,7 @@ How each mode gets the patched code running:
 | Mode | What happens |
 |---|---|
 | Hosted | Bundler installs the patched `.gem` from the patch registry, and RubyGems compiles it like any registry gem. A gem the lock pins as precompiled platform gems (`x86_64-linux-gnu`) is installed from the patched platform gem the registry serves for that platform, with nothing to compile; it is skipped with `redirect_gem_platform_unsupported` only while the patch has no patched build for one of the locked platforms. |
-| Vendored | Refused with `native_extensions_unsupported`: Bundler builds no extensions for path-sourced gems. Use hosted or agent mode for the gem. |
+| Vendored | A gem `Gemfile.lock` pins as precompiled platform gems (one entry per platform, such as `nokogiri (1.18.10-x86_64-linux-gnu)`) is vendored from prebuilt patched platform gems. The patch service builds one for each platform, and the vendored directory holds each of them unpacked (`<name>-<version>/<platform>/`), so Bundler loads the one for the platform it runs on and builds nothing. Every platform in the lock needs one. While the patch service has none for one of them the gem is skipped with `vendor_prebuilt_platform_pending`, which names the platforms that have none: the run does not fail, nothing is written, a patch that is already vendored stays in place, and a later run vendors the gem once every platform has one. A lock that also holds the plain `nokogiri (1.18.10)` entry of the `ruby` platform is refused with `platform_gem_unsupported`. Bundler keeps that entry for `ruby` and for every other platform in the lock that none of the gem's platform builds serves, and the message names those platforms and the `bundle lock --remove-platform` command that takes them out. It says so when the lock names a platform it cannot judge (one of a system other than Linux, macOS, Windows or Java). The same refusal meets a lock written by a Bundler older than 2.3 (its `BUNDLED WITH`), the oldest version the layout is verified on. The vendored directory carries its own `.gitignore` and `.gitattributes`, so a project rule such as `*.so` or a Git LFS filter does not keep the prebuilt binaries out of the commit or change their bytes. Bundler cannot add a platform the vendored directory has no gem for: to add one later, revert the gem (`vendor --revert`), run `bundle lock --add-platform <platform>` and vendor again. Removing one needs no revert: after `bundle lock --remove-platform <platform>` the gem stays vendored for the platforms that remain, and `rollback`, `remove` and `vendor --revert` restore the lock without the removed platform. A gem with a native extension that is locked for the `ruby` platform alone is refused (`native_extensions_unsupported`, or `platform_gem_unsupported` when the installed copy is a precompiled one): Bundler builds no extensions for path-sourced gems. Use hosted or agent mode for that gem. |
 | Agent (`apply`) | The extension is rebuilt from the gem's source archive with the patch laid over it, using RubyGems' builder and the Ruby that owns the install, and the build is put where Ruby loads it: the extension directory of a gem RubyGems built, the prebuilt binary of a precompiled gem. |
 
 `apply` takes the source gem (`<name>-<version>.gem`) from the gem home's `cache/` directory,
@@ -2445,16 +5256,55 @@ mirror of rubygems.org, set `SOCKET_RUBYGEMS_URL` to it. The mirror must be reac
 (plain `http` is accepted only for a mirror on the same machine, such as `http://localhost:9292`,
 and such a request never goes through a proxy): the gem's build scripts run, so its archive and
 checksum are not fetched over a connection someone else could rewrite. Credentials in the URL
-are never printed. The JRuby (`-java`) build of a gem ships
-jars and is always refused for such a patch.
+are never printed.
+
+JRuby is different. It installs a gem's `java` build (`nokogiri-1.18.10-java`), which runs jars
+and has no C extension, so `apply` builds nothing there and needs no compiler. (A `java` gem that
+does compile something when it is installed, such as jruby-launcher, is rebuilt like any other
+gem with an extension.) Patches are written for the gem's `ruby` build, and on JRuby `apply`
+takes from such a patch what is part of the `java` build:
+
+- A file the patch changes is updated when the installed gem has it: the gem's Ruby code, and
+  also a C source the `java` gem ships, though nothing on JRuby compiles it.
+- A file that only a C build reads is skipped when the installed gem doesn't have it: a C
+  source or build file, or anything under `ext/`, `patches/` or `ports/`. So is a new file of
+  that kind, such as a new C source or a new `patches/libxml2/*.patch`.
+- Every other file the patch changes must be there. A Ruby file that is missing from the
+  installed gem is an error, as it is in any other gem: `apply` fails and changes nothing.
+
+The patch then counts as applied: `apply --check` reports it in sync, `vex` attests it, and
+`rollback` restores the files `apply` changed. When no file of a patch is part of the `java`
+build (a patch to the libxml2 that nokogiri packs for its C extension), the vulnerable code is not
+in that build at all. `apply` exits 0, changes nothing and prints a note saying so (a `skipped`
+event with `not_in_platform_build` under `--json`). Nothing was patched, so `vex` says what is
+true instead: the vulnerability is `not_affected` with the justification
+`vulnerable_code_not_present`. `rollback` reports that there was nothing to restore.
+
+The one exception is a patch that changes what the gem's jars are built from (a Java, Kotlin or
+Scala source, or a Maven, Ant or Gradle build file) and doesn't bring the rebuilt jars. `apply`
+can't rebuild a jar, so that patch is incomplete: `apply` writes the patch's files, leaves them
+written, and exits 1 with an error that says the jars are not the patch's
+(`native_extension_not_rebuilt`). Neither `apply --check` nor `vex` reports the gem as patched.
+A patch that replaces a jar itself is different: the patched jar is what JRuby loads, so the
+patch is applied and attested like any other, along with any source it changes beside the jar.
+
+A patch written for the `java` build itself (its purl carries `?platform=java`) is applied whole,
+like a patch for any other gem: every file it changes must be in the installed gem. When the
+manifest has both that patch and the one for the gem's `ruby` build, only the `java` one belongs
+to a JRuby install. `apply` doesn't apply the other one there, and `apply --check`, `vex` and
+`rollback` don't look for it there either.
 
 A gem that builds a library into its own directory and loads it from there (an FFI gem such as
-scrypt, a Rakefile build such as digest-crc) is always rebuilt from its installed tree. The
-libraries the gem's build makes there are removed first, as a fresh install has none of them, so
-a build script that would take an existing library for current compiles the patched source. When
-`apply` can't tell which files those are (no source gem to compare with) and the build exits
-without changing any compiled code, the package fails with `native_extension_build_failed`
-instead of being reported as patched.
+scrypt or argon2, a Rakefile build such as digest-crc) is always rebuilt from its installed tree.
+The libraries the gem's build makes there are removed first, as a fresh install has none of them,
+so a build script that would take an existing library for current compiles the patched source.
+The files the gem ships that its first build used up are put back from the source gem for the
+build, so a build script that can only run once (argon2's renames a file it ships) runs again;
+those the build leaves untouched are removed again afterwards. When `apply` has no source gem to
+compare with, it can do neither: a build script that needs a file that is gone fails, and a build
+that exits without changing any compiled code is not taken for one. Either way the package fails
+with `native_extension_build_failed` instead of being reported as patched, and the gem is left as
+it was.
 
 Ruby files are never build inputs outside `ext/` and a build script's directory: a patch that only
 changes `.rb` or `.rbs` files needs no compiler, wherever the gem keeps them.
@@ -2464,14 +5314,17 @@ patch changes and left compiled code. How a gem builds depends on its configurat
 installed with `--use-system-libraries` links the operating system's libxml2 and never opens the
 copy it packs, so a patch that only adds a fix to that packed copy changes nothing there. A gem
 whose build script downloads the binary it runs (passenger's agent) compiles nothing at all.
-`apply` then writes the patch's files, leaves the compiled code as it was installed, and warns
-with `native_extension_not_rebuilt`, instead of reporting a patch that is in no compiled code:
+The patch is then incomplete, and `apply` says so instead of reporting a patch that is in no
+compiled code. It writes the patch's files, leaves the compiled code as it was installed, and
+exits 1 with `Error: Patch of <package> is incomplete: …` (`native_extension_not_rebuilt`):
 
-- The patch's Ruby files are in effect, and a source the gem compiles later on its own is the
-  patched one.
+- The patch's files stay written: its Ruby files are in effect, and a source the gem compiles
+  later on its own is the patched one. Nothing is rolled back for you; `rollback` undoes it.
 - `apply --check` reports the package as not in sync, and `vex` does not attest the patch.
+- A gem installed in more than one place counts as patched only when no copy is incomplete.
 - On a system-libraries install the library is the operating system's package, and updating
   that package is what fixes it.
+- `scan --mode agent` and `get` exit 1 for such a patch as well, and keep it recorded.
 
 A patch to the gem's own C sources is rebuilt as usual. On Linux the check asks the kernel which
 files the build opened. Elsewhere it needs a filesystem that records file reads; on one that
@@ -2532,6 +5385,494 @@ stage directory it leaves is removed by the next `apply` or `rollback`. A rebuil
 installed tree leaves the gem with its patched sources and no finished extension until Socket
 Patch runs again: `apply` puts the previous build back and completes the rebuild, and `rollback`
 restores the original sources and build.
+
+## Bazel workspaces: RubyGems
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+rules_ruby's `ruby.bundle_fetch` tag (in `MODULE.bazel`) downloads every gem of its
+`gemfile_lock` with Bazel's downloader. Its `gem_checksums` names a sha256 per gem, under
+`<name>-<version>` (the words of the gem's line in the lock, so `<version>-<platform>` for a
+platform build), and Bazel holds a gem the dict names to it. The lock's `CHECKSUMS` section is
+Bundler's: it holds the downloaded files to it afterwards, in the `bundle install` step of the
+build. A build of such a hub prints the dict to add, so many workspaces have one that names
+every gem.
+
+Hosted mode points a gem at the patch registry in `Gemfile` and `Gemfile.lock` and records the
+sha256 of the patched gem in `CHECKSUMS`. It does not edit `MODULE.bazel`. An entry that still
+holds the sha256 of the upstream gem then fails the next build: Bazel takes the upstream gem
+from its repository cache and Bundler refuses it (`Bundler found mismatched checksums`), or,
+with an empty cache, Bazel refuses the patched gem (`Checksum was ... but wanted ...`). Where
+the lock has no `CHECKSUMS` section the build can also pass, on the upstream gem.
+
+So `scan --mode hosted` and `get --mode hosted` read the calls, and write nothing for a gem
+that a call which may read the project's lock holds to another sha256 than the patched gem
+has: no `source:` option, no change to the lock. The gem is `skipped` (`redirect_unconfirmed`),
+the run exits 0 as for any other gem hosted mode does not pin, the other gems of the run are
+rewritten, and one warning per gem (`redirect_bazel_gem_checksums_pinned`) names the call by
+its file and line, the entry, and the way on; where more than one call holds the gem, it
+names the others too:
+
+- **Change the entry** to the sha256 the warning gives, which is the one of the patched gem,
+  and run the command again. It then rewrites the two files, and the next build takes the
+  patched gem, which Bazel holds to that sha256.
+- **Or delete the gem from the dict**, where the lock has a `CHECKSUMS` section: Bundler then
+  holds the gem to the sha256 of that section, as in a workspace without `gem_checksums`. The
+  warning does not offer this for a lock without the section, where nothing would hold the
+  gem to a sha256.
+
+A test does both on Bazel 9.3.2, 8.8.2 and 7.7.2 with rules_ruby 1.0.0-rc2. The build after
+either changes no file of the checkout: a `MODULE.bazel.lock` that is there stays as it is.
+
+socket-patch never edits the call, in `rollback` and `remove` either. After one of them an
+entry you changed still holds the sha256 of the patched gem, and the build fails on it until
+the old value is back (the known problem above). A gem you deleted from the dict needs nothing.
+With `--vex`, a run that leaves its only gem as it is has nothing to attest and exits 1
+(`manifest_not_found`), like any run that pins nothing.
+
+What is read, and what is not:
+
+- **Read from the checkout:** the root `MODULE.bazel` and the files it includes, under
+  whatever name the file gives the `ruby` extension of `rules_ruby`. Nothing is evaluated and
+  no Bazel is run.
+- **Nothing changes** for a project in no Bazel workspace (the rule is under
+  [Bazel workspaces: `.bazelignore`](#bazel-workspaces-bazelignore)), for one whose lock no
+  call may read, beside a call without `gem_checksums`, and for a gem that the dict does not
+  name or holds to the sha256 of the patched gem already, in upper or lower case, or to an
+  empty string, for which rules_ruby gives Bazel no sha256. The Bundler pair is the one
+  hosted mode rewrites: `gems.locked` where the project has a `gems.rb`.
+- **A call that is not written out stands against the gem all the same**, because a build
+  that fails outranks a patch that is missed and explained. That is a call in a comprehension
+  or a condition, which may run; one whose `gemfile_lock` is not a label in a plain string,
+  which may be this lock; and a `gem_checksums` that is a constant, an expression or a `**`
+  argument, which may name the gem. For the last the warning says to write the dict out in
+  the call. Two shapes built the patched gem before and are left alone now: a constant
+  that does not name the gem, and a second call on the same lock that holds the gem while
+  the targets you build use the hub of the call without the entry. Every call that may read
+  the lock counts, whichever hub your targets use.
+- **A part of `MODULE.bazel` that socket-patch cannot read** (an `include` it cannot follow,
+  a `bazel_dep` whose name is an expression) can hide a call and changes nothing else. The
+  calls that are read decide, and where none of them may read the lock hosted mode writes as
+  it does without Bazel. Withholding there instead would take hosted mode from every gem of
+  such a workspace, also where no rules_ruby hub reads the lock.
+- **`rb_bundle_fetch` in a `WORKSPACE` file** (`WORKSPACE.bzlmod`, `WORKSPACE.bazel`) counts
+  like the tag unless a `ruby.bundle_fetch` of the module files names the lock in a plain
+  string. Bazel 7 reads that file, Bazel 8 when it is told to and Bazel 9 never, and
+  socket-patch does not know which Bazel runs, so the call counts on each. In that file the
+  name that `workspace(name = "shop")` gives is the main repository, so
+  `@shop//:Gemfile.lock` is the root's lock, and under a name that is not written out any
+  repository may be. Beside a tag that names the lock the file is taken for a leftover of a
+  migration and not looked at. No test builds such a hub; the failing build was measured by
+  hand on Bazel 7.7.2 with rules_ruby 0.21.1.
+- **Not seen:** a call of another Bazel module; a macro of a `.bzl` file that makes the call;
+  `rb_bundle_fetch` loaded under another name; an `rb_bundle_fetch` of the `WORKSPACE` file
+  beside a tag that names the lock, where Bazel 7 reads both and your targets use the hub of
+  that file; a label that spells the lock's name in another case; and what the command line
+  or an rc file tells Bazel. Hosted mode writes in each as it does without Bazel.
+- **Not covered:** a project below the root of a workspace that is in no git checkout, or
+  that is a git checkout of its own (a submodule), because a workspace is looked for only up
+  to the root of the project's checkout; and a project whose directory the call names
+  through a symbolic link, because the lock is compared by the path the directory really
+  has. And the in-memory engine (a Socket-opened pull request) reads the calls only where
+  the project's directory is the Bazel root, and only from workspace files that are files of
+  the repository themselves: for a project below the root it is not given the files of the
+  workspace, and a `MODULE.bazel` or `WORKSPACE` that is a symbolic link is not read.
+- A pin that an earlier release wrote beside such an entry stays in the two files, and the
+  build keeps failing on it, or keeps the upstream gem. The scan now names the entry in a
+  warning that says the pin is left as it is, and still counts the gem as hosted, because
+  the pin is in the lock; `--vex` attests it for the same reason, which is not true of that
+  build. Change the entry and run the scan again, or take the pin out with
+  `socket-patch rollback pkg:gem/<name>@<version>`, as the warning says (a bare `rollback`
+  would unwind every patch of the project).
+
+## Bazel workspaces: VEX
+
+*Experimental: see [Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported).*
+
+`vex` and `--vex` read what socket-patch wrote and what the project's own package manager
+installed. In a Bazel workspace (the Bazel root of the section on `.bazelignore` above) they
+also read `MODULE.bazel` and the files it includes, for the calls of six rulesets that hand
+a lock to Bazel:
+
+| Call | Files it names |
+|---|---|
+| aspect_rules_js `npm.npm_translate_lock` | `pnpm_lock` |
+| rules_python `pip.parse` | `requirements_lock`, `requirements_by_platform`, `requirements_darwin`, `requirements_linux`, `requirements_windows` |
+| rules_ruby `ruby.bundle_fetch` | `gemfile_lock`, `gemfile` |
+| rules_rust `crate.from_cargo` | `cargo_lockfile` |
+| rules_csharp `nuget.from_lock` | `packages_lock_json` |
+| rules_jvm_external `maven.install` | `lock_file` |
+
+Each of them builds a package from what those files name, in a repository of Bazel's own,
+and never from `node_modules`, a virtualenv, a gem home, a cargo home or NuGet's packages
+folder. A rules_jvm_external hub takes a jar from the Maven local repository only when its
+lock has `m2local` and lists the jar under no repository, and then at the lock's sha256
+too, so not the jar as agent mode patched it. So three kinds of patch are in no build of
+Bazel's, and the document says of their package that it is `affected`, not that it is
+patched:
+
+- **A patch in the installed copy** (agent mode) of an npm, PyPI, RubyGems, Cargo or NuGet
+  package, when such a call names the project's own lock and that lock lists the package at
+  that version without naming the patch. The project's own lock is the one in the project's
+  directory, or the lock of a pnpm workspace above it that names that directory among its
+  `importers`. For NuGet it is a `packages.lock.json` below that directory as well: a NuGet
+  project is every project file below the directory the command runs in, each with a lock
+  beside it. Of a `Cargo.lock` the crates of a registry count, which are the ones the hub
+  has Bazel download. A `packages.lock.json` never names a patch (a hosted pin there is a
+  hash), and rules_csharp makes one hub of all its `nuget.from_lock` calls: the sources of
+  the last call that has any serve every package, and the first lock that names a package
+  pins it. So the `nuget_config` of every such call is searched for the patch as well: where
+  one names it, the hub may build the patched package through the pin of another project,
+  and the statement stays `not_affected`. The locks are read one call at a time, and the
+  `feeds` and `local_package_dirs` of a call are not read.
+  Measured on Bazel 9.3.2, 8.8.2 and 7.7.2 for rules_js 3.6.0, for rules_rust 0.75.0 and
+  0.56.0 and for rules_csharp 0.5.0: the build prints the unpatched package before
+  `scan --mode agent` and after it; for rules_rust and rules_csharp also on a second machine
+  that has built nothing and has the patched cargo home or NuGet folder.
+- **A patch of a Maven artifact, in any mode**, when a pinned hub (the `maven.install` tags
+  of one name, with a `lock_file`) fetches the plain jar of that artifact at that version,
+  and the block that hosted and vendored mode keep in the root `MODULE.bazel` holds no
+  entry of that patch for the jar. The patch is then in an installed jar (agent mode), in a
+  pin of a `pom.xml` or a Gradle file (hosted mode) or in a copy vendored for such a build,
+  and in none of them for Bazel: the lock of a hub is no project's own, and no `pom.xml` or
+  Gradle file decides what a hub fetches. So the statement is the same from every project
+  of the workspace, whichever build tool installed the jar and whichever mode holds the
+  patch, and it is still the statement after a hosted or vendored command that wrote no
+  entry for the hub (the `maven_bazel_*` warnings).
+  The hubs are read as [Bazel workspaces: Maven](#bazel-workspaces-maven) says, and the
+  statement is about the hub that fetches the jar, whatever is not known of another one:
+  beside a second hub without a `lock_file`, another hub's lock that cannot be read or a
+  `maven_install` of a `WORKSPACE` file, it is `affected`, as `apply` warns
+  `maven_bazel_hub_unpatched` there. It stays `not_affected` where that hub itself is in
+  doubt: its tags or its lock cannot be read, a `maven.override` names the artifact, or the
+  block was changed by hand and still overrides a repository, so that it may hold an entry
+  (what is left of a block that overrides nothing holds none: the statement is `affected`,
+  and says that no mode writes to that block). It stays so too where the checkout does
+  not say that Bazel reads `MODULE.bazel` as it stands: `.bazeliskrc` or `.bazelversion`
+  names a Bazel before 7.0; neither names a release while a `WORKSPACE` file defines a
+  repository; or an rc file of the checkout names `enable_bzlmod` other than switched on
+  (while the checkout names no Bazel 9 or later) or `--ignore_dev_dependency` without
+  switching it off, or cannot be read. Such an option counts on whatever line, so it may
+  hold for one `--config` alone, and where it holds the hub, like an entry of the block,
+  may be out of the build: neither is certain.
+  The entry of another patch for the same jar is not this patch's: the statement is
+  `affected`, and names that entry.
+  Nor is the entry of the patch itself in the build of a hub whose `use_extension` is an
+  isolated one (`isolate = True`). The block overrides a repository of the extension's
+  shared usage, which reaches no hub of an isolated one: the build passes and takes the
+  jar of the hub's lock (measured on Bazel 9.3.2, for a hub that became isolated after the
+  hosted command; Bazel takes `isolate` only under
+  `--experimental_isolated_extension_usages`). So the statement is `affected` for that
+  hub, also where another hub takes the entry, and says that the entry does not reach it.
+  Where the `use_extension` of a hub cannot be read (an `isolate` that is neither `True`
+  nor `False`, a label that is no plain string) it may be a shared one. That the entry
+  does not reach it is not certain, so the entry keeps its `not_affected`.
+  A jar that a hub takes from the Maven local repository under `m2local` counts as fetched:
+  the hub holds that file to the lock's sha256, which the patched jar does not have (read
+  from the ruleset's source at 7.2 and 6.5; no test builds it). The sha256 of the lock is
+  not compared with the patch: a lock that pins the very bytes of the patched jar would
+  still read as `affected`.
+  Measured on Bazel 9.3.2 and 7.7.2 for rules_jvm_external 7.2 and 6.5, with a lock that
+  lists the jar under a repository: the build prints the upstream jar before
+  `scan --mode agent` and after it.
+- **A PyPI patch committed under `.socket/vendor`** (vendored mode), when such a call names
+  the file that points at the copy. rules_python 2.5.0-rc4 takes the path of the line for
+  the name of a project, and the build of everything the hub serves fails (same three
+  releases). A vendored npm tarball is built by rules_js, a vendored crate by rules_rust and
+  a vendored NuGet package by rules_csharp, through the block that vendored mode keeps in
+  `MODULE.bazel`, and each keeps its statement. `vex` does not read that block: a vendored
+  NuGet package keeps its statement without it too (the list at the end of this section).
+  So does a vendored gem, for another reason. A gem committed as its archive for the hub
+  ([Bazel workspaces: RubyGems vendored mode](#bazel-workspaces-rubygems-vendored-mode)) is
+  built by rules_ruby. One vendored by its path is built only when the call lists every
+  file of the copy among its `srcs`, which is not read, so nothing is said of it.
+  Vendored mode declines a PyPI package by default where the hub reads the file
+  ([Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode))
+  and writes the path of a gem only with `--allow-vendored-in-bazel`, so these are the
+  states of a project vendored with that switch or by an earlier release. A wheel that
+  vendored mode committed as a
+  [download cache](#bazel-workspaces-pypi-vendored-mode-as-a-download-cache) is not such a
+  copy: the file the hub reads names it by its URL and sha256, as a hosted pin does, and the
+  package keeps its `not_affected` statement.
+
+Each advisory of such a patch gets a statement of the package's own with the status
+`affected`. It names that package alone under the product (and as a product of its own), and its `action_statement` says
+what Bazel builds the package from and what to run so that the build holds the patch. It
+has no `justification` and no `impact_statement`. Packages that share an advisory are not
+merged into one such statement, so each action statement is about one package; the
+`not_affected` statement of the advisory, for the packages that are patched, comes first:
+
+```json
+{
+  "vulnerability": { "name": "GHSA-xxxx-xxxx-xxxx", "aliases": ["CVE-2024-0001"] },
+  "timestamp": "2026-11-19T15:14:47Z",
+  "products": [
+    { "@id": "pkg:npm/shop@1.0.0", "subcomponents": [{ "@id": "pkg:npm/left-pad@1.3.0" }] },
+    { "@id": "pkg:npm/left-pad@1.3.0" }
+  ],
+  "status": "affected",
+  "action_statement": "Bazel builds this package from pnpm-lock.yaml (`npm.npm_translate_lock`, MODULE.bazel:6), which does not name Socket patch 7a11e000-...: the patch is only in the installed copy. Run `socket-patch scan --mode hosted` in the directory of that lock to pin the patch there. If what you ship is the installed tree and not what Bazel builds, pass `--no-bazel` (`--vex-no-bazel` on scan, apply and vendor)."
+}
+```
+
+The last sentence is for a repository that ships the installed tree (see `--no-bazel` below).
+For a vendored PyPI package the action statement does not have it, since the installed tree is
+not the patched one there either:
+
+```
+Bazel builds no package from the line of requirements.txt that points at the copy of Socket patch 7a11e000-... under .socket/vendor (`pip.parse`, MODULE.bazel:15): the build fails, or takes the registry's package. Run `socket-patch vendor --revert`, then `socket-patch scan --mode hosted`.
+```
+
+Both ways out are tested on real Bazel: after the hosted scan the build prints the patched
+package and the document says `not_affected`.
+
+For a crate and a NuGet package the action statement names what hosted mode needs of the
+call, and for a crate vendored mode as well, which rules_rust builds from the committed copy:
+
+```
+Run `socket-patch scan --mode hosted` in the directory of that lock to pin the patch there (the call has to name the project's cargo config, `cargo_config`), or `socket-patch scan --mode vendored` to commit a patched copy of the crate.
+Run `socket-patch scan --mode hosted` in the directory of that lock to pin the patch there (the call has to name the project's nuget.config, `nuget_config`).
+```
+
+A test without Bazel runs each of those scans after agent mode, and the document then says
+`not_affected`; the patched build after a hosted or a vendored scan is tested on real Bazel
+from a checkout that agent mode has not touched.
+
+For a Maven artifact the statement is one for every mode, so it says where the patch is and
+what a repository beside the hub ships in words that hold for each:
+
+```
+Bazel builds this package from maven_install.json (`maven.install`, MODULE.bazel:22), which does not name Socket patch 7a11e000-...: the patch is only in what Maven or Gradle builds from. Run `socket-patch get pkg:maven/<group>/<artifact>@<version> --mode hosted` at the Bazel root to patch the hub, or with `--mode vendored` to commit the patched jar. If what you ship is what Maven or Gradle builds and not what Bazel builds, pass `--no-bazel` (`--vex-no-bazel` on scan, apply and vendor).
+```
+
+The command is the one of the two modes that patch a pinned hub. It runs at the Bazel root,
+where the patch of a hub is written, and it names the package by its group, artifact and
+version alone: nothing of what a purl can carry after them (`?type=jar`), which a shell
+would read.
+
+That command writes its entry only where it can show from the checkout that the entry
+works: Bazel 7.4.0 or later, a known release of the ruleset, a jar that a repository of the
+lock lists, a hub on a `use_extension` that is not isolated, no hub of the workspace that
+was not read (the table of codes in [Bazel workspaces: Maven](#bazel-workspaces-maven)).
+The statement is written by the same reader, so where the command would decline it names no
+command. It says why, with the code and the reason of the warning that the command would
+give:
+
+```
+Hosted and vendored mode write no entry for this hub (`maven_bazel_release`): the checkout names Bazel 7.3.0 (`.bazeliskrc` or `.bazelversion`), and an entry needs `override_repo`, which Bazel has from 7.4.0.
+```
+
+The reasons are those of vendored mode. Where only the hosted command declines, because an
+rc file names an option about downloads (`maven_bazel_download`), the statement names the
+command, which writes the entry with `--mode vendored`. When the block holds the entry of
+another patch for the jar, the statement says so first, in the words of that warning
+("MODULE.bazel holds the entry of patch <id> for this jar, and where the block is in effect
+the Bazel build takes that patch's jar"); the command puts its entry in that one's place.
+When it holds the entry of the patch itself and the hub is on an isolated `use_extension`,
+the statement says first that "the entry that MODULE.bazel holds for this patch does not
+reach this hub", and then why no mode writes one that does (`maven_bazel_unreadable`).
+
+A command that declines still pins or vendors the patch for a `pom.xml` or a Gradle build
+beside the hub, and exits 0. The next document says `affected` all the same: the patch is
+judged against the hub whichever mode holds it.
+
+A test without Bazel runs each of the two after agent mode. Where the command writes its
+entry it gives no such warning, and `vex` then says `not_affected`. In a checkout that names
+Bazel 7.3.0, and beside a second hub without a lock, the documents of agent mode name the
+code and the reason in the place of the command, the command gives that warning, and `vex`
+says `affected` after it in the same words. The hosted command is run on real Bazel after
+agent mode as well: the build prints the patched jar.
+
+A run tells a person the same in a warning (`vex_bazel_not_in_build`, one per package):
+
+```
+Warning: pkg:npm/left-pad@1.3.0: the VEX document says affected. Bazel builds this package from pnpm-lock.yaml (`npm.npm_translate_lock`, MODULE.bazel:6), which does not name Socket patch 7a11e000-...: the patch is only in the installed copy. Run `socket-patch scan --mode hosted` in the directory of that lock to pin the patch there. If what you ship is the installed tree and not what Bazel builds, pass `--no-bazel` (`--vex-no-bazel` on scan, apply and vendor).
+```
+
+Nothing is left out of the document for this reason, so the document is always written:
+`vex` exits 0 with it, also when every statement says `affected`, and `scan --vex`,
+`apply --vex` and `vendor --vex` write it and keep their exit code. No run reports such a
+package as patched. `vex --json` reports each `affected` statement as a `skipped` event with
+`errorCode: "vex_bazel_not_in_build"` and `details.status: "affected"`, beside the
+`verified` events of the `not_affected` ones. `summary.verified` counts only those, and the
+envelope's `status` is `partialFailure`, as for every run that leaves a patch unattested. A
+command run with `--vex` keeps its own status, and the `vex` object of its envelope says
+how many statements were written (`statements`) and how many of them say `affected`
+(`affected`, left out when none does), with the warning in `vex.warnings`. The line a
+person reads counts them too: `Wrote OpenVEX document with 2 statements (1 affected) to
+out.json`. `--no-verify` changes none of this.
+
+When a hub reads the project's own lock, the document describes what Bazel builds from that
+lock. A repository that ships what its package manager installed (a container image built
+with `pnpm install` and `socket-patch apply`, say) and keeps the hub for something else, such
+as its tests, says so with `--no-bazel` on `vex`, with `--vex-no-bazel` on `scan`, `apply` and
+`vendor`, or with `SOCKET_VEX_NO_BAZEL=1` in the environment. The Bazel workspace is then not
+read for the document: it describes the installed tree, and it, the warnings about it, the
+exit code and every line that `vex` prints are those of the same checkout without its Bazel
+files. The option is about the document alone. What `scan`, `apply` and `vendor` themselves
+do and say in a Bazel workspace stays: an agent run beside a pinned rules_jvm_external hub
+still warns `maven_bazel_hub_unpatched`. The option changes nothing outside a Bazel
+workspace.
+
+Nothing changes where the files do not show such a call: outside a Bazel workspace, in a
+`--global` run, for a hosted pin (but a Maven one, above), for a project whose own lock no
+call names, and wherever the workspace is not read with certainty: the statement is then
+`not_affected`, as without Bazel. A lock elsewhere that lists the same package is the
+lock of another project and decides nothing for this one: in a directory beside the project,
+below it (but for a `packages.lock.json`, see above), or above it without naming it among the
+importers of a pnpm workspace (a pnpm app
+beside a Java build; a project with a lock of its own under a root whose lock a hub reads; a
+Python or Ruby project below the directory of the file a hub reads). The workspace is not
+read with certainty when a module file is missing, cannot be read or holds a statement the
+reader does not follow (a `load`, an `if`, a hub proxy handed to anything but `use_repo` or
+`inject_repo`); when the call gives its file as anything but a plain string label of the
+main repository, passes `*` or `**`, or is a `pip.parse` with `uv_lock`, whose packages
+rules_python 2.2.0 and later can take from that file, or a `crate.from_cargo` with a
+cargo-bazel lock (`lockfile`), which the hub builds from until a repin, or without
+`cargo_lockfile`; when any `nuget.from_lock` call gives a `nuget_config` that is no such
+label or cannot be read, or passes `*` or `**`; when the lock cannot be read, is
+larger than 64 MiB, or is a link that leads out of the Bazel root (Bazel follows such a
+link; socket-patch reads no file outside the root); and when a `WORKSPACE`,
+`WORKSPACE.bazel` or `WORKSPACE.bzlmod` at the root holds more than a `workspace(...)` call.
+Bazel 7 reads that file beside `MODULE.bazel`, and its calls are not read yet; Bazel 9 never
+reads it, so a workspace on Bazel 9 that still has such a file keeps its `not_affected`
+statements although nothing builds the patched copy. A workspace without a `MODULE.bazel`
+is not read at all. In each of these the document is the one of a
+project without Bazel. Flags outside the committed files (`--override_repository`, an rc
+file) and BUILD files are not read either.
+
+A Maven artifact differs in one of these, the `WORKSPACE` file. Its hubs are read as
+[Bazel workspaces: Maven](#bazel-workspaces-maven) says, by the reader hosted mode writes
+its entries by. While `.bazeliskrc` or `.bazelversion` names a Bazel release from 7.0 on,
+such a file changes nothing for a jar that a pinned hub of `MODULE.bazel` fetches: that
+Bazel reads `MODULE.bazel` whatever the file holds, and a `maven_install` there is another
+hub, which no mode patches either. That is so for a `maven_install` that the file calls
+through a function of a `.bzl` file as well, which is not seen at all: it cannot put the
+patch into the hub that was read. Where only such a hub fetches the jar, nothing is said.
+While neither file names a release (also `latest`, a range, a release candidate), a
+`WORKSPACE` file that defines a repository leaves the statement as without Bazel, as for
+the other ecosystems: an older Bazel builds from that file alone. In the other cases the
+document of a Maven artifact is the one of a project without Bazel as well (a lock of a
+hub is read up to 16 MiB): when no pinned hub that was read fetches the jar at that
+version, when the block holds the entry of the patch, and in the doubts that the list of
+the artifact above names.
+
+Three more things change no statement. A call counts only when it is a statement of its own,
+which Bazel runs once: one in a comprehension, behind an `and`, in a conditional or in the
+arguments of another call may never run. Of a pnpm lock the project documents are read: a
+package that only the document pnpm 11 keeps for its own configuration lists is not one
+rules_js links. And a patch whose record names no advisory gets no statement from any run,
+so it is not looked at here: a run over such a patch alone ends as it does without Bazel.
+
+Only a patch that the run found in place is looked at. Where the installed copy on the
+machine is missing or is not the patched one, `vex` ends as it does without Bazel: no
+statement for that package, and exit 1 (`no_applicable_patches`) when it was the only one,
+although the hub builds the upstream package all the same. `vex --no-verify`, which attests
+the record, says `affected` there. Measured by hand, without Bazel, for a Maven jar.
+
+The document and the build are tested to agree on real Bazel 9.3.2, 8.8.2 and
+7.7.2 for four shapes, all under Bzlmod: Go through gazelle's
+`go_deps.from_file(go_mod = "//:go.mod")` with
+`go_deps.config(check_direct_dependencies = "error")` and the module required directly in
+`go.mod` (hosted and vendored mode), npm through
+aspect_rules_js's `npm.npm_translate_lock(pnpm_lock = "//:pnpm-lock.yaml")` (hosted and
+vendored), PyPI through rules_python's `pip.parse(requirements_lock = "//:requirements.txt")`
+(hosted, and vendored as a download cache), and RubyGems through rules_ruby's
+`ruby.bundle_fetch(gemfile_lock = "//:Gemfile.lock")` without `gem_checksums` (hosted, and
+vendored as the gem's committed archive). There
+the build prints the patched package, and the document of the run (`--vex`), of `vex` and of
+`vex --no-verify` is one `not_affected` statement that names the package and the patch; the
+first two are the same in a checkout with the same files that Bazel has not built in, and
+after the undo `vex` writes no document. For PyPI on Bazel 8.5 and later a hosted scan leaves
+`MODULE.bazel.lock` stale, so the document is there before a frozen build passes: a build with
+`--lockfile_mode=error` fails until a build that may update the lock has run, and the updated
+lock has to be committed.
+
+Three more flows hold the document of `vex` to their patched build on the same releases,
+after a hosted scan: Cargo through rules_rust's `crate.from_cargo` with `cargo_config` (and
+after a vendored scan), Composer through a rule or a genrule of the project's own that runs
+`composer install` from the lock, and NuGet through rules_csharp's `nuget.from_lock` with
+`nuget_config`, on a machine whose NuGet folder does not hold the package (and after a
+vendored scan that kept its block in `MODULE.bazel`, on the machine that restored the
+project as well: `vex` reads the committed package). For Cargo and NuGet a flow of agent
+mode holds the documents to the unpatched build as well: the run (`--vex`), `vex` and
+`vex --no-verify` each write one `affected` statement, and `vex --no-bazel` one
+`not_affected` statement. For these, and for a Maven entry in `MODULE.bazel`,
+[Bazel workspaces: what is supported](#bazel-workspaces-what-is-supported) says what the
+document does not show.
+
+For Maven, through rules_jvm_external's `maven.install` with a `lock_file`, a flow of agent
+mode beside a `pom.xml` holds the documents to the unpatched build on Bazel 9.3.2 and 7.7.2:
+the run (`--vex`), `apply --vex`, `vex` and `vex --no-verify` each write one `affected`
+statement. After the hosted command the build is the patched one, and `vex` writes one
+`not_affected` statement, as it does after the vendored command in a checkout that only
+Bazel builds. `vex --no-bazel`, and the `affected` statement of a hosted pin and of a
+vendored copy whose command wrote no entry for the hub, are tested without Bazel.
+
+For no other Bazel shape do these pages say that the document and the build agree, and in
+these the document is still wrong (`not_affected` while Bazel builds the unpatched package, or while
+the build is broken):
+
+- **Agent mode beside rules_js, rules_python, rules_ruby, rules_rust or rules_csharp**,
+  wherever the statement does not say `affected` above. `npm_translate_lock` is given an
+  `npm_package_lock` or a `yarn_lock`, which are not read, or `pip.parse` a `uv_lock`.
+  `crate.from_cargo` is given a cargo-bazel lock (`lockfile`) or no `cargo_lockfile`, or the
+  crates come through `crate.from_specs` or a `crates_repository` of a `WORKSPACE` file.
+  Any `nuget.from_lock` call is given a `nuget_config` that is not read, or passes `*` or
+  `**`. The hub reads a lock above
+  the project that does not name the project among its importers: also the `Cargo.lock` of
+  a Cargo workspace, for a run in one of its members. The hub reads a lock
+  below the directory the command runs in, other than a `packages.lock.json`: a run at the
+  repository root while the hub reads `web/pnpm-lock.yaml`. A Python or Ruby project lies
+  below the directory of the file the
+  hub reads. The call is not a statement of its own, or passes `*` or `**`. A `WORKSPACE`
+  file at the root defines something, or the workspace has no `MODULE.bazel`. Measured for
+  rules_js, rules_rust and rules_csharp, which build from the lock and never read the
+  patched copy.
+- **A Maven patch beside rules_jvm_external**, in any mode, wherever the statement does not
+  say `affected` above: the hub that fetches the jar is not read with certainty (also a
+  hub whose `use_extension` cannot be read, beside an entry of the patch); the
+  checkout does not say that Bazel reads `MODULE.bazel` as it stands (an rc file that names
+  `enable_bzlmod` or `--ignore_dev_dependency`, a `WORKSPACE` file beside no named
+  release); or the jar reaches Bazel in a way that
+  [Bazel workspaces: Maven](#bazel-workspaces-maven) lists as not seen (a hub of another
+  Bazel module, a `maven_install` inside a function of a `.bzl` file).
+- **Vendored mode for PyPI**, where the workspace is not read with certainty: a
+  `WORKSPACE` file that defines something, no `MODULE.bazel`, a call that is not a statement
+  of its own, a file that is not given as a plain string label. And where the line that
+  points at the copy is in a requirements file that the file the call names brings in with
+  `-r`. Measured for PyPI, where the build fails.
+- **A gem vendored by its path** beside `ruby.bundle_fetch`. rules_ruby 1.0.0-rc2 runs
+  `bundle install` in a repository that holds the Gemfile, its lock and the files the call
+  lists as `srcs`, so the path of the copy does not exist there unless every file of the copy
+  is listed. Measured on the three releases: the build fails, and the statement still says
+  `not_affected`. Vendored mode writes that form beside such a hub only with
+  `--allow-vendored-in-bazel`, so this is the state of a project vendored with the switch or
+  by an earlier release.
+- **Vendored mode for NuGet** beside `nuget.from_lock`, where the package is vendored and
+  `MODULE.bazel` does not hold its block: a run with `--allow-vendored-in-bazel`, a package
+  that an earlier release vendored, a block that was taken out by hand. rules_csharp 0.5.0
+  then reads the path of the committed copy as a URL. `vex` reads
+  `nuget.config`, the lock and the committed package, and not the block. Measured for the
+  first two, where the build fails. With the block in place, a build that may not fetch
+  (`--nofetch`) can build the unpatched package while the statement says `not_affected`.
+- **A vendored package whose own files the hub does not read**, while the lock the hub does
+  read still lists the registry's package: a uv or Poetry project vendored through
+  `pyproject.toml` and its lock while `pip.parse` reads a requirements file exported before;
+  an npm package vendored through `package-lock.json` while `npm_translate_lock` reads a
+  `pnpm-lock.yaml`. Bazel builds the registry's package. The check of an installed copy is
+  not applied to them yet: rules_js can rewrite the pnpm lock from the other files under
+  `update_pnpm_lock`, `npm_package_lock` or `yarn_lock`, and rules_python can take the
+  packages from `uv_lock`, so the lock a call names does not always decide.
+- **Hosted mode for PyPI**, when a `pip.parse` or `pip_parse` takes the requirements of the
+  build's platform from another file than the one socket-patch rewrote.
+- **Go** under a `go_repository` rule of a `WORKSPACE`, in hosted and vendored mode; and
+  under `go_deps` when another Bazel module of the build requires a higher version of the
+  patched module, because gazelle then builds that version and drops the replacement.
+
+Do not publish a document for an artifact that Bazel built outside the shapes listed above
+as tested. A project that Bazel does not build is not concerned: beside a Bazel workspace
+whose files name none of its locks, `vex` says what it says without Bazel.
 
 ## Supported platforms
 

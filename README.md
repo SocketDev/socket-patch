@@ -57,8 +57,11 @@ Follow any reinstall warning from the CLI: some package managers reuse cached
 upstream packages. Agent mode needs installed packages; sbt and scala-cli need
 resolution records first. See the [ecosystem notes](docs/ecosystems.md).
 
-Free patches need no token. For organization patches, set `SOCKET_API_TOKEN` or
-use the separate Socket CLI's `socket login`. See [configuration](docs/configuration.md).
+The free tier needs no token. It includes every patch for a critical vulnerability,
+merged patches included: when a package version has several critical vulnerabilities,
+the patch that fixes them together is free too. Patches for the other severities need
+a paid Socket plan: set `SOCKET_API_TOKEN` or use the separate Socket CLI's
+`socket login`. See [free and paid patches](docs/configuration.md#free-and-paid-patches).
 A scan with no available patches does **not** mean the project has no vulnerabilities.
 
 ## Patch modes
@@ -86,9 +89,12 @@ socket-patch scan --package lodash         # limit selection to a package
 socket-patch scan --max-new-patches 5       # introduce at most five new patches
 socket-patch scan 'apps/*'                  # scan projects in a monorepo
 socket-patch get pkg:npm/lodash@4.17.20      # target one package version
+socket-patch show pkg:npm/lodash@4.17.20     # look inside a patch: fixes, measurements, diff
+socket-patch list                          # what is patched here; in a terminal, browse and open patches
 socket-patch vendor                        # eject an existing hosted patch set
 socket-patch repair                        # restore agent or vendored patch artifacts
 socket-patch rollback lodash               # restore one package to upstream
+socket-patch report lodash --reason tests   # tell Socket a patch broke something
 socket-patch rollback                      # restore upstream dependencies
 ```
 
@@ -106,11 +112,14 @@ to Socket as a small JSON event. An event holds the event name (for example
 `patch_applied` or `patch_scan_failed`), the subcommand, the CLI version, the
 operating system and CPU architecture, a timestamp, a random ID generated for
 that one run, and a few counters and flags for the command (such as patches
-applied, packages scanned, ecosystems found, the patch mode, `dry_run`). `get`
-adds the patch UUID. A failure adds the error message, with URL credentials
-redacted and your home directory replaced by `~`. Apart from what an error
-message quotes, events hold no package names, file paths, file contents, or
-dependency lists.
+applied, packages scanned, ecosystems found, the patch mode, `dry_run`). An
+event about specific patches (downloading, applying, vendoring, removing, or
+rolling them back) names each by its patch UUID, with its ecosystem, mode, and
+outcome; a patch UUID tells Socket which package version the patch is for. A
+failure adds an error code and the error message, with URL credentials redacted
+and your home directory replaced by `~`. Apart from those patch UUIDs and what
+an error message quotes, events hold no package names, file paths, file
+contents, or dependency lists.
 
 Events go to `api.socket.dev` with your API token when a token and organization
 are configured, otherwise anonymously to `patches-api.socket.dev`. They are sent

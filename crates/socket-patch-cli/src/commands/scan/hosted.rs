@@ -24,6 +24,7 @@ use socket_patch_core::formats::gem::GemBuild;
 use super::{discover_selected, emit_scan, scan_envelope, ScanArgs};
 
 mod nuget;
+mod pin_changes;
 mod python;
 mod takeover;
 
@@ -67,12 +68,315 @@ pub(super) fn redirect_block(rewritten: Vec<String>) -> serde_json::Value {
     serde_json::json!({ "mode": "hosted", "rewrittenFiles": rewritten })
 }
 
-/// `--prune` is a no-op in hosted mode.
+/// `--prune` sweeps no `.socket/` state in hosted mode.
 pub(super) fn prune_ignored_warning() -> RunWarning {
     RunWarning::new(
         super::REDIRECT_PRUNE_IGNORED,
         super::REDIRECT_PRUNE_IGNORED_DETAIL,
     )
+}
+
+/// Report what a hosted run took out of a pnpm registry route because no
+/// lockfile uses it any more (`entries`; on a dry run, would take out):
+/// one artifact-level event per entry on every run, and under `--prune`,
+/// for a project that held a route (`gc`), the envelope's `gc` with the
+/// count. Hosted mode sweeps no `.socket/` state, so the other `gc` counts
+/// are zero there.
+pub(super) fn record_registry_cleanup(
+    env: &mut Envelope,
+    entries: &[socket_patch_core::hosted::guidance::RegistryEntry],
+    gc: bool,
+    dry_run: bool,
+) {
+    crate::commands::registry_gc::record(env, entries, dry_run);
+    if gc {
+        env.set_gc(crate::json_envelope::GcReport {
+            removed_registry_entries: entries.len(),
+            ..Default::default()
+        });
+    }
+}
+
+/// The operator's `Authorization` header value for the patch mirror
+/// (`Bearer <token>`, `Basic <base64>`), read from the environment only. It
+/// is sent with the one request that checks the mirror before a run pins
+/// anything to it, and nowhere else: it is never written to a file, and
+/// the package managers the run starts do not inherit it
+/// (`CHILD_ENV_SCRUB`).
+pub(crate) const PATCH_MIRROR_AUTHORIZATION_ENV: &str = "SOCKET_PATCH_MIRROR_AUTHORIZATION";
+
+/// Skip reason and warning code of the patches a run withheld because its
+/// patch mirror (`--patch-mirror-url`) did not serve the artifact it was
+/// asked for, or could not be reached. Nothing is written for them.
+pub(crate) const MIRROR_UNAVAILABLE: &str = "redirect_mirror_unavailable";
+
+/// Warning code of a run whose patch mirror asked for credentials the run
+/// was not given: the pins are written, unchecked.
+pub(crate) const MIRROR_UNVERIFIED: &str = "redirect_mirror_unverified";
+
+/// Warning code of a patch the project pins directly on the patch server,
+/// in a lock format whose pin a run cannot move onto the patch mirror in
+/// place: the pin is left as it is.
+pub(crate) const MIRROR_PIN_NOT_MOVED: &str = "redirect_mirror_pin_not_moved";
+
+/// One [`MIRROR_PIN_NOT_MOVED`] warning for each mirrored candidate the
+/// rewrite did not pin while one of the project's files still pins its
+/// patch directly on the patch server. npm, pnpm, yarn classic,
+/// requirements.txt and uv locks are re-pinned onto the mirror by their
+/// rewriters; the others own an earlier pin only on the host they are
+/// writing, so they leave a direct pin alone as a source the user chose.
+/// Without this the run would report such a patch with only the
+/// rewriter's own, unrelated-looking reason.
+///
+/// The Bun rewriters name such a pin themselves
+/// ([`BunPatchShapedPin`](socket_patch_core::patch::redirect::BunPatchShapedPin)),
+/// which is how one inside a binary `bun.lockb` is seen at all. They take
+/// it for a user's tarball, since they know no host but the mirror; for a
+/// pin on a patch server of this run that warning is retracted from
+/// `rewrite` here, because the copy is the patched one, and this warning is
+/// given in its place, also when another copy of the package was pinned
+/// on the mirror: the lock still fetches this one from the patch server.
+/// `rollback` refuses a `bun.lockb` pin, so the remedy there is the lock
+/// as it was before the pin.
+fn mirror_pins_not_moved(
+    mirror_sources: &socket_patch_core::hosted::engine::MirrorSources,
+    candidates: &[socket_patch_core::hosted::engine::Candidate],
+    confirmed: &[(String, String)],
+    files: &std::collections::BTreeMap<String, String>,
+    rewrite: &mut socket_patch_core::patch::redirect::RewriteResult,
+) -> Vec<socket_patch_core::patch::redirect::RewriteWarning> {
+    use socket_patch_core::vex::discover::hosted_host_in_text;
+
+    // By origin: an earlier pin of the patch may carry another grant token
+    // in its path.
+    let served: Vec<String> = mirror_sources
+        .served_urls()
+        .filter_map(socket_patch_core::origin::bare_origin)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mirrored: std::collections::BTreeSet<&str> = mirror_sources.mirrored_urls().collect();
+    let mut retracted = Vec::new();
+    let warnings = candidates
+        .iter()
+        .filter(|c| mirrored.contains(c.dep.artifact_url.as_str()))
+        .filter_map(|c| {
+            let uuid = c.dep.patch_uuid.as_str();
+            let bun = rewrite
+                .bun_patch_shaped_pins
+                .iter()
+                .filter(|pin| pin.patch_uuid == uuid)
+                .filter_map(|pin| Some((pin, hosted_host_in_text(&pin.url, uuid, &served)?)))
+                .collect::<Vec<_>>();
+            retracted.extend(bun.iter().map(|(pin, _)| pin.warning.clone()));
+            let (file, host) = match bun.into_iter().next() {
+                Some((pin, host)) => (pin.file.as_str(), host),
+                None if confirmed.iter().any(|(_, done)| done == uuid) => return None,
+                None => files.iter().find_map(|(path, text)| {
+                    hosted_host_in_text(text, uuid, &served).map(|host| (path.as_str(), host))
+                })?,
+            };
+            let remedy = if file == "bun.lockb" {
+                "restore bun.lockb to its content before the pin (from version control: \
+                 `socket-patch rollback` cannot restore a pin in a binary lock) and then run \
+                 this command again"
+                    .to_string()
+            } else {
+                format!(
+                    "run `socket-patch rollback {}` and then this command again",
+                    // As `rollback` selects a hosted pin: no qualifiers.
+                    crate::ui::shell_word(socket_patch_core::utils::purl::strip_purl_qualifiers(
+                        &c.purl
+                    ))
+                )
+            };
+            Some(socket_patch_core::hosted::engine::warning(
+                MIRROR_PIN_NOT_MOVED,
+                format!(
+                    "{}: {file} pins it directly on {host}, and a pin in that file cannot be \
+                     moved onto the patch mirror {} in place, so it was left as it is; {remedy}",
+                    c.purl,
+                    mirror_sources.base(),
+                ),
+            ))
+        })
+        .collect();
+    rewrite.warnings.retain(|w| !retracted.contains(w));
+    warnings
+}
+
+/// Ask the patch mirror about every mirrored pin this run would newly
+/// write, before anything is written
+/// ([`socket_patch_core::api::client::MirrorProber::probe`]): every
+/// later install fetches from the mirror, so a mistyped base, a repository
+/// that does not proxy the patch server, or a patch the mirror cannot fetch
+/// must not reach a lockfile. A pin the project's files already hold is not
+/// asked about again, so a re-run that changes nothing sends nothing.
+///
+/// * The mirror serves the artifact: the pin goes ahead.
+/// * It asks for credentials, or redirects: nothing more is asked (every
+///   answer would be the same), the pins it has not already refused are
+///   written, and one [`MIRROR_UNVERIFIED`] warning says they were not
+///   checked. Package
+///   managers hold the mirror's credentials, not this CLI, so most private
+///   mirrors answer this way unless the operator sets
+///   [`PATCH_MIRROR_AUTHORIZATION_ENV`].
+/// * It cannot be reached, or does not answer in time: nothing more is
+///   asked (each further request would wait as long for the same), and
+///   that candidate and every one not yet asked about are withheld with
+///   [`MIRROR_UNAVAILABLE`].
+/// * Any other answer: that candidate is withheld with [`MIRROR_UNAVAILABLE`]
+///   and nothing is written for it. A lockfile pinned to a mirror that
+///   does not serve the patch breaks every install, where an unpatched one
+///   only stays as it was. When the mirror served none of the artifacts it
+///   was asked about, one warning says so of the mirror; otherwise each
+///   withheld package gets its own.
+///
+/// Candidates the mirror does not carry (Go modules) are untouched.
+async fn check_mirror(
+    api_client: &socket_patch_core::api::client::ApiClient,
+    mirror_sources: &socket_patch_core::hosted::engine::MirrorSources,
+    files: &std::collections::BTreeMap<String, String>,
+    candidates: &mut Vec<socket_patch_core::hosted::engine::Candidate>,
+    skipped: &mut Vec<socket_patch_core::hosted::engine::SkippedPatch>,
+    warnings: &mut Vec<socket_patch_core::patch::redirect::RewriteWarning>,
+    status: &mut crate::ui::StatusLine<std::io::Stderr>,
+) {
+    use socket_patch_core::api::client::MirrorProbe;
+    use socket_patch_core::hosted::engine::{self, SkippedPatch};
+    let base = mirror_sources.base();
+    let mirrored: std::collections::BTreeSet<&str> = mirror_sources.mirrored_urls().collect();
+    // The pins to ask about, one per artifact URL: mirrored, and not
+    // already in the project's files in either spelling a lock uses.
+    let already_pinned = |url: &str| {
+        // As a lock spells it: plain, wholly percent-encoded (yarn berry),
+        // or with every slash escaped (an older composer.lock).
+        let encoded = socket_patch_core::utils::uri::encode_uri_component(url);
+        let escaped = url.replace('/', "\\/");
+        files.values().any(|text| {
+            text.contains(url) || text.contains(encoded.as_str()) || text.contains(escaped.as_str())
+        })
+    };
+    let mut asked = std::collections::BTreeSet::new();
+    let new_pins: Vec<String> = candidates
+        .iter()
+        .map(|c| &c.dep)
+        .filter(|dep| mirrored.contains(dep.artifact_url.as_str()))
+        .filter(|dep| {
+            let index = dep
+                .registry_override
+                .as_ref()
+                .map(|ov| ov.index_url.trim_end_matches('/'));
+            !already_pinned(&dep.artifact_url) && !index.is_some_and(already_pinned)
+        })
+        .filter(|dep| asked.insert(dep.artifact_url.clone()))
+        .map(|dep| dep.artifact_url.clone())
+        .collect();
+    if new_pins.is_empty() {
+        return;
+    }
+    let authorization = std::env::var(PATCH_MIRROR_AUTHORIZATION_ENV).ok();
+    let mut refused: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut unverified = None;
+    // Every pin from `from` on is withheld for `reason`: the mirror gave no
+    // answer, and each further request would wait as long for the same.
+    let withhold_from =
+        |from: usize, reason: &str, refused: &mut std::collections::BTreeMap<String, String>| {
+            let reason = socket_patch_core::utils::redact::redact_urls_in(reason).into_owned();
+            for url in &new_pins[from..] {
+                refused.insert(url.clone(), reason.clone());
+            }
+        };
+    let prober = match api_client.mirror_prober(authorization.as_deref()) {
+        Ok(prober) => Some(prober),
+        Err(reason) => {
+            withhold_from(0, &reason, &mut refused);
+            None
+        }
+    };
+    for (at, url) in new_pins.iter().enumerate() {
+        let Some(prober) = prober.as_ref() else {
+            break;
+        };
+        status.set(format!(
+            "Checking the patch mirror ({}/{})...",
+            at + 1,
+            new_pins.len()
+        ));
+        match prober.probe(url).await {
+            MirrorProbe::Serves => {}
+            MirrorProbe::Unreachable(reason) => {
+                withhold_from(at, &reason, &mut refused);
+                break;
+            }
+            MirrorProbe::NeedsCredentials(status) => {
+                unverified = Some(format!(
+                    "answered HTTP {status}, so socket-patch could not check that it serves the \
+                     patches: it has no credentials for the mirror, or the ones it was given may \
+                     not read through it"
+                ));
+                break;
+            }
+            MirrorProbe::Redirected(status) => {
+                unverified = Some(format!(
+                    "answered HTTP {status}, a redirect the check does not follow, so \
+                     socket-patch could not check that it serves the patches"
+                ));
+                break;
+            }
+            MirrorProbe::Refused(reason) => {
+                let reason = socket_patch_core::utils::redact::redact_urls_in(&reason).into_owned();
+                refused.insert(url.clone(), reason);
+            }
+        }
+    }
+    if let Some(why) = unverified {
+        warnings.push(engine::warning(
+            MIRROR_UNVERIFIED,
+            format!(
+                "the patch mirror {base} {why}. The references it had not already refused were \
+                 written without that check. Run an install to confirm, or set \
+                 {PATCH_MIRROR_AUTHORIZATION_ENV} to an `Authorization` header value the mirror \
+                 accepts so the next run can check"
+            ),
+        ));
+    }
+    if refused.is_empty() {
+        return;
+    }
+    // Nothing the mirror was asked about was served: say it of the mirror,
+    // once. Otherwise the mirror works and each refused patch is its own
+    // case (a patch the mirror cannot fetch, a cached miss).
+    let whole_mirror = refused.len() == new_pins.len();
+    if whole_mirror {
+        let reason = refused.values().next().cloned().unwrap_or_default();
+        warnings.push(engine::warning(
+            MIRROR_UNAVAILABLE,
+            format!(
+                "the patch mirror {base} does not serve the patches ({reason}), so nothing was \
+                 pinned to it; check that it proxies Socket's patch server at that base and \
+                 that --patch-mirror-url names it exactly"
+            ),
+        ));
+    }
+    candidates.retain(|c| {
+        let Some(reason) = refused.get(c.dep.artifact_url.as_str()) else {
+            return true;
+        };
+        let detail = format!(
+            "{}: the patch mirror {base} does not serve its patch ({reason}), so nothing was \
+             pinned for it",
+            c.purl
+        );
+        if !whole_mirror {
+            warnings.push(engine::warning(MIRROR_UNAVAILABLE, detail.clone()));
+        }
+        skipped.push(SkippedPatch {
+            detail: Some(detail),
+            ..SkippedPatch::new(&c.purl, &c.dep.patch_uuid, MIRROR_UNAVAILABLE)
+        });
+        false
+    });
 }
 
 /// Warning code inside `vex.warnings` of a hosted run: the patches this
@@ -90,7 +394,23 @@ pub(super) fn record_hosted_events(
     unconfirmed: &[(String, String)],
     skipped: &[socket_patch_core::hosted::engine::SkippedPatch],
     dry_run: bool,
+    changes: &pin_changes::PinChanges<'_>,
 ) {
+    for event in hosted_events(confirmed, unconfirmed, skipped, dry_run, Some(changes)) {
+        env.record(event);
+    }
+}
+
+/// A hosted run's per-patch outcomes as events, tagged `mode: "hosted"`
+/// (see [`record_hosted_events`]): what the envelope records and what the
+/// run's telemetry names.
+fn hosted_events(
+    confirmed: &[(String, String)],
+    unconfirmed: &[(String, String)],
+    skipped: &[socket_patch_core::hosted::engine::SkippedPatch],
+    dry_run: bool,
+    changes: Option<&pin_changes::PinChanges<'_>>,
+) -> Vec<PatchEvent> {
     let pinned = if dry_run {
         PatchAction::Verified
     } else {
@@ -98,7 +418,15 @@ pub(super) fn record_hosted_events(
     };
     let mut events: Vec<PatchEvent> = confirmed
         .iter()
-        .map(|(purl, uuid)| PatchEvent::new(pinned, purl.as_str()).with_uuid(uuid.as_str()))
+        .map(|(purl, uuid)| {
+            let event = PatchEvent::new(pinned, purl.as_str()).with_uuid(uuid.as_str());
+            match changes {
+                Some(changes) => event.with_details(serde_json::json!({
+                    "pinChanged": changes.get(&(purl.as_str(), uuid.as_str())),
+                })),
+                None => event,
+            }
+        })
         .chain(skipped.iter().map(|s| {
             let mut event =
                 PatchEvent::new(PatchAction::Skipped, s.purl.as_str()).with_uuid(s.uuid.as_str());
@@ -116,9 +444,10 @@ pub(super) fn record_hosted_events(
         }))
         .collect();
     events.sort_by(|a, b| (&a.purl, &a.uuid).cmp(&(&b.purl, &b.uuid)));
-    for event in events {
-        env.record(tag_mode(event, Some("hosted")));
-    }
+    events
+        .into_iter()
+        .map(|event| tag_mode(event, Some("hosted")))
+        .collect()
 }
 
 /// A `{code, detail}` warning object (the shape the stale-install probes
@@ -131,7 +460,8 @@ fn run_warning_of(w: &serde_json::Value) -> RunWarning {
 }
 
 /// An engine refusal (nothing was written): `Error (<code>): <message>` on
-/// stderr plus the `--json` error envelope carrying the code, exit 1.
+/// stderr plus the error envelope carrying the code (printed under
+/// `--json`; its code is also the failure event's), exit 1.
 fn refuse(
     common: &crate::args::GlobalArgs,
     scan_result: Option<Envelope>,
@@ -139,14 +469,12 @@ fn refuse(
     json_error: &mut Option<Envelope>,
 ) -> i32 {
     eprintln!("Error ({}): {}", refusal.code, refusal.message);
-    if common.json {
-        *json_error = Some(json_error_envelope(
-            common,
-            scan_result,
-            &refusal.code,
-            &refusal.message,
-        ));
-    }
+    *json_error = Some(json_error_envelope(
+        common,
+        scan_result,
+        &refusal.code,
+        &refusal.message,
+    ));
     1
 }
 
@@ -169,14 +497,12 @@ fn acquire_hosted_lock(
                 "{}",
                 crate::commands::lock_cli::format_lock_error(&socket_dir, &err, timeout)
             );
-            if common.json {
-                *json_error = Some(json_error_envelope(
-                    common,
-                    scan_result.take(),
-                    code,
-                    &message,
-                ));
-            }
+            *json_error = Some(json_error_envelope(
+                common,
+                scan_result.take(),
+                code,
+                &message,
+            ));
             Err(1)
         }
     }
@@ -708,6 +1034,7 @@ async fn refresh_stale_gems(
         std::collections::BTreeSet<String>,
     >,
     overrides: &[DepOverride],
+    mirror_sources: &socket_patch_core::hosted::engine::MirrorSources,
     views: &mut ViewFallback<'_>,
 ) -> GemRefreshed {
     use socket_patch_core::patch::gem_refresh::{Source, Wanted};
@@ -767,14 +1094,15 @@ async fn refresh_stale_gems(
             .iter()
             .filter(|o| o.ecosystem == "gem" && o.name == name && o.version == version)
         {
+            // Downloaded from where the patch server serves them: a
+            // mirrored reference names the operator's mirror, which may
+            // want credentials this run does not have.
             if let Some(ro) = &o.registry_override {
-                urls.push(format!(
-                    "{}/gems/{file}",
-                    ro.index_url.trim_end_matches('/')
-                ));
+                let url = format!("{}/gems/{file}", ro.index_url.trim_end_matches('/'));
+                urls.push(mirror_sources.fetch_url(&url).into_owned());
             }
             if o.artifact_url.ends_with(&format!("/{file}")) {
-                urls.push(o.artifact_url.clone());
+                urls.push(mirror_sources.fetch_url(&o.artifact_url).into_owned());
             }
         }
         urls.dedup();
@@ -887,8 +1215,9 @@ pub(super) async fn run_redirect(
     // The withdrawn-pin sweep's reference answers (see
     // `rollout::Gate::references`).
     references: Option<super::withdrawn::KnownReferences>,
-    // `--prune` / `--sync` after the policy gate: only feeds the
-    // `redirect_prune_ignored` warning.
+    // `--prune` / `--sync` after the policy gate: feeds the
+    // `redirect_prune_ignored` warning and the `gc` count of the registry
+    // entries the run took out.
     prune: bool,
 ) -> i32 {
     let discovered = match discover_selected(
@@ -932,7 +1261,7 @@ pub(super) async fn run_redirect(
         .iter()
         .map(|r| (r.writer.purl.clone(), r.writer.uuid.clone()))
         .collect();
-    run_redirect_selected(
+    boxed_run_redirect_selected(
         &args.common,
         &args.vex,
         prune,
@@ -945,7 +1274,8 @@ pub(super) async fn run_redirect(
             rows,
             prior,
             references,
-            coverage: Vec::new(),
+            plan: Vec::new(),
+            report: None,
         }),
         "scan",
     )
@@ -998,7 +1328,6 @@ fn discovery_after_writes<'d>(
             discovery,
             view_only,
         }) => (Some(&**discovery), *view_only),
-        // The gate read `prior` itself (see `engine::rewrite`).
         Some(FinalDiscovery::Prior) | None => (None, false),
     };
     let candidate = match written {
@@ -1022,7 +1351,9 @@ fn discovery_after_writes<'d>(
 /// a concurrent writer's edits.
 ///
 /// `scan_result` must be `Some` exactly when `common.json` is set.
-/// `prune_requested` only feeds the `redirect_prune_ignored` warning.
+/// `prune_requested` feeds the `redirect_prune_ignored` warning and the
+/// `gc` count of the pnpm registry entries the run took out (it takes them
+/// out with or without the flag).
 ///
 /// Telemetry: a run with a non-empty selection reports `patch_applied`
 /// before the result prints or, on a non-zero exit before that,
@@ -1058,17 +1389,35 @@ pub(crate) async fn run_redirect_selected(
     )
     .await;
     if code != 0 && !telemetry.sent && !selected.is_empty() {
+        // Nothing was pinned: every selected patch is one the run failed
+        // on, under the code its error envelope carries.
+        let error_code = telemetry
+            .json_error
+            .as_ref()
+            .and_then(|envelope| envelope.error.as_ref())
+            .map_or("hosted_failed", |error| error.code.as_str());
+        let failed = crate::telemetry_outcomes::uniform_outcomes(
+            selected
+                .iter()
+                .map(|(purl, uuid)| (purl.as_str(), uuid.as_str())),
+            socket_patch_core::telemetry::MODE_HOSTED,
+            socket_patch_core::telemetry::OUTCOME_FAILED,
+            Some(error_code),
+        );
         socket_patch_core::telemetry::track_patch_hosted_failed(
             command,
+            error_code,
             "hosted redirect failed",
             common.dry_run,
+            &failed,
             &telemetry.auth,
         )
         .await;
     }
-    // The `--json` error envelope prints only after the failure event went
-    // out, so a consumer that closes stdout on it cannot drop the event.
-    if let Some(envelope) = telemetry.json_error.take() {
+    // The error envelope prints (under `--json`) only after the failure
+    // event went out, so a consumer that closes stdout on it cannot drop
+    // the event.
+    if let Some(envelope) = telemetry.json_error.take().filter(|_| common.json) {
         emit_scan(&envelope);
     }
     code
@@ -1080,8 +1429,9 @@ struct HostedTelemetry {
     command: &'static str,
     auth: socket_patch_core::telemetry::TelemetryAuth,
     sent: bool,
-    /// A `--json` error envelope a failure path built, printed by
-    /// [`run_redirect_selected`] after the failure event is sent.
+    /// The error envelope a failure path built: [`run_redirect_selected`]
+    /// takes the failure event's code from it and, under `--json`, prints
+    /// it after that event is sent.
     json_error: Option<Envelope>,
 }
 
@@ -1129,7 +1479,7 @@ async fn run_redirect_selected_untracked(
             Ok(std::collections::HashMap::new())
         } else {
             status.set(format!(
-                "Resolving hosted artifacts for {}...",
+                "Resolving hosted artifacts for {}",
                 crate::ui::plural(to_fetch.len(), "patch", "patches")
             ));
             let fetched = api_client.fetch_registry_references(&to_fetch).await;
@@ -1170,14 +1520,12 @@ async fn run_redirect_selected_untracked(
                     "{} (nothing was changed; re-run to retry)",
                     format_error_line(&message)
                 );
-                if common.json {
-                    telemetry.json_error = Some(json_error_envelope(
-                        common,
-                        scan_result.take(),
-                        "reference_resolve_failed",
-                        &message,
-                    ));
-                }
+                telemetry.json_error = Some(json_error_envelope(
+                    common,
+                    scan_result.take(),
+                    "reference_resolve_failed",
+                    &message,
+                ));
                 return 1;
             }
         };
@@ -1195,6 +1543,20 @@ async fn run_redirect_selected_untracked(
                 &mut grant_warnings,
             );
         }
+    }
+    // `--patch-mirror-url`: move the grants onto the operator's mirror
+    // before anything reads them, so the takeover, the withholds and the
+    // rewriters all see the URL the project's files will hold. The run's
+    // own downloads below still read the patch server (`mirror_sources`).
+    let mut mirror_sources = engine::MirrorSources::default();
+    if let Some(mirror) = common.patch_mirror() {
+        (candidates, mirror_sources) = engine::mirror_candidates(
+            std::mem::take(&mut candidates),
+            &mirror,
+            &crate::commands::hosted_unwind::patch_server_origins(common),
+            &mut skipped,
+            &mut grant_warnings,
+        );
     }
     // The rollout rows key on the selection's purl spelling; the server's
     // reference may spell a candidate's `purl` differently. Uuids are unique
@@ -1263,8 +1625,12 @@ async fn run_redirect_selected_untracked(
     let mut user_patch_warnings: Vec<socket_patch_core::patch::redirect::RewriteWarning> =
         Vec::new();
     if !common.allow_patch_conflicts {
-        user_patch_warnings =
-            engine::withhold_user_patched_by_supplement(view, &mut candidates, &mut skipped).await;
+        user_patch_warnings = crate::ui::busy(
+            common,
+            "Checking project patches",
+            engine::withhold_user_patched_by_supplement(view, &mut candidates, &mut skipped),
+        )
+        .await;
     }
 
     // A NEW row the lockfiles already pin on the patch server these
@@ -1309,14 +1675,23 @@ async fn run_redirect_selected_untracked(
         })
     });
     let redirects = !candidates.is_empty() && may_write;
-    // A run that writes no redirect can still have one write to make: the
+    // A run that writes no redirect can still have a write to make. The
     // Maven rewriter respells a `.mvn/maven.config` line an earlier release
     // wrote, whatever the run redirects (`engine::read_maven_heal_files`).
-    // That write needs the lock like any other, but is never a reason to
+    // And a pnpm project an earlier run routed through the patch server's
+    // named registries is tidied even when this run selects no patch: what
+    // is left of the route that no lock references any more goes (a package
+    // that left the lock), which takes the locks read.
+    // Either write needs the lock like any other, but is never a reason to
     // fail a run that has nothing else to do: when the lock cannot be had
-    // (another run holds it, the checkout cannot be written) the line
-    // waits for the next scan.
+    // (another run holds it, the checkout cannot be written) it waits for
+    // the next scan.
     let heal_pending = !redirects && engine::read_maven_heal_files(&view).await.is_some();
+    // Asked only where the answer decides something: a run that selects no
+    // patch (the tidying), and one with `--prune` (what its report says).
+    let route_present =
+        (candidates.is_empty() || prune_requested) && engine::pnpm_route_present(&common.cwd).await;
+    let route_cleanup = candidates.is_empty() && route_present;
     let mut lock: Option<LockGuard> = if common.dry_run {
         None
     } else if redirects {
@@ -1324,7 +1699,7 @@ async fn run_redirect_selected_untracked(
             Ok(guard) => Some(guard),
             Err(code) => return code,
         }
-    } else if heal_pending {
+    } else if heal_pending || route_cleanup {
         crate::commands::lock_cli::acquire_with_status(
             &common.socket_dir(),
             Duration::from_secs(common.lock_timeout.unwrap_or(0)),
@@ -1334,7 +1709,8 @@ async fn run_redirect_selected_untracked(
     } else {
         None
     };
-    // Whether this run may write that respelling, or preview it.
+    // Whether this run may write that respelling or that tidying, or
+    // preview it.
     let may_heal = common.dry_run || lock.is_some();
 
     // Re-read project patch declarations under the write lock. A patch added
@@ -1350,8 +1726,12 @@ async fn run_redirect_selected_untracked(
                     .await;
             user_patch_warnings.extend(late);
         }
-        if let Err(error) =
-            crate::commands::user_patches::check(common, candidates.iter().map(&sel_purl)).await
+        if let Err(error) = crate::ui::busy(
+            common,
+            "Checking project patches",
+            crate::commands::user_patches::check(common, candidates.iter().map(&sel_purl)),
+        )
+        .await
         {
             // The shared refusal path keeps this run's envelope and lets
             // telemetry go out before the JSON error.
@@ -1380,6 +1760,16 @@ async fn run_redirect_selected_untracked(
     // `Err` (unreadable / malformed) is "no vendored ownership known" for
     // both consumers.
     let mut vendor_state = socket_patch_core::vendor::load_state(&common.cwd).await;
+
+    let current_prior = rollout
+        .as_ref()
+        .and_then(|gate| gate.prior)
+        .and_then(|prior| prior.still_current());
+    let before_pins = if common.json && !candidates.is_empty() {
+        Some(pin_changes::before_rewrite(common, &candidates, current_prior).await)
+    } else {
+        None
+    };
 
     // Every project write of this run — a takeover's vendored reverts, the
     // hosted pins and the vendored ledger — is staged in one group commit
@@ -1418,10 +1808,27 @@ async fn run_redirect_selected_untracked(
 
     // Read the project's candidate files (through the overlay). Skipped
     // when no candidate survived (the rewriters redirect nothing without a
-    // dep), but for the files of a `.mvn/maven.config` to heal, read again
-    // now that the lock is held; everything after the rewrite still runs.
-    let read = if !candidates.is_empty() {
-        engine::read_candidate_files(&view, &std::collections::BTreeSet::new(), &candidates).await
+    // dep), but for what a run with nothing to redirect still tidies: a
+    // pnpm registry route (the candidate files, read whole), or the files
+    // of a `.mvn/maven.config` to heal, read again now that the lock is
+    // held; everything after the rewrite still runs.
+    let read = if !candidates.is_empty() || (route_cleanup && may_heal) {
+        let mut read = crate::ui::busy(
+            common,
+            "Reading lockfiles",
+            engine::read_candidate_files(&view, &std::collections::BTreeSet::new(), &candidates),
+        )
+        .await;
+        // The candidate read of a run with no candidate may leave out a
+        // file the Maven heal goes by.
+        if candidates.is_empty() && heal_pending {
+            if let Some(heal) = engine::read_maven_heal_files(&view).await {
+                for (rel, text) in heal.files {
+                    read.files.entry(rel).or_insert(text);
+                }
+            }
+        }
+        read
     } else if heal_pending && may_heal {
         engine::read_maven_heal_files(&view)
             .await
@@ -1429,6 +1836,47 @@ async fn run_redirect_selected_untracked(
     } else {
         CandidateFiles::default()
     };
+
+    // A patch the project already pins through a host this run was not
+    // given (a patch mirror left out of this run's settings) is left
+    // alone, never moved onto the patch server behind the project's back.
+    // The run's own origins are the configured ones, the origins of its
+    // grants, and where the mirrored grants are served from (a direct pin
+    // an earlier run wrote moves onto the mirror).
+    {
+        let mut accepted = crate::commands::hosted_unwind::patch_server_origins(common);
+        let own = socket_patch_core::patch::redirect::upstream::foreign_dep_origins(
+            candidates.iter().map(|c| &c.dep),
+            &accepted,
+        );
+        accepted.extend(own);
+        // By origin: a direct pin an earlier run wrote may carry another
+        // grant token in its path.
+        accepted.extend(
+            mirror_sources
+                .served_urls()
+                .filter_map(socket_patch_core::origin::bare_origin),
+        );
+        engine::withhold_foreign_host_pins(
+            &read.files,
+            &accepted,
+            &mut candidates,
+            &mut skipped,
+            &mut grant_warnings,
+        );
+    }
+    if !mirror_sources.is_empty() {
+        check_mirror(
+            api_client,
+            &mirror_sources,
+            &read.files,
+            &mut candidates,
+            &mut skipped,
+            &mut grant_warnings,
+            &mut status,
+        )
+        .await;
+    }
 
     let mut python_metadata = std::collections::BTreeMap::new();
     let mut unavailable_python_artifacts = std::collections::BTreeSet::new();
@@ -1469,7 +1917,11 @@ async fn run_redirect_selected_untracked(
         };
         // Lazily built: a dep's attempt starts only once it is pulled here.
         let mut unstarted = wheel_deps.iter().map(|&(dep, sha256)| {
-            try_fetch_hosted_wheel_metadata_once(api_client, &dep.artifact_url, sha256)
+            try_fetch_hosted_wheel_metadata_once(
+                api_client,
+                mirror_sources.fetch_artifact_url(&dep.artifact_url),
+                sha256,
+            )
         });
         let mut in_flight: futures_util::stream::FuturesOrdered<_> = unstarted
             .by_ref()
@@ -1479,10 +1931,7 @@ async fn run_redirect_selected_untracked(
         // retry, in dep order (the deps after them were never started).
         let mut drained: Option<std::collections::VecDeque<_>> = None;
         for &(dep, sha256) in &wheel_deps {
-            status.set(format!(
-                "Fetching hosted wheel metadata for {}...",
-                dep.name
-            ));
+            status.set(format!("Fetching hosted wheel metadata for {}", dep.name));
             let attempt = match drained.as_mut() {
                 Some(drained) => drained.pop_front(),
                 None => match in_flight.next().await {
@@ -1502,7 +1951,13 @@ async fn run_redirect_selected_untracked(
                     }
                 },
             };
-            match finish_hosted_wheel_metadata(api_client, &dep.artifact_url, sha256, attempt).await
+            match finish_hosted_wheel_metadata(
+                api_client,
+                mirror_sources.fetch_artifact_url(&dep.artifact_url),
+                sha256,
+                attempt,
+            )
+            .await
             {
                 Ok(Some(metadata)) => {
                     python_metadata.insert(dep.artifact_url.clone(), metadata);
@@ -1521,13 +1976,10 @@ async fn run_redirect_selected_untracked(
     // be fetched or read drops its patch rather than pin an entry yarn
     // would rewrite on the next install.
     for dep in engine::yarn_berry_manifest_targets(&candidates, &read.files) {
-        status.set(format!(
-            "Fetching hosted package manifest for {}...",
-            dep.name
-        ));
+        status.set(format!("Fetching hosted package manifest for {}", dep.name));
         match socket_patch_core::hosted::npm_manifest::fetch_hosted_npm_manifest(
             api_client,
-            &dep.artifact_url,
+            mirror_sources.fetch_artifact_url(&dep.artifact_url),
             dep.integrity.sha512.as_deref(),
         )
         .await
@@ -1567,9 +2019,11 @@ async fn run_redirect_selected_untracked(
             })
             .collect();
     for (url, sha512, dep) in classic_targets {
-        status.set(format!("Fetching hosted tarball for {}...", dep.name));
+        status.set(format!("Fetching hosted tarball for {}", dep.name));
         match socket_patch_core::hosted::npm_manifest::fetch_hosted_classic_artifact(
-            api_client, &url, &sha512,
+            api_client,
+            mirror_sources.fetch_artifact_url(&url),
+            &sha512,
         )
         .await
         {
@@ -1632,11 +2086,7 @@ async fn run_redirect_selected_untracked(
     // (a concurrent writer that finished before the lock was taken shows up
     // here). It was made with `patch_server_origins`
     // (`discover_wiring`).
-    let prior_discovery = rollout
-        .as_ref()
-        .and_then(|gate| gate.prior)
-        .filter(|_| !takeover.is_staged())
-        .and_then(|prior| prior.still_current());
+    let prior_discovery = current_prior.filter(|_| !takeover.is_staged());
     // The cargo configs cargo reads for a build here (the project's, every
     // parent directory's and `$CARGO_HOME`'s): a directory source or local
     // registry in any of them refuses the cargo rewrite like a project one.
@@ -1698,8 +2148,18 @@ async fn run_redirect_selected_untracked(
         .then(|| (read.clone(), python_metadata.clone()));
     // A retracted takeover rewrites again without it (see below).
     let takeover_metadata = takeover.is_staged().then(|| python_metadata.clone());
-    let mut done =
-        engine::rewrite(&view, read, &candidates, python_metadata, rewrite_options()).await;
+    // The rewrite is planned in memory either way; a dry run stops there.
+    let rewriting = if common.dry_run {
+        "Planning lockfile changes"
+    } else {
+        "Rewriting lockfiles"
+    };
+    let mut done = crate::ui::busy(
+        common,
+        rewriting,
+        engine::rewrite(&view, read, &candidates, python_metadata, rewrite_options()),
+    )
+    .await;
 
     // The rollout gate (§5.2): every write-free check has run — grants,
     // purl/url, takeover refusals, wheel metadata, and the rewrite above,
@@ -1723,8 +2183,12 @@ async fn run_redirect_selected_untracked(
         let before = candidates.len();
         candidates.retain(|c| !deferred.contains(&(sel_purl(c), c.dep.patch_uuid.clone())));
         if candidates.len() != before {
-            done =
-                engine::rewrite(&view, read, &candidates, python_metadata, rewrite_options()).await;
+            done = crate::ui::busy(
+                common,
+                rewriting,
+                engine::rewrite(&view, read, &candidates, python_metadata, rewrite_options()),
+            )
+            .await;
         }
     }
     // A staged takeover the rewrite did not pin must not happen: undo every
@@ -1763,6 +2227,13 @@ async fn run_redirect_selected_untracked(
     // Candidates the rewrite left out because discovery would not attribute
     // their pin (`engine::rewrite`).
     skipped.extend(done.unattributed.iter().cloned());
+    grant_warnings.extend(mirror_pins_not_moved(
+        &mirror_sources,
+        &candidates,
+        &done.confirmed,
+        &done.files,
+        &mut done.rewrite,
+    ));
     let takeover::Finished {
         warnings: takeover_pre_warnings,
         migrated: takeover_migrated,
@@ -1817,7 +2288,7 @@ async fn run_redirect_selected_untracked(
     // files the overlay creates or removes (see `discovery_after_writes`).
     // Taken before the commit, while the disk is still as discovery saw it.
     let mut created_paths: Vec<String> = Vec::new();
-    if !common.dry_run {
+    if !common.dry_run || before_pins.is_some() {
         let on_disk = |rel: &str| {
             let path = common.cwd.join(rel);
             async move {
@@ -1846,20 +2317,46 @@ async fn run_redirect_selected_untracked(
     if common.dry_run {
         // A preview: the staged reverts never reach the disk.
         drop(group);
-    } else if let Err(message) =
-        commit_hosted_writes(common, group, rewrite, &vendor_state, &takeover_migrated).await
+    } else if let Err(message) = crate::ui::busy(
+        common,
+        "Writing lockfiles",
+        commit_hosted_writes(common, group, rewrite, &vendor_state, &takeover_migrated),
+    )
+    .await
     {
         eprintln!("{}", format_error_line(&message));
-        if common.json {
-            telemetry.json_error = Some(json_error_envelope(
-                common,
-                scan_result.take(),
-                "lockfile_write_failed",
-                &message,
-            ));
-        }
+        telemetry.json_error = Some(json_error_envelope(
+            common,
+            scan_result.take(),
+            "lockfile_write_failed",
+            &message,
+        ));
         return 1;
     }
+    // A hosted entry that took the place of a vendored one in the block of
+    // a Bazel hub leaves the directory of that entry without a reader.
+    let mut unit_warnings: Vec<RunWarning> = Vec::new();
+    if let (false, Some(module), Ok(state)) = (
+        common.dry_run,
+        rewrite.files.get(socket_patch_core::bazel::maven::FILE),
+        &vendor_state,
+    ) {
+        let left =
+            socket_patch_core::vendor::maven_repo::drop_unnamed_units(&common.cwd, module, state);
+        let warning = |detail| RunWarning::new("cleanup_failed", detail);
+        unit_warnings.extend(left.await.into_iter().map(warning));
+    }
+    // A pnpm-workspace.yaml a hosted run created, which this run emptied of
+    // its registry route: deleted, not left as a bare `packages` list. The
+    // rewrite carries writes only, so the file goes once they have landed.
+    let workspace_warning = if !common.dry_run && done.pnpm_workspace_emptied {
+        remove_emptied_workspace(&common.cwd, rewrite)
+            .await
+            .err()
+            .map(|why| RunWarning::new(crate::commands::registry_gc::REGISTRY_CLEANUP_FAILED, why))
+    } else {
+        None
+    };
 
     // The agent-mode manifest's records: local proof that an installed copy
     // was patched in place, for the stale-install probes below.
@@ -1916,6 +2413,7 @@ async fn run_redirect_selected_untracked(
         &local_records,
         &gem_artifact_shas,
         &done.overrides,
+        &mirror_sources,
         &mut views,
     )
     .await;
@@ -1934,6 +2432,7 @@ async fn run_redirect_selected_untracked(
                 .or_else(|| done.files.get("Pipfile.lock"))
                 .map(String::as_str),
             &done.overrides,
+            &mirror_sources,
             &local_records,
             &mut views,
         )
@@ -2042,14 +2541,19 @@ async fn run_redirect_selected_untracked(
         ));
     }
 
-    // `--prune` is a no-op in hosted mode (both hosted terminals return
-    // before the GC blocks): make that explicit in the JSON `warnings[]`
-    // rather than silently dropping the flag. The human path warns once up
-    // front in `run`.
+    // `--prune` sweeps no `.socket/` state in hosted mode (both hosted
+    // terminals return before the GC blocks): make that explicit in the
+    // JSON `warnings[]` rather than silently dropping the flag. The human
+    // path warns once up front in `run`.
     let mut prune_warnings: Vec<RunWarning> = Vec::new();
     if prune_requested {
         prune_warnings.push(prune_ignored_warning());
     }
+    // What the rewrite took out of a pnpm registry route because no
+    // lockfile uses it any more: every hosted run reconciles the route,
+    // `--prune` or not, and says what went.
+    let registry_removed =
+        socket_patch_core::hosted::guidance::pnpm_registry_entries_removed(&rewrite.edits);
 
     // Emit an OpenVEX attestation when `--vex` was requested. The redirected
     // bytes are fetched from the hosted patch server at install time, so the
@@ -2062,6 +2566,7 @@ async fn run_redirect_selected_untracked(
     // `commands::vex_sources`). Requested-but-failed VEX (including "nothing
     // to attest") flips the exit code.
     let mut vex_statements: Option<usize> = None;
+    let mut vex_affected = 0;
     // VEX run-level advisories: `note_warning` keeps them off stderr under
     // --json, so the envelope's `vex.warnings` is their only channel there.
     let mut vex_warnings: Vec<crate::json_envelope::RunWarning> = Vec::new();
@@ -2137,6 +2642,7 @@ async fn run_redirect_selected_untracked(
         match generate_vex_from_manifest_path(common, &params, &manifest_path).await {
             Ok(summary) => {
                 vex_statements = Some(summary.statements);
+                vex_affected = summary.affected;
                 vex_warnings = summary.warnings;
             }
             Err(e) => {
@@ -2175,6 +2681,12 @@ async fn run_redirect_selected_untracked(
                 .push(socket_patch_core::patch::redirect::RewriteWarning { code, detail });
         }
     }
+    // A run that took the lock may have removed a vendored Go copy (a
+    // takeover). One that took none may write no file (`socket.yml`).
+    let ignored = match &lock {
+        Some(_) => crate::commands::sync_bazelignore(common, true).await,
+        None => Vec::new(),
+    };
     let mut warnings: Vec<RunWarning> = engine_warnings
         .iter()
         .map(|w| RunWarning::new(w.code.as_str(), w.detail.as_str()))
@@ -2185,7 +2697,9 @@ async fn run_redirect_selected_untracked(
     warnings.extend(vlt_stale.warnings.iter().map(run_warning_of));
     warnings.extend(takeover_pre_warnings.iter().map(run_warning_of));
     warnings.extend(takeover_warnings.iter().cloned());
+    warnings.extend(unit_warnings);
     warnings.extend(prune_warnings.iter().cloned());
+    warnings.extend(workspace_warning);
 
     // Granted, but nothing in the project pins it (no lock entry,
     // unreadable lock, ...): reported per purl (`redirect.patches[]`
@@ -2205,6 +2719,10 @@ async fn run_redirect_selected_untracked(
             confirmed.len(),
             done.rewritten.len(),
             common.dry_run,
+            &crate::telemetry_outcomes::patch_outcomes_of(
+                &hosted_events(&confirmed, &unconfirmed, &skipped, common.dry_run, None),
+                socket_patch_core::telemetry::MODE_HOSTED,
+            ),
             &telemetry.auth,
         )
         .await;
@@ -2216,9 +2734,46 @@ async fn run_redirect_selected_untracked(
         // tagged `details.mode: "hosted"`, the `redirect` payload, and the
         // engine's warnings hoisted to the top-level `warnings`.
         let mut env = scan_result.take().unwrap_or_else(|| scan_envelope(common));
-        record_hosted_events(&mut env, &confirmed, &unconfirmed, &skipped, common.dry_run);
+        let changes = if done.rewritten.is_empty() && takeover_files.is_empty() {
+            pin_changes::unchanged(&confirmed)
+        } else {
+            let created: Vec<&str> = created_paths.iter().map(String::as_str).collect();
+            let after = discovery_after_writes(
+                None,
+                done.pin_discovery(),
+                Written::Landed { created: &created },
+                vlt_stale.healed_store.as_ref(),
+            );
+            // A wet run's writes have landed: when the gate's overlay cannot
+            // stand for the project, read it again. A dry run has no disk to
+            // read and reports `null`.
+            let fresh;
+            let after = match after {
+                None if !common.dry_run && before_pins.is_some() => {
+                    fresh = pin_changes::discover_now(common, &candidates).await;
+                    Some(&fresh)
+                }
+                after => after,
+            };
+            pin_changes::compare(before_pins.as_deref(), after, &confirmed)
+        };
+        record_hosted_events(
+            &mut env,
+            &confirmed,
+            &unconfirmed,
+            &skipped,
+            common.dry_run,
+            &changes,
+        );
+        record_registry_cleanup(
+            &mut env,
+            &registry_removed,
+            prune_requested && route_present,
+            common.dry_run,
+        );
         env.set_extra("redirect", redirect_block(done.rewritten.clone()));
         env.warnings.extend(warnings);
+        env.warnings.extend(ignored);
         // Taking the lock may have finished an interrupted run's commit
         // (stderr said so then).
         env.warnings.extend(
@@ -2246,6 +2801,7 @@ async fn run_redirect_selected_untracked(
                     .display()
                     .to_string(),
                 statements,
+                affected: vex_affected,
                 format: "openvex-0.2.0".to_string(),
                 warnings,
             });
@@ -2258,10 +2814,11 @@ async fn run_redirect_selected_untracked(
         emit_scan(&env);
     } else {
         if !common.silent {
-            // Wrap long warnings only on a terminal: logs and pipes keep one
-            // line per sentence so CI can grep them.
+            // Wrap long warnings only on a terminal with a person at it:
+            // logs, pipes and agents keep one line per sentence, so CI can
+            // grep them and an agent reads whole sentences.
             let width =
-                std::io::IsTerminal::is_terminal(&std::io::stderr()).then(crate::ui::stderr_width);
+                crate::ui::attended(crate::ui::Stream::Stderr).then(crate::ui::stderr_width);
             for purl in &takeover_migrated {
                 eprintln!("{}", format_takeover_line(purl, common.dry_run));
             }
@@ -2302,22 +2859,22 @@ async fn run_redirect_selected_untracked(
                 "{}",
                 format_hosted_summary(confirmed.len(), already, human_files.len(), common.dry_run)
             );
-            // Under it, per package on a hosted patch: the advisories that
-            // patch fixes and the ones it leaves unpatched.
-            if let Some(gate) = &rollout {
+            // Under it, one row per package on a hosted patch: what the
+            // patch fixes and how much it leaves unpatched. The same call
+            // counts the directory into the invocation's closing totals.
+            if let Some(gate) = rollout.as_mut() {
                 let pinned: std::collections::HashSet<&str> =
                     confirmed.iter().map(|(_, uuid)| uuid.as_str()).collect();
-                for line in super::coverage_lines_for(
-                    &gate.coverage,
-                    &pinned,
-                    common.dry_run,
-                    common.verbose,
-                ) {
-                    println!("{line}");
+                if let Some(report) = gate.report.as_deref_mut() {
+                    report.project(&gate.plan, &pinned).await;
                 }
             }
             // Then what the run did to the user's Bundler manifest.
             for line in format_gem_manifest_edits(&rewrite.edits, common.dry_run) {
+                println!("{line}");
+            }
+            // And what it took out of a pnpm registry route nothing uses.
+            for line in crate::commands::registry_gc::lines(&registry_removed, common.dry_run) {
                 println!("{line}");
             }
             // And what that costs: Bundler can no longer update those gems.
@@ -2365,7 +2922,15 @@ async fn run_redirect_selected_untracked(
             ) {
                 eprintln!("{line}");
             }
+            // A warning repeated for package after package (a lock that
+            // names none of a shared environment's copies) is shown for the
+            // first few; `--verbose` and `--json` have them all.
+            let human_warnings = fold_repeated_warnings(human_warnings, common.verbose);
             for (code, detail) in &human_warnings {
+                if *code == REPEATED_WARNINGS {
+                    eprintln!("{detail}");
+                    continue;
+                }
                 let detail = if *code == "redirect_npm_allow_remote" && !common.verbose {
                     // One line by default; the full policy text (the
                     // tradeoff, every manual recovery) is in `--json` and
@@ -2373,11 +2938,17 @@ async fn run_redirect_selected_untracked(
                     eprintln!("{}", npm_allow_remote_one_line(detail));
                     continue;
                 } else if *code == "redirect_pnpm_trust_lockfile" && done.pnpm_rerun_only {
-                    pnpm_trust_rerun_reminder()
+                    // The reminder, and what the route may still reach: that
+                    // is the project's state, not this run's news.
+                    let reminder = pnpm_trust_rerun_reminder(done.pnpm_named_registries);
+                    match &done.pnpm_route_note {
+                        Some(note) => std::borrow::Cow::Owned(format!("{reminder}. {note}")),
+                        None => std::borrow::Cow::Borrowed(reminder),
+                    }
                 } else {
-                    detail
+                    std::borrow::Cow::Borrowed(detail.as_ref())
                 };
-                eprintln!("{}", format_warning(code, detail, width));
+                eprintln!("{}", format_warning(code, &detail, width));
             }
             if let Some(summary) = &gem_refreshed.summary {
                 eprintln!(
@@ -2387,11 +2958,12 @@ async fn run_redirect_selected_untracked(
             }
             if let Some(statements) = vex_statements {
                 eprintln!(
-                    "Wrote OpenVEX document with {} to {} (hosted patches are attested \
+                    "Wrote OpenVEX document with {}{} to {} (hosted patches are attested \
                      from their patch records, not hash-verified — their bytes are fetched at install \
                      time; run `socket-patch vex` after installing to verify against the \
                      installed tree).",
                     crate::ui::plural(statements, "statement", "statements"),
+                    crate::commands::vex::affected_note(vex_affected),
                     vex.vex
                         .as_ref()
                         .expect("vex_statements is Some only when --vex was given")
@@ -2445,6 +3017,62 @@ async fn run_redirect_selected_untracked(
         }
     }
     vex_code
+}
+
+/// Delete the pnpm-workspace.yaml `rewrite` just wrote as what is left of a
+/// file a hosted run created (see `Rewritten::pnpm_workspace_emptied`): its
+/// `packages` list and nothing else. Only a regular file that still holds
+/// exactly those bytes is deleted. `Err` is why the file stays.
+///
+/// The path is a file of the user's, which can be replaced at any time.
+/// What is there is opened with the opener every project file is read
+/// with, which never waits on a FIFO or a device and refuses what the
+/// opened handle shows is no regular file, so nothing stands between that
+/// check and the read. That opener follows a link. So the path is looked
+/// at before the read, where a link is refused unread, and once more
+/// after it: only what is a regular file at that look is unlinked, and a
+/// link that took the file's place during the read stays. There is no
+/// unlink by handle, so what happens to the path between that last look
+/// and the unlink is not seen.
+async fn remove_emptied_workspace(
+    root: &std::path::Path,
+    rewrite: &socket_patch_core::patch::redirect::RewriteResult,
+) -> Result<(), String> {
+    use socket_patch_core::hosted::guidance::PNPM_WORKSPACE_REL;
+
+    let Some(written) = rewrite.files.get(PNPM_WORKSPACE_REL) else {
+        return Ok(());
+    };
+    let path = root.join(PNPM_WORKSPACE_REL);
+    let left = |why: String| {
+        format!(
+            "{PNPM_WORKSPACE_REL} holds only the `packages` list a hosted run created it \
+             with and was not deleted ({why}); delete it"
+        )
+    };
+    let not_regular = || left("it is not a regular file".to_string());
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(meta) if meta.file_type().is_symlink() => return Err(not_regular()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(left(e.to_string())),
+    }
+    match socket_patch_core::utils::fs::read_regular_to_bytes(&path).await {
+        Ok(bytes) if bytes == written.as_bytes() => {
+            match tokio::fs::symlink_metadata(&path).await {
+                Ok(meta) if meta.is_file() => tokio::fs::remove_file(&path)
+                    .await
+                    .map_err(|e| left(e.to_string())),
+                Ok(_) => Err(not_regular()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(left(e.to_string())),
+            }
+        }
+        // Changed since the write: no longer the file this run left.
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(not_regular()),
+        Err(e) => Err(left(e.to_string())),
+    }
 }
 
 /// Write the hosted pins and commit `group` (see `run_redirect_selected`):
@@ -2709,14 +3337,22 @@ fn render_warning(headline: &str, bullets: &[String], width: Option<usize>) -> S
     lines.join("\n")
 }
 
-/// The one-line re-run reminder that replaces the full pnpm trustLockfile
-/// guidance in human mode when this run changed nothing pnpm-related (the
-/// lock was redirected and trust configured by an earlier run, whose
+/// The one-line re-run reminder that replaces the full pnpm guidance in
+/// human mode when this run changed nothing pnpm-related (the lock was
+/// redirected and pnpm-workspace.yaml configured by an earlier run, whose
 /// output carried the full text; `--json` still carries it every time).
-fn pnpm_trust_rerun_reminder() -> &'static str {
-    "pnpm-lock.yaml already uses hosted patches and pnpm-workspace.yaml already sets \
-     `trustLockfile: true`; keep both committed, and never rebuild the lockfile \
-     (`pnpm clean --lockfile`), which discards the hosted patches"
+/// `named_registries`: the file routes each pin through the patch
+/// server's named registry, rather than setting `trustLockfile: true`.
+fn pnpm_trust_rerun_reminder(named_registries: bool) -> &'static str {
+    if named_registries {
+        "pnpm-lock.yaml already uses hosted patches and pnpm-workspace.yaml already \
+         routes them through a named registry; keep both committed, and never rebuild \
+         the lockfile (`pnpm clean --lockfile`), which discards the hosted patches"
+    } else {
+        "pnpm-lock.yaml already uses hosted patches and pnpm-workspace.yaml already sets \
+         `trustLockfile: true`; keep both committed, and never rebuild the lockfile \
+         (`pnpm clean --lockfile`), which discards the hosted patches"
+    }
 }
 
 /// The stdout summary line.
@@ -2880,23 +3516,32 @@ fn format_gem_hold_note(
     if dry_run {
         return Some(note);
     }
-    // The one gem's own purl, when exactly one confirmed pin carries its
-    // name; else the shape of one, for the user to fill in.
+    // The one gem's own pin, when the confirmed pins of its name are one
+    // release; else the shape of one, for the user to fill in. A pin is
+    // named as `rollback` selects it, without the record's qualifiers
+    // (`?platform=ruby` on every gem record): with them the command
+    // matches no hosted pin, and under bash's `nullglob` the unquoted `?`
+    // drops the argument, leaving the bare `rollback` this note must not
+    // give.
     let purl = one.and_then(|name| {
         let prefix = format!("pkg:gem/{name}@");
-        let mut pins = confirmed
+        let mut pins: Vec<&str> = confirmed
             .iter()
-            .map(|(purl, _)| purl.as_str())
-            .filter(|purl| purl.starts_with(&prefix));
-        match (pins.next(), pins.next()) {
-            (Some(purl), None) => Some(purl),
+            .map(|(purl, _)| socket_patch_core::utils::purl::strip_purl_qualifiers(purl))
+            .filter(|purl| purl.starts_with(&prefix))
+            .collect();
+        pins.sort_unstable();
+        pins.dedup();
+        match pins.as_slice() {
+            [purl] => Some(crate::ui::shell_word(purl)),
             _ => None,
         }
     });
+    let placeholder = || "pkg:gem/<gem>@<version>".to_string();
     let (move_one, target, update_arg) = match (one, purl) {
         (Some(name), Some(purl)) => ("it", purl, name),
-        (Some(name), None) => ("it", "pkg:gem/<gem>@<version>", name),
-        (None, _) => ("one", "pkg:gem/<gem>@<version>", "<gem>"),
+        (Some(name), None) => ("it", placeholder(), name),
+        (None, _) => ("one", placeholder(), "<gem>"),
     };
     let again = if command == "scan" {
         "then `socket-patch scan` again"
@@ -2984,6 +3629,21 @@ fn describe_skip_reason(reason: &str) -> String {
              detail)"
                 .into()
         }
+        "redirect_mirror_unsupported" => {
+            "its registry cannot be served through the patch mirror; use --mode vendored for it (see the warning)"
+                .into()
+        }
+        "redirect_mirror_url_refused" => {
+            "its reference could not be moved onto the patch mirror (see the warning)".into()
+        }
+        "redirect_pin_on_unconfigured_host" => {
+            "the project already pins it through a host this run was not given, so it was \
+             left as it is (see the warning)"
+                .into()
+        }
+        "redirect_mirror_unavailable" => {
+            "the patch mirror does not serve it, so nothing was pinned (see the warning)".into()
+        }
         other => format!("server status `{other}`"),
     }
 }
@@ -3038,12 +3698,68 @@ fn format_unredirected(
             describe_skip_reason(reason)
         ));
     }
+    // Each of these has a warning of its own below that says why, so a
+    // long list is named once instead of line by line.
+    if unconfirmed.len() > UNPINNED_NAMED {
+        lines.push(format!(
+            "{unpinned_lead}{}: no lockfile entry pinning them could be rewritten{see}",
+            join_names(unconfirmed, UNPINNED_NAMED),
+        ));
+        return lines;
+    }
     for purl in unconfirmed {
         lines.push(format!(
             "{unpinned_lead}{purl}: no lockfile entry pinning it could be rewritten{see}"
         ));
     }
     lines
+}
+
+/// How many unpinned packages [`format_unredirected`] names one per line;
+/// past it they share a line that names this many.
+const UNPINNED_NAMED: usize = 3;
+
+/// How many warnings of one code the human output prints before it counts
+/// the rest ([`fold_repeated_warnings`]).
+const REPEATED_SHOWN: usize = 3;
+
+/// The pseudo-code of the line [`fold_repeated_warnings`] puts in place of
+/// the warnings it leaves out. Never a real warning code: the line prints
+/// as it is.
+const REPEATED_WARNINGS: &str = "";
+
+/// `warnings` (`(code, detail)`, in order) with each code's entries past
+/// the first [`REPEATED_SHOWN`] replaced by one line that counts them,
+/// placed after the last one shown. `verbose` keeps every warning.
+fn fold_repeated_warnings<'a>(
+    warnings: Vec<(&'a str, &'a str)>,
+    verbose: bool,
+) -> Vec<(&'a str, std::borrow::Cow<'a, str>)> {
+    use std::borrow::Cow;
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (code, _) in &warnings {
+        *seen.entry(code).or_default() += 1;
+    }
+    let mut shown: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for (code, detail) in warnings {
+        let total = seen[code];
+        let nth = shown.entry(code).or_default();
+        *nth += 1;
+        if verbose || total <= REPEATED_SHOWN + 1 || *nth <= REPEATED_SHOWN {
+            out.push((code, Cow::Borrowed(detail)));
+        }
+        if !verbose && total > REPEATED_SHOWN + 1 && *nth == REPEATED_SHOWN {
+            out.push((
+                REPEATED_WARNINGS,
+                Cow::Owned(format!(
+                    "  ... and {} more like these (--verbose lists them all)",
+                    total - REPEATED_SHOWN
+                )),
+            ));
+        }
+    }
+    out
 }
 
 /// The human line for a successful (or, on `--dry-run`, planned)
@@ -3147,10 +3863,7 @@ fn format_next_steps(
         ),
         _ => crate::ui::next_steps(
             &commit,
-            &format!(
-                "Reinstall from the updated lockfile{hint} so the installed packages pick up the \
-                 patched artifacts"
-            ),
+            &format!("Reinstall from the updated lockfile{hint}"),
             &extra,
         ),
     }
@@ -3261,6 +3974,7 @@ fn created_settings_over_existing(
 
 #[cfg(test)]
 mod tests {
+    use super::remove_emptied_workspace;
     use super::{
         describe_skip_reason, format_error_line, format_hosted_summary, format_next_steps,
         format_redirect_summary, format_takeover_line, format_unredirected, format_warning,
@@ -3276,6 +3990,78 @@ mod tests {
     use socket_patch_core::hosted::engine::REDIRECT_CANDIDATE_FILES;
     use socket_patch_core::patch::redirect::DepOverride;
     use socket_patch_core::utils::concurrent::API_CONCURRENCY_ENV;
+
+    /// The pnpm-workspace.yaml a run emptied is deleted only while it is the
+    /// regular file the run wrote: one a person changed since stays, and so
+    /// does anything that is not a regular file, with the reason.
+    #[tokio::test]
+    async fn an_emptied_workspace_is_deleted_only_as_the_file_the_run_wrote() {
+        use socket_patch_core::hosted::guidance::PNPM_WORKSPACE_REL;
+        let scaffold = "packages:\n  - '.'\n";
+        let mut rewrite = socket_patch_core::patch::redirect::RewriteResult::default();
+        rewrite
+            .files
+            .insert(PNPM_WORKSPACE_REL.to_string(), scaffold.to_string());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(PNPM_WORKSPACE_REL);
+        // Nothing there, and nothing written for it: nothing to do.
+        assert_eq!(remove_emptied_workspace(tmp.path(), &rewrite).await, Ok(()));
+        std::fs::write(&path, "packages:\n  - 'apps/*'\n").unwrap();
+        assert_eq!(remove_emptied_workspace(tmp.path(), &rewrite).await, Ok(()));
+        assert!(path.exists(), "a file changed since the write stays");
+        std::fs::write(&path, scaffold).unwrap();
+        assert_eq!(remove_emptied_workspace(tmp.path(), &rewrite).await, Ok(()));
+        assert!(!path.exists(), "the file the run wrote goes");
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("elsewhere.yaml");
+            std::fs::write(&target, scaffold).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            let kept = remove_emptied_workspace(tmp.path(), &rewrite).await;
+            assert!(
+                kept.as_ref()
+                    .is_err_and(|why| why.contains("it is not a regular file")),
+                "{kept:?}"
+            );
+            assert!(path.is_symlink() && target.exists());
+        }
+    }
+
+    /// The step opens a project file a person can replace at any time. A
+    /// FIFO at the path is refused as no regular file, at once, by the
+    /// opener itself: nothing looks at the path first and lets it through
+    /// to a read that would wait in open(2) for a writer, with no timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_emptied_workspace_that_is_a_fifo_is_refused_without_waiting() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("pnpm-workspace.yaml");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        let mut rewrite = socket_patch_core::patch::redirect::RewriteResult::default();
+        rewrite
+            .files
+            .insert("pnpm-workspace.yaml".to_string(), "packages:\n".to_string());
+        let step = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            remove_emptied_workspace(tmp.path(), &rewrite),
+        )
+        .await;
+        let Ok(kept) = step else {
+            // Release the wedged opener so the suite can fail cleanly.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+            panic!("the step wedged in open(2) on a FIFO");
+        };
+        assert!(
+            kept.as_ref()
+                .is_err_and(|why| why.contains("it is not a regular file")),
+            "{kept:?}"
+        );
+        assert!(fifo.exists(), "what is not the run's file is not removed");
+    }
 
     /// A failed hosted write may say `nothing was changed` only when every
     /// file already written was put back; otherwise it names the rest.
@@ -3613,6 +4399,7 @@ mod tests {
             token: "tok".to_string(),
             patch_uuid: "11111111-1111-4111-8111-111111111111".to_string(),
             artifact_url: artifact_url.to_string(),
+            npm_registry_url: None,
             registry_override: None,
             integrity: Default::default(),
         }
@@ -3640,6 +4427,7 @@ mod tests {
             &[("pkg:npm/a@1.0.0".to_string(), "ua".to_string())],
             &skipped,
             false,
+            &Default::default(),
         );
         env.set_extra("redirect", redirect_block(vec!["package-lock.json".into()]));
         env.warnings.push(prune_ignored_warning());
@@ -3668,6 +4456,11 @@ mod tests {
                 ("applied", "pkg:npm/minimist@1.2.2", None),
             ]
         );
+        assert_eq!(
+            v["events"][2]["details"].get("pinChanged"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(v["events"][0]["details"].get("pinChanged").is_none());
         assert_eq!(v["summary"]["applied"], 1);
         assert_eq!(v["summary"]["skipped"], 2);
         assert_eq!(
@@ -3684,6 +4477,7 @@ mod tests {
             &[],
             &[],
             true,
+            &Default::default(),
         );
         assert_eq!(env.summary.verified, 1);
         assert_eq!(env.summary.applied, 0);
@@ -4930,6 +5724,8 @@ mod tests {
                 "Pipfile",
                 "pyproject.toml",
                 "hatch.toml",
+                "pixi.toml",
+                "pixi.lock",
                 "Cargo.toml",
                 "Cargo.lock",
                 ".cargo/config.toml",
@@ -5346,10 +6142,15 @@ mod tests {
 
     #[test]
     fn pnpm_rerun_reminder_keeps_the_rebuild_caution() {
-        let r = pnpm_trust_rerun_reminder();
-        assert!(r.contains("trustLockfile: true"), "{r}");
-        assert!(r.contains("pnpm clean --lockfile"), "{r}");
-        assert!(r.chars().count() < 240, "a reminder, not the wall: {r}");
+        for (named_registries, setting) in
+            [(false, "trustLockfile: true"), (true, "named registry")]
+        {
+            let r = pnpm_trust_rerun_reminder(named_registries);
+            assert!(r.contains(setting), "{r}");
+            assert!(r.contains("pnpm clean --lockfile"), "{r}");
+            assert!(r.chars().count() < 240, "a reminder, not the wall: {r}");
+        }
+        assert!(!pnpm_trust_rerun_reminder(true).contains("trustLockfile"));
     }
 
     #[test]
@@ -5471,6 +6272,42 @@ mod tests {
                  `socket-patch scan` again."
             )
         );
+        // A gem record's purl carries `?platform=ruby`. The note names the
+        // pin as `rollback` selects it, without the qualifier: with it the
+        // command matches no hosted pin, and its `?` is a glob character
+        // that zsh refuses and bash under `nullglob` drops, leaving a bare
+        // `rollback` (#2182).
+        let qualified = [
+            pin("pkg:gem/rack@3.1.8?platform=ruby"),
+            pin("pkg:gem/nokogiri@1.16.0?platform=x86_64-linux"),
+        ];
+        for command in ["scan", "get"] {
+            let note =
+                super::format_gem_hold_note(&edits[..1], &qualified, command, false).unwrap();
+            assert!(
+                note.contains("run `socket-patch rollback pkg:gem/rack@3.1.8`, then"),
+                "{note}"
+            );
+            assert!(!note.contains('?'), "{note}");
+        }
+        // Two records of the one release (a ruby and a platform build) are
+        // one pin, so the note still names it.
+        let builds = [
+            pin("pkg:gem/rack@3.1.8?platform=ruby"),
+            pin("pkg:gem/rack@3.1.8?platform=x86_64-linux"),
+        ];
+        let note = super::format_gem_hold_note(&edits[..1], &builds, "scan", false).unwrap();
+        assert!(
+            note.contains("run `socket-patch rollback pkg:gem/rack@3.1.8`, then"),
+            "{note}"
+        );
+        // Two versions of it are two pins: the user fills in which.
+        let versions = [pin("pkg:gem/rack@3.1.8"), pin("pkg:gem/rack@2.2.8")];
+        let note = super::format_gem_hold_note(&edits[..1], &versions, "scan", false).unwrap();
+        assert!(
+            note.contains("run `socket-patch rollback pkg:gem/<gem>@<version>`, then"),
+            "{note}"
+        );
         // No bare `socket-patch rollback` anywhere: it unwinds every patch.
         for edits in [&edits[..], &edits[..1]] {
             for confirmed in [&confirmed[..], &[]] {
@@ -5537,9 +6374,8 @@ mod tests {
             vec![
                 "Next steps:".to_string(),
                 "  1. Commit package-lock.json to keep the hosted patches.".to_string(),
-                "  2. Reinstall from the updated lockfile (e.g. `npm ci`) so the installed \
-                 packages pick up the patched artifacts, then run `socket-patch vex` to verify \
-                 the installed patches."
+                "  2. Reinstall from the updated lockfile (e.g. `npm ci`), then run \
+                 `socket-patch vex` to verify the installed patches."
                     .to_string(),
             ]
         );

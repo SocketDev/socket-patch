@@ -73,6 +73,13 @@ pub mod interrupt;
 pub use socket_patch_core::hosted::memory as hosted_memory;
 pub mod json_envelope;
 pub mod path_scope;
+pub(crate) mod telemetry_outcomes;
+/// The core unit tests' env guard, compiled into this crate's unit tests
+/// too: a test that judges by a variable holds it through the guard.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../socket-patch-core/src/test_env.rs"]
+pub(crate) mod test_env;
 pub mod ui;
 pub mod update_notifier;
 
@@ -143,6 +150,17 @@ pub enum Commands {
     /// Apply patches for a package, advisory, or patch UUID
     Get(commands::get::GetArgs),
 
+    /// Show what is inside a patch: its fixes, measurements and diff
+    ///
+    /// Reads the patch from the patch service and changes nothing. Prints
+    /// the advisories the patch fixes, what Socket measured about it
+    /// (exploits blocked, tests passing, size, run-time cost), the files it
+    /// changes and the diff of each. On a terminal the patch opens
+    /// full-screen, as the page a row of `list` opens: the arrow keys
+    /// scroll, n and p step between files, q leaves. Piped, or with
+    /// --no-pager, everything prints at once.
+    Show(commands::show::ShowArgs),
+
     /// Show this project's patches in every mode
     List(commands::list::ListArgs),
 
@@ -151,6 +169,15 @@ pub enum Commands {
 
     /// Restore selected patches, or all patches when no target is given
     Rollback(commands::rollback::RollbackArgs),
+
+    /// Tell Socket that a patch broke your build, tests or application
+    ///
+    /// Sends, for each patch named: its id, its ecosystem and how it was
+    /// applied (hosted, vendored or agent), with the reason, your message,
+    /// and this CLI's version and platform. No package names, paths or
+    /// file contents. Nothing in the project changes: use `rollback` to
+    /// take a patch off.
+    Report(commands::report::ReportArgs),
 
     /// Generate OpenVEX for vulnerabilities addressed by verified patches
     Vex(commands::vex::VexArgs),
@@ -170,8 +197,10 @@ pub enum Commands {
     ///
     /// Downloads missing agent patch data and redownloads missing or corrupt
     /// vendored artifacts using the existing vendor ledger, then deletes
-    /// unreferenced artifacts. A lost `.socket/vendor/state.json` cannot be
-    /// reconstructed; restore it from version control.
+    /// unreferenced artifacts and the pnpm registry entries of hosted
+    /// patches that no lockfile uses any more. A lost
+    /// `.socket/vendor/state.json` cannot be reconstructed; restore it from
+    /// version control.
     Repair(commands::repair::RepairArgs),
 
     // Internal parse target of the root `--update` flag (see the rewrite
@@ -222,7 +251,9 @@ impl Commands {
             Commands::Vex(a) => &a.common,
             Commands::Vendor(a) => &a.common,
             Commands::Rollback(a) => &a.common,
+            Commands::Report(a) => &a.common,
             Commands::Get(a) => &a.common,
+            Commands::Show(a) => &a.common,
             Commands::List(a) => &a.common,
             Commands::Remove(a) => &a.common,
             Commands::Repair(a) => &a.common,
@@ -301,6 +332,7 @@ fn short_help_hidden_own(sub: &str) -> &'static [&'static str] {
             "all_releases",
             "vex_product",
             "vex_no_verify",
+            "vex_no_bazel",
             "vex_doc_id",
             "vex_compact",
             "no_socket_yml",
@@ -308,9 +340,21 @@ fn short_help_hidden_own(sub: &str) -> &'static [&'static str] {
             "max_new_patches",
         ],
         "get" => &["id", "cve", "ghsa", "package", "save_only", "all_releases"],
-        "vex" => &["doc_id", "compact"],
-        "apply" => &["vex_product", "vex_no_verify", "vex_doc_id", "vex_compact"],
-        "vendor" => &["vex_product", "vex_no_verify", "vex_doc_id", "vex_compact"],
+        "vex" => &["no_bazel", "doc_id", "compact"],
+        "apply" => &[
+            "vex_product",
+            "vex_no_verify",
+            "vex_no_bazel",
+            "vex_doc_id",
+            "vex_compact",
+        ],
+        "vendor" => &[
+            "vex_product",
+            "vex_no_verify",
+            "vex_no_bazel",
+            "vex_doc_id",
+            "vex_compact",
+        ],
         _ => &[],
     }
 }
