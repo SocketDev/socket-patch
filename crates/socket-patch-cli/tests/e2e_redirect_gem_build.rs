@@ -3563,8 +3563,10 @@ async fn gem_hosted_group_block_pin_survives_a_refused_vendored_takeover() {
             vendor_takeover_keeps_the_hosted_group_pin(&fx, command, selector, dry_run);
             // The refusal is known before the download phase: a wet scan
             // never fetches the patch view (nor its files) of a gem it
-            // cannot vendor. `get <uuid>` fetches the view once to resolve
-            // its identifier, and that is all it fetches.
+            // cannot vendor and that is not installed here (an installed
+            // copy is judged by the view: it may hold the pinned patch
+            // already). `get <uuid>` fetches the view once to resolve its
+            // identifier, and that is all it fetches.
             let fetched = view_requests(&fx, UUID).await - views;
             let allowed = usize::from(command == "get");
             assert!(

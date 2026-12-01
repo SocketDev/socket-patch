@@ -1,7 +1,9 @@
 //! Cleanup of hosted mode's pnpm registry route: the entries of it that no
 //! lockfile uses any more (the registry of a patch, the `overrides` entry
 //! of pnpm-workspace.yaml that routes its release, that override's record
-//! in a lock). A helper module, not a command.
+//! in a lock), and the build approval hosted mode repeated for a routed
+//! release once the route no longer needs it. A helper module, not a
+//! command.
 //!
 //! A hosted scan takes them out as part of its rewrite and reports them
 //! through [`record`]. `repair`'s cleanup phase and the `--prune` pass of a
@@ -160,7 +162,7 @@ fn event(entry: &RegistryEntry, dry_run: bool) -> PatchEvent {
     PatchEvent::artifact(action)
         .with_reason(
             REGISTRY_ENTRY_UNUSED,
-            format!("{}: no lockfile uses it any more", entry.describe()),
+            format!("{}: {}", entry.describe(), entry.why_removed()),
         )
         .with_details(details)
 }
@@ -173,28 +175,43 @@ pub(crate) fn record(env: &mut Envelope, entries: &[RegistryEntry], dry_run: boo
 }
 
 /// The human lines for the removed entries: a headline, then one line per
-/// entry. Empty when nothing was removed.
+/// entry; the build approvals the route repeated come under a headline of
+/// their own, since one can go while its release stays routed. Empty when
+/// nothing was removed.
 pub(crate) fn lines(entries: &[RegistryEntry], dry_run: bool) -> Vec<String> {
-    if entries.is_empty() {
-        return Vec::new();
-    }
-    let count = crate::ui::plural(
-        entries.len(),
-        "pnpm registry entry",
-        "pnpm registry entries",
-    );
-    let headline = if dry_run {
-        format!("Would remove {count} that no lockfile uses any more:")
-    } else {
-        format!("Removed {count} that no lockfile uses any more:")
-    };
-    std::iter::once(headline)
-        .chain(
-            entries
+    use socket_patch_core::hosted::guidance::RegistryEntryKind;
+
+    let (approvals, routed): (Vec<&RegistryEntry>, Vec<&RegistryEntry>) = entries
+        .iter()
+        .partition(|entry| entry.kind == RegistryEntryKind::AllowBuild);
+    let removed = if dry_run { "Would remove" } else { "Removed" };
+    let mut out = Vec::new();
+    for (group, one, many, why) in [
+        (
+            routed,
+            "pnpm registry entry",
+            "pnpm registry entries",
+            "that no lockfile uses any more",
+        ),
+        (
+            approvals,
+            "repeated pnpm build approval",
+            "repeated pnpm build approvals",
+            "that the registry route no longer needs",
+        ),
+    ] {
+        if group.is_empty() {
+            continue;
+        }
+        let count = crate::ui::plural(group.len(), one, many);
+        out.push(format!("{removed} {count} {why}:"));
+        out.extend(
+            group
                 .iter()
                 .map(|entry| format!("  - {}", entry.describe())),
-        )
-        .collect()
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -297,6 +314,55 @@ mod tests {
         for detail in [one, several] {
             assert!(!detail.contains('\n') && !detail.ends_with('.'), "{detail}");
         }
+    }
+
+    /// A build approval hosted mode repeated can go while its release
+    /// stays routed (the user's own approval is gone), so it is not said
+    /// to be something no lockfile uses: it has a headline and a reason of
+    /// its own.
+    #[test]
+    fn a_repeated_build_approval_is_reported_apart() {
+        let entries = [
+            entry(
+                RegistryEntryKind::Override,
+                "left-pad@1.3.0",
+                "socket-11111111:1.3.0",
+            ),
+            entry(
+                RegistryEntryKind::AllowBuild,
+                "left-pad@socket-11111111:1.3.0",
+                "true",
+            ),
+        ];
+        assert_eq!(
+            lines(&entries, false).join("\n"),
+            "Removed 1 pnpm registry entry that no lockfile uses any more:\n  \
+             - overrides entry `left-pad@1.3.0` of pnpm-workspace.yaml\n\
+             Removed 1 repeated pnpm build approval that the registry route no longer needs:\n  \
+             - allowBuilds entry `left-pad@socket-11111111:1.3.0` of pnpm-workspace.yaml"
+        );
+        assert_eq!(
+            lines(&entries[1..], true)[0],
+            "Would remove 1 repeated pnpm build approval that the registry route no longer needs:"
+        );
+        let mut env = Envelope::new(crate::json_envelope::Command::Repair);
+        record(&mut env, &entries[1..], false);
+        assert_eq!(
+            env.to_value()["events"][0],
+            serde_json::json!({
+                "action": "removed",
+                "errorCode": "registry_entry_unused",
+                "reason": "allowBuilds entry `left-pad@socket-11111111:1.3.0` of \
+                           pnpm-workspace.yaml: the registry route no longer needs it",
+                "details": {
+                    "mode": "hosted",
+                    "file": "pnpm-workspace.yaml",
+                    "entry": "allowBuild",
+                    "key": "left-pad@socket-11111111:1.3.0",
+                    "value": "true",
+                },
+            })
+        );
     }
 
     #[test]
