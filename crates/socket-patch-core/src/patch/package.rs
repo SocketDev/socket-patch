@@ -238,6 +238,13 @@ pub(crate) fn read_archive_bytes_to_map_any_root(
 /// | is in what a directory's header declares as its content | the second | the second |
 /// | is written through a link: a link by another name, then a file by that name | the first | the second |
 /// | is the only one under `package/`, the patched bytes being in an entry with no top-level directory | the second | nothing (it hangs) |
+/// | is in what a header declares as content, by a size or behind a checksum with U+0085 before its digits | the second | the second (checksum: it fails) |
+/// | is in the content of a file whose header has a link name, or a newline and text after the NUL where one would be | the second | the first |
+///
+/// pnpm 11.27.0 installs the second entry of the last row too (the size),
+/// installs no patched file whose own header has an empty name behind a
+/// PAX header that names it, and with Yarn 1 puts a file elsewhere whose
+/// header has a path prefix under the GNU magic.
 ///
 /// Listing such shapes does not end, so the check states what a tarball
 /// must be instead, and anything else is not canonical. The shape is what
@@ -251,9 +258,13 @@ pub(crate) fn read_archive_bytes_to_map_any_root(
 ///    header that names the entry directly after it, a PAX header (`x`) or
 ///    a GNU long name (`L`), in the one shape every reader reads alike
 ///    ([`Shape::header`]); or a global PAX header (`g`) that holds a
-///    comment and nothing else.
-/// 4. A size is written in octal, a directory or link has none, and a
-///    file is not named as a directory (with a trailing slash).
+///    comment and nothing else. Each has a name of its own, the first
+///    part of a split path only under the ustar magic, and a link name
+///    only where it is a link; each of the three ends at its first NUL,
+///    with nothing but NULs after it.
+/// 4. The size and the checksum of a header are octal digits, then
+///    spaces or NULs; a directory or link has no size, and a file is not
+///    named as a directory (with a trailing slash).
 /// 5. Each of `files` is named by one entry, a file; nothing but
 ///    directories is above it and nothing is beneath it. Names are
 ///    compared as the installers land them: `.`, `..` and empty segments
@@ -367,8 +378,8 @@ fn pax_records(mut body: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
 }
 
 /// What a PAX header gives the entry after it: its `path` and its `size`,
-/// when it has one of each at most and nothing a reader treats the entry
-/// differently for.
+/// when it has one of each at most, and beside them only records of the
+/// kinds writers write, which no reader unpacks the entry differently for.
 fn pax_naming(records: &[(&[u8], &[u8])]) -> Option<Named> {
     let mut named = Named::default();
     for (key, value) in records {
@@ -379,8 +390,34 @@ fn pax_naming(records: &[(&[u8], &[u8])]) -> Option<Named> {
                 let digits = value.iter().all(u8::is_ascii_digit);
                 digits && bytes.is_some() && named.size.replace(bytes?).is_none()
             }
-            // The name of a sparse file, for a reader that unpacks one.
-            key => !key.starts_with(b"GNU.sparse."),
+            b"linkpath" => {
+                named.link = true;
+                true
+            }
+            // What writers record beside them: whose the file is, when
+            // it changed, its extended attributes. A record of another
+            // kind may be one that a reader unpacks the entry differently
+            // for, as a sparse file's are.
+            key => {
+                const KEPT: [&[u8]; 13] = [
+                    b"uid",
+                    b"gid",
+                    b"uname",
+                    b"gname",
+                    b"mtime",
+                    b"atime",
+                    b"ctime",
+                    b"comment",
+                    b"SCHILY.dev",
+                    b"SCHILY.ino",
+                    b"SCHILY.nlink",
+                    b"SCHILY.fflags",
+                    b"LIBARCHIVE.creationtime",
+                ];
+                const KEPT_UNDER: [&[u8]; 3] =
+                    [b"SCHILY.xattr.", b"LIBARCHIVE.xattr.", b"SCHILY.acl."];
+                KEPT.contains(&key) || KEPT_UNDER.iter().any(|kind| key.starts_with(kind))
+            }
         };
         if !usual {
             return None;
@@ -424,6 +461,8 @@ fn shown(name: &[u8]) -> String {
 struct Named {
     name: Option<Vec<u8>>,
     size: Option<u64>,
+    /// It gives the entry a link name.
+    link: bool,
 }
 
 /// What a walk of a tarball's headers has seen, for [`non_canonical`].
@@ -503,11 +542,66 @@ impl Shape {
     ) -> std::io::Result<Option<String>> {
         let header = entry.header();
         let flag = header.entry_type().as_byte();
-        // The readers agree on a size in octal. Where one is in the
-        // base-256 form they differ on the bytes they take it from.
-        if header.as_bytes()[124] & 0x80 != 0 {
+        let block = header.as_bytes();
+        // The size tells a reader where the next header is, and the
+        // checksum whether this block is a header at all. Every writer
+        // writes each as octal digits, then spaces or NULs, and every
+        // reader reads that alike. In another form they differ: on the
+        // bytes of a base-256 number, and on what is white space before
+        // the digits (this crate's reader trims U+0085, which JavaScript's
+        // `parseInt` takes for the end of the number).
+        for (field, called) in [(&block[124..136], "size"), (&block[148..156], "checksum")] {
+            let digits = field
+                .iter()
+                .take_while(|b| (b'0'..=b'7').contains(*b))
+                .count();
+            if digits == 0 || !field[digits..].iter().all(|b| matches!(b, b' ' | 0)) {
+                return Ok(Some(format!(
+                    "the {called} of {} is not written in octal",
+                    shown(&entry.path_bytes())
+                )));
+            }
+        }
+        // pnpm ends its read at a block that starts with a NUL: the block
+        // of zeros that ends an archive, and a header with no name too.
+        if block[0] == 0 {
+            return Ok(Some("a header has no name of its own".to_string()));
+        }
+        // The first part of a path that is split in two is a ustar field.
+        // npm and this crate's reader take it under the ustar magic alone,
+        // Yarn 1 and pnpm wherever its first byte is set.
+        let ustar = header.as_ustar().is_some();
+        if !ustar && block[345] != 0 {
             return Ok(Some(format!(
-                "the size of {} is not written in octal",
+                "{} has the first part of a long name and not the ustar magic",
+                shown(&entry.path_bytes())
+            )));
+        }
+        // A name ends at its first NUL, and every writer fills its field
+        // with NULs from there. npm takes what follows a newline after
+        // that NUL for more of the name. The first part of a split path
+        // is 155 bytes, or 130 and two times after them where the 131st
+        // byte is a NUL.
+        let padded = |field: &[u8]| {
+            let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+            field[end..].iter().all(|b| *b == 0)
+        };
+        let first_part = match (ustar, block[475]) {
+            (false, _) => &block[345..346],
+            (true, 0) => &block[345..476],
+            (true, _) => &block[345..500],
+        };
+        if !padded(&block[..100]) || !padded(&block[157..257]) || !padded(first_part) {
+            return Ok(Some(format!(
+                "{} has bytes after the end of a name",
+                shown(&entry.path_bytes())
+            )));
+        }
+        // A link name on what is no link: npm takes the header for no
+        // entry at all, and reads what follows it as headers.
+        if !matches!(flag, b'1' | b'2') && block[157] != 0 {
+            return Ok(Some(format!(
+                "{} has a link name and is no link",
                 shown(&entry.path_bytes())
             )));
         }
@@ -541,7 +635,7 @@ impl Shape {
             }
             b'L' => long_name(&body).map(|name| Named {
                 name: Some(name),
-                size: None,
+                ..Named::default()
             }),
             _ => pax_records(&body).as_deref().and_then(pax_naming),
         };
@@ -591,6 +685,11 @@ impl Shape {
         if named.size.is_some_and(|pax| pax != size) {
             return Ok(Some(format!(
                 "the PAX header before {shown} gives it another size than its own header"
+            )));
+        }
+        if named.link && kind != Kind::Link {
+            return Ok(Some(format!(
+                "the PAX header before {shown} gives it a link name, and it is no link"
             )));
         }
         // npm and Yarn 1 read no content after a directory, whatever size
@@ -2105,6 +2204,264 @@ mod tests {
         assert_eq!(
             check(long),
             Some("the size of `././@LongLink` is not written in octal".to_string())
+        );
+    }
+
+    /// The fields of a header that tell a reader where the next header is
+    /// and what the entry is called are read alike only as writers write
+    /// them. In each tarball here the decoder reads the patched `index.js`,
+    /// and npm 11.19.1, Yarn 1.22.19 or pnpm 11.27.0 (the ones named)
+    /// installs another file or none.
+    #[test]
+    fn a_header_in_a_form_no_writer_writes_is_not_canonical() {
+        let files = vec!["package/index.js".to_string()];
+        let patched = raw_tar(&[("package/index.js", FILE, b"patched")]);
+        let hidden = raw_tar(&[("package/index.js", FILE, b"original")]);
+        let marker = [0u8; 1024];
+        // A header for `name` with `size` and the checksum `sum` writes.
+        let header = |name: &[u8], size: &str, sum: &dyn Fn(u32) -> String| -> Vec<u8> {
+            let mut block = ustar_block(name, FILE, 0);
+            block[124..136].fill(0);
+            block[124..124 + size.len()].copy_from_slice(size.as_bytes());
+            block[148..156].fill(b' ');
+            let total: u32 = block.iter().map(|&b| b as u32).sum();
+            let text = sum(total);
+            block[148..156].fill(0);
+            block[148..148 + text.len()].copy_from_slice(text.as_bytes());
+            block.to_vec()
+        };
+        let usual = |sum: u32| format!("{sum:06o}\0 ");
+
+        // The forms the tarballs of the registry and of the tar writers
+        // hold: octal digits, then spaces or NULs.
+        let sums: [&dyn Fn(u32) -> String; 3] = [&usual, &|sum| format!("{sum:06o} \0"), &|sum| {
+            format!("{sum:07o}\0")
+        }];
+        for (size, sum) in ["00000000007\0", "0000000007 \0", "00000000007 "]
+            .into_iter()
+            .zip(sums)
+        {
+            let tgz = gzip(
+                &[
+                    &header(b"package/index.js", size, sum)[..],
+                    b"patched",
+                    &[0u8; 505],
+                    &marker,
+                ]
+                .concat(),
+            );
+            assert_eq!(non_canonical(&tgz, &files).unwrap(), None, "{size:?}");
+            assert_eq!(
+                read_archive_bytes_to_map(&tgz).unwrap()["index.js"],
+                b"patched"
+            );
+        }
+
+        // U+0085 before the digits. This crate's tar reader trims white
+        // space off a number as Unicode defines it, which takes U+0085 in;
+        // the installers parse the field with `parseInt`, to which U+0085
+        // is no white space and the field no number. A size they cannot
+        // read is none to npm, Yarn 1 and pnpm, which read the content as
+        // headers; a header whose checksum it cannot read npm passes over,
+        // and reads on. Either way the original `index.js` installs, from
+        // what the decoder reads as the content of `harmless.js`. (The
+        // size starts with a space: a first byte with its high bit set
+        // makes the field a base-256 number.)
+        let nel = '\u{85}';
+        let behind_a_size = header(b"package/harmless.js", &format!(" {nel}00002000"), &usual);
+        let behind_a_checksum = header(b"package/harmless.js", "00000002000", &|sum| {
+            format!("{nel}{sum:05o}")
+        });
+        assert_eq!(hidden.len(), 0o2000);
+        for (header, why) in [
+            (
+                behind_a_size,
+                "the size of `package/harmless.js` is not written in octal",
+            ),
+            (
+                behind_a_checksum,
+                "the checksum of `package/harmless.js` is not written in octal",
+            ),
+        ] {
+            let tgz = gzip(&[&patched[..], &header, &hidden, &marker].concat());
+            let decoded = read_archive_bytes_to_map(&tgz).unwrap();
+            assert_eq!(decoded["index.js"], b"patched");
+            assert_eq!(decoded["harmless.js"], hidden);
+            assert_eq!(non_canonical(&tgz, &files).unwrap(), Some(why.to_string()));
+        }
+        // Digits, a space and more: `parseInt` stops at the space. The tar
+        // reader takes no such number, so the tarball cannot be read.
+        let tgz = gzip(
+            &[
+                &patched[..],
+                &header(b"package/harmless.js", "0002000 777", &usual),
+                &hidden,
+                &marker,
+            ]
+            .concat(),
+        );
+        assert!(non_canonical(&tgz, &files).is_err());
+
+        // A header with no name of its own, behind a PAX header that names
+        // it. pnpm ends its read at a block that starts with a NUL, and
+        // installs no `index.js`.
+        let unnamed = [
+            raw_tar(&[(
+                "PaxHeader/x",
+                b'x',
+                &pax(&[("path", "package/index.js")])[..],
+            )]),
+            header(b"", "00000000007\0", &usual),
+            b"patched".to_vec(),
+            vec![0u8; 505],
+        ]
+        .concat();
+        let tgz = gzip(&[&unnamed[..], &marker].concat());
+        assert_eq!(
+            read_archive_bytes_to_map(&tgz).unwrap()["index.js"],
+            b"patched"
+        );
+        assert_eq!(
+            non_canonical(&tgz, &files).unwrap(),
+            Some("a header has no name of its own".to_string())
+        );
+
+        // A byte where ustar keeps the first part of a long name, under
+        // the GNU magic or none. npm and this crate's reader take that
+        // part under the ustar magic alone; Yarn 1 and pnpm take it under
+        // any, and install `package/index.js` in place of `index.js`.
+        for magic in [with_gnu_magic, without_magic] {
+            let mut entry = patched.clone();
+            entry[345] = b'x';
+            let tgz = gzip(&[&magic(entry)[..], &marker].concat());
+            assert_eq!(
+                read_archive_bytes_to_map(&tgz).unwrap()["index.js"],
+                b"patched"
+            );
+            assert_eq!(
+                non_canonical(&tgz, &files).unwrap(),
+                Some(
+                    "`package/index.js` has the first part of a long name and not the ustar \
+                     magic"
+                        .to_string()
+                )
+            );
+        }
+        // A link name on a file. npm takes such a header for no entry and
+        // reads the file's content as headers: the original `index.js`
+        // installs from it.
+        let mut linked = ustar_block(b"package/harmless.js", FILE, hidden.len() as u64);
+        linked[157] = b'x';
+        linked[148..156].fill(b' ');
+        let total: u32 = linked.iter().map(|&b| b as u32).sum();
+        linked[148..156].copy_from_slice(usual(total).as_bytes());
+        let tgz = gzip(&[&patched[..], &linked, &hidden, &marker].concat());
+        let decoded = read_archive_bytes_to_map(&tgz).unwrap();
+        assert_eq!(decoded["index.js"], b"patched");
+        assert_eq!(decoded["harmless.js"], hidden);
+        assert_eq!(
+            non_canonical(&tgz, &files).unwrap(),
+            Some("`package/harmless.js` has a link name and is no link".to_string())
+        );
+        // The same with the link name behind a NUL: npm reads a name on
+        // after a newline that follows its first NUL.
+        let mut behind_a_nul = ustar_block(b"package/harmless.js", FILE, hidden.len() as u64);
+        behind_a_nul[157..160].copy_from_slice(b"\0\nx");
+        behind_a_nul[148..156].fill(b' ');
+        let total: u32 = behind_a_nul.iter().map(|&b| b as u32).sum();
+        behind_a_nul[148..156].copy_from_slice(usual(total).as_bytes());
+        let tgz = gzip(&[&patched[..], &behind_a_nul, &hidden, &marker].concat());
+        let decoded = read_archive_bytes_to_map(&tgz).unwrap();
+        assert_eq!(decoded["index.js"], b"patched");
+        assert_eq!(decoded["harmless.js"], hidden);
+        assert_eq!(
+            non_canonical(&tgz, &files).unwrap(),
+            Some("`package/harmless.js` has bytes after the end of a name".to_string())
+        );
+        // Two times after a first part of 130 bytes at most, as node-tar
+        // writes them outside `npm pack`, are no part of a name.
+        let mut timed = ustar_block(b"package/index.js", FILE, 7);
+        timed[476..487].copy_from_slice(b"14712345670");
+        timed[488..499].copy_from_slice(b"14712345670");
+        timed[148..156].fill(b' ');
+        let total: u32 = timed.iter().map(|&b| b as u32).sum();
+        timed[148..156].copy_from_slice(usual(total).as_bytes());
+        let tgz = gzip(&[&timed[..], b"patched", &[0u8; 505], &marker].concat());
+        assert_eq!(non_canonical(&tgz, &files).unwrap(), None);
+        // By a PAX header it is no more a file's; a link has one either way.
+        let linkpath = raw_tar(&[("PaxHeader/x", b'x', &pax(&[("linkpath", "index.js")])[..])]);
+        let tgz = gzip(
+            &[
+                &patched[..],
+                &linkpath,
+                &raw_tar(&[("package/fine.js", FILE, b"x")]),
+                &marker,
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            non_canonical(&tgz, &files).unwrap(),
+            Some(
+                "the PAX header before `package/fine.js` gives it a link name, and it is no \
+                 link"
+                    .to_string()
+            )
+        );
+        for named in [vec![], linkpath] {
+            let tgz = gzip(
+                &[
+                    &patched[..],
+                    &named,
+                    &link("package/alias.js", SYMLINK, "index.js"),
+                    &marker,
+                ]
+                .concat(),
+            );
+            assert_eq!(non_canonical(&tgz, &files).unwrap(), None);
+        }
+
+        // A PAX header holds what writers record of a file beside its
+        // name and size: its owner, its times, its extended attributes.
+        // A record of another kind may be one that a reader unpacks the
+        // entry differently for, as libarchive does a sparse file's.
+        for (key, kept) in [
+            ("mtime", true),
+            ("uname", true),
+            ("SCHILY.nlink", true),
+            ("SCHILY.xattr.com.apple.provenance", true),
+            ("LIBARCHIVE.xattr.com.apple.provenance", true),
+            ("SUN.holesdata", false),
+            ("SCHILY.realsize", false),
+            ("hdrcharset", false),
+            ("GNU.sparse.major", false),
+        ] {
+            let tgz = gzip(
+                &[
+                    &raw_tar(&[("PaxHeader/x", b'x', &pax(&[(key, "1")])[..])]),
+                    &patched[..],
+                    &marker,
+                ]
+                .concat(),
+            );
+            assert_eq!(
+                non_canonical(&tgz, &files).unwrap(),
+                (!kept).then(|| "a PAX header is not in its usual shape".to_string()),
+                "{key}"
+            );
+        }
+
+        // Under the ustar magic it is how a path of up to 255 bytes is
+        // written, which every reader joins alike.
+        let mut split = ustar_block(b"index.js", FILE, 7);
+        split[345..352].copy_from_slice(b"package");
+        split[148..156].fill(b' ');
+        let total: u32 = split.iter().map(|&b| b as u32).sum();
+        split[148..156].copy_from_slice(usual(total).as_bytes());
+        let tgz = gzip(&[&split[..], b"patched", &[0u8; 505], &marker].concat());
+        assert_eq!(non_canonical(&tgz, &files).unwrap(), None);
+        assert_eq!(
+            read_archive_bytes_to_map(&tgz).unwrap()["index.js"],
+            b"patched"
         );
     }
 

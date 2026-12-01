@@ -1997,3 +1997,60 @@ async fn a_rerun_does_not_restore_a_tarball_that_is_not_canonical() {
     assert_eq!(std::fs::read(fx.state_path()).unwrap(), state);
     assert_eq!(std::fs::read(fx.tgz_path()).unwrap(), tampered);
 }
+
+/// A second entry can sit in what a header declares as content, where this
+/// crate's tar reader takes the size and the installers do not. A size
+/// with a space and U+0085 before its digits is white space and a number
+/// to the one, and no number to JavaScript's `parseInt`: npm 11, Yarn 1 and
+/// pnpm 11 read the content as headers and install the original `index.js`
+/// from it, and the check read it as `harmless.js` and verified. It is
+/// `vendor_artifact_non_canonical`, by the rule it breaks.
+#[test]
+fn check_sees_a_second_entry_behind_a_size_the_installers_do_not_read() {
+    use std::io::{Read as _, Write as _};
+    let fx = npm_fixture();
+    let (code, env) = vendor_cli(fx.root(), &[]);
+    assert_eq!(code, 0, "{env:#}");
+
+    // The members as a tar stream without its end-of-archive marker.
+    let tar_of = |members: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut tar = Vec::new();
+        flate2::read::GzDecoder::new(&npm_tarball(members)[..])
+            .read_to_end(&mut tar)
+            .unwrap();
+        tar.truncate(tar.len() - 1024);
+        tar
+    };
+    let package = tar_of(&[
+        (
+            "package/package.json",
+            br#"{"name":"left-pad","version":"1.3.0"}"#,
+        ),
+        ("package/index.js", PATCHED_INDEX),
+    ]);
+    let hidden = tar_of(&[("package/index.js", ORIG_INDEX)]);
+    let mut header = tar::Header::new_ustar();
+    header.set_path("package/harmless.js").unwrap();
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    let size = format!(" \u{85}{:08o}", hidden.len());
+    let field = &mut header.as_old_mut().size;
+    field.fill(0);
+    field[..size.len()].copy_from_slice(size.as_bytes());
+    header.set_cksum();
+
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&[&package[..], header.as_bytes(), &hidden, &[0u8; 1024]].concat())
+        .unwrap();
+    replace_committed_tarball(&fx, &gz.finish().unwrap());
+    let (code, env) = vendor_cli(fx.root(), &["--check"]);
+    assert_eq!(code, 1, "{env:#}");
+    let failed = find_event(&env, "failed", Some("vendor_check_failed"));
+    assert!(
+        failed["reason"].as_str().is_some_and(|m| m.contains(
+            "is not in the shape every package manager extracts alike: the size of \
+             `package/harmless.js` is not written in octal (vendor_artifact_non_canonical)"
+        )),
+        "{env:#}"
+    );
+}
