@@ -3795,12 +3795,15 @@ async fn apply_patches_inner(
                     // A platform wheel's record that is not the copy's own
                     // wheel's is the copy's only when every file it
                     // replaces is, under any flag (see core's `pypi_wheel`).
-                    if socket_patch_core::patch::pypi_wheel::another_wheels_record(
-                        pkg_path,
-                        variant_purl,
-                        &patch.files,
-                    )
-                    .await
+                    // A conda build never takes such a record at all, and
+                    // has its own account of it below.
+                    if !conda.never_takes.contains(variant_purl)
+                        && socket_patch_core::patch::pypi_wheel::another_wheels_record(
+                            pkg_path,
+                            variant_purl,
+                            &patch.files,
+                        )
+                        .await
                     {
                         continue;
                     }
