@@ -862,7 +862,10 @@ const TREE_OUT_OF_SYNC: &str = "the installed tree does not match its vendored a
 /// entry of the vendored tarball and keeps the upstream entry in the
 /// store with nothing linking to it. `vex` judges the copy the install
 /// links: no `vendored_tree_out_of_sync` warning while that copy is
-/// patched, and the warning again once it holds the upstream bytes.
+/// patched, and the warning again once it holds the upstream bytes. An
+/// independent reading of every link below the checkout
+/// (`common/pnpm_links.rs`) agrees that nothing leads into the upstream
+/// entry, and a link to it from `vendor/` brings the warning back.
 ///
 /// Runs in `tmp/warm`, a second checkout installed from `before` (the
 /// pre-vendor `package.json` and `pnpm-lock.yaml`) and the fixture's
@@ -877,8 +880,8 @@ fn assert_in_place_install_verifies(
     before: (&[u8], &[u8]),
     bytes: (&[u8], &[u8]),
 ) {
-    // pnpm links directories with junctions on Windows, which vex's check
-    // of the store's links does not follow: it judges every entry there.
+    // pnpm links directories with junctions on Windows, which vex does not
+    // read as links: it judges every entry there.
     if cfg!(windows) {
         return;
     }
@@ -993,6 +996,40 @@ fn assert_in_place_install_verifies(
     assert!(
         !stderr.contains(TREE_OUT_OF_SYNC),
         "{pm}: the linked copy is patched, and nothing links the upstream entry:\n{stderr}"
+    );
+    // An independent reading of every link below the checkout agrees: the
+    // upstream entry holds the upstream bytes, and no path from outside
+    // the store's entries leads into it.
+    let reachable = || common::pnpm_links::reachable_store_entries(&warm, &entries);
+    let unpatched =
+        common::pnpm_links::store_entries_holding(&entries, DEP, "index.js", |bytes| bytes == orig);
+    assert!(
+        unpatched.contains(&upstream_entry) && unpatched.is_disjoint(&reachable()),
+        "{pm}: {unpatched:?} hold the upstream package, and a link leads into one: {:?}",
+        reachable()
+    );
+
+    // A link to the upstream entry is a way to load it, in whatever
+    // directory it sits: the warning is back until the link is gone.
+    let stray = warm.join("vendor/old");
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(stale.parent().unwrap(), &stray).unwrap();
+    assert!(
+        reachable().contains(&upstream_entry),
+        "{pm}: the independent reading must find the link: {:?}",
+        reachable()
+    );
+    let stderr = vex_warnings("with a link to the upstream entry");
+    assert!(
+        stderr.contains(TREE_OUT_OF_SYNC),
+        "{pm}: a link in vendor/ loads the upstream entry, so it must warn:\n{stderr}"
+    );
+    std::fs::remove_file(&stray).unwrap();
+    let stderr = vex_warnings("without the link to the upstream entry");
+    assert!(
+        !stderr.contains(TREE_OUT_OF_SYNC),
+        "{pm}: nothing links the upstream entry any more:\n{stderr}"
     );
 
     // The linked copy back on the upstream bytes (a new file: pnpm's are

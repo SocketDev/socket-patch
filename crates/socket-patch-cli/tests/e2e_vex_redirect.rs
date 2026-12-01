@@ -2723,15 +2723,17 @@ fn pnpm_hosted_ref_is_refused_while_a_node_modules_no_lockfile_names_loads_the_u
     );
 }
 
-/// #2353: a `node_modules` reached through a link belongs to a project
-/// elsewhere. In a git worktree that shares the main checkout's install
-/// (`worktree/node_modules -> ../main/node_modules`), the worktree's
-/// member `a` links `dep@1.0.0`, whose `left-pad` link points at the
-/// pristine `left-pad@1.3.0` entry; no member of the main checkout links
-/// either. The store's lockfile names the main checkout's members, so its
-/// entries are not judged from the worktree: every copy is hashed, and
-/// the pristine one refuses the hosted patch, where it was dropped and
-/// the patch attested from the lock's pin with nothing hashed.
+/// #2353: a `node_modules` that is a link to another checkout's belongs
+/// to a project elsewhere. A git worktree shares the main checkout's
+/// install (`worktree/node_modules -> ../main/node_modules`), which holds
+/// both `left-pad` entries after the in-place install. The worktree's
+/// member `a` still links `dep@1.0.0`, whose `left-pad` link points at the
+/// pristine `left-pad@1.3.0` entry; nothing in the main checkout links
+/// either. The store is in neither the scanned worktree nor a directory
+/// that holds it, so its entries are not judged from there: every copy is
+/// hashed, and the pristine one refuses the hosted patch. From the main
+/// checkout, which the worktree is no part of, nothing links the pristine
+/// entry, and the patch attests.
 #[cfg(unix)]
 #[test]
 fn pnpm_hosted_ref_is_hashed_in_a_store_reached_through_a_linked_node_modules() {
@@ -2741,34 +2743,26 @@ fn pnpm_hosted_ref_is_hashed_in_a_store_reached_through_a_linked_node_modules() 
     );
     let purl = "pkg:npm/left-pad@1.3.0";
     let tmp = tempfile::tempdir().unwrap();
-    // The main checkout holds the install, made before the scan.
-    let main = tmp.path().join("main");
-    put(
-        &main,
-        "packages/a/package.json",
-        br#"{ "name": "a", "version": "1.0.0", "dependencies": { "dep": "1.0.0" } }"#,
-    );
+    // The main checkout holds the install.
+    let main = &tmp.path().join("main");
+    write_pnpm_member_routing_left_pad(main);
     let nm = main.join("node_modules");
-    write_pnpm_install_record(
-        &nm,
-        b"lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      is-number:\n        \
-          specifier: 7.0.0\n        version: 7.0.0\n\n  packages/a:\n    dependencies:\n      dep:\n        \
-          specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  dep@1.0.0:\n    \
-          resolution: {integrity: sha512-x}\n\n  is-number@7.0.0:\n    \
-          resolution: {integrity: sha512-y}\n\n  left-pad@1.3.0:\n    \
-          resolution: {integrity: sha512-z}\n\nsnapshots:\n\n  dep@1.0.0:\n    dependencies:\n      \
-          left-pad: 1.3.0\n\n  is-number@7.0.0: {}\n\n  left-pad@1.3.0: {}\n",
-    );
-    put_pnpm_entry(&nm, "is-number@7.0.0", "is-number", "7.0.0", b"7\n");
-    pnpm_link(
-        ".pnpm/is-number@7.0.0/node_modules/is-number",
-        &nm.join("is-number"),
-    );
+    write_pnpm_install_record(&nm, &std::fs::read(main.join("pnpm-lock.yaml")).unwrap());
+    let routed = format!("left-pad@socket-{}+1.3.0", &UUID[..8]);
     put_pnpm_entry(&nm, "left-pad@1.3.0", "left-pad", "1.3.0", pristine);
+    put_pnpm_entry(&nm, &routed, "left-pad", "1.3.0", patched);
     put_pnpm_entry(&nm, "dep@1.0.0", "dep", "1.0.0", b"require('left-pad')\n");
     pnpm_link(
         "../../left-pad@1.3.0/node_modules/left-pad",
         &nm.join(".pnpm/dep@1.0.0/node_modules/left-pad"),
+    );
+    pnpm_link(
+        &format!("../{routed}/node_modules/left-pad"),
+        &nm.join(".pnpm/node_modules/left-pad"),
+    );
+    pnpm_link(
+        &format!("../../../node_modules/.pnpm/{routed}/node_modules/left-pad"),
+        &main.join("packages/a/node_modules/left-pad"),
     );
     // The worktree: the scan's files, the main checkout's install, and
     // its own member's link.
@@ -2783,14 +2777,84 @@ fn pnpm_hosted_ref_is_hashed_in_a_store_reached_through_a_linked_node_modules() 
         UUID.to_string(),
         one_file_view(UUID, purl, "package/index.js", pristine, patched),
     )]);
+    let args = ["--proxy-url", &server.uri()];
 
-    let (code, env) = vex_json(cwd, &["--proxy-url", &server.uri()]);
+    let (code, env) = vex_json(cwd, &args);
     assert_eq!(
         code,
         Some(1),
         "the worktree's member loads the pristine copy: {env}"
     );
     assert_eq!(skipped_reason(&env, purl), "not_applied", "{env}");
+
+    let (code, env) = vex_json(main, &args);
+    assert_attested(
+        main,
+        code,
+        &env,
+        UUID,
+        "nothing in the main checkout reaches the pristine entry",
+    );
+}
+
+/// #2353: with a `modulesDir` of more than one level, pnpm 10.12 and
+/// later put the virtual store in `<modulesDir>/.pnpm` and link each
+/// member's dependencies in `<member>/<modulesDir>` (real pnpm 12.25.1
+/// layout). The lockfile in the store names the members from the
+/// workspace root, and none of them is a directory below `sub/`, which
+/// holds the store's `node_modules`. The store's entries are not judged
+/// then: the pristine upstream entry is hashed and refuses the patch,
+/// although nothing links it. The same workspace without the setting is
+/// judged, and attests.
+#[cfg(unix)]
+#[test]
+fn pnpm_hosted_ref_is_hashed_in_a_store_under_a_nested_modules_dir() {
+    let (pristine, patched) = (
+        &b"module.exports = 'pristine'\n"[..],
+        &b"module.exports = 'patched'\n"[..],
+    );
+    let purl = "pkg:npm/left-pad@1.3.0";
+    let routed = format!("left-pad@socket-{}+1.3.0", &UUID[..8]);
+    for (modules_dir, attests) in [("node_modules", true), ("sub/node_modules", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = &tmp.path().join("app");
+        write_pnpm_member_routing_left_pad(cwd);
+        if modules_dir != "node_modules" {
+            let workspace = cwd.join("pnpm-workspace.yaml");
+            let text = std::fs::read_to_string(&workspace).unwrap();
+            std::fs::write(workspace, format!("{text}modulesDir: {modules_dir}\n")).unwrap();
+        }
+        let nm = cwd.join(modules_dir);
+        write_pnpm_install_record(&nm, &std::fs::read(cwd.join("pnpm-lock.yaml")).unwrap());
+        put_pnpm_entry(&nm, "left-pad@1.3.0", "left-pad", "1.3.0", pristine);
+        put_pnpm_entry(&nm, &routed, "left-pad", "1.3.0", patched);
+        pnpm_link(
+            &format!("../{routed}/node_modules/left-pad"),
+            &nm.join(".pnpm/node_modules/left-pad"),
+        );
+        // From `packages/a/<modulesDir>` up to the workspace root.
+        let up = "../".repeat(2 + modules_dir.split('/').count());
+        pnpm_link(
+            &format!("{up}{modules_dir}/.pnpm/{routed}/node_modules/left-pad"),
+            &cwd.join("packages/a").join(modules_dir).join("left-pad"),
+        );
+        let (_rt, server) = serve_patch_views(vec![(
+            UUID.to_string(),
+            one_file_view(UUID, purl, "package/index.js", pristine, patched),
+        )]);
+
+        let (code, env) = vex_json(cwd, &["--proxy-url", &server.uri()]);
+        if attests {
+            assert_attested(cwd, code, &env, UUID, modules_dir);
+        } else {
+            assert_eq!(code, Some(1), "{modules_dir}: {env}");
+            assert_eq!(
+                skipped_reason(&env, purl),
+                "not_applied",
+                "{modules_dir}: {env}"
+            );
+        }
+    }
 }
 
 /// The patch view for `name@version` (the [`left_pad_view`] shape).

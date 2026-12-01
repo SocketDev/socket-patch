@@ -521,11 +521,11 @@ fn check_remedy_keeps_global_prefix_and_heals_the_checked_tree() {
 /// unlinked entry of another peer set that holds the original bytes, and
 /// an unpatched linked copy is drift beside a patched unlinked one.
 ///
-/// A link in any `node_modules` of the project counts, also one that no
-/// lockfile names and that reaches the entry through another package: a
-/// directory that left the workspace still loads what its links reach,
-/// so the original bytes there are drift until that `node_modules` is
-/// gone.
+/// Every link below the project counts, also one in a `node_modules`
+/// that no lockfile names and that leads to the entry through another
+/// package: a directory that left the workspace still loads what its
+/// links lead to, so the original bytes there are drift until that
+/// `node_modules` is gone.
 #[cfg(unix)]
 #[test]
 fn check_judges_the_pnpm_store_entry_the_install_links() {
@@ -614,4 +614,113 @@ fn check_judges_the_pnpm_store_entry_the_install_links() {
         std::fs::remove_dir_all(&stray).unwrap();
         check(true, "nothing reaches the original copy any more");
     }
+}
+
+/// #2353: a run from inside a workspace member reads the links of the
+/// whole project that holds the store, not of the member alone. The
+/// member's manifest patches `check-target`, and the member links the
+/// patched entry; the entry of another peer set holds the original bytes
+/// with nothing linking to it, so the member is in sync. A link to that
+/// entry from `vendor/` at the workspace root, outside the member, is a
+/// way to load it, and is drift until it is gone.
+#[cfg(unix)]
+#[test]
+fn check_from_a_workspace_member_reads_the_links_of_the_whole_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_root_package_json(root);
+    let member = root.join("packages/a");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{ "name": "a", "version": "1.0.0", "dependencies": { "check-target": "1.0.0" } }"#,
+    )
+    .unwrap();
+    write_manifest(
+        &member,
+        json!({ PURL: patch_record(
+            "28282828-2828-4282-8282-282828282828",
+            one_file("index.js", ORIGINAL, PATCHED),
+        )}),
+    );
+    let nm = root.join("node_modules");
+    let store = nm.join(".pnpm");
+    let (linked, unlinked) = (
+        "check-target@1.0.0_peer@2.0.0",
+        "check-target@1.0.0_peer@1.0.0",
+    );
+    for (entry, bytes) in [(linked, PATCHED), (unlinked, ORIGINAL)] {
+        let pkg = store.join(entry).join("node_modules/check-target");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{ "name": "check-target", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("index.js"), bytes).unwrap();
+    }
+    // What the install records beside the packages (pnpm 12.25.1).
+    std::fs::write(
+        nm.join(".modules.yaml"),
+        r#"{"hoistedDependencies":{},"hoistPattern":["*"],"layoutVersion":5,"nodeLinker":"isolated","packageManager":"pnpm@12.25.1","publicHoistPattern":[],"virtualStoreDir":".pnpm"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        store.join("lock.yaml"),
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/a:\n    dependencies:\n      \
+         check-target:\n        specifier: 1.0.0\n        version: 1.0.0(peer@2.0.0)\n\n\
+         packages:\n\n  check-target@1.0.0:\n    resolution: {integrity: sha512-x}\n\n\
+         snapshots:\n\n  check-target@1.0.0(peer@2.0.0): {}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(member.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(
+        format!("../../../node_modules/.pnpm/{linked}/node_modules/check-target"),
+        member.join("node_modules/check-target"),
+    )
+    .unwrap();
+
+    let check = |in_sync: bool, what: &str| {
+        let (code, stdout, stderr) = run_check(&member, &["--json"]);
+        let env = parse_json_envelope(stdout.trim());
+        if in_sync {
+            assert_eq!(code, 0, "{what}: {env}\n{stderr}");
+        } else {
+            assert_eq!(code, 1, "{what}: {env}\n{stderr}");
+            assert!(
+                events(&env).iter().any(|e| e["action"] == "failed"
+                    && e["purl"] == PURL
+                    && e["errorCode"] == "not_applied"),
+                "{what}: {env}"
+            );
+        }
+    };
+    check(
+        true,
+        "nothing links the entry that holds the original bytes",
+    );
+
+    let stray = root.join("vendor/check-target");
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(
+        format!("../node_modules/.pnpm/{unlinked}/node_modules/check-target"),
+        &stray,
+    )
+    .unwrap();
+    check(
+        false,
+        "vendor/ at the workspace root loads the original copy",
+    );
+    std::fs::remove_file(&stray).unwrap();
+    check(true, "the link is gone");
+
+    // The member's own link decides as before.
+    std::fs::write(
+        store
+            .join(linked)
+            .join("node_modules/check-target/index.js"),
+        ORIGINAL,
+    )
+    .unwrap();
+    check(false, "the copy the member links holds the original bytes");
 }

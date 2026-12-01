@@ -487,8 +487,9 @@ fn bun_orphaned_store_entry_is_still_rolled_back() {
 /// moved off (an in-place `pnpm install` of 7.0.0 re-linked the importer
 /// to the new entry) is an orphan nothing loads now, but a later install
 /// that resolves back to 6.0.0 re-links it as it is. Rollback must still
-/// restore it: the orphan filter that keeps `vex` from judging the install
-/// by such an entry is for checks of the live install only.
+/// restore it, as it restores the entry an in-place install leaves behind
+/// when a package changes its source: leaving an unlinked entry out is
+/// for the checks of the live install (`vex`, `apply --check`) only.
 #[cfg(unix)]
 #[test]
 fn pnpm_store_entry_nothing_links_is_still_rolled_back() {

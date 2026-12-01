@@ -57,6 +57,10 @@ pub mod fs_tree;
 /// The mock public proxy the hermetic `scan` suites answer with.
 pub mod scan_proxy;
 
+/// An independent reading of the links into a pnpm virtual store, for the
+/// real-pnpm suites to hold `vex` against.
+pub mod pnpm_links;
+
 // ── Binary discovery + invocation ─────────────────────────────────────
 
 /// Quick check whether `cmd` is on PATH. Used to soft-skip
