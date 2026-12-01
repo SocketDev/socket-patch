@@ -223,8 +223,15 @@ pub async fn dispatch_fixup_with(
         Ecosystem::Nuget => nuget::fixup(pkg_path).await?,
         // A caller outside the patch engine, which took no snapshot of
         // the files before it wrote them: rows are confirmed, none is
-        // rewritten (see `pypi_record::fixup`). Never an error.
-        Ecosystem::Pypi => return Ok(pypi_record::fixup(package_key, pkg_path, patched).await),
+        // rewritten (see `pypi_record::fixup`). Never an error. Behind a
+        // pointer, so that this dispatch and what awaits it stay the size
+        // they had without the arm (see `apply::boxed`).
+        Ecosystem::Pypi => {
+            return Ok(crate::patch::apply::boxed(|| {
+                pypi_record::fixup(package_key, pkg_path, patched)
+            })
+            .await)
+        }
         Ecosystem::Gem => Some(advisory_only_payload(
             SidecarAdvisoryCode::GemBundleInstallReverts,
             SidecarSeverity::Warning,
