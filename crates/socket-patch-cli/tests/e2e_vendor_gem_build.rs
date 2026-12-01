@@ -2285,8 +2285,8 @@ fn gem_vendor_dropped_gem_is_cleaned_up_by_every_undo_command() {
             );
         }
         let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--check", "--cwd", cwd]);
-        assert_eq!(
-            code, 1,
+        assert!(
+            code == 1 && format!("{stdout}{stderr}").contains("wiring missing"),
             "{what}: vendor --check reports the dead entry.\n{stdout}\n{stderr}"
         );
 
@@ -2331,11 +2331,18 @@ fn gem_vendor_dropped_gem_is_cleaned_up_by_every_undo_command() {
             "{what}: a frozen install passes after the clean-up:\n{}",
             String::from_utf8_lossy(&install.stderr)
         );
+        // `remove` drops the manifest's patch too, so the audit has nothing
+        // left to hold the project to. The other two keep that patch, which
+        // the audit then reports as not vendored: no longer a dead entry.
         let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--check", "--cwd", cwd]);
-        assert_eq!(
-            code, 0,
-            "{what}: vendor --check is green again.\n{stdout}\n{stderr}"
+        let audit = format!("{stdout}{stderr}");
+        assert!(
+            !audit.contains("wiring missing") && !audit.contains(UUID),
+            "{what}: vendor --check no longer reports the dead entry:\n{audit}"
         );
+        if undo[0] == "remove" {
+            assert_eq!(code, 0, "{what}: vendor --check is green again:\n{audit}");
+        }
     }
 }
 
