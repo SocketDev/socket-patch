@@ -750,6 +750,13 @@ struct FileOp {
     /// Where the entry `dest` held before the commit is kept until the
     /// write is closed.
     saved: Option<PathBuf>,
+    /// A change the package is whole without (the `RECORD` rows of a PyPI
+    /// patch, see [`PackageWrite::stage_optional_write`]): when it cannot
+    /// be made it is skipped, with the reason kept in `skipped`, instead
+    /// of unwinding the write.
+    optional: bool,
+    /// Why an optional change was not made.
+    skipped: Option<String>,
 }
 
 /// The sibling name an original is kept under during a [`PackageWrite`].
@@ -809,6 +816,55 @@ pub(crate) async fn sweep_stale_stages(
             if let Some(guard) = guard {
                 guard.restore_blocking();
             }
+        }
+    })
+    .await
+}
+
+/// Remove what an interrupted [`PackageWrite`] left of the optional change
+/// `file` in `dir` (see [`PackageWrite::stage_optional_write`]): its stage
+/// and its set-aside original, whatever their age. Best-effort.
+///
+/// A stage of a package file is left alone for [`STALE_STAGE_AGE`], in
+/// case a write in another project's run is about to rename it: taking it
+/// would fail that package. An optional change fails nothing when its
+/// stage is gone (the write that owns it goes on, and says the change was
+/// not made), so its leftovers need not wait, and must not: the run that
+/// finishes an interrupted one comes seconds after it and may be the last
+/// to look at the package (a rollback drops the patch's record).
+pub(crate) async fn sweep_optional_leftovers(dir: &Path, file: &str) {
+    let (dir, file) = (dir.to_path_buf(), file.to_string());
+    crate::utils::fs::run_blocking(move || {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let leftovers: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| is_stale_stage(entry, std::time::Duration::ZERO))
+            .filter(|entry| {
+                // `<prefix><file>-<uuid>`: the hyphenated uuid is 36 long.
+                entry.file_name().to_str().is_some_and(|name| {
+                    [".socket-stage-", SAVED_PREFIX].iter().any(|prefix| {
+                        name.strip_prefix(prefix)
+                            .and_then(|rest| rest.strip_prefix(file.as_str()))
+                            .is_some_and(|uuid| uuid.len() == 37)
+                    })
+                })
+            })
+            .map(|entry| entry.path())
+            .collect();
+        if leftovers.is_empty() {
+            return;
+        }
+        // Unlinking needs write permission on the directory.
+        let guard = std::fs::metadata(&dir)
+            .ok()
+            .map(|meta| DirWriteGuard::relax_blocking(&dir, &meta));
+        for path in leftovers {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(guard) = guard {
+            guard.restore_blocking();
         }
     })
     .await
@@ -987,8 +1043,39 @@ impl PackageWrite {
             dest,
             staged: Some(staged),
             saved: None,
+            optional: false,
+            skipped: None,
         });
         Ok(warning)
+    }
+
+    /// [`PackageWrite::stage_write`] for a change the package is whole
+    /// without: the file is staged with the others, covered by the same
+    /// device flush and renamed after them, but a failure to set its
+    /// original aside or to rename it is kept for
+    /// [`PackageWrite::optional_failure`] instead of failing the write and
+    /// putting every other file back. On `Err` nothing was staged and the
+    /// write goes on without it.
+    pub(crate) fn stage_optional_write(
+        &mut self,
+        pkg_path: &Path,
+        file_name: &str,
+        content: &[u8],
+        expected_hash: &str,
+    ) -> std::io::Result<Option<String>> {
+        let staged_before = self.ops.len();
+        let warning = self.stage_write(pkg_path, file_name, content, expected_hash)?;
+        // A write an open group commit captured staged no change here.
+        if let Some(op) = self.ops.get_mut(staged_before) {
+            op.optional = true;
+        }
+        Ok(warning)
+    }
+
+    /// Why an optional change of a committed write was not made; `None`
+    /// when each was (or none was staged).
+    pub(crate) fn optional_failure(&self) -> Option<String> {
+        self.ops.iter().find_map(|op| op.skipped.clone())
     }
 
     /// Plan the removal of the manifest key `file_name` from the package
@@ -1020,6 +1107,8 @@ impl PackageWrite {
             staged: None,
             existed: true,
             saved: None,
+            optional: false,
+            skipped: None,
         });
         Ok(())
     }
@@ -1046,6 +1135,10 @@ impl PackageWrite {
             if op.staged.is_some() && op.existed {
                 let saved = crate::utils::fs::stage_path(&op.dest, SAVED_PREFIX);
                 if let Err(source) = save_original(&op.dest, &saved) {
+                    if op.optional {
+                        op.skipped = Some(source.to_string());
+                        continue;
+                    }
                     return Err(PackageWriteError {
                         file: Some(op.file.clone()),
                         delete: false,
@@ -1057,13 +1150,20 @@ impl PackageWrite {
             }
         }
         for index in 0..self.ops.len() {
-            if let Err(source) = self.commit_op(index) {
-                return Err(PackageWriteError {
-                    file: Some(self.ops[index].file.clone()),
-                    delete: self.ops[index].staged.is_none(),
-                    source,
-                    not_restored: self.undo(),
-                });
+            if self.ops[index].skipped.is_none() {
+                if let Err(source) = self.commit_op(index) {
+                    if !self.ops[index].optional {
+                        return Err(PackageWriteError {
+                            file: Some(self.ops[index].file.clone()),
+                            delete: self.ops[index].staged.is_none(),
+                            source,
+                            not_restored: self.undo(),
+                        });
+                    }
+                    // The package is whole without it: its stage is
+                    // dropped when the write is closed.
+                    self.ops[index].skipped = Some(source.to_string());
+                }
             }
             self.committed = index + 1;
         }
@@ -1093,6 +1193,10 @@ impl PackageWrite {
     pub(crate) fn undo(&mut self) -> Vec<String> {
         let mut not_restored = Vec::new();
         for op in self.ops[..self.committed].iter_mut().rev() {
+            // An optional change that was not made left its file alone.
+            if op.skipped.is_some() {
+                continue;
+            }
             match op.saved.take() {
                 Some(saved) => {
                     if let Err(e) = std::fs::rename(&saved, &op.dest) {
@@ -1196,6 +1300,23 @@ pub(crate) async fn stage_change(
                 not_restored: Vec::new(),
             }),
         }
+    })
+    .await
+}
+
+/// [`PackageWrite::stage_optional_write`] of `content` as `file` in `dir`.
+/// The write comes back either way: on `Err` it holds what it held.
+pub(crate) async fn stage_optional_change(
+    mut write: PackageWrite,
+    dir: &Path,
+    file: &str,
+    content: Vec<u8>,
+) -> (PackageWrite, std::io::Result<Option<String>>) {
+    let (dir, file) = (dir.to_path_buf(), file.to_string());
+    crate::utils::fs::run_blocking(move || {
+        let hash = compute_git_sha256_from_bytes(&content);
+        let staged = write.stage_optional_write(&dir, &file, &content, &hash);
+        (write, staged)
     })
     .await
 }
@@ -1874,6 +1995,17 @@ async fn apply_package_patch_at(
         }
     }
     let join_notes = |notes: Vec<String>| (!notes.is_empty()).then(|| notes.join("; "));
+    // The files an earlier run already patched, each with the hash the
+    // patch record gives the bytes it replaced: what a PyPI `RECORD` row of
+    // one may still describe (see `sidecars::pypi_record`).
+    let already_patched: Vec<(String, String)> = result
+        .files_verified
+        .iter()
+        .filter(|v| v.status == VerifyStatus::AlreadyPatched)
+        .filter_map(|v| Some((v.file.clone(), files.get(&v.file)?.before_hash.clone())))
+        .collect();
+    let is_pypi = crate::crawlers::Ecosystem::from_purl(package_key)
+        == Some(crate::crawlers::Ecosystem::Pypi);
 
     // Check if all files are either already patched or not found (force
     // mode skip).
@@ -1889,12 +2021,22 @@ async fn apply_package_patch_at(
         // its last rename, and then cargo refuses the crate while every
         // file reads as patched. A sidecar that cannot be fixed fails the
         // package: its files are patched, but it is not usable as patched.
-        if !dry_run {
-            let keys: Vec<String> = result
-                .files_verified
+        if !dry_run && is_pypi {
+            // A `RECORD` that cannot be repaired never fails the package.
+            let (sidecar, warning) = crate::patch::sidecars::pypi_record::recheck(
+                package_key,
+                pkg_path,
+                &already_patched,
+                sources,
+                false,
+            )
+            .await;
+            result.sidecar = sidecar;
+            bytecode_warnings.extend(warning);
+        } else if !dry_run {
+            let keys: Vec<String> = already_patched
                 .iter()
-                .filter(|v| v.status == VerifyStatus::AlreadyPatched)
-                .map(|v| v.file.clone())
+                .map(|(file, _)| file.clone())
                 .collect();
             result.sidecar = crate::patch::sidecars::recheck(
                 package_key,
@@ -1945,8 +2087,8 @@ async fn apply_package_patch_at(
     // Maven `~/.m2` checksum files can only be judged against the
     // PRE-patch bytes, so they are read before anything is written (see
     // `sidecars::maven`). A Gradle hash dir has none. A PyPI `RECORD` row
-    // likewise: it is rewritten only when it describes the bytes this
-    // write replaces (see `sidecars::pypi_record`).
+    // likewise: it is rewritten only when it describes the bytes the patch
+    // replaces (see `sidecars::pypi_record`).
     let to_write: Vec<String> = result
         .files_verified
         .iter()
@@ -1960,8 +2102,13 @@ async fn apply_package_patch_at(
     } else {
         None
     };
-    let pypi_pre =
-        crate::patch::sidecars::pypi_record::snapshot(package_key, pkg_path, &to_write).await;
+    let mut pypi_pre = crate::patch::sidecars::pypi_record::snapshot(
+        package_key,
+        pkg_path,
+        &to_write,
+        &already_patched,
+    )
+    .await;
 
     // Advisory notes from writes that committed but could not keep an
     // owner or clean up after themselves (see `apply_file_patch_at`);
@@ -2075,6 +2222,9 @@ async fn apply_package_patch_at(
             }
         };
 
+        if let Some(pre) = &mut pypi_pre {
+            pre.will_hold(file_name, &content);
+        }
         let change = FileChange::Write {
             content: content.into_owned(),
             hash,
@@ -2092,6 +2242,34 @@ async fn apply_package_patch_at(
         written.push(file_name);
     }
 
+    // The files whose sidecar entries are brought in line: the ones this
+    // run writes, and the ones verified `AlreadyPatched`. A previous apply
+    // that stopped partway left those patched on disk but never reached
+    // its sidecars, so their entries (e.g. `.cargo-checksum.json` hashes)
+    // are still pre-patch. They exist at their after-hash, so rehashing
+    // changes nothing in the common already-synced case.
+    let fixup_files: Vec<String> = written
+        .iter()
+        .map(|file| (*file).clone())
+        .chain(already_patched.iter().map(|(file, _)| file.clone()))
+        .collect();
+    // A PyPI `RECORD` goes into this same write, behind the files: one
+    // device flush covers them all, and a `RECORD` that cannot be renamed
+    // fails nothing (see `sidecars::pypi_record`).
+    let mut record_plan = None;
+    if let Some(pre) = &pypi_pre {
+        let mut plan = crate::patch::sidecars::pypi_record::plan(
+            package_key,
+            pkg_path,
+            &fixup_files,
+            pre,
+            Some(sources),
+        )
+        .await;
+        write = plan.stage(write, &mut warnings).await;
+        record_plan = Some(plan);
+    }
+
     let write = match commit_package(write).await {
         Ok(write) => write,
         Err(e) => {
@@ -2107,39 +2285,21 @@ async fn apply_package_patch_at(
     // `SidecarAdvisoryCode::SidecarFixupFailed`, so consumers see one
     // shape whether the fixup succeeded, was advisory-only, or failed.
     // (A PyPI `RECORD` is not such a sidecar: nothing refuses to import a
-    // module over a stale row, so its fixup never fails the package.)
-    {
+    // module over a stale row. It was renamed with the files, or was not,
+    // and neither fails the package.)
+    if let Some(plan) = record_plan {
+        result.sidecar = plan.applied(package_key, pkg_path, write.optional_failure());
+    } else {
         use crate::patch::sidecars::{
-            dispatch_fixup_after, dispatch_rollback_fixup, fixup_failed_record, maven, PreWrite,
+            dispatch_fixup_with, dispatch_rollback_fixup, fixup_failed_record, maven,
         };
-        // Include files verified `AlreadyPatched` alongside the ones
-        // written this run: a previous apply that stopped partway left
-        // them patched on disk but never reached this boundary, so their
-        // sidecar entries (e.g. `.cargo-checksum.json` hashes) are still
-        // pre-patch. They exist at their after-hash, so rehashing changes
-        // nothing in the common already-synced case.
-        let fixup_files: Vec<String> = written
-            .iter()
-            .map(|file| (*file).clone())
-            .chain(
-                result
-                    .files_verified
-                    .iter()
-                    .filter(|v| v.status == VerifyStatus::AlreadyPatched)
-                    .map(|v| v.file.clone()),
-            )
-            .collect();
-        let pre = PreWrite {
-            maven: maven_pre.as_ref(),
-            pypi: pypi_pre.as_ref(),
-        };
-        match dispatch_fixup_after(package_key, pkg_path, &fixup_files, pre).await {
+        match dispatch_fixup_with(package_key, pkg_path, &fixup_files, maven_pre.as_ref()).await {
             Ok(record) => result.sidecar = record,
             Err(e) => {
                 let not_restored = undo_package(write).await;
                 // Whatever the failed fixup had already rewritten is put
                 // back in line with the restored files. Best-effort.
-                let _ = dispatch_rollback_fixup(package_key, pkg_path, &fixup_files, None).await;
+                let _ = dispatch_rollback_fixup(package_key, pkg_path, &fixup_files).await;
                 if let Some(pre) = &maven_pre {
                     let _ = maven::resync(pkg_path, pre).await;
                 }
@@ -4743,6 +4903,132 @@ mod tests {
         assert_eq!(std::fs::read(&sibling).unwrap(), b"old a.js");
         assert_eq!(names_in(&pkg), ["a.js", "b.js", "lib"]);
         assert_eq!(names_in(&pkg.join("lib")), ["gone.js"]);
+    }
+
+    /// A package with one module and, in a directory of its own, a file
+    /// the package is whole without (a PyPI `RECORD`).
+    fn package_with_an_optional_file(root: &Path) -> (PathBuf, PathBuf) {
+        let (pkg, meta) = (root.join("pkg"), root.join("meta"));
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(pkg.join("a.py"), b"old a").unwrap();
+        std::fs::write(meta.join("RECORD"), b"old record").unwrap();
+        (pkg, meta)
+    }
+
+    /// An optional change is staged, committed and undone with the
+    /// package's own: one write, the optional file renamed last.
+    #[test]
+    fn an_optional_change_is_committed_and_undone_with_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pkg, meta) = package_with_an_optional_file(dir.path());
+        let hash = |bytes: &[u8]| compute_git_sha256_from_bytes(bytes);
+        let mut write = PackageWrite::new();
+        write
+            .stage_write(&pkg, "a.py", b"new a", &hash(b"new a"))
+            .unwrap();
+        write
+            .stage_optional_write(&meta, "RECORD", b"new record", &hash(b"new record"))
+            .unwrap();
+        assert!(!write.ops[0].optional && write.ops[1].optional);
+
+        write.commit().unwrap();
+        assert_eq!(write.optional_failure(), None);
+        assert_eq!(std::fs::read(pkg.join("a.py")).unwrap(), b"new a");
+        assert_eq!(std::fs::read(meta.join("RECORD")).unwrap(), b"new record");
+
+        assert!(write.undo().is_empty());
+        drop(write);
+        assert_eq!(std::fs::read(pkg.join("a.py")).unwrap(), b"old a");
+        assert_eq!(std::fs::read(meta.join("RECORD")).unwrap(), b"old record");
+        assert_eq!(names_in(&pkg), ["a.py"]);
+        assert_eq!(names_in(&meta), ["RECORD"]);
+    }
+
+    /// An optional change that cannot be renamed into place fails nothing:
+    /// the package's own files are committed, the optional file keeps what
+    /// it held, the reason is kept for the caller, and closing the write
+    /// leaves no stage or set-aside copy beside it. An undo then puts the
+    /// package's files back and leaves the optional file alone.
+    #[test]
+    fn an_optional_change_that_cannot_be_made_fails_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pkg, meta) = package_with_an_optional_file(dir.path());
+        let hash = |bytes: &[u8]| compute_git_sha256_from_bytes(bytes);
+        let mut write = PackageWrite::new();
+        write
+            .stage_write(&pkg, "a.py", b"new a", &hash(b"new a"))
+            .unwrap();
+        write
+            .stage_optional_write(&meta, "RECORD", b"new record", &hash(b"new record"))
+            .unwrap();
+        // Its rename has nothing to rename: the stage is gone.
+        std::fs::remove_file(write.ops[1].staged.as_ref().unwrap().stage()).unwrap();
+
+        write.commit().expect("the package is whole without it");
+        assert!(write.optional_failure().is_some());
+        assert_eq!(std::fs::read(pkg.join("a.py")).unwrap(), b"new a");
+        assert_eq!(std::fs::read(meta.join("RECORD")).unwrap(), b"old record");
+
+        assert!(write.undo().is_empty());
+        assert!(write.close().is_empty());
+        assert_eq!(std::fs::read(pkg.join("a.py")).unwrap(), b"old a");
+        assert_eq!(std::fs::read(meta.join("RECORD")).unwrap(), b"old record");
+        assert_eq!(names_in(&pkg), ["a.py"]);
+        assert_eq!(names_in(&meta), ["RECORD"]);
+    }
+
+    /// An optional change whose original cannot even be set aside (here:
+    /// a directory sits where the file should be) is skipped before any
+    /// file changes, and an undo of the write does not take it for a file
+    /// the write created.
+    #[test]
+    fn an_optional_change_whose_original_cannot_be_set_aside_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pkg, meta) = package_with_an_optional_file(dir.path());
+        std::fs::remove_file(meta.join("RECORD")).unwrap();
+        std::fs::create_dir(meta.join("RECORD")).unwrap();
+        let hash = |bytes: &[u8]| compute_git_sha256_from_bytes(bytes);
+        let mut write = PackageWrite::new();
+        write
+            .stage_write(&pkg, "a.py", b"new a", &hash(b"new a"))
+            .unwrap();
+        write
+            .stage_optional_write(&meta, "RECORD", b"new record", &hash(b"new record"))
+            .unwrap();
+
+        write.commit().expect("the package is whole without it");
+        assert!(write.optional_failure().is_some());
+        assert_eq!(std::fs::read(pkg.join("a.py")).unwrap(), b"new a");
+        assert!(write.undo().is_empty(), "nothing of it to put back");
+        drop(write);
+        assert!(meta.join("RECORD").is_dir());
+        assert_eq!(names_in(&meta), ["RECORD"]);
+        assert_eq!(std::fs::read(pkg.join("a.py")).unwrap(), b"old a");
+    }
+
+    /// A file of the package that cannot be committed still fails the
+    /// write, with the optional change behind it never made.
+    #[test]
+    fn a_failed_package_file_leaves_the_optional_change_unmade() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pkg, meta) = package_with_an_optional_file(dir.path());
+        let hash = |bytes: &[u8]| compute_git_sha256_from_bytes(bytes);
+        let mut write = PackageWrite::new();
+        write
+            .stage_write(&pkg, "a.py", b"new a", &hash(b"new a"))
+            .unwrap();
+        write
+            .stage_optional_write(&meta, "RECORD", b"new record", &hash(b"new record"))
+            .unwrap();
+        std::fs::remove_file(write.ops[0].staged.as_ref().unwrap().stage()).unwrap();
+
+        let err = write.commit().expect_err("a.py cannot commit");
+        assert_eq!(err.file.as_deref(), Some("a.py"));
+        drop(write);
+        assert_eq!(std::fs::read(pkg.join("a.py")).unwrap(), b"old a");
+        assert_eq!(std::fs::read(meta.join("RECORD")).unwrap(), b"old record");
+        assert_eq!(names_in(&meta), ["RECORD"]);
     }
 
     /// What an interrupted write left beside a patch's files is swept once

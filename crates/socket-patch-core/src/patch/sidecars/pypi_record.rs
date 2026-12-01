@@ -8,17 +8,20 @@
 //! reads as tampered with, and a file a patch added, with no row, is left
 //! behind by an uninstall or an upgrade.
 //!
-//! So after an apply the rows of the patched files are brought in line with
-//! them, and after a rollback they are put back. Only a row that is known
-//! to be about the bytes this run replaced is touched:
+//! So an apply brings the rows of the patched files in line with them, and
+//! a rollback puts them back. Only a row that is known to be about the
+//! bytes the patch replaced is touched:
 //!
-//! - [`snapshot`] reads each file before the write (apply) or before the
-//!   restore (rollback): its sha256 and size, or that it is not there.
-//! - Afterwards a row that already describes the file is left alone. A row
-//!   that describes the snapshot gets the new hash and size written into
+//! - What each file held on the other side of the change is known
+//!   ([`Snapshot`]): read from the disk, before the write, for a file this
+//!   run writes; taken from the patch record for a file an earlier run
+//!   already brought to its target (the stored blob the record names, or
+//!   "no file" for one the patch adds).
+//! - A row that already describes the file is left alone. A row that
+//!   describes the other side gets the new hash and size written into
 //!   those two fields, in place: the path as written, the quoting, `=`
 //!   padding, an empty size, the line terminator and the row's position
-//!   are all kept. A file the write created gets a row appended; a row
+//!   are all kept. A file the patch created gets a row appended; a row
 //!   that describes a file the restore deleted is removed. Append and
 //!   remove are inverses, so an apply followed by a rollback leaves
 //!   `RECORD` byte for byte what it was.
@@ -27,15 +30,20 @@
 //!   disagrees, two rows for one path, no row for a file that was already
 //!   there.
 //!
+//! The new `RECORD` is planned before the package's write is committed
+//! ([`plan`]) and staged in that same write, as a change the package is
+//! whole without ([`Plan::stage`]): it is covered by the device flush the
+//! patched files get, renamed right behind them, and put back with them if
+//! the write is undone, and a failure to rename it fails nothing. A run
+//! that writes no file (every file already patched, or already restored)
+//! still checks the rows and repairs them ([`recheck`]): the run before it
+//! may have stopped between its last file and `RECORD`.
+//!
 //! Nothing here fails a patch. A `RECORD` that is missing, linked, not the
 //! CSV an installer writes or not writable is left exactly as it is, and
 //! apply reports the `pypi_record_stale` advisory it always did, with the
 //! reason. A copy conda built is recorded in the environment's
 //! `conda-meta`, which is not rewritten, so its `RECORD` is not either.
-//!
-//! A run that writes no file (every file already patched, or already
-//! restored) rewrites nothing: without the bytes the file held before, a
-//! row that disagrees with it cannot be told from one somebody else wrote.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -44,13 +52,15 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use super::{
-    SidecarAdvisory, SidecarAdvisoryCode, SidecarFile, SidecarFileAction, SidecarPayload,
+    SidecarAdvisory, SidecarAdvisoryCode, SidecarFile, SidecarFileAction, SidecarRecord,
     SidecarSeverity,
 };
 use crate::crawlers::Ecosystem;
 use crate::hash::git_sha256::compute_git_sha256_from_bytes;
 use crate::patch::apply::{
-    apply_file_patch_at, is_missing_path, is_safe_relative_subpath, normalize_file_path,
+    apply_file_patch_at, is_missing_path, is_safe_relative_subpath, is_valid_blob_hash,
+    normalize_file_path, read_blob_entry, stage_optional_change, sweep_optional_leftovers,
+    PackageWrite, PatchSources,
 };
 use crate::utils::fs::read_regular_to_bytes;
 use crate::utils::purl::{parse_pypi_purl, strip_purl_qualifiers};
@@ -96,28 +106,103 @@ async fn state_of(site: &Path, rel: &str) -> Option<State> {
     }
 }
 
-/// What the files of a patch held when [`snapshot`] read them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Snapshot {
-    files: HashMap<String, State>,
+/// What the file a patch record names by the git-blob hash `hash` holds:
+/// no file for an empty hash (the patch adds it), else the stored blob
+/// (the in-memory overlay first). `None` when the blob is not stored, or
+/// does not hold the bytes its name promises.
+async fn recorded_state(sources: &PatchSources<'_>, hash: &str) -> Option<State> {
+    if hash.is_empty() {
+        return Some(State::Absent);
+    }
+    if !is_valid_blob_hash(hash) {
+        return None;
+    }
+    let stored;
+    let bytes: &[u8] = match sources.mem_blobs.and_then(|blobs| blobs.get(hash)) {
+        Some(bytes) => bytes,
+        None => {
+            stored = read_blob_entry(&sources.blobs_path.join(hash)).await.ok()?;
+            &stored
+        }
+    };
+    (compute_git_sha256_from_bytes(bytes) == hash).then(|| State::File(Content::of(bytes)))
 }
 
-/// The state of each of `files` (patch-file keys, `package/` prefix
-/// allowed) in the site-packages directory `pkg_path`. Call it before the
-/// write (apply) or before the restore (rollback): the rows that describe
-/// these bytes are the ones [`fixup`] and [`resync_after_rollback`] bring
-/// in line afterwards. `None` for a package that is not a PyPI one.
-pub async fn snapshot(package_key: &str, pkg_path: &Path, files: &[String]) -> Option<Snapshot> {
+/// What the files of a patch held on the other side of this run's change,
+/// and what the ones it is writing will hold.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The files this run is about to write, as the disk held them.
+    was: HashMap<String, State>,
+    /// The files already at their target, by the git-blob hash the patch
+    /// record gives their other side (empty: no file). The blob is read
+    /// only when a row needs judging.
+    recorded: HashMap<String, String>,
+    /// What the files this run is writing hold once its write is
+    /// committed.
+    will: HashMap<String, State>,
+}
+
+/// What each file of a patch of the site-packages directory `pkg_path`
+/// held, or holds per the patch record, on the other side of this run's
+/// change. Call it before the write (apply) or before the restore
+/// (rollback).
+///
+/// * `to_write`: the patch-file keys (`package/` prefix allowed) this run
+///   is about to write. They are read now.
+/// * `at_target`: the keys already at their target, each with the
+///   git-blob hash of its other side in the patch record: `beforeHash` for
+///   an apply (empty for a file the patch adds), `afterHash` for a
+///   rollback.
+///
+/// `None` for a package that is not a PyPI one.
+pub async fn snapshot(
+    package_key: &str,
+    pkg_path: &Path,
+    to_write: &[String],
+    at_target: &[(String, String)],
+) -> Option<Snapshot> {
     if Ecosystem::from_purl(package_key) != Some(Ecosystem::Pypi) {
         return None;
     }
     let mut out = Snapshot::default();
-    for rel in record_paths(files) {
+    for rel in record_paths(to_write) {
         if let Some(state) = state_of(pkg_path, &rel).await {
-            out.files.insert(rel, state);
+            out.was.insert(rel, state);
+        }
+    }
+    for (key, hash) in at_target {
+        if let Some(rel) = record_paths(std::slice::from_ref(key)).pop() {
+            out.recorded.entry(rel).or_insert_with(|| hash.clone());
         }
     }
     Some(out)
+}
+
+impl Snapshot {
+    /// The write this run is staging gives the patch file `key` the bytes
+    /// `content`.
+    pub fn will_hold(&mut self, key: &str, content: &[u8]) {
+        if let Some(rel) = record_paths(&[key.to_string()]).pop() {
+            self.will.insert(rel, State::File(Content::of(content)));
+        }
+    }
+
+    /// The write this run is staging removes the patch file `key`.
+    pub fn will_be_gone(&mut self, key: &str) {
+        if let Some(rel) = record_paths(&[key.to_string()]).pop() {
+            self.will.insert(rel, State::Absent);
+        }
+    }
+}
+
+/// What is known of the bytes a file held on the other side.
+enum Was {
+    Known(State),
+    /// The patch record names them, and the blob is not stored.
+    BlobMissing,
+    /// A caller that took no snapshot of this file.
+    Unknown,
 }
 
 /// A path as `RECORD` writes it: `/`-separated on every platform.
@@ -156,8 +241,11 @@ enum Left {
     Unreadable,
     /// The patch replaces `RECORD` itself.
     PatchedRecord,
-    /// Some row was not about the bytes the run replaced.
+    /// Some row was not about the bytes the patch replaced.
     Rows,
+    /// A row does not describe a file an earlier run brought to its
+    /// target, and the blob that says what the file held is not stored.
+    Earlier,
     /// The new `RECORD` could not be written.
     Unwritable(String),
 }
@@ -184,6 +272,12 @@ impl Left {
                            (another hash or size, no sha256 hash, no row, or more than one) \
                            were left as they are."
                 .to_string(),
+            Left::Earlier => "RECORD rows of files an earlier run patched do not describe \
+                              them, and were left as they are: the bytes those files held \
+                              before the patch are not in .socket/blobs to check the rows \
+                              against. `socket-patch rollback --preserve-state` followed by \
+                              `socket-patch apply` rewrites them."
+                .to_string(),
             Left::Unwritable(e) => {
                 format!("RECORD was not rewritten: it could not be written ({e}).")
             }
@@ -199,19 +293,32 @@ struct Located {
     text: String,
 }
 
-/// The `RECORD` of the distribution `package_key` names in `site`, found
-/// through the `METADATA` of its `.dist-info` (the directory's name is not
-/// canonical, and the purl may carry qualifiers).
+/// The `.dist-info` directory of `name` at `version` in `site`, found
+/// through its `METADATA` (the directory's name is not canonical).
+async fn dist_info_dir(site: &Path, name: &str, version: &str) -> Option<PathBuf> {
+    crate::patch::conda_copy::metadata_dir(site, name, version)
+        .await
+        .filter(|dir| {
+            dir.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".dist-info"))
+        })
+}
+
+/// The `RECORD` of the distribution `package_key` names in `site` (the
+/// purl may carry qualifiers). What an interrupted write of it left in the
+/// `.dist-info` (its stage, its set-aside original) is removed on the way:
+/// an uninstall removes what `RECORD` lists, so such a file would keep the
+/// directory, and with it the distribution, listed as installed.
 async fn locate(package_key: &str, site: &Path) -> Result<Located, Left> {
     let (name, version) =
         parse_pypi_purl(strip_purl_qualifiers(package_key)).ok_or(Left::NoRecord)?;
-    let dist_info = crate::patch::conda_copy::metadata_dir(site, &name, &version)
+    let dist_info = dist_info_dir(site, &name, &version)
         .await
         .ok_or(Left::NoRecord)?;
     let dir_name = dist_info
         .file_name()
         .and_then(|name| name.to_str())
-        .filter(|name| name.ends_with(".dist-info"))
         .ok_or(Left::NoRecord)?
         .to_string();
     // Neither the directory nor the file is followed through a link: a
@@ -221,6 +328,7 @@ async fn locate(package_key: &str, site: &Path) -> Result<Located, Left> {
         Ok(meta) if meta.is_dir() => {}
         _ => return Err(Left::NotRegular),
     }
+    sweep_optional_leftovers(&dist_info, RECORD).await;
     let path = dist_info.join(RECORD);
     match tokio::fs::symlink_metadata(&path).await {
         Ok(meta) if meta.is_file() && meta.len() <= MAX_RECORD_BYTES => {}
@@ -321,6 +429,12 @@ impl<'a> Claim<'a> {
         self.digest == content.sha256 && self.size.is_none_or(|size| size == content.size)
     }
 
+    /// Whether the claim is about the file as `state` has it. No claim is
+    /// about a file that is not there.
+    fn is_about(&self, state: &State) -> bool {
+        matches!(state, State::File(content) if self.describes(content))
+    }
+
     /// The line `body` with this claim's hash and size replaced by
     /// `content`'s, every other byte kept.
     fn rewritten(&self, body: &str, content: &Content) -> String {
@@ -385,44 +499,69 @@ fn render(lines: &[Line<'_>], edits: &[Edit], appended: &[String], eol: &str) ->
     out
 }
 
-/// What [`sync`] did.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Synced {
-    /// The `RECORD` it rewrote, relative to site-packages.
-    rewritten: Option<String>,
-    /// Why some row was left as it was.
-    left: Option<Left>,
+/// The `RECORD` a plan writes.
+#[derive(Debug, PartialEq, Eq)]
+struct Rewrite {
+    dist_info: PathBuf,
+    /// Relative to site-packages.
+    rel: String,
+    text: String,
 }
 
-impl Synced {
+/// What a run does to the `RECORD` of one package, decided before the
+/// run's write is committed (see [`plan`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// The new `RECORD`, when a row changes.
+    rewrite: Option<Rewrite>,
+    /// Why some row is left as it is.
+    left: Option<Left>,
+    /// Whether a row that is left makes a sha256 claim its file does not
+    /// meet (or lists a file that is gone): `RECORD` is wrong about that
+    /// file, not merely silent.
+    stale: bool,
+    /// Why the new `RECORD` could not be staged.
+    failure: Option<String>,
+}
+
+impl Plan {
     fn left(left: Left) -> Self {
         Self {
-            rewritten: None,
             left: Some(left),
+            ..Self::default()
         }
     }
 }
 
-/// Bring the rows of `files` in the `RECORD` of `package_key`'s copy in
-/// `site` in line with the files as they are now, going by what they held
-/// in `pre` (see the module docs for the rule).
-async fn sync(package_key: &str, site: &Path, files: &[String], pre: Option<&Snapshot>) -> Synced {
+/// Decide what becomes of the rows of `files` in the `RECORD` of
+/// `package_key`'s copy in `site`: each file as the run leaves it (what
+/// `pre` says it will hold, else what the disk holds) against what it held
+/// on the other side (`pre`; `sources` for the blobs the patch record
+/// names). See the module docs for the rule. Nothing is written, except
+/// that leftovers of an interrupted `RECORD` write are removed.
+pub(crate) async fn plan(
+    package_key: &str,
+    site: &Path,
+    files: &[String],
+    pre: &Snapshot,
+    sources: Option<&PatchSources<'_>>,
+) -> Plan {
     let paths = record_paths(files);
     if paths.is_empty() {
-        return Synced::default();
+        return Plan::default();
     }
     if crate::patch::conda_copy::conda_build(package_key, site)
         .await
         .is_some()
     {
-        return Synced::left(Left::CondaBuild);
+        return Plan::left(Left::CondaBuild);
     }
     let record = match locate(package_key, site).await {
         Ok(record) => record,
-        Err(left) => return Synced::left(left),
+        Err(left) => return Plan::left(left),
     };
     if paths.contains(&record.rel) {
-        return Synced::left(Left::PatchedRecord);
+        return Plan::left(Left::PatchedRecord);
     }
 
     let lines = split_lines(&record.text);
@@ -434,7 +573,7 @@ async fn sync(package_key: &str, site: &Path, files: &[String], pre: Option<&Sna
         // A quoted field left open holds a line break: the rows are not
         // the lines, and a line-wise edit could cut one in two.
         if row.unterminated {
-            return Synced::left(Left::Unreadable);
+            return Plan::left(Left::Unreadable);
         }
         let path = record_path(&row.fields[0].value);
         if wanted.contains(&*path) {
@@ -443,23 +582,49 @@ async fn sync(package_key: &str, site: &Path, files: &[String], pre: Option<&Sna
         rows.push(row);
     }
 
+    // What `path` held on the other side. The blob of a file an earlier
+    // run brought to its target is read here, when a row needs it, not
+    // for every file of every run.
+    let was = |path: &str| {
+        let on_disk = pre.was.get(path).cloned();
+        let recorded = pre.recorded.get(path).cloned();
+        async move {
+            match (on_disk, recorded, sources) {
+                (Some(state), _, _) => Was::Known(state),
+                (None, Some(hash), Some(sources)) => match recorded_state(sources, &hash).await {
+                    Some(state) => Was::Known(state),
+                    None => Was::BlobMissing,
+                },
+                (None, Some(_), None) => Was::BlobMissing,
+                (None, None, _) => Was::Unknown,
+            }
+        }
+    };
+
     let mut edits: Vec<Edit> = lines.iter().map(|_| Edit::Keep).collect();
     let mut appended: Vec<String> = Vec::new();
-    let mut left_rows = false;
+    // A row that is left: one that makes a claim its file does not meet
+    // (`stale`), or one nothing can be said about (`unjudged`).
+    let (mut stale, mut unjudged, mut earlier) = (false, false, false);
     for path in &paths {
-        let Some(now) = state_of(site, path).await else {
-            left_rows = true;
+        let now = match pre.will.get(path) {
+            Some(state) => Some(state.clone()),
+            None => state_of(site, path).await,
+        };
+        let Some(now) = now else {
+            unjudged = true;
             continue;
         };
-        let before = pre.and_then(|pre| pre.files.get(path));
         let found = rows_of.get(path).map(Vec::as_slice).unwrap_or_default();
         match (found, &now) {
             // Nothing lists a file that is not there.
             ([], State::Absent) => {}
-            // A file this write created: listed, so an uninstall takes it
+            // A file the patch created: listed, so an uninstall takes it
             // along. A file that was there unlisted stays unlisted.
             ([], State::File(content)) => {
-                if before == Some(&State::Absent) && !path.contains(['\r', '\n']) {
+                if matches!(was(path).await, Was::Known(State::Absent))
+                    && !path.contains(['\r', '\n'])
+                {
                     appended.push(format!(
                         "{},sha256={},{}",
                         quote_field(path),
@@ -467,27 +632,43 @@ async fn sync(package_key: &str, site: &Path, files: &[String], pre: Option<&Sna
                         content.size
                     ));
                 } else {
-                    left_rows = true;
+                    unjudged = true;
                 }
             }
             ([index], _) => {
                 let body = lines[*index].body;
                 let Some(claim) = Claim::of(body, &rows[*index]) else {
-                    left_rows = true;
+                    unjudged = true;
                     continue;
                 };
-                match (&now, before) {
-                    (State::File(content), _) if claim.describes(content) => {}
-                    (State::File(content), Some(State::File(was))) if claim.describes(was) => {
+                if claim.is_about(&now) {
+                    continue;
+                }
+                // The row is about other bytes. It is the patch's to
+                // change only when they are what the file held before.
+                match (was(path).await, &now) {
+                    (Was::Known(held), State::File(content)) if claim.is_about(&held) => {
                         edits[*index] = Edit::Replace(claim.rewritten(body, content));
                     }
-                    (State::Absent, Some(State::File(was))) if claim.describes(was) => {
+                    (Was::Known(held), State::Absent) if claim.is_about(&held) => {
                         edits[*index] = Edit::Remove;
                     }
-                    _ => left_rows = true,
+                    (Was::BlobMissing, _) => (stale, earlier) = (true, true),
+                    _ => stale = true,
                 }
             }
-            _ => left_rows = true,
+            // Two rows for one path are never rewritten.
+            (several, _) => {
+                let claims: Vec<Option<Claim<'_>>> = several
+                    .iter()
+                    .map(|index| Claim::of(lines[*index].body, &rows[*index]))
+                    .collect();
+                if claims.iter().flatten().any(|claim| !claim.is_about(&now)) {
+                    stale = true;
+                } else if claims.iter().any(Option::is_none) {
+                    unjudged = true;
+                }
+            }
         }
     }
 
@@ -497,56 +678,195 @@ async fn sync(package_key: &str, site: &Path, files: &[String], pre: Option<&Sna
         .find(|eol| !eol.is_empty())
         .unwrap_or("\n");
     let text = render(&lines, &edits, &appended, eol);
-    let mut synced = Synced {
-        rewritten: None,
-        left: left_rows.then_some(Left::Rows),
-    };
-    if text != record.text {
-        match write(&record.dist_info, text.as_bytes()).await {
-            Ok(()) => synced.rewritten = Some(record.rel),
-            Err(e) => synced.left = Some(Left::Unwritable(e.to_string())),
+    Plan {
+        rewrite: (text != record.text).then_some(Rewrite {
+            dist_info: record.dist_info,
+            rel: record.rel,
+            text,
+        }),
+        left: if earlier {
+            Some(Left::Earlier)
+        } else {
+            (stale || unjudged).then_some(Left::Rows)
+        },
+        stale,
+        failure: None,
+    }
+}
+
+/// Which run a [`Plan`] is reported for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// An apply that wrote files.
+    Applied,
+    /// An apply that found every file already patched.
+    AlreadyApplied,
+    /// A rollback, whether it restored files or found them all restored.
+    RolledBack,
+}
+
+impl Plan {
+    /// Stage the new `RECORD` in `write`, the write of the package's own
+    /// files, as a change the package is whole without: it shares their
+    /// device flush, is renamed right behind them and goes back with them
+    /// if the write is undone, and when it cannot be staged or renamed the
+    /// write goes on (the reason is reported by [`Plan::applied`] /
+    /// [`Plan::rolled_back`]). A warning of the stage (an owner that could
+    /// not be kept) joins the package's `warnings`.
+    pub(crate) async fn stage(
+        &mut self,
+        write: PackageWrite,
+        warnings: &mut Vec<String>,
+    ) -> PackageWrite {
+        let Some(rewrite) = &self.rewrite else {
+            return write;
+        };
+        let content = rewrite.text.clone().into_bytes();
+        let (write, staged) =
+            stage_optional_change(write, &rewrite.dist_info, RECORD, content).await;
+        match staged {
+            Ok(warning) => warnings.extend(warning),
+            Err(e) => self.failure = Some(e.to_string()),
+        }
+        write
+    }
+
+    /// Write the new `RECORD` on its own, for a run that writes no other
+    /// file: through the patch engine's own write (a stage beside it,
+    /// synced, renamed over it, so a reader or a crash finds the old file
+    /// or the new one, and an inode an installer's cache shares keeps its
+    /// bytes; a read-only directory is relaxed for the rename and the file
+    /// keeps its mode and owner). Returns the write's warning.
+    async fn write(&mut self) -> Option<String> {
+        let rewrite = self.rewrite.as_ref()?;
+        let content = rewrite.text.as_bytes();
+        let hash = compute_git_sha256_from_bytes(content);
+        match apply_file_patch_at(&rewrite.dist_info, RECORD, content, &hash).await {
+            Ok(warning) => warning,
+            Err(e) => {
+                self.failure = Some(e.to_string());
+                None
+            }
         }
     }
-    synced
-}
 
-/// Replace `<dist_info>/RECORD` through the patch engine's own write: a
-/// stage beside it, synced, renamed over it, so a reader or a crash finds
-/// the old file or the new one, and an inode an installer's cache shares
-/// keeps its bytes. A read-only directory is relaxed for the rename and
-/// the file keeps its mode and owner.
-async fn write(dist_info: &Path, content: &[u8]) -> std::io::Result<()> {
-    let hash = compute_git_sha256_from_bytes(content);
-    apply_file_patch_at(dist_info, RECORD, content, &hash)
-        .await
-        .map(|_ownership_warning| ())
-}
-
-fn payload(rewritten: Option<String>, advisory: Option<SidecarAdvisory>) -> Option<SidecarPayload> {
-    if rewritten.is_none() && advisory.is_none() {
-        return None;
+    /// The record of an apply that wrote files, for `sidecars[]`:
+    /// `files: [<dist-info>/RECORD rewritten]` when rows were rewritten or
+    /// appended, with the `pypi_record_stale` advisory beside it (or
+    /// alone) when some row was left as it was. `failed` is why the
+    /// committed write could not rename the staged `RECORD`
+    /// ([`PackageWrite::optional_failure`]).
+    pub(crate) fn applied(
+        self,
+        package_key: &str,
+        pkg_path: &Path,
+        failed: Option<String>,
+    ) -> Option<SidecarRecord> {
+        self.report(package_key, pkg_path, Run::Applied, failed)
     }
-    Some(SidecarPayload {
-        files: rewritten
-            .into_iter()
-            .map(|path| SidecarFile {
-                path,
-                action: SidecarFileAction::Rewritten,
+
+    /// The record of a rollback that restored files: the same `files`,
+    /// and the advisory when rows that describe the patched files could
+    /// not be written back, or a row still does not describe its restored
+    /// file.
+    pub(crate) fn rolled_back(
+        self,
+        package_key: &str,
+        pkg_path: &Path,
+        failed: Option<String>,
+    ) -> Option<SidecarRecord> {
+        self.report(package_key, pkg_path, Run::RolledBack, failed)
+    }
+
+    fn report(
+        self,
+        package_key: &str,
+        pkg_path: &Path,
+        run: Run,
+        failed: Option<String>,
+    ) -> Option<SidecarRecord> {
+        let failure = self.failure.or(failed);
+        let rewritten = match (&self.rewrite, &failure) {
+            (Some(rewrite), None) => Some(rewrite.rel.clone()),
+            _ => None,
+        };
+        let stale = |message: String| SidecarAdvisory {
+            code: SidecarAdvisoryCode::PypiRecordStale,
+            severity: SidecarSeverity::Warning,
+            message,
+        };
+        let left = match (failure, &self.rewrite) {
+            (Some(e), Some(_)) => Some(Left::Unwritable(e)),
+            _ => self.left,
+        };
+        let after_apply = |left: &Left| {
+            let base = super::pypi_advisory_message(pkg_path);
+            stale(match left.why() {
+                Some(why) => format!("{base} {why}"),
+                None => base.to_string(),
             })
-            .collect(),
-        advisory,
-    })
+        };
+        let advisory = match (run, &left) {
+            (Run::Applied, Some(left)) => Some(after_apply(left)),
+            (Run::Applied, None) => None,
+            // Nothing was written this run: only what is wrong is said,
+            // not what an earlier apply already said and left alone.
+            (Run::AlreadyApplied, Some(left @ Left::Unwritable(_))) => Some(after_apply(left)),
+            (Run::AlreadyApplied, Some(left)) if self.stale => Some(after_apply(left)),
+            (Run::AlreadyApplied, _) => None,
+            (Run::RolledBack, Some(Left::Unwritable(e))) => Some(stale(format!(
+                "PyPI: .dist-info/RECORD could not be put back ({e}) and still describes the \
+                 patched files. `pip install --force-reinstall` or `uv pip install \
+                 --reinstall` of the package writes a new one."
+            ))),
+            (Run::RolledBack, _) if self.stale => Some(stale(
+                "PyPI: .dist-info/RECORD rows of restored files do not describe them, and \
+                 were left as they are: they did not describe the patched files either, or \
+                 the patched bytes are not in .socket/blobs to check them against. `pip \
+                 install --force-reinstall` or `uv pip install --reinstall` of the package \
+                 writes a new RECORD."
+                    .to_string(),
+            )),
+            (Run::RolledBack, _) => None,
+        };
+        if rewritten.is_none() && advisory.is_none() {
+            return None;
+        }
+        Some(SidecarRecord {
+            purl: package_key.to_string(),
+            ecosystem: Ecosystem::Pypi.cli_name().to_string(),
+            files: rewritten
+                .into_iter()
+                .map(|path| SidecarFile {
+                    path,
+                    action: SidecarFileAction::Rewritten,
+                })
+                .collect(),
+            advisory,
+        })
+    }
 }
 
-/// The PyPI arm of [`super::dispatch_fixup_after`]: bring the `RECORD` rows
-/// of the files `patched` in line with them, `pre` being what [`snapshot`]
-/// read before the write.
-///
-/// * `files: [<dist-info>/RECORD rewritten]` when rows were rewritten or
-///   appended;
-/// * the `pypi_record_stale` advisory when some row was left as it was (it
-///   may ride beside `files`);
-/// * `None` when every row already described its file.
+/// Plan, write and report in one step, for a run whose files are already
+/// on disk. Returns the record and the write's warning.
+async fn sync(
+    package_key: &str,
+    pkg_path: &Path,
+    files: &[String],
+    pre: &Snapshot,
+    sources: Option<&PatchSources<'_>>,
+    run: Run,
+) -> (Option<SidecarRecord>, Option<String>) {
+    let mut plan = plan(package_key, pkg_path, files, pre, sources).await;
+    let warning = plan.write().await;
+    (plan.report(package_key, pkg_path, run, None), warning)
+}
+
+/// The PyPI arm of [`super::dispatch_fixup_with`], for a caller outside
+/// the patch engine that has already written `patched` and took no
+/// [`Snapshot`]: rows that describe the files are confirmed, and nothing
+/// is rewritten (no row can be shown to be about the bytes that were
+/// replaced), so every other row is the `pypi_record_stale` advisory.
 ///
 /// Never an error: a `RECORD` that cannot be rewritten does not fail the
 /// patch, which is on disk either way.
@@ -554,52 +874,51 @@ pub(crate) async fn fixup(
     package_key: &str,
     pkg_path: &Path,
     patched: &[String],
-    pre: Option<&Snapshot>,
-) -> Option<SidecarPayload> {
-    let synced = sync(package_key, pkg_path, patched, pre).await;
-    let advisory = synced.left.as_ref().map(|left| {
-        let base = super::pypi_advisory_message(pkg_path);
-        SidecarAdvisory {
-            code: SidecarAdvisoryCode::PypiRecordStale,
-            severity: SidecarSeverity::Warning,
-            message: match left.why() {
-                Some(why) => format!("{base} {why}"),
-                None => base.to_string(),
-            },
-        }
-    });
-    payload(synced.rewritten, advisory)
+) -> Option<SidecarRecord> {
+    let (record, _) = sync(
+        package_key,
+        pkg_path,
+        patched,
+        &Snapshot::default(),
+        None,
+        Run::Applied,
+    )
+    .await;
+    record
 }
 
-/// The PyPI arm of [`super::dispatch_rollback_fixup`]: put the `RECORD`
-/// rows of the files `rolled_back` back to the restored bytes, and remove
-/// the row of a file the restore deleted, `pre` being what [`snapshot`]
-/// read before the restore.
+/// Bring `RECORD` in line with files that already hold their target bytes:
+/// `at_target` were all already patched (`rolled_back: false`) or already
+/// original (`true`) when this run looked, so it writes none of them. The
+/// run before it may have stopped between its last file and `RECORD`, or
+/// have been one of a release that left `RECORD` alone.
 ///
-/// Rows apply left alone are left alone again, without a word: they never
-/// described the patched bytes. The advisory is for the one case that
-/// leaves `RECORD` wrong where it was right: rows that describe the
-/// patched bytes and could not be written back.
-pub(crate) async fn resync_after_rollback(
+/// `at_target` pairs each patch-file key with the git-blob hash of its
+/// other side in the patch record (see [`snapshot`]). A row is repaired
+/// when the stored blob shows it is about the bytes the patch replaced; a
+/// row that makes a claim its file does not meet and cannot be repaired
+/// is the `pypi_record_stale` advisory, on every such run. Rows that are
+/// in line, and a `RECORD` there is nothing to say about (none, a copy
+/// conda built), report nothing.
+///
+/// Returns the record for `sidecars[]` and the warning of the write.
+pub(crate) async fn recheck(
     package_key: &str,
     pkg_path: &Path,
-    rolled_back: &[String],
-    pre: Option<&Snapshot>,
-) -> Option<SidecarPayload> {
-    let synced = sync(package_key, pkg_path, rolled_back, pre).await;
-    let advisory = match synced.left {
-        Some(Left::Unwritable(e)) => Some(SidecarAdvisory {
-            code: SidecarAdvisoryCode::PypiRecordStale,
-            severity: SidecarSeverity::Warning,
-            message: format!(
-                "PyPI: .dist-info/RECORD could not be put back ({e}) and still describes the \
-                 patched files. `pip install --force-reinstall` or `uv pip install \
-                 --reinstall` of the package writes a new one."
-            ),
-        }),
-        _ => None,
+    at_target: &[(String, String)],
+    sources: &PatchSources<'_>,
+    rolled_back: bool,
+) -> (Option<SidecarRecord>, Option<String>) {
+    let Some(pre) = snapshot(package_key, pkg_path, &[], at_target).await else {
+        return (None, None);
     };
-    payload(synced.rewritten, advisory)
+    let files: Vec<String> = at_target.iter().map(|(key, _)| key.clone()).collect();
+    let run = if rolled_back {
+        Run::RolledBack
+    } else {
+        Run::AlreadyApplied
+    };
+    sync(package_key, pkg_path, &files, &pre, Some(sources), run).await
 }
 
 #[cfg(test)]
@@ -668,27 +987,31 @@ mod tests {
         }
 
         /// What an apply does around its write: snapshot, write, fixup.
-        async fn apply(&self, changes: &[(&str, &[u8])]) -> Option<SidecarPayload> {
+        async fn apply(&self, changes: &[(&str, &[u8])]) -> Option<SidecarRecord> {
             let files = keys(&changes.iter().map(|(rel, _)| *rel).collect::<Vec<_>>());
-            let pre = snapshot(PURL, &self.root, &files).await;
+            let pre = snapshot(PURL, &self.root, &files, &[]).await.unwrap();
             for (rel, bytes) in changes {
                 self.put(rel, bytes);
             }
-            fixup(PURL, &self.root, &files, pre.as_ref()).await
+            sync(PURL, &self.root, &files, &pre, None, Run::Applied)
+                .await
+                .0
         }
 
         /// What a rollback does around its restore: snapshot, restore (or
         /// delete, for `None`), resync.
-        async fn roll_back(&self, changes: &[(&str, Option<&[u8]>)]) -> Option<SidecarPayload> {
+        async fn roll_back(&self, changes: &[(&str, Option<&[u8]>)]) -> Option<SidecarRecord> {
             let files = keys(&changes.iter().map(|(rel, _)| *rel).collect::<Vec<_>>());
-            let pre = snapshot(PURL, &self.root, &files).await;
+            let pre = snapshot(PURL, &self.root, &files, &[]).await.unwrap();
             for (rel, bytes) in changes {
                 match bytes {
                     Some(bytes) => self.put(rel, bytes),
                     None => std::fs::remove_file(self.path(rel)).unwrap(),
                 }
             }
-            resync_after_rollback(PURL, &self.root, &files, pre.as_ref()).await
+            sync(PURL, &self.root, &files, &pre, None, Run::RolledBack)
+                .await
+                .0
         }
 
         /// Every row of `RECORD` that carries a sha256 describes the file
@@ -722,7 +1045,7 @@ mod tests {
         }
     }
 
-    fn rewritten(payload: &SidecarPayload) -> Vec<(&str, SidecarFileAction)> {
+    fn rewritten(payload: &SidecarRecord) -> Vec<(&str, SidecarFileAction)> {
         payload
             .files
             .iter()
@@ -730,7 +1053,7 @@ mod tests {
             .collect()
     }
 
-    fn stale(payload: &SidecarPayload) -> &str {
+    fn stale(payload: &SidecarRecord) -> &str {
         let advisory = payload.advisory.as_ref().expect("an advisory");
         assert_eq!(advisory.code, SidecarAdvisoryCode::PypiRecordStale);
         assert_eq!(advisory.severity, SidecarSeverity::Warning);
@@ -893,43 +1216,60 @@ mod tests {
     }
 
     /// A row that is not about the bytes the patch replaced is somebody
-    /// else's: `RECORD` keeps every byte and the advisory says why.
+    /// else's: `RECORD` keeps every byte and the advisory says why. The
+    /// rollback leaves it again, and says so when the row is wrong about
+    /// the restored file too (a sha256 the file does not have), not when
+    /// it makes no claim that can be checked.
     #[tokio::test]
     async fn rows_that_do_not_describe_the_prepatch_file_are_left_alone() {
         let own = row("demo/mod.py", ORIGINAL);
         let size = ORIGINAL.len();
         let digest = b64(ORIGINAL);
+        // (case, rows, whether a row is wrong about the restored file)
         let cases = [
-            ("another hash", row("demo/mod.py", b"edited by hand\n")),
+            (
+                "another hash",
+                row("demo/mod.py", b"edited by hand\n"),
+                true,
+            ),
             (
                 "another size",
                 format!("demo/mod.py,sha256={digest},{}", size + 1),
+                true,
             ),
-            ("no hash", "demo/mod.py,,".to_string()),
-            ("no hash, a size", format!("demo/mod.py,,{size}")),
+            ("no hash", "demo/mod.py,,".to_string(), false),
+            ("no hash, a size", format!("demo/mod.py,,{size}"), false),
             (
                 "another algorithm",
                 format!("demo/mod.py,sha512={digest},{size}"),
+                false,
             ),
-            ("a legacy md5", format!("demo/mod.py,md5={digest},{size}")),
-            ("two rows", format!("{own}\n{own}")),
+            (
+                "a legacy md5",
+                format!("demo/mod.py,md5={digest},{size}"),
+                false,
+            ),
+            ("two rows", format!("{own}\n{own}"), false),
             (
                 "a quoted hash",
                 format!("demo/mod.py,\"sha256={digest}\",{size}"),
+                false,
             ),
             (
                 "a size that is not plain decimal",
                 format!("demo/mod.py,sha256={digest},0{size}"),
+                false,
             ),
-            ("four fields", format!("{own},extra")),
-            ("two fields", format!("demo/mod.py,sha256={digest}")),
+            ("four fields", format!("{own},extra"), false),
+            ("two fields", format!("demo/mod.py,sha256={digest}"), false),
             (
                 "two padding characters",
                 format!("demo/mod.py,sha256={digest}==,{size}"),
+                true,
             ),
-            ("no row", "demo/other.py,,".to_string()),
+            ("no row", "demo/other.py,,".to_string(), false),
         ];
-        for (case, rows) in cases {
+        for (case, rows, wrong_after_rollback) in cases {
             let site = Site::new();
             site.put("demo/mod.py", ORIGINAL);
             let record = format!("{rows}\n{RECORD_REL},,\n");
@@ -947,10 +1287,20 @@ mod tests {
             );
             assert_eq!(site.record(), record, "{case}");
 
-            // The rollback has nothing of its own to put back, and says
-            // nothing.
+            // The rollback has nothing of its own to put back.
             let payload = site.roll_back(&[("demo/mod.py", Some(ORIGINAL))]).await;
-            assert!(payload.is_none(), "{case}: {payload:?}");
+            match (&payload, wrong_after_rollback) {
+                (None, false) => {}
+                (Some(payload), true) => {
+                    assert!(payload.files.is_empty(), "{case}");
+                    assert!(
+                        stale(payload).contains("rows of restored files do not describe them"),
+                        "{case}: {}",
+                        stale(payload)
+                    );
+                }
+                _ => panic!("{case}: {payload:?}"),
+            }
             assert_eq!(site.record(), record, "{case}");
         }
     }
@@ -1012,9 +1362,7 @@ mod tests {
         std::fs::write(egg.join("installed-files.txt"), "../demo/mod.py\n").unwrap();
         std::fs::create_dir_all(root.join("demo")).unwrap();
         std::fs::write(root.join("demo/mod.py"), PATCHED).unwrap();
-        let payload = fixup(PURL, &root, &keys(&["demo/mod.py"]), None)
-            .await
-            .unwrap();
+        let payload = fixup(PURL, &root, &keys(&["demo/mod.py"])).await.unwrap();
         assert!(payload.files.is_empty());
         assert!(stale(&payload).contains("has no .dist-info/RECORD"));
         assert_eq!(
@@ -1024,7 +1372,7 @@ mod tests {
 
         // No metadata at all.
         let bare = tempfile::tempdir().unwrap();
-        let payload = fixup(PURL, bare.path(), &keys(&["demo/mod.py"]), None)
+        let payload = fixup(PURL, bare.path(), &keys(&["demo/mod.py"]))
             .await
             .unwrap();
         assert!(stale(&payload).contains("has no .dist-info/RECORD"));
@@ -1068,9 +1416,12 @@ mod tests {
         symlink(&store, root.join(DIST_INFO)).unwrap();
         std::fs::write(root.join("demo/mod.py"), ORIGINAL).unwrap();
         let files = keys(&["demo/mod.py"]);
-        let pre = snapshot(PURL, &root, &files).await;
+        let pre = snapshot(PURL, &root, &files, &[]).await.unwrap();
         std::fs::write(root.join("demo/mod.py"), PATCHED).unwrap();
-        let payload = fixup(PURL, &root, &files, pre.as_ref()).await.unwrap();
+        let payload = sync(PURL, &root, &files, &pre, None, Run::Applied)
+            .await
+            .0
+            .unwrap();
         assert!(payload.files.is_empty());
         assert!(stale(&payload).contains("is a symbolic link or not a regular file"));
         assert_eq!(std::fs::read_to_string(store.join(RECORD)).unwrap(), record);
@@ -1190,8 +1541,75 @@ mod tests {
                 );
                 assert!(payload.advisory.is_none());
                 assert_eq!(site.verify_hashed_rows(), 1);
+                let payload = site
+                    .roll_back(&[("demo/mod.py", Some(ORIGINAL))])
+                    .await
+                    .unwrap();
+                assert!(payload.advisory.is_none(), "a rollback needs no note");
+                assert_eq!(site.record(), record);
             }
         }
+    }
+
+    /// What an interrupted `RECORD` write left in the `.dist-info` (a
+    /// stage that was never renamed, an original that was never dropped)
+    /// is removed by the next run that looks at the `RECORD`, however soon
+    /// it comes: the run that finishes a killed one follows it by seconds,
+    /// and a rollback may be the last run to look. An uninstall removes
+    /// what `RECORD` lists: such a file would keep the `.dist-info`, and
+    /// with it the distribution, listed as installed.
+    #[tokio::test]
+    async fn leftovers_of_an_interrupted_record_write_are_removed_by_the_next_run() {
+        let listed = |site: &Site| {
+            let mut names: Vec<String> = std::fs::read_dir(site.path(DIST_INFO))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let uuid = uuid::Uuid::new_v4();
+        // Not `RECORD`'s: the only copy of what a failed undo could not put
+        // back, a fresh stage of a file the patch itself replaces (another
+        // run may be about to rename it), and names that are not stages.
+        let others = [
+            format!(".socket-kept-RECORD-{uuid}"),
+            format!(".socket-stage-METADATA-{uuid}"),
+            ".socket-stage-RECORD-notes".to_string(),
+            format!(".socket-stage-RECORD.bak-{uuid}"),
+        ];
+        let stage = |site: &Site| {
+            for name in [
+                format!(".socket-stage-RECORD-{uuid}"),
+                format!(".socket-orig-RECORD-{uuid}"),
+            ]
+            .iter()
+            .chain(&others)
+            {
+                site.put(&format!("{DIST_INFO}/{name}"), b"left by a killed run\n");
+            }
+        };
+        let mut expected: Vec<String> = others.to_vec();
+        expected.extend(["METADATA".to_string(), "RECORD".to_string()]);
+        expected.sort();
+
+        // A run that writes files (the engine's own write).
+        let site = Site::new();
+        site.put("demo/mod.py", ORIGINAL);
+        site.set_record(&format!("{}\n", row("demo/mod.py", ORIGINAL)));
+        stage(&site);
+        let patch = Patch::new(&site, &[("demo/mod.py", Some(ORIGINAL), PATCHED)]);
+        patch.apply(&site).await;
+        assert_eq!(listed(&site), expected);
+        assert_eq!(site.record(), format!("{}\n", row("demo/mod.py", PATCHED)));
+
+        // A run that finds nothing to write, and a rollback.
+        stage(&site);
+        patch.apply(&site).await;
+        assert_eq!(listed(&site), expected);
+        stage(&site);
+        patch.roll_back(&site).await;
+        assert_eq!(listed(&site), expected);
     }
 
     /// Rows that already describe the patched files are not written again
@@ -1285,14 +1703,9 @@ mod tests {
         site.put("demo/added.py", b"added\n");
         let record = format!("{}\n", row("demo/mod.py", ORIGINAL));
         site.set_record(&record);
-        let payload = fixup(
-            PURL,
-            &site.root,
-            &keys(&["demo/mod.py", "demo/added.py"]),
-            None,
-        )
-        .await
-        .unwrap();
+        let payload = fixup(PURL, &site.root, &keys(&["demo/mod.py", "demo/added.py"]))
+            .await
+            .unwrap();
         assert!(payload.files.is_empty());
         assert!(stale(&payload).contains("were left as they are"));
         assert_eq!(site.record(), record);
@@ -1308,14 +1721,17 @@ mod tests {
         site.set_record(&format!("{}\n", row("demo/mod.py", ORIGINAL)));
 
         let files = keys(&["package/demo/mod.py", "../outside.py"]);
-        let pre = snapshot(PURL, &site.root, &files).await.unwrap();
+        let pre = snapshot(PURL, &site.root, &files, &[]).await.unwrap();
         assert_eq!(
-            pre.files.keys().collect::<Vec<_>>(),
+            pre.was.keys().collect::<Vec<_>>(),
             ["demo/mod.py"],
             "the escaping key is never read"
         );
         site.put("demo/mod.py", PATCHED);
-        let payload = fixup(PURL, &site.root, &files, Some(&pre)).await.unwrap();
+        let payload = sync(PURL, &site.root, &files, &pre, None, Run::Applied)
+            .await
+            .0
+            .unwrap();
         assert!(payload.advisory.is_none());
         assert_eq!(site.record(), format!("{}\n", row("demo/mod.py", PATCHED)));
     }
@@ -1325,12 +1741,12 @@ mod tests {
         let site = Site::new();
         site.put("demo/mod.py", ORIGINAL);
         let files = keys(&["demo/mod.py", "demo/added.py"]);
-        assert!(snapshot("pkg:npm/demo@1.0.0", &site.root, &files)
+        assert!(snapshot("pkg:npm/demo@1.0.0", &site.root, &files, &[])
             .await
             .is_none());
-        let pre = snapshot(PURL, &site.root, &files).await.unwrap();
-        assert_eq!(pre.files["demo/mod.py"], State::File(Content::of(ORIGINAL)));
-        assert_eq!(pre.files["demo/added.py"], State::Absent);
+        let pre = snapshot(PURL, &site.root, &files, &[]).await.unwrap();
+        assert_eq!(pre.was["demo/mod.py"], State::File(Content::of(ORIGINAL)));
+        assert_eq!(pre.was["demo/added.py"], State::Absent);
     }
 
     // ── through the patch engine ─────────────────────────────────────
@@ -1543,6 +1959,311 @@ mod tests {
         assert_eq!(site.record(), original);
     }
 
+    // ── a run that was interrupted, and the run after it ─────────────
+
+    const OTHER_ORIGINAL: &[u8] = b"def g():\n    return 'original too'\n";
+    const OTHER_PATCHED: &[u8] = b"def g():\n    return 'patched too'\n";
+    const ADDED: &[u8] = b"# a module the patch adds\n";
+
+    /// One file of a patch: its key, its bytes before (`None` for a file
+    /// the patch adds) and after.
+    type PatchedFile<'a> = (&'a str, Option<&'a [u8]>, &'a [u8]);
+
+    /// A patch of `demo`, with every blob stored.
+    struct Patch {
+        files: HashMap<String, PatchFileInfo>,
+        blobs: PathBuf,
+    }
+
+    impl Patch {
+        fn new(site: &Site, entries: &[PatchedFile<'_>]) -> Self {
+            let blobs = site.root.parent().unwrap().join("blobs");
+            std::fs::create_dir_all(&blobs).unwrap();
+            let mut files = HashMap::new();
+            for (key, before, after) in entries {
+                for bytes in before.iter().chain([after]) {
+                    std::fs::write(blobs.join(git_hash(bytes)), bytes).unwrap();
+                }
+                files.insert(
+                    key.to_string(),
+                    PatchFileInfo {
+                        before_hash: before.map(git_hash).unwrap_or_default(),
+                        after_hash: git_hash(after),
+                    },
+                );
+            }
+            Self { files, blobs }
+        }
+
+        fn drop_blob(&self, bytes: &[u8]) {
+            std::fs::remove_file(self.blobs.join(git_hash(bytes))).unwrap();
+        }
+
+        async fn apply(&self, site: &Site) -> crate::patch::apply::ApplyResult {
+            let result = apply_package_patch(
+                ReadScope::Workspace,
+                PURL,
+                &site.root,
+                &self.files,
+                &PatchSources::blobs_only(&self.blobs),
+                false,
+                MismatchPolicy::Strict,
+            )
+            .await;
+            assert!(result.success, "{:?}", result.error);
+            result
+        }
+
+        async fn roll_back(&self, site: &Site) -> crate::patch::rollback::RollbackResult {
+            let result = rollback_package_patch(
+                ReadScope::Workspace,
+                PURL,
+                &site.root,
+                &self.files,
+                &self.blobs,
+                false,
+            )
+            .await;
+            assert!(result.success, "{:?}", result.error);
+            result
+        }
+    }
+
+    /// `demo` with two modules and the `RECORD` pip wrote for them, and a
+    /// patch that replaces both and adds a third.
+    fn two_file_install() -> (Site, Patch, String) {
+        let site = Site::new();
+        site.put("demo/a.py", ORIGINAL);
+        site.put("demo/b.py", OTHER_ORIGINAL);
+        let original = format!(
+            "{}\r\n{}\r\n{RECORD_REL},,\r\n",
+            row("demo/a.py", ORIGINAL),
+            row("demo/b.py", OTHER_ORIGINAL)
+        );
+        site.set_record(&original);
+        let patch = Patch::new(
+            &site,
+            &[
+                ("demo/_added.py", None, ADDED),
+                ("demo/a.py", Some(ORIGINAL), PATCHED),
+                ("demo/b.py", Some(OTHER_ORIGINAL), OTHER_PATCHED),
+            ],
+        );
+        (site, patch, original)
+    }
+
+    fn patched_record() -> String {
+        format!(
+            "{}\r\n{}\r\n{RECORD_REL},,\r\n{}\r\n",
+            row("demo/a.py", PATCHED),
+            row("demo/b.py", OTHER_PATCHED),
+            row("demo/_added.py", ADDED)
+        )
+    }
+
+    fn sidecar_files(sidecar: &Option<crate::patch::sidecars::SidecarRecord>) -> Vec<&str> {
+        sidecar
+            .iter()
+            .flat_map(|record| &record.files)
+            .map(|file| file.path.as_str())
+            .collect()
+    }
+
+    /// A rollback killed between two of its renames leaves some files
+    /// restored and the others patched, under rows that all describe the
+    /// patched bytes. The run after it restores the rest, and puts back
+    /// the rows of the files the first run restored as well: what they
+    /// held is read from the stored blobs of the patch.
+    #[tokio::test]
+    async fn a_rollback_interrupted_between_files_is_finished_by_the_next_run() {
+        let (site, patch, original) = two_file_install();
+        patch.apply(&site).await;
+        assert_eq!(site.record(), patched_record());
+
+        // What the killed run got done: the added file and `a.py`.
+        std::fs::remove_file(site.path("demo/_added.py")).unwrap();
+        site.put("demo/a.py", ORIGINAL);
+
+        let result = patch.roll_back(&site).await;
+        assert_eq!(result.files_rolled_back, ["demo/b.py"]);
+        assert_eq!(sidecar_files(&result.sidecar), [RECORD_REL]);
+        assert!(result.sidecar.unwrap().advisory.is_none());
+        assert_eq!(site.record(), original);
+    }
+
+    /// The same rerun without the blob that says what a restored file held:
+    /// its row cannot be shown to be the patch's, stays as it is, and the
+    /// rollback says that `RECORD` does not describe the file.
+    #[tokio::test]
+    async fn a_rollback_rerun_that_cannot_repair_a_row_says_so() {
+        let (site, patch, _) = two_file_install();
+        patch.apply(&site).await;
+        site.put("demo/a.py", ORIGINAL);
+        patch.drop_blob(PATCHED);
+
+        let result = patch.roll_back(&site).await;
+        let sidecar = result.sidecar.expect("the rows put back, and the one left");
+        assert_eq!(sidecar.files.len(), 1);
+        let advisory = sidecar.advisory.expect("a row still describes other bytes");
+        assert_eq!(advisory.code, SidecarAdvisoryCode::PypiRecordStale);
+        assert_eq!(advisory.severity, SidecarSeverity::Warning);
+        assert!(
+            advisory.message.contains("do not describe"),
+            "{}",
+            advisory.message
+        );
+        assert_eq!(
+            site.record(),
+            format!(
+                "{}\r\n{}\r\n{RECORD_REL},,\r\n",
+                row("demo/a.py", PATCHED),
+                row("demo/b.py", OTHER_ORIGINAL)
+            ),
+            "b.py and the added file are put back; a.py's row is left"
+        );
+    }
+
+    /// A rollback killed after its last rename, before `RECORD` was
+    /// written: every file is original under rows of the patched bytes.
+    /// The run after it writes no file, and still puts the rows back.
+    #[tokio::test]
+    async fn a_rollback_interrupted_before_record_is_finished_by_the_next_run() {
+        let (site, patch, original) = two_file_install();
+        patch.apply(&site).await;
+        std::fs::remove_file(site.path("demo/_added.py")).unwrap();
+        site.put("demo/a.py", ORIGINAL);
+        site.put("demo/b.py", OTHER_ORIGINAL);
+
+        let result = patch.roll_back(&site).await;
+        assert!(result.files_rolled_back.is_empty());
+        assert_eq!(sidecar_files(&result.sidecar), [RECORD_REL]);
+        assert_eq!(site.record(), original);
+
+        // Nothing left to do.
+        let result = patch.roll_back(&site).await;
+        assert!(result.sidecar.is_none(), "{:?}", result.sidecar);
+        assert_eq!(site.record(), original);
+    }
+
+    /// An apply killed between two of its renames: the added file is
+    /// there, with no row, and one module is patched under its old row.
+    /// The run after it patches the rest, lists the added file (the patch
+    /// record says it is new) and rewrites the old row (it describes the
+    /// stored before-blob).
+    #[tokio::test]
+    async fn an_apply_interrupted_between_files_is_finished_by_the_next_run() {
+        let (site, patch, _) = two_file_install();
+        site.put("demo/_added.py", ADDED);
+        site.put("demo/a.py", PATCHED);
+
+        let result = patch.apply(&site).await;
+        assert_eq!(result.files_patched, ["demo/b.py"]);
+        assert_eq!(sidecar_files(&result.sidecar), [RECORD_REL]);
+        assert!(result.sidecar.unwrap().advisory.is_none());
+        assert_eq!(site.record(), patched_record());
+        assert_eq!(site.verify_hashed_rows(), 3);
+    }
+
+    /// An apply killed after its last rename: every file is patched and
+    /// `RECORD` is the installer's. The run after it writes no file, and
+    /// still brings `RECORD` in line.
+    #[tokio::test]
+    async fn an_apply_interrupted_before_record_is_finished_by_the_next_run() {
+        let (site, patch, _) = two_file_install();
+        site.put("demo/_added.py", ADDED);
+        site.put("demo/a.py", PATCHED);
+        site.put("demo/b.py", OTHER_PATCHED);
+
+        let result = patch.apply(&site).await;
+        assert!(result.files_patched.is_empty());
+        assert_eq!(sidecar_files(&result.sidecar), [RECORD_REL]);
+        assert!(result.sidecar.unwrap().advisory.is_none());
+        assert_eq!(site.record(), patched_record());
+
+        let result = patch.apply(&site).await;
+        assert!(result.sidecar.is_none(), "{:?}", result.sidecar);
+    }
+
+    /// The same rerun on a machine that holds only the patched blobs (an
+    /// apply downloads no before-blob): the added file is listed, which
+    /// needs none, and the rows of the replaced files stay, with an
+    /// advisory that names the remedy instead of blaming someone else's
+    /// row. It is repeated by every run until the rows are in line.
+    #[tokio::test]
+    async fn an_apply_rerun_without_the_before_blobs_lists_added_files_and_says_so() {
+        let (site, patch, _) = two_file_install();
+        site.put("demo/_added.py", ADDED);
+        site.put("demo/a.py", PATCHED);
+        patch.drop_blob(ORIGINAL);
+
+        for run in 0..2 {
+            let result = patch.apply(&site).await;
+            let sidecar = result
+                .sidecar
+                .unwrap_or_else(|| panic!("run {run}: no record"));
+            let advisory = sidecar.advisory.expect("a.py's row is still the old one");
+            assert_eq!(advisory.code, SidecarAdvisoryCode::PypiRecordStale);
+            assert!(
+                advisory.message.contains("an earlier run")
+                    && advisory.message.contains("socket-patch rollback"),
+                "run {run}: {}",
+                advisory.message
+            );
+            assert_eq!(
+                site.record(),
+                format!(
+                    "{}\r\n{}\r\n{RECORD_REL},,\r\n{}\r\n",
+                    row("demo/a.py", ORIGINAL),
+                    row("demo/b.py", OTHER_PATCHED),
+                    row("demo/_added.py", ADDED)
+                ),
+                "run {run}"
+            );
+        }
+
+        // The remedy the advisory names: the rollback fetches the
+        // before-blobs (here: they are put back), and the apply after it
+        // rewrites every row.
+        std::fs::write(patch.blobs.join(git_hash(ORIGINAL)), ORIGINAL).unwrap();
+        patch.roll_back(&site).await;
+        let result = patch.apply(&site).await;
+        assert!(result.sidecar.unwrap().advisory.is_none());
+        assert_eq!(site.record(), patched_record());
+    }
+
+    /// A distribution with both a `.dist-info` and a leftover `.egg-info`
+    /// of the same release has a `RECORD`: the `.dist-info` is the one
+    /// looked in, whichever the directory lists first.
+    #[tokio::test]
+    async fn a_dist_info_is_preferred_over_an_egg_info_of_the_same_release() {
+        let site = Site::new();
+        // Several names, so that one of them is listed before the
+        // `.dist-info` on any filesystem.
+        for name in [
+            "demo-1.0-py3.8.egg-info",
+            "demo-1.0-py3.9.egg-info",
+            "demo-1.0-py3.10.egg-info",
+            "demo-1.0-py3.11.egg-info",
+            "demo-1.0-py3.12.egg-info",
+            "demo-1.0-py3.13.egg-info",
+            "demo-1.0.egg-info",
+            "Demo-1.0-py3.7.egg-info",
+        ] {
+            site.put(
+                &format!("{name}/PKG-INFO"),
+                b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n",
+            );
+        }
+        site.put("demo/a.py", ORIGINAL);
+        site.set_record(&format!("{}\n", row("demo/a.py", ORIGINAL)));
+        let patch = Patch::new(&site, &[("demo/a.py", Some(ORIGINAL), PATCHED)]);
+
+        let result = patch.apply(&site).await;
+        assert_eq!(sidecar_files(&result.sidecar), [RECORD_REL]);
+        assert!(result.sidecar.unwrap().advisory.is_none());
+        assert_eq!(site.record(), format!("{}\n", row("demo/a.py", PATCHED)));
+    }
+
     /// The `RECORD` keeps its mode, and no stage or set-aside copy is left
     /// in the `.dist-info`.
     #[cfg(unix)]
@@ -1555,16 +2276,36 @@ mod tests {
         let record = site.path(RECORD_REL);
         std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o640)).unwrap();
 
+        let check = |when: &str| {
+            assert_eq!(
+                std::fs::metadata(&record).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "{when}"
+            );
+            let mut names: Vec<String> = std::fs::read_dir(site.path(DIST_INFO))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["METADATA", "RECORD"], "{when}");
+        };
+        // Written on its own (a run that writes no other file).
         site.apply(&[("demo/mod.py", PATCHED)]).await.unwrap();
+        check("its own write");
+        site.roll_back(&[("demo/mod.py", Some(ORIGINAL))])
+            .await
+            .unwrap();
+        // Staged in the package's write, through the engine.
+        let patch = Patch::new(&site, &[("demo/mod.py", Some(ORIGINAL), PATCHED)]);
         assert_eq!(
-            std::fs::metadata(&record).unwrap().permissions().mode() & 0o777,
-            0o640
+            sidecar_files(&patch.apply(&site).await.sidecar),
+            [RECORD_REL]
         );
-        let mut names: Vec<String> = std::fs::read_dir(site.path(DIST_INFO))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["METADATA", "RECORD"]);
+        check("the package's write");
+        assert_eq!(
+            sidecar_files(&patch.roll_back(&site).await.sidecar),
+            [RECORD_REL]
+        );
+        check("the rollback's write");
     }
 }
