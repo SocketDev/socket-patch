@@ -348,14 +348,46 @@ fn scan_json(proj: &Path, api: &str, extra: &[&str]) -> (i32, Value) {
     (code, env)
 }
 
-/// The run's hosted events (`details.mode: "hosted"`), in envelope order.
+/// The run's hosted events (`details.mode: "hosted"`), in envelope order,
+/// without `details.pinChanged`, which [`pin_changes`] reads: the tests
+/// compare the rest of each event exactly. The event of every confirmed
+/// pin (`applied`, or `verified` on a dry run) carries the key and no
+/// other event does: not a skip, and not the advisory event of a build
+/// left on upstream's gem, which names no patch in place.
 fn hosted_events(env: &Value) -> Vec<Value> {
-    env["events"]
+    let mut events: Vec<Value> = env["events"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|event| event["details"]["mode"] == "hosted")
         .cloned()
+        .collect();
+    for event in &mut events {
+        let confirmed = event["action"] == "applied" || event["action"] == "verified";
+        let said = event["details"]
+            .as_object_mut()
+            .and_then(|details| details.remove("pinChanged"));
+        assert_eq!(
+            said.is_some(),
+            confirmed,
+            "`pinChanged` is on the event of a confirmed pin alone: {env}"
+        );
+    }
+    events
+}
+
+/// `details.pinChanged` of each confirmed pin's event (`applied` /
+/// `verified`), in envelope order. A gem the lock names as platform builds
+/// has one pin, the gem patch's: every patched build's event says that
+/// pin's change, whatever patch the build itself holds.
+fn pin_changes(env: &Value) -> Vec<Option<bool>> {
+    env["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|event| event["details"]["mode"] == "hosted")
+        .filter(|event| event["action"] == "applied" || event["action"] == "verified")
+        .map(|event| event["details"]["pinChanged"].as_bool())
         .collect()
 }
 
@@ -499,6 +531,7 @@ async fn a_gem_moves_as_soon_as_one_locked_build_is_patched() {
         ],
         "{env}"
     );
+    assert_eq!(pin_changes(&env), [Some(true)], "the planned move: {env}");
     let (code, stdout, _) = hosted(proj.path(), &api, &["scan"], &["--dry-run"]);
     assert_eq!(code, 0, "{stdout}");
     assert!(
@@ -618,10 +651,12 @@ async fn later_runs_report_what_changed_since() {
     assert_eq!(code, 0, "{env}");
     let first_lock = read(proj.path(), "Gemfile.lock");
     assert_eq!(first_lock, hosted_lock(&index, ARM_UPSTREAM, LINUX_PATCHED));
+    assert_eq!(pin_changes(&env), [Some(true)], "the gem moved: {env}");
 
     // The same snapshot again.
     let (code, env) = scan_json(proj.path(), &api, &[]);
     assert_eq!(code, 0, "{env}");
+    assert_eq!(pin_changes(&env), [Some(false)], "nothing rewritten: {env}");
     assert_eq!(read(proj.path(), "Gemfile.lock"), first_lock);
     assert_eq!(read(proj.path(), "Gemfile"), hosted_gemfile(&index));
     assert_eq!(env["redirect"]["rewrittenFiles"], json!([]), "{env}");
@@ -673,6 +708,9 @@ async fn later_runs_report_what_changed_since() {
         ],
         "{env}"
     );
+    // The gem's one pin moved to the newer snapshot: both builds say so,
+    // the one that was patched before as well.
+    assert_eq!(pin_changes(&env), [Some(true), Some(true)], "{env}");
     let (code, stdout, stderr) = hosted(human.path(), &api, &["scan"], &[]);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
     assert!(
@@ -3071,6 +3109,7 @@ async fn a_gem_locked_as_its_ruby_gem_alone_stays_on_the_registry_without_a_snap
         let (code, env) = scan_json(proj.path(), &api, &[]);
         assert_eq!(code, 0, "{env}");
         assert_eq!(hosted_events(&env), [pinned_event.clone()], "{env}");
+        assert_eq!(pin_changes(&env), [Some(true)], "{env}");
         let (gemfile, lock) = (
             read(proj.path(), "Gemfile"),
             read(proj.path(), "Gemfile.lock"),

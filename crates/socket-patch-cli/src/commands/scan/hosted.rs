@@ -27,6 +27,7 @@ use socket_patch_core::formats::gem::GemBuild;
 use super::{discover_selected, emit_scan, scan_envelope, ScanArgs};
 
 mod nuget;
+mod pin_changes;
 mod python;
 mod takeover;
 
@@ -129,12 +130,26 @@ pub(crate) const MIRROR_PIN_NOT_MOVED: &str = "redirect_mirror_pin_not_moved";
 /// writing, so they leave a direct pin alone as a source the user chose.
 /// Without this the run would report such a patch with only the
 /// rewriter's own, unrelated-looking reason.
+///
+/// The Bun rewriters name such a pin themselves
+/// ([`BunPatchShapedPin`](socket_patch_core::patch::redirect::BunPatchShapedPin)),
+/// which is how one inside a binary `bun.lockb` is seen at all. They take
+/// it for a user's tarball, since they know no host but the mirror; for a
+/// pin on a patch server of this run that warning is retracted from
+/// `rewrite` here, because the copy is the patched one, and this warning is
+/// given in its place, also when another copy of the package was pinned
+/// on the mirror: the lock still fetches this one from the patch server.
+/// `rollback` refuses a `bun.lockb` pin, so the remedy there is the lock
+/// as it was before the pin.
 fn mirror_pins_not_moved(
     mirror_sources: &socket_patch_core::hosted::engine::MirrorSources,
     candidates: &[socket_patch_core::hosted::engine::Candidate],
     confirmed: &[(String, String)],
     files: &std::collections::BTreeMap<String, String>,
+    rewrite: &mut socket_patch_core::patch::redirect::RewriteResult,
 ) -> Vec<socket_patch_core::patch::redirect::RewriteWarning> {
+    use socket_patch_core::vex::discover::hosted_host_in_text;
+
     // By origin: an earlier pin of the patch may carry another grant token
     // in its path.
     let served: Vec<String> = mirror_sources
@@ -144,35 +159,53 @@ fn mirror_pins_not_moved(
         .into_iter()
         .collect();
     let mirrored: std::collections::BTreeSet<&str> = mirror_sources.mirrored_urls().collect();
-    candidates
+    let mut retracted = Vec::new();
+    let warnings = candidates
         .iter()
         .filter(|c| mirrored.contains(c.dep.artifact_url.as_str()))
-        .filter(|c| !confirmed.iter().any(|(_, uuid)| uuid == &c.dep.patch_uuid))
         .filter_map(|c| {
-            let (file, host) = files.iter().find_map(|(path, text)| {
-                socket_patch_core::vex::discover::hosted_host_in_text(
-                    text,
-                    &c.dep.patch_uuid,
-                    &served,
-                )
-                .map(|host| (path, host))
-            })?;
-            Some(socket_patch_core::hosted::engine::warning(
-                MIRROR_PIN_NOT_MOVED,
+            let uuid = c.dep.patch_uuid.as_str();
+            let bun = rewrite
+                .bun_patch_shaped_pins
+                .iter()
+                .filter(|pin| pin.patch_uuid == uuid)
+                .filter_map(|pin| Some((pin, hosted_host_in_text(&pin.url, uuid, &served)?)))
+                .collect::<Vec<_>>();
+            retracted.extend(bun.iter().map(|(pin, _)| pin.warning.clone()));
+            let (file, host) = match bun.into_iter().next() {
+                Some((pin, host)) => (pin.file.as_str(), host),
+                None if confirmed.iter().any(|(_, done)| done == uuid) => return None,
+                None => files.iter().find_map(|(path, text)| {
+                    hosted_host_in_text(text, uuid, &served).map(|host| (path.as_str(), host))
+                })?,
+            };
+            let remedy = if file == "bun.lockb" {
+                "restore bun.lockb to its content before the pin (from version control: \
+                 `socket-patch rollback` cannot restore a pin in a binary lock) and then run \
+                 this command again"
+                    .to_string()
+            } else {
                 format!(
-                    "{}: {file} pins it directly on {host}, and a pin in that file cannot be \
-                     moved onto the patch mirror {} in place, so it was left as it is; run \
-                     `socket-patch rollback {}` and then this command again",
-                    c.purl,
-                    mirror_sources.base(),
+                    "run `socket-patch rollback {}` and then this command again",
                     // As `rollback` selects a hosted pin: no qualifiers.
                     crate::ui::shell_word(socket_patch_core::utils::purl::strip_purl_qualifiers(
                         &c.purl
                     ))
+                )
+            };
+            Some(socket_patch_core::hosted::engine::warning(
+                MIRROR_PIN_NOT_MOVED,
+                format!(
+                    "{}: {file} pins it directly on {host}, and a pin in that file cannot be \
+                     moved onto the patch mirror {} in place, so it was left as it is; {remedy}",
+                    c.purl,
+                    mirror_sources.base(),
                 ),
             ))
         })
-        .collect()
+        .collect();
+    rewrite.warnings.retain(|w| !retracted.contains(w));
+    warnings
 }
 
 /// Ask the patch mirror about every mirrored pin this run would newly
@@ -401,9 +434,10 @@ pub(super) fn record_hosted_events(
     unconfirmed: &[(String, String)],
     skipped: &[socket_patch_core::hosted::engine::SkippedPatch],
     dry_run: bool,
+    changes: &pin_changes::PinChanges<'_>,
 ) {
     use socket_patch_core::hosted::engine::GEM_UPSTREAM_BUILD_KEPT;
-    for event in hosted_events(reports, unconfirmed, skipped, dry_run) {
+    for event in hosted_events(reports, unconfirmed, skipped, dry_run, Some(changes)) {
         if event.error_code.as_deref() == Some(GEM_UPSTREAM_BUILD_KEPT) {
             env.events.push(event);
         } else {
@@ -462,6 +496,7 @@ fn hosted_events(
     unconfirmed: &[(String, String)],
     skipped: &[socket_patch_core::hosted::engine::SkippedPatch],
     dry_run: bool,
+    changes: Option<&pin_changes::PinChanges<'_>>,
 ) -> Vec<PatchEvent> {
     use socket_patch_core::hosted::engine::{
         gem_upstream_build_kept_detail, GEM_UPSTREAM_BUILD_KEPT,
@@ -486,18 +521,29 @@ fn hosted_events(
                     ),
                 ),
             };
+            let mut details = serde_json::Map::new();
             if let Some(gem_fix) = &report.gem_fix {
-                let mut details = serde_json::json!({ "gemFix": gem_fix });
+                details.insert("gemFix".to_string(), serde_json::json!(gem_fix));
                 if let Some(platform) = &report.platform {
-                    details["platform"] = serde_json::json!(platform);
+                    details.insert("platform".to_string(), serde_json::json!(platform));
                 }
                 if report.newly_patched {
-                    details["newlyPatched"] = serde_json::json!(true);
+                    details.insert("newlyPatched".to_string(), serde_json::json!(true));
                 }
                 if report.withdrawn {
-                    details["withdrawn"] = serde_json::json!(true);
+                    details.insert("withdrawn".to_string(), serde_json::json!(true));
                 }
-                event.details = Some(details);
+            }
+            // On a confirmed pin's event alone: the advisory event of a
+            // build left on upstream's gem names no patch in place.
+            if let (Some(changes), Some(_)) = (changes, &report.uuid) {
+                details.insert(
+                    "pinChanged".to_string(),
+                    serde_json::json!(pin_changes::of_report(changes, report)),
+                );
+            }
+            if !details.is_empty() {
+                event.details = Some(serde_json::Value::Object(details));
             }
             event
         })
@@ -1740,7 +1786,6 @@ fn discovery_after_writes<'d>(
             discovery,
             view_only,
         }) => (Some(&**discovery), *view_only),
-        // The gate read `prior` itself (see `engine::rewrite`).
         Some(FinalDiscovery::Prior) | None => (None, false),
     };
     let candidate = match written {
@@ -2197,6 +2242,16 @@ async fn run_redirect_selected_untracked(
     // both consumers.
     let mut vendor_state = socket_patch_core::vendor::load_state(&common.cwd).await;
 
+    let current_prior = rollout
+        .as_ref()
+        .and_then(|gate| gate.prior)
+        .and_then(|prior| prior.still_current());
+    let before_pins = if common.json && !candidates.is_empty() {
+        Some(pin_changes::before_rewrite(common, &candidates, current_prior).await)
+    } else {
+        None
+    };
+
     // Every project write of this run — a takeover's vendored reverts, the
     // hosted pins and the vendored ledger — is staged in one group commit
     // and reaches the disk at once, after every check has passed (see
@@ -2533,11 +2588,7 @@ async fn run_redirect_selected_untracked(
     // (a concurrent writer that finished before the lock was taken shows up
     // here). It was made with `patch_server_origins`
     // (`discover_wiring`).
-    let prior_discovery = rollout
-        .as_ref()
-        .and_then(|gate| gate.prior)
-        .filter(|_| !takeover.is_staged())
-        .and_then(|prior| prior.still_current());
+    let prior_discovery = current_prior.filter(|_| !takeover.is_staged());
     // The cargo configs cargo reads for a build here (the project's, every
     // parent directory's and `$CARGO_HOME`'s): a directory source or local
     // registry in any of them refuses the cargo rewrite like a project one.
@@ -2697,6 +2748,7 @@ async fn run_redirect_selected_untracked(
         &candidates,
         &done.confirmed,
         &done.files,
+        &mut done.rewrite,
     ));
     let takeover::Finished {
         warnings: takeover_pre_warnings,
@@ -2752,7 +2804,7 @@ async fn run_redirect_selected_untracked(
     // files the overlay creates or removes (see `discovery_after_writes`).
     // Taken before the commit, while the disk is still as discovery saw it.
     let mut created_paths: Vec<String> = Vec::new();
-    if !common.dry_run {
+    if !common.dry_run || before_pins.is_some() {
         let on_disk = |rel: &str| {
             let path = common.cwd.join(rel);
             async move {
@@ -3244,6 +3296,7 @@ async fn run_redirect_selected_untracked(
                     &unconfirmed,
                     &skipped,
                     common.dry_run,
+                    None,
                 ),
                 socket_patch_core::telemetry::MODE_HOSTED,
             ),
@@ -3258,7 +3311,37 @@ async fn run_redirect_selected_untracked(
         // tagged `details.mode: "hosted"`, the `redirect` payload, and the
         // engine's warnings hoisted to the top-level `warnings`.
         let mut env = scan_result.take().unwrap_or_else(|| scan_envelope(common));
-        record_hosted_events(&mut env, &reports, &unconfirmed, &skipped, common.dry_run);
+        let changes = if done.rewritten.is_empty() && takeover_files.is_empty() {
+            pin_changes::unchanged(&confirmed)
+        } else {
+            let created: Vec<&str> = created_paths.iter().map(String::as_str).collect();
+            let after = discovery_after_writes(
+                None,
+                done.pin_discovery(),
+                Written::Landed { created: &created },
+                vlt_stale.healed_store.as_ref(),
+            );
+            // A wet run's writes have landed: when the gate's overlay cannot
+            // stand for the project, read it again. A dry run has no disk to
+            // read and reports `null`.
+            let fresh;
+            let after = match after {
+                None if !common.dry_run && before_pins.is_some() => {
+                    fresh = pin_changes::discover_now(common, &candidates).await;
+                    Some(&fresh)
+                }
+                after => after,
+            };
+            pin_changes::compare(before_pins.as_deref(), after, &confirmed)
+        };
+        record_hosted_events(
+            &mut env,
+            &reports,
+            &unconfirmed,
+            &skipped,
+            common.dry_run,
+            &changes,
+        );
         record_registry_cleanup(
             &mut env,
             &registry_removed,
@@ -4907,6 +4990,7 @@ mod tests {
             &[("pkg:npm/a@1.0.0".to_string(), "ua".to_string())],
             &skipped,
             false,
+            &Default::default(),
         );
         env.set_extra("redirect", redirect_block(vec!["package-lock.json".into()]));
         env.warnings.push(prune_ignored_warning());
@@ -4935,6 +5019,11 @@ mod tests {
                 ("applied", "pkg:npm/minimist@1.2.2", None),
             ]
         );
+        assert_eq!(
+            v["events"][2]["details"].get("pinChanged"),
+            Some(&serde_json::Value::Null)
+        );
+        assert!(v["events"][0]["details"].get("pinChanged").is_none());
         assert_eq!(v["summary"]["applied"], 1);
         assert_eq!(v["summary"]["skipped"], 2);
         assert_eq!(
@@ -4945,7 +5034,7 @@ mod tests {
 
         // A dry run previews the pin as `verified`.
         let mut env = Envelope::new(Command::Scan);
-        record_hosted_events(&mut env, &pinned, &[], &[], true);
+        record_hosted_events(&mut env, &pinned, &[], &[], true, &Default::default());
         assert_eq!(env.summary.verified, 1);
         assert_eq!(env.summary.applied, 0);
     }
@@ -4982,6 +5071,11 @@ mod tests {
     /// upstream's gem is an event with no `uuid` that no `summary` count
     /// moves for. The quiet skip of a gem with no patched build is an
     /// ordinary counted skip, and never a warning.
+    ///
+    /// `details.pinChanged` is the change of the gem patch's one pin, which
+    /// every build of the gem goes by: each patched build's event carries
+    /// it, whatever patch the build itself holds, and the event of a build
+    /// left on upstream's gem carries none (no patch is in place there).
     #[test]
     fn hosted_events_report_a_platform_locked_gem_per_build() {
         use crate::json_envelope::{Command, Envelope};
@@ -4999,15 +5093,20 @@ mod tests {
             ),
             ..SkippedPatch::new("pkg:gem/rack@3.1.8", "ur", GEM_NO_PATCHED_BUILD)
         }];
+        let pin = [("pkg:gem/nokogiri@1.19.3".to_string(), BUILD_FIX.to_string())];
+        let changed: super::pin_changes::PinChanges<'_> = pin
+            .iter()
+            .map(|(purl, uuid)| ((purl.as_str(), uuid.as_str()), true))
+            .collect();
         let mut env = Envelope::new(Command::Scan);
-        record_hosted_events(&mut env, &reports, &[], &skipped, false);
+        record_hosted_events(&mut env, &reports, &[], &skipped, false, &changed);
         let v = env.to_value();
         assert_eq!(
             v["events"],
             serde_json::json!([
                 {
                     "action": "applied", "purl": "pkg:gem/nokogiri@1.19.3", "uuid": BUILD_FIX,
-                    "details": {"gemFix": BUILD_FIX, "mode": "hosted"},
+                    "details": {"gemFix": BUILD_FIX, "mode": "hosted", "pinChanged": true},
                 },
                 {
                     "action": "skipped",
@@ -5023,7 +5122,7 @@ mod tests {
                     "uuid": BUILD_LINUX,
                     "details": {
                         "gemFix": BUILD_FIX, "platform": "x86_64-linux-gnu",
-                        "newlyPatched": true, "mode": "hosted",
+                        "newlyPatched": true, "mode": "hosted", "pinChanged": true,
                     },
                 },
                 {
@@ -5045,17 +5144,44 @@ mod tests {
         assert!(v["warnings"].as_array().is_none_or(Vec::is_empty), "{v}");
 
         // A dry run previews each patched build as `verified`; the build
-        // left on upstream's gem is reported the same way.
-        let mut env = Envelope::new(Command::Scan);
-        record_hosted_events(&mut env, &reports, &[], &[], true);
-        assert_eq!((env.summary.verified, env.summary.applied), (2, 0));
-        assert_eq!(env.summary.skipped, 0);
-        assert_eq!(env.events.len(), 3);
+        // left on upstream's gem is reported the same way. A run that
+        // rewrote nothing says so of every patched build, and one that
+        // cannot tell says `null`.
+        for (changes, expected) in [
+            (
+                super::pin_changes::unchanged(&pin),
+                serde_json::json!(false),
+            ),
+            (
+                super::pin_changes::PinChanges::default(),
+                serde_json::Value::Null,
+            ),
+        ] {
+            let mut env = Envelope::new(Command::Scan);
+            record_hosted_events(&mut env, &reports, &[], &[], true, &changes);
+            assert_eq!((env.summary.verified, env.summary.applied), (2, 0));
+            assert_eq!(env.summary.skipped, 0);
+            assert_eq!(env.events.len(), 3);
+            let v = env.to_value();
+            let said: Vec<Option<&serde_json::Value>> = v["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["details"].get("pinChanged"))
+                .collect();
+            assert_eq!(said, [Some(&expected), None, Some(&expected)], "{v}");
+        }
 
         // Telemetry names one patch per package: the pin's.
         let pins = [("pkg:gem/nokogiri@1.19.3".to_string(), BUILD_FIX.to_string())];
         let outcomes = crate::telemetry_outcomes::patch_outcomes_of(
-            &super::hosted_events(&super::pin_reports_by_package(&pins), &[], &skipped, false),
+            &super::hosted_events(
+                &super::pin_reports_by_package(&pins),
+                &[],
+                &skipped,
+                false,
+                None,
+            ),
             socket_patch_core::telemetry::MODE_HOSTED,
         );
         let named: Vec<(&str, &str, Option<&str>)> = outcomes
@@ -5272,7 +5398,14 @@ mod tests {
 
         // The event: uncounted, with the flag and the reason.
         let mut env = Envelope::new(Command::Scan);
-        record_hosted_events(&mut env, &[arm(None, false), linux], &[], &[], false);
+        record_hosted_events(
+            &mut env,
+            &[arm(None, false), linux],
+            &[],
+            &[],
+            false,
+            &Default::default(),
+        );
         let v = env.to_value();
         assert_eq!(
             v["events"],

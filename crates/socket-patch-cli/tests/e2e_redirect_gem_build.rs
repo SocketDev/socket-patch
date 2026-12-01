@@ -8346,7 +8346,10 @@ fn bundle_ok(dir: &Path, args: &[&str]) {
 }
 
 /// The hosted events of a run (`details.mode: "hosted"`), by the platform
-/// they name (the ruby gem's, which names none, first).
+/// they name (the ruby gem's, which names none, first), without
+/// `details.pinChanged`: the tests compare the rest of each event exactly.
+/// The event of every confirmed pin (`applied` / `verified`) carries the
+/// key and no other event does.
 fn hosted_events(env: &serde_json::Value) -> Vec<serde_json::Value> {
     let mut events: Vec<serde_json::Value> = env["events"]
         .as_array()
@@ -8355,6 +8358,17 @@ fn hosted_events(env: &serde_json::Value) -> Vec<serde_json::Value> {
         .filter(|event| event["details"]["mode"] == "hosted")
         .cloned()
         .collect();
+    for event in &mut events {
+        let confirmed = event["action"] == "applied" || event["action"] == "verified";
+        let said = event["details"]
+            .as_object_mut()
+            .and_then(|details| details.remove("pinChanged"));
+        assert_eq!(
+            said.is_some(),
+            confirmed,
+            "`pinChanged` is on the event of a confirmed pin alone: {env}"
+        );
+    }
     events.sort_by_key(|event| {
         let platform = event["details"]["platform"].as_str();
         platform.map(str::to_string)
