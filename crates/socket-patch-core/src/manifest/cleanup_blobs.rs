@@ -1,12 +1,11 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::api::blob_fetcher::ArtifactNoun;
+use crate::api::blob_fetcher::{blob_file_is_intact, ArtifactNoun};
 use crate::constants::SOCKET_DIR;
 use crate::manifest::schema::{PatchManifest, PatchRecord};
 use crate::patch::apply::is_valid_blob_hash;
 use crate::utils::containment::ensure_unlinked;
-use crate::utils::target::is_uuid_shaped;
 
 /// Result of a blob cleanup operation.
 #[derive(Debug, Default)]
@@ -27,6 +26,10 @@ pub struct CleanupResult {
 /// metadata cannot change which original or patched bytes remain reachable.
 pub struct ArtifactReferences {
     blobs: HashSet<String>,
+    /// The uuids, lowercased, of the patches in the manifests the caller
+    /// holds. Nothing keeps an archive; outside `.socket/` this is what
+    /// shows a `<uuid>.tar.gz` to be this project's ([`Self::wrote`]).
+    patch_uuids: HashSet<String>,
 }
 
 impl ArtifactReferences {
@@ -38,6 +41,7 @@ impl ArtifactReferences {
     pub fn active(manifest: &PatchManifest) -> Self {
         let mut references = Self {
             blobs: HashSet::new(),
+            patch_uuids: HashSet::new(),
         };
         for record in manifest.patches.values() {
             references.retain(record);
@@ -55,6 +59,9 @@ impl ArtifactReferences {
         removed_not_installed: impl IntoIterator<Item = &'a str>,
     ) -> Self {
         let mut references = Self::active(remaining);
+        for record in previous.patches.values() {
+            references.know(record);
+        }
         for record in removed_not_installed
             .into_iter()
             .filter_map(|purl| previous.patches.get(purl))
@@ -69,6 +76,7 @@ impl ArtifactReferences {
     }
 
     fn retain(&mut self, record: &PatchRecord) {
+        self.know(record);
         for file in record.files.values() {
             for hash in [&file.after_hash, &file.before_hash] {
                 // Empty beforeHash is the created-by-patch sentinel.
@@ -79,6 +87,10 @@ impl ArtifactReferences {
         }
     }
 
+    fn know(&mut self, record: &PatchRecord) {
+        self.patch_uuids.insert(record.uuid.to_ascii_lowercase());
+    }
+
     /// Sweep each artifact directory independently so a failed pass does not
     /// stop another. Callers report partial counts and cleanup warnings.
     ///
@@ -87,68 +99,78 @@ impl ArtifactReferences {
     /// creates a link there, so its target is someone else's tree, and
     /// every file in it would read as an orphan.
     ///
-    /// Only a directory named `.socket` is socket-patch's own (the gate
-    /// the apply lock uses before it removes an emptied one).
+    /// Only a directory named `.socket` is socket-patch's own.
     /// `--manifest-path` can make any directory the artifact directory:
     /// `state/` for `state/patches.json`, the project root for a bare file
-    /// name, where `packages/` may be a monorepo's. There a pass takes only
-    /// the files that carry a name socket-patch gives an artifact
-    /// ([`Scope::Shared`]).
+    /// name, where `packages/` may be a monorepo's. There a pass takes a
+    /// file only when the manifest shows it to be socket-patch's
+    /// ([`Self::wrote`]), removes the directory only when that emptied it,
+    /// and passes over a `packages` that is a link or a file in silence:
+    /// it is the user's, not a store.
     pub async fn sweep(&self, socket_dir: &Path, dry_run: bool) -> ArtifactSweep {
         let root = socket_dir.parent().unwrap_or(socket_dir);
-        let own = socket_dir
-            .file_name()
-            .is_some_and(|name| name == SOCKET_DIR);
-        let scope = |artifact_name: fn(&str) -> bool| match own {
-            true => Scope::Own,
-            false => Scope::Shared(artifact_name),
-        };
-        let pass = |name: &str| {
+        let own = is_dot_socket(socket_dir).await;
+        let pass = |name: &'static str, store: Store| async move {
             let dir = socket_dir.join(name);
-            ensure_unlinked(root, &dir, "sweep").map(|()| dir)
+            let entry = tokio::fs::symlink_metadata(&dir).await;
+            if !own && entry.is_ok_and(|entry| !entry.is_dir()) {
+                return Ok(CleanupResult::default());
+            }
+            ensure_unlinked(root, &dir, "sweep")?;
+            cleanup_dir(self, &dir, dry_run, own, store).await
         };
         ArtifactSweep {
-            blobs: match pass("blobs") {
-                Ok(dir) => {
-                    let is_used = |name: &str| self.blobs.contains(name);
-                    cleanup_dir(&dir, dry_run, scope(is_valid_blob_hash), is_used).await
-                }
-                Err(refusal) => Err(refusal),
-            },
-            // Nothing writes or reads legacy diff or package archives any
-            // more (v5 fetches patch content as per-file blobs only), so
-            // every archive in either directory is an orphan.
-            diffs: match pass("diffs") {
-                Ok(dir) => cleanup_dir(&dir, dry_run, scope(is_archive_name), |_| false).await,
-                Err(refusal) => Err(refusal),
-            },
-            packages: match pass("packages") {
-                Ok(dir) => cleanup_dir(&dir, dry_run, scope(is_archive_name), |_| false).await,
-                Err(refusal) => Err(refusal),
-            },
+            blobs: pass("blobs", Store::Blobs).await,
+            diffs: pass("diffs", Store::Archives).await,
+            packages: pass("packages", Store::Archives).await,
+        }
+    }
+
+    /// Whether the manifest still needs the file `name` of `store`.
+    fn uses(&self, store: Store, name: &str) -> bool {
+        match store {
+            Store::Blobs => self.blobs.contains(name),
+            Store::Archives => false,
+        }
+    }
+
+    /// Whether an unreferenced file of a store outside `.socket/` is
+    /// socket-patch's and not the user's, by more than its place:
+    /// - a blob is named for its own bytes, so a file whose bytes hash
+    ///   (git-sha256) to its name is one. A content-addressed store of the
+    ///   user's, named by plain sha256, does not pass.
+    /// - an archive is `<patch uuid>.tar.gz` for a patch of this manifest.
+    async fn wrote(&self, store: Store, path: &Path, name: &str, len: u64) -> bool {
+        match store {
+            Store::Blobs => is_valid_blob_hash(name) && blob_file_is_intact(path, name, len).await,
+            Store::Archives => name
+                .strip_suffix(".tar.gz")
+                .is_some_and(|uuid| self.patch_uuids.contains(&uuid.to_ascii_lowercase())),
         }
     }
 }
 
-/// `<patch uuid>.tar.gz`: the one name the pre-v5 diff and package stores
-/// gave an archive.
-fn is_archive_name(name: &str) -> bool {
-    name.strip_suffix(".tar.gz").is_some_and(is_uuid_shaped)
+/// Whether `socket_dir` is a directory named `.socket`: the one place
+/// socket-patch creates and fills itself. `.` from inside it and a `sub/..`
+/// detour spell it with no last component to read, so a path that does not
+/// end in the name is resolved before it counts as someone else's.
+async fn is_dot_socket(socket_dir: &Path) -> bool {
+    let named = |path: &Path| path.file_name().is_some_and(|name| name == SOCKET_DIR);
+    named(socket_dir)
+        || tokio::fs::canonicalize(socket_dir)
+            .await
+            .is_ok_and(|resolved| named(&resolved))
 }
 
-/// Whose directory a pass walks.
+/// What the directory of a pass holds.
 #[derive(Clone, Copy)]
-enum Scope {
-    /// Under `.socket/`, which socket-patch creates and fills itself: any
-    /// regular non-hidden file is considered, and a store left empty is
-    /// removed.
-    Own,
-    /// Beside a manifest outside `.socket/`, in a directory the user may
-    /// keep files of their own in. Only a file whose name passes the
-    /// store's own grammar is considered; any other is the user's, and is
-    /// neither removed nor counted. The directory goes only when the pass
-    /// took a file out of it and that left it empty.
-    Shared(fn(&str) -> bool),
+enum Store {
+    /// `blobs/<git-sha256>`: per-file patch content.
+    Blobs,
+    /// `diffs/` and `packages/`: the pre-v5 `<patch uuid>.tar.gz` archives.
+    /// Nothing writes or reads them any more (v5 fetches patch content as
+    /// per-file blobs only), so every one is an orphan.
+    Archives,
 }
 
 /// Results from the independent blob and legacy diff/package sweeps.
@@ -158,26 +180,34 @@ pub struct ArtifactSweep {
     pub packages: std::io::Result<CleanupResult>,
 }
 
-/// Shared core of every [`ArtifactReferences::sweep`] pass.
+/// Shared core of every [`ArtifactReferences::sweep`] pass, over the
+/// directory of `store`.
 ///
-/// Walks `dir`, considers for removal the regular non-hidden files `scope`
-/// allows (every one under `.socket/`, see [`Scope`]), and asks
-/// `is_used(filename) -> bool` whether each file should be kept. A missing
-/// `dir` yields an empty result; every other I/O error on the directory
-/// itself propagates. A wet sweep that empties the directory removes it too
-/// (non-recursively — kept files, hidden files or subdirectories keep it), so
-/// a fully rolled-back project leaves no empty `blobs/`, `diffs/` or
-/// `packages/` husk behind.
+/// Walks `dir` and removes the regular non-hidden files the manifest no
+/// longer needs ([`ArtifactReferences::uses`]). A missing `dir` yields an
+/// empty result; every other I/O error on the directory itself propagates.
+///
+/// With `own` (under `.socket/`) the directory is authoritative
+/// socket-patch state: any such file is considered for removal, and a wet
+/// sweep that empties the directory removes it too (non-recursively — kept
+/// files, hidden files or subdirectories keep it), so a fully rolled-back
+/// project leaves no empty `blobs/`, `diffs/` or `packages/` husk behind.
+///
+/// Without `own` the directory may hold the user's files. An unneeded file
+/// goes only when it is shown to be socket-patch's
+/// ([`ArtifactReferences::wrote`]); any other is neither removed nor
+/// counted. The directory goes only when this pass took a file out of it.
 ///
 /// Per-file unlink failures do not abort the sweep: every other orphan is
 /// still attempted, only files actually removed are counted, and each
 /// failure is recorded in [`CleanupResult::failed`] so the partial counts
 /// survive alongside it.
-async fn cleanup_dir<F: Fn(&str) -> bool>(
+async fn cleanup_dir(
+    references: &ArtifactReferences,
     dir: &Path,
     dry_run: bool,
-    scope: Scope,
-    is_used: F,
+    own: bool,
+    store: Store,
 ) -> Result<CleanupResult, std::io::Error> {
     let mut read_dir = match tokio::fs::read_dir(dir).await {
         Ok(read_dir) => read_dir,
@@ -217,14 +247,16 @@ async fn cleanup_dir<F: Fn(&str) -> bool>(
         if !metadata.is_file() {
             continue;
         }
-        if let Scope::Shared(artifact_name) = scope {
-            if !artifact_name(&file_name_str) {
+        let used = references.uses(store, &file_name_str);
+        if !own && !used {
+            let len = metadata.len();
+            if !references.wrote(store, &path, &file_name_str, len).await {
                 continue;
             }
         }
         // Only regular, non-hidden files are actually considered/checked.
         result.blobs_checked += 1;
-        if is_used(&file_name_str) {
+        if used {
             continue;
         }
         if !dry_run {
@@ -238,13 +270,9 @@ async fn cleanup_dir<F: Fn(&str) -> bool>(
         result.removed_blobs.push(file_name_str);
     }
 
-    let prunable = match scope {
-        Scope::Own => true,
-        // A directory this pass took nothing out of may be one the user
-        // made: an empty `packages/` is not a husk of ours.
-        Scope::Shared(_) => result.blobs_removed > 0,
-    };
-    if !dry_run && prunable {
+    // Outside `.socket/`, a directory this pass took nothing out of may
+    // be one the user made: an empty `packages/` is not a husk of ours.
+    if !dry_run && (own || result.blobs_removed > 0) {
         // Best-effort: a directory still holding kept files, hidden files,
         // subdirectories or the orphans that failed to unlink stays.
         let _ = tokio::fs::remove_dir(dir).await;
@@ -347,10 +375,7 @@ mod tests {
         dry_run: bool,
     ) -> std::io::Result<CleanupResult> {
         let references = ArtifactReferences::active(manifest);
-        cleanup_dir(dir, dry_run, Scope::Own, |name| {
-            references.blobs.contains(name)
-        })
-        .await
+        cleanup_dir(&references, dir, dry_run, true, Store::Blobs).await
     }
 
     fn create_test_manifest() -> PatchManifest {
@@ -579,19 +604,24 @@ mod tests {
 
     /// #2301: `--manifest-path socket-patches.json` makes the project root
     /// the artifact directory, and `state/patches.json` makes it `state/`.
-    /// Neither is socket-patch's own, so a file there that does not carry
-    /// an artifact name is the user's: the sweep leaves it, uncounted.
+    /// Neither is socket-patch's own, so a file there that nothing shows to
+    /// be an artifact is the user's: the sweep leaves it, uncounted. That
+    /// holds for a file that only looks like one: a 64-digit hex name over
+    /// bytes that do not hash to it (a content-addressed store keyed by
+    /// plain sha256), and a `<uuid>.tar.gz` no patch of the manifest names.
     #[tokio::test]
     async fn sweep_spares_user_files_beside_a_manifest_outside_dot_socket() {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("app");
         let user_files = [
-            "packages/tsconfig.base.json",
-            "packages/README.md",
-            "diffs/review.diff",
-            "blobs/logo.png",
+            "packages/tsconfig.base.json".to_string(),
+            "packages/README.md".to_string(),
+            "packages/22222222-2222-4222-8222-222222222222.tar.gz".to_string(),
+            "diffs/review.diff".to_string(),
+            "blobs/logo.png".to_string(),
+            format!("blobs/{}", "f".repeat(64)),
         ];
-        for file in user_files {
+        for file in &user_files {
             let path = project.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "the user's own file").unwrap();
@@ -599,35 +629,40 @@ mod tests {
         std::fs::create_dir_all(project.join("packages/web")).unwrap();
 
         // What `socket_dir_of("socket-patches.json", cwd)` hands the sweep.
-        for dry_run in [true, false] {
-            let sweep = ArtifactReferences::active(&PatchManifest::new())
-                .sweep(&project, dry_run)
-                .await;
-            for pass in [sweep.blobs, sweep.diffs, sweep.packages] {
-                let pass = pass.unwrap();
-                assert!(
-                    pass.removed_blobs.is_empty(),
-                    "the sweep deleted files socket-patch never wrote \
-                     (dry_run={dry_run}): {:?}",
-                    pass.removed_blobs
-                );
-                assert_eq!(pass.blobs_checked, 0, "a user's file is no artifact");
+        for references in [
+            ArtifactReferences::active(&PatchManifest::new()),
+            ArtifactReferences::active(&create_test_manifest()),
+        ] {
+            for dry_run in [true, false] {
+                let sweep = references.sweep(&project, dry_run).await;
+                for pass in [sweep.blobs, sweep.diffs, sweep.packages] {
+                    let pass = pass.unwrap();
+                    assert!(
+                        pass.removed_blobs.is_empty(),
+                        "the sweep deleted files socket-patch never wrote \
+                         (dry_run={dry_run}): {:?}",
+                        pass.removed_blobs
+                    );
+                    assert_eq!(pass.blobs_checked, 0, "a user's file is no artifact");
+                }
             }
         }
-        for kept in user_files {
+        for kept in &user_files {
             assert!(project.join(kept).exists(), "{kept} must survive");
         }
     }
 
     /// The other half of #2301: beside a relocated manifest the sweep still
-    /// reclaims everything socket-patch wrote there (an unreferenced blob,
-    /// the pre-v5 `<uuid>.tar.gz` archives) and removes a store it emptied,
-    /// while a directory it took nothing out of stays, empty or not.
+    /// reclaims what the manifest shows to be socket-patch's (a blob whose
+    /// bytes hash to its name, the pre-v5 archives of its patches, also of
+    /// the ones the run just removed) and removes a store it emptied, while
+    /// a directory it took nothing out of stays, empty or not.
     #[tokio::test]
-    async fn sweep_beside_a_relocated_manifest_takes_only_artifact_names() {
+    async fn sweep_beside_a_relocated_manifest_takes_what_is_shown_to_be_ours() {
+        use crate::hash::git_sha256::compute_git_sha256_from_bytes;
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("app/state");
-        let orphan_blob = "e".repeat(64);
+        let orphan_blob = compute_git_sha256_from_bytes(b"orphan");
         let archive = format!("{TEST_UUID}.tar.gz");
         for (file, body) in [
             (format!("blobs/{AFTER_HASH_1}"), "referenced"),
@@ -641,7 +676,8 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, body).unwrap();
         }
-        let references = ArtifactReferences::active(&create_test_manifest());
+        let manifest = create_test_manifest();
+        let references = ArtifactReferences::active(&manifest);
 
         for dry_run in [true, false] {
             let sweep = references.sweep(&state, dry_run).await;
@@ -661,6 +697,13 @@ mod tests {
         assert!(state.join("packages/README.md").exists());
         assert!(!state.join("packages").join(&archive).exists());
 
+        // `remove` and `rollback` sweep against the manifest they emptied:
+        // the archive of a patch they just dropped is still this project's.
+        std::fs::write(state.join("packages").join(&archive), "pre-v5").unwrap();
+        let dropped = ArtifactReferences::after_removal(&manifest, &PatchManifest::new(), []);
+        let packages = dropped.sweep(&state, false).await.packages.unwrap();
+        assert_eq!(packages.removed_blobs, vec![archive.clone()]);
+
         // A directory the pass takes nothing out of is not a husk of ours:
         // an empty `diffs/` the user made stays. Under `.socket/` it goes.
         let socket_dir = tmp.path().join("app/.socket");
@@ -672,23 +715,68 @@ mod tests {
         assert!(!socket_dir.join("diffs").exists());
     }
 
-    #[test]
-    fn archive_names_are_a_patch_uuid_with_the_tar_gz_suffix() {
-        assert!(is_archive_name(&format!("{TEST_UUID}.tar.gz")));
-        assert!(is_archive_name(
-            "ABCDEF01-2345-6789-ABCD-EF0123456789.tar.gz"
-        ));
-        for name in [
-            TEST_UUID,
-            "orphan.tar.gz",
-            "left-pad-1.3.0.tar.gz",
-            "README.md",
-            ".tar.gz",
-            "11111111-1111-4111-8111-111111111111.tgz",
-            "11111111-1111-4111-8111-111111111111.tar.gz.bak",
-        ] {
-            assert!(!is_archive_name(name), "{name}");
+    /// Beside a relocated manifest, `packages` can be anything the user
+    /// made of it: a file, or a link into another tree. Neither is a store
+    /// that failed to sweep, so the pass is empty and raises no warning.
+    /// (Under `.socket/` a link is refused, see the test above.)
+    #[tokio::test]
+    async fn sweep_passes_over_a_users_packages_that_is_no_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("packages"), "a file").unwrap();
+        #[cfg(unix)]
+        {
+            let elsewhere = tmp.path().join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            std::fs::write(elsewhere.join(format!("{TEST_UUID}.tar.gz")), "theirs").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, project.join("diffs")).unwrap();
         }
+        let references = ArtifactReferences::active(&create_test_manifest());
+        for dry_run in [true, false] {
+            let sweep = references.sweep(&project, dry_run).await;
+            for pass in [sweep.blobs, sweep.diffs, sweep.packages] {
+                let pass = pass.expect("nothing to sweep is not a failed sweep");
+                assert_eq!((pass.blobs_checked, pass.blobs_removed), (0, 0));
+            }
+        }
+        assert!(project.join("packages").is_file());
+        #[cfg(unix)]
+        assert!(tmp
+            .path()
+            .join("elsewhere")
+            .join(format!("{TEST_UUID}.tar.gz"))
+            .exists());
+    }
+
+    /// The `.socket` rule reads the directory's real name: a `sub/..`
+    /// detour (and `.` from inside it) has no last component, and must not
+    /// turn `.socket/` into a directory whose debris is left behind.
+    #[tokio::test]
+    async fn a_dot_socket_dir_is_known_by_its_real_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_dir = tmp.path().join("app/.socket");
+        std::fs::create_dir_all(socket_dir.join("sub")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("app/state")).unwrap();
+
+        assert!(is_dot_socket(&socket_dir).await);
+        assert!(is_dot_socket(&socket_dir.join("sub/..")).await);
+        assert!(is_dot_socket(&tmp.path().join("not-there/.socket")).await);
+        assert!(!is_dot_socket(&tmp.path().join("app/state")).await);
+        assert!(!is_dot_socket(&tmp.path().join("app")).await);
+        assert!(!is_dot_socket(&tmp.path().join("not-there/state")).await);
+
+        // Debris with no artifact name goes from `.socket/` by either path.
+        let detour = socket_dir.join("sub/..");
+        std::fs::create_dir_all(socket_dir.join("blobs")).unwrap();
+        std::fs::write(socket_dir.join("blobs/stray"), "debris").unwrap();
+        let sweep = ArtifactReferences::active(&PatchManifest::new())
+            .sweep(&detour, false)
+            .await;
+        assert_eq!(
+            sweep.blobs.unwrap().removed_blobs,
+            vec!["stray".to_string()]
+        );
     }
 
     /// #893: the beforeHash blobs of a patch still in the manifest are its

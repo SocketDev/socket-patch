@@ -80,18 +80,24 @@ pub async fn get_corrupt_blobs(manifest: &PatchManifest, blobs_path: &Path) -> H
         if !meta.is_file() {
             continue;
         }
-        let intact = match tokio::fs::File::open(&blob_path).await {
-            Ok(file) => compute_git_sha256_from_reader(meta.len(), file)
-                .await
-                .is_ok_and(|actual| blob_hash_matches(&hash, &actual)),
-            Err(_) => false,
-        };
-        if !intact {
+        if !blob_file_is_intact(&blob_path, &hash, meta.len()).await {
             corrupt.insert(hash);
         }
     }
 
     corrupt
+}
+
+/// Whether the regular file at `path`, `len` bytes long, holds the blob
+/// `hash` names: its bytes hash to that git-sha256. An unreadable file
+/// does not.
+pub(crate) async fn blob_file_is_intact(path: &Path, hash: &str, len: u64) -> bool {
+    match tokio::fs::File::open(path).await {
+        Ok(file) => compute_git_sha256_from_reader(len, file)
+            .await
+            .is_ok_and(|actual| blob_hash_matches(hash, &actual)),
+        Err(_) => false,
+    }
 }
 
 /// Download all missing `afterHash` blobs referenced in the manifest.

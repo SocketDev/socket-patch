@@ -541,21 +541,27 @@ fn embedded_vex_allows_the_cwd_projects_own_manifest() {
     }
 }
 
-/// What socket-patch itself can leave in the three stores: an unreferenced
-/// blob and the pre-v5 `<uuid>.tar.gz` archives.
-const LEFTOVERS: &[&str] = &[
-    "blobs/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+/// A blob no patch references: socket-patch names a blob for the
+/// git-sha256 of its bytes, and this is the name of `b"contents"`.
+const ORPHAN_BLOB: &str = "blobs/cc66f07c79fe7e5ed6386b9bf3c254883ac85186f995b3a26fa60f69a6854055";
+
+/// The pre-v5 archives of the patch [`UUID`].
+const ARCHIVES: &[&str] = &[
     "diffs/33333333-3333-4333-8333-333333333333.tar.gz",
     "packages/33333333-3333-4333-8333-333333333333.tar.gz",
 ];
 
-/// What a project keeps in directories of the same names.
+/// What a project keeps in directories of the same names. The last two
+/// only look like artifacts: the bytes do not hash to the 64-digit name (a
+/// store keyed by plain sha256), and no patch has the archive's uuid.
 const USER_FILES: &[&str] = &[
     "blobs/logo.png",
     "diffs/review.diff",
     "packages/README.md",
     "packages/tsconfig.base.json",
     "packages/web/package.json",
+    "blobs/ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "packages/22222222-2222-4222-8222-222222222222.tar.gz",
 ];
 
 /// #2301: a manifest outside `.socket/` makes its own directory the
@@ -563,8 +569,9 @@ const USER_FILES: &[&str] = &[
 /// the contract's `state/patches.json`. That directory is the user's, and
 /// so are the files they keep in its `blobs/`, `diffs/` and `packages/`
 /// (a monorepo's `packages/README.md`). The cleanup every one of these
-/// commands ends with takes socket-patch's own leftovers out and leaves
-/// the rest.
+/// commands ends with takes out what the manifest shows to be
+/// socket-patch's (the unreferenced blob, and the archives of a patch the
+/// run's manifest holds) and leaves the rest.
 #[tokio::test]
 async fn cleanup_beside_a_manifest_outside_dot_socket_keeps_the_users_files() {
     use wiremock::matchers::{method, path};
@@ -590,7 +597,8 @@ async fn cleanup_beside_a_manifest_outside_dot_socket_keeps_the_users_files() {
         "test-org",
     ];
 
-    // A record of a package that is not installed, for `remove` to drop.
+    // The patch [`UUID`], of a package that is not installed: `rollback`
+    // and `remove` drop the record and restore nothing.
     let record = format!(
         r#"{{"patches":{{"{PURL}":{{"uuid":"{UUID}","exportedAt":"2026-01-01T00:00:00Z",
         "files":{{"package/index.js":{{"beforeHash":"{before}","afterHash":"{after}"}}}},
@@ -599,9 +607,10 @@ async fn cleanup_beside_a_manifest_outside_dot_socket_keeps_the_users_files() {
         after = "b".repeat(64),
     );
     let empty = r#"{"patches":{}}"#;
+    // (name, the manifest, argv). The manifest holds the patch or is empty.
     let commands: [(&str, &str, Vec<&str>); 6] = [
         ("repair", empty, vec!["repair", "--offline"]),
-        ("rollback", empty, vec!["rollback", "--offline"]),
+        ("rollback", &record, vec!["rollback", "--offline"]),
         (
             "remove",
             &record,
@@ -643,7 +652,7 @@ async fn cleanup_beside_a_manifest_outside_dot_socket_keeps_the_users_files() {
             )
             .unwrap();
             let stores = root.join(artifact_dir);
-            for file in LEFTOVERS.iter().chain(USER_FILES) {
+            for file in USER_FILES.iter().chain(ARCHIVES).chain([&ORPHAN_BLOB]) {
                 let file = stores.join(file);
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
                 std::fs::write(file, b"contents").unwrap();
@@ -675,14 +684,18 @@ async fn cleanup_beside_a_manifest_outside_dot_socket_keeps_the_users_files() {
             if !deleted.is_empty() {
                 failures.push(format!("{run}: deleted the user's {deleted:?}"));
             }
-            // The cleanup did run: what socket-patch can have written is gone.
-            let kept: Vec<&str> = LEFTOVERS
-                .iter()
-                .copied()
-                .filter(|file| stores.join(file).exists())
-                .collect();
-            if !kept.is_empty() {
-                failures.push(format!("{run}: kept the unreferenced {kept:?}"));
+            // The cleanup did run: the unreferenced blob is gone.
+            if stores.join(ORPHAN_BLOB).exists() {
+                failures.push(format!("{run}: kept the unreferenced {ORPHAN_BLOB}"));
+            }
+            // An archive is this project's when its uuid is a patch's of
+            // the manifest the run loaded; no other shows whose it is.
+            let holds_patch = manifest_json.contains(UUID);
+            for archive in ARCHIVES {
+                if stores.join(archive).exists() == holds_patch {
+                    let verb = if holds_patch { "kept" } else { "deleted" };
+                    failures.push(format!("{run}: {verb} {archive}"));
+                }
             }
         }
     }
