@@ -1667,7 +1667,7 @@ impl Reactor {
             return managed;
         }
         own.iter().all(|own| match own.as_deref() {
-            Some(own) if own == sv => true,
+            Some(own) if own == sv || requires_exactly(own, &sv) => true,
             Some(own) => managed && !is_range(own) && !is_base_like(own, c.version),
             None => false,
         })
@@ -6333,6 +6333,7 @@ mod tests {
         let versionless = dep("").replace("<version></version>", "");
         assert_eq!(unwired(&versionless, &base), None);
         assert_eq!(unwired(&dep(SV), &base), None);
+        assert_eq!(unwired(&dep(&format!("[{SV}]")), &base), None);
         // A module that inherits the declaration reads it as its parent
         // does.
         let mut files = rooted.clone();
