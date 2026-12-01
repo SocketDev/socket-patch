@@ -1899,3 +1899,101 @@ fn check_sees_a_second_entry_named_by_a_header_before_it() {
         );
     }
 }
+
+/// The package with the patched `index.js`, then one zero block, then the
+/// original `index.js`: this crate's tar reader ends at the zero block and
+/// finds every patched file, npm 11 reads on and installs the original.
+fn tarball_with_an_entry_after_a_zero_block() -> Vec<u8> {
+    use std::io::{Read as _, Write as _};
+    let tar_of = |members: &[(&str, &[u8])]| -> Vec<u8> {
+        let mut tar = Vec::new();
+        flate2::read::GzDecoder::new(&npm_tarball(members)[..])
+            .read_to_end(&mut tar)
+            .unwrap();
+        tar
+    };
+    let mut tar = tar_of(&[
+        (
+            "package/package.json",
+            br#"{"name":"left-pad","version":"1.3.0"}"#,
+        ),
+        ("package/index.js", PATCHED_INDEX),
+    ]);
+    tar.truncate(tar.len() - 1024);
+    tar.extend_from_slice(&[0u8; 512]);
+    tar.extend_from_slice(&tar_of(&[("package/index.js", ORIG_INDEX)]));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar).unwrap();
+    gz.finish().unwrap()
+}
+
+/// `vendor` holds a served tarball to what `vendor --check` and `vex` hold
+/// the committed one to. One that carries every patched file and is not in
+/// the shape every package manager extracts alike was committed, wired
+/// into the lock and reported patched, and failed the check in CI. It is
+/// refused by the rule it breaks, and nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_served_tarball_that_is_not_canonical_is_refused() {
+    let fx = npm_fixture();
+    let server = MockServer::start().await;
+    mount_granted_artifact(
+        &server,
+        "left-pad-1.3.0.tgz",
+        &tarball_with_an_entry_after_a_zero_block(),
+    )
+    .await;
+
+    let (code, env, stderr) = vendor_via_service(fx.root(), &server.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 0, "{env:#}");
+    let failed = find_event(&env, "failed", Some("apply_failed"));
+    assert_eq!(
+        failed["error"],
+        "the patch service's tarball for left-pad@1.3.0 is not in the shape every package \
+         manager extracts alike: something other than zeros follows the end of the archive \
+         (vendor_artifact_non_canonical)",
+        "{env:#}"
+    );
+    assert!(!fx.tgz_path().exists(), "nothing is committed");
+    assert_eq!(fx.lock_bytes(), fx.original_lock, "the lock is untouched");
+}
+
+/// A re-run of `vendor` over a committed tarball the check fails downloads
+/// it again, and the download is held to the same shape. Where the patch
+/// service serves the very tarball the ledger records, and that tarball is
+/// not canonical, the re-run restored it, called the package vendored and
+/// exited 0, over a tarball `vendor --check` fails. It fails now, by the
+/// rule the tarball breaks, and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rerun_does_not_restore_a_tarball_that_is_not_canonical() {
+    let fx = npm_fixture();
+    let (code, env) = vendor_cli(fx.root(), &[]);
+    assert_eq!(code, 0, "{env:#}");
+    let tampered = tarball_with_an_entry_after_a_zero_block();
+    replace_committed_tarball(&fx, &tampered);
+    let (code, env) = vendor_cli(fx.root(), &["--check"]);
+    assert_eq!(code, 1, "{env:#}");
+    let (lock, state) = (fx.lock_bytes(), std::fs::read(fx.state_path()).unwrap());
+
+    let server = MockServer::start().await;
+    mount_granted_artifact(&server, "left-pad-1.3.0.tgz", &tampered).await;
+    let (code, env, stderr) = vendor_via_service(fx.root(), &server.uri());
+    assert_eq!(code, 1, "{env:#}\n{stderr}");
+    let failed = find_event(&env, "failed", Some("vendor_redownload_failed"));
+    assert_eq!(
+        failed["error"],
+        "vendor_artifact_non_canonical: the downloaded tarball is not in the shape every \
+         package manager extracts alike: something other than zeros follows the end of the \
+         archive",
+        "{env:#}"
+    );
+    assert!(
+        events(&env)
+            .iter()
+            .all(|e| e["errorCode"] != "already_vendored"),
+        "{env:#}"
+    );
+    assert_eq!(fx.lock_bytes(), lock, "the lock is untouched");
+    assert_eq!(std::fs::read(fx.state_path()).unwrap(), state);
+    assert_eq!(std::fs::read(fx.tgz_path()).unwrap(), tampered);
+}

@@ -472,6 +472,38 @@ async fn try_service_pack(
             ));
         }
     }
+    // And to be the tarball `vendor --check` and `vex` take once it is
+    // committed: in the one shape every installer extracts alike. One that
+    // is not would be committed here and fail the check in CI.
+    let files: Vec<String> = record.files.keys().cloned().collect();
+    match crate::patch::package::non_canonical(&archive.bytes, &files) {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            return Err(policy.hard(
+                "vendor_artifact_non_canonical",
+                format!(
+                    "the patch service's tarball for {}@{} is not in the shape every package \
+                     manager extracts alike: {why} (vendor_artifact_non_canonical)",
+                    coords.name, coords.version
+                ),
+            ));
+        }
+        Err(e) if e.is_too_large() => {
+            return Err(policy.hard(
+                super::verify::ARTIFACT_TOO_LARGE,
+                format!(
+                    "the patch service's tarball for {}@{} cannot be checked: {e}",
+                    coords.name, coords.version
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err(policy.miss(format!(
+                "prebuilt tarball for {}@{} cannot be read: {e}",
+                coords.name, coords.version
+            )));
+        }
+    }
     if dry_run {
         return Ok(Box::new((
             None,
@@ -1534,6 +1566,73 @@ mod tests {
         );
         expect_done_failure(err, "does not carry the patched files");
         assert!(!root.join(".socket/vendor").exists());
+    }
+
+    /// A served tarball that carries the patched file and is not in the
+    /// shape every installer extracts alike is not committed: `vendor --check`
+    /// and `vex` would refuse it once it was. Here a second `index.js` with
+    /// the original bytes follows one zero block, where npm reads on, and
+    /// a second gzip stream follows the first.
+    #[tokio::test]
+    async fn service_tarball_that_is_not_canonical_is_rejected() {
+        use std::io::{Read as _, Write as _};
+        let gzip = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let tar_of = |tgz: &[u8]| {
+            let mut tar_bytes = Vec::new();
+            flate2::read::GzDecoder::new(tgz)
+                .read_to_end(&mut tar_bytes)
+                .unwrap();
+            tar_bytes
+        };
+        let patched = build_tgz(&[("index.js", PATCHED_INDEX)]).await;
+        let original = tar_of(&build_tgz(&[("index.js", ORIG_INDEX)]).await);
+        // The patched package without its end-of-archive marker, one zero
+        // block, then the original package.
+        let mut after_a_zero_block = tar_of(&patched);
+        after_a_zero_block.truncate(after_a_zero_block.len() - 1024);
+        after_a_zero_block.extend_from_slice(&[0u8; 512]);
+        after_a_zero_block.extend_from_slice(&original);
+
+        for (tgz, why) in [
+            (
+                gzip(&after_a_zero_block),
+                "something other than zeros follows the end of the archive",
+            ),
+            (
+                [patched.clone(), gzip(&original)].concat(),
+                "bytes follow the gzip stream",
+            ),
+        ] {
+            // The afterHash check alone takes it: the decoder ends at the
+            // first zero block of the first gzip stream.
+            assert_eq!(
+                tgz_bytes_match_after_hashes(&tgz, &patched_index_record()),
+                Ok(true)
+            );
+            let sri = PackedTarball::from_bytes(&tgz).integrity;
+            let server = wiremock::MockServer::start().await;
+            mount_granted(&server, &sri, &tgz).await;
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = service_cfg(&server.uri(), VendorSource::Service);
+            let err =
+                expect_err(run_pipeline(tmp.path(), &patched_index_record(), Some(&cfg)).await);
+            let error = expect_done_failure(err, "(vendor_artifact_non_canonical)");
+            assert_eq!(
+                error,
+                format!(
+                    "the patch service's tarball for left-pad@1.3.0 is not in the shape every \
+                     package manager extracts alike: {why} (vendor_artifact_non_canonical)"
+                )
+            );
+            assert!(
+                !tmp.path().join(".socket/vendor").exists(),
+                "a tarball the check would refuse is never written"
+            );
+        }
     }
 
     // ──────────── staged_pack_from_service_bytes unit matrix ────────────

@@ -183,6 +183,27 @@ pub async fn restore(
             } else if entry.artifact.path.ends_with(".tgz")
                 || entry.artifact.path.ends_with(".tar.gz")
             {
+                // The check `vendor --check` and `vex` make of the committed
+                // tarball: a download they would refuse is not restored.
+                if entry.ecosystem == "npm" {
+                    let files: Vec<String> = record.files.keys().cloned().collect();
+                    match crate::patch::package::non_canonical(&archive.bytes, &files) {
+                        Ok(None) => {}
+                        Ok(Some(why)) => {
+                            return Err(format!(
+                                "vendor_artifact_non_canonical: the downloaded tarball is not in \
+                                 the shape every package manager extracts alike: {why}"
+                            ))
+                        }
+                        Err(e) if e.is_too_large() => {
+                            return Err(format!(
+                                "{}: the downloaded archive cannot be verified: {e}",
+                                super::verify::ARTIFACT_TOO_LARGE
+                            ))
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
                 crate::patch::package::read_archive_bytes_to_map_strict(&archive.bytes).map_err(
                     |e| {
                         if e.is_too_large() {
@@ -1159,6 +1180,56 @@ mod tests {
         .await
         .unwrap_err()
         .contains("hash_mismatch"));
+        assert!(!root.path().join(&entry.artifact.path).exists());
+    }
+
+    /// A download `vendor --check` and `vex` would refuse is not restored.
+    /// The strict reader ends at the first zero block, where the patched
+    /// `index.js` is the only one; npm reads on past a single zero block,
+    /// to an entry that writes other bytes over it.
+    #[tokio::test]
+    async fn a_download_that_is_not_canonical_is_not_restored() {
+        use std::io::{Read as _, Write as _};
+        let root = tempfile::tempdir().unwrap();
+        let mut tar_bytes = Vec::new();
+        flate2::read::GzDecoder::new(&tgz("package", b"pinned")[..])
+            .read_to_end(&mut tar_bytes)
+            .unwrap();
+        tar_bytes.truncate(tar_bytes.len() - 1024);
+        tar_bytes.extend_from_slice(&[0u8; 512]);
+        let mut second = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(8);
+        header.set_mode(0o644);
+        header.set_cksum();
+        second
+            .append_data(&mut header, "package/index.js", &b"original"[..])
+            .unwrap();
+        tar_bytes.extend_from_slice(&second.into_inner().unwrap());
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar_bytes).unwrap();
+        let bytes = gz.finish().unwrap();
+        // The strict reader alone takes it, and its members verify.
+        let members = crate::patch::package::read_archive_bytes_to_map_strict(&bytes).unwrap();
+        assert!(super::super::verify::verify_member_map(&members, &record()).is_ok());
+
+        let entry = entry(&bytes);
+        let server = wiremock::MockServer::start().await;
+        mount_granted(&server, UUID, "example-1.0.0.tgz", &bytes).await;
+        let error = restore(
+            root.path(),
+            &entry,
+            &record(),
+            &service_cfg(&server.uri(), VendorSource::Service, false),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "vendor_artifact_non_canonical: the downloaded tarball is not in the shape every \
+             package manager extracts alike: something other than zeros follows the end of the \
+             archive"
+        );
         assert!(!root.path().join(&entry.artifact.path).exists());
     }
 

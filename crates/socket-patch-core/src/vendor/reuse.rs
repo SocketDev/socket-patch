@@ -229,14 +229,30 @@ pub(crate) async fn verify_committed_artifact(
         return Err(ReuseMiss::Unreadable);
     }
     let python_name = (entry.ecosystem == "pypi").then(|| rel_path.clone());
+    // An npm tarball is reused as it is only when `vendor --check` and
+    // `vex` take it as it is: in the canonical shape for the patch's files.
+    let npm_files: Option<Vec<String>> =
+        (is_tarball && entry.ecosystem == "npm").then(|| record.files.keys().cloned().collect());
     let (bytes, members) = tokio::task::spawn_blocking(move || {
+        let tarball_miss = |e: crate::patch::package::ArchiveError| match e {
+            crate::patch::package::ArchiveError::NonCanonical(_) => ReuseMiss::NonCanonical,
+            e if e.is_too_large() => ReuseMiss::TooLarge,
+            _ => ReuseMiss::Unreadable,
+        };
         let members = if let Some(name) = &python_name {
             super::pypi_distribution::read_members(&bytes, name).map_err(zip_miss)
         } else if is_tarball {
-            crate::patch::package::read_archive_bytes_to_map_strict(&bytes).map_err(|e| match e {
-                crate::patch::package::ArchiveError::NonCanonical(_) => ReuseMiss::NonCanonical,
-                e if e.is_too_large() => ReuseMiss::TooLarge,
-                _ => ReuseMiss::Unreadable,
+            let canonical = match &npm_files {
+                Some(files) => match crate::patch::package::non_canonical(&bytes, files) {
+                    Ok(None) => Ok(()),
+                    Ok(Some(_)) => Err(ReuseMiss::NonCanonical),
+                    Err(e) => Err(tarball_miss(e)),
+                },
+                None => Ok(()),
+            };
+            canonical.and_then(|()| {
+                crate::patch::package::read_archive_bytes_to_map_strict(&bytes)
+                    .map_err(tarball_miss)
             })
         } else {
             read_zip_bytes_to_map_strict(&bytes).map_err(zip_miss)
@@ -828,6 +844,47 @@ mod tests {
             forged_reuse(&bytes).await.unwrap_err(),
             ReuseMiss::NonCanonical
         );
+    }
+
+    /// A committed tarball that `vendor --check` and `vex` refuse is not
+    /// reused as healthy by a `vendor` re-run. The strict reader ends at the
+    /// first zero block of the first gzip stream, as the decoder does; npm
+    /// reads on past one zero block, and Yarn 1 into a second gzip stream.
+    #[tokio::test]
+    async fn what_follows_the_end_of_the_archive_is_not_canonical() {
+        use std::io::{Read as _, Write as _};
+        use tar::EntryType::Regular;
+        let gzip = |bytes: &[u8]| {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            gz.write_all(bytes).unwrap();
+            gz.finish().unwrap()
+        };
+        let tar_of = |tgz: &[u8]| {
+            let mut tar_bytes = Vec::new();
+            flate2::read::GzDecoder::new(tgz)
+                .read_to_end(&mut tar_bytes)
+                .unwrap();
+            tar_bytes
+        };
+        let good = tgz_typed(&[
+            ("package/index.js", PATCHED, Regular),
+            ("package/package.json", PKG_JSON, Regular),
+        ]);
+        assert!(forged_reuse(&good).await.is_ok());
+        let evil = tgz_typed(&[("package/index.js", EVIL, Regular)]);
+
+        let mut after_a_zero_block = tar_of(&good);
+        after_a_zero_block.truncate(after_a_zero_block.len() - 1024);
+        after_a_zero_block.extend_from_slice(&[0u8; 512]);
+        after_a_zero_block.extend_from_slice(&tar_of(&evil));
+        for bytes in [gzip(&after_a_zero_block), [good.clone(), evil].concat()] {
+            // The strict reader alone takes it.
+            assert!(crate::patch::package::read_archive_bytes_to_map_strict(&bytes).is_ok());
+            assert_eq!(
+                forged_reuse(&bytes).await.unwrap_err(),
+                ReuseMiss::NonCanonical
+            );
+        }
     }
 
     /// node-tar extracts a type-'7' (contiguous) entry as a file; the
