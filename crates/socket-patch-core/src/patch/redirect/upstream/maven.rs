@@ -598,9 +598,9 @@ pub(crate) async fn restore(
 /// Removing a file is a courtesy, like taking the lines out: the flush is
 /// all or nothing, and one removal it would not carry out (a directory
 /// that does not take the write, a file edited since it was read) would
-/// leave every pin unrestored. Such a file stays, and so do the lines;
-/// no pom declares its repository, so Maven does not read it, and the
-/// restore says what was left.
+/// leave every pin unrestored. Such a file stays, like one that cannot be
+/// read, and so do the lines; no pom declares its repository, so Maven
+/// does not read it, and the restore names each file it left.
 async fn unscope(
     view: &mut View<'_>,
     restored: &[&str],
@@ -642,10 +642,14 @@ async fn unscope(
             .and_then(repository_filter::owned)
             .and_then(|id| generation::pin_name_uuid(id, false).map(|uuid| (id, uuid)))
             .is_some_and(|(id, uuid)| restored.contains(&uuid) || !declared(id));
-        // Read first: the flush then knows the bytes it removes.
-        if !ours || !matches!(view.read(&rel).await, Ok(Some(_))) {
+        // Another pin's file, whose repository a pom still declares.
+        if !ours {
             left = true;
-        } else if !view.remove_if_writable(&rel).await {
+            continue;
+        }
+        // Read first: the flush then knows the bytes it removes.
+        let read = matches!(view.read(&rel).await, Ok(Some(_)));
+        if !read || !view.remove_if_writable(&rel).await {
             left = true;
             kept.push(rel);
         }
@@ -654,11 +658,11 @@ async fn unscope(
         result.warnings.push((
             MAVEN_FILTER_LEFT,
             format!(
-                "{files} could not be removed ({dir} does not take the write, or the file \
-                 changed while the restore was worked out), so it was left where it is, with \
-                 the two lines of {MVN_CONFIG} that name its directory. No pom declares its \
-                 repository any more, so Maven does not read it; remove them by hand if \
-                 nothing else needs them",
+                "{files} could not be removed (the file cannot be read, {dir} does not take \
+                 the write, or the file changed while the restore was worked out), so it was \
+                 left where it is, with the two lines of {MVN_CONFIG} that name its directory. \
+                 No pom declares its repository any more, so Maven does not read it; remove \
+                 them by hand if nothing else needs them",
                 files = kept.join(", "),
                 dir = repository_filter::DIR,
             ),
@@ -2412,8 +2416,9 @@ mod tests {
     /// a directory that can be listed and does not take a write, the
     /// pin's file cannot be removed, and the flush is all or nothing: the
     /// file stays, with the lines that name its directory, the pin is
-    /// restored all the same, and the restore says what it left. (Root
-    /// writes anywhere, so there is nothing to see as root.)
+    /// restored all the same, and the restore says what it left. The same
+    /// for a file that cannot be read: every file left is named. (Root
+    /// reads and writes anywhere, so there is nothing to see as root.)
     #[cfg(unix)]
     #[tokio::test]
     async fn a_filter_file_that_cannot_be_removed_is_left_and_said_so() {
@@ -2424,7 +2429,13 @@ mod tests {
         const FILTER: &str =
             ".mvn/socket-patch/prefixes-socket-patch-77777777-7777-7777-7777-777777777777.txt";
         let config = format!("-B\n{}", fixture("basic", "expected", ".mvn/maven.config"));
-        for dry_run in [true, false] {
+        // (The directory does not take the write, or the file cannot be
+        // read: each is left, and named.)
+        for (dry_run, in_the_way) in [
+            (true, ".mvn/socket-patch"),
+            (false, ".mvn/socket-patch"),
+            (false, FILTER),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             write_tree(
@@ -2439,8 +2450,12 @@ mod tests {
                     (FILTER, fixture("basic", "expected", FILTER)),
                 ],
             );
-            let dir = root.join(".mvn/socket-patch");
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let dir = root.join(in_the_way);
+            let (shut, open) = match in_the_way {
+                FILTER => (0o000, 0o644),
+                _ => (0o555, 0o755),
+            };
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(shut)).unwrap();
             let pins = [HostedPin {
                 purl: "pkg:maven/org.slf4j/slf4j-api@1.7.36".into(),
                 uuid: UUID.into(),
@@ -2452,7 +2467,7 @@ mod tests {
                 ..RestoreOptions::default()
             };
             let outcome = restore_upstream(root, &pins, &opts).await;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(open)).unwrap();
             assert_eq!(outcome.flush_error, None, "dry_run={dry_run}");
             assert_eq!(outcome.pins[0].status, PinStatus::Restored);
             let left: Vec<&str> = outcome

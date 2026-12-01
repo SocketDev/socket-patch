@@ -14,6 +14,9 @@
 //!   write of the filter file and put every other write back
 //!   (`lockfile_write_failed`, exit 1). It lands the pin, writes nothing
 //!   for the filter and says so.
+//! - `.mvn` itself does not take a write, so the filter's two lines
+//!   cannot be added to `.mvn/maven.config`. The same failure, and the
+//!   same answer.
 //! - A filter file cannot be removed, because its directory does not take
 //!   the write. `rollback` and `remove` used to be refused whole. They
 //!   restore the pin, leave the file and the lines that name its
@@ -221,6 +224,69 @@ fn a_hosted_run_writes_the_filter_with_the_pin_and_the_undo_takes_it_out() {
     let undo = machine.step(&["rollback", "--yes", "--json"]);
     assert_eq!(undo.code, Some(0), "{undo:?}");
     assert_eq!(machine.files(), before, "{undo:?}");
+    // Nor is the directory the run made left behind, empty: to Maven an
+    // empty `.mvn` marks the root directory of a project.
+    assert!(!machine.proj().join(".mvn").exists(), "{undo:?}");
+}
+
+/// `.mvn` itself does not take a write, in a checkout that holds the
+/// Trusted Checksums settings and not the filter's two lines (an earlier
+/// scan's, say): the lines cannot be added. The pin lands all the same,
+/// without the filter, and the run says so. It used to plan the lines,
+/// fail on the write and put everything back.
+#[test]
+fn a_hosted_run_lands_the_pin_where_dot_mvn_takes_no_write() {
+    if root_user() {
+        return;
+    }
+    let machine = Machine::start();
+    machine.make();
+    assert_eq!(machine.step(&GET).code, Some(0));
+    // The checkout as that scan would have left it without the filter,
+    // its pin since taken out of the pom: the settings and the checksums
+    // of the artifact are in place, the filter's directory is there.
+    let proj = machine.proj();
+    let wired = machine.files();
+    let without_the_filter: String = wired[CONFIG]
+        .lines()
+        .filter(|line| !line.contains("remoteRepositoryFilter"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(without_the_filter, wired[CONFIG]);
+    std::fs::write(proj.join(CONFIG), &without_the_filter).expect("the config");
+    std::fs::remove_file(proj.join(FILTER)).expect("the filter file");
+    std::fs::write(proj.join("pom.xml"), PROJECT_POM).expect("the pom");
+
+    let dot_mvn = proj.join(".mvn");
+    set_mode(&dot_mvn, 0o555);
+    let get = machine.step(&GET);
+    set_mode(&dot_mvn, 0o755);
+    let envelope = get.envelope();
+    assert_eq!(get.code, Some(0), "{get:?}");
+    assert_eq!(envelope["status"], "success", "{get:?}");
+    assert_eq!(event_for(&envelope, PURL)["action"], "applied", "{get:?}");
+    assert_eq!(
+        envelope["redirect"]["rewrittenFiles"],
+        json!(["pom.xml"]),
+        "{get:?}"
+    );
+    assert_eq!(
+        warning_codes(&envelope),
+        ["redirect_maven_repository_filter_skipped"],
+        "{get:?}"
+    );
+    let detail = envelope["warnings"][0]["detail"]
+        .as_str()
+        .expect("its text");
+    assert!(
+        detail.starts_with(".mvn/maven.config cannot be written"),
+        "{detail}"
+    );
+    let pinned = machine.files();
+    assert_eq!(pinned["pom.xml"], wired["pom.xml"], "the pin landed");
+    assert_eq!(pinned[CONFIG], without_the_filter);
+    assert_eq!(pinned[CHECKSUMS], wired[CHECKSUMS]);
+    assert!(!pinned.contains_key(FILTER));
 }
 
 /// `.mvn/socket-patch` takes no file. The pin lands all the same, with

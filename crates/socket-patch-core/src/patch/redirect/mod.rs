@@ -11207,19 +11207,20 @@ impl MavenScope {
     /// lines would name a directory that holds no file of a repository a
     /// pom declares. `true` when the config changed.
     fn take_back_lines(&mut self, mvn_config: &mut String, result: &mut RewriteResult) -> bool {
-        use crate::formats::maven::repository_filter;
         let Some((before, after)) = self.appended.take() else {
             return false;
         };
         *mvn_config = if *mvn_config == after {
             before
         } else {
-            // Something else was merged in after them: they go where they
-            // stand.
-            match repository_filter::strip_config(mvn_config) {
-                Some(rest) => rest,
-                None => return false,
-            }
+            // Something else was merged in after them: the lines this run
+            // appended go where they stand, and no other. (A directory
+            // line that stood there before the run, beside which the run
+            // put the switch back, stays.)
+            let appended = after[before.len()..].lines();
+            let appended: Vec<&str> = appended.filter(|line| !line.is_empty()).collect();
+            let kept = |line: &&str| !appended.contains(&line.trim_end_matches(['\r', '\n']));
+            mvn_config.split_inclusive('\n').filter(kept).collect()
         };
         result.edits.retain(|e| {
             !(e.path == MVN_CONFIG
@@ -12150,25 +12151,35 @@ pub(crate) fn carries_maven_heal(result: &RewriteResult) -> bool {
 /// it with a detached copy), anything else that is not a regular file, and
 /// a directory that does not take the write all refuse the whole run they
 /// are part of, which a heal must never do.
+///
+/// The directory is asked here as well ([`takes_a_file`]). The preflight
+/// leaves it to the commit of a group that captures the path, and a scan
+/// asks this with its group open: the answer has to come before that
+/// commit, not from it.
 pub(crate) async fn maven_config_writable(root: &std::path::Path) -> bool {
     let pending = vec![staged::Pending {
         rel: MVN_CONFIG,
         content: Some(b"".as_slice()),
         read: None,
     }];
-    staged::preflight(root, pending).await.is_ok()
+    staged::preflight(root, pending).await.is_ok() && takes_a_file(root, ".mvn").await
 }
 
 /// Whether the writers could put a file into the repository filter's
-/// directory under `root` ([`repository_filter::DIR`]): the first of the
-/// directory, `.mvn` and `root` that is there decides, since a directory
-/// that is missing is created with the file. It has to be a directory
-/// that takes a write. Something else under the directory's name (a
-/// regular file, a link that leads nowhere) takes none, and neither does
-/// a directory whose entries cannot be created.
+/// directory under `root` ([`repository_filter::DIR`]).
 pub(crate) async fn maven_filter_dir_writable(root: &std::path::Path) -> bool {
-    use crate::formats::maven::repository_filter;
-    let dir = root.join(repository_filter::DIR);
+    takes_a_file(root, crate::formats::maven::repository_filter::DIR).await
+}
+
+/// Whether the writers could put a file into the directory `dir` of the
+/// project at `root`: the first of the directory and the ones above it,
+/// down to `root`, that is there decides, since a directory that is
+/// missing is created with the file. It has to be a directory that takes
+/// a write. Something else under the directory's name (a regular file, a
+/// link that leads nowhere) takes none, and neither does a directory
+/// whose entries cannot be created.
+async fn takes_a_file(root: &std::path::Path, dir: &str) -> bool {
+    let dir = root.join(dir);
     for dir in dir.ancestors() {
         match tokio::fs::symlink_metadata(dir).await {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => continue,
@@ -13638,6 +13649,29 @@ mod tests {
             assert!(config.ends_with("-T1C\n"), "{config}");
             assert!(result.edits.is_empty() && result.warnings.is_empty());
         }
+        // What is taken back is what the run appended, and no more. The
+        // directory line stood alone before the run, which put the switch
+        // back beside it: the switch goes again, the line stays.
+        let [switch, dir] = repository_filter::config_args(form) else {
+            panic!("two lines");
+        };
+        let lone = BTreeMap::from([(MVN_CONFIG.to_string(), format!("{dir}\n"))]);
+        let mut scope = MavenScope::default();
+        let mut result = RewriteResult::default();
+        let (mut config, mut changed) = (lone[MVN_CONFIG].clone(), false);
+        scope.repository(
+            &lone,
+            &id,
+            coords,
+            (&mut config, &mut changed, form),
+            &mut result,
+        );
+        assert_eq!(config, format!("{dir}\n{switch}\n"));
+        config.push_str("-T1C\n");
+        scope.retire(&lone, &id, &mut result);
+        assert!(scope.take_back_lines(&mut config, &mut result));
+        assert_eq!(config, format!("{dir}\n-T1C\n"));
+        assert!(result.edits.is_empty() && result.warnings.is_empty());
 
         // A repository with no file at all retires nothing.
         let mut scope = MavenScope::default();

@@ -1998,13 +1998,20 @@ impl EjectSnapshot {
         // files hosted mode keeps for it, one per patch: its own regular
         // files only. Anything else in that directory (a subdirectory, a
         // link, a file of the user's) is not the restore's to touch, and
-        // must not be read as a file here.
+        // must not be read as a file here. Nor is one of its own files
+        // that cannot be read: the restore leaves such a file where it is,
+        // and it must not refuse the eject of every pin.
         let disk = socket_patch_core::vendor::lock_inventory::ProjectView::Disk(root);
-        planned.extend(
-            socket_patch_core::patch::redirect::hosted_maven_filter_dir(&disk)
+        let filters = socket_patch_core::patch::redirect::hosted_maven_filter_dir(&disk).await;
+        for rel in filters.owned {
+            let path = root.join(&rel);
+            if socket_patch_core::utils::fs::read_regular_to_bytes(&path)
                 .await
-                .owned,
-        );
+                .is_ok()
+            {
+                planned.insert(rel);
+            }
+        }
         let mut files = std::collections::BTreeMap::new();
         for rel in root_files.iter().chain(planned.iter()) {
             if files.contains_key(rel) {

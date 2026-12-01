@@ -6187,6 +6187,10 @@ fn confirm(
                 .map(|(name, content)| (name.as_str(), content)),
         )
         .filter(|(name, _)| !crate::patch::redirect::sbt::is_generated_file(name))
+        // A Maven repository filter file lists the suffixed version of its
+        // patch and pins nothing: one is kept on purpose once its pin is
+        // gone (a superseded patch's, one a rollback could not remove).
+        .filter(|(name, _)| crate::formats::maven::repository_filter::owned_rel(name).is_none())
         .collect();
     // Gradle scripts, locks and owned files never confirm by substring: a
     // pasted snippet or a stale lock line pins nothing (the Gradle planner
@@ -12834,6 +12838,40 @@ snapshots:
                 let (read, done) = gradle_rewrite_in(&view).await;
                 check(&read, &done, theirs);
             }
+        }
+    }
+
+    /// A filter file lists the suffixed version of its patch, and one is
+    /// kept on purpose once its pin is gone: a superseded patch's stays
+    /// until a rollback, and a rollback leaves one it cannot remove. Such
+    /// a file alone pins nothing. A run that lands no pin for the patch
+    /// (here the pom declares another release) reads the file, and does
+    /// not take the version in it for the patch redirected. On disk and in
+    /// memory alike.
+    #[tokio::test]
+    async fn a_kept_maven_filter_file_alone_confirms_no_patch() {
+        use crate::formats::maven::repository_filter::{file_rel, file_text};
+        let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>x</groupId>\n  <artifactId>y</artifactId>\n  <version>1</version>\n  <dependencies>\n    <dependency>\n      <groupId>com.socketfixture</groupId>\n      <artifactId>victim</artifactId>\n      <version>1.9.0</version>\n    </dependency>\n  </dependencies>\n</project>\n";
+        let id = format!("socket-patch-{GRADLE_UUID}");
+        let filter = file_rel(&id);
+        let kept = file_text(&id, "com.socketfixture", "victim", "1.10.0-socket.4d5e6f70");
+        assert!(kept.contains("1.10.0-socket.4d5e6f70"));
+        let mut p = MemoryProject::new();
+        p.insert_text("pom.xml", pom);
+        p.insert_text(&filter, kept.as_str());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("pom.xml"), pom).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".mvn/socket-patch")).unwrap();
+        std::fs::write(tmp.path().join(&filter), &kept).unwrap();
+        for view in [ProjectView::Memory(&p), ProjectView::Disk(tmp.path())] {
+            let (read, done) = gradle_rewrite_in(&view).await;
+            assert_eq!(read.files.get(&filter), Some(&kept));
+            assert!(
+                done.rewrite.files.is_empty(),
+                "{:?}",
+                done.rewrite.files.keys()
+            );
+            assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
         }
     }
 

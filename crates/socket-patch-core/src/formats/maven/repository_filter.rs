@@ -230,9 +230,7 @@ pub(crate) fn merge_config(existing: &str, form: RootDirectory) -> Config {
         return Config::InPlace;
     }
     let any = maven_config_properties(existing);
-    let ours = maven_config_line_properties(existing)
-        .get(BASEDIR_KEY)
-        .is_some_and(|dir| basedir_of_value(dir).is_some());
+    let ours = reads_hosted_dir(existing);
     match any.get(SWITCH_KEY) {
         None if ours => {
             let switch = &config_args(form)[..BASEDIR_AT];
@@ -251,6 +249,16 @@ pub(crate) fn merge_config(existing: &str, form: RootDirectory) -> Config {
         }
     }
     Config::Appended(super::append_config_args(existing, config_args(form), true))
+}
+
+/// Whether the directory `config` makes Maven read the filter files from
+/// is [`DIR`], in either spelling: the last line that sets the directory
+/// names it. A later line that names another directory is the user's, and
+/// makes the filter theirs.
+fn reads_hosted_dir(config: &str) -> bool {
+    maven_config_line_properties(config)
+        .get(BASEDIR_KEY)
+        .is_some_and(|dir| basedir_of_value(dir).is_some())
 }
 
 /// Whether `text` (a `.mvn/jvm.config`, or any other argument list) names
@@ -320,15 +328,21 @@ pub(crate) fn holds_written_line(config: &str) -> bool {
 /// [`DIR`], which nothing else uses. The switch on its own
 /// (`…prefixes=true`) is a line anyone may have written, and
 /// [`merge_config`] never adds it to a config that holds it: without the
-/// directory line beside it, it is the user's and is left alone.
+/// directory line beside it, it is the user's and is left alone. So it is
+/// where a later line names another directory ([`reads_hosted_dir`]): the
+/// user has taken the filter over, [`merge_config`] leaves it to them, and
+/// only the directory line, which Maven no longer reads, goes.
 pub(crate) fn strip_config(config: &str) -> Option<String> {
     let names_dir = |line: &str| {
         FORMS
             .into_iter()
             .any(|form| arg(line) == config_args(form)[BASEDIR_AT])
     };
+    let switch_is_ours = reads_hosted_dir(config);
     // (The switch is spelled alike under both forms.)
-    let is_ours = |line: &str| names_dir(line) || arg(line) == config_args!(launcher_root)[0];
+    let is_ours = |line: &str| {
+        names_dir(line) || switch_is_ours && arg(line) == config_args!(launcher_root)[0]
+    };
     if !config.split_inclusive('\n').any(names_dir) {
         return None;
     }
@@ -705,6 +719,22 @@ mod tests {
                 Some("-B\n")
             );
         }
+        // A filter the user has since taken over, by a later line that
+        // names another directory: a scan leaves it to them, and a rollback
+        // takes the line Maven no longer reads and leaves their switch.
+        let [switch, dir] = config_args(Launcher) else {
+            panic!("two lines");
+        };
+        let theirs = "-Daether.remoteRepositoryFilter.prefixes.basedir=/srv/filters";
+        let taken_over = format!("{switch}\n{dir}\n{theirs}\n");
+        assert!(matches!(
+            merge_config(&taken_over, Launcher),
+            Config::Conflict(_)
+        ));
+        assert_eq!(
+            strip_config(&taken_over),
+            Some(format!("{switch}\n{theirs}\n"))
+        );
         // A line that only resembles ours is not ours.
         let other = "-Daether.remoteRepositoryFilter.prefixes=true # mine\n";
         assert_eq!(strip_config(other), None);

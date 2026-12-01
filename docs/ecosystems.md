@@ -1700,10 +1700,10 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
     is empty they also take the two lines out of `.mvn/maven.config`, byte for byte
     (the lines name a directory only hosted mode uses, so they are told from yours); a
     file of your own in that directory keeps them. A config they cannot write (a
-    symbolic link, say) keeps the lines too, a filter file they cannot remove (its
-    directory does not take the write) stays with the lines, and a directory they
-    cannot list is left whole; the pins are restored all the same, and
-    `maven_repository_filter_left` says what to remove by hand.
+    symbolic link, say) keeps the lines too, a filter file they cannot remove (it
+    cannot be read, or its directory does not take the write) stays with the lines,
+    and a directory they cannot list is left whole; the pins are restored all the
+    same, and `maven_repository_filter_left` says what to remove by hand.
 * **A Maven project's scan is scoped to its dependency graph.** The Maven local
   repository is shared by every project on the machine, so in project mode (no
   `--global` / `--global-prefix`) a Maven build's crawl (a `pom.xml`, no Gradle or

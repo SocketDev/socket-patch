@@ -212,25 +212,34 @@ pub(super) fn entries_writable(dir: &Path) -> std::io::Result<()> {
 /// lock keeps its bits. The now-empty parent directory of a deleted file
 /// (the `.cargo/` a registry block was written into) is pruned best-effort
 /// once every file has landed, so a put-back still finds it; the project
-/// root itself is never touched.
+/// root itself is never touched. The directories are pruned deepest
+/// first: one that holds another of them (`.mvn`, over `.mvn/checksums/`
+/// and `.mvn/socket-patch/`) is empty only once those have gone.
 pub(super) async fn flush(checked: &[Checked<'_>]) -> Result<(), FlushError> {
     for (at, file) in checked.iter().enumerate() {
         if let Err(failure) = file.write().await {
             return Err(put_back(&checked[..at], failure).await);
         }
     }
-    for file in checked.iter().filter(|file| file.content.is_none()) {
-        let in_subdir = Path::new(file.rel)
+    let in_subdir = |file: &&Checked<'_>| {
+        Path::new(file.rel)
             .parent()
-            .is_some_and(|parent| !parent.as_os_str().is_empty());
-        if in_subdir {
-            if let Some(parent) = file.path.parent() {
-                // `remove_dir` refuses a non-empty directory, so this only
-                // ever removes the husk the revert emptied — after a
-                // vendored run's group commit when the removal was captured.
-                crate::utils::group_commit::remove_dir_after_commit(parent).await;
-            }
-        }
+            .is_some_and(|parent| !parent.as_os_str().is_empty())
+    };
+    let mut emptied: Vec<&Path> = checked
+        .iter()
+        .filter(|file| file.content.is_none())
+        .filter(in_subdir)
+        .filter_map(|file| file.path.parent())
+        .collect();
+    let depth = |dir: &Path| dir.components().count();
+    emptied.sort_by(|a, b| depth(b).cmp(&depth(a)).then(a.cmp(b)));
+    emptied.dedup();
+    for dir in emptied {
+        // `remove_dir` refuses a non-empty directory, so this only ever
+        // removes the husk the revert emptied — after a vendored run's
+        // group commit when the removal was captured.
+        crate::utils::group_commit::remove_dir_after_commit(dir).await;
     }
     Ok(())
 }
@@ -380,20 +389,16 @@ mod tests {
 
     const SUMS: &str = ".mvn/checksums/checksums.sha256";
     const CONFIG: &str = ".mvn/maven.config";
+    const FILTER: &str =
+        ".mvn/socket-patch/prefixes-socket-patch-77777777-7777-7777-7777-777777777777.txt";
     const POM: &str = "pom.xml";
 
-    /// A hosted Maven pin wired through three files, which the restore
-    /// flushes in this order: [`SUMS`] (deleted), [`CONFIG`] (deleted),
-    /// [`POM`] (rewritten).
-    ///
-    /// The config holds the Trusted Checksums settings and nothing else,
-    /// as a pin wired without the repository filter leaves it: removing
-    /// that file is part of the restore. (Taking the filter's two lines
-    /// out of a config is a courtesy the restore leaves undone where the
-    /// file cannot be written, so it would refuse nothing here.)
-    fn maven_project() -> tempfile::TempDir {
+    /// A hosted Maven pin as a scan wires it today, through four files,
+    /// which the restore flushes in this order: [`SUMS`] (deleted),
+    /// [`CONFIG`] (deleted), [`FILTER`] (deleted), [`POM`] (rewritten).
+    fn maven_project_with_filter() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
-        for rel in [SUMS, CONFIG, POM] {
+        for rel in [SUMS, CONFIG, FILTER, POM] {
             let fixture = format!(
                 "{}/tests/fixtures/redirect/maven/pom/basic/expected/{rel}",
                 env!("CARGO_MANIFEST_DIR")
@@ -402,6 +407,19 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::copy(fixture, path).unwrap();
         }
+        tmp
+    }
+
+    /// That pin wired through three files, without the repository filter:
+    /// [`SUMS`], [`CONFIG`], [`POM`].
+    ///
+    /// The config holds the Trusted Checksums settings and nothing else:
+    /// removing that file is part of the restore. (Taking the filter's two
+    /// lines out of a config is a courtesy the restore leaves undone where
+    /// the file cannot be written, so it would refuse nothing here.)
+    fn maven_project() -> tempfile::TempDir {
+        let tmp = maven_project_with_filter();
+        std::fs::remove_dir_all(tmp.path().join(FILTER).parent().unwrap()).unwrap();
         let config = tmp.path().join(CONFIG);
         let wired = std::fs::read_to_string(&config).unwrap();
         let checksums_only = crate::formats::maven::repository_filter::strip_config(&wired)
@@ -459,17 +477,26 @@ mod tests {
         assert_eq!(outcome.reverted_files, [SUMS, CONFIG, POM]);
     }
 
-    /// The fixture restores cleanly: all three files are flushed.
+    /// The fixture restores cleanly: all three files are flushed. So does
+    /// the project as a scan wires it today, with its repository filter
+    /// file: `.mvn`, which the scan made, goes with the last directory
+    /// under it. (An empty `.mvn` left behind would mark the project's
+    /// root directory for Maven.)
     #[tokio::test]
     async fn the_three_file_restore_lands_whole() {
-        let tmp = maven_project();
-        let outcome = restore(tmp.path(), false).await;
-        assert_eq!(outcome.flush_error, None);
-        assert_eq!(outcome.restored().count(), 1);
-        assert_eq!(outcome.reverted_files, [SUMS, CONFIG, POM]);
-        let after = tree(tmp.path());
-        assert_eq!(after.keys().collect::<Vec<_>>(), [POM], "{after:?}");
-        assert!(!tmp.path().join(".mvn").exists(), "the emptied dirs go");
+        let wired: [(tempfile::TempDir, &[&str]); 2] = [
+            (maven_project(), &[SUMS, CONFIG, POM]),
+            (maven_project_with_filter(), &[SUMS, CONFIG, FILTER, POM]),
+        ];
+        for (tmp, files) in wired {
+            let outcome = restore(tmp.path(), false).await;
+            assert_eq!(outcome.flush_error, None);
+            assert_eq!(outcome.restored().count(), 1);
+            assert_eq!(outcome.reverted_files, files);
+            let after = tree(tmp.path());
+            assert_eq!(after.keys().collect::<Vec<_>>(), [POM], "{after:?}");
+            assert!(!tmp.path().join(".mvn").exists(), "the emptied dirs go");
+        }
     }
 
     /// File 2 of 3 is a symbolic link: the restore is refused before file
