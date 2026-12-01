@@ -863,6 +863,57 @@ mod tests {
         assert_eq!(project.audit().stale, []);
     }
 
+    /// On Windows a junction and a directory symbolic link are links by
+    /// the entry's own type, not directories: neither is entered, as an
+    /// output directory or as a project directory.
+    #[cfg(windows)]
+    #[test]
+    fn windows_junctions_and_directory_links_are_not_entered() {
+        let project = Project::new();
+        // `mklink` gets its paths as the temporary directory spells them,
+        // not in the `\\?\` form of the canonical root.
+        let tmp = project._tmp.path().to_path_buf();
+        let app = tmp.join("app");
+        // Real output and a real project outside, reached only by links.
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(outside.join("Debug")).unwrap();
+        std::fs::write(outside.join("Debug").join("Newtonsoft.Json.dll"), ORIGINAL).unwrap();
+        let other = tmp.join("other");
+        std::fs::create_dir_all(other.join("bin")).unwrap();
+        std::fs::write(other.join("bin").join("Newtonsoft.Json.dll"), ORIGINAL).unwrap();
+        let junction = |link: PathBuf, target: &Path| {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        };
+        // Output directories that are a junction and a directory link.
+        junction(app.join("bin"), &outside);
+        project.mkdir("src");
+        std::os::windows::fs::symlink_dir(&outside, app.join("src").join("publish")).unwrap();
+        // Project directories that are a junction and a directory link.
+        junction(app.join("linked"), &other);
+        std::os::windows::fs::symlink_dir(&other, app.join("sym")).unwrap();
+        // The links resolve: each one's target is read through it.
+        for through in [
+            app.join("bin").join("Debug"),
+            app.join("src").join("publish").join("Debug"),
+            app.join("linked").join("bin"),
+            app.join("sym").join("bin"),
+        ] {
+            assert_eq!(
+                std::fs::read(through.join("Newtonsoft.Json.dll")).unwrap(),
+                ORIGINAL
+            );
+        }
+        // A real output directory beside them is still searched.
+        let real = project.write("web/bin/Debug/Newtonsoft.Json.dll", ORIGINAL);
+        assert_eq!(copies(&project.audit()), [real]);
+    }
+
     #[test]
     fn the_package_store_is_not_walked_as_a_project() {
         let project = Project::new();
