@@ -260,11 +260,6 @@ impl<R: Read> Bounded<R> {
     pub(crate) fn inner_mut(&mut self) -> &mut R {
         &mut self.inner
     }
-
-    /// How many bytes of the input were read so far.
-    pub(crate) fn taken(&self) -> u64 {
-        self.read
-    }
 }
 
 impl<R: Read> Read for Bounded<R> {

@@ -5658,8 +5658,19 @@ async fn vendor_check_names_damaged_artifact_and_repair_remedy() {
         .replace('\\', "/");
     let good = std::fs::read(fx.tgz_path()).unwrap();
 
-    let mut changed = good.clone();
-    changed.extend_from_slice(b"drift");
+    // The same archive compressed again: every file in it is as it was,
+    // but it is not the tarball the ledger recorded.
+    let changed = {
+        use std::io::{Read as _, Write as _};
+        let mut tar_bytes = Vec::new();
+        flate2::read::GzDecoder::new(&good[..])
+            .read_to_end(&mut tar_bytes)
+            .unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tar_bytes).unwrap();
+        gz.finish().unwrap()
+    };
+    assert_ne!(changed, good);
     std::fs::write(fx.tgz_path(), &changed).unwrap();
     let (code, env) = vendor_cli(fx.root(), &["--check"]);
     assert_eq!(code, 1, "{env:#}");
@@ -5669,6 +5680,25 @@ async fn vendor_check_names_damaged_artifact_and_repair_remedy() {
         format!(
             "committed artifact {rel} does not match the sha256 in the vendor ledger \
              (vendor_sha256_mismatch); run `socket-patch repair` to restore it, then commit it"
+        ),
+        "{env:#}"
+    );
+
+    // Bytes after the tarball's gzip stream: it is no longer in the shape
+    // every package manager extracts alike, and the reason names the rule.
+    let mut trailing = good.clone();
+    trailing.extend_from_slice(b"drift");
+    std::fs::write(fx.tgz_path(), &trailing).unwrap();
+    let (code, env) = vendor_cli(fx.root(), &["--check"]);
+    assert_eq!(code, 1, "{env:#}");
+    let event = find_event(&env, "failed", Some("vendor_check_failed"));
+    assert_eq!(
+        event["reason"],
+        format!(
+            "committed artifact {rel} is not in the shape every package manager extracts \
+             alike: bytes follow the gzip stream (vendor_artifact_non_canonical), so what \
+             installs may not be the patched files that were checked; run `socket-patch \
+             repair` to restore it, then commit it"
         ),
         "{env:#}"
     );

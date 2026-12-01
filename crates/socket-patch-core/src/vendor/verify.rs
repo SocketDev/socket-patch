@@ -209,7 +209,7 @@ pub async fn verify_vendored_patch_record(
             if bytes.len() as u64 > MAX_HEALTH_HASH_BYTES {
                 return Err(ARTIFACT_TOO_LARGE.to_string());
             }
-            match crate::patch::package::shadowed_member(&bytes, &patched_files) {
+            match crate::patch::package::non_canonical(&bytes, &patched_files) {
                 Ok(None) => {}
                 Ok(Some(_)) => return Err("vendor_artifact_non_canonical".to_string()),
                 Err(e) => return Err(tarball_error_tag(&e)),
@@ -1273,6 +1273,44 @@ pub async fn describe_artifact_failure(
                  ({reason}); {repair}"
             )
         }
+        ArtifactHealth::Corrupt { reason }
+            if reason == "vendor_artifact_non_canonical"
+                && entry.ecosystem == "npm"
+                && (path.ends_with(".tgz") || path.ends_with(".tar.gz")) =>
+        {
+            // Which rule of the canonical shape, from the check that
+            // refused it. The ledger's own patch record names the files;
+            // without one the rules that need no file still answer.
+            let artifact = project_root.join(path);
+            let files: Vec<String> = entry
+                .record
+                .iter()
+                .flat_map(|record| record.files.keys().cloned())
+                .collect();
+            let why = tokio::task::spawn_blocking(move || {
+                let (file, metadata) = crate::utils::fs::open_regular_file_sync(&artifact).ok()?;
+                if metadata.len() > MAX_HEALTH_HASH_BYTES {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX_HEALTH_HASH_BYTES)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                crate::patch::package::non_canonical(&bytes, &files)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+            .map(|why| format!(": {why}"))
+            .unwrap_or_default();
+            format!(
+                "committed artifact {path} is not in the shape every package manager extracts \
+                 alike{why} ({reason}), so what installs may not be the patched files that \
+                 were checked; {repair}"
+            )
+        }
         ArtifactHealth::Corrupt { reason } => {
             let cause = match reason.as_str() {
                 "vendor_sha256_mismatch" => "does not match the sha256 in the vendor ledger",
@@ -1280,9 +1318,8 @@ pub async fn describe_artifact_failure(
                 "file_not_found" => "is missing a patched file",
                 "vendor_artifact_unreadable" => "cannot be read",
                 "vendor_artifact_non_canonical" => {
-                    "holds a second entry the package manager would extract over a patched \
-                     file (another top-level directory, a second spelling of the name, a \
-                     link, or a name given by a header before the entry)"
+                    "is not in the shape every package manager extracts alike, so what \
+                     installs may not be the patched files that were checked"
                 }
                 "vendor_inventory_mismatch" => "has files that differ from its recorded inventory",
                 _ => "failed verification",
@@ -1539,10 +1576,28 @@ mod tests {
                 entry.wiring[0].file
             )
         );
-        // The archive's patched member remains readable, but the canonical
-        // fingerprint must take precedence over the damaged member copy.
-        let mut changed = bytes;
-        changed.extend_from_slice(b"trailing drift");
+        // Bytes after the gzip stream: the tarball is no longer one an
+        // installer and the member check are sure to read alike.
+        let mut trailing = bytes.clone();
+        trailing.extend_from_slice(b"trailing drift");
+        std::fs::write(root.path().join(&rel), trailing).unwrap();
+        assert_eq!(
+            check_vendored_artifact(root.path(), &entry, &record).await,
+            ArtifactHealth::Corrupt {
+                reason: "vendor_artifact_non_canonical".into()
+            }
+        );
+        // The same archive compressed again: its patched member remains
+        // readable, but the canonical fingerprint must take precedence over
+        // the damaged member copy.
+        let mut tar_bytes = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_end(&mut tar_bytes)
+            .unwrap();
+        let mut changed = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        changed.write_all(&tar_bytes).unwrap();
+        let changed = changed.finish().unwrap();
+        assert_ne!(changed, bytes);
         std::fs::write(root.path().join(&rel), changed).unwrap();
         assert_eq!(
             check_vendored_artifact(root.path(), &entry, &record).await,
@@ -3208,24 +3263,103 @@ mod tests {
         );
     }
 
-    /// A limit met only where the check for a second entry reads, past the
-    /// first gzip member of a committed npm tarball, is named by
-    /// `vendor --check` like one the decoder meets.
+    /// `vendor --check` names the rule of the canonical shape that a
+    /// committed npm tarball breaks. A rule about the patch's files is
+    /// named from the patch record the ledger holds.
     #[tokio::test]
-    async fn a_limit_met_past_the_first_gzip_member_of_a_committed_tarball_is_named() {
+    async fn a_non_canonical_committed_tarball_names_the_rule() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let rel = format!(".socket/vendor/npm/{UUID}/x-1.0.0.tgz");
         let tgz = root.join(&rel);
         std::fs::create_dir_all(tgz.parent().unwrap()).unwrap();
+        let rec = record(UUID, "package/index.js");
+        let mut ent = entry("npm", UUID, &rel);
+        ent.artifact.sha256 = "ab".repeat(32);
+        let non_canonical = ArtifactHealth::Corrupt {
+            reason: "vendor_artifact_non_canonical".to_string(),
+        };
+        let said = |why: &str| {
+            format!(
+                "committed artifact {rel} is not in the shape every package manager extracts \
+                 alike{why} (vendor_artifact_non_canonical), so what installs may not be the \
+                 patched files that were checked; run `socket-patch repair` to restore it, \
+                 then commit it"
+            )
+        };
+
+        // One byte after the gzip stream.
         write_tgz(&tgz, "package/index.js", PATCHED);
-        // A second gzip member: 80 MiB of zeros in some 80 KiB.
-        let mut member = GzEncoder::new(
-            std::fs::OpenOptions::new().append(true).open(&tgz).unwrap(),
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&tgz)
+            .unwrap()
+            .write_all(&[0])
+            .unwrap();
+        let health = check_vendored_artifact(root, &ent, &rec).await;
+        assert_eq!(health, non_canonical);
+        assert_eq!(
+            describe_artifact_failure(root, &ent, &health).await,
+            Some(said(": bytes follow the gzip stream"))
+        );
+
+        // A second entry for the patched file.
+        let mut builder = tar::Builder::new(GzEncoder::new(
+            std::fs::File::create(&tgz).unwrap(),
+            flate2::Compression::new(6),
+        ));
+        for bytes in [PATCHED, b"original bytes\n"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "package/index.js", bytes)
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+        let health = check_vendored_artifact(root, &ent, &rec).await;
+        assert_eq!(health, non_canonical);
+        // Without the record in the ledger the rule cannot be named.
+        assert_eq!(
+            describe_artifact_failure(root, &ent, &health).await,
+            Some(said(""))
+        );
+        ent.record = Some(rec.clone());
+        assert_eq!(
+            describe_artifact_failure(root, &ent, &health).await,
+            Some(said(": more than one entry is written to `index.js`"))
+        );
+    }
+
+    /// A limit met only where the canonical check reads, after the end of a
+    /// committed npm tarball's archive, is named by `vendor --check` like
+    /// one the decoder meets.
+    #[tokio::test]
+    async fn a_limit_met_after_the_end_of_a_committed_tarball_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rel = format!(".socket/vendor/npm/{UUID}/x-1.0.0.tgz");
+        let tgz = root.join(&rel);
+        std::fs::create_dir_all(tgz.parent().unwrap()).unwrap();
+        // The patched file, the end-of-archive marker, then 80 MiB of
+        // zeros: some 80 KiB on disk.
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(PATCHED.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "package/index.js", PATCHED)
+            .unwrap();
+        let mut tar_bytes = builder.into_inner().unwrap();
+        tar_bytes.resize(tar_bytes.len() + 80 * 1024 * 1024, 0);
+        let mut gz = GzEncoder::new(
+            std::fs::File::create(&tgz).unwrap(),
             flate2::Compression::new(6),
         );
-        member.write_all(&vec![0u8; 80 * 1024 * 1024]).unwrap();
-        member.finish().unwrap();
+        gz.write_all(&tar_bytes).unwrap();
+        gz.finish().unwrap();
         let rec = record(UUID, "package/index.js");
         let mut ent = entry("npm", UUID, &rel);
         ent.artifact.sha256 = "ab".repeat(32);

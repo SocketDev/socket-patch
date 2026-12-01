@@ -2807,10 +2807,10 @@ fn omission_phrase(reason: &str) -> &'static str {
              the recorded artifact"
         }
         "vendor_artifact_non_canonical" => {
-            "the vendored tarball holds a second entry the package manager would extract \
-             over a patched file (another top-level directory, a second spelling of the \
-             name, a link, or a name given by a header before the entry), so what installs \
-             is not what was checked"
+            "the vendored tarball is not in the shape every package manager extracts alike \
+             (one gzip stream that ends in zeros, holding files, directories and links \
+             under package/, each patched file once), so what installs may not be what was \
+             checked; socket-patch vendor --check names the rule"
         }
         "vendor_lock_pin_mismatch" => {
             "the lockfile pins the vendored tarball to a sha512 that is not that file's, so \

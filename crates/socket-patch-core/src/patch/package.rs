@@ -143,7 +143,7 @@ pub(crate) fn limit_exceeded(bytes: &[u8]) -> Option<String> {
     // unpacks to. Then the check for a second entry, which reads on where
     // the decoder ends and can meet a limit there that the decoder does not.
     limit(read_archive_from_reader(bytes, &budget_of(bytes), false, false).err())
-        .or_else(|| limit(shadowed_member(bytes, &[]).err()))
+        .or_else(|| limit(non_canonical(bytes, &[]).err()))
 }
 
 /// [`read_archive_bytes_to_map`] that additionally refuses any archive an
@@ -207,132 +207,75 @@ pub(crate) fn read_archive_bytes_to_map_any_root(
     Ok(out)
 }
 
-/// The first of `files` (package-relative paths, as a patch record keys
-/// them) that an npm-family installer could write from an archive entry
-/// other than the one the lenient decoder read, or `None` when each is
-/// written exactly once.
+/// Why the npm tarball `bytes` is not in the canonical shape for `files`
+/// (package-relative paths, as a patch record keys them), or `None` when
+/// it is.
 ///
-/// The installers (npm, pnpm, yarn, bun) strip the FIRST path segment of
-/// every entry whatever it is, extract links and other entry types as
-/// well as regular files, and let a later entry overwrite an earlier one;
-/// on a case-insensitive filesystem names differing only in case collide
-/// too. The decoder strips only a literal `package/` and keeps regular
-/// files. So an archive can hold the patched `package/index.js`, which is
-/// what gets hashed, and a second `other/index.js`, `package/./index.js`,
-/// `package/INDEX.JS` or a link named `package/index.js`, which is what
-/// gets installed. A file counts as shadowed when more than one entry
-/// lands on its path (ASCII case folded), or when an entry that is not a
-/// directory sits where one of its parent directories must be.
+/// The decoder hashes the entries it reads. An installer (npm, pnpm, yarn,
+/// bun) writes the entries it reads, and each reads a tarball its own way:
+/// which gzip members, how far past the end-of-archive marker, which
+/// header names an entry, where an entry's content ends. A tarball can so
+/// hold the patched `package/index.js` where the decoder hashes it and
+/// install the original. Shapes that did, with npm 11.19.1 and Yarn
+/// 1.22.19 given the tarball as a `file:` dependency ("the second" is a
+/// second entry for a patched file, which the decoder does not read):
 ///
-/// Unlike [`read_archive_bytes_to_map_strict`] this judges only the listed
-/// files: an upstream tarball with a link, a non-ASCII name or a case twin
-/// somewhere else still passes.
-///
-/// # How far it reads
-///
-/// The decoder ends a tarball at the first all-zero block of its first gzip
-/// member. The installers read further, each to a different point (npm
-/// 11.19.1 and Yarn 1.22.19, each given a tarball as a `file:` dependency):
-///
-/// | A second entry for a patched file | npm installs | Yarn 1 installs |
+/// | The second entry | npm installs | Yarn 1 installs |
 /// |---|---|---|
-/// | after one zero block | the second | the second |
-/// | after one zero block and a block that is no header | the second | nothing (it fails) |
-/// | in a second gzip member, the first without a marker | the second | the second |
-/// | after the marker (two zero blocks) | the first | the second |
-/// | in a second gzip member, after the marker | the first | the second |
+/// | is under another top-level directory, a second spelling of the name, or a link by that name | the second | the second |
+/// | follows one zero block | the second | the second |
+/// | follows one zero block, behind a header whose checksum is no plain octal number | the second | the second |
+/// | follows the end-of-archive marker, or is in a second gzip member | the first | the second |
+/// | is in a second gzip member, the first having no marker | the second | the second |
+/// | is named by a long name or PAX header without the ustar magic, or of an old type (`N`, `X`) | the second | the second (`X`: it fails) |
+/// | is named by a PAX header with two `path` records, or an empty line before the `path` | the second | the second (empty line: the first) |
+/// | is named by a PAX `path` and then a long name, or a global PAX `path` | the first | the second |
+/// | is named by a long name with a global PAX header between the two | the second | the second |
+/// | is in what a directory's header declares as its content | the second | the second |
+/// | is written through a link: a link by another name, then a file by that name | the first | the second |
+/// | is the only one under `package/`, the patched bytes being in an entry with no top-level directory | the second | nothing (it hangs) |
 ///
-/// So every entry up to that first zero block is judged or the call fails,
-/// as the decoder would, and then every entry after it is judged too: past
-/// zero blocks and past blocks that are no tar header (npm passes over one
-/// with a warning), to the end of the gzip member, and through each gzip
-/// member that follows. Nothing in that part fails the check for being
-/// unreadable, since padding and trailing bytes are no entries: only an
-/// entry there that lands on a patched file does, or a limit. A tarball
-/// past a limit is [`ArchiveError::TooLarge`] wherever the limit is met,
-/// never one whose entries beyond the limit went unseen.
+/// Listing such shapes does not end, so the check states what a tarball
+/// must be instead, and anything else is not canonical. The shape is what
+/// the patch service serves and what `npm pack`, bsdtar, Python's
+/// `tarfile` and `git archive` write:
 ///
-/// # What an entry is called
+/// 1. The file is one gzip stream and nothing after it.
+/// 2. The tar stream is headers up to its first all-zero block and nothing
+///    but zeros after it.
+/// 3. Each header is a file, a directory or a link under `package/`; or a
+///    header that names the entry directly after it, a PAX header (`x`) or
+///    a GNU long name (`L`), in the one shape every reader reads alike
+///    ([`Shape::header`]); or a global PAX header (`g`) that holds a
+///    comment and nothing else.
+/// 4. A size is written in octal, a directory or link has none, and a
+///    file is not named as a directory (with a trailing slash).
+/// 5. Each of `files` is named by one entry, a file; nothing but
+///    directories is above it and nothing is beneath it. Names are
+///    compared as the installers land them: `.`, `..` and empty segments
+///    resolved, ASCII case folded.
+/// 6. A link is the only entry at its path, and nothing is beneath it.
 ///
-/// An entry's name can come from a header before it: a GNU long name (type
-/// `L`) or a PAX header (`x`). The readers agree on that name only while
-/// the header is in its usual shape. Away from it each goes its own way
-/// (installed as above; "the second" is an entry whose own header names
-/// another file):
-///
-/// | The header before the second entry | npm installs | Yarn 1 installs |
-/// |---|---|---|
-/// | `L` or `x` without the ustar or GNU magic (this crate's reader applies neither) | the second | the second |
-/// | an old GNU long name (`N`) | the second | the second |
-/// | an old PAX header (`X`) | the second | nothing (it fails) |
-/// | `x` with two `path` records (this crate's reader takes the first) | the second | the second |
-/// | `x` with an empty line before its `path` (this crate's reader stops there) | the second | the first |
-/// | `x` with a `path`, then `L` with another name | the first | the second |
-/// | a global PAX header (`g`) with a `path`, then any `x` | the first | the second |
-/// | `L` of more than 1 MiB | the first | the second |
-/// | after a zero block: `L` or `x`, then a block that is no header | the second | nothing (it fails) |
-///
-/// So the stream is walked header by header, and a header that names
-/// another entry is taken only in the one shape every reader reads alike
-/// ([`Writers::header`]). Any other shape counts as a second entry for a
-/// patched file, whichever file the entry after it would have been: which
-/// one it is depends on the installer.
-pub(crate) fn shadowed_member(
+/// Up to the first zero block an entry that cannot be read fails the call,
+/// as it fails the decoder. A tarball past a limit is
+/// [`ArchiveError::TooLarge`] wherever the limit is met, never one whose
+/// entries beyond the limit went unseen.
+pub(crate) fn non_canonical(
     bytes: &[u8],
     files: &[String],
 ) -> Result<Option<String>, ArchiveError> {
-    shadowed_member_within(bytes, files, &budget_of(bytes))
+    non_canonical_within(bytes, files, &budget_of(bytes))
 }
 
-/// [`shadowed_member`] within `budget`.
-fn shadowed_member_within(
+/// [`non_canonical`] within `budget`.
+fn non_canonical_within(
     bytes: &[u8],
     files: &[String],
     budget: &Budget,
 ) -> Result<Option<String>, ArchiveError> {
-    let mut inflated = Bounded::new(GzMembers::first_of(bytes), budget);
-    let shadowed = shadowed_in_tar(&mut inflated, files, budget);
-    within_budget(shadowed, &inflated, budget)
-}
-
-/// The gzip members of a tarball as one stream: the first alone, as the
-/// decoder reads a tarball, until [`Self::follow_the_rest`], then each
-/// member that follows it. Bytes after a member that do not start another
-/// one end the stream, as they do for a gunzip.
-struct GzMembers<'a> {
-    member: flate2::bufread::GzDecoder<&'a [u8]>,
-    follow: bool,
-}
-
-impl<'a> GzMembers<'a> {
-    fn first_of(bytes: &'a [u8]) -> Self {
-        GzMembers {
-            member: flate2::bufread::GzDecoder::new(bytes),
-            follow: false,
-        }
-    }
-
-    fn follow_the_rest(&mut self) {
-        self.follow = true;
-    }
-}
-
-impl Read for GzMembers<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            let n = self.member.read(buf)?;
-            if n > 0 || buf.is_empty() || !self.follow {
-                return Ok(n);
-            }
-            // The member has ended: the decoder took its input up to the
-            // end of the member's trailer and no further.
-            let rest: &[u8] = self.member.get_ref();
-            if !rest.starts_with(&[0x1f, 0x8b]) {
-                return Ok(0);
-            }
-            self.member = flate2::bufread::GzDecoder::new(rest);
-        }
-    }
+    let mut inflated = Bounded::new(flate2::bufread::GzDecoder::new(bytes), budget);
+    let verdict = walk_canonical(&mut inflated, files, budget);
+    within_budget(verdict, &inflated, budget)
 }
 
 /// The outcome of a walk over `inflated`, unless the walk met the budget:
@@ -364,13 +307,6 @@ fn count_entry(entry_count: &mut usize, budget: &Budget) -> Result<(), ArchiveEr
 /// megabyte where the other readers apply it, so one past this is no shape
 /// every reader reads alike.
 const MAX_NAMING_BYTES: u64 = 64 * 1024;
-
-/// Whether a header of type `flag` names another entry instead of being
-/// one: a GNU long name or long link (`L`, `K`; `N`, the old long name), a
-/// PAX header (`x`; `X`, the old one), a global PAX header (`g`).
-fn names_another(flag: u8) -> bool {
-    matches!(flag, b'L' | b'N' | b'K' | b'x' | b'X' | b'g')
-}
 
 /// The body of a header that names another entry; `None` past
 /// [`MAX_NAMING_BYTES`].
@@ -426,35 +362,70 @@ fn pax_records(mut body: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     Some(records)
 }
 
-/// What the headers since the last entry say of the next one.
-#[derive(Default)]
-struct Named {
-    /// The name a GNU long name gives it.
-    long_name: Option<Vec<u8>>,
-    /// The `path` and the `size` a PAX header gives it.
-    pax: Option<(Option<Vec<u8>>, Option<u64>)>,
+/// What a PAX header gives the entry after it: its `path` and its `size`,
+/// when it has one of each at most and nothing a reader treats the entry
+/// differently for.
+fn pax_naming(records: &[(&[u8], &[u8])]) -> Option<Named> {
+    let mut named = Named::default();
+    for (key, value) in records {
+        let usual = match *key {
+            b"path" => !value.is_empty() && named.name.replace(value.to_vec()).is_none(),
+            b"size" => {
+                let bytes = std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
+                let digits = value.iter().all(u8::is_ascii_digit);
+                digits && bytes.is_some() && named.size.replace(bytes?).is_none()
+            }
+            // The name of a sparse file, for a reader that unpacks one.
+            key => !key.starts_with(b"GNU.sparse."),
+        };
+        if !usual {
+            return None;
+        }
+    }
+    Some(named)
 }
 
 /// Count the header `entry` of a raw read against the entry limit, as the
-/// decoder counts: a header that names another entry is none to it.
+/// decoder counts: a header that names the entry after it is none to it.
 fn count_header<R: Read>(
     entry: &tar::Entry<'_, R>,
     entry_count: &mut usize,
     budget: &Budget,
 ) -> Result<(), ArchiveError> {
-    if names_another(entry.header().entry_type().as_byte()) {
+    if matches!(entry.header().entry_type().as_byte(), b'L' | b'x') {
         return Ok(());
     }
     count_entry(entry_count, budget)
 }
 
-/// How many entries an installer writes onto each patched file.
-struct Writers {
-    counts: HashMap<String, usize>,
-    named: Named,
+/// What the header before an entry says of it.
+#[derive(Default)]
+struct Named {
+    name: Option<Vec<u8>>,
+    size: Option<u64>,
 }
 
-impl Writers {
+/// What a walk of a tarball's headers has seen, for [`non_canonical`].
+struct Shape {
+    /// How many entries are at each patched file's path.
+    written: HashMap<String, usize>,
+    /// Each directory a patched file is in, with that file.
+    above: HashMap<String, String>,
+    /// The header that names the next entry, when the last one did.
+    named: Option<Named>,
+    /// The path of each link.
+    links: std::collections::HashSet<String>,
+    /// The path of each entry that is no link, and every directory above
+    /// an entry: where a link cannot be.
+    taken: std::collections::HashSet<String>,
+}
+
+/// The paths above `path`, nearest first: `a/b` and `a` for `a/b/c`.
+fn above(path: &str) -> impl Iterator<Item = &str> {
+    path.rmatch_indices('/').map(|(at, _)| &path[..at])
+}
+
+impl Shape {
     // Extractors normalize `..` as well as `.` and empty segments, so
     // `package/x/../index.js` lands on `index.js`. A `..` above the start
     // is dropped: what it would reach is outside the package either way.
@@ -473,216 +444,261 @@ impl Writers {
     }
 
     fn of(files: &[String]) -> Self {
-        Writers {
-            counts: files
-                .iter()
-                .map(|file| (Self::fold(normalize_file_path(file)), 0))
-                .collect(),
-            named: Named::default(),
+        let written: HashMap<String, usize> = files
+            .iter()
+            .map(|file| (Self::fold(normalize_file_path(file)), 0))
+            .collect();
+        let above = written
+            .keys()
+            .flat_map(|file| above(file).map(move |dir| (dir.to_string(), file.clone())))
+            .collect();
+        Shape {
+            written,
+            above,
+            named: None,
+            links: Default::default(),
+            taken: Default::default(),
         }
     }
 
-    /// The patched file to answer with when an entry's name cannot be told
-    /// for every installer: the entry may be written onto any of them.
-    fn any(&self) -> Option<String> {
-        self.counts.keys().min().cloned()
-    }
-
-    /// Whether a header named an entry and none has followed it.
-    fn names_no_entry(&self) -> bool {
-        self.named.long_name.is_some() || self.named.pax.is_some()
-    }
-
-    /// Take the next header of the tar stream, read raw: the headers that
-    /// name another entry come as they are written, and are held here to
-    /// the one shape every reader reads alike (the table on
-    /// [`shadowed_member`]). `tail` is the part past the first zero block,
-    /// where a block that is no header is passed over and a reader may
-    /// carry a name across it: no such header is taken there. `Some` is a
-    /// patched file an installer may write from another entry.
+    /// Take the next header of the tar stream, read raw, so that a header
+    /// which names another entry comes as it is written. `Some` is why the
+    /// tarball is not canonical.
+    ///
+    /// A header that names the entry after it is taken in one shape: a PAX
+    /// header (`x`) or a GNU long name (`L`) with the ustar or GNU magic,
+    /// which this crate's reader asks for before it applies one; no larger
+    /// than [`MAX_NAMING_BYTES`]; a long name that ends at its first NUL
+    /// ([`long_name`]); a PAX header of well-formed records
+    /// ([`pax_records`]) with one `path` at most and a `size` that is the
+    /// entry's own ([`pax_naming`]); and the entry directly after it, so
+    /// no entry has two and nothing comes between. A global PAX header
+    /// (`g`) is what `git archive` writes, a comment: Yarn 1 gives a `path`
+    /// in one to an entry that has a PAX header of its own, and npm gives
+    /// every entry its `size`.
     fn header<R: Read>(
         &mut self,
         entry: &mut tar::Entry<'_, R>,
-        tail: bool,
     ) -> std::io::Result<Option<String>> {
         let header = entry.header();
         let flag = header.entry_type().as_byte();
-        // What this crate's reader asks of a header before it applies it
-        // as a long name or a PAX header. The installers ask for less.
+        if !matches!(flag, b'L' | b'x' | b'g') {
+            return self.entry(entry, flag);
+        }
         let magic = header.as_ustar().is_some() || header.as_gnu().is_some();
-        match flag {
-            flag if tail && names_another(flag) => Ok(self.any()),
-            // The old long name and the old PAX header, which this crate's
-            // reader never applies, and a sparse file, whose map a raw read
-            // does not follow.
-            b'N' | b'X' | b'S' => Ok(self.any()),
-            b'L' | b'K' | b'x' if !magic => Ok(self.any()),
-            // A long link target: the entry after it is a link, counted
-            // under its own name.
-            b'K' => Ok(None),
-            b'L' => {
-                let name = naming_body(entry)?.as_deref().and_then(long_name);
-                match name {
-                    Some(name) if self.named.long_name.is_none() => {
-                        self.named.long_name = Some(name);
-                        Ok(None)
-                    }
-                    _ => Ok(self.any()),
-                }
+        let kind = match flag {
+            b'L' => "a long name",
+            b'x' => "a PAX header",
+            _ => "a global PAX header",
+        };
+        if self.named.is_some() {
+            return Ok(Some(format!(
+                "{kind} follows a header that names an entry, where that entry must be"
+            )));
+        }
+        let Some(body) = naming_body(entry)? else {
+            return Ok(Some(format!("{kind} is larger than 64 KiB")));
+        };
+        let named = match flag {
+            b'g' => {
+                let comment = pax_records(&body)
+                    .is_some_and(|records| records.iter().all(|(key, _)| *key == b"comment"));
+                return Ok((!comment).then(|| format!("{kind} holds more than a comment")));
             }
-            b'x' => {
-                let body = naming_body(entry)?;
-                let records = body.as_deref().and_then(pax_records);
-                let (Some(records), None) = (records, &self.named.pax) else {
-                    return Ok(self.any());
-                };
-                let (mut path, mut size) = (None, None);
-                for (key, value) in records {
-                    let usual = match key {
-                        b"path" => !value.is_empty() && path.replace(value.to_vec()).is_none(),
-                        b"size" => {
-                            let digits = value.iter().all(u8::is_ascii_digit);
-                            let bytes =
-                                std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
-                            digits && bytes.is_some() && size.replace(bytes).is_none()
-                        }
-                        // The name of a sparse file, for a reader that
-                        // unpacks one.
-                        key => !key.starts_with(b"GNU.sparse."),
-                    };
-                    if !usual {
-                        return Ok(self.any());
-                    }
-                }
-                self.named.pax = Some((path, size.flatten()));
+            _ if !magic => {
+                return Ok(Some(format!(
+                    "{kind} has neither the ustar nor the GNU magic"
+                )))
+            }
+            b'L' => long_name(&body).map(|name| Named {
+                name: Some(name),
+                size: None,
+            }),
+            _ => pax_records(&body).as_deref().and_then(pax_naming),
+        };
+        match named {
+            Some(named) => {
+                self.named = Some(named);
                 Ok(None)
             }
-            // A global PAX header: what `git archive` writes, a comment.
-            // Yarn 1 gives a `path` in one to an entry that has a PAX
-            // header of its own, and npm gives every entry its `size`.
-            b'g' => {
-                let body = naming_body(entry)?;
-                let comment_only = body
-                    .as_deref()
-                    .and_then(pax_records)
-                    .is_some_and(|records| records.iter().all(|(key, _)| *key == b"comment"));
-                Ok(if comment_only { None } else { self.any() })
-            }
-            flag => self.entry(entry, flag),
+            None => Ok(Some(format!("{kind} is not in its usual shape"))),
         }
     }
 
-    /// Count the entry `entry` under the name the headers before it give
-    /// it, or its own. `Some` is a patched file it makes unwritable (an
-    /// entry that is not a directory where one of the file's parent
-    /// directories must be), or one it may be written onto when its name
-    /// cannot be told for every installer.
+    /// Take the entry `entry`, under the name the header before it gives
+    /// it, or its own. `Some` is why the tarball is not canonical.
     fn entry<R: Read>(
         &mut self,
         entry: &tar::Entry<'_, R>,
         flag: u8,
     ) -> std::io::Result<Option<String>> {
-        let named = std::mem::take(&mut self.named);
-        let (pax_path, pax_size) = named.pax.unwrap_or_default();
+        #[derive(PartialEq)]
+        enum Kind {
+            File,
+            Directory,
+            Link,
+        }
+        let header = entry.header();
+        let named = self.named.take().unwrap_or_default();
+        let name = named
+            .name
+            .unwrap_or_else(|| entry.path_bytes().into_owned());
+        let shown = String::from_utf8_lossy(&name).into_owned();
+        let kind = match flag {
+            b'0' | 0 => Kind::File,
+            b'5' => Kind::Directory,
+            b'1' | b'2' => Kind::Link,
+            flag => {
+                return Ok(Some(format!(
+                    "`{shown}` is an entry of type `{}`, which is no file, directory or link",
+                    flag.escape_ascii()
+                )))
+            }
+        };
+        // The readers agree on a size in octal. Where one is in the
+        // base-256 form they differ on the bytes they take it from.
+        if header.as_bytes()[124] & 0x80 != 0 {
+            return Ok(Some(format!(
+                "the size of `{shown}` is not written in octal"
+            )));
+        }
+        let size = header.entry_size()?;
         // Read raw, the entry is as long as its own header says. A PAX
         // size that says otherwise moves where a reader that applies it
         // looks for the next header.
-        if pax_size.is_some_and(|size| entry.header().entry_size().ok() != Some(size)) {
-            return Ok(self.any());
+        if named.size.is_some_and(|pax| pax != size) {
+            return Ok(Some(format!(
+                "the PAX header before `{shown}` gives it another size than its own header"
+            )));
         }
-        let name = match (named.long_name, pax_path) {
-            // npm takes the later of the two, Yarn 1 the PAX path.
-            (Some(_), Some(_)) => return Ok(self.any()),
-            (Some(name), None) | (None, Some(name)) => name,
-            (None, None) => entry.path_bytes().into_owned(),
+        // npm and Yarn 1 read no content after a directory, whatever size
+        // its header declares, and take a file named as a directory for
+        // one: what follows is read as headers, which this crate's reader
+        // skips as content.
+        if kind != Kind::File && size != 0 {
+            return Ok(Some(format!(
+                "`{shown}` is a directory or link with content"
+            )));
+        }
+        if kind == Kind::File && name.ends_with(b"/") {
+            return Ok(Some(format!("the file `{shown}` is named as a directory")));
+        }
+        // The decoder reads what is under `package/`. The installers drop
+        // the first segment whatever it is, and an entry that has none.
+        let inside = match name.strip_prefix(b"package") {
+            Some(rest) if rest.is_empty() || rest.starts_with(b"/") => rest,
+            _ => return Ok(Some(format!("`{shown}` is not under `package/`"))),
         };
-        if flag == tar::EntryType::Directory.as_byte() {
-            return Ok(None);
+        let path = Self::fold(&String::from_utf8_lossy(inside).replace('\\', "/"));
+        if path.is_empty() {
+            // `package/` itself.
+            return Ok((kind != Kind::Directory)
+                .then(|| format!("`{shown}` is no directory, where `package/` must be")));
         }
-        let raw = String::from_utf8_lossy(&name).replace('\\', "/");
-        let folded = Self::fold(&raw);
-        // What is left after the installer drops the first segment.
-        let Some((_, installed)) = folded.split_once('/') else {
-            return Ok(None);
-        };
-        if let Some(count) = self.counts.get_mut(installed) {
-            *count += 1;
-            return Ok(None);
-        }
-        Ok(self
-            .counts
-            .keys()
-            .find(|file| {
-                file.strip_prefix(installed)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
-            .cloned())
-    }
 
-    /// The first patched file more than one entry is written onto.
-    fn shadowed(self) -> Option<String> {
-        self.counts
-            .into_iter()
-            .filter(|(_, count)| *count > 1)
-            .map(|(file, _)| file)
-            .min()
+        // Each patched file is one entry.
+        let patched = self.written.get_mut(&path).map(|count| {
+            *count += 1;
+            *count
+        });
+        if patched.is_some_and(|count| count > 1) {
+            return Ok(Some(format!("more than one entry is written to `{path}`")));
+        }
+
+        // A link is alone at its path: an installer that extracts links
+        // (Yarn 1) writes a later entry of that name through the link, onto
+        // whatever it points at.
+        let beneath_link = above(&path).find(|dir| self.links.contains(*dir));
+        if let Some(link) = beneath_link {
+            return Ok(Some(format!("`{path}` is beneath the link `{link}`")));
+        }
+        let alone = match kind {
+            Kind::Link => !self.taken.contains(&path) && self.links.insert(path.clone()),
+            _ => !self.links.contains(&path),
+        };
+        if !alone {
+            return Ok(Some(format!(
+                "a link is not the only entry at `{path}`, or has entries beneath it"
+            )));
+        }
+        if kind != Kind::Link {
+            self.taken.insert(path.clone());
+        }
+        for dir in above(&path) {
+            if !self.taken.insert(dir.to_string()) {
+                break;
+            }
+        }
+
+        // And that one entry is a file, with directories above it and
+        // nothing beneath it.
+        if patched.is_some() {
+            return Ok((kind != Kind::File).then(|| format!("`{path}` is no file")));
+        }
+        if let Some(file) = above(&path).find(|dir| self.written.contains_key(*dir)) {
+            return Ok(Some(format!("`{path}` is beneath the file `{file}`")));
+        }
+        if kind != Kind::Directory {
+            if let Some(file) = self.above.get(&path) {
+                return Ok(Some(format!(
+                    "`{path}` is no directory, where a directory of `{file}` must be"
+                )));
+            }
+        }
+        Ok(None)
     }
 }
 
-/// [`shadowed_member`] over the tar stream `inflated` (see there for how
-/// far it reads).
-fn shadowed_in_tar(
-    inflated: &mut Bounded<GzMembers<'_>>,
+/// [`non_canonical`] over the tar stream `inflated`.
+fn walk_canonical(
+    inflated: &mut Bounded<flate2::bufread::GzDecoder<&[u8]>>,
     files: &[String],
     budget: &Budget,
 ) -> Result<Option<String>, ArchiveError> {
-    let mut writers = Writers::of(files);
+    let mut shape = Shape::of(files);
     let mut entry_count: usize = 0;
     {
-        // To the first zero block of the first gzip member: what the
-        // decoder reads, so an entry that cannot be read fails the check.
+        // To the first zero block: what the decoder reads, so an entry
+        // that cannot be read fails the check.
         let mut tar = Archive::new(&mut *inflated);
         for entry in tar.entries()?.raw(true) {
             let mut entry = entry?;
             count_header(&entry, &mut entry_count, budget)?;
-            if let Some(file) = writers.header(&mut entry, false)? {
-                return Ok(Some(file));
+            if let Some(why) = shape.header(&mut entry)? {
+                return Ok(Some(why));
             }
         }
     }
-    // A name with no entry before the zero block: npm gives it to the
-    // entry after the block.
-    if writers.names_no_entry() {
-        return Ok(writers.any());
+    if shape.named.is_some() {
+        return Ok(Some(
+            "a header that names an entry has no entry after it".to_string(),
+        ));
     }
-    // Then what follows it, to the end of every gzip member. The tar reader
-    // took the stream up to the end of that zero block, so the next reader
-    // starts on a block boundary.
-    inflated.inner_mut().follow_the_rest();
+    // After that block the installers do not agree on where a tarball
+    // ends: npm reads on past one zero block and Yarn 1 past any number,
+    // each by its own reading of a header. So nothing but zeros may follow,
+    // to the end of the gzip stream.
+    let mut block = [0u8; 16 * 1024];
     loop {
-        let before = inflated.taken();
-        let mut rest = Archive::new(&mut *inflated);
-        rest.set_ignore_zeros(true);
-        let mut ended = true;
-        for entry in rest.entries()?.raw(true) {
-            // A block that is no header: the reader took that block and
-            // stops for good, so another one goes on from the next block.
-            let Ok(mut entry) = entry else {
-                ended = false;
-                break;
-            };
-            count_header(&entry, &mut entry_count, budget)?;
-            if let Some(file) = writers.header(&mut entry, true)? {
-                return Ok(Some(file));
-            }
-        }
-        // A limit that was met is the caller's to report. A reader that
-        // failed without taking a byte would fail the same way again.
-        if ended || inflated.over() || inflated.taken() == before {
-            break;
+        let read = match inflated.read(&mut block) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if block[..read].iter().any(|byte| *byte != 0) {
+            return Ok(Some(
+                "something other than zeros follows the end of the archive".to_string(),
+            ));
         }
     }
-    Ok(writers.shadowed())
+    // And the gzip stream is the whole file: a gunzip reads a second
+    // stream after the first as more of the same tarball. The decoder took
+    // its input up to the end of the stream's trailer and no further.
+    if !inflated.inner_mut().get_ref().is_empty() {
+        return Ok(Some("bytes follow the gzip stream".to_string()));
+    }
+    Ok(None)
 }
 
 /// Read a source distribution without npm's `package/` prefix convention.
@@ -1373,7 +1389,7 @@ mod tests {
         assert_eq!(map["filler.bin"], filler);
         assert_eq!(read_archive_bytes_to_map_strict(&tgz).unwrap().len(), 4);
         assert_eq!(
-            shadowed_member(&tgz, &["package/index.js".to_string()]).unwrap(),
+            non_canonical(&tgz, &["package/index.js".to_string()]).unwrap(),
             None
         );
 
@@ -1422,8 +1438,8 @@ mod tests {
         let tgz = raw_tar_gz(&shadowing);
 
         assert_eq!(
-            shadowed_member(&tgz, &files).unwrap(),
-            Some("index.js".to_string())
+            non_canonical(&tgz, &files).unwrap().as_deref(),
+            Some("more than one entry is written to `index.js`")
         );
         // The map holds what the installers extract: the later entry.
         assert_eq!(
@@ -1438,7 +1454,7 @@ mod tests {
         ));
         // Without the second entry the same tarball is clean.
         let clean = raw_tar_gz(&entries);
-        assert_eq!(shadowed_member(&clean, &files).unwrap(), None);
+        assert_eq!(non_canonical(&clean, &files).unwrap(), None);
         assert_eq!(
             read_archive_bytes_to_map(&clean).unwrap()["index.js"],
             b"patched"
@@ -1462,21 +1478,31 @@ mod tests {
         let second_entry = raw_tar(&entries[..2]).len() as u64;
         let mut tar_bytes = raw_tar(&entries);
         // What the decoder takes: every entry and one block of the
-        // end-of-archive marker. The check for a second entry reads on to
-        // the end of the stream.
+        // end-of-archive marker. The check has its answer once it has read
+        // the second entry's header.
         let decoded = tar_bytes.len() as u64 + 512;
         tar_bytes.extend([0u8; 1024]);
         let stream = tar_bytes.len() as u64;
         let tgz = gzip(&tar_bytes);
+        let twice = "more than one entry is written to `index.js`";
+        // The same tarball without the second entry: the check reads it
+        // to its end, zeros and all, or fails.
+        let clean = gzip(&[&raw_tar(&entries[..2])[..], &[0u8; 1024]].concat());
 
         for limit in 0..=stream + 600 {
             let budget = budget(limit);
             let why = budget.exceeded(Unpacked::Unknown);
-            let shadowed = shadowed_member_within(&tgz, &files, &budget);
-            if limit >= stream {
-                assert_eq!(shadowed.unwrap(), Some("index.js".to_string()), "{limit}");
+            let verdict = non_canonical_within(&tgz, &files, &budget);
+            if limit >= second_entry + 512 {
+                assert_eq!(verdict.unwrap().as_deref(), Some(twice), "{limit}");
             } else {
-                assert_eq!(too_large(shadowed), why, "limit {limit}");
+                assert_eq!(too_large(verdict), why, "limit {limit}");
+            }
+            let verdict = non_canonical_within(&clean, &files, &budget);
+            if limit >= second_entry + 1024 {
+                assert_eq!(verdict.unwrap(), None, "{limit}");
+            } else {
+                assert_eq!(too_large(verdict), why, "limit {limit}");
             }
             let map = read_archive_from_reader(&tgz[..], &budget, false, true);
             if limit >= decoded {
@@ -1495,7 +1521,7 @@ mod tests {
         // entry's header starts.
         let at_entry = budget(second_entry);
         assert_eq!(
-            too_large(shadowed_member_within(&tgz, &files, &at_entry)),
+            too_large(non_canonical_within(&tgz, &files, &at_entry)),
             "it unpacks to more than 3 KiB, the limit for one archive"
         );
         assert_eq!(
@@ -1504,55 +1530,357 @@ mod tests {
         );
     }
 
+    /// A header of type `flag` for the link `name`, which points at
+    /// `target`: no content follows it.
+    fn link(name: &str, flag: u8, target: &str) -> Vec<u8> {
+        let mut block = ustar_block(name.as_bytes(), flag, 0);
+        block[157..157 + target.len()].copy_from_slice(target.as_bytes());
+        block[148..156].fill(b' ');
+        let sum: u32 = block.iter().map(|&b| b as u32).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        block.to_vec()
+    }
+
+    const SYMLINK: u8 = b'2';
+    const HARD_LINK: u8 = b'1';
+
     /// npm-family installers strip the first path segment whatever it is,
-    /// extract links as well as files, and let a later entry win. A patched
-    /// file is shadowed when another entry lands on its path or where one
-    /// of its directories must be; anything odd elsewhere in the archive
-    /// (which upstream tarballs do contain, and vendoring accepts) is not
-    /// this check's business.
+    /// extract links as well as files, and let a later entry win. Each
+    /// patched file is one entry, a file under `package/`, with nothing
+    /// else at its path, nothing but directories above it and nothing
+    /// beneath it. Elsewhere in the archive a link, a name that is not
+    /// ASCII or a case twin, which upstream tarballs do contain, fails
+    /// nothing.
     #[test]
-    fn shadowed_member_judges_only_the_listed_files() {
-        const SYMLINK: u8 = b'2';
+    fn each_patched_file_is_one_file_entry() {
         let files = vec!["package/index.js".to_string(), "lib/util.js".to_string()];
-        let base: &[(&str, u8, &[u8])] = &[
+        let base = raw_tar(&[
             ("package/", DIR, b""),
             ("package/index.js", FILE, b"patched"),
             ("package/lib/", DIR, b""),
             ("package/lib/util.js", FILE, b"patched"),
             ("package/README.md", FILE, b"docs"),
-        ];
-        let with = |extra: &[(&'static str, u8, &'static [u8])]| {
-            let mut entries = base.to_vec();
-            entries.extend_from_slice(extra);
-            shadowed_member(&raw_tar_gz(&entries), &files).unwrap()
+        ]);
+        let with = |extra: Vec<u8>| {
+            let tgz = gzip(&[&base[..], &extra, &[0u8; 1024]].concat());
+            non_canonical(&tgz, &files).unwrap()
         };
-        assert_eq!(with(&[]), None, "the canonical shape");
+        let file = |name: &str| raw_tar(&[(name, FILE, b"original")]);
+        assert_eq!(with(vec![]), None, "the canonical shape");
         // Oddities that touch no patched file.
-        assert_eq!(with(&[("package/docs", SYMLINK, b"")]), None);
-        assert_eq!(with(&[("package/caf\u{e9}.txt", FILE, b"x")]), None);
-        assert_eq!(with(&[("package/readme.md", FILE, b"case twin")]), None);
-        assert_eq!(with(&[("other/unrelated.js", FILE, b"x")]), None);
-        // A second entry the installer writes over a patched file.
-        for (extra, shadowed) in [
-            (("other/index.js", FILE), "index.js"),
-            (("package/./index.js", FILE), "index.js"),
-            (("package//index.js", FILE), "index.js"),
-            (("package/INDEX.JS", FILE), "index.js"),
-            (("package/x/../index.js", FILE), "index.js"),
-            (("package/lib/../lib/util.js", FILE), "lib/util.js"),
-            (("package/index.js", SYMLINK), "index.js"),
-            (("package/index.js", FILE), "index.js"),
-            (("x/lib/util.js", FILE), "lib/util.js"),
-            // Not a directory where `lib/` must be.
-            (("other/lib", SYMLINK), "lib/util.js"),
-            (("package/LIB", FILE), "lib/util.js"),
+        assert_eq!(with(link("package/docs", SYMLINK, "README.md")), None);
+        assert_eq!(
+            with(link("package/copy.md", HARD_LINK, "package/README.md")),
+            None
+        );
+        assert_eq!(with(file("package/caf\u{e9}.txt")), None);
+        assert_eq!(with(file("package/readme.md")), None, "a case twin");
+        assert_eq!(with(raw_tar(&[("package/docs/", DIR, b"")])), None);
+
+        let twice = |file: &str| Some(format!("more than one entry is written to `{file}`"));
+        for (extra, why) in [
+            // A second entry an installer writes over a patched file.
+            (file("package/index.js"), twice("index.js")),
+            (file("package/./index.js"), twice("index.js")),
+            (file("package//index.js"), twice("index.js")),
+            (file("package/INDEX.JS"), twice("index.js")),
+            (file("package/x/../index.js"), twice("index.js")),
+            (file("package/lib/../lib/util.js"), twice("lib/util.js")),
+            (file("package/lib\\util.js"), twice("lib/util.js")),
+            (
+                link("package/index.js", SYMLINK, "README.md"),
+                twice("index.js"),
+            ),
+            (
+                raw_tar(&[("package/index.js/", DIR, b"")]),
+                twice("index.js"),
+            ),
+            // Something that is no directory where `lib/` must be.
+            (
+                file("package/LIB"),
+                Some("`lib` is no directory, where a directory of `lib/util.js` must be".into()),
+            ),
+            (
+                link("package/lib", SYMLINK, "docs"),
+                Some("a link is not the only entry at `lib`, or has entries beneath it".into()),
+            ),
+            // Something beneath a patched file, which then is a directory.
+            (
+                file("package/index.js/index.js"),
+                Some("`index.js/index.js` is beneath the file `index.js`".into()),
+            ),
+            // An entry under another top-level directory, or under none:
+            // the installers drop the first segment whatever it is, and
+            // the decoder reads what is under `package/`.
+            (
+                file("other/index.js"),
+                Some("`other/index.js` is not under `package/`".into()),
+            ),
+            (
+                file("other/unrelated.js"),
+                Some("`other/unrelated.js` is not under `package/`".into()),
+            ),
+            (
+                file("PACKAGE/index.js"),
+                Some("`PACKAGE/index.js` is not under `package/`".into()),
+            ),
+            (
+                file("packages/index.js"),
+                Some("`packages/index.js` is not under `package/`".into()),
+            ),
+            (
+                file("index.js"),
+                Some("`index.js` is not under `package/`".into()),
+            ),
+            (
+                file("./package/index.js"),
+                Some("`./package/index.js` is not under `package/`".into()),
+            ),
+            (
+                file("package"),
+                Some("`package` is no directory, where `package/` must be".into()),
+            ),
+        ] {
+            assert_eq!(with(extra), why);
+        }
+
+        // A patched file that is no file entry, alone at its path.
+        let tgz = gzip(
+            &[
+                raw_tar(&[("package/lib/util.js", FILE, b"patched")]),
+                link("package/index.js", SYMLINK, "lib/util.js"),
+                vec![0u8; 1024],
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            non_canonical(&tgz, &files).unwrap(),
+            Some("`index.js` is no file".to_string())
+        );
+    }
+
+    /// The four ways a tarball got the patched bytes past the decoder and
+    /// the original bytes installed that the second review of the check
+    /// found, and three more of the same kind. In each the decoder reads
+    /// the patched bytes for the patched file, and npm 11.19.1 or Yarn
+    /// 1.22.19 (the one named) installs the original.
+    #[test]
+    fn what_the_decoder_and_the_installers_read_differently_is_not_canonical() {
+        let package_json = raw_tar(&[("package/package.json", FILE, b"{}")]);
+        let file = |name: &str, bytes: &[u8]| raw_tar(&[(name, FILE, bytes)]);
+        let naming = |flag: u8, body: &[u8]| raw_tar(&[("././@LongLink", flag, body)]);
+        let comment = naming(b'g', &pax(&[("comment", "abc")]));
+        let (zero, marker) = ([0u8; 512], [0u8; 1024]);
+        // A header whose checksum field `parseInt` reads and a strict
+        // octal parse does not: the digits, a space, a `7`.
+        let lenient = {
+            let mut entry = file("package/index.js", b"original");
+            entry[148..156].fill(b' ');
+            let sum: u32 = entry[..512].iter().map(|&b| b as u32).sum();
+            let text = format!("{sum:o} 7");
+            entry[148..156].fill(0);
+            entry[148..148 + text.len()].copy_from_slice(text.as_bytes());
+            entry
+        };
+        // An entry for `index.js` where a header declares its content.
+        let hidden = file("package/index.js", b"original");
+        let behind = |flag: u8| {
+            [
+                ustar_block(b"package/x/", flag, hidden.len() as u64).to_vec(),
+                hidden.clone(),
+            ]
+            .concat()
+        };
+        let original = file("package/index.js", b"original");
+        let patched = file("package/index.js", b"patched");
+
+        let shapes: Vec<(&str, &str, Vec<Vec<u8>>, &str)> = vec![
+            (
+                "npm, Yarn 1: a long name, a global PAX comment, then the patched entry, which \
+                 the installers write to `zzz.js`",
+                "index.js",
+                vec![
+                    original.clone(),
+                    naming(b'L', b"package/zzz.js\0"),
+                    comment.clone(),
+                    patched.clone(),
+                ],
+                "a global PAX header follows a header that names an entry, where that entry \
+                 must be",
+            ),
+            (
+                "npm, Yarn 1: the same with a PAX path",
+                "index.js",
+                vec![
+                    original.clone(),
+                    naming(b'x', &pax(&[("path", "package/zzz.js")])),
+                    comment.clone(),
+                    patched.clone(),
+                ],
+                "a global PAX header follows a header that names an entry, where that entry \
+                 must be",
+            ),
+            (
+                "npm, Yarn 1: after one zero block, a header with a checksum that is no plain \
+                 octal number",
+                "index.js",
+                vec![patched.clone(), zero.to_vec(), lenient],
+                "something other than zeros follows the end of the archive",
+            ),
+            (
+                "npm: the patched bytes in an entry with no top-level directory",
+                "index.js",
+                vec![original.clone(), file("index.js", b"patched")],
+                "`index.js` is not under `package/`",
+            ),
+            (
+                "the patched bytes under another top-level directory, by the decoder's key",
+                "lib/util.js",
+                vec![
+                    file("package/lib/util.js", b"original"),
+                    file("lib/util.js", b"patched"),
+                ],
+                "`lib/util.js` is not under `package/`",
+            ),
+            (
+                "Yarn 1: a symlink to the patched file, then a file by the link's name",
+                "index.js",
+                vec![
+                    patched.clone(),
+                    link("package/evil.js", SYMLINK, "index.js"),
+                    file("package/evil.js", b"original"),
+                ],
+                "a link is not the only entry at `evil.js`, or has entries beneath it",
+            ),
+            (
+                "Yarn 1: a hard link to the patched file, then a file by the link's name",
+                "index.js",
+                vec![
+                    patched.clone(),
+                    link("package/evil.js", HARD_LINK, "package/index.js"),
+                    file("package/evil.js", b"original"),
+                ],
+                "a link is not the only entry at `evil.js`, or has entries beneath it",
+            ),
+            (
+                "the same, the file first",
+                "index.js",
+                vec![
+                    patched.clone(),
+                    file("package/evil.js", b"original"),
+                    link("package/evil.js", SYMLINK, "index.js"),
+                ],
+                "a link is not the only entry at `evil.js`, or has entries beneath it",
+            ),
+            (
+                "a symlink to the package directory, then a file through it",
+                "index.js",
+                vec![
+                    patched.clone(),
+                    link("package/alias", SYMLINK, "."),
+                    file("package/alias/index.js", b"original"),
+                ],
+                "`alias/index.js` is beneath the link `alias`",
+            ),
+            (
+                "the same, the file first",
+                "index.js",
+                vec![
+                    patched.clone(),
+                    file("package/alias/index.js", b"original"),
+                    link("package/alias", SYMLINK, "."),
+                ],
+                "a link is not the only entry at `alias`, or has entries beneath it",
+            ),
+            (
+                "two links by one name",
+                "index.js",
+                vec![
+                    patched.clone(),
+                    link("package/evil.js", SYMLINK, "README.md"),
+                    link("package/EVIL.js", SYMLINK, "index.js"),
+                ],
+                "a link is not the only entry at `evil.js`, or has entries beneath it",
+            ),
+            (
+                "npm, Yarn 1: an entry in what a directory's header declares as its content",
+                "index.js",
+                vec![patched.clone(), behind(DIR)],
+                "`package/x/` is a directory or link with content",
+            ),
+            (
+                "npm: the same behind a file named as a directory",
+                "index.js",
+                vec![patched.clone(), behind(FILE)],
+                "the file `package/x/` is named as a directory",
+            ),
+            (
+                "the same behind a link",
+                "index.js",
+                vec![patched.clone(), behind(SYMLINK)],
+                "`package/x/` is a directory or link with content",
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (label, patched_file, entries, why) in shapes {
+            let tgz = gzip(&[&package_json[..], &entries.concat(), &marker].concat());
+            // What the hash check is given for the patched file.
+            let decoded = read_archive_bytes_to_map(&tgz).unwrap();
+            assert_eq!(decoded[patched_file], b"patched", "{label}");
+            let verdict = non_canonical(&tgz, &[format!("package/{patched_file}")]);
+            if !matches!(&verdict, Ok(Some(said)) if said == why) {
+                wrong.push(format!("{label}: {verdict:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// An entry is a file, a directory or a link, and its size is written
+    /// in octal. No tarball of the patch service, of the registry or of a
+    /// tar writer that was looked at holds anything else.
+    #[test]
+    fn an_entry_of_another_type_is_not_canonical() {
+        let files = vec!["package/index.js".to_string()];
+        let package = raw_tar(&[("package/index.js", FILE, b"patched")]);
+        let check = |extra: Vec<u8>| {
+            non_canonical(
+                &gzip(&[&package[..], &extra, &[0u8; 1024]].concat()),
+                &files,
+            )
+            .unwrap()
+        };
+        for (flag, called) in [
+            (b'3', "3"),
+            (b'4', "4"),
+            (b'6', "6"),
+            (b'7', "7"),
+            (b'K', "K"),
+            (b'M', "M"),
+            (b'V', "V"),
+            (b'D', "D"),
+            (0xff, "\\xff"),
         ] {
             assert_eq!(
-                with(&[(extra.0, extra.1, b"original")]),
-                Some(shadowed.to_string()),
-                "{extra:?}"
+                check(raw_tar(&[("package/odd", flag, b"")])),
+                Some(format!(
+                    "`package/odd` is an entry of type `{called}`, which is no file, directory \
+                     or link"
+                ))
             );
         }
+        // A file of the oldest kind, whose type is a NUL, is a file.
+        assert_eq!(check(raw_tar(&[("package/old.js", 0, b"x")])), None);
+
+        // A size in the base-256 form: the first byte has its high bit set.
+        let mut big = raw_tar(&[("package/big.bin", FILE, b"")]);
+        big[124..136].copy_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        big[148..156].fill(b' ');
+        let sum: u32 = big[..512].iter().map(|&b| b as u32).sum();
+        big[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        assert_eq!(
+            check(big),
+            Some("the size of `package/big.bin` is not written in octal".to_string())
+        );
     }
 
     /// `entry`, one raw entry, with a header that carries no ustar magic,
@@ -1596,7 +1924,7 @@ mod tests {
     /// own header says `package/harmless.js`, which npm 11.19.1 or Yarn
     /// 1.22.19 (the one named) writes to `index.js`.
     #[test]
-    fn a_second_entry_named_by_a_header_before_it_is_seen() {
+    fn a_header_that_names_an_entry_in_another_shape_is_not_canonical() {
         const LONG: u8 = b'L';
         const PAX: u8 = b'x';
         let files = vec!["package/index.js".to_string()];
@@ -1609,146 +1937,189 @@ mod tests {
         let long = b"package/index.js\0";
         let path = pax(&[("path", "package/index.js")]);
         let (zero, marker, junk) = ([0u8; 512], [0u8; 1024], [0x41u8; 512]);
+        let no_magic = |kind: &str| format!("{kind} has neither the ustar nor the GNU magic");
+        let unusual = |kind: &str| format!("{kind} is not in its usual shape");
+        let misplaced = |kind: &str| {
+            format!("{kind} follows a header that names an entry, where that entry must be")
+        };
+        let odd_type = |flag: char| {
+            format!(
+                "`././@LongLink` is an entry of type `{flag}`, which is no file, directory or link"
+            )
+        };
+        let after_the_end = "something other than zeros follows the end of the archive";
+        let big = [&long[..], &vec![0u8; 64 * 1024]].concat();
 
-        let before_the_end: Vec<(&str, Vec<u8>)> = vec![
+        // (what installs the second entry, the headers before it, why)
+        let shapes: Vec<(&str, Vec<u8>, String)> = vec![
             (
                 "npm, Yarn 1: a long name without the ustar magic",
                 without_magic(naming(LONG, long)),
+                no_magic("a long name"),
             ),
             (
                 "npm, Yarn 1: a PAX header without the ustar magic",
                 without_magic(naming(PAX, &path)),
+                no_magic("a PAX header"),
             ),
-            ("npm, Yarn 1: an old GNU long name", naming(b'N', long)),
-            ("npm: an old PAX header", naming(b'X', &path)),
+            (
+                "npm, Yarn 1: an old GNU long name",
+                naming(b'N', long),
+                odd_type('N'),
+            ),
+            ("npm: an old PAX header", naming(b'X', &path), odd_type('X')),
             (
                 "npm, Yarn 1: a PAX header with two paths, the last one taken",
                 naming(
                     PAX,
                     &pax(&[("path", "package/fine.js"), ("path", "package/index.js")]),
                 ),
+                unusual("a PAX header"),
             ),
             (
                 "npm: a PAX header with an empty line before its path",
                 naming(PAX, &[b"\n", &path[..]].concat()),
+                unusual("a PAX header"),
             ),
             (
                 "Yarn 1: a PAX path and then a long name",
                 [naming(PAX, &path), naming(LONG, b"package/fine.js\0")].concat(),
+                misplaced("a long name"),
             ),
             (
                 "Yarn 1: a global PAX path and then a PAX header",
                 [naming(b'g', &path), naming(PAX, &pax(&[("mtime", "1")]))].concat(),
+                "a global PAX header holds more than a comment".to_string(),
             ),
-        ];
-        // Every shape is tried before the test fails, so one run shows
-        // each that is missed.
-        let mut missed = Vec::new();
-        for (label, named) in &before_the_end {
-            let tgz = gzip(&[&package[..], named, &harmless, &marker].concat());
-            let shadowed = shadowed_member(&tgz, &files);
-            if !matches!(&shadowed, Ok(Some(file)) if file == "index.js") {
-                missed.push(format!("before the end: {label}: {shadowed:?}"));
-            }
-        }
-
-        // After the first zero block, where a block that is no header is
-        // passed over: npm keeps the name it holds across such a block.
-        let after_a_zero_block: Vec<(&str, Vec<u8>)> = vec![
+            // After the first zero block npm keeps the name it holds
+            // across a block that is no header.
             (
-                "npm: a long name, then a block that is no header",
-                [&naming(LONG, long)[..], &junk].concat(),
+                "npm: after a zero block, a long name, then a block that is no header",
+                [&zero[..], &naming(LONG, long), &junk].concat(),
+                after_the_end.to_string(),
             ),
             (
-                "npm, Yarn 1: two long names",
-                [naming(LONG, b"package/other.js\0"), naming(LONG, long)].concat(),
+                "npm, Yarn 1: after a zero block, two long names",
+                [
+                    &zero[..],
+                    &naming(LONG, b"package/other.js\0"),
+                    &naming(LONG, long),
+                ]
+                .concat(),
+                after_the_end.to_string(),
             ),
             (
-                "npm: a PAX path, then a block that is no header",
-                [&naming(PAX, &path)[..], &junk].concat(),
+                "npm: after a zero block, a PAX path, then a block that is no header",
+                [&zero[..], &naming(PAX, &path), &junk].concat(),
+                after_the_end.to_string(),
             ),
-        ];
-        for (label, named) in &after_a_zero_block {
-            let tgz = gzip(&[&package[..], &zero, named, &harmless, &marker].concat());
-            let shadowed = shadowed_member(&tgz, &files);
-            if !matches!(&shadowed, Ok(Some(file)) if file == "index.js") {
-                missed.push(format!("after a zero block: {label}: {shadowed:?}"));
-            }
-        }
-
-        // Shapes no installer was tried on. Each is one the readers have
-        // cause to read differently, or that a header-by-header read
-        // cannot follow, so each is refused as well.
-        let big = [&long[..], &vec![0u8; 64 * 1024]].concat();
-        let unusual: Vec<(&str, Vec<u8>)> = vec![
-            // npm passes over one of more than 1 MiB; Yarn 1 applies it.
-            ("a long name of more than 64 KiB", naming(LONG, &big)),
+            // Shapes no installer was tried on. Each is one the readers
+            // have cause to read differently, or that a header-by-header
+            // read cannot follow.
+            (
+                // npm passes over one of more than 1 MiB; Yarn 1 applies it.
+                "a long name of more than 64 KiB",
+                naming(LONG, &big),
+                "a long name is larger than 64 KiB".to_string(),
+            ),
             (
                 "a long name with bytes after its NUL",
                 naming(LONG, b"package/fine.js\0package/index.js\0"),
+                unusual("a long name"),
             ),
-            ("an empty long name", naming(LONG, b"\0")),
             (
-                "a long link target without the ustar magic",
-                without_magic(naming(b'K', long)),
+                "an empty long name",
+                naming(LONG, b"\0"),
+                unusual("a long name"),
+            ),
+            (
+                "a long link target",
+                [naming(b'K', b"index.js\0"), link("package/l.js", b'2', "x")].concat(),
+                odd_type('K'),
             ),
             (
                 "two PAX headers",
                 [naming(PAX, &pax(&[("mtime", "1")])), naming(PAX, &path)].concat(),
+                misplaced("a PAX header"),
+            ),
+            (
+                "a long name and then a PAX header without a path",
+                [naming(LONG, long), naming(PAX, &pax(&[("mtime", "1")]))].concat(),
+                misplaced("a PAX header"),
             ),
             (
                 "a PAX record longer than it says",
                 naming(PAX, b"20 path=package/index.js\n"),
+                unusual("a PAX header"),
             ),
             (
                 "a PAX value of two lines",
                 naming(PAX, &pax(&[("comment", "x\n25 path=package/index.js")])),
+                unusual("a PAX header"),
             ),
             (
                 // The entry after it is 8 bytes by its own header.
                 "a PAX size that is not the entry's",
                 naming(PAX, &pax(&[("size", "1024")])),
+                "the PAX header before `package/harmless.js` gives it another size than its \
+                 own header"
+                    .to_string(),
             ),
             (
                 "a PAX header that names a sparse file",
                 naming(PAX, &pax(&[("GNU.sparse.name", "package/index.js")])),
+                unusual("a PAX header"),
             ),
             (
                 "a global PAX header with more than a comment",
                 naming(b'g', &pax(&[("size", "1024")])),
+                "a global PAX header holds more than a comment".to_string(),
+            ),
+            (
+                "a global PAX header of more than 64 KiB",
+                naming(b'g', &pax(&[("comment", &"c".repeat(70_000))])),
+                "a global PAX header is larger than 64 KiB".to_string(),
             ),
             (
                 "a sparse file",
                 raw_tar(&[("package/sparse.bin", b'S', b"")]),
+                "`package/sparse.bin` is an entry of type `S`, which is no file, directory or \
+                 link"
+                    .to_string(),
             ),
         ];
-        for (label, named) in &unusual {
+        // Every shape is tried before the test fails, so one run shows
+        // each that is missed.
+        let mut wrong = Vec::new();
+        for (label, named, why) in &shapes {
             let tgz = gzip(&[&package[..], named, &harmless, &marker].concat());
-            let shadowed = shadowed_member(&tgz, &files);
-            if !matches!(&shadowed, Ok(Some(file)) if file == "index.js") {
-                missed.push(format!("unusual: {label}: {shadowed:?}"));
+            let verdict = non_canonical(&tgz, &files);
+            if !matches!(&verdict, Ok(Some(said)) if said == why) {
+                wrong.push(format!("{label}: {verdict:?}"));
             }
         }
         // A name with no entry before the zero block: npm gives it to the
         // entry after the block.
-        let tgz = gzip(&[&package[..], &naming(LONG, long), &zero, &harmless, &marker].concat());
-        let shadowed = shadowed_member(&tgz, &files);
-        if !matches!(&shadowed, Ok(Some(file)) if file == "index.js") {
-            missed.push(format!("a long name and then a zero block: {shadowed:?}"));
+        for tail in [&harmless[..], &[]] {
+            let tgz = gzip(&[&package[..], &naming(LONG, long), &zero, tail, &marker].concat());
+            let verdict = non_canonical(&tgz, &files);
+            let why = "a header that names an entry has no entry after it";
+            if !matches!(&verdict, Ok(Some(said)) if said == why) {
+                wrong.push(format!("a long name and then a zero block: {verdict:?}"));
+            }
         }
-        assert!(missed.is_empty(), "{}", missed.join("\n"));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The headers that name an entry, as tar writers make them, are read:
-    /// a tarball with long paths verifies, a patched file with a long path
-    /// is counted once, and the decoder knows it by the same name. The
-    /// shapes are those of `npm pack`, bsdtar (`--format pax` and
+    /// a tarball with long paths is canonical, a patched file with a long
+    /// path is counted once, and the decoder knows it by the same name.
+    /// The shapes are those of `npm pack`, bsdtar (`--format pax` and
     /// `gnutar`), Python's `tarfile` and `git archive`.
     #[test]
     fn a_header_that_names_an_entry_in_its_usual_shape_is_read() {
         const LONG: u8 = b'L';
         const PAX: u8 = b'x';
-        const SYMLINK: u8 = b'2';
         let deep = format!(
             "package/{}/{}.js",
             vec!["d".repeat(40); 6].join("/"),
@@ -1811,19 +2182,20 @@ mod tests {
                 .concat(),
             ),
             (
-                "a long link target and a long name before a link",
+                "a long name and a PAX header before links",
                 [
                     by_long_name.clone(),
-                    naming(b'K', b"index.js\0"),
                     naming(LONG, b"package/link.js\0"),
-                    raw_tar(&[("package/link.js", SYMLINK, b"")]),
+                    link("package/link.js", b'2', "index.js"),
+                    naming(PAX, &pax(&[("linkpath", "index.js"), ("mtime", "3.5")])),
+                    link("package/other.js", b'2', "index.js"),
                 ]
                 .concat(),
             ),
         ];
         for (label, named) in &usual {
             let tgz = gzip(&[&package[..], named, &marker].concat());
-            assert_eq!(shadowed_member(&tgz, &files).unwrap(), None, "{label}");
+            assert_eq!(non_canonical(&tgz, &files).unwrap(), None, "{label}");
             // The decoder gives the entry the same name.
             assert_eq!(
                 read_archive_bytes_to_map(&tgz).unwrap()[&patched],
@@ -1835,8 +2207,8 @@ mod tests {
             for second in [&by_long_name, &by_pax] {
                 let twice = gzip(&[&package[..], named, second, &marker].concat());
                 assert_eq!(
-                    shadowed_member(&twice, &files).unwrap(),
-                    Some(patched.clone()),
+                    non_canonical(&twice, &files).unwrap(),
+                    Some(format!("more than one entry is written to `{patched}`")),
                     "{label}"
                 );
             }
@@ -1860,7 +2232,7 @@ mod tests {
             .collect();
         let tgz = gzip(&[&many[..], &marker].concat());
         let budget = thirty.budget(tgz.len() as u64);
-        assert_eq!(shadowed_member_within(&tgz, &files, &budget).unwrap(), None);
+        assert_eq!(non_canonical_within(&tgz, &files, &budget).unwrap(), None);
         assert_eq!(
             read_archive_from_reader(&tgz[..], &budget, false, true)
                 .unwrap()
@@ -1935,12 +2307,14 @@ mod tests {
         assert_eq!(long_name(b""), None);
     }
 
-    /// The installers read a tarball further than the decoder, which ends
-    /// at the first zero block of the first gzip member (the table on
-    /// [`shadowed_member`]). A second entry for a patched file anywhere in
-    /// what they read is found; what is no entry there fails nothing.
+    /// A tarball ends at its first all-zero block, and the installers read
+    /// on past it, each to a different point: npm past one zero block and
+    /// into a second gzip stream while it has seen no end-of-archive
+    /// marker, Yarn 1 past the marker and into a second gzip stream as
+    /// well, each by its own reading of what a header is. So nothing but
+    /// zeros follows that block, and the file is one gzip stream.
     #[test]
-    fn a_second_entry_past_the_first_zero_block_or_gzip_member_is_seen() {
+    fn only_zeros_follow_the_end_and_the_file_is_one_gzip_stream() {
         let files = vec!["package/index.js".to_string()];
         let package = raw_tar(&[
             ("package/package.json", FILE, b"{}"),
@@ -1951,129 +2325,131 @@ mod tests {
         let (zero, marker, junk) = ([0u8; 512], [0u8; 1024], [0x41u8; 512]);
         let whole = [&package[..], &marker].concat();
         let late = [&second[..], &marker].concat();
+        let after_the_end = "something other than zeros follows the end of the archive";
+        let after_the_stream = "bytes follow the gzip stream";
 
-        let shadowing: Vec<(&str, Vec<u8>)> = vec![
+        let refused: Vec<(&str, Vec<u8>, &str)> = vec![
+            // A second entry for the patched file, where an installer
+            // was seen to take it from.
             (
                 "after one zero block",
                 gzip(&[&package[..], &zero, &late].concat()),
+                after_the_end,
             ),
             (
                 "after one zero block and a block that is no header",
                 gzip(&[&package[..], &zero, &junk, &late].concat()),
+                after_the_end,
             ),
             (
-                "after a zero block, a block that is no header and a zero block",
-                gzip(&[&package[..], &zero, &junk, &zero, &late].concat()),
+                "after the marker",
+                gzip(&[&whole[..], &late].concat()),
+                after_the_end,
             ),
-            ("after the marker", gzip(&[&whole[..], &late].concat())),
             (
                 "after the marker and one more zero block",
                 gzip(&[&whole[..], &zero, &late].concat()),
+                after_the_end,
             ),
             (
-                "in a second gzip member, the first without a marker",
+                "in a second gzip stream, the first without a marker",
                 [gzip(&package), gzip(&late)].concat(),
+                after_the_stream,
             ),
             (
-                "in a second gzip member, after the marker",
+                "in a second gzip stream, after the marker",
                 [gzip(&whole), gzip(&late)].concat(),
+                after_the_stream,
+            ),
+            // And what is no entry at all: nothing follows but zeros.
+            (
+                "another file after the marker",
+                gzip(&[&whole[..], &other, &marker].concat()),
+                after_the_end,
             ),
             (
-                "in a third gzip member",
-                [gzip(&whole), gzip(&marker), gzip(&late)].concat(),
+                "blocks that are no header after the marker",
+                gzip(&[&whole[..], &junk, &junk].concat()),
+                after_the_end,
             ),
             (
-                // The header is read before the member breaks off.
-                "in a second gzip member that is cut short",
-                [gzip(&whole), {
-                    let member = gzip(&[&second[..], &noise(4096)].concat());
-                    member[..member.len() - 512].to_vec()
-                }]
-                .concat(),
+                "one byte that is not zero after the marker",
+                gzip(&[&whole[..], &[0u8; 700], &[1u8]].concat()),
+                after_the_end,
+            ),
+            (
+                "a second gzip stream of zeros",
+                [gzip(&whole), gzip(&marker)].concat(),
+                after_the_stream,
+            ),
+            (
+                "a second gzip stream that holds no tar",
+                [gzip(&whole), gzip(b"not a tar stream")].concat(),
+                after_the_stream,
+            ),
+            (
+                "bytes after the gzip stream that start no other",
+                [gzip(&whole), b"GARBAGE".repeat(16)].concat(),
+                after_the_stream,
+            ),
+            (
+                "zeros after the gzip stream",
+                [gzip(&whole), vec![0u8; 512]].concat(),
+                after_the_stream,
+            ),
+            (
+                "one byte after the gzip stream",
+                [gzip(&whole), vec![0u8]].concat(),
+                after_the_stream,
             ),
         ];
-        for (label, tgz) in &shadowing {
+        for (label, tgz, why) in &refused {
             assert_eq!(
-                shadowed_member(tgz, &files).unwrap(),
-                Some("index.js".to_string()),
-                "{label}"
-            );
-            // What the decoder hashes is the first entry, which is why the
-            // check has to read on.
-            assert_eq!(
-                read_archive_bytes_to_map(tgz).unwrap()["index.js"],
-                b"patched",
+                non_canonical(tgz, &files).unwrap().as_deref(),
+                Some(*why),
                 "{label}"
             );
         }
+        // What the decoder hashes of a second entry there is the first,
+        // which is why the check has to answer for the rest.
+        for (_, tgz, _) in &refused[..6] {
+            assert_eq!(
+                read_archive_bytes_to_map(tgz).unwrap()["index.js"],
+                b"patched"
+            );
+        }
 
-        let clean: Vec<(&str, Vec<u8>)> = vec![
+        let canonical: Vec<(&str, Vec<u8>)> = vec![
             ("two zero blocks, as npm pack writes", gzip(&whole)),
             ("no marker", gzip(&package)),
+            ("one zero block", gzip(&[&package[..], &zero].concat())),
             (
                 "zero padding to a 10 KiB record, as GNU tar writes",
                 gzip(&[&package[..], &vec![0u8; 10240 - package.len()]].concat()),
             ),
             (
-                "blocks that are no header after the marker",
-                gzip(&[&whole[..], &junk, &junk].concat()),
-            ),
-            (
-                "less than a block after the marker",
-                gzip(&[&whole[..], &[7u8; 100]].concat()),
-            ),
-            (
-                "bytes after the gzip member that start no other",
-                [gzip(&whole), b"GARBAGE".repeat(16)].concat(),
-            ),
-            (
-                "the start of a gzip member and nothing else",
-                [gzip(&whole), gzip(&late)[..12].to_vec()].concat(),
-            ),
-            (
-                "a second gzip member that holds no tar",
-                [gzip(&whole), gzip(b"not a tar stream")].concat(),
-            ),
-            (
-                "another file after the marker",
-                gzip(&[&whole[..], &other, &marker].concat()),
-            ),
-            (
-                "another file in a second gzip member",
-                [gzip(&whole), gzip(&[&other[..], &marker].concat())].concat(),
+                "zeros that end in the middle of a block",
+                gzip(&[&whole[..], &[0u8; 100]].concat()),
             ),
         ];
-        for (label, tgz) in &clean {
-            assert_eq!(shadowed_member(tgz, &files).unwrap(), None, "{label}");
+        for (label, tgz) in &canonical {
+            assert_eq!(non_canonical(tgz, &files).unwrap(), None, "{label}");
         }
 
-        // The limits hold past the first zero block too: on what is
-        // inflated there, and on the entries counted.
+        // The limits count the zeros after the end: they are inflated to
+        // be looked at.
         let padded = gzip(&[&whole[..], &vec![0u8; 8192]].concat());
         assert_eq!(
-            shadowed_member_within(&padded, &files, &budget(whole.len() as u64 + 8192)).unwrap(),
+            non_canonical_within(&padded, &files, &budget(whole.len() as u64 + 8192)).unwrap(),
             None
         );
         assert_eq!(
-            too_large(shadowed_member_within(
+            too_large(non_canonical_within(
                 &padded,
                 &files,
                 &budget(whole.len() as u64 + 8191)
             )),
             "it unpacks to more than 11 KiB, the limit for one archive"
-        );
-        let two_entries = ArchiveLimits {
-            max_entries: 2,
-            ..ArchiveLimits::IN_MEMORY
-        };
-        let tgz = gzip(&[&whole[..], &other, &marker].concat());
-        assert_eq!(
-            too_large(shadowed_member_within(
-                &tgz,
-                &files,
-                &two_entries.budget(tgz.len() as u64)
-            )),
-            "it holds more than 2 entries, the limit for one archive"
         );
     }
 
@@ -2118,22 +2494,22 @@ mod tests {
         );
     }
 
-    /// A limit that only the check for a second entry meets, in the part of
-    /// a tarball the decoder does not read, is named like any other: here a
-    /// second gzip member of 80 MiB of zeros after a whole package.
+    /// A limit that only the canonical check meets, in the part of a
+    /// tarball the decoder does not read, is named like any other: here
+    /// 80 MiB of zeros after the end of a whole package.
     #[test]
-    fn a_limit_met_past_the_first_gzip_member_is_named() {
+    fn a_limit_met_after_the_end_of_the_archive_is_named() {
         let files = vec!["package/index.js".to_string()];
-        let package = raw_tar_gz(&[
+        let package = raw_tar(&[
             ("package/package.json", FILE, b"{}"),
             ("package/index.js", FILE, b"patched"),
         ]);
-        let tgz = [package, gzip(&vec![0u8; 80 * MIB])].concat();
+        let tgz = gzip(&[&package[..], &vec![0u8; 80 * MIB]].concat());
         assert!(tgz.len() < 128 * 1024, "{}", tgz.len());
 
-        // The decoder ends at the first member, within every limit.
+        // The decoder ends at the first zero block, within every limit.
         assert_eq!(read_archive_bytes_to_map(&tgz).unwrap().len(), 2);
-        let why = too_large(shadowed_member(&tgz, &files));
+        let why = too_large(non_canonical(&tgz, &files));
         assert!(
             why.starts_with("it unpacks to more than 64 MiB, over 100 times its own size (")
                 && why.ends_with(" KiB) and the 64 MiB every archive may use"),
@@ -2193,7 +2569,7 @@ mod tests {
             50
         );
         assert_eq!(
-            shadowed_member_within(&at_limit, &files, &budget).unwrap(),
+            non_canonical_within(&at_limit, &files, &budget).unwrap(),
             None
         );
 
@@ -2204,10 +2580,7 @@ mod tests {
             too_large(read_archive_from_reader(&over[..], &budget, false, true)),
             why
         );
-        assert_eq!(
-            too_large(shadowed_member_within(&over, &files, &budget)),
-            why
-        );
+        assert_eq!(too_large(non_canonical_within(&over, &files, &budget)), why);
     }
 
     #[test]
@@ -2219,9 +2592,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("bomb.tar.gz");
         let chunk = vec![0u8; 16 * MIB - 1];
-        let entries: Vec<Vec<u8>> = [&b"a.bin"[..], b"b.bin", b"c.bin", b"d.bin", b"e.bin"]
+        let entries: Vec<Vec<u8>> = ["a", "b", "c", "d", "e"]
             .iter()
-            .map(|name| raw_entry(name, chunk.len() as u64, &chunk))
+            .map(|name| {
+                let name = format!("package/{name}.bin");
+                raw_entry(name.as_bytes(), chunk.len() as u64, &chunk)
+            })
             .collect();
         write_raw_tar_gz(&archive, &entries);
         let on_disk = std::fs::metadata(&archive).unwrap().len();
@@ -2238,7 +2614,7 @@ mod tests {
         );
         // A reader that holds no member meets the limit while inflating.
         let bytes = std::fs::read(&archive).unwrap();
-        let why = too_large(shadowed_member(&bytes, &["a.bin".to_string()]));
+        let why = too_large(non_canonical(&bytes, &["package/a.bin".to_string()]));
         assert!(
             why.starts_with("it unpacks to more than 64 MiB, over 100 times its own size ("),
             "{why}"
