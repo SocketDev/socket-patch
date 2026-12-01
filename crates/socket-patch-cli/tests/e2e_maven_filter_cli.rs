@@ -378,6 +378,41 @@ fn a_hosted_run_lands_the_pin_where_the_filter_directory_takes_no_file() {
     }
 }
 
+/// A filter file that is there and is not UTF-8 text lists nothing, and
+/// with the filter on Maven 3.9.2 and later refuse the pinned version over
+/// it. The pin is in place, so no later run would land it again and write
+/// the file with it: the run that finds the pin mends the file, as it
+/// mends any file that does not list its pin's path, and writes nothing
+/// else.
+#[test]
+fn a_hosted_run_mends_a_filter_file_that_is_not_text_for_a_pin_in_place() {
+    let machine = Machine::start();
+    let runs: [&[&str]; 2] = [&["scan", "--mode", "hosted", "--yes", "--json"], &GET];
+    for run in runs {
+        machine.make();
+        assert_eq!(machine.step(&GET).code, Some(0));
+        let wired = machine.files();
+        let filter = machine.proj().join(FILTER);
+        std::fs::write(&filter, [0xff, 0xfe, b'\n', 0x80, 0x81]).expect("the bytes");
+
+        let ran = machine.step(run);
+        let envelope = ran.envelope();
+        assert_eq!(ran.code, Some(0), "{run:?}: {ran:?}");
+        assert_eq!(envelope["status"], "success", "{run:?}: {ran:?}");
+        assert_eq!(
+            envelope["redirect"]["rewrittenFiles"],
+            json!([FILTER]),
+            "{run:?}: {ran:?}"
+        );
+        assert_eq!(warning_codes(&envelope), [""; 0], "{run:?}: {ran:?}");
+        assert_eq!(
+            machine.files(),
+            wired,
+            "{run:?}: the file is as the pin wrote it"
+        );
+    }
+}
+
 /// A filter file whose directory does not take the write cannot be
 /// removed. `rollback` and `remove` restore the pin all the same: the pom
 /// and the Trusted Checksums go back, the filter file and the two lines

@@ -1179,7 +1179,9 @@ const MAVEN_ARGUMENT_VARIABLES: [&str; 4] = [
 /// pin from landing. So a file under a name hosted mode writes whose
 /// content cannot be read (in memory, one the host lists without content)
 /// is told to the rewriter as a path it must not write: the write would
-/// fail on disk, and the guard refuses one over content nobody read.
+/// fail on disk, and the guard refuses one over content nobody read. One
+/// whose bytes are read and are not UTF-8 text is handed over as an empty
+/// file: it lists nothing, and is written over or mended like any such.
 async fn read_maven_filter(
     view: &ProjectView<'_>,
     unreadable: &BTreeSet<String>,
@@ -1203,9 +1205,18 @@ async fn read_maven_filter(
             Ok(Some(text)) => {
                 out.files.insert(rel, text);
             }
-            // Not UTF-8 text: no file of hosted mode's as it stands, and
-            // one a pin's file is written over.
-            Err(Undecodable) => {}
+            // Not UTF-8 text: a file that is there and lists nothing. The
+            // rewriter is handed it as an empty one, which it writes over
+            // with a pin that lands and mends for a pin in place, as it
+            // does any file that does not list its pin's path. Left out, it
+            // would read as no file, and a pin in place would keep bytes
+            // Maven refuses the pinned version over. (Its bytes were read:
+            // on disk they do not decode, in memory the host gave them. So
+            // the guard, which refuses a write over content nobody read,
+            // has nothing to refuse.)
+            Err(Undecodable) => {
+                out.files.insert(rel, String::new());
+            }
             // There, and not to be read.
             Ok(None) => occupied.push(rel),
         }
@@ -12872,6 +12883,60 @@ snapshots:
                 done.rewrite.files.keys()
             );
             assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
+        }
+    }
+
+    /// A filter file that is there and is not UTF-8 text lists nothing,
+    /// and with the filter on Maven refuses the pinned version over it.
+    /// The rewriter is handed it as an empty file: a pin in place has it
+    /// mended like any file that does not list its path, and nothing else
+    /// is written. Its bytes were read (in memory the host gave them), so
+    /// the guard refuses nothing. On disk and in memory alike.
+    #[tokio::test]
+    async fn a_maven_filter_file_that_is_not_text_is_mended_for_a_pin_in_place() {
+        use crate::formats::maven::repository_filter::file_rel;
+        let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>x</groupId>\n  <artifactId>y</artifactId>\n  <version>1</version>\n  <dependencies>\n    <dependency>\n      <groupId>com.socketfixture</groupId>\n      <artifactId>victim</artifactId>\n      <version>1.10.0</version>\n    </dependency>\n  </dependencies>\n</project>\n";
+        let filter = file_rel(&format!("socket-patch-{GRADLE_UUID}"));
+        let candidates = vec![gradle_candidate()];
+        // The project as a first run wires it.
+        let mut plain = MemoryProject::new();
+        plain.insert_text("pom.xml", pom);
+        let (_, first) = gradle_rewrite_in(&ProjectView::Memory(&plain)).await;
+        let wired = &first.rewrite.files;
+        let written = wired[&filter].clone();
+        // Its filter file, since overwritten with bytes that are no text.
+        let garbage: &[u8] = &[0xff, 0xfe, b'\n', 0x80, 0x81];
+        assert!(std::str::from_utf8(garbage).is_err());
+        let mut p = MemoryProject::new();
+        let tmp = tempfile::tempdir().unwrap();
+        for (rel, text) in wired {
+            p.insert_text(rel, text.as_str());
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        p.insert(&filter, MemoryEntry::Binary(garbage.into()));
+        std::fs::write(tmp.path().join(&filter), garbage).unwrap();
+        for view in [ProjectView::Memory(&p), ProjectView::Disk(tmp.path())] {
+            let (read, done) = gradle_rewrite_in(&view).await;
+            assert_eq!(read.files.get(&filter).map(String::as_str), Some(""));
+            let files = &done.rewrite.files;
+            assert_eq!(files.keys().collect::<Vec<_>>(), [&filter]);
+            assert_eq!(files[&filter], written);
+            let edits: Vec<(&str, &str)> = done
+                .rewrite
+                .edits
+                .iter()
+                .map(|e| (e.path.as_str(), e.action.as_str()))
+                .collect();
+            assert_eq!(edits, [(filter.as_str(), "rewritten")]);
+            assert!(
+                done.rewrite.warnings.is_empty(),
+                "{:?}",
+                done.rewrite.warnings
+            );
+            assert!(guard(&view, &done, &candidates).is_none());
+            assert_eq!(done.confirmed.len(), 1, "{:?}", done.confirmed);
         }
     }
 

@@ -13481,6 +13481,8 @@ mod tests {
                 .collect()
         };
         let mended = [(MAVEN_FILTER.to_string(), "rewritten".to_string())];
+        // (The empty file is also what the engine hands the rewriter for a
+        // file that is there and is not UTF-8 text: it lists nothing.)
         for broken in [
             "",
             "## repository-prefixes/2.0\n/org/slf4j/slf4j-api/1.7.36-socket.bbbbbbbb\n",
