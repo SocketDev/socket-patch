@@ -86,17 +86,22 @@ impl ArtifactReferences {
     /// creates a link there, so its target is someone else's tree, and
     /// every file in it would read as an orphan.
     ///
-    /// Only a directory named `.socket` is socket-patch's own.
-    /// `--manifest-path` can make any directory the artifact directory:
-    /// `state/` for `state/patches.json`, the project root for a bare file
-    /// name, where `packages/` may be a monorepo's. There the sweep takes
-    /// blobs alone, and only the ones it can tell from a file of the
-    /// user's ([`Scope::Shared`]). `diffs/` and `packages/` are left as
-    /// they are: no v5 run writes either, and nothing in a pre-v5 archive
-    /// shows whose it is.
+    /// Only a directory named `.socket` is socket-patch's own: the gate the
+    /// apply lock uses before it removes an emptied one. `--manifest-path`
+    /// can make any directory the artifact directory: `state/` for
+    /// `state/patches.json`, the project root for a bare file name, where
+    /// `packages/` may be a monorepo's. There the sweep takes blobs alone,
+    /// and only the ones it can tell from a file of the user's
+    /// ([`Scope::Shared`]). `diffs/` and `packages/` are left as they are:
+    /// no v5 run writes either, and nothing in a pre-v5 archive shows whose
+    /// it is. A spelling of `.socket/` that does not end in the name (`.`
+    /// from inside it) gets that narrower sweep too.
     pub async fn sweep(&self, socket_dir: &Path, dry_run: bool) -> ArtifactSweep {
         let is_used = |name: &str| self.blobs.contains(name);
-        if !is_dot_socket(socket_dir).await {
+        let own = socket_dir
+            .file_name()
+            .is_some_and(|name| name == SOCKET_DIR);
+        if !own {
             let blobs = socket_dir.join("blobs");
             // A `blobs` that is a link or a file is the user's, not a
             // store that failed to sweep. The levels above it are theirs
@@ -134,18 +139,6 @@ impl ArtifactReferences {
             },
         }
     }
-}
-
-/// Whether `socket_dir` is a directory named `.socket`: the one place
-/// socket-patch creates and fills itself. `.` from inside it and a `sub/..`
-/// detour spell it with no last component to read, so a path that does not
-/// end in the name is resolved before it counts as someone else's.
-async fn is_dot_socket(socket_dir: &Path) -> bool {
-    let named = |path: &Path| path.file_name().is_some_and(|name| name == SOCKET_DIR);
-    named(socket_dir)
-        || tokio::fs::canonicalize(socket_dir)
-            .await
-            .is_ok_and(|resolved| named(&resolved))
 }
 
 /// Whose directory a pass walks.
@@ -701,9 +694,7 @@ mod tests {
     /// are, see the test above.
     #[tokio::test]
     async fn sweep_beside_a_relocated_manifest_refuses_no_level_of_the_users() {
-        use crate::hash::git_sha256::compute_git_sha256_from_bytes;
         let tmp = tempfile::tempdir().unwrap();
-        let orphan_blob = compute_git_sha256_from_bytes(b"orphan");
         let references = ArtifactReferences::active(&PatchManifest::new());
 
         let project = tmp.path().join("app");
@@ -720,7 +711,9 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use crate::hash::git_sha256::compute_git_sha256_from_bytes;
             use std::os::unix::fs::symlink;
+            let orphan_blob = compute_git_sha256_from_bytes(b"orphan");
             // `blobs -> ../elsewhere`: the target is another tree's.
             let elsewhere = tmp.path().join("elsewhere");
             let linked_store = tmp.path().join("linked-store");
@@ -747,34 +740,45 @@ mod tests {
         }
     }
 
-    /// The `.socket` rule reads the directory's real name: a `sub/..`
-    /// detour (and `.` from inside it) has no last component, and must not
-    /// turn `.socket/` into a directory whose debris is left behind.
+    /// The `.socket` rule reads the path's last component, as the apply
+    /// lock's does. A spelling without one (`sub/..`, `.` from inside)
+    /// gets the narrower sweep: the unreferenced blob goes, and what only
+    /// a `.socket/` sweep may take stays. It never gets more than its name
+    /// earns: resolving the path would hand a linked `.socket` reached by a
+    /// detour the full sweep its plain spelling is refused.
     #[tokio::test]
-    async fn a_dot_socket_dir_is_known_by_its_real_name() {
+    async fn only_a_path_ending_in_dot_socket_gets_the_full_sweep() {
+        use crate::hash::git_sha256::compute_git_sha256_from_bytes;
         let tmp = tempfile::tempdir().unwrap();
         let socket_dir = tmp.path().join("app/.socket");
-        std::fs::create_dir_all(socket_dir.join("sub")).unwrap();
-        std::fs::create_dir_all(tmp.path().join("app/state")).unwrap();
+        let orphan_blob = compute_git_sha256_from_bytes(b"orphan");
+        let seed = || {
+            std::fs::create_dir_all(socket_dir.join("sub")).unwrap();
+            std::fs::create_dir_all(socket_dir.join("blobs")).unwrap();
+            std::fs::write(socket_dir.join("blobs/stray"), "debris").unwrap();
+            std::fs::write(socket_dir.join("blobs").join(&orphan_blob), "orphan").unwrap();
+        };
+        let references = ArtifactReferences::active(&PatchManifest::new());
 
-        assert!(is_dot_socket(&socket_dir).await);
-        assert!(is_dot_socket(&socket_dir.join("sub/..")).await);
-        assert!(is_dot_socket(&tmp.path().join("not-there/.socket")).await);
-        assert!(!is_dot_socket(&tmp.path().join("app/state")).await);
-        assert!(!is_dot_socket(&tmp.path().join("app")).await);
-        assert!(!is_dot_socket(&tmp.path().join("not-there/state")).await);
-
-        // Debris with no artifact name goes from `.socket/` by either path.
-        let detour = socket_dir.join("sub/..");
-        std::fs::create_dir_all(socket_dir.join("blobs")).unwrap();
-        std::fs::write(socket_dir.join("blobs/stray"), "debris").unwrap();
-        let sweep = ArtifactReferences::active(&PatchManifest::new())
-            .sweep(&detour, false)
-            .await;
+        seed();
+        let detour = references.sweep(&socket_dir.join("sub/.."), false).await;
         assert_eq!(
-            sweep.blobs.unwrap().removed_blobs,
-            vec!["stray".to_string()]
+            detour.blobs.unwrap().removed_blobs,
+            vec![orphan_blob.clone()]
         );
+        assert!(socket_dir.join("blobs/stray").exists());
+
+        seed();
+        let mut plain = references
+            .sweep(&socket_dir, false)
+            .await
+            .blobs
+            .unwrap()
+            .removed_blobs;
+        plain.sort();
+        let mut both = vec![orphan_blob, "stray".to_string()];
+        both.sort();
+        assert_eq!(plain, both);
     }
 
     /// #893: the beforeHash blobs of a patch still in the manifest are its
