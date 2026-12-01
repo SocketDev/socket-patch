@@ -45,15 +45,20 @@
 //! ```yaml
 //! allowBuilds:
 //!   <name>: true
-//!   '<name>@socket-58f14d5a:<version>': true
+//!   '<name>@socket-58f14d5a:<version>': true # socket-patch: …
 //! ```
 //!
-//! Such an entry is ours by its key, the id of a release on a registry of
-//! ours, and leaves with the route. pnpm 11 matches the name and refuses a
-//! file that holds such a key (ERR_PNPM_INVALID_VERSION_UNION), so the
-//! caller asks for one only where the project's pnpm is known to be 12 or
-//! newer ([`super::routed_build_keys`]). A denial (`false`) keeps applying
-//! by name on every release and is never repeated.
+//! pnpm itself writes that key (`pnpm approve-builds`), and so may the
+//! user, so the key alone does not make an entry ours: the line hosted
+//! mode adds ends in a comment that says so ([`BUILD_NOTE`]), and only a
+//! `true` on such a line is ours. It follows the user's decision and leaves
+//! with the route; an entry under the same key without the comment is the
+//! user's, and is never rewritten or removed. pnpm 11 matches the name and
+//! refuses a file that holds such a key (ERR_PNPM_INVALID_VERSION_UNION),
+//! so the caller asks for one only where the project's pnpm is known to be
+//! 12 or newer ([`super::routed_build_keys`]). A denial (`false`) keeps
+//! applying by name on every release, also over an approval under the id,
+//! and is never repeated.
 //!
 //! Pure text in, answers out; the callers own the reads and writes.
 
@@ -77,6 +82,11 @@ pub(crate) const OVERRIDES: &str = "overrides";
 
 /// The pnpm-workspace.yaml key of the build approval map.
 pub(crate) const ALLOW_BUILDS: &str = "allowBuilds";
+
+/// How the comment starts that ends an `allowBuilds` line hosted mode
+/// added: what tells it from an entry pnpm or the user wrote under the
+/// same key.
+const BUILD_NOTE: &str = "# socket-patch:";
 
 /// What every registry name of ours starts with (a lock key search
 /// prefix).
@@ -386,11 +396,15 @@ impl MapKind {
     }
 
     /// Whether the entry is one hosted mode owns.
-    fn ours(self, owned: &Owned, key: &str, value: &str) -> bool {
+    fn ours(self, owned: &Owned, entry: &Entry) -> bool {
         match self {
-            MapKind::Registry => owned.alias(key),
-            MapKind::Override => owned.route(key, value).is_some(),
-            MapKind::Build => owned.build(key).is_some(),
+            MapKind::Registry => owned.alias(&entry.key),
+            MapKind::Override => owned.route(&entry.key, &entry.value).is_some(),
+            MapKind::Build => {
+                owned.build(&entry.key).is_some()
+                    && entry.note.starts_with(BUILD_NOTE)
+                    && entry.boolean() == Some(true)
+            }
         }
     }
 
@@ -399,7 +413,12 @@ impl MapKind {
         match self {
             MapKind::Registry => format!("{pad}{key}: {value}"),
             MapKind::Override => format!("{pad}'{key}': '{value}'"),
-            MapKind::Build => format!("{pad}'{key}': {value}"),
+            MapKind::Build => {
+                let name = key.rfind('@').map_or(key, |at| &key[..at]);
+                format!(
+                    "{pad}'{key}': {value} {BUILD_NOTE} the approval of {name}, as pnpm 12 reads it"
+                )
+            }
         }
     }
 
@@ -495,6 +514,24 @@ struct Entry {
     /// The key as the file spells it (quotes included).
     repr: String,
     value: String,
+    /// Whether the file quotes the value: a string to YAML, whatever it
+    /// spells.
+    quoted: bool,
+    /// The comment that ends the line, from its `#`; empty without one.
+    note: String,
+}
+
+impl Entry {
+    /// The value as a YAML boolean (`true` / `false` in the spellings of
+    /// the core schema pnpm reads with), when it is one.
+    fn boolean(&self) -> Option<bool> {
+        match self.value.as_str() {
+            _ if self.quoted => None,
+            "true" | "True" | "TRUE" => Some(true),
+            "false" | "False" | "FALSE" => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// A block-style map of a file.
@@ -574,6 +611,8 @@ fn locate(lines: &[String], name: &str) -> Located {
             key: key.to_string(),
             repr: repr.to_string(),
             value: yaml_scalar(value),
+            quoted: value.starts_with(['\'', '"']),
+            note: rest[strip_comment(rest).len()..].trim().to_string(),
         });
     }
     Located::Block(Section {
@@ -584,24 +623,28 @@ fn locate(lines: &[String], name: &str) -> Located {
     })
 }
 
-/// The `(key, value)` entries of one block-style map of a
-/// pnpm-workspace.yaml, the user's included. Empty for a missing map or
-/// one this reader cannot follow.
-fn entries_of(text: &str, kind: MapKind) -> Vec<(String, String)> {
+/// The entries of one block-style map of a pnpm-workspace.yaml, the
+/// user's included. Empty for a missing map or one this reader cannot
+/// follow.
+fn entries_of(text: &str, kind: MapKind) -> Vec<Entry> {
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     match locate(&lines, kind.key()) {
-        Located::Block(section) => section
-            .entries
-            .into_iter()
-            .map(|e| (e.key, e.value))
-            .collect(),
+        Located::Block(section) => section.entries,
         Located::Absent | Located::Unsupported(_) => Vec::new(),
     }
 }
 
+/// The `(key, value)` entries of one such map.
+fn pairs_of(text: &str, kind: MapKind) -> Vec<(String, String)> {
+    entries_of(text, kind)
+        .into_iter()
+        .map(|e| (e.key, e.value))
+        .collect()
+}
+
 /// The `(alias, address)` entries of the `namedRegistries` map.
 pub(crate) fn declared(text: &str) -> Vec<(String, String)> {
-    entries_of(text, MapKind::Registry)
+    pairs_of(text, MapKind::Registry)
 }
 
 /// The registries `text` (a pnpm-workspace.yaml) declares in the shape of
@@ -636,7 +679,7 @@ pub(crate) fn on_unknown_hosts(
 /// the address of the registry it names, as written.
 pub(crate) fn routes(text: &str, owned: &Owned) -> Vec<(HostedOverride, String)> {
     let registries = declared(text);
-    entries_of(text, MapKind::Override)
+    pairs_of(text, MapKind::Override)
         .into_iter()
         .filter_map(|(key, value)| {
             let route = owned.route(&key, &value)?;
@@ -652,7 +695,7 @@ pub(crate) fn holds_ours(text: &str, owned: &Owned) -> bool {
     MapKind::ALL.into_iter().any(|kind| {
         entries_of(text, kind)
             .iter()
-            .any(|(key, value)| kind.ours(owned, key, value))
+            .any(|entry| kind.ours(owned, entry))
     })
 }
 
@@ -686,7 +729,7 @@ pub(crate) fn competing_override(
     section
         .entries
         .iter()
-        .filter(|e| !MapKind::Override.ours(owned, &e.key, &e.value))
+        .filter(|e| !MapKind::Override.ours(owned, e))
         .find(|e| packages.contains(override_target(&e.key)))
         .map(|e| format!("overrides `{}` itself", e.key))
 }
@@ -714,53 +757,75 @@ fn decides_build(key: &str, name: &str, version: &str) -> bool {
             .is_some_and(|versions| versions.split("||").any(|v| v.trim() == version))
 }
 
-/// Whether the lines under a top-level `map` key mention `name`: all that
-/// can be told of a map this reader cannot follow.
-fn unread_map_names(lines: &[String], map: &str, name: &str) -> bool {
+/// What can be told of an `allowBuilds` map this reader cannot follow, or
+/// of one that may hold more than its lines show: whether a line under the
+/// top-level key names the package (`name`, or `name@…`, as a whole
+/// token), and whether one holds a YAML alias or merge key (`*anchor`,
+/// `<<`), through which any package may be decided from elsewhere in the
+/// file.
+fn unread_build_lines(lines: &[String], name: &str) -> (bool, bool) {
+    let (mut names, mut aliased) = (false, false);
     let mut inside = false;
-    lines.iter().any(|line| {
-        if let Some((key, _)) = top_level_key(line) {
-            inside = key == map;
+    for line in lines {
+        let text = match top_level_key(line) {
+            Some((key, value)) => {
+                inside = key == ALLOW_BUILDS;
+                value
+            }
+            None => strip_comment(bare(line)),
+        };
+        if !inside {
+            continue;
         }
-        inside && line.contains(name)
-    })
+        for token in text.split(|c: char| c.is_whitespace() || "{}[],:'\"".contains(c)) {
+            names |= token == name
+                || token
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('@'));
+            aliased |= token.starts_with('*') || token == "<<";
+        }
+    }
+    (names, aliased)
 }
 
 /// The user's decision on the install scripts of `name@version` in `text`
 /// (a pnpm-workspace.yaml): what its `allowBuilds` entries keyed by the
-/// registry package say. An entry of ours (`owned`) is no decision of the
-/// user's. `Err` completes "pnpm-workspace.yaml …" when the decision
-/// cannot be told: a map this reader cannot follow that mentions the
-/// package, a value that is neither `true` nor `false`, or entries that
-/// disagree.
+/// registry package say. `Err` completes "pnpm-workspace.yaml …" when the
+/// decision cannot be told: a map this reader cannot follow that names the
+/// package, one that takes entries from a YAML alias, a value that is not
+/// a boolean, or entries that disagree.
 pub(crate) fn build_decision(
     text: &str,
-    owned: &Owned,
     name: &str,
     version: &str,
 ) -> Result<BuildDecision, String> {
     let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    let section = match locate(&lines, ALLOW_BUILDS) {
-        Located::Absent => return Ok(BuildDecision::Undecided),
-        Located::Unsupported(why) => {
-            return if unread_map_names(&lines, ALLOW_BUILDS, name) {
-                Err(why)
-            } else {
-                Ok(BuildDecision::Undecided)
-            };
-        }
+    let located = locate(&lines, ALLOW_BUILDS);
+    if matches!(located, Located::Absent) {
+        return Ok(BuildDecision::Undecided);
+    }
+    let (names, aliased) = unread_build_lines(&lines, name);
+    if aliased {
+        return Err(format!(
+            "takes `{ALLOW_BUILDS}` entries from a YAML alias, which may decide the install \
+             script of {name}"
+        ));
+    }
+    let section = match located {
+        Located::Unsupported(why) if names => return Err(why),
+        Located::Absent | Located::Unsupported(_) => return Ok(BuildDecision::Undecided),
         Located::Block(section) => section,
     };
     let mut decision = BuildDecision::Undecided;
     let deciding = section
         .entries
         .iter()
-        .filter(|e| owned.build(&e.key).is_none() && decides_build(&e.key, name, version));
+        .filter(|e| decides_build(&e.key, name, version));
     for entry in deciding {
-        let this = match entry.value.as_str() {
-            "true" => BuildDecision::Approved,
-            "false" => BuildDecision::Denied,
-            _ => {
+        let this = match entry.boolean() {
+            Some(true) => BuildDecision::Approved,
+            Some(false) => BuildDecision::Denied,
+            None => {
                 return Err(format!(
                     "decides the install script of {name} with a value that is neither \
                      `true` nor `false` (`{}` in `{ALLOW_BUILDS}`)",
@@ -935,11 +1000,17 @@ fn edit_map(
     let mut removed: Vec<usize> = Vec::new();
     let mut last_kept = section.header;
     for entry in &section.entries {
-        if !kind.ours(owned, &entry.key, &entry.value) {
+        if !kind.ours(owned, entry) {
             // The user's own entry under a key we want: two entries of one
-            // key are a duplicate pnpm refuses.
+            // key are a duplicate pnpm refuses. An approval pnpm or the
+            // user wrote under the id already is what is wanted, and stays
+            // theirs.
             if wanted.contains_key(&entry.key) {
-                return Err(format!("already sets `{}` in `{}`", entry.key, kind.key()));
+                if kind == MapKind::Build && entry.boolean() == Some(true) {
+                    seen.insert(entry.key.as_str());
+                } else {
+                    return Err(format!("already sets `{}` in `{}`", entry.key, kind.key()));
+                }
             }
             last_kept = entry.line;
             continue;
@@ -1053,7 +1124,7 @@ pub(crate) fn unwind(text: &str, owned: &Owned, routed: &[HostedOverride]) -> Un
         let ours: Vec<&Entry> = section
             .entries
             .iter()
-            .filter(|entry| kind.ours(owned, &entry.key, &entry.value))
+            .filter(|entry| kind.ours(owned, entry))
             .collect();
         if ours.is_empty() {
             continue;
@@ -2129,8 +2200,16 @@ mod tests {
         );
     }
 
-    /// The `allowBuilds` line of a routed release's approval.
+    /// The `allowBuilds` line hosted mode adds for a routed release.
     fn build_line(name: &str, uuid: &str) -> String {
+        format!(
+            "{} # socket-patch: the approval of {name}, as pnpm 12 reads it",
+            unmarked_build_line(name, uuid)
+        )
+    }
+
+    /// The same entry as pnpm or the user writes it.
+    fn unmarked_build_line(name: &str, uuid: &str) -> String {
         format!("  '{name}@{}:1.0.0': true", alias(uuid))
     }
 
@@ -2143,11 +2222,11 @@ mod tests {
         want
     }
 
-    /// An `allowBuilds` key is ours when it is the id of a release on a
-    /// registry of ours; the keys pnpm matches a registry package by are
-    /// the user's.
+    /// An `allowBuilds` key names a routed release when it is the id of
+    /// one on a registry of ours; the keys pnpm matches a registry package
+    /// by name none.
     #[test]
-    fn a_build_key_is_ours_by_the_registry_it_names() {
+    fn a_build_key_names_the_release_of_a_registry_of_ours() {
         let owned = owned(None);
         assert_eq!(
             owned.build(&route("leaf", LEAF).build_key()),
@@ -2189,8 +2268,7 @@ mod tests {
     /// name, or by the name with exact versions.
     #[test]
     fn the_users_build_decision_is_read_by_name_and_version() {
-        let decision =
-            |text: &str, name: &str| build_decision(text, &owned(Some(text)), name, "1.0.0");
+        let decision = |text: &str, name: &str| build_decision(text, name, "1.0.0");
         for (text, name, want) in [
             ("packages:\n  - '.'\n", "leaf", BuildDecision::Undecided),
             (
@@ -2245,9 +2323,26 @@ mod tests {
                 "leaf",
                 BuildDecision::Approved,
             ),
-            // A map this reader cannot follow that does not mention it.
+            // The YAML spellings of a boolean.
+            (
+                "allowBuilds:\n  leaf: True\n",
+                "leaf",
+                BuildDecision::Approved,
+            ),
+            (
+                "allowBuilds:\n  leaf: FALSE\n",
+                "leaf",
+                BuildDecision::Denied,
+            ),
+            // A map this reader cannot follow that does not name it: not
+            // inside another package's name either.
             (
                 "allowBuilds: {mid: true}\n",
+                "leaf",
+                BuildDecision::Undecided,
+            ),
+            (
+                "allowBuilds: {leaflet: true, \"@scope/leaf\": true}\n",
                 "leaf",
                 BuildDecision::Undecided,
             ),
@@ -2269,11 +2364,22 @@ mod tests {
                 "allowBuilds:\n  mid: true\nallowBuilds:\n  leaf: true\n",
                 "more than once",
             ),
+            ("allowBuilds: {'leaf@1.0.0': true}\n", "on one line"),
             (
                 "allowBuilds:\n  leaf: maybe\n",
                 "neither `true` nor `false`",
             ),
-            ("allowBuilds:\n  leaf: True\n", "neither `true` nor `false`"),
+            // A quoted value is a string to YAML.
+            (
+                "allowBuilds:\n  leaf: 'true'\n",
+                "neither `true` nor `false`",
+            ),
+            // Entries from elsewhere in the file may decide any package.
+            (
+                "builds: &builds\n  leaf: true\nallowBuilds: *builds\n",
+                "YAML alias",
+            ),
+            ("allowBuilds:\n  <<: *builds\n  mid: true\n", "YAML alias"),
             (
                 "allowBuilds:\n  leaf: true\n  'leaf@1.0.0': false\n",
                 "both approves and denies",
@@ -2392,6 +2498,55 @@ mod tests {
                 override_line("leaf", LEAF)
             ))
         );
+    }
+
+    /// pnpm writes the id's key itself (`pnpm approve-builds`), and so may
+    /// the user. Without the comment hosted mode ends its own line with,
+    /// such an entry is theirs: it already is the approval that is wanted,
+    /// and no run rewrites it or takes it out.
+    #[test]
+    fn an_approval_under_the_id_that_is_not_ours_stays_as_it_is() {
+        let maps = format!(
+            "namedRegistries:\n{}\noverrides:\n{}\n",
+            registry_line("leaf", LEAF),
+            override_line("leaf", LEAF)
+        );
+        let theirs = unmarked_build_line("leaf", LEAF);
+        // Beside the user's approval by name, and on its own.
+        for map in [
+            format!("allowBuilds:\n  leaf: true\n{theirs}\n"),
+            format!("allowBuilds:\n{theirs}\n"),
+        ] {
+            for want in [
+                wanted_approved(&[("leaf", LEAF)]),
+                wanted(&[("leaf", LEAF)]),
+            ] {
+                assert_eq!(edited(&map, &want), format!("{map}{maps}"), "{map:?}");
+            }
+            let routed = format!("{map}{maps}");
+            assert_eq!(
+                planned(Some(&routed), &wanted_approved(&[("leaf", LEAF)])),
+                Plan::InSync
+            );
+            assert_eq!(unwound(&routed, &[]), rewritten(&map));
+            assert!(!holds_ours(&map, &owned(Some(&map))));
+        }
+        // A denial under the id, and a line of ours the user turned into
+        // one, are the user's too: an approval beside it is refused.
+        for denied in [
+            theirs.replace("true", "false"),
+            build_line("leaf", LEAF).replace("true #", "false #"),
+        ] {
+            let text = format!("allowBuilds:\n  leaf: true\n{denied}\n");
+            match planned(Some(&text), &wanted_approved(&[("leaf", LEAF)])) {
+                Plan::Unsupported(why) => assert!(why.contains("already sets"), "{why}"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(
+                edited(&text, &wanted(&[("leaf", LEAF)])),
+                format!("{text}{maps}")
+            );
+        }
     }
 
     /// The user's `allowBuilds` in a shape hosted mode never writes holds

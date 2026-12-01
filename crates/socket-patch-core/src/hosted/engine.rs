@@ -5134,7 +5134,7 @@ fn pnpm_registry_route(
              a package version to one registry"
         )]));
     }
-    let approved = routed_build_approvals(view, existing, owned, &pins)?;
+    let approved = routed_build_approvals(view, existing, &pins)?;
     // Each patch's registry, under its name: the one the file already
     // routes a release this run was not granted through, else the name
     // the patch's UUID gives it among the project's patches.
@@ -5289,16 +5289,17 @@ fn pnpm_registry_route(
 /// `allowBuilds` by its name or `name@version`. pnpm 11 keeps matching
 /// that key once the release is routed and refuses a file that holds the
 /// id's; pnpm 12 matches the id's alone
-/// ([`crate::formats::pnpm::routed_build_keys`]). So an approved release
-/// is in the answer when the pins the project commits prove pnpm 12, and
-/// none is when they prove pnpm 11. Anything else keeps the project off
-/// the route, with the reason: pins that prove neither (one of the two
-/// majors would fail every install of a routed lock) and a decision that
-/// cannot be read. A denial applies by name on both and is left alone.
+/// ([`crate::formats::pnpm::routed_build_keys`]). So a project whose
+/// committed pins prove pnpm 11 needs nothing, whatever it decides, and
+/// one whose pins prove pnpm 12 has its approved releases in the answer.
+/// Anything else keeps a project that approves a routed release off the
+/// route, with the reason: pins that prove neither (one of the two majors
+/// would fail every install of a routed lock), and on pnpm 12 a decision
+/// that cannot be read. A denial applies by name on both and is left
+/// alone.
 fn routed_build_approvals<'a>(
     view: &ProjectView<'_>,
     existing: Option<&str>,
-    owned: &crate::formats::pnpm::named_registries::Owned,
     pins: &'a [(&str, Vec<crate::hosted::guidance::RoutedPin>)],
 ) -> Result<BTreeSet<(&'a str, &'a str)>, RouteBlock> {
     use crate::formats::pnpm::named_registries::{build_decision, BuildDecision};
@@ -5308,8 +5309,13 @@ fn routed_build_approvals<'a>(
     let Some(text) = existing else {
         return Ok(approved);
     };
+    let manifest = read_advisory_text(view, crate::hosted::memory::select::NPM_MANIFEST_REL);
+    let keys = routed_build_keys(manifest.as_deref());
+    if keys == RoutedBuildKeys::ByName {
+        return Ok(approved);
+    }
     for pin in pins.iter().flat_map(|(_, routed)| routed) {
-        match build_decision(text, owned, &pin.name, &pin.version) {
+        match build_decision(text, &pin.name, &pin.version) {
             Ok(BuildDecision::Approved) => {
                 approved.insert((pin.name.as_str(), pin.version.as_str()));
             }
@@ -5321,23 +5327,16 @@ fn routed_build_approvals<'a>(
             }
         }
     }
-    if approved.is_empty() {
+    if approved.is_empty() || keys == RoutedBuildKeys::ById {
         return Ok(approved);
     }
-    let manifest = read_advisory_text(view, crate::hosted::memory::select::NPM_MANIFEST_REL);
-    match routed_build_keys(manifest.as_deref()) {
-        RoutedBuildKeys::ById => Ok(approved),
-        RoutedBuildKeys::ByName => Ok(BTreeSet::new()),
-        RoutedBuildKeys::Unknown => {
-            let releases: Vec<String> = approved
-                .iter()
-                .map(|(name, version)| format!("{name}@{version}"))
-                .collect();
-            Err(RouteBlock::Because(vec![
-                crate::hosted::guidance::pnpm_registry_build_approval_reason(&releases),
-            ]))
-        }
-    }
+    let releases: Vec<String> = approved
+        .iter()
+        .map(|(name, version)| format!("{name}@{version}"))
+        .collect();
+    Err(RouteBlock::Because(vec![
+        crate::hosted::guidance::pnpm_registry_build_approval_reason(&releases),
+    ]))
 }
 
 /// The routed releases (`routed`) a governing lock (`texts`) also holds
@@ -9029,6 +9028,14 @@ snapshots:
 
     const LEFT_PAD_APPROVED: &str = "allowBuilds:\n  left-pad: true\n";
 
+    /// The `allowBuilds` line a run adds for the routed left-pad.
+    fn left_pad_build_line() -> String {
+        format!(
+            "  'left-pad@{LEFT_PAD_ALIAS}:1.3.0': true # socket-patch: the approval of \
+             left-pad, as pnpm 12 reads it\n"
+        )
+    }
+
     /// A ROUTED RELEASE KEEPS ITS BUILD APPROVAL (#2372). pnpm 12 matches
     /// an `allowBuilds` approval against the id it installs a package as,
     /// which the route changes to `name@socket-<id>:version`: the user's
@@ -9046,7 +9053,14 @@ snapshots:
         let done = registry_rewrite(&root, &candidates).await;
         assert_eq!(
             workspace_of(&done),
-            Some(format!("{LEFT_PAD_APPROVED}  '{key}': true\n{}", left_pad_maps()).as_str())
+            Some(
+                format!(
+                    "{LEFT_PAD_APPROVED}{}{}",
+                    left_pad_build_line(),
+                    left_pad_maps()
+                )
+                .as_str()
+            )
         );
         assert_eq!(lock_of(&done), Some(left_pad_routed_lock().as_str()));
         assert_eq!(
@@ -9091,7 +9105,8 @@ snapshots:
         denied.insert_text(
             PNPM_WORKSPACE_REL,
             format!(
-                "allowBuilds:\n  left-pad: false\n  '{key}': true\n{}",
+                "allowBuilds:\n  left-pad: false\n{}{}",
+                left_pad_build_line(),
                 left_pad_maps()
             ),
         );
@@ -9111,6 +9126,36 @@ snapshots:
         assert!(done.pnpm_named_registries);
     }
 
+    /// pnpm writes the id's key itself (`pnpm approve-builds`). An entry
+    /// under it that this CLI did not add is the user's: the route is
+    /// taken around it, no second entry is added, and no run rewrites it
+    /// or takes it out, also when the user's approval by name is gone.
+    #[tokio::test]
+    async fn an_approval_pnpm_wrote_under_the_id_is_left_alone() {
+        let theirs = format!("  'left-pad@{LEFT_PAD_ALIAS}:1.3.0': true\n");
+        let candidates = [left_pad_registry_candidate()];
+        for workspace in [
+            format!("{LEFT_PAD_APPROVED}{theirs}"),
+            format!("allowBuilds:\n{theirs}"),
+            format!("allowBuilds:\n  left-pad: false\n{theirs}"),
+        ] {
+            let root = left_pad_project(PNPM_12_MANIFEST, &workspace);
+            let done = registry_rewrite(&root, &candidates).await;
+            assert_eq!(
+                workspace_of(&done),
+                Some(format!("{workspace}{}", left_pad_maps()).as_str()),
+                "{workspace:?}"
+            );
+            assert!(done.pnpm_named_registries, "{workspace:?}");
+            assert!(
+                !pnpm_trust_detail(&done).contains("approves the install script"),
+                "{workspace:?}"
+            );
+            let again = registry_rewrite(&after(&root, &done), &candidates).await;
+            assert!(again.rewrite.files.is_empty(), "{:?}", again.rewrite.files);
+        }
+    }
+
     /// pnpm 11 matches a build approval by the package's name on the route
     /// too, and refuses a file that holds the routed id's key
     /// (ERR_PNPM_INVALID_VERSION_UNION): a project whose committed pin
@@ -9124,9 +9169,16 @@ snapshots:
         for (manifest, workspace) in [
             (PNPM_11, LEFT_PAD_APPROVED),
             (PNPM_11, "allowBuilds:\n  'left-pad@1.3.0': true\n"),
+            // What pnpm 11 never needs repeated is not read at all.
+            (PNPM_11, "allowBuilds: {left-pad: true}\n"),
+            (
+                PNPM_11,
+                "allowBuilds:\n  left-pad: true\n  'left-pad@1.3.0': false\n",
+            ),
             (PNPM_12_MANIFEST, "allowBuilds:\n  left-pad: false\n"),
             (PNPM_12_MANIFEST, "allowBuilds:\n  is-number: true\n"),
             (PNPM_12_MANIFEST, "allowBuilds: {is-number: true}\n"),
+            (PNPM_12_MANIFEST, "allowBuilds: {left-padding: true}\n"),
             (PNPM_12_MANIFEST, "allowBuilds:\n  'left-pad@1.2.0': true\n"),
         ] {
             let done = registry_rewrite(&left_pad_project(manifest, workspace), &candidates).await;
@@ -9177,6 +9229,13 @@ snapshots:
                 "allowBuilds:\n  left-pad: true\n  'left-pad@1.3.0': false\n",
                 "pnpm-workspace.yaml both approves and denies the install script of \
                  left-pad@1.3.0 in `allowBuilds`"
+                    .to_string(),
+            ),
+            (
+                PNPM_12_MANIFEST,
+                "approved: &approved\n  left-pad: true\nallowBuilds: *approved\n",
+                "pnpm-workspace.yaml takes `allowBuilds` entries from a YAML alias, which \
+                 may decide the install script of left-pad"
                     .to_string(),
             ),
         ] {

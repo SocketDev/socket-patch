@@ -305,7 +305,7 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
     ```yaml
     allowBuilds:
       picomatch: true
-      'picomatch@socket-58f14d5a:2.3.1': true
+      'picomatch@socket-58f14d5a:2.3.1': true # socket-patch: the approval of picomatch, as pnpm 12 reads it
     ```
 
   - pinned to pnpm 11: nothing is added, the name still matches.
@@ -314,8 +314,11 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
     warning says so. Pin pnpm and re-run the scan to switch over.
 
   The added line follows your decision (it goes when you remove the approval
-  or turn it into `false`) and leaves with the route. A denial (`false`)
-  applies by name on every pnpm and needs nothing.
+  or turn it into `false`) and leaves with the route. Its comment is what
+  marks it as the CLI's: an entry under the same key without it, such as the
+  one `pnpm approve-builds` writes, is yours and is never changed or
+  removed. A denial (`false`) applies by name on every pnpm and needs
+  nothing.
 
   When a patch is replaced by a newer one for the same release, the new patch
   has a new UUID, so its registry has a new name and a new address. The next

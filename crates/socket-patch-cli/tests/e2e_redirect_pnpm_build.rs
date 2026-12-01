@@ -2230,7 +2230,9 @@ async fn routed_package_keeps_its_approved_install_script(
     let workspace = read(&ws_path);
     let want = if routed {
         let approval = if keyed {
-            format!("  '{key}': true\n")
+            format!(
+                "  '{key}': true # socket-patch: the approval of {BUILT}, as pnpm 12 reads it\n"
+            )
         } else {
             String::new()
         };

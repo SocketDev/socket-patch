@@ -259,7 +259,11 @@ pub enum RoutedBuildKeys {
 /// given the id's key only on proof of pnpm 12, and proof is what every
 /// checkout shares: the installed `node_modules/.modules.yaml` says which
 /// pnpm one machine last ran, not which one installs the project
-/// elsewhere, and is not read here.
+/// elsewhere, and is not read here. Every pnpm 11 is taken to match the
+/// name, as the first and the last release of the route's range do
+/// (11.20.0 and 11.29.0, the newest when this was measured); a later 11.x
+/// that matched the id would need its own boundary here, as
+/// [`matches_file_ids`] has for `file:` ids.
 pub fn routed_build_keys(package_json: Option<&str>) -> RoutedBuildKeys {
     const FLOOR: MajorMinor = (12, 0);
     let pins = pnpm_pins(package_json, None);
@@ -277,19 +281,20 @@ pub fn routed_build_keys(package_json: Option<&str>) -> RoutedBuildKeys {
     }
 }
 
-/// Whether every version the range `spec` admits is below `limit`: each
+/// Whether every version the range `spec` admits is below `limit`.0: each
 /// `||` alternative holds a comparator that ends below it (a version, `^`,
 /// `~` or wildcard span, `<=V`, `<V`, or the high end of `A - B`). `false`
 /// for a range this reader cannot follow.
 fn stays_below(spec: &str, limit: MajorMinor) -> bool {
+    let limit: Release = (limit.0, limit.1, 0);
     spec.split("||").all(|alternative| {
         let Some(tokens) = comparators(alternative) else {
             return false;
         };
         if let [low, dash, high] = tokens.as_slice() {
             if dash == "-" {
-                return version_span(low).is_some()
-                    && version_span(high).is_some_and(|(_, top)| top < limit);
+                return version_bounds(low).is_some()
+                    && version_bounds(high).is_some_and(|(_, top)| top < limit);
             }
         }
         let mut below = false;
@@ -299,14 +304,14 @@ fn stays_below(spec: &str, limit: MajorMinor) -> bool {
             } else if let Some(rest) = token.strip_prefix('<') {
                 (rest, false)
             } else if let Some(rest) = token.strip_prefix(">=").or(token.strip_prefix('>')) {
-                if version_span(rest).is_none() {
+                if version_bounds(rest).is_none() {
                     return false;
                 }
                 continue;
             } else {
                 (token.as_str(), true)
             };
-            let Some((bottom, top)) = version_span(bound) else {
+            let Some((bottom, top)) = version_bounds(bound) else {
                 return false;
             };
             below |= if inclusive {
@@ -514,6 +519,7 @@ mod tests {
             engines("~11.28.0"),
             engines("11"),
             engines(">=11.20 <12"),
+            engines(">=11.20 <12.0.0"),
             engines(">=11.20 <=11.29"),
             engines("11.20.0 - 11.29.0"),
             engines("10 || 11"),
@@ -526,6 +532,10 @@ mod tests {
             engines(">=11"),
             engines("11 || 12"),
             engines(">=11.20 <12.5"),
+            // An upper bound inside 12.0 admits 12.0.0.
+            engines(">=11.20 <12.0.1"),
+            engines(">=11.20 <=12.0.0"),
+            engines("11.20.0 - 12.0.0"),
             engines("11.20.0 - 12.4.0"),
             engines("latest"),
             engines(""),
