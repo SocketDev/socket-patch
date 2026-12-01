@@ -2171,6 +2171,33 @@ async fn apply_package_patch_at(
     result
 }
 
+/// Whether `verified`, the verify result of a file of the gem record
+/// `key`, shows an earlier Socket patch on a copy of the record's own
+/// platform: the file matches neither hash of the record, its content is
+/// a blob Socket stored, and the gemspec of the copy at `pkg_path` names
+/// the platform the record was written for
+/// ([`copy_is_of_record_platform`](crate::patch::gem_ext::copy_is_of_record_platform)).
+///
+/// A release variant is matched to a copy by a file it replaces
+/// ([`select_installed_variants`]), which cannot match once an earlier
+/// patch for the same release rewrote that file. For such a copy `apply`
+/// asks this instead, and hands the record to [`apply_package_patch`],
+/// whose [`MismatchPolicy::SocketContent`] writes the newer patch over
+/// the earlier one. The stored blob alone never admits a record: it says
+/// who wrote the bytes, not which distribution the copy is.
+pub async fn gem_copy_holds_earlier_patch(
+    pkg_path: &Path,
+    key: &str,
+    verified: &VerifyResult,
+    sources: &PatchSources<'_>,
+) -> bool {
+    use crate::crawlers::types::Ecosystem;
+    verified.status == VerifyStatus::HashMismatch
+        && Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
+        && is_socket_content(sources, verified.current_hash.as_deref()).await
+        && crate::patch::gem_ext::copy_is_of_record_platform(pkg_path, key).await
+}
+
 /// Whether `hash` (a file's current content hash) names a blob Socket
 /// stored: content some Socket patch wrote, not a local edit.
 async fn is_socket_content(sources: &PatchSources<'_>, hash: Option<&str>) -> bool {
