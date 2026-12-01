@@ -1177,8 +1177,9 @@ pub(crate) fn variant_matches_installed(first_file_status: Option<&VerifyStatus>
 /// Of the manifest's records for one gem version (`variants`), the one
 /// written for the copy at `pkg_path` itself: the record whose `platform`
 /// qualifier names the platform of that (platform gem) copy, when it
-/// matches what is installed there (or under `--force`, which asks no
-/// file). That record alone is then applied to the copy. `None`: the copy
+/// matches what is installed there or the copy holds an earlier patch of
+/// its platform's record ([`variant_is_installed`]), or under `--force`,
+/// which asks no file. That record alone is then applied to the copy. `None`: the copy
 /// is the `ruby` platform's, no record names its platform, or the one that
 /// does is for other bytes; every matching record is applied, as for any
 /// other package.
@@ -1205,25 +1206,32 @@ async fn own_platform_variant<'v>(
 
 /// What decides whether a copy that matches neither hash of a record may
 /// still be the record's, holding an earlier Socket patch: the stored
-/// blobs and the run's mismatch policy.
+/// blobs, the manifest's other records and the run's mismatch policy.
 struct EarlierPatch<'a> {
     sources: &'a PatchSources<'a>,
+    manifest: &'a PatchManifest,
     policy: MismatchPolicy,
 }
 
 /// Whether the copy at `pkg_path` is the distribution of the record
 /// `variant` (one of the base's `variants`), by `telling`, the record's
-/// files that can tell distributions apart: its representative file
-/// holds the record's original or patched content
-/// ([`variant_matches_installed`]), or the copy is a gem's that its
-/// gemspec gives to the record and the file holds an earlier Socket
-/// patch ([`gem_copy_holds_earlier_patch`]).
+/// files that can tell distributions apart. Either its representative
+/// file holds the record's original or patched content
+/// ([`variant_matches_installed`]), or all of this holds:
+///
+/// * the copy is a gem's and its gemspec names the platform the record
+///   was written for, and the file holds a stored Socket blob
+///   ([`gem_copy_holds_earlier_patch`]);
+/// * that blob is not one side of another record of `variants` for the
+///   same file: such a copy is in a state that record describes (the
+///   ruby-platform record's patch on a platform gem's copy, say), not one
+///   an earlier patch left;
+/// * the mismatch policy overwrites Socket content (not `--strict`),
+///   since the engine is then handed the record and writes it over the
+///   earlier patch.
 ///
 /// The second way is what lets a newer patch replace an earlier one for
-/// the same release under a qualified record (#2376). The engine then
-/// overwrites the earlier patch's files under the mismatch policy, so it
-/// is open only where the policy overwrites Socket content: not under
-/// `--strict`.
+/// the same release under a record that names its platform (#2376).
 async fn variant_is_installed(
     pkg_path: &Path,
     variant: &str,
@@ -1238,17 +1246,23 @@ async fn variant_is_installed(
     if variant_matches_installed(Some(&verified.status)) {
         return true;
     }
-    matches!(
+    if !matches!(
         earlier.policy,
         MismatchPolicy::SocketContent | MismatchPolicy::Warn
-    ) && gem_copy_holds_earlier_patch(
-        pkg_path,
-        variant,
-        variants.iter().map(String::as_str),
-        &verified,
-        earlier.sources,
-    )
-    .await
+    ) {
+        return false;
+    }
+    let of_another_record = variants
+        .iter()
+        .filter(|other| other.as_str() != variant)
+        .filter_map(|other| earlier.manifest.patches.get(other)?.files.get(name))
+        .any(|other| {
+            let current = verified.current_hash.as_deref();
+            current == Some(other.before_hash.as_str())
+                || current == Some(other.after_hash.as_str())
+        });
+    !of_another_record
+        && gem_copy_holds_earlier_patch(pkg_path, variant, &verified, earlier.sources).await
 }
 
 /// The file whose verify status decides whether a release variant
@@ -3571,6 +3585,7 @@ async fn apply_patches_inner(
     );
     let earlier_patch = EarlierPatch {
         sources: &sources,
+        manifest: &manifest,
         policy,
     };
     let mut has_errors = results.iter().any(|r| !r.success);
@@ -3805,7 +3820,9 @@ async fn apply_patches_inner(
                     // --force). A mismatch *or* a missing file means this
                     // variant's distribution isn't the one on disk, so skip it —
                     // attempting it would only produce a spurious failure.
-                    // Mirrors `select_installed_variants`, used by rollback/get.
+                    // Mirrors `select_installed_variants`, used by rollback/get,
+                    // but for the earlier-patch case below, which only
+                    // `apply` admits.
                     //
                     // Exempt only an UNQUALIFIED singleton (the common bare
                     // `pkg:gem/name@ver` manifest key): it names no
@@ -3833,11 +3850,12 @@ async fn apply_patches_inner(
                     // copy stays gated rather than overwritten.
                     //
                     // One mismatch passes the gate: an earlier Socket
-                    // patch on a gem copy whose GEMSPEC gives it to the
-                    // record (`variant_is_installed`). The gemspec names
-                    // the copy's platform whatever its files hold, so a
-                    // record is still never written over a copy of
-                    // another platform, or one with no gemspec to say.
+                    // patch on a gem copy whose GEMSPEC names the
+                    // record's platform (`variant_is_installed`). The
+                    // gemspec names the copy's platform whatever its
+                    // files hold, so a record is still never written
+                    // over a copy of another platform, or one with no
+                    // gemspec to say.
                     if !args.force
                         && (variants.len() > 1
                             || variants[0] != base_purl
