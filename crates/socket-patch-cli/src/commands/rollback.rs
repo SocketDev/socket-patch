@@ -167,12 +167,34 @@ fn sidecar_warnings(
 /// `Warning: ` label: one for each thing said, naming the packages it is
 /// said of, as `apply` words them ([`crate::ui::sidecar_advisory_lines`]).
 /// `rollback` and `remove` print these; under `--json` they are rollback's
-/// `sidecars[]`.
+/// `sidecars[]` and remove's `warnings[]` ([`sidecar_run_warnings`]).
 pub(crate) fn sidecar_warning_lines(results: &[RollbackResult]) -> Vec<String> {
     crate::ui::sidecar_advisory_lines(sidecar_warnings(results))
         .into_iter()
         .map(|(_, line)| line)
         .collect()
+}
+
+/// The [`sidecar_warnings`] of `results` as run warnings, for an envelope
+/// that has no `sidecars[]` (`remove`'s): one for each package, under the
+/// advisory's own code (`pypi_record_stale`) and with the package named
+/// in the detail as rollback's other per-package warnings name it
+/// (`<purl>: <message>`). Two copies of a package that say the same are
+/// one warning.
+pub(crate) fn sidecar_run_warnings(results: &[RollbackResult]) -> Vec<(String, String)> {
+    let mut warnings: Vec<(String, String)> = Vec::new();
+    for (package_key, advisory) in sidecar_warnings(results) {
+        // The code as `sidecars[]` spells it.
+        let code = serde_json::to_value(advisory.code)
+            .ok()
+            .and_then(|code| code.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let warning = (code, format!("{package_key}: {}", advisory.message));
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    warnings
 }
 
 /// `Error: Failed to roll back <purl>: <why>` — the per-package failure
@@ -7250,6 +7272,18 @@ mod tests {
         assert_eq!(
             sidecar_warning_lines(&results[..2]),
             ["pkg:pypi/foo@1.0+cpu: PyPI: .dist-info/RECORD could not be put back."]
+        );
+        // For an envelope without `sidecars[]`: one warning per package,
+        // under the advisory's code, the package by its manifest key.
+        let coded = |purl: &str| {
+            (
+                "pypi_record_stale".to_string(),
+                format!("{purl}: PyPI: .dist-info/RECORD could not be put back."),
+            )
+        };
+        assert_eq!(
+            sidecar_run_warnings(&results),
+            [coded("pkg:pypi/foo@1.0%2Bcpu"), coded("pkg:pypi/bar@2.0")]
         );
     }
 

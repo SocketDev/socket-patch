@@ -907,8 +907,9 @@ fn pypi_patch_that_lists_record_itself_applies_and_rolls_back() {
 }
 
 /// `remove` rolls back through the same engine, and says the same on
-/// stderr when `RECORD` could not be put back; its JSON envelope carries
-/// no `sidecars[]`, as before.
+/// stderr when `RECORD` could not be put back. Its JSON envelope carries
+/// no `sidecars[]`, so there the advisory is a warning of the run, under
+/// the advisory's code and naming the package.
 #[test]
 fn pypi_remove_says_when_record_could_not_be_put_back() {
     let fail_record_write = [("SOCKET_PATCH_FAILPOINT", "patch_file_commit@2~fail")];
@@ -964,6 +965,24 @@ fn pypi_remove_says_when_record_could_not_be_put_back() {
             let env = parse_json_envelope(&stdout);
             assert!(env.get("sidecars").is_none(), "{env}");
             assert!(!stderr.contains(warning), "stderr:\n{stderr}");
+            let stale: Vec<&serde_json::Value> = env["warnings"]
+                .as_array()
+                .map(|warnings| {
+                    warnings
+                        .iter()
+                        .filter(|w| w["code"] == "pypi_record_stale")
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(stale.len(), 1, "{env}");
+            let detail = stale[0]["detail"].as_str().unwrap_or_default();
+            assert!(
+                detail.starts_with(
+                    "pkg:pypi/requests@2.28.0: PyPI: .dist-info/RECORD could not be put back ("
+                ),
+                "{env}"
+            );
+            assert_eq!(env["status"], "success", "{env}");
         } else {
             assert_eq!(stderr.matches(warning).count(), 1, "stderr:\n{stderr}");
         }
