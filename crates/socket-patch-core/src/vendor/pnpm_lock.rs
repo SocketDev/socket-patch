@@ -2409,12 +2409,21 @@ fn has_inline_overrides(lines: &[String]) -> bool {
 /// Whether a pnpm-workspace.yaml may declare overrides that
 /// [`override_section_entries`] cannot read: the shapes
 /// [`check_workspace_override`] refuses to edit (a document that is not a
-/// single block mapping, an inline `overrides:` value). pnpm reads them
-/// all the same, so a reader that finds no entry there cannot say the file
-/// declares none.
+/// single block mapping, an inline `overrides:` value that holds
+/// entries). pnpm reads them all the same, so a reader that finds no entry
+/// there cannot say the file declares none.
 pub(crate) fn override_section_unreadable(text: &str) -> bool {
     let lines = split_lines(text);
-    workspace::block_insert_point(&lines).is_err() || has_inline_overrides(&lines)
+    // An empty mapping or a null declares nothing, inline or not.
+    let holds_entries = |value: &str| {
+        let value: String = value.split_whitespace().collect();
+        !matches!(value.as_str(), "" | "{}" | "~" | "null")
+    };
+    workspace::block_insert_point(&lines).is_err()
+        || lines.iter().any(|l| {
+            workspace::top_level_key(l)
+                .is_some_and(|(key, value)| key == "overrides" && holds_entries(value))
+        })
 }
 
 /// Pre-flight mirror check for pnpm-workspace.yaml (analogous to

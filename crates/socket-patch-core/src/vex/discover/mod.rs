@@ -2442,6 +2442,21 @@ impl<'a> DiscoverCtx<'a> {
         self.view.read_text(rel).await.ok()
     }
 
+    /// [`DiscoverCtx::read_advisory_text`] that tells a file that is not
+    /// there (`Ok(None)`) from one that is there and cannot be read
+    /// (`Err`), for a reader that must not take the second for "declares
+    /// nothing".
+    pub(crate) async fn read_advisory_text_if_present(
+        &self,
+        rel: &str,
+    ) -> Result<Option<String>, ()> {
+        match self.view.read_text(rel).await {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
     /// Bytes twin of [`DiscoverCtx::read_advisory_text`] (a user's `file:`
     /// tarball, read only to name the package it holds).
     pub(crate) async fn read_advisory_bytes(&self, rel: &str) -> Option<Vec<u8>> {

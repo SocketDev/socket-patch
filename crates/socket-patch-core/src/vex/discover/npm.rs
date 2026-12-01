@@ -1074,10 +1074,10 @@ async fn extract_pnpm_lock(
 ///
 /// Only an override the lock itself records is asked for: an entry wired
 /// with none (a `file:` dependency of the project's own, a hand-pointed
-/// tarball) has nothing for pnpm to compare. A declaration in a shape the
-/// reader cannot follow (an inline `overrides:` mapping, a package.json
-/// that does not parse) may hold the override, so the ref then stands, as
-/// it did before this check. A Rush lock is installed with Rush's own
+/// tarball) has nothing for pnpm to compare. A declaration the reader
+/// cannot follow (an inline `overrides:` mapping that holds entries, a
+/// package.json that does not parse, a file that cannot be read) may hold
+/// the override, so the ref then stands, as it did before this check. A Rush lock is installed with Rush's own
 /// settings, and a member's lock holds no vendored ref.
 async fn confirm_pnpm_overrides(
     ctx: &DiscoverCtx<'_>,
@@ -1157,7 +1157,14 @@ async fn confirm_pnpm_overrides(
             }
             _ => format!("it is not declared where any of {who} reads overrides from"),
         };
-        let by_hand = pnpm.sources == [OverrideSource::Manifest] && vendor_skips_manifest;
+        // A re-run that skips package.json declares the override in the
+        // workspace file alone: by hand, unless a pnpm the project names
+        // reads it there.
+        let by_hand = vendor_skips_manifest
+            && !pnpm
+                .sources
+                .iter()
+                .any(|source| source.reads(false, true, maps.manifest_table));
         let remedy = if by_hand {
             let entries: Vec<String> = missing
                 .iter()
@@ -1307,7 +1314,10 @@ impl PnpmOverrideMaps {
                 .filter_map(|(key, value)| Some((key, vendor_ref(&value)?)))
                 .collect()
         };
-        let manifest_text = ctx.read_advisory_text(PNPM_MANIFEST).await;
+        // A file that is there and cannot be read may declare anything.
+        let manifest_read = ctx.read_advisory_text_if_present(PNPM_MANIFEST).await;
+        let workspace_read = ctx.read_advisory_text_if_present(PNPM_WORKSPACE).await;
+        let manifest_text = manifest_read.clone().ok().flatten();
         let doc = manifest_text
             .as_deref()
             .map(|text| serde_json::from_str::<Value>(strip_bom(text)));
@@ -1326,7 +1336,7 @@ impl PnpmOverrideMaps {
             // still makes the table one that declares something.
             merged.insert(key.clone(), value.as_str().unwrap_or_default().to_string());
         }
-        let workspace_text = ctx.read_advisory_text(PNPM_WORKSPACE).await;
+        let workspace_text = workspace_read.clone().ok().flatten();
         let workspace = workspace_text
             .as_deref()
             .map(crate::vendor::pnpm_lock::override_section_entries)
@@ -1334,12 +1344,14 @@ impl PnpmOverrideMaps {
         PnpmOverrideMaps {
             manifest_table: !merged.is_empty(),
             manifest: vendored(merged.into_iter().collect()),
-            manifest_unreadable: matches!(doc, Some(Err(_)))
+            manifest_unreadable: manifest_read.is_err()
+                || matches!(doc, Some(Err(_)))
                 || tables.iter().any(|table| !table.is_object()),
             workspace: vendored(workspace),
-            workspace_unreadable: workspace_text
-                .as_deref()
-                .is_some_and(crate::vendor::pnpm_lock::override_section_unreadable),
+            workspace_unreadable: workspace_read.is_err()
+                || workspace_text
+                    .as_deref()
+                    .is_some_and(crate::vendor::pnpm_lock::override_section_unreadable),
             manifest_text,
             manifest_doc,
             workspace_text,
@@ -5323,6 +5335,25 @@ mod tests {
             );
         }
 
+        // pnpm 10.28.0 beside a `resolutions` entry of the project's own:
+        // it reads package.json, where a re-run writes nothing (the
+        // backend looks for a `pnpm.overrides` table), so the entry is
+        // given there too.
+        p.write(
+            "package.json",
+            pinned("10.28.0", r#","resolutions":{"ms@2.0.0":"2.1.3"}"#),
+        );
+        let out = run(&p).await;
+        assert_refs(&out, &[]);
+        assert!(
+            out.diagnostics[0]
+                .detail
+                .contains("Add `\"left-pad@1.3.0\"")
+                && !out.diagnostics[0].detail.contains("Re-run"),
+            "{}",
+            out.diagnostics[0].detail
+        );
+
         // The same holds when the workspace file carries another override
         // the lock records and this one is in neither file: the re-run
         // would write the workspace entry alone.
@@ -5369,6 +5400,28 @@ mod tests {
             let out = run(&p).await;
             assert_refs(&out, &wired);
             assert!(out.diagnostics.is_empty(), "{file}: {:#?}", out.diagnostics);
+        }
+
+        // A file that is there and cannot be read may declare anything.
+        let q = Project::new();
+        q.write("pnpm-lock.yaml", pnpm_vendored_lock(""));
+        q.write("package.json/not-a-file", "");
+        assert_refs(&run(&q).await, &wired);
+        // An empty inline mapping or a null declares nothing, though.
+        for empty in [
+            "overrides: {}",
+            "overrides: { }  # none",
+            "overrides: ~",
+            "overrides: null",
+        ] {
+            let q = Project::new();
+            q.write("pnpm-lock.yaml", pnpm_vendored_lock(""));
+            q.write("package.json", pinned("11.29.0", ""));
+            q.write(
+                "pnpm-workspace.yaml",
+                format!("packages:\n  - '.'\n{empty}\n"),
+            );
+            assert_refs(&run(&q).await, &[]);
         }
 
         // A CRLF checkout and a BOM read like their plain twins: the
