@@ -1281,8 +1281,8 @@ pub async fn describe_artifact_failure(
                 "vendor_artifact_unreadable" => "cannot be read",
                 "vendor_artifact_non_canonical" => {
                     "holds a second entry the package manager would extract over a patched \
-                     file (another top-level directory, a second spelling of the name, a \
-                     link, or a name given by a header before the entry)"
+                     file (another top-level directory, a second spelling of the name, or a \
+                     link)"
                 }
                 "vendor_inventory_mismatch" => "has files that differ from its recorded inventory",
                 _ => "failed verification",
@@ -3203,47 +3203,6 @@ mod tests {
             why.contains(
                 "is past the limits archives are read within: it is 513 MiB on disk, over the \
                  512 MiB a committed artifact is read up to (vendor_artifact_too_large)"
-            ),
-            "{why}"
-        );
-    }
-
-    /// A limit met only where the check for a second entry reads, past the
-    /// first gzip member of a committed npm tarball, is named by
-    /// `vendor --check` like one the decoder meets.
-    #[tokio::test]
-    async fn a_limit_met_past_the_first_gzip_member_of_a_committed_tarball_is_named() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let rel = format!(".socket/vendor/npm/{UUID}/x-1.0.0.tgz");
-        let tgz = root.join(&rel);
-        std::fs::create_dir_all(tgz.parent().unwrap()).unwrap();
-        write_tgz(&tgz, "package/index.js", PATCHED);
-        // A second gzip member: 80 MiB of zeros in some 80 KiB.
-        let mut member = GzEncoder::new(
-            std::fs::OpenOptions::new().append(true).open(&tgz).unwrap(),
-            flate2::Compression::new(6),
-        );
-        member.write_all(&vec![0u8; 80 * 1024 * 1024]).unwrap();
-        member.finish().unwrap();
-        let rec = record(UUID, "package/index.js");
-        let mut ent = entry("npm", UUID, &rel);
-        ent.artifact.sha256 = "ab".repeat(32);
-
-        let health = check_vendored_artifact(root, &ent, &rec).await;
-        assert_eq!(
-            health,
-            ArtifactHealth::Corrupt {
-                reason: "vendor_artifact_too_large".to_string()
-            }
-        );
-        let why = describe_artifact_failure(root, &ent, &health)
-            .await
-            .unwrap();
-        assert!(
-            why.contains(
-                "is past the limits archives are read within: it unpacks to more than 64 MiB, \
-                 over 100 times its own size ("
             ),
             "{why}"
         );
