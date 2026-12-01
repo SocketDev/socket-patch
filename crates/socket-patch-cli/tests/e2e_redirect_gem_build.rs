@@ -2038,8 +2038,8 @@ async fn request_count(fx: &RedirectFixture) -> usize {
         .unwrap_or(0)
 }
 
-async fn view_requests(fx: &RedirectFixture) -> usize {
-    let want = format!("/v0/orgs/{ORG}/patches/view/{UUID}");
+async fn view_requests(fx: &RedirectFixture, uuid: &str) -> usize {
+    let want = format!("/v0/orgs/{ORG}/patches/view/{uuid}");
     fx._server
         .received_requests()
         .await
@@ -2063,6 +2063,14 @@ async fn view_requests(fx: &RedirectFixture) -> usize {
 ///      (`manifest_not_found`), with and without `--no-verify`, online and
 ///      offline.
 async fn manifestless_vex_matrix(fx: &RedirectFixture, fresh: &Path) {
+    manifestless_vex_matrix_for(fx, fresh, &[(PURL.to_owned(), UUID.to_owned())]).await;
+}
+
+async fn manifestless_vex_matrix_for(
+    fx: &RedirectFixture,
+    fresh: &Path,
+    expected: &[(String, String)],
+) {
     use vex_e2e_common::{
         assert_absent, assert_attested, assert_not_attested, run_vex, strip_manifest, Marker,
         VexVia,
@@ -2079,7 +2087,21 @@ async fn manifestless_vex_matrix(fx: &RedirectFixture, fresh: &Path) {
 
     // 1. manifest-less, ledger-less: lockfile discovery + the patch API.
     strip_manifest(fresh);
-    let views = view_requests(fx).await;
+    let mut views = Vec::new();
+    for (_, uuid) in expected {
+        views.push(view_requests(fx, uuid).await);
+    }
+    let check_builds = |doc: &serde_json::Value| {
+        for (purl, uuid) in expected {
+            assert_attested(doc, purl, uuid, Marker::Redirected, VULNS);
+        }
+        if !expected.iter().any(|(_, uuid)| uuid == UUID) {
+            assert!(
+                !doc.to_string().contains(UUID),
+                "unlocked Ruby source attested: {doc}"
+            );
+        }
+    };
     let out = run_vex(&bin, fresh, &vex_run(fx));
     assert_eq!(
         out.code,
@@ -2087,17 +2109,19 @@ async fn manifestless_vex_matrix(fx: &RedirectFixture, fresh: &Path) {
         "manifest-less vex: {out}\n--- {}\n{lock}",
         fx.lock_name
     );
-    assert_attested(out.doc(), PURL, UUID, Marker::Redirected, VULNS);
-    assert_eq!(out.envelope["summary"]["verified"], 1, "{out}");
-    assert!(
-        view_requests(fx).await > views,
-        "the record must come from the patch API"
-    );
+    check_builds(out.doc());
+    assert_eq!(out.envelope["summary"]["verified"], expected.len(), "{out}");
+    for ((_, uuid), before) in expected.iter().zip(views) {
+        assert!(
+            view_requests(fx, uuid).await > before,
+            "{uuid} must come from the patch API"
+        );
+    }
     let out = run_vex(&bin, fresh, &vex_run(fx).via(VexVia::Apply));
     assert_eq!(out.code, Some(0), "manifest-less apply --vex: {out}");
     assert_eq!(out.envelope["status"], "noManifest", "{out}");
     assert_eq!(out.envelope["vex"]["statements"], 1, "{out}");
-    assert_attested(out.doc(), PURL, UUID, Marker::Redirected, VULNS);
+    check_builds(out.doc());
     assert!(
         !fresh.join(".socket/manifest.json").exists(),
         "vex / apply --vex must never write the manifest"
@@ -2111,6 +2135,26 @@ async fn manifestless_vex_matrix(fx: &RedirectFixture, fresh: &Path) {
     assert_eq!(out.code, Some(1), "offline vex: {out}");
     assert_not_attested(&out.envelope, PURL, "record_unavailable");
     assert_eq!(request_count(fx).await, before, "--offline made requests");
+
+    // One mismatched platform checksum invalidates attestation for the gem,
+    // including when installed-file verification is disabled.
+    if expected.len() > 1 {
+        if let Some(line) = lock.lines().find(|line| {
+            line.trim_start().starts_with("vuln-gem (1.0.0-") && line.contains(" sha256=")
+        }) {
+            let (build, _) = line.split_once(" sha256=").unwrap();
+            let damaged = lock.replacen(line, &format!("{build} sha256={}", "0".repeat(64)), 1);
+            std::fs::write(fresh.join(fx.lock_name), damaged).unwrap();
+            let mut run = vex_run(fx);
+            run.no_verify = true;
+            let out = run_vex(&bin, fresh, &run);
+            assert_eq!(out.code, Some(1), "mismatched platform checksum: {out}");
+            assert_not_attested(&out.envelope, PURL, "record_unavailable");
+            for (purl, _) in expected {
+                assert_absent(out.doc.as_ref(), purl);
+            }
+        }
+    }
 
     // 3. reverted to the registry pair (the patched install kept): no lock
     //    names the patch, and hosted mode keeps no ledger to remember it.
@@ -3515,13 +3559,13 @@ async fn gem_hosted_group_block_pin_survives_a_refused_vendored_takeover() {
     }
     for (command, selector) in [("get", Some(UUID)), ("scan", None)] {
         for dry_run in [true, false] {
-            let views = view_requests(&fx).await;
+            let views = view_requests(&fx, UUID).await;
             vendor_takeover_keeps_the_hosted_group_pin(&fx, command, selector, dry_run);
             // The refusal is known before the download phase: a wet scan
             // never fetches the patch view (nor its files) of a gem it
             // cannot vendor. `get <uuid>` fetches the view once to resolve
             // its identifier, and that is all it fetches.
-            let fetched = view_requests(&fx).await - views;
+            let fetched = view_requests(&fx, UUID).await - views;
             let allowed = usize::from(command == "get");
             assert!(
                 fetched <= allowed,
@@ -7571,7 +7615,7 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
     }
 
     // 6. Standalone VEX over the fresh checkout bundler installed.
-    manifestless_vex_matrix(&fx, &fresh).await;
+    manifestless_vex_matrix_for(&fx, &fresh, &expected).await;
 }
 
 /// A lock that gains a platform after the gem moved to its patch registry,
