@@ -439,11 +439,23 @@ pub async fn harvest_artifact_blobs(
     harvest_artifact_blobs_from(project_root, &state.entries, manifest_patches).await
 }
 
-/// Hard cap on a committed artifact's own bytes, and on any one member
-/// harvested out of it. Shared by [`harvest_artifact_blobs_from`] and the
-/// zip reader it hands the work to.
-const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard cap on a committed artifact's own bytes, and on one file of a
+/// committed directory: what any committed file is read up to.
+const MAX_ARTIFACT_BYTES: u64 = crate::patch::archive_limits::MAX_ON_DISK_BYTES;
+
+/// What one member harvested out of a zip of `archive_len` bytes may
+/// inflate to: what the readers let that whole archive inflate to, so 64
+/// MiB for a small one, a hundred times its own size past that, and no
+/// more than a package may unpack to. One member is held at a time.
+fn member_cap(archive_len: u64) -> u64 {
+    crate::patch::archive_limits::ArchiveLimits::IN_MEMORY
+        .budget(archive_len)
+        .bytes()
+}
+
+/// [`member_cap`] of a small archive, for the tests' own scan.
+#[cfg(test)]
+const MAX_FILE_BYTES: u64 = crate::patch::archive_limits::RATIO_FLOOR_BYTES;
 
 /// [`harvest_artifact_blobs`] over an already-loaded ledger (`entries`),
 /// for callers that hold the run's single `load_state` result.
@@ -571,7 +583,7 @@ pub async fn harvest_artifact_blobs_from(
                 // non-regular file (FIFO wedge), bound the read up front.
                 if !tokio::fs::metadata(&path)
                     .await
-                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)
+                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_ARTIFACT_BYTES)
                 {
                     continue;
                 }
@@ -627,19 +639,19 @@ fn harvest_zip_blobs(path: &Path, wanted: &[(String, String)]) -> HashMap<String
     /// can declare a tiny size (past the gate) yet decompress far beyond the
     /// cap. Bound the decompressed read itself and drop any entry that
     /// overflows, before its bytes are all in memory.
-    fn capped(size: u64, entry: &mut impl std::io::Read) -> Option<Vec<u8>> {
+    fn capped(size: u64, entry: &mut impl std::io::Read, most: u64) -> Option<Vec<u8>> {
         use std::io::Read as _;
 
-        if size > MAX_FILE_BYTES {
+        if size > most {
             return None;
         }
         let mut content = Vec::with_capacity(size as usize);
         entry
             .by_ref()
-            .take(MAX_FILE_BYTES + 1)
+            .take(most + 1)
             .read_to_end(&mut content)
             .ok()?;
-        (content.len() as u64 <= MAX_FILE_BYTES).then_some(content)
+        (content.len() as u64 <= most).then_some(content)
     }
 
     let mut out: HashMap<String, Vec<u8>> = HashMap::new();
@@ -649,6 +661,7 @@ fn harvest_zip_blobs(path: &Path, wanted: &[(String, String)]) -> HashMap<String
     let Ok(bytes) = crate::utils::fs::read_regular_to_bytes_sync(path) else {
         return out;
     };
+    let most = member_cap(bytes.len() as u64);
     let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
         return out;
     };
@@ -673,7 +686,7 @@ fn harvest_zip_blobs(path: &Path, wanted: &[(String, String)]) -> HashMap<String
                 continue;
             }
             let size = entry.size();
-            let Some(content) = capped(size, &mut entry) else {
+            let Some(content) = capped(size, &mut entry, most) else {
                 continue;
             };
             let h = compute_git_sha256_from_bytes(&content);
@@ -700,7 +713,7 @@ fn harvest_zip_blobs(path: &Path, wanted: &[(String, String)]) -> HashMap<String
             continue;
         }
         let size = entry.size();
-        let Some(content) = capped(size, &mut entry) else {
+        let Some(content) = capped(size, &mut entry, most) else {
             continue;
         };
         let h = compute_git_sha256_from_bytes(&content);
@@ -1380,6 +1393,31 @@ mod harvest_tests {
             .expect("central directory header");
         bytes[cd + 24..cd + 28].copy_from_slice(&forged.to_le_bytes());
         std::fs::write(path, &bytes).unwrap();
+    }
+
+    /// A patched member of more than the 64 MiB one member could be is
+    /// harvested: a member may be as large as its archive may inflate to,
+    /// which is a hundred times the archive's own size past 64 MiB. (A
+    /// rebuilt native binary is a patched file of that size.)
+    #[tokio::test]
+    async fn a_member_past_the_old_64_mib_cap_yields_its_after_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let purl = "pkg:pypi/lib@1.0.0";
+        let rel = format!(".socket/vendor/pypi/{UUID}/lib-1.0.0-py3-none-any.whl");
+        // What makes the wheel a megabyte on disk, and 65 MiB of one byte.
+        let mut content = crate::patch::archive_limits::noise(1024 * 1024);
+        content.resize(65 * 1024 * 1024, 0x41);
+        write_zip(&tmp.path().join(&rel), "lib/native.so", &content);
+        write_ledger(tmp.path(), purl, UUID, &rel);
+
+        let (k, r) = record(purl, UUID, "lib/native.so", &content);
+        let patches = HashMap::from([(k, r)]);
+        let mem = harvest_artifact_blobs(tmp.path(), &patches).await;
+        let hash = compute_git_sha256_from_bytes(&content);
+        assert_eq!(mem.get(&hash).map(Vec::len), Some(content.len()));
+        assert_eq!(member_cap(1024 * 1024), 100 * 1024 * 1024);
+        assert_eq!(member_cap(0), MAX_FILE_BYTES);
+        assert_eq!(member_cap(u64::MAX), 1024 * 1024 * 1024);
     }
 
     #[tokio::test]

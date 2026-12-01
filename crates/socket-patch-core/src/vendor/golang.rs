@@ -1054,11 +1054,11 @@ mod tests {
         );
     }
 
-    /// A module past the inventory's 10,000-file cap (well within the
-    /// extractor's entry cap) still vendors and is wired: the entry records
-    /// no inventory and says so.
+    /// A module of more than 10,000 files, where the inventory stopped and
+    /// the entry recorded none, vendors with its inventory: the cap is the
+    /// 200,000 entries one package may hold.
     #[tokio::test]
-    async fn fresh_vendor_past_the_inventory_cap_records_no_inventory() {
+    async fn fresh_vendor_past_the_old_inventory_cap_records_its_inventory() {
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
         std::fs::create_dir_all(pristine.join("filler")).unwrap();
@@ -1069,12 +1069,15 @@ mod tests {
             expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
         assert!(result.success, "{:?}", result.error);
         let entry = entry.expect("the module is vendored");
-        assert!(entry.artifact.file_inventory.is_none());
+        let inventory = entry.artifact.file_inventory.as_ref();
+        assert!(
+            inventory.is_some_and(|files| files.len() > 10_000),
+            "the inventory of more than 10,000 files is recorded"
+        );
         assert!(
             warnings
                 .iter()
-                .any(|w| w.code == "vendor_inventory_unrecorded"
-                    && w.detail.contains("exceeds 10000 files")),
+                .all(|w| w.code != "vendor_inventory_unrecorded"),
             "{warnings:?}"
         );
         assert!(root.join(copy_rel()).join("filler/f0").exists());

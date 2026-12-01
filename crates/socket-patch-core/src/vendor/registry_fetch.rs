@@ -20,15 +20,20 @@ pub const DEFAULT_NPM_REGISTRY: &str = "https://registry.npmjs.org";
 
 /// Whole-package caps for the fetches and the extractors here, which unpack
 /// to disk — bounded so a poisoned lockfile cannot turn the fetch into a
-/// disk/memory bomb. The readers that decode a package into memory have
-/// their own (`patch::archive_limits`).
-pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+/// disk/memory bomb. They are the one set every path that handles a package
+/// holds it to (`patch::archive_limits`): a download is held in memory, and
+/// an extractor holds one 64 KiB buffer beside it, so the unpacked bytes
+/// bound the disk an extraction may fill. There is no separate limit on one
+/// entry: `@next/swc-linux-x64-gnu` holds one of 135.7 MiB and
+/// `tensorflow_cpu` one of 603.3 MiB.
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = crate::patch::archive_limits::MAX_DOWNLOAD_BYTES;
 // `pub(crate)`: `common::read_zip_members` is the in-memory twin of
 // [`extract_zip`] and must refuse exactly the same archives, so it reads the
 // one set of caps rather than carrying a copy that can drift.
-pub(crate) const MAX_TOTAL_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
-pub(crate) const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
-pub(crate) const MAX_ENTRIES: usize = 60_000;
+pub(crate) const MAX_TOTAL_DECOMPRESSED_BYTES: u64 =
+    crate::patch::archive_limits::MAX_INFLATED_BYTES;
+pub(crate) const MAX_ENTRY_BYTES: u64 = MAX_TOTAL_DECOMPRESSED_BYTES;
+pub(crate) const MAX_ENTRIES: usize = crate::patch::archive_limits::MAX_ENTRIES;
 
 #[derive(Debug)]
 pub enum FetchError {
@@ -1761,6 +1766,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let err = extract_zip_with_prefix(&zip_bytes, tmp.path(), prefix).unwrap_err();
         assert!(err.contains("declares"), "{err}");
+    }
+
+    /// A module zip of more entries than the 60,000 the cap was, one of
+    /// them larger than the 128 MiB one entry could be, is hashed: the caps
+    /// are the 200,000 entries and the 1 GiB one package may hold, and an
+    /// entry may be as large as the package. (`@mui/icons-material` holds
+    /// 31,858 entries and `@next/swc-linux-x64-gnu` one of 135.7 MiB.)
+    #[test]
+    fn a_module_zip_past_the_old_caps_is_hashed() {
+        assert_eq!(MAX_ENTRIES, 200_000);
+        assert_eq!(MAX_ENTRY_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(MAX_TOTAL_DECOMPRESSED_BYTES, MAX_ENTRY_BYTES);
+        assert_eq!(MAX_DOWNLOAD_BYTES, 256 * 1024 * 1024);
+        let big = vec![0u8; 129 * 1024 * 1024];
+        let names: Vec<String> = (0..60_001).map(|i| format!("f{i}")).collect();
+        let mut files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        files.push(("big.bin", &big));
+        let zip_bytes = make_module_zip("m@v1/", &files);
+        let h1 = go_h1_of_zip(&zip_bytes).unwrap();
+        assert!(h1.starts_with("h1:"), "{h1}");
     }
 
     #[test]

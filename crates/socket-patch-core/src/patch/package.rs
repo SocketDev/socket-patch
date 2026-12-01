@@ -514,8 +514,8 @@ const MEMBER_FIRST_RESERVE: usize = 128 * 1024;
 /// first, which the walk then finds at the next header.
 ///
 /// The size comes from the member's header, its author's claim, and is
-/// within what is left of the archive's budget: up to 512 MiB, for an
-/// archive of five megabytes. So the buffer is not reserved in one piece on
+/// within what is left of the archive's budget: up to 1 GiB, for an
+/// archive of ten megabytes. So the buffer is not reserved in one piece on
 /// that claim. It starts at [`MEMBER_FIRST_RESERVE`] and doubles as the
 /// content arrives, up to `size` and never past it, and a reservation the
 /// machine cannot make is [`ArchiveError::TooLarge`], where
@@ -1341,5 +1341,55 @@ mod tests {
         // No more than the declared size is taken from a longer input.
         let bytes = read_member(&mut &content[..], 1000).unwrap();
         assert_eq!(bytes, content[..1000]);
+    }
+
+    /// A tarball that unpacks to more than the 512 MiB the limit was is
+    /// read, and checked for a second entry: `mkl` 2025.0.1 unpacks to 521
+    /// MiB. One that declares more than the 1 GiB the limit is fails by
+    /// that limit, before its content is read.
+    #[test]
+    fn a_tarball_past_the_old_512_mib_limit_is_read() {
+        let filler = crate::patch::archive_limits::noise(6 * MIB);
+        let big = 520 * MIB as u64;
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        for (name, size) in [
+            ("package/noise.bin", filler.len() as u64),
+            ("package/big.bin", big),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(name).unwrap();
+            header.set_size(size);
+            header.set_mode(0o644);
+            header.set_cksum();
+            if name.ends_with("noise.bin") {
+                builder.append(&header, &filler[..]).unwrap();
+            } else {
+                builder
+                    .append(&header, std::io::repeat(0x20).take(size))
+                    .unwrap();
+            }
+        }
+        let tgz = builder.into_inner().unwrap().finish().unwrap();
+        let files = vec!["package/big.bin".to_string()];
+        assert_eq!(shadowed_member(&tgz, &files).unwrap(), None);
+        let decoded = read_archive_bytes_to_map(&tgz).unwrap();
+        assert_eq!(decoded["big.bin"].len() as u64, big);
+        drop(decoded);
+
+        // 11 MiB of the tarball's own, so that it may unpack to the limit,
+        // and a header that declares one byte more than is left of it.
+        let mut over = raw_tar(&[
+            ("package/noise.bin", FILE, &filler[..]),
+            ("package/more.bin", FILE, &filler[..5 * MIB]),
+        ]);
+        over.extend_from_slice(&ustar_block(b"package/big.bin", FILE, 1024 * MIB as u64));
+        let error = read_archive_bytes_to_map(&gzip(&over)).unwrap_err();
+        assert!(error.is_too_large(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("over the limit of 1024 MiB for one archive"),
+            "{error}"
+        );
     }
 }

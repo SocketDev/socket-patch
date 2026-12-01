@@ -890,12 +890,13 @@ fn read_zip_within<R: Read + std::io::Seek>(
 /// Hard cap on whole-artifact bytes hashed by the health check — committed
 /// artifacts are small (a package tarball/wheel); a tampered multi-GiB file
 /// must not stall `repair`.
-pub(crate) const MAX_HEALTH_HASH_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_HEALTH_HASH_BYTES: u64 = crate::patch::archive_limits::MAX_ON_DISK_BYTES;
 
-/// Hard cap on inventoried files (what the zip reader's entry cap was when
-/// this one was written) — a committed artifact dir is one package; a
-/// tampered dir must not stall an audit with a million planted files.
-const MAX_INVENTORY_ENTRIES: usize = 10_000;
+/// Hard cap on inventoried files: the entries one package may hold, as an
+/// archive or unpacked (the wheel of `ansible` 11.1.0 holds 21,105) — a
+/// committed artifact dir is one package; a tampered dir must not stall an
+/// audit with a million planted files.
+const MAX_INVENTORY_ENTRIES: usize = crate::patch::archive_limits::MAX_ENTRIES;
 
 /// Is this artifact path a single committed FILE (tarball/wheel/nupkg/jar/gem)
 /// — whose whole-file drift check is the ledger `sha256` — as opposed to a
@@ -921,18 +922,19 @@ pub fn artifact_is_file_shaped(path: &str) -> bool {
 /// could escape the artifact dir or wedge the audit), a non-UTF-8 name, an
 /// unreadable file, or a tree past the entry cap.
 pub async fn compute_dir_inventory(dir: &Path) -> Result<BTreeMap<String, String>, String> {
-    inventory_walk(dir, false).await
+    inventory_walk(dir, false, MAX_INVENTORY_ENTRIES).await
 }
 
 /// [`compute_dir_inventory`] of a vlt package dir, leaving out its top-level
 /// `node_modules/` (vlt's links, never part of the artifact).
 pub async fn compute_package_dir_inventory(dir: &Path) -> Result<BTreeMap<String, String>, String> {
-    inventory_walk(dir, true).await
+    inventory_walk(dir, true, MAX_INVENTORY_ENTRIES).await
 }
 
 async fn inventory_walk(
     dir: &Path,
     skip_node_modules: bool,
+    max_entries: usize,
 ) -> Result<BTreeMap<String, String>, String> {
     let root = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -972,10 +974,8 @@ async fn inventory_walk(
                 if meta.len() > MAX_HEALTH_HASH_BYTES {
                     return Err(format!("`{child_rel}` exceeds the inventory size cap"));
                 }
-                if out.len() >= MAX_INVENTORY_ENTRIES {
-                    return Err(format!(
-                        "artifact dir exceeds {MAX_INVENTORY_ENTRIES} files"
-                    ));
+                if out.len() >= max_entries {
+                    return Err(format!("artifact dir exceeds {max_entries} files"));
                 }
                 let mut file = std::fs::File::open(entry.path())
                     .map_err(|e| format!("unreadable `{child_rel}`: {e}"))?;
@@ -3104,18 +3104,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("artifact");
         std::fs::create_dir_all(&dir).unwrap();
-        for i in 0..MAX_INVENTORY_ENTRIES {
+        // More files than the 10,000 the cap was: ansible's wheel unpacks
+        // to 21,105.
+        for i in 0..10_001 {
             std::fs::File::create(dir.join(format!("f{i}"))).unwrap();
         }
+        assert_eq!(compute_dir_inventory(&dir).await.unwrap().len(), 10_001);
+        // The cap is the entries one package may hold. Past it the walk
+        // fails, by the count it names: shown at a count of files a test
+        // can write.
+        assert_eq!(MAX_INVENTORY_ENTRIES, 200_000);
         assert_eq!(
-            compute_dir_inventory(&dir).await.unwrap().len(),
-            MAX_INVENTORY_ENTRIES,
+            inventory_walk(&dir, false, 10_001).await.unwrap().len(),
+            10_001,
             "a dir at exactly the entry cap still inventories"
         );
-
-        std::fs::File::create(dir.join("one-more")).unwrap();
-        let err = compute_dir_inventory(&dir).await.unwrap_err();
-        assert!(err.contains("exceeds 10000 files"), "got: {err}");
+        let err = inventory_walk(&dir, false, 10_000).await.unwrap_err();
+        assert_eq!(err, "artifact dir exceeds 10000 files");
     }
 
     /// A committed artifact grown past the 512 MiB an artifact is read up
