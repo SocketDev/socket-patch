@@ -143,7 +143,12 @@ async fn exact_purl_of_a_foreign_gem_is_recorded_and_its_copy_left_alone() {
     let env = parse_json_envelope(&stdout);
     assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
     assert!(
-        has_event(&env, "skipped", "gem_fallback_home_skipped", &RACK.record()),
+        has_event(
+            &env,
+            "skipped",
+            "gem_other_project_copy_skipped",
+            &RACK.record()
+        ),
         "envelope: {env}"
     );
     assert!(event_purls(&env, "applied").is_empty(), "envelope: {env}");

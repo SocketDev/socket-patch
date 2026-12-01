@@ -1415,6 +1415,7 @@ mod tests {
             Some("package_not_installed"),
             Some("vendored"),
             Some("gem_fallback_home_skipped"),
+            Some("gem_other_project_copy_skipped"),
             None,
         ] {
             assert!(!skip_leaves_patched(code), "{code:?}");

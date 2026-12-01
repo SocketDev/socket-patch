@@ -2521,7 +2521,8 @@ async fn scan_project(
     // `path`). A gem with no other copy is not installed for this project
     // (#2313): it leaves the crawl here, so one the lock lists is found
     // again below as lockfile-only, like a gem with no copy at all, and
-    // one the lock does not list is no candidate. The purls are kept for
+    // any other is no candidate, like a gem installed nowhere. Nothing
+    // here says whose the gem is, so no lock is needed. The purls are kept for
     // the prune universe: the copies are on disk, and a record an earlier
     // release wrote for one must stay until `rollback` restores it.
     let unloaded_gems = if apply {

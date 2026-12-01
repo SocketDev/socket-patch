@@ -2454,8 +2454,8 @@ pub(crate) async fn run_locked(
                             .with_reason(FALLBACK_HOME_SKIPPED, skip.detail()),
                     );
                 }
-                // Another project's gems: the same code, and never a
-                // failure either.
+                // Another project's gems: a code of their own, and never
+                // a failure either.
                 for copy in &caveats.other_project {
                     env.record(copy.event());
                 }
@@ -3389,8 +3389,8 @@ struct GemCaveats {
     /// (gem or PyPI). Each has a failed result, keyed by the base purl.
     no_variant: Vec<NoVariantCopy>,
     /// Gems installed only where Bundler does not load the project's gems
-    /// from, and in no lock of the project: skipped. They have no result
-    /// and do not fail the run.
+    /// from, and not in the Bundler lock the project has: skipped. They
+    /// have no result and do not fail the run.
     other_project: Vec<OtherProjectCopy>,
 }
 
@@ -3447,14 +3447,19 @@ fn format_patch_incomplete(purl: &str, what: &str) -> String {
     format!("Error: Patch of {purl} is incomplete: {what}")
 }
 
-/// `errorCode` of a gem copy in a `gem env` home that `apply` left
-/// unpatched without failing: a best-effort copy ([`FallbackHomeSkip`]), or
-/// another project's gem ([`OtherProjectCopy`]).
+/// `errorCode` of a best-effort gem copy in a `gem env` home that `apply`
+/// left unpatched ([`FallbackHomeSkip`]): the patch is in effect on the
+/// copy bundler loads. Keyed by the base purl.
 const FALLBACK_HOME_SKIPPED: &str = "gem_fallback_home_skipped";
 
+/// `errorCode` of a record for another project's gem
+/// ([`OtherProjectCopy`]): nothing was applied. Keyed by the manifest key.
+const OTHER_PROJECT_COPY_SKIPPED: &str = "gem_other_project_copy_skipped";
+
 /// One gem `apply` left as it was because its every copy sits in a
-/// `gem env` home Bundler does not load the project's gems from, and no
-/// lock of the project lists it: another project's gem (#2313). A record
+/// `gem env` home Bundler does not load the project's gems from, and the
+/// Bundler lock the project has does not list it: another project's gem
+/// (#2313). A record
 /// for it is one an earlier release wrote when it patched such a copy, or
 /// one a `get` of its purl wrote. It is a `Skipped` event of the patch,
 /// not an apply result, and never fails the run.
@@ -3469,13 +3474,14 @@ struct OtherProjectCopy {
 impl OtherProjectCopy {
     fn event(&self) -> PatchEvent {
         PatchEvent::new(PatchAction::Skipped, self.purl.clone())
-            .with_reason(FALLBACK_HOME_SKIPPED, self.detail.as_str())
+            .with_reason(OTHER_PROJECT_COPY_SKIPPED, self.detail.as_str())
     }
 }
 
 /// The gems of `unresolved` (the manifest keys with no copy to patch and
-/// none in the lock inventory) that are another project's: the lock does
-/// not name them as platform builds either, and `rollback`'s resolver finds
+/// none in the lock inventory) that are another project's: a Bundler lock
+/// was read, it does not name them as platform builds either, and
+/// `rollback`'s resolver finds
 /// a copy of them where this run's (`all_packages`, the copies `apply`
 /// writes) found none, so each sits in a `gem env` home Bundler does not
 /// load the project's gems from. The detail holds for a copy an earlier
@@ -3499,10 +3505,17 @@ async fn other_project_gem_copies(
     if candidates.is_empty() {
         return Vec::new();
     }
+    // Only a Bundler lock that was read can say the project does not use
+    // a gem. With none (a gem library that commits no lock, a layout whose
+    // lock is not read) the gem may be the project's own, not installed in
+    // its path yet: it stays not installed.
+    let ctx = crate::commands::context::ProjectContext::new(common);
+    if !ctx.gem_lock_read().await {
+        return Vec::new();
+    }
     // The lock names a gem it holds only as precompiled platform builds,
     // though the lock inventory behind `unresolved` leaves it out: that
     // gem is the project's, and stays not installed.
-    let ctx = crate::commands::context::ProjectContext::new(common);
     let platform_only: HashSet<PurlKey> = ctx
         .gem_platform_only_purls()
         .await
