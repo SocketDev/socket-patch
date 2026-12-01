@@ -796,49 +796,86 @@ hosted scan that routes the release through the registry of its patch
 (pnpm 11.20 and later), `<name>@file+…` after a vendored scan (`file+…`
 on pnpm 8 and earlier). The upstream `<name>@<version>` entry stays in the
 store with nothing linking to it. `vex` and `apply --check` judge the
-copies the install loads, so they skip a pnpm store entry that no link
-reaches, as they skip one in Bun's store, which Bun never prunes. A link
-reaches an entry from:
+copies the install loads, so they leave that entry out, as they leave out
+an unlinked entry of Bun's store, which Bun never prunes.
 
-- any `node_modules` the crawl searches (see the top of this section): the
-  project root's, each workspace member's, and the one a directory keeps
-  after it leaves the workspace, since node run from there still loads
-  what its links reach;
-- the `node_modules` of a workspace member named by the lockfile pnpm
-  writes in the store or by `pnpm-lock.yaml`, wherever it sits (a member
-  that is not on disk links nothing);
-- the store's hoist directory, `node_modules/.pnpm/node_modules`;
-- the `node_modules` of an entry that is itself reached (a transitive
-  dependency has no other link).
+For pnpm the rule is narrow:
 
-A copy in an entry that such a link reaches is always judged, whatever the
-entry is named: an unpatched one still omits the patch (`not_applied`) or
-warns (`vendored_tree_out_of_sync`). A link in a `node_modules` that the
-crawl does not search and no lockfile names (below `dist/` or a hidden
-directory, or outside the project) is not read, as a package installed
-there is not found.
+- It applies to a package version only when its copies sit in two or more
+  entries of one store, which is what such an install leaves. A version
+  that sits in one entry is judged as before, whether or not anything
+  links it (a removed package, an upgraded-away version), and the project
+  is not read for it.
+- For a version in two entries, every symbolic link below one directory
+  is read: the scanned directory, or the project that holds the store's
+  `node_modules` when the scan started inside it (a run from a workspace
+  member reads the whole project). No directory is skipped by name, so a
+  link in `vendor/`, `dist/`, a hidden directory, a package's own
+  `node_modules` or a directory that left the workspace counts. Node also
+  looks a package up in the `node_modules` of every directory above the
+  one it starts in, so each `node_modules` above that directory is read
+  the same way. A link is resolved, never followed.
+- An entry is judged when a link that sits outside the store's entries
+  resolves into it (into its package, a file of it, or the entry itself),
+  or when a link inside a judged entry does. The store's hoist directory,
+  `node_modules/.pnpm/node_modules`, is outside the entries. The entries
+  left out are those that only other left-out entries link.
 
-Where the links cannot all be read, every entry is judged, as before:
+The last case is real. When the patched package is a peer dependency of
+another package, a hosted scan gives the dependent a new entry as well
+(`<dependent>_<name>@socket-<id>+<version>`), and the dependent's old
+entry keeps its link to the old `<name>@<version>` entry (measured on pnpm
+11.29.0 and 12.25.1). Nothing outside the two links either, so both are
+left out. A vendored scan keeps the dependent's entry and points its link
+at the new one.
+
+A copy in a judged entry is always hashed, whatever the entry is named: an
+unpatched one still omits the patch (`not_applied`) or warns
+(`vendored_tree_out_of_sync`). So is a copy that sits in the store but in
+none of its entries (a package that is a real directory of the hoist
+directory). Only links are read: a script or a setting that spells out
+the path of a store entry is not.
+
+Wherever a link into an entry may have gone unread, every entry is
+judged, as before:
 
 - on Windows, where pnpm links directories with junctions;
-- when the crawl does not search the store's own `node_modules` as a real
-  directory of its project: a run from inside a workspace member, or a
-  `node_modules` that is a link to another checkout's (a git worktree
-  that shares an install), whose lockfiles describe that other project;
-- under `node-linker=hoisted` or `shamefully-hoist` (a `publicHoistPattern`
-  of `*`), or a store layout other than the one pnpm 6 to 12 write;
-- when `virtualStoreDir` moved the virtual store, or the install record
-  (`node_modules/.modules.yaml`) or the lockfile in the store is missing
-  or unreadable;
-- when the store, the type of one of its entries, a `node_modules`, a
-  `@scope` directory, a link or `pnpm-lock.yaml` cannot be read;
-- when one of the two lockfiles names a workspace member that is on disk
-  and is not a directory, or does not list its importers the way pnpm
-  writes them (a merge conflict left in the file, for one);
-- when the `node_modules` of the project or of a member that a lockfile
-  names, or the hoist directory, holds a package as a real directory,
-  which the isolated linker never writes;
-- when no link reaches the store at all.
+- when the scanned directory neither holds the store's project nor lies
+  inside it: a `--global` run, or a `node_modules` that is a link to
+  another checkout's (a git worktree that shares an install);
+- when the install record (`node_modules/.modules.yaml`) is missing or
+  unreadable, or records `node-linker=hoisted` or `pnp`, `shamefully-hoist`
+  (a `publicHoistPattern` of `*`), a store layout other than the one pnpm
+  6 to 12 write, or another virtual store (`virtualStoreDir`);
+- when the lockfile pnpm writes in the store
+  (`node_modules/.pnpm/lock.yaml`) is missing or unreadable,
+  `pnpm-lock.yaml` is unreadable, or either one does not list its
+  importers the way pnpm writes them (a merge conflict left in the file,
+  for one);
+- when an importer that either lockfile names is not a directory inside
+  the project that holds the store: one outside it (`../shared`, an
+  absolute path, a link that leads out), one that is not on disk (a
+  checkout of part of a workspace), or a file. pnpm links each importer's
+  dependencies below the importer, so such links would not be read. A
+  `modulesDir` of more than one level falls under this too: pnpm 10.12
+  and later put the store in `<modulesDir>/.pnpm` and each member's links
+  in `<member>/<modulesDir>`, so no member is below the directory that
+  holds the store;
+- when a directory that is read, the type of one of its children or the
+  target of a link cannot be read (a link whose target is not there is
+  left out), or one tree holds more than 1,000,000 directories;
+- when a link resolves to a directory outside what was read: what the
+  `node_modules` of that directory links is not read. A `link:`
+  dependency on another checkout is such a link. So are a pnpm
+  workspace's links to its members, for a project that sits in that
+  workspace's checkout without being a member of it and is scanned from
+  its own directory;
+- when a link resolves into the store by a path that names none of its
+  entries: the store's own path spelled another way (macOS reaches a
+  volume under `/System/Volumes/Data` as well), or a child of the store
+  that is not one of the entries it lists (a name in another case, on a
+  file system that folds case);
+- when no link resolves into any entry at all.
 
 `rollback` and `remove` restore an unlinked entry too: a later install
 that resolves back to it links it as it is.

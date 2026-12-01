@@ -324,21 +324,54 @@ bytes and nothing linking to it. pnpm 7–11 remove such an entry after 7 days,
 pnpm 12 on `pnpm prune`. With `trustLockfile` the lock key stays, and pnpm
 keeps the one entry.
 
-`vex` and `apply --check` judge the copies the install links, and skip an
-entry that no link reaches (see "npm: which `node_modules` trees are crawled"
-in [ecosystems](../ecosystems.md) for the links that are read and for the
-layouts where every entry is still judged, Windows among them). There the
-upstream entry reads as an unpatched copy until it is gone: `vex` omits a
-hosted patch as `not_applied`, or warns `vendored_tree_out_of_sync` for a
-vendored one. A clean `node_modules` has no such entry.
+When the patched package is a peer dependency of another package, the
+registry route gives the dependent a new entry as well
+(`<dependent>_<name>@socket-<id>+<version>`), and the dependent's old entry
+keeps its link to the old `<name>@<version>` entry (pnpm 11.29.0 and
+12.25.1). Vendored mode keeps the dependent's entry and points its link at
+the new one (pnpm 8.15.9, 9.15.9, 10.34.9 and 12.25.1). pnpm 12.25.1 writes
+the path of the store entry into each `.bin` shim and rewrites the shim on
+that install; pnpm 8.15.9, 9.15.9, 10.34.9 and 11.29.0 start a bin through
+the package link beside the shim.
+
+`vex` and `apply --check` judge the copies the install links. For a package
+version that sits in two entries of one store they read every link below
+the scanned directory, and leave out an entry that no path from outside
+the store's entries leads into (see "npm: which `node_modules` trees are
+crawled" in [ecosystems](../ecosystems.md) for the rule and for the layouts
+where every entry is still judged, Windows among them). There the upstream
+entry reads as an unpatched copy until it is gone: `vex` omits a hosted
+patch as `not_applied`, or warns `vendored_tree_out_of_sync` for a vendored
+one. A clean `node_modules` has no such entry.
+
+One such layout is a workspace with a `modulesDir` of more than one level.
+Measured with `modulesDir: sub/node_modules`: pnpm 10.12.1, 10.34.9, 11.29.0
+and 12.25.1 put the virtual store in `sub/node_modules/.pnpm` and each
+member's links in `<member>/sub/node_modules`; pnpm 9.15.9 and 10.11.1 put
+the links and the install record there too, but keep the virtual store in
+`node_modules/.pnpm`. Either way every entry is judged, so the upstream
+entry refuses the patch until it is gone.
 
 The registry-route legs above and the vendored capstone
 (`e2e_vendor_pnpm_build`, on each pnpm of its matrix from 9 up) run that
 install in a second checkout and end in `vex`, with the linked copy patched
-and then put back on the upstream bytes. Hand-built stores of the same
-shapes cover the rule offline: `crawlers::npm_crawler` (`test_pnpm_store_*`),
-`e2e_vex_redirect`, `e2e_vex_vendor` and the `rollback` suite, which restores
-an unlinked entry.
+and then put back on the upstream bytes; the capstone also links the
+upstream entry from `vendor/`, which brings the warning back. Two more
+registry-route legs run the install in a workspace whose patched package is
+hoisted and is also the peer dependency of a tarball package
+(`*_in_place_install_is_judged_by_every_link`,
+`*_in_place_install_under_a_nested_modules_dir`; not on Windows): `vex`
+attests both patches; a link to the upstream entry from `vendor/`, `dist/`,
+a hidden directory or a package's own `node_modules` refuses the patch
+until the link is gone; and under the nested `modulesDir` the patches stay
+refused. Where `vex` attests, a second reading of the links
+(`tests/common/pnpm_links.rs`, which shares no code with the CLI) checks
+that no path from outside the store's entries leads into an entry that
+holds the upstream bytes, and where a link was added it must find that
+link. Hand-built stores of the same shapes cover the rule offline:
+`crawlers::npm_crawler` (`test_pnpm_store_*`, `test_links_below_*`),
+`e2e_vex_redirect`, `e2e_vex_vendor`, the `apply --check` suite and the
+`rollback` suite, which restores an unlinked entry.
 
 ## Run locally
 
