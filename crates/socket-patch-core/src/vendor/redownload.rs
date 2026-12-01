@@ -171,22 +171,39 @@ pub async fn restore(
             // A jar is read by name, case and all, by the JVM: the
             // installer-shaped strictness of the wheel reader (ASCII names,
             // no case-colliding pair) refuses obfuscated jars that hold
-            // both `a.class` and `A.class`, and its size caps refuse large
-            // ones. The record's members are hashed within the jar limits.
+            // both `a.class` and `A.class`, and that reader holds every
+            // member in memory, within half of what a jar may inflate to.
+            // The record's members are hashed within the jar limits.
             super::verify::verify_jar_bytes_members(&archive.bytes, &record.files).map_err(
                 |(tag, why)| format!("{tag}: the downloaded jar cannot be verified: {why}"),
             )?;
         } else {
             let members = if entry.ecosystem == "pypi" {
-                super::pypi_distribution::read_members(&archive.bytes, &entry.artifact.path)?
+                super::pypi_distribution::read_members(&archive.bytes, &entry.artifact.path)
             } else if entry.artifact.path.ends_with(".tgz")
                 || entry.artifact.path.ends_with(".tar.gz")
             {
-                crate::patch::package::read_archive_bytes_to_map_strict(&archive.bytes)
-                    .map_err(|e| e.to_string())?
+                crate::patch::package::read_archive_bytes_to_map_strict(&archive.bytes).map_err(
+                    |e| {
+                        if e.is_too_large() {
+                            super::verify::ARTIFACT_TOO_LARGE.to_string()
+                        } else {
+                            e.to_string()
+                        }
+                    },
+                )
             } else {
-                super::verify::read_zip_bytes_to_map_strict(&archive.bytes)?
-            };
+                super::verify::read_zip_bytes_to_map_strict(&archive.bytes)
+            }
+            // A download past a limit says which one, as a jar does.
+            .map_err(|error| {
+                if error != super::verify::ARTIFACT_TOO_LARGE {
+                    return error;
+                }
+                let limit =
+                    super::verify::archive_limit_exceeded(&archive.bytes, &entry.artifact.path);
+                format!("{error}: the downloaded archive cannot be verified: {limit}")
+            })?;
             if entry.ecosystem == "pypi" {
                 super::pypi_distribution::verify_members(&members, &entry.artifact.path, record)?;
             } else {

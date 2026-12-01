@@ -4121,14 +4121,25 @@ async fn try_pypi_service_wheel(
     // members are site-packages-relative (the `record.files` keys),
     // so require each patched file to carry its afterHash before
     // reporting the package patched and pinning the lockfile to it.
-    if super::pypi_distribution::read_members(&archive.bytes, &wheel_name)
+    match super::pypi_distribution::read_members(&archive.bytes, &wheel_name)
         .and_then(|members| super::pypi_distribution::verify_members(&members, &wheel_name, record))
-        .is_err()
     {
-        return Err(policy.miss(format!(
-            "prebuilt wheel for {base} does not carry the patched files at \
-                 their recorded paths"
-        )));
+        Ok(()) => {}
+        // Past a limit its contents were not read: it is too large, not a
+        // distribution without the patch.
+        Err(tag) if tag == super::verify::ARTIFACT_TOO_LARGE => {
+            let limit = super::verify::archive_limit_exceeded(&archive.bytes, &wheel_name);
+            return Err(policy.hard(
+                super::verify::ARTIFACT_TOO_LARGE,
+                format!("the patch service's distribution for {base} cannot be checked: {limit}"),
+            ));
+        }
+        Err(_) => {
+            return Err(policy.miss(format!(
+                "prebuilt wheel for {base} does not carry the patched files at \
+                     their recorded paths"
+            )));
+        }
     }
     let Some((name, version)) = parse_pypi_purl(base) else {
         return Err(policy.hard("unsafe_coordinates", base.to_string()));

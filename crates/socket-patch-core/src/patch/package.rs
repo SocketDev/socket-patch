@@ -3,7 +3,14 @@
 //! The vendored and hosted backends read registry tarballs (npm `.tgz`,
 //! PyPI sdists) into memory through these helpers. Entry paths are
 //! **normalized** (the `package/` prefix is stripped), and every reader
-//! enforces the size, entry-count and path-safety limits below.
+//! enforces the path-safety gate below and the size and entry-count limits
+//! of `patch::archive_limits`, where the numbers and the packages they
+//! were measured on are.
+//!
+//! A tarball past a limit is [`ArchiveError::TooLarge`], and the text says
+//! which limit. Reaching a limit is never read as the end of the archive:
+//! an entry that lies past it is one the installers extract, so a reader
+//! that stopped there would vouch for a tarball it has not seen the end of.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -13,38 +20,34 @@ use flate2::read::GzDecoder;
 use tar::Archive;
 
 use crate::patch::apply::{is_safe_relative_subpath, normalize_file_path};
+use crate::patch::archive_limits::{ArchiveLimits, Bounded, Budget, Unpacked};
 
-/// Maximum cumulative *decompressed* bytes we accept from a single
-/// archive. Real socket-patch archives are tiny (kilobytes); 64 MiB is a
-/// generous ceiling. Beyond this we assume gzip/tar bomb and refuse.
-const MAX_TOTAL_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Maximum size of any single archive entry, in bytes. Caps the buffer
-/// we'll allocate per entry, defusing header-driven `with_capacity`
-/// allocation attacks.
-const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Maximum number of entries in an archive. Defuses
-/// "tar-of-a-million-empty-files" memory-exhaustion attacks against
-/// the in-memory `HashMap`.
-const MAX_ENTRIES: usize = 10_000;
-
-/// Errors produced while reading a patch archive.
+/// Errors produced while reading a tarball.
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
     #[error("archive I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("entry path {0:?} escapes the archive root")]
     UnsafePath(String),
-    #[error("entry {path:?} is {size} bytes (max {max})")]
-    EntryTooLarge { path: String, size: u64, max: u64 },
-    #[error("archive contains more than {0} entries")]
-    TooManyEntries(usize),
+    /// The archive is past a limit the readers hold one to: its entry
+    /// count, what it may unpack to, or what it may unpack to for its own
+    /// size. The text names the limit, and what the archive holds or
+    /// unpacks to where its own headers say.
+    #[error("{0}")]
+    TooLarge(String),
     /// Strict decoding only: the archive is not in the canonical shape an
     /// installer extracts exactly as decoded (see
     /// [`read_archive_bytes_to_map_strict`]).
     #[error("entry {0:?} is not canonical")]
     NonCanonical(String),
+}
+
+impl ArchiveError {
+    /// Whether the archive was refused for its size, not for what it holds:
+    /// its contents were not checked.
+    pub fn is_too_large(&self) -> bool {
+        matches!(self, ArchiveError::TooLarge(_))
+    }
 }
 
 /// The key two archive member names collide under on a case-insensitive
@@ -76,8 +79,9 @@ pub(crate) fn canonical_member_key(name: &str) -> Option<String> {
 /// Returns an error if any entry path is absolute or contains `..`
 /// components. Symlinks and other non-regular entries are silently
 /// skipped. The reader is hard-capped against decompression-bomb /
-/// memory-exhaustion attacks: cumulative decompressed bytes,
-/// per-entry size, and entry count are all bounded.
+/// memory-exhaustion attacks: the bytes it inflates (in all, and for the
+/// archive's own size), the size a member declares, and the entry count
+/// are all bounded.
 ///
 /// Note: we never call `tar::Archive::unpack`; the bytes are buffered
 /// and later written through `apply_file_patch_at` to an explicit
@@ -103,13 +107,15 @@ pub fn read_archive_to_map(archive_path: &Path) -> Result<HashMap<String, Vec<u8
     };
     #[cfg(not(unix))]
     let file = std::fs::File::open(archive_path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(ArchiveError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("archive {} is not a regular file", archive_path.display()),
         )));
     }
-    read_archive_from_reader(file, false, true)
+    let budget = ArchiveLimits::IN_MEMORY.budget(metadata.len());
+    read_archive_from_reader(file, &budget, false, true)
 }
 
 /// [`read_archive_to_map`] over an in-memory `.tar.gz` — the same bomb caps,
@@ -117,7 +123,22 @@ pub fn read_archive_to_map(archive_path: &Path) -> Result<HashMap<String, Vec<u8
 /// decode the SAME bytes (a committed artifact read once, so no swap between
 /// the whole-file hash and the member check can go unnoticed).
 pub fn read_archive_bytes_to_map(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, ArchiveError> {
-    read_archive_from_reader(bytes, false, true)
+    read_archive_from_reader(bytes, &budget_of(bytes), false, true)
+}
+
+/// What one read of the in-memory tarball `bytes` may inflate.
+fn budget_of(bytes: &[u8]) -> Budget {
+    ArchiveLimits::IN_MEMORY.budget(bytes.len() as u64)
+}
+
+/// Which limit the tarball `bytes` is past, in the words of
+/// [`ArchiveError::TooLarge`]; `None` when it is within them all. For the
+/// message of a caller that holds only a reader's routing tag.
+pub(crate) fn limit_exceeded(bytes: &[u8]) -> Option<String> {
+    match read_archive_from_reader(bytes, &budget_of(bytes), false, false) {
+        Err(ArchiveError::TooLarge(why)) => Some(why),
+        _ => None,
+    }
 }
 
 /// [`read_archive_bytes_to_map`] that additionally refuses any archive an
@@ -140,7 +161,7 @@ pub fn read_archive_bytes_to_map(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>
 pub fn read_archive_bytes_to_map_strict(
     bytes: &[u8],
 ) -> Result<HashMap<String, Vec<u8>>, ArchiveError> {
-    read_archive_from_reader(bytes, true, true)
+    read_archive_from_reader(bytes, &budget_of(bytes), true, true)
 }
 
 /// [`read_archive_bytes_to_map`] keyed the way npm-family installers
@@ -154,7 +175,7 @@ pub fn read_archive_bytes_to_map_strict(
 pub(crate) fn read_archive_bytes_to_map_any_root(
     bytes: &[u8],
 ) -> Result<HashMap<String, Vec<u8>>, ArchiveError> {
-    let raw = read_archive_from_reader(bytes, false, false)?;
+    let raw = read_archive_from_reader(bytes, &budget_of(bytes), false, false)?;
     let mut out: HashMap<String, Vec<u8>> = HashMap::new();
     let mut ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut roots: HashMap<String, String> = HashMap::new();
@@ -201,9 +222,57 @@ pub(crate) fn read_archive_bytes_to_map_any_root(
 /// Unlike [`read_archive_bytes_to_map_strict`] this judges only the listed
 /// files: an upstream tarball with a link, a non-ASCII name or a case twin
 /// somewhere else still passes.
+///
+/// Every entry up to the tar end-of-archive marker is judged or the call
+/// fails: a tarball past a limit is [`ArchiveError::TooLarge`], never one
+/// whose entries beyond the limit went unseen.
 pub(crate) fn shadowed_member(
     bytes: &[u8],
     files: &[String],
+) -> Result<Option<String>, ArchiveError> {
+    shadowed_member_within(bytes, files, &budget_of(bytes))
+}
+
+/// [`shadowed_member`] within `budget`.
+fn shadowed_member_within(
+    bytes: &[u8],
+    files: &[String],
+    budget: &Budget,
+) -> Result<Option<String>, ArchiveError> {
+    let mut inflated = Bounded::new(GzDecoder::new(bytes), budget);
+    let shadowed = shadowed_in_tar(&mut inflated, files, budget);
+    within_budget(shadowed, &inflated, budget)
+}
+
+/// The outcome of a walk over `inflated`, unless the walk met the budget:
+/// that is the error, whatever the tar parser made of the failed read.
+fn within_budget<T, R: Read>(
+    walked: Result<T, ArchiveError>,
+    inflated: &Bounded<R>,
+    budget: &Budget,
+) -> Result<T, ArchiveError> {
+    match walked {
+        Err(e) if e.is_too_large() => Err(e),
+        _ if inflated.over() => Err(ArchiveError::TooLarge(budget.exceeded(Unpacked::Unknown))),
+        walked => walked,
+    }
+}
+
+/// Count one more entry of the archive against the entry limit.
+fn count_entry(entry_count: &mut usize, budget: &Budget) -> Result<(), ArchiveError> {
+    *entry_count += 1;
+    let limits = budget.limits();
+    if *entry_count > limits.max_entries {
+        return Err(ArchiveError::TooLarge(limits.too_many_entries(None)));
+    }
+    Ok(())
+}
+
+/// [`shadowed_member`] over the tar stream `inflated`.
+fn shadowed_in_tar<R: Read>(
+    inflated: R,
+    files: &[String],
+    budget: &Budget,
 ) -> Result<Option<String>, ArchiveError> {
     use tar::EntryType;
 
@@ -227,15 +296,11 @@ pub(crate) fn shadowed_member(
         .iter()
         .map(|file| (fold(normalize_file_path(file)), 0))
         .collect();
-    let bounded = GzDecoder::new(bytes).take(MAX_TOTAL_DECOMPRESSED_BYTES);
-    let mut tar = Archive::new(bounded);
+    let mut tar = Archive::new(inflated);
     let mut entry_count: usize = 0;
     for entry in tar.entries()? {
         let entry = entry?;
-        entry_count += 1;
-        if entry_count > MAX_ENTRIES {
-            return Err(ArchiveError::TooManyEntries(MAX_ENTRIES));
-        }
+        count_entry(&mut entry_count, budget)?;
         let entry_type = entry.header().entry_type();
         if matches!(
             entry_type,
@@ -274,23 +339,37 @@ pub(crate) fn shadowed_member(
 pub(crate) fn read_sdist_tar_bytes_to_map_strict(
     bytes: &[u8],
 ) -> Result<HashMap<String, Vec<u8>>, ArchiveError> {
-    read_archive_from_reader(bytes, true, false)
+    read_archive_from_reader(bytes, &budget_of(bytes), true, false)
 }
 
 /// The shared decoder behind [`read_archive_to_map`] and
 /// [`read_archive_bytes_to_map`]: gunzip → tar walk with every cap and the
 /// post-normalization path-safety gate (plus the canonical-shape gate when
-/// `strict`).
+/// `strict`). `budget` is what the gzip layer may inflate, for the archive
+/// `reader` holds.
 fn read_archive_from_reader<R: Read>(
     reader: R,
+    budget: &Budget,
     strict: bool,
     strip_package_prefix: bool,
 ) -> Result<HashMap<String, Vec<u8>>, ArchiveError> {
-    // Hard-cap decompressed bytes to defuse gzip / tar bombs. Reads
-    // beyond the limit yield EOF, which the tar parser surfaces as a
-    // truncated-archive error.
-    let bounded = GzDecoder::new(reader).take(MAX_TOTAL_DECOMPRESSED_BYTES);
-    let mut tar = Archive::new(bounded);
+    // Hard-cap decompressed bytes to defuse gzip / tar bombs. The first
+    // byte past the budget fails the read, and the walk with it: a reader
+    // that only stopped there would hand the tar parser an end of input,
+    // which between two entries reads as the end of the archive.
+    let mut inflated = Bounded::new(GzDecoder::new(reader), budget);
+    let members = members_of_tar(&mut inflated, budget, strict, strip_package_prefix);
+    within_budget(members, &inflated, budget)
+}
+
+/// [`read_archive_from_reader`] over the tar stream `inflated`.
+fn members_of_tar<R: Read>(
+    inflated: R,
+    budget: &Budget,
+    strict: bool,
+    strip_package_prefix: bool,
+) -> Result<HashMap<String, Vec<u8>>, ArchiveError> {
+    let mut tar = Archive::new(inflated);
 
     let mut out: HashMap<String, Vec<u8>> = HashMap::new();
     // Strict mode: canonical keys of every file / directory seen.
@@ -300,10 +379,7 @@ fn read_archive_from_reader<R: Read>(
     for entry in tar.entries()? {
         let mut entry = entry?;
 
-        entry_count += 1;
-        if entry_count > MAX_ENTRIES {
-            return Err(ArchiveError::TooManyEntries(MAX_ENTRIES));
-        }
+        count_entry(&mut entry_count, budget)?;
 
         let entry_type = entry.header().entry_type();
         if strict {
@@ -412,20 +488,21 @@ fn read_archive_from_reader<R: Read>(
             return Err(ArchiveError::UnsafePath(path_str));
         }
 
-        // The header-declared size is attacker-controlled. Reject
-        // oversize entries *before* allocating so a single u64::MAX
-        // claim can't OOM the process via `Vec::with_capacity`.
+        // The header-declared size is attacker-controlled. Reject a
+        // member that does not fit in what is left of the archive's budget
+        // *before* allocating, so a single u64::MAX claim can't OOM the
+        // process via `Vec::with_capacity`: what a header may claim is
+        // bounded by the budget, and so by the archive's own size.
         let size = entry.size();
-        if size > MAX_ENTRY_BYTES {
-            return Err(ArchiveError::EntryTooLarge {
-                path: path_str,
-                size,
-                max: MAX_ENTRY_BYTES,
-            });
+        let unpacked = entry.raw_file_position();
+        if size > budget.bytes().saturating_sub(unpacked) {
+            return Err(ArchiveError::TooLarge(
+                budget.exceeded(Unpacked::AtLeast(unpacked.saturating_add(size))),
+            ));
         }
 
-        // `size` is bounded above by MAX_ENTRY_BYTES (16 MiB), so the
-        // cast to `usize` is safe on all targets we support.
+        // `size` is within the budget (512 MiB at most), so the cast to
+        // `usize` is safe on all targets we support.
         let mut bytes = Vec::with_capacity(size as usize);
         entry.read_to_end(&mut bytes)?;
         out.insert(normalized, bytes);
@@ -437,6 +514,7 @@ fn read_archive_from_reader<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patch::archive_limits::noise;
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::io::Write;
@@ -837,18 +915,200 @@ mod tests {
         gz.finish().unwrap();
     }
 
-    /// The raw `entries` (name, ustar type flag, data) as a `.tar.gz`.
-    fn raw_tar_gz(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+    /// The raw `entries` (name, ustar type flag, data) as a tar stream,
+    /// without the end-of-archive marker.
+    fn raw_tar(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
         let mut tar_bytes = Vec::new();
         for (name, kind, data) in entries {
             tar_bytes.extend_from_slice(&ustar_block(name.as_bytes(), *kind, data.len() as u64));
             tar_bytes.extend_from_slice(data);
             tar_bytes.extend(std::iter::repeat_n(0u8, (512 - (data.len() % 512)) % 512));
         }
-        tar_bytes.extend([0u8; 1024]);
+        tar_bytes
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(&tar_bytes).unwrap();
+        gz.write_all(bytes).unwrap();
         gz.finish().unwrap()
+    }
+
+    /// The raw `entries` (name, ustar type flag, data) as a `.tar.gz`.
+    fn raw_tar_gz(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let mut tar_bytes = raw_tar(entries);
+        tar_bytes.extend([0u8; 1024]);
+        gzip(&tar_bytes)
+    }
+
+    const FILE: u8 = b'0';
+    const DIR: u8 = b'5';
+    const MIB: usize = 1024 * 1024;
+
+    /// A budget of exactly `inflated` bytes, whatever the archive's size.
+    fn budget(inflated: u64) -> Budget {
+        ArchiveLimits {
+            max_entries: 1000,
+            max_inflated_bytes: inflated,
+            max_inflate_ratio: 1,
+            ratio_floor_bytes: inflated,
+        }
+        .budget(0)
+    }
+
+    fn too_large(result: Result<impl std::fmt::Debug, ArchiveError>) -> String {
+        match result {
+            Err(ArchiveError::TooLarge(why)) => why,
+            other => panic!("expected ArchiveError::TooLarge, got {other:?}"),
+        }
+    }
+
+    /// The limits were 64 MiB unpacked, 16 MiB for one member and 10,000
+    /// entries. A package past each of them is read, as long as it is as
+    /// large on disk as an honest one.
+    #[test]
+    fn a_tarball_past_the_old_limits_is_read() {
+        let big = vec![0u8; 40 * MIB];
+        let filler = noise(MIB);
+        let tgz = raw_tar_gz(&[
+            ("package/index.js", FILE, b"patched"),
+            // One member of 40 MiB, then 80 MiB in all.
+            ("package/a.node", FILE, &big),
+            ("package/b.node", FILE, &big),
+            ("package/filler.bin", FILE, &filler),
+        ]);
+        assert!(tgz.len() > MIB && tgz.len() < 2 * MIB, "{}", tgz.len());
+        let map = read_archive_bytes_to_map(&tgz).unwrap();
+        assert_eq!(map.len(), 4);
+        assert_eq!(map["index.js"], b"patched");
+        assert_eq!(map["a.node"].len(), 40 * MIB);
+        assert_eq!(map["b.node"].len(), 40 * MIB);
+        assert_eq!(map["filler.bin"], filler);
+        assert_eq!(read_archive_bytes_to_map_strict(&tgz).unwrap().len(), 4);
+        assert_eq!(
+            shadowed_member(&tgz, &["package/index.js".to_string()]).unwrap(),
+            None
+        );
+
+        // 31,858 files in `@mui/icons-material`; the limit was 10,000.
+        let names: Vec<String> = (0..12_000).map(|i| format!("package/f{i}.js")).collect();
+        let entries: Vec<(&str, u8, &[u8])> = names
+            .iter()
+            .map(|name| (name.as_str(), FILE, &b"x"[..]))
+            .collect();
+        assert_eq!(
+            read_archive_bytes_to_map(&raw_tar_gz(&entries))
+                .unwrap()
+                .len(),
+            12_000
+        );
+    }
+
+    /// An entry an installer extracts over a patched file is found where
+    /// the old limit fell. The second `package/index.js` starts exactly
+    /// 64 MiB into the tar stream: the reader used to stop there, take the
+    /// end of its input for the end of the archive, and report no second
+    /// entry and the first one's bytes.
+    #[test]
+    fn a_second_entry_past_the_old_64_mib_mark_is_seen() {
+        let files = vec!["package/index.js".to_string()];
+        let filler = noise(MIB);
+        let pad = vec![0u8; 16 * MIB - 512];
+        // 8 blocks of package files, the filler's 2049, three pads of
+        // 16 MiB each with their headers, and a last pad up to the mark.
+        let last = vec![0u8; 64 * MIB - 8 * 512 - (MIB + 512) - 3 * 16 * MIB - 512];
+        let entries: Vec<(&str, u8, &[u8])> = vec![
+            ("package/", DIR, b""),
+            ("package/index.js", FILE, b"patched"),
+            ("package/lib/", DIR, b""),
+            ("package/lib/util.js", FILE, b"patched"),
+            ("package/README.md", FILE, b"docs"),
+            ("package/filler.bin", FILE, &filler),
+            ("package/pad1.bin", FILE, &pad),
+            ("package/pad2.bin", FILE, &pad),
+            ("package/pad3.bin", FILE, &pad),
+            ("package/pad4.bin", FILE, &last),
+        ];
+        assert_eq!(raw_tar(&entries).len(), 64 * MIB, "the old limit");
+        let mut shadowing = entries.clone();
+        shadowing.push(("package/index.js", FILE, b"original"));
+        let tgz = raw_tar_gz(&shadowing);
+
+        assert_eq!(
+            shadowed_member(&tgz, &files).unwrap(),
+            Some("index.js".to_string())
+        );
+        // The map holds what the installers extract: the later entry.
+        assert_eq!(
+            read_archive_bytes_to_map(&tgz).unwrap()["index.js"],
+            b"original"
+        );
+        // A second entry is refused outright where the tarball is to be
+        // reused as it is.
+        assert!(matches!(
+            read_archive_bytes_to_map_strict(&tgz),
+            Err(ArchiveError::NonCanonical(_))
+        ));
+        // Without the second entry the same tarball is clean.
+        let clean = raw_tar_gz(&entries);
+        assert_eq!(shadowed_member(&clean, &files).unwrap(), None);
+        assert_eq!(
+            read_archive_bytes_to_map(&clean).unwrap()["index.js"],
+            b"patched"
+        );
+    }
+
+    /// Wherever the limit falls in a tarball, the walk either reaches the
+    /// second entry or fails with the limit's error. It never ends early
+    /// without one: a limit between two entries used to read as the end of
+    /// the archive, so raising the limit alone would only have moved the
+    /// place a second entry hides.
+    #[test]
+    fn a_limit_is_an_error_wherever_it_falls() {
+        let files = vec!["package/index.js".to_string()];
+        let pad = vec![7u8; 3 * 512];
+        let entries: Vec<(&str, u8, &[u8])> = vec![
+            ("package/index.js", FILE, b"patched"),
+            ("package/pad.bin", FILE, &pad),
+            ("package/index.js", FILE, b"original"),
+        ];
+        let second_entry = raw_tar(&entries[..2]).len() as u64;
+        let mut tar_bytes = raw_tar(&entries);
+        // What the tar reader takes: every entry and one block of the
+        // end-of-archive marker.
+        let consumed = tar_bytes.len() as u64 + 512;
+        tar_bytes.extend([0u8; 1024]);
+        let tgz = gzip(&tar_bytes);
+
+        for limit in 0..=consumed + 600 {
+            let budget = budget(limit);
+            let shadowed = shadowed_member_within(&tgz, &files, &budget);
+            let map = read_archive_from_reader(&tgz[..], &budget, false, true);
+            if limit >= consumed {
+                assert_eq!(shadowed.unwrap(), Some("index.js".to_string()), "{limit}");
+                assert_eq!(map.unwrap()["index.js"], b"original", "{limit}");
+                continue;
+            }
+            let why = budget.exceeded(Unpacked::Unknown);
+            assert_eq!(too_large(shadowed), why, "limit {limit}");
+            // A member whose header says it does not fit is refused by
+            // that header, before it is read.
+            let why_map = too_large(map);
+            assert!(
+                why_map == why || why_map.starts_with("it unpacks to at least "),
+                "limit {limit}: {why_map}"
+            );
+        }
+        // The case that was silent: the limit exactly where the second
+        // entry's header starts.
+        let at_entry = budget(second_entry);
+        assert_eq!(
+            too_large(shadowed_member_within(&tgz, &files, &at_entry)),
+            "it unpacks to more than 3 KiB, the limit for one archive"
+        );
+        assert_eq!(
+            too_large(read_archive_from_reader(&tgz[..], &at_entry, false, true)),
+            "it unpacks to more than 3 KiB, the limit for one archive"
+        );
     }
 
     /// npm-family installers strip the first path segment whatever it is,
@@ -859,9 +1119,7 @@ mod tests {
     /// this check's business.
     #[test]
     fn shadowed_member_judges_only_the_listed_files() {
-        const FILE: u8 = b'0';
         const SYMLINK: u8 = b'2';
-        const DIR: u8 = b'5';
         let files = vec!["package/index.js".to_string(), "lib/util.js".to_string()];
         let base: &[(&str, u8, &[u8])] = &[
             ("package/", DIR, b""),
@@ -906,89 +1164,121 @@ mod tests {
 
     #[test]
     fn test_read_archive_rejects_oversize_entry_header() {
-        // Forge a header that claims a 1 GiB entry — well over
-        // MAX_ENTRY_BYTES — backed by tiny actual data. Without the
-        // size check, `Vec::with_capacity` would attempt the 1 GiB
-        // allocation.
+        // Forge a header that claims a 1 GiB entry backed by tiny actual
+        // data. Without the size check, `Vec::with_capacity` would attempt
+        // the 1 GiB allocation. The claim is held to what an archive of
+        // these few hundred bytes may unpack to, and refused unread.
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("oversize.tar.gz");
         let entry = raw_entry(b"big.bin", 1024 * 1024 * 1024, b"tiny");
         write_raw_tar_gz(&archive, &[entry]);
 
-        let err = read_archive_to_map(&archive).unwrap_err();
-        assert!(
-            matches!(err, ArchiveError::EntryTooLarge { .. }),
-            "expected EntryTooLarge, got {:?}",
-            err
+        assert_eq!(
+            too_large(read_archive_to_map(&archive)),
+            "it unpacks to at least 1025 MiB, over 100 times its own size (1 KiB) and the \
+             64 MiB every archive may use"
+        );
+        // A claim past what is left of the budget is refused the same way
+        // further into an archive.
+        let padding = vec![0u8; 512];
+        let tgz = raw_tar_gz(&[("package/a.bin", FILE, &padding)]);
+        let mut tar_bytes = raw_tar(&[("package/a.bin", FILE, &padding)]);
+        tar_bytes.extend(raw_entry(b"package/b.bin", 4096, b"tiny"));
+        tar_bytes.extend([0u8; 1024]);
+        let claim = gzip(&tar_bytes);
+        assert_eq!(
+            read_archive_from_reader(&tgz[..], &budget(4096), false, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            too_large(read_archive_from_reader(
+                &claim[..],
+                &budget(4096),
+                false,
+                true
+            )),
+            "it unpacks to at least 6 KiB, over the limit of 4 KiB for one archive"
         );
     }
 
     #[test]
     fn test_read_archive_rejects_too_many_entries() {
-        // Build an archive with one more entry than MAX_ENTRIES. Each
-        // entry is empty so the archive itself is small.
-        let dir = tempfile::tempdir().unwrap();
-        let archive = dir.path().join("many.tar.gz");
-        let entries: Vec<Vec<u8>> = (0..(MAX_ENTRIES + 1))
-            .map(|i| raw_entry(format!("f{i}").as_bytes(), 0, b""))
-            .collect();
-        write_raw_tar_gz(&archive, &entries);
+        // One more entry than the limit. Each entry is empty so the
+        // archive itself is small.
+        let limits = ArchiveLimits {
+            max_entries: 50,
+            ..ArchiveLimits::IN_MEMORY
+        };
+        let tgz_of = |count: usize| {
+            let names: Vec<String> = (0..count).map(|i| format!("package/f{i}")).collect();
+            let entries: Vec<(&str, u8, &[u8])> = names
+                .iter()
+                .map(|name| (name.as_str(), FILE, &b""[..]))
+                .collect();
+            raw_tar_gz(&entries)
+        };
+        let files = vec!["package/f0".to_string()];
 
-        let err = read_archive_to_map(&archive).unwrap_err();
-        assert!(
-            matches!(err, ArchiveError::TooManyEntries(_)),
-            "expected TooManyEntries, got {:?}",
-            err
+        let at_limit = tgz_of(50);
+        let budget = limits.budget(at_limit.len() as u64);
+        assert_eq!(
+            read_archive_from_reader(&at_limit[..], &budget, false, true)
+                .unwrap()
+                .len(),
+            50
+        );
+        assert_eq!(
+            shadowed_member_within(&at_limit, &files, &budget).unwrap(),
+            None
+        );
+
+        let over = tgz_of(51);
+        let budget = limits.budget(over.len() as u64);
+        let why = "it holds more than 50 entries, the limit for one archive";
+        assert_eq!(
+            too_large(read_archive_from_reader(&over[..], &budget, false, true)),
+            why
+        );
+        assert_eq!(
+            too_large(shadowed_member_within(&over, &files, &budget)),
+            why
         );
     }
 
     #[test]
-    fn test_read_archive_decompression_bomb_truncated() {
-        // Build a tar containing one entry that legitimately fits
-        // under MAX_ENTRY_BYTES but whose total content makes the
-        // decompressed stream exceed MAX_TOTAL_DECOMPRESSED_BYTES.
-        // We do this by chaining many MAX_ENTRY_BYTES-sized entries.
-        //
-        // The `Read::take(MAX_TOTAL_DECOMPRESSED_BYTES)` wrapper
-        // truncates reads beyond the cap. After the cap is exhausted,
-        // the next `entries()` iteration returns a malformed-archive
-        // I/O error — which surfaces as `ArchiveError::Io`. We accept
-        // either `Io` or `TooManyEntries` as evidence the bomb was
-        // defused (whichever defense fires first).
+    fn test_read_archive_decompression_bomb_is_refused() {
+        // Five members of 16 MiB of zeros: 80 MiB of tar stream in an
+        // archive of some 80 KiB, which gzip shrinks a thousandfold. An
+        // archive that small may unpack to 64 MiB and no more, however
+        // high the limit for a large one is.
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("bomb.tar.gz");
+        let chunk = vec![0u8; 16 * MIB - 1];
+        let entries: Vec<Vec<u8>> = [&b"a.bin"[..], b"b.bin", b"c.bin", b"d.bin", b"e.bin"]
+            .iter()
+            .map(|name| raw_entry(name, chunk.len() as u64, &chunk))
+            .collect();
+        write_raw_tar_gz(&archive, &entries);
+        let on_disk = std::fs::metadata(&archive).unwrap().len();
+        assert!(on_disk < 128 * 1024, "{on_disk}");
 
-        // Five entries of (MAX_ENTRY_BYTES - 1) bytes each (~16 MiB,
-        // ~80 MiB declared in total), but gzip compresses zeroes ~1000x
-        // so the on-disk archive is small.
-        // We don't need to *exceed* 64 MiB — the cap is enforced
-        // strictly, so an entry that crosses it will be truncated.
-        let chunk = vec![0u8; (MAX_ENTRY_BYTES - 1) as usize];
-        let entry1 = raw_entry(b"a.bin", chunk.len() as u64, &chunk);
-        let entry2 = raw_entry(b"b.bin", chunk.len() as u64, &chunk);
-        let entry3 = raw_entry(b"c.bin", chunk.len() as u64, &chunk);
-        let entry4 = raw_entry(b"d.bin", chunk.len() as u64, &chunk);
-        // Four payloads come to 4 bytes under the 64 MiB cap; a fifth
-        // pushes past it.
-        let entry5 = raw_entry(b"e.bin", chunk.len() as u64, &chunk);
-        write_raw_tar_gz(&archive, &[entry1, entry2, entry3, entry4, entry5]);
-
-        let result = read_archive_to_map(&archive);
-        // Either we get an Io error from truncation or the read
-        // succeeds with the first ~4 entries — both prove the cap
-        // prevented unbounded growth. Failure mode we want to RULE
-        // OUT: reading all 5 entries (~80 MiB) without error.
-        match result {
-            Err(_) => { /* defused via Io / truncation */ }
-            Ok(map) => {
-                // If parsing didn't error, ensure we didn't ingest all 5.
-                assert!(
-                    map.len() < 5,
-                    "decompression cap failed: ingested {} entries (~{} MiB)",
-                    map.len(),
-                    map.len() * (MAX_ENTRY_BYTES as usize - 1) / (1024 * 1024)
-                );
-            }
-        }
+        // The fourth member, with the headers before it, does not fit in
+        // what is left of the 64 MiB: its header says so, and it is
+        // refused before it is read.
+        let why = too_large(read_archive_to_map(&archive));
+        assert!(
+            why.starts_with("it unpacks to at least 65 MiB, over 100 times its own size (")
+                && why.ends_with(" KiB) and the 64 MiB every archive may use"),
+            "{why}"
+        );
+        // A reader that holds no member meets the limit while inflating.
+        let bytes = std::fs::read(&archive).unwrap();
+        let why = too_large(shadowed_member(&bytes, &["a.bin".to_string()]));
+        assert!(
+            why.starts_with("it unpacks to more than 64 MiB, over 100 times its own size ("),
+            "{why}"
+        );
     }
 }

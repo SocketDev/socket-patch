@@ -6,11 +6,11 @@
 //! `afterHash` inside that artifact — the same standard `vex::verify` applies
 //! to installed trees. Dir-shaped ecosystems are hashed in place; npm
 //! tarballs and zip artifacts (`.whl`/`.nupkg`) are decoded in memory
-//! (bounded — the artifacts are committed and tamper-able, so a crafted
-//! archive must not OOM an audit). A `.jar` has its record members hashed
-//! as they are inflated, within the jar limits of
-//! [`crate::patch::jar_members`]: released jars are larger than the
-//! wheel-sized caps of the in-memory reader allow.
+//! (bounded by [`crate::patch::archive_limits`] — the artifacts are
+//! committed and tamper-able, so a crafted archive must not OOM an audit).
+//! A `.jar` has its record members hashed as they are inflated, within the
+//! jar limits of [`crate::patch::jar_members`]: a jar may inflate to twice
+//! what a reader that holds every member may.
 //!
 //! Fail-closed order (each failure is a stable snake_case routing tag):
 //! `no_files` → `vendor_path_unsafe` → `vendor_uuid_mismatch` →
@@ -38,16 +38,12 @@ use crate::manifest::schema::{PatchFileInfo, PatchRecord};
 use crate::patch::apply::{
     is_missing_path, is_safe_relative_subpath, normalize_file_path, verify_file_patch, VerifyStatus,
 };
+use crate::patch::archive_limits::{ArchiveLimits, Budget, Unpacked};
 use crate::patch::file_hash::compute_file_git_sha256;
 use crate::patch::package::read_archive_to_map;
 
 use super::path::parse_vendor_path;
 use super::state::VendorEntry;
-
-/// Hard cap on decompressed wheel bytes, mirroring
-/// `patch::package`'s bomb posture for patch archives.
-const MAX_WHEEL_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_WHEEL_ENTRIES: usize = 10_000;
 
 /// Validate `entry.artifact.path` and resolve it under `project_root`.
 ///
@@ -107,7 +103,7 @@ pub async fn verify_vendored_patch_record(
     }
 
     // Archive-shaped artifacts are decoded in memory and their members hashed:
-    // npm tarballs via the bomb-capped patch-archive reader (it strips the
+    // npm tarballs via the bomb-capped tarball reader (it strips the
     // `package/` prefix, matching `normalize_file_path`'d keys); `.whl` /
     // `.nupkg` (a plain OPC zip) / `.jar` (a plain zip) via the bounded zip
     // reader — their member paths are package-relative, exactly the manifest
@@ -130,8 +126,7 @@ pub async fn verify_vendored_patch_record(
             if bytes.len() as u64 > MAX_HEALTH_HASH_BYTES {
                 return Err("vendor_artifact_unreadable".into());
             }
-            super::pypi_distribution::read_members(&bytes, &name)
-                .map_err(|_| "vendor_artifact_unreadable".to_string())
+            super::pypi_distribution::read_members(&bytes, &name).map_err(unread_tag)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -215,12 +210,12 @@ pub async fn verify_vendored_patch_record(
             match crate::patch::package::shadowed_member(&bytes, &patched_files) {
                 Ok(None) => {}
                 Ok(Some(_)) => return Err("vendor_artifact_non_canonical".to_string()),
-                Err(_) => return Err("vendor_artifact_unreadable".to_string()),
+                Err(e) => return Err(tarball_error_tag(&e)),
             }
             crate::patch::package::read_archive_bytes_to_map(&bytes)
-                .map_err(|_| "vendor_artifact_unreadable".to_string())
+                .map_err(|e| tarball_error_tag(&e))
         } else if is_tarball {
-            read_archive_to_map(&artifact).map_err(|_| "vendor_artifact_unreadable".to_string())
+            read_archive_to_map(&artifact).map_err(|e| tarball_error_tag(&e))
         } else {
             read_wheel_to_map(&artifact)
         }
@@ -640,9 +635,50 @@ async fn untagged_manifest_matches(dir: &Path, uuid: &str, after_hash: &str) -> 
         .is_some_and(|b| compute_git_sha256_from_bytes(&b).eq_ignore_ascii_case(after_hash))
 }
 
-/// A jar past the limits of [`crate::patch::jar_members`]: its own tag, so
-/// the omission says the jar is too large, not that it cannot be read.
+/// An artifact past the limits it is read within (a jar:
+/// [`crate::patch::jar_members`]; a tarball, wheel or `.nupkg`:
+/// [`crate::patch::archive_limits`]): its own tag, so the omission says the
+/// artifact is too large, not that it cannot be read.
 pub(crate) const ARTIFACT_TOO_LARGE: &str = "vendor_artifact_too_large";
+
+/// The tag of a tarball the reader refused.
+fn tarball_error_tag(e: &crate::patch::package::ArchiveError) -> String {
+    if e.is_too_large() {
+        ARTIFACT_TOO_LARGE.to_string()
+    } else {
+        "vendor_artifact_unreadable".to_string()
+    }
+}
+
+/// The tag of an artifact that could not be read, from its reader's own:
+/// too large stays too large, everything else is unreadable.
+fn unread_tag(tag: String) -> String {
+    if tag == ARTIFACT_TOO_LARGE {
+        tag
+    } else {
+        "vendor_artifact_unreadable".to_string()
+    }
+}
+
+/// What to say of an archive past the limits when its reader's words are
+/// not at hand.
+const PAST_THE_LIMITS: &str = "it holds or unpacks to more than an archive of its size may";
+
+/// Which limit the archive `bytes` is past (`name` tells a tarball from a
+/// zip), in the words of its reader. For the message of a caller that
+/// holds [`ARTIFACT_TOO_LARGE`], the tag the readers' callers pass on.
+pub(crate) fn archive_limit_exceeded(bytes: &[u8], name: &str) -> String {
+    let limit = if name.ends_with(".tgz") || name.ends_with(".tar.gz") {
+        crate::patch::package::limit_exceeded(bytes)
+    } else {
+        let budget = ArchiveLimits::IN_MEMORY.budget(bytes.len() as u64);
+        match read_zip_within(std::io::Cursor::new(bytes), &budget, false) {
+            Err(ZipError::TooLarge(why)) => Some(why),
+            _ => None,
+        }
+    };
+    limit.unwrap_or_else(|| PAST_THE_LIMITS.to_string())
+}
 
 fn jar_error_tag(e: crate::patch::jar_members::JarError) -> String {
     if e.is_too_large() {
@@ -716,9 +752,9 @@ fn read_wheel_to_map(whl: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     // instead of wedging it in `open(2)` waiting for a writer that never
     // comes (mirrors `read_archive_to_map`). The handle is kept — the zip
     // reader streams from it.
-    let (file, _metadata) = crate::utils::fs::open_regular_file_sync(whl)
+    let (file, metadata) = crate::utils::fs::open_regular_file_sync(whl)
         .map_err(|_| "vendor_artifact_unreadable".to_string())?;
-    read_zip_to_map(file, false)
+    read_zip_to_map(file, metadata.len(), false)
 }
 
 /// [`read_wheel_to_map`] over in-memory zip bytes — the same entry and
@@ -728,7 +764,7 @@ fn read_wheel_to_map(whl: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
 /// fixtures and the tests.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) fn read_zip_bytes_to_map(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
-    read_zip_to_map(std::io::Cursor::new(bytes), false)
+    read_zip_to_map(std::io::Cursor::new(bytes), bytes.len() as u64, false)
 }
 
 /// [`read_zip_bytes_to_map`] that also refuses a wheel an installer could
@@ -744,30 +780,64 @@ pub(crate) fn read_zip_bytes_to_map(bytes: &[u8]) -> Result<HashMap<String, Vec<
 pub(crate) fn read_zip_bytes_to_map_strict(
     bytes: &[u8],
 ) -> Result<HashMap<String, Vec<u8>>, String> {
-    read_zip_to_map(std::io::Cursor::new(bytes), true)
+    read_zip_to_map(std::io::Cursor::new(bytes), bytes.len() as u64, true)
+}
+
+/// Why the zip reader refused an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ZipError {
+    Unreadable,
+    NonCanonical,
+    /// Past a limit of [`crate::patch::archive_limits`]; the text names it.
+    TooLarge(String),
+}
+
+impl ZipError {
+    /// The stable routing tag.
+    fn tag(&self) -> &'static str {
+        match self {
+            ZipError::Unreadable => "vendor_artifact_unreadable",
+            ZipError::NonCanonical => "vendor_artifact_non_canonical",
+            ZipError::TooLarge(_) => ARTIFACT_TOO_LARGE,
+        }
+    }
 }
 
 /// The shared bounded zip decoder behind [`read_wheel_to_map`] and
-/// [`read_zip_bytes_to_map`] (plus the canonical-shape gate when `strict`).
+/// [`read_zip_bytes_to_map`] (plus the canonical-shape gate when `strict`),
+/// for an archive of `archive_len` bytes. The error is the routing tag;
+/// [`archive_limit_exceeded`] says which limit a too-large archive is past.
 fn read_zip_to_map<R: Read + std::io::Seek>(
     reader: R,
+    archive_len: u64,
     strict: bool,
 ) -> Result<HashMap<String, Vec<u8>>, String> {
-    let mut zip =
-        zip::ZipArchive::new(reader).map_err(|_| "vendor_artifact_unreadable".to_string())?;
-    if zip.len() > MAX_WHEEL_ENTRIES {
-        return Err("vendor_artifact_unreadable".to_string());
+    let budget = ArchiveLimits::IN_MEMORY.budget(archive_len);
+    read_zip_within(reader, &budget, strict).map_err(|e| e.tag().to_string())
+}
+
+/// [`read_zip_to_map`] within `budget`.
+fn read_zip_within<R: Read + std::io::Seek>(
+    reader: R,
+    budget: &Budget,
+    strict: bool,
+) -> Result<HashMap<String, Vec<u8>>, ZipError> {
+    let mut zip = zip::ZipArchive::new(reader).map_err(|_| ZipError::Unreadable)?;
+    let limits = budget.limits();
+    if zip.len() > limits.max_entries {
+        return Err(ZipError::TooLarge(limits.too_many_entries(Some(zip.len()))));
     }
+    // What the directory says the archive unpacks to, for the text of a
+    // limit error; an archive written as a stream records no sizes there.
+    let declared_total = zip.decompressed_size().and_then(|n| u64::try_from(n).ok());
     let mut out = HashMap::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut declared: u64 = 0;
     let mut actual: u64 = 0;
     for i in 0..zip.len() {
-        let mut entry = zip
-            .by_index(i)
-            .map_err(|_| "vendor_artifact_unreadable".to_string())?;
+        let mut entry = zip.by_index(i).map_err(|_| ZipError::Unreadable)?;
         if strict {
-            let non_canonical = || "vendor_artifact_non_canonical".to_string();
+            let non_canonical = || ZipError::NonCanonical;
             if entry.is_symlink() || entry.name().starts_with('/') {
                 return Err(non_canonical());
             }
@@ -787,10 +857,15 @@ fn read_zip_to_map<R: Read + std::io::Seek>(
         // The declared `entry.size()` is header data the attacker controls
         // and the zip reader never enforces, so the binding budget is bytes
         // ACTUALLY decompressed; the declared check just fails honest
-        // oversized wheels before reading anything.
+        // oversized wheels before reading anything. The budget is what an
+        // archive of this size may unpack to (`patch::archive_limits`).
         declared = declared.saturating_add(entry.size());
-        if declared > MAX_WHEEL_DECOMPRESSED_BYTES {
-            return Err("vendor_artifact_unreadable".to_string());
+        if declared > budget.bytes() {
+            let unpacked = match declared_total {
+                Some(total) if total >= declared => Unpacked::Declared(total),
+                _ => Unpacked::AtLeast(declared),
+            };
+            return Err(ZipError::TooLarge(budget.exceeded(unpacked)));
         }
         let name = entry.name().to_string();
         let mut bytes = Vec::new();
@@ -798,12 +873,12 @@ fn read_zip_to_map<R: Read + std::io::Seek>(
         // byte past it and is rejected, rather than truncating silently.
         entry
             .by_ref()
-            .take(MAX_WHEEL_DECOMPRESSED_BYTES - actual + 1)
+            .take(budget.bytes() - actual + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| "vendor_artifact_unreadable".to_string())?;
+            .map_err(|_| ZipError::Unreadable)?;
         actual = actual.saturating_add(bytes.len() as u64);
-        if actual > MAX_WHEEL_DECOMPRESSED_BYTES {
-            return Err("vendor_artifact_unreadable".to_string());
+        if actual > budget.bytes() {
+            return Err(ZipError::TooLarge(budget.exceeded(Unpacked::Unknown)));
         }
         out.insert(name, bytes);
     }
@@ -815,9 +890,9 @@ fn read_zip_to_map<R: Read + std::io::Seek>(
 /// must not stall `repair`.
 pub(crate) const MAX_HEALTH_HASH_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Hard cap on inventoried files, mirroring the zip reader's entry cap — a
-/// committed artifact dir is one package; a tampered dir must not stall an
-/// audit with a million planted files.
+/// Hard cap on inventoried files (what the zip reader's entry cap was when
+/// this one was written) — a committed artifact dir is one package; a
+/// tampered dir must not stall an audit with a million planted files.
 const MAX_INVENTORY_ENTRIES: usize = 10_000;
 
 /// Is this artifact path a single committed FILE (tarball/wheel/nupkg/jar/gem)
@@ -1144,6 +1219,31 @@ pub async fn describe_artifact_failure(
                 format!("; the committed artifact {path} it mirrors is intact")
             };
             format!("Bun workspace copy {mirror} {cause} ({reason}){canonical}; {repair}")
+        }
+        ArtifactHealth::Corrupt { reason }
+            if reason == ARTIFACT_TOO_LARGE && !path.ends_with(".jar") =>
+        {
+            // Which limit, from the reader that met it.
+            let (artifact, name) = (project_root.join(path), path.clone());
+            let limit = tokio::task::spawn_blocking(move || {
+                let (file, metadata) = crate::utils::fs::open_regular_file_sync(&artifact).ok()?;
+                if metadata.len() > MAX_HEALTH_HASH_BYTES {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX_HEALTH_HASH_BYTES)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                Some(archive_limit_exceeded(&bytes, &name))
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| PAST_THE_LIMITS.to_string());
+            format!(
+                "committed artifact {path} is past the limits archives are read within: {limit} \
+                 ({reason}), so its contents were not checked; {repair}"
+            )
         }
         ArtifactHealth::Corrupt { reason } if reason == ARTIFACT_TOO_LARGE => {
             // Which limit: the archive's own (entries, central directory),
@@ -2346,7 +2446,7 @@ mod tests {
 
         assert!(
             read_wheel_to_map(&whl).is_err(),
-            "an 80 MiB-actual wheel declaring 0 bytes must not be buffered past the cap"
+            "an 80 MiB-actual wheel declaring 0 bytes must not be buffered past its budget"
         );
     }
 
@@ -2642,61 +2742,289 @@ mod tests {
         ));
     }
 
-    /// SECURITY: the zip entry-count cap fails a tampered wheel closed —
-    /// one entry past the cap (even zero-byte entries) is rejected up
-    /// front, while a wheel at exactly the cap still reads (no off-by-one
-    /// shrink of the legitimate budget).
-    #[test]
-    fn wheel_entry_count_cap_rejects_over_ten_thousand_entries() {
-        let tmp = tempfile::tempdir().unwrap();
-        let write_n_entry_whl = |n: usize| -> PathBuf {
-            let whl = tmp.path().join(format!("entries-{n}.whl"));
-            let file = std::fs::File::create(&whl).unwrap();
-            let mut zip = zip::ZipWriter::new(file);
-            for i in 0..n {
-                zip.start_file::<_, ()>(format!("e{i}"), Default::default())
-                    .unwrap();
-            }
-            zip.finish().unwrap();
-            whl
-        };
+    /// A zip of `members`, deflated.
+    fn zip_of(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in members {
+            zip.start_file::<_, ()>(*name, Default::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
 
-        let at_cap = write_n_entry_whl(MAX_WHEEL_ENTRIES);
+    fn zip_too_large(bytes: &[u8], limits: ArchiveLimits) -> String {
+        let budget = limits.budget(bytes.len() as u64);
+        match read_zip_within(std::io::Cursor::new(bytes), &budget, false) {
+            Err(ZipError::TooLarge(why)) => why,
+            other => panic!(
+                "expected ZipError::TooLarge, got {:?}",
+                other.map(|m| m.len())
+            ),
+        }
+    }
+
+    /// SECURITY: the zip entry-count limit fails a tampered wheel closed —
+    /// one entry past it (even zero-byte entries) is rejected up front,
+    /// while a wheel at exactly the limit still reads (no off-by-one shrink
+    /// of the legitimate budget). The error is the limit's own, with the
+    /// count the archive declares.
+    #[test]
+    fn wheel_entry_count_limit_rejects_one_entry_past_it() {
+        let n_entry_whl = |n: usize| -> Vec<u8> {
+            let names: Vec<String> = (0..n).map(|i| format!("e{i}")).collect();
+            let members: Vec<(&str, &[u8])> =
+                names.iter().map(|name| (name.as_str(), &b""[..])).collect();
+            zip_of(&members)
+        };
+        let limits = ArchiveLimits {
+            max_entries: 50,
+            ..ArchiveLimits::IN_MEMORY
+        };
+        let at_limit = n_entry_whl(50);
+        let budget = limits.budget(at_limit.len() as u64);
         assert_eq!(
-            read_wheel_to_map(&at_cap).unwrap().len(),
-            MAX_WHEEL_ENTRIES,
-            "a wheel at exactly the entry cap still reads"
+            read_zip_within(std::io::Cursor::new(&at_limit[..]), &budget, true)
+                .unwrap()
+                .len(),
+            50,
+            "a wheel at exactly the entry limit still reads"
+        );
+        assert_eq!(
+            zip_too_large(&n_entry_whl(51), limits),
+            "it holds 51 entries, over the limit of 50",
+            "one entry past the limit fails closed"
         );
 
-        let over_cap = write_n_entry_whl(MAX_WHEEL_ENTRIES + 1);
+        // 21,105 entries in the `ansible` wheel; the limit was 10,000.
+        let past_the_old_limit = n_entry_whl(12_000);
         assert_eq!(
-            read_wheel_to_map(&over_cap).unwrap_err(),
-            "vendor_artifact_unreadable",
-            "one entry past the cap fails closed"
+            read_zip_bytes_to_map(&past_the_old_limit).unwrap().len(),
+            12_000
+        );
+        assert_eq!(
+            read_zip_bytes_to_map_strict(&past_the_old_limit)
+                .unwrap()
+                .len(),
+            12_000
         );
     }
 
-    /// SECURITY: an honest wheel DECLARING more than the 64 MiB budget is
-    /// rejected by the declared-size fast-fail before its data is
-    /// decompressed — the other half of the accounting pinned by the
-    /// lying-header bomb test above.
+    /// SECURITY: a wheel DECLARING more than its budget is rejected by the
+    /// declared-size fast-fail before its data is decompressed — the other
+    /// half of the accounting pinned by the lying-header bomb test above.
+    /// Zeros deflate a thousandfold, so 64 MiB and one byte of them make an
+    /// archive of some 64 KiB: a bomb, which is held to the 64 MiB every
+    /// archive may use however high the limit for a large one is.
     #[test]
-    fn honest_oversized_wheel_rejected_by_declared_size_fast_fail() {
+    fn wheel_declaring_more_than_its_budget_is_too_large() {
         let tmp = tempfile::tempdir().unwrap();
         let whl = tmp.path().join("big-1.0.0-py3-none-any.whl");
-        let file = std::fs::File::create(&whl).unwrap();
-        let mut zip = zip::ZipWriter::new(file);
-        // One byte past the cap, headers recording the TRUE size (zeros
-        // deflate to a few KiB, so the fixture itself stays tiny).
-        zip.start_file::<_, ()>("pad.bin", Default::default())
-            .unwrap();
-        zip.write_all(&vec![0u8; (MAX_WHEEL_DECOMPRESSED_BYTES + 1) as usize])
-            .unwrap();
-        zip.finish().unwrap();
+        let bomb = zip_of(&[("pad.bin", &vec![0u8; 64 * 1024 * 1024 + 1])]);
+        assert!(bomb.len() < 128 * 1024, "{}", bomb.len());
+        std::fs::write(&whl, &bomb).unwrap();
 
         assert_eq!(
             read_wheel_to_map(&whl).unwrap_err(),
-            "vendor_artifact_unreadable"
+            "vendor_artifact_too_large"
+        );
+        assert_eq!(
+            read_zip_bytes_to_map_strict(&bomb).unwrap_err(),
+            "vendor_artifact_too_large"
+        );
+        let why = archive_limit_exceeded(&bomb, "big-1.0.0-py3-none-any.whl");
+        assert!(
+            why.starts_with("it unpacks to 65 MiB, over 100 times its own size (")
+                && why.ends_with(" KiB) and the 64 MiB every archive may use"),
+            "{why}"
+        );
+        // The limit for one archive, when the archive is large enough for
+        // its own size not to be what holds it.
+        let small = ArchiveLimits {
+            max_inflated_bytes: 4096,
+            ratio_floor_bytes: 4096,
+            ..ArchiveLimits::IN_MEMORY
+        };
+        let over = zip_of(&[("a.bin", &[1u8; 4096]), ("b.bin", &[2u8; 1024])]);
+        assert_eq!(
+            zip_too_large(&over, small),
+            "it unpacks to 5 KiB, over the limit of 4 KiB for one archive"
+        );
+        let within = zip_of(&[("a.bin", &[1u8; 4096])]);
+        let budget = small.budget(within.len() as u64);
+        assert_eq!(
+            read_zip_within(std::io::Cursor::new(&within[..]), &budget, false)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// The limits were 64 MiB unpacked and 10,000 entries: a wheel with one
+    /// compiled extension of that size (`rattler.abi3.so` is 55 MiB,
+    /// `libxgboost.so` 239 MiB) could not be checked. One past the old
+    /// limit is read, as long as it is as large on disk as an honest one.
+    #[tokio::test]
+    async fn a_wheel_past_the_old_limits_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rel = format!(".socket/vendor/pypi/{UUID}/big-1.0.0-cp312-abi3-linux_x86_64.whl");
+        let whl = root.join(&rel);
+        std::fs::create_dir_all(whl.parent().unwrap()).unwrap();
+        let extension = vec![0u8; 80 * 1024 * 1024];
+        let filler = crate::patch::archive_limits::noise(1024 * 1024);
+        let bytes = zip_of(&[
+            ("big/__init__.py", PATCHED),
+            ("big/_native.abi3.so", &extension),
+            ("big/filler.bin", &filler),
+        ]);
+        assert!(bytes.len() > 1024 * 1024 && bytes.len() < 2 * 1024 * 1024);
+        std::fs::write(&whl, &bytes).unwrap();
+
+        let members = read_wheel_to_map(&whl).unwrap();
+        assert_eq!(members.len(), 3);
+        assert_eq!(members["big/_native.abi3.so"].len(), 80 * 1024 * 1024);
+        let rec = record(UUID, "big/__init__.py");
+        let ent = entry("pypi", UUID, &rel);
+        assert_eq!(verify_vendored_patch_record(root, &ent, &rec).await, Ok(()));
+
+        // The same wheel without the megabyte that makes it honest is a
+        // bomb: 80 MiB out of some 80 KiB.
+        let bomb = zip_of(&[
+            ("big/__init__.py", PATCHED),
+            ("big/_native.abi3.so", &extension),
+        ]);
+        std::fs::write(&whl, &bomb).unwrap();
+        assert_eq!(
+            verify_vendored_patch_record(root, &ent, &rec).await,
+            Err("vendor_artifact_too_large".to_string())
+        );
+    }
+
+    /// A committed tarball or wheel past a limit is too large, not
+    /// unreadable, and `vendor --check` says which limit.
+    #[tokio::test]
+    async fn a_committed_archive_past_a_limit_is_too_large_and_names_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let zeros = vec![0u8; 80 * 1024 * 1024];
+        let rec = record(UUID, "package/index.js");
+
+        let tgz_rel = format!(".socket/vendor/npm/{UUID}/x-1.0.0.tgz");
+        let tgz = root.join(&tgz_rel);
+        std::fs::create_dir_all(tgz.parent().unwrap()).unwrap();
+        let mut builder = tar::Builder::new(GzEncoder::new(
+            std::fs::File::create(&tgz).unwrap(),
+            flate2::Compression::new(6),
+        ));
+        for (name, bytes) in [("package/index.js", PATCHED), ("package/pad.bin", &zeros)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, name, bytes).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let whl_rel = format!(".socket/vendor/pypi/{UUID}/x-1.0.0-py3-none-any.whl");
+        let whl = root.join(&whl_rel);
+        std::fs::create_dir_all(whl.parent().unwrap()).unwrap();
+        std::fs::write(
+            &whl,
+            zip_of(&[("package/index.js", PATCHED), ("pad.bin", &zeros)]),
+        )
+        .unwrap();
+
+        for (eco, rel, unpacks_to) in [
+            // A tar stream declares its members one at a time, a zip's
+            // directory all of them.
+            ("npm", &tgz_rel, "it unpacks to at least 81 MiB"),
+            ("pypi", &whl_rel, "it unpacks to 81 MiB"),
+        ] {
+            let mut ent = entry(eco, UUID, rel);
+            // A recorded fingerprint: what `repair` restores from.
+            ent.artifact.sha256 = "ab".repeat(32);
+            assert_eq!(
+                verify_vendored_patch_record(root, &ent, &rec).await,
+                Err("vendor_artifact_too_large".to_string()),
+                "{eco}"
+            );
+            let health = check_vendored_artifact(root, &ent, &rec).await;
+            assert_eq!(
+                health,
+                ArtifactHealth::Corrupt {
+                    reason: "vendor_artifact_too_large".to_string()
+                },
+                "{eco}"
+            );
+            let why = describe_artifact_failure(root, &ent, &health)
+                .await
+                .unwrap();
+            let prefix = format!(
+                "committed artifact {rel} is past the limits archives are read within: \
+                 {unpacks_to}, over 100 times its own size ("
+            );
+            assert!(why.starts_with(&prefix), "{eco}: {why}");
+            assert!(
+                why.ends_with(
+                    " KiB) and the 64 MiB every archive may use (vendor_artifact_too_large), \
+                     so its contents were not checked; run `socket-patch repair` to restore \
+                     it, then commit it"
+                ),
+                "{eco}: {why}"
+            );
+        }
+    }
+
+    /// A second `package/index.js` exactly 64 MiB into the tar stream of a
+    /// committed npm tarball: the installers extract it over the patched
+    /// file. The reader used to stop at 64 MiB and take the end of its
+    /// input for the end of the archive, so the tarball verified.
+    #[tokio::test]
+    async fn a_second_entry_at_the_old_limit_of_a_committed_tarball_is_non_canonical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rel = format!(".socket/vendor/npm/{UUID}/x-1.0.0.tgz");
+        let tgz = root.join(&rel);
+        std::fs::create_dir_all(tgz.parent().unwrap()).unwrap();
+        let filler = crate::patch::archive_limits::noise(1024 * 1024);
+        // Two blocks for the patched file, the filler's 2049, and a pad
+        // with its header up to the 64 MiB mark.
+        let pad = vec![0u8; 64 * 1024 * 1024 - 2 * 512 - (1024 * 1024 + 512) - 512];
+        let write = |with_second_entry: bool| {
+            let mut builder = tar::Builder::new(GzEncoder::new(
+                std::fs::File::create(&tgz).unwrap(),
+                flate2::Compression::new(6),
+            ));
+            let mut members: Vec<(&str, &[u8])> = vec![
+                ("package/index.js", PATCHED),
+                ("package/filler.bin", &filler),
+                ("package/pad.bin", &pad),
+            ];
+            if with_second_entry {
+                members.push(("package/index.js", b"original bytes\n"));
+            }
+            for (name, bytes) in members {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, bytes).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        };
+        let rec = record(UUID, "package/index.js");
+        let ent = entry("npm", UUID, &rel);
+
+        write(false);
+        assert_eq!(verify_vendored_patch_record(root, &ent, &rec).await, Ok(()));
+        write(true);
+        let bytes = std::fs::read(&tgz).unwrap();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&bytes[..]));
+        let second_entry = tar.entries().unwrap().last().unwrap().unwrap();
+        assert_eq!(second_entry.raw_header_position(), 64 * 1024 * 1024);
+        assert_eq!(
+            verify_vendored_patch_record(root, &ent, &rec).await,
+            Err("vendor_artifact_non_canonical".to_string())
         );
     }
 

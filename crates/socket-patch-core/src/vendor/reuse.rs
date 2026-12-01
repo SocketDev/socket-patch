@@ -231,26 +231,15 @@ pub(crate) async fn verify_committed_artifact(
     let python_name = (entry.ecosystem == "pypi").then(|| rel_path.clone());
     let (bytes, members) = tokio::task::spawn_blocking(move || {
         let members = if let Some(name) = &python_name {
-            super::pypi_distribution::read_members(&bytes, name).map_err(|error| {
-                if error == "vendor_artifact_non_canonical" {
-                    ReuseMiss::NonCanonical
-                } else {
-                    ReuseMiss::Unreadable
-                }
-            })
+            super::pypi_distribution::read_members(&bytes, name).map_err(zip_miss)
         } else if is_tarball {
             crate::patch::package::read_archive_bytes_to_map_strict(&bytes).map_err(|e| match e {
                 crate::patch::package::ArchiveError::NonCanonical(_) => ReuseMiss::NonCanonical,
+                e if e.is_too_large() => ReuseMiss::TooLarge,
                 _ => ReuseMiss::Unreadable,
             })
         } else {
-            read_zip_bytes_to_map_strict(&bytes).map_err(|e| {
-                if e == "vendor_artifact_non_canonical" {
-                    ReuseMiss::NonCanonical
-                } else {
-                    ReuseMiss::Unreadable
-                }
-            })
+            read_zip_bytes_to_map_strict(&bytes).map_err(zip_miss)
         };
         (bytes, members)
     })
@@ -270,6 +259,15 @@ pub(crate) async fn verify_committed_artifact(
         members,
         entry: entry.clone(),
     })
+}
+
+/// The miss of an artifact its reader refused with the routing tag `tag`.
+fn zip_miss(tag: String) -> ReuseMiss {
+    match tag.as_str() {
+        "vendor_artifact_non_canonical" => ReuseMiss::NonCanonical,
+        super::verify::ARTIFACT_TOO_LARGE => ReuseMiss::TooLarge,
+        _ => ReuseMiss::Unreadable,
+    }
 }
 
 /// [`prior_entry`] followed by [`verify_committed_artifact`].

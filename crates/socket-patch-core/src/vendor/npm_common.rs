@@ -451,12 +451,26 @@ async fn try_service_pack(
     // The SRI proves only that the transfer is intact: require the tarball to
     // carry every patched file at its afterHash before reporting the package
     // patched and wiring the lock to it.
-    if !tgz_bytes_match_after_hashes(&archive.bytes, record) {
-        return Err(policy.miss(format!(
-            "prebuilt tarball for {}@{} does not carry the patched files at their \
-                 recorded paths",
-            coords.name, coords.version
-        )));
+    match tgz_bytes_match_after_hashes(&archive.bytes, record) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(policy.miss(format!(
+                "prebuilt tarball for {}@{} does not carry the patched files at their \
+                     recorded paths",
+                coords.name, coords.version
+            )));
+        }
+        // Past a limit its contents were not read: it is too large, not a
+        // tarball without the patch.
+        Err(limit) => {
+            return Err(policy.hard(
+                super::verify::ARTIFACT_TOO_LARGE,
+                format!(
+                    "the patch service's tarball for {}@{} cannot be checked: {limit}",
+                    coords.name, coords.version
+                ),
+            ));
+        }
     }
     if dry_run {
         return Ok(Box::new((
@@ -563,15 +577,19 @@ async fn staged_pack_from_service_bytes(
 
 /// True when the downloaded npm tarball (`package/`-rooted, like the
 /// `record.files` keys) has every patched file hashing to its `afterHash`.
-fn tgz_bytes_match_after_hashes(bytes: &[u8], record: &PatchRecord) -> bool {
+/// `Err` is a tarball past a limit the reader holds it to, which says
+/// nothing of its files: the text names the limit.
+fn tgz_bytes_match_after_hashes(bytes: &[u8], record: &PatchRecord) -> Result<bool, String> {
     use crate::hash::git_sha256::compute_git_sha256_from_bytes;
-    let Ok(map) = crate::patch::package::read_archive_bytes_to_map(bytes) else {
-        return false;
+    let map = match crate::patch::package::read_archive_bytes_to_map(bytes) {
+        Ok(map) => map,
+        Err(e) if e.is_too_large() => return Err(e.to_string()),
+        Err(_) => return Ok(false),
     };
-    record.files.iter().all(|(file_name, info)| {
+    Ok(record.files.iter().all(|(file_name, info)| {
         map.get(normalize_file_path(file_name))
             .is_some_and(|content| compute_git_sha256_from_bytes(content) == info.after_hash)
-    })
+    }))
 }
 
 /// Read the patched `package.json` out of a written vendored tarball (used
