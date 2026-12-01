@@ -611,7 +611,8 @@ fn pypi_apply_rewrites_record_rows_and_rollback_restores_them() {
         &[],
     );
     assert_eq!(code, 0, "stderr:\n{stderr}");
-    assert!(!stderr.contains("Warning: PyPI"), "stderr:\n{stderr}");
+    // No advisory, under any label or package name.
+    assert!(!stderr.contains("PyPI:"), "stderr:\n{stderr}");
 
     // The read-only audit finds the patch in place and leaves RECORD be.
     let (code, env) = record_run(cwd, &site_packages, "apply", &["--check"], &[]);
