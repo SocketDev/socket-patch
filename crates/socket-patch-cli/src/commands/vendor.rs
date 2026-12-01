@@ -2323,6 +2323,7 @@ async fn run_eject(
 
     // One view per distinct uuid, fetched concurrently and consumed in pin
     // order; only their records are needed to verify the artifacts.
+    let mut gem_anchors = HashMap::new();
     let mut records: HashMap<String, PatchRecord> = HashMap::new();
     let mut fetch_failures: Vec<(String, String)> = Vec::new();
     let mut views = std::pin::pin!(ordered_concurrent(
@@ -2342,9 +2343,21 @@ async fn run_eject(
         };
         match view {
             Ok(Some(patch)) => {
-                let (_, record) =
+                let (purl, record) =
                     socket_patch_core::manifest::records::record_from_patch_response(&patch);
-                records.insert(pin.purl.clone(), record);
+                if pin.purl.starts_with("pkg:gem/") {
+                    if !PurlKey::same(&purl, &pin.purl) || record.uuid != pin.uuid {
+                        fetch_failures.push((
+                            pin.purl.clone(),
+                            "gem patch record differs from its hosted pin".into(),
+                        ));
+                        continue;
+                    }
+                    gem_anchors.insert(pin.purl.as_str(), purl.clone());
+                    records.insert(purl, record);
+                } else {
+                    records.insert(pin.purl.clone(), record);
+                }
             }
             Ok(None) => fetch_failures.push((
                 pin.purl.clone(),
@@ -2365,7 +2378,9 @@ async fn run_eject(
     // The lock is read once for all of them, and the lookups run together.
     let gem_pins: Vec<&HostedPin> = pins
         .iter()
-        .filter(|pin| pin.purl.starts_with("pkg:gem/") && records.contains_key(&pin.purl))
+        .filter(|pin| {
+            pin.purl.starts_with("pkg:gem/") && gem_anchors.contains_key(pin.purl.as_str())
+        })
         .collect();
     let gem_lock = {
         use socket_patch_core::hosted::gem_fixes::GemLock;
@@ -2379,13 +2394,13 @@ async fn run_eject(
     let mut siblings: Vec<socket_patch_core::api::types::PatchSearchResult> = Vec::new();
     {
         let mut found = std::pin::pin!(ordered_concurrent(gem_pins.iter(), at_once, |pin| {
-            let (client, gem_lock) = (&client, &gem_lock);
+            let (client, gem_lock, gem_anchors) = (&client, &gem_lock, &gem_anchors);
             async move {
                 socket_patch_core::hosted::gem_fixes::fix_siblings_in(
                     gem_lock,
                     client,
                     use_public_proxy,
-                    &pin.purl,
+                    &gem_anchors[pin.purl.as_str()],
                     &pin.uuid,
                 )
                 .await
@@ -2503,12 +2518,17 @@ async fn run_eject(
         if restore_refused.contains(&pin.purl) {
             continue;
         }
+        let lead = eject_groups
+            .get(&pin.purl)
+            .and_then(|purls| purls.iter().find(|purl| gem_units.leads(purl)))
+            .or_else(|| gem_anchors.get(pin.purl.as_str()))
+            .unwrap_or(&pin.purl);
         if let Some((code, detail)) = takeover_dry_refusal(
             &plan,
-            &pin.purl,
+            lead,
             PackageSource::Installed(&uninstalled),
             &common.cwd,
-            &records[&pin.purl],
+            &records[lead],
             &sources,
             &vendored_at,
             args.force,
@@ -2517,7 +2537,7 @@ async fn run_eject(
             &installed_sites,
             // The patches of the platform gems of a gem locked as
             // platform gems, read above.
-            &gem_units.patches(&pin.purl, &records),
+            &gem_units.patches(lead, &records),
         )
         .await
         {

@@ -633,6 +633,22 @@ class NokogiriE2E
         check(asked.empty?, "without asking the patch service for anything", asked.inspect)
       end
     end
+    if mode == "hosted"
+      in_project(checkout) do
+        # Any member's registry serves the complete fix.
+        %w[Gemfile Gemfile.lock].each do |leaf|
+          path = File.join(@proj, leaf)
+          File.write(path, File.read(path).gsub(service.uuid, service.uuid_of(platforms.first)))
+        end
+        code, stdout, stderr, = sp_service("vendor", "--json")
+        check(code.zero?, "a hosted platform member can be vendored", tail(stdout + stderr))
+        code, out = bundle_install("BUNDLE_FROZEN" => "true")
+        check(code.zero?, "the ejected checkout installs frozen", tail(out))
+        now = probe
+        check(now["loaded_from"].to_s.include?("/.socket/vendor/") && now[RB_CONST] == 1,
+              "Ruby loads the patched gem from the ejected tree", now["loaded_from"].inspect)
+      end
+    end
     FileUtils.rm_rf(checkout)
 
     # The project itself, after one more `bundle install`.

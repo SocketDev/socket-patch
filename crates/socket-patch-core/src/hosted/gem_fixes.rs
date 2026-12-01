@@ -350,6 +350,7 @@ impl GemLock {
     ) -> HashMap<String, Recorded> {
         let mut classes: HashMap<String, Recorded> = HashMap::new();
         let mut chosen: Vec<(String, PatchSearchResult)> = Vec::new();
+        let mut unrelated_sources = Vec::new();
         for (gem, purls) in self.platform_locked(offers) {
             let locked = &self.gems[&gem];
             // The usable patches of each locked build, best first, with
@@ -523,6 +524,9 @@ impl GemLock {
                     };
                     if let Some(source) = source {
                         chosen.push((purl.to_string(), source.clone()));
+                    } else if fix.is_some() || !kept.is_empty() {
+                        unrelated_sources.push(purl.to_string());
+                        continue;
                     }
                     let taken = source.or_else(|| offers.selected.get(*purl));
                     let (Some(taken), Some(recorded_fix)) = (taken, recorded_fix.as_deref()) else {
@@ -537,6 +541,9 @@ impl GemLock {
                     classes.insert(purl.to_string(), class);
                 }
             }
+        }
+        for source in unrelated_sources {
+            offers.selected.remove(&source);
         }
         offers.selected.extend(chosen);
         classes
@@ -1356,6 +1363,22 @@ mod tests {
         );
         assert_eq!(offers.selected[LINUX].uuid, B_LINUX);
         assert_eq!(offers.selected[RUBY].uuid, SRC_B);
+    }
+
+    #[tokio::test]
+    async fn a_complete_platform_fix_drops_an_unrelated_ruby_source() {
+        let mut offers = offers_from_results(
+            &[
+                patch(SRC_B, RUBY, "2026-02-01T00:00:00Z", &["GHSA-b"]),
+                patch(A_LINUX, LINUX, "2026-01-02T00:00:00Z", &["GHSA-a"]),
+            ],
+            true,
+        );
+        let lock = lock_of(&["nokogiri (1.19.3-x86_64-linux-gnu)"], &offers).await;
+        let references = granted(&[(SRC_B, None), (A_LINUX, Some(SRC_A))]);
+        lock.choose(&mut offers, &references, &RecordedIndex::default());
+        assert_eq!(offers.selected[LINUX].uuid, A_LINUX);
+        assert!(!offers.selected.contains_key(RUBY));
     }
 
     /// A lock that names the ruby gem beside the platform builds needs the
