@@ -1052,24 +1052,46 @@ fn pypi_record_warnings_name_the_package_alike_in_apply_rollback_and_remove() {
 const KILLED: i32 = 86;
 
 /// An apply killed partway through a package is finished by the next
-/// apply, `RECORD` included: after its first file (the added module is
-/// there, with no row, and `api.py` is still the release's), and after its
-/// last (both files patched, `RECORD` still the installer's). The second
-/// run in each case leaves exactly what an uninterrupted apply leaves.
+/// apply, as far as `RECORD` can be: after its first file (the added
+/// module is there, with no row, and `api.py` is still the release's), and
+/// after its last (both files patched, `RECORD` still the installer's).
+///
+/// The added file is listed in every case: the patch record says it is
+/// new. The row of `api.py` depends on who replaces the file. When the
+/// second run does (the first case), it reads the file before it writes
+/// it. When the killed run already had (the other two), the row can only
+/// be told from somebody else's by the file's original bytes, the
+/// before-blob, which an apply never downloads. The second case stores
+/// that blob, as a machine that rolled the patch back once holds it, and
+/// the run leaves exactly what an uninterrupted apply leaves. The third
+/// does not, which is what a machine that has only ever applied holds:
+/// the row stays, and every run warns and names the remedy.
 #[test]
 fn pypi_apply_killed_partway_is_finished_by_the_next_apply() {
-    for (kill_after, killed_before_api) in [
-        ("patch_file_committed", true),
-        ("patch_file_committed@2", false),
+    for (kill_after, killed_before_api, before_blob_stored) in [
+        ("patch_file_committed", true, false),
+        ("patch_file_committed@2", false, true),
+        ("patch_file_committed@2", false, false),
     ] {
+        let case = format!("{kill_after}, before-blob stored: {before_blob_stored}");
         let tmp = tempfile::tempdir().expect("tempdir");
         let cwd = tmp.path();
         let site_packages = cwd.join("site-packages");
+        // The fixture stores every blob, the before-blob of `api.py`
+        // among them.
         let original = pip_install_with_record_and_patch(
             cwd,
             &site_packages,
             &record_row("requests/api.py", RECORD_ORIGINAL),
         );
+        if !before_blob_stored {
+            std::fs::remove_file(
+                cwd.join(".socket")
+                    .join("blobs")
+                    .join(git_sha256(RECORD_ORIGINAL)),
+            )
+            .unwrap();
+        }
         let record_path = site_packages.join(RECORD_REL);
         let read_record = || String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap();
         let api = site_packages.join("requests").join("api.py");
@@ -1081,8 +1103,8 @@ fn pypi_apply_killed_partway_is_finished_by_the_next_apply() {
             "apply",
             &[("SOCKET_PATCH_FAILPOINT", kill_after)],
         );
-        assert_eq!(code, KILLED, "{kill_after}");
-        assert_eq!(std::fs::read(&added).unwrap(), RECORD_ADDED, "{kill_after}");
+        assert_eq!(code, KILLED, "{case}");
+        assert_eq!(std::fs::read(&added).unwrap(), RECORD_ADDED, "{case}");
         assert_eq!(
             std::fs::read(&api).unwrap(),
             if killed_before_api {
@@ -1090,47 +1112,73 @@ fn pypi_apply_killed_partway_is_finished_by_the_next_apply() {
             } else {
                 RECORD_PATCHED
             },
-            "{kill_after}"
+            "{case}"
         );
-        assert_eq!(
-            read_record(),
-            original,
-            "{kill_after}: RECORD was not reached"
-        );
+        assert_eq!(read_record(), original, "{case}: RECORD was not reached");
 
         let (code, env) = record_run(cwd, &site_packages, "apply", &[], &[]);
-        assert_eq!(code, 0, "{kill_after}: {env}");
-        assert_eq!(env["status"], "success", "{kill_after}: {env}");
-        assert_eq!(std::fs::read(&api).unwrap(), RECORD_PATCHED, "{kill_after}");
+        assert_eq!(code, 0, "{case}: {env}");
+        assert_eq!(env["status"], "success", "{case}: {env}");
+        assert_eq!(std::fs::read(&api).unwrap(), RECORD_PATCHED, "{case}");
         let records = sidecars(&env);
-        assert_eq!(records.len(), 1, "{kill_after}: {env}");
+        assert_eq!(records.len(), 1, "{case}: {env}");
         assert_eq!(
             records[0]["files"],
             serde_json::json!([{ "path": RECORD_REL, "action": "rewritten" }]),
-            "{kill_after}"
+            "{case}"
         );
-        assert!(records[0].get("advisory").is_none(), "{kill_after}: {env}");
-        assert_eq!(
-            read_record(),
-            original.replace(
-                &record_row("requests/api.py", RECORD_ORIGINAL),
-                &record_row("requests/api.py", RECORD_PATCHED),
-            ) + &format!("{}\r\n", record_row("requests/_checked.py", RECORD_ADDED)),
-            "{kill_after}"
-        );
+        let added_row = format!("{}\r\n", record_row("requests/_checked.py", RECORD_ADDED));
+        // Whether the row of `api.py` could be shown to be the patch's.
+        let repaired = killed_before_api || before_blob_stored;
+        if repaired {
+            assert!(records[0].get("advisory").is_none(), "{case}: {env}");
+            assert_eq!(
+                read_record(),
+                original.replace(
+                    &record_row("requests/api.py", RECORD_ORIGINAL),
+                    &record_row("requests/api.py", RECORD_PATCHED),
+                ) + &added_row,
+                "{case}"
+            );
+        } else {
+            assert_eq!(
+                records[0]["advisory"]["code"], "pypi_record_stale",
+                "{case}"
+            );
+            assert!(
+                records[0]["advisory"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(
+                        "`socket-patch rollback --preserve-state` followed by `socket-patch apply`"
+                    ),
+                "{case}: {env}"
+            );
+            assert_eq!(read_record(), original.clone() + &added_row, "{case}");
+        }
 
         // The killed run's `RECORD` stage and set-aside copy are gone
         // with it: an uninstall would leave them, and the `.dist-info`.
         assert_eq!(
             dist_info_names(&site_packages),
             ["INSTALLER", "METADATA", "RECORD"],
-            "{kill_after}"
+            "{case}"
         );
 
-        // And nothing more to do.
+        // The next run: nothing more to do, or the same warning again.
         let (code, env) = record_run(cwd, &site_packages, "apply", &[], &[]);
-        assert_eq!(code, 0, "{kill_after}: {env}");
-        assert!(sidecars(&env).is_empty(), "{kill_after}: {env}");
+        assert_eq!(code, 0, "{case}: {env}");
+        let records = sidecars(&env);
+        if repaired {
+            assert!(records.is_empty(), "{case}: {env}");
+        } else {
+            assert_eq!(records.len(), 1, "{case}: {env}");
+            assert_eq!(records[0]["files"], serde_json::json!([]), "{case}");
+            assert_eq!(
+                records[0]["advisory"]["code"], "pypi_record_stale",
+                "{case}"
+            );
+        }
     }
 }
 

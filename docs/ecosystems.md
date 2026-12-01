@@ -1244,10 +1244,19 @@ six.py,sha256=TOOfQi7n…BBrM,34549                   six.py,sha256=njH3cchi…b
   (`pypi_reinstall_reverts` in `--json`) that `pixi reinstall`, or a reinstall with
   conda or pip, restores the upstream files. In a plain virtualenv a `RECORD`
   brought in line prints nothing.
-- A run that is killed partway is finished by the next one, `RECORD` included:
-  `apply` (or `rollback`) run again patches (or restores) the remaining files and
-  brings the rows of all of them in line, and a run that finds nothing left to
-  write still repairs `RECORD`.
+- A run that is killed partway is finished by the next one, as far as `RECORD`
+  can be. `rollback` run again restores the remaining files and puts back the
+  rows of all of them: the machine that applied the patch holds the patched
+  files' bytes to check the rows against (where they are gone, it warns that a
+  row does not describe its file). `apply` run again patches the remaining
+  files, brings their rows in line, and lists a file the patch adds whichever run
+  created it. The row of a file the killed run had already *replaced* is
+  different: it can only be told from a row somebody else wrote by the file's
+  original bytes, which `apply` does not download. Unless they are stored (an
+  earlier rollback fetched them), that row stays as it was and `apply` warns on
+  every run, naming the remedy: `socket-patch rollback --preserve-state` followed
+  by `socket-patch apply`. A run that finds nothing left to write still checks
+  `RECORD`, and repairs or reports it the same way.
 - An environment patched by a release from before this rewrite has a `RECORD` that
   still describes the unpatched files. `apply` there warns on every run, because it
   cannot tell those rows from rows somebody else wrote: it keeps no copy of the
