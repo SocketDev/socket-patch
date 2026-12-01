@@ -323,6 +323,100 @@ pub fn registry_route_pins(
     }
 }
 
+/// How the pnpm that installs a project matches an `allowBuilds` approval
+/// against a release hosted mode routed through a named registry
+/// ([`routed_build_keys`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutedBuildKeys {
+    /// By the id it installs the release as (`name@socket-<id>:version`):
+    /// every pin admits only pnpm 12 or newer.
+    ById,
+    /// By the package's name: every pin admits only pnpm 11.
+    ByName,
+    /// The pins do not say which: none, one that reaches across the two
+    /// majors, or one that does not parse.
+    Unknown,
+}
+
+/// Which `allowBuilds` key approves the install script of a package routed
+/// through a named registry, by the pnpm pins the project commits
+/// (package.json `packageManager`, `devEngines.packageManager`,
+/// `engines.pnpm`).
+///
+/// pnpm 12 matches a `true` against the id the routed release is installed
+/// as, so one under the name (`name`, `name@version`) stops applying and
+/// every install fails with ERR_PNPM_IGNORED_BUILDS. pnpm 11 matches the
+/// name, and refuses a file that holds the id's key
+/// (ERR_PNPM_INVALID_VERSION_UNION). No set of keys installs on both
+/// (measured on 11.20.0, 11.29.0, 12.0.0 and 12.25.1), so a project is
+/// given the id's key only on proof of pnpm 12, and proof is what every
+/// checkout shares: the installed `node_modules/.modules.yaml` says which
+/// pnpm one machine last ran, not which one installs the project
+/// elsewhere, and is not read here. Every pnpm 11 is taken to match the
+/// name, as the first and the last release of the route's range do
+/// (11.20.0 and 11.29.0, the newest when this was measured); a later 11.x
+/// that matched the id would need its own boundary here, as
+/// [`matches_file_ids`] has for `file:` ids.
+pub fn routed_build_keys(package_json: Option<&str>) -> RoutedBuildKeys {
+    const FLOOR: MajorMinor = (12, 0);
+    let pins = pnpm_pins(package_json, None);
+    if pins.is_empty() {
+        RoutedBuildKeys::Unknown
+    } else if pins
+        .iter()
+        .all(|(_, spec)| range_floor(spec).is_some_and(|floor| floor >= FLOOR))
+    {
+        RoutedBuildKeys::ById
+    } else if pins.iter().all(|(_, spec)| stays_below(spec, FLOOR)) {
+        RoutedBuildKeys::ByName
+    } else {
+        RoutedBuildKeys::Unknown
+    }
+}
+
+/// Whether every version the range `spec` admits is below `limit`.0: each
+/// `||` alternative holds a comparator that ends below it (a version, `^`,
+/// `~` or wildcard span, `<=V`, `<V`, or the high end of `A - B`). `false`
+/// for a range this reader cannot follow.
+fn stays_below(spec: &str, limit: MajorMinor) -> bool {
+    let limit: Release = (limit.0, limit.1, 0);
+    spec.split("||").all(|alternative| {
+        let Some(tokens) = comparators(alternative) else {
+            return false;
+        };
+        if let [low, dash, high] = tokens.as_slice() {
+            if dash == "-" {
+                return version_bounds(low).is_some()
+                    && version_bounds(high).is_some_and(|(_, top)| top < limit);
+            }
+        }
+        let mut below = false;
+        for token in &tokens {
+            let (bound, inclusive) = if let Some(rest) = token.strip_prefix("<=") {
+                (rest, true)
+            } else if let Some(rest) = token.strip_prefix('<') {
+                (rest, false)
+            } else if let Some(rest) = token.strip_prefix(">=").or(token.strip_prefix('>')) {
+                if version_bounds(rest).is_none() {
+                    return false;
+                }
+                continue;
+            } else {
+                (token.as_str(), true)
+            };
+            let Some((bottom, top)) = version_bounds(bound) else {
+                return false;
+            };
+            below |= if inclusive {
+                top < limit
+            } else {
+                bottom <= limit
+            };
+        }
+        below
+    })
+}
+
 /// The lowest `(major, minor)` a version range admits: the lowest floor of
 /// its `||` alternatives. `None` for a range this reader cannot follow,
 /// which a caller must not take for a floor.
@@ -488,6 +582,71 @@ pub fn matches_file_id_build_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2372: the committed pins decide which `allowBuilds` key approves a
+    /// routed package's install script. Proof of pnpm 12 or of pnpm 11 is
+    /// every pin on one side; anything else, and what one machine last
+    /// installed with, proves nothing.
+    #[test]
+    fn committed_pins_say_how_a_routed_approval_is_matched() {
+        let pm = |spec: &str| format!(r#"{{"packageManager":"pnpm@{spec}"}}"#);
+        let engines = |range: &str| format!(r#"{{"engines":{{"pnpm":"{range}"}}}}"#);
+        let keys = |manifest: &str| routed_build_keys(Some(manifest));
+        for by_id in [
+            pm("12.0.0"),
+            pm("12.25.1+sha512.abc"),
+            pm("13.1.0"),
+            engines("^12.4.0"),
+            engines(">=12"),
+            engines(">= 12.4 <14"),
+            engines("12 || 13"),
+            engines("12.x"),
+            r#"{"devEngines":{"packageManager":{"name":"pnpm","version":">=12.0.0"}}}"#.to_string(),
+        ] {
+            assert_eq!(keys(&by_id), RoutedBuildKeys::ById, "{by_id}");
+        }
+        for by_name in [
+            pm("11.20.0"),
+            pm("11.29.0"),
+            engines("^11.20.0"),
+            engines("~11.28.0"),
+            engines("11"),
+            engines(">=11.20 <12"),
+            engines(">=11.20 <12.0.0"),
+            engines(">=11.20 <=11.29"),
+            engines("11.20.0 - 11.29.0"),
+            engines("10 || 11"),
+        ] {
+            assert_eq!(keys(&by_name), RoutedBuildKeys::ByName, "{by_name}");
+        }
+        for unknown in [
+            "{}".to_string(),
+            engines(">=11.20"),
+            engines(">=11"),
+            engines("11 || 12"),
+            engines(">=11.20 <12.5"),
+            // An upper bound inside 12.0 admits 12.0.0.
+            engines(">=11.20 <12.0.1"),
+            engines(">=11.20 <=12.0.0"),
+            engines("11.20.0 - 12.0.0"),
+            engines("11.20.0 - 12.4.0"),
+            engines("latest"),
+            engines(""),
+            r#"{"devEngines":{"packageManager":{"name":"pnpm"}}}"#.to_string(),
+            // Pins that disagree.
+            r#"{"packageManager":"pnpm@12.25.1","engines":{"pnpm":">=11.20"}}"#.to_string(),
+            r#"{"packageManager":"pnpm@11.29.0","engines":{"pnpm":">=12"}}"#.to_string(),
+            // A pin for another tool is none.
+            r#"{"packageManager":"yarn@4.19.0"}"#.to_string(),
+        ] {
+            assert_eq!(keys(&unknown), RoutedBuildKeys::Unknown, "{unknown}");
+        }
+        assert_eq!(routed_build_keys(None), RoutedBuildKeys::Unknown);
+        assert_eq!(
+            keys(r#"{"packageManager":"pnpm@12.25.1","engines":{"pnpm":">=12"}}"#),
+            RoutedBuildKeys::ById
+        );
+    }
 
     /// #1918: a YAML `.modules.yaml` is read like every other pnpm settings
     /// file: the last top-level key wins, comments are not part of the value.
