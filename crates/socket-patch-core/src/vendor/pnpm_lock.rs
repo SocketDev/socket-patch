@@ -2406,6 +2406,12 @@ fn has_inline_overrides(lines: &[String]) -> bool {
     })
 }
 
+/// Whether a pnpm-workspace.yaml carries an inline `overrides:` value,
+/// which [`check_workspace_override`] refuses to edit, whatever it holds.
+pub(crate) fn override_section_inline(text: &str) -> bool {
+    has_inline_overrides(&split_lines(text))
+}
+
 /// Whether a pnpm-workspace.yaml may declare overrides that
 /// [`override_section_entries`] cannot read: the shapes
 /// [`check_workspace_override`] refuses to edit (a document that is not a

@@ -1175,6 +1175,18 @@ async fn confirm_pnpm_overrides(
                  {PNPM_WORKSPACE} carries overrides the lock records",
                 entries.join(", ")
             )
+        } else if maps
+            .workspace_text
+            .as_deref()
+            .is_some_and(crate::vendor::pnpm_lock::override_section_inline)
+        {
+            // An empty inline mapping (one with entries is unreadable and
+            // never gets here): the re-run refuses to edit it.
+            format!(
+                "Take the empty inline `overrides:` out of {PNPM_WORKSPACE} (`socket-patch \
+                 vendor` does not edit an inline mapping), then re-run `socket-patch vendor` \
+                 and commit the files it changes"
+            )
         } else {
             "Re-run `socket-patch vendor` to declare it again, and commit the files it changes"
                 .to_string()
@@ -5421,7 +5433,17 @@ mod tests {
                 "pnpm-workspace.yaml",
                 format!("packages:\n  - '.'\n{empty}\n"),
             );
-            assert_refs(&run(&q).await, &[]);
+            let out = run(&q).await;
+            assert_refs(&out, &[]);
+            // `vendor` refuses to edit an inline mapping, so the remedy
+            // says to take it out first.
+            assert!(
+                out.diagnostics[0]
+                    .detail
+                    .contains("Take the empty inline `overrides:` out of pnpm-workspace.yaml"),
+                "{empty}: {}",
+                out.diagnostics[0].detail
+            );
         }
 
         // A CRLF checkout and a BOM read like their plain twins: the
