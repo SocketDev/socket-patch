@@ -787,7 +787,7 @@ mod tests {
                 site.put("demo/unsized.py", unsized_);
                 site.put("demo/untouched.py", b"untouched\n");
                 let rows = [
-                    format!("__pycache__/mod.cpython-312.pyc,,"),
+                    "__pycache__/mod.cpython-312.pyc,,".to_string(),
                     row("demo/mod.py", ORIGINAL),
                     format!("\"demo/a,b.py\",sha256={},{}", b64(quoted), quoted.len()),
                     format!("demo/padded.py,sha256={}=,{}", b64(padded), padded.len()),
