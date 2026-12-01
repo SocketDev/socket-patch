@@ -3462,3 +3462,134 @@ fn the_contract_and_the_guide_say_which_releases_read_a_platform_gem_copy() {
         );
     }
 }
+
+/// A platform the project drops after the gem is vendored (#2283) needs
+/// no revert, whichever tree the copy holds for it: a patched build or
+/// upstream's own gem. `bundle lock --remove-platform` takes the platform
+/// and its spec entry out of the wired lock and leaves the copy as it is,
+/// so the copy still holds that platform's tree and Bundler can lock the
+/// platform again from it. Every report therefore goes on naming the
+/// build as the ledger records it: a later run finds the copy in step and
+/// writes nothing, `vendor --check` verifies it, and `vex` attests the
+/// patched tree and states the tree of upstream's gem `affected`. The
+/// revert gives back the registry lock without the removed platform,
+/// which is the lock Bundler writes for that removal.
+#[tokio::test]
+async fn a_platform_removed_from_the_lock_keeps_the_copy_and_reverts_without_it() {
+    let darwin_purl = format!("{PURL}?platform={DARWIN}");
+    let linux_purl = format!("{PURL}?platform={LINUX}");
+    for dropped in [DARWIN, LINUX] {
+        let server = service(&[LINUX], &[DARWIN]).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_project(root);
+        let (code, env, stderr) = run_json(root, VENDOR, &server.uri());
+        assert_eq!(code, 0, "{env:#}\n{stderr}");
+        // What `bundle lock --remove-platform <dropped>` leaves of a lock:
+        // the platform and the gem's entry for it are gone.
+        let without = |lock: &str| -> String {
+            let entry = format!("    {NAME} ({VERSION}-{dropped})\n");
+            let platform = format!("  {dropped}\n");
+            assert!(lock.contains(&entry) && lock.contains(&platform), "{lock}");
+            lock.split_inclusive('\n')
+                .filter(|line| *line != entry && *line != platform)
+                .collect()
+        };
+        let lock_path = root.join("Gemfile.lock");
+        let removed = without(&std::fs::read_to_string(&lock_path).unwrap());
+        std::fs::write(&lock_path, &removed).unwrap();
+        let state_path = root.join(".socket/vendor/state.json");
+        let state = std::fs::read(&state_path).unwrap();
+        // The events of the gem's trees, as the ledger records them: the
+        // advisory one of upstream's gem, then the patched build.
+        let assert_trees = |env: &serde_json::Value, action: &str, code: &str| {
+            let trees: Vec<&serde_json::Value> = env["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["details"]["gemFix"] == UUID)
+                .collect();
+            assert_eq!(trees.len(), 2, "{dropped}: {env:#}");
+            let (upstream, patched) = (trees[0], trees[1]);
+            assert_eq!(upstream["purl"], darwin_purl.as_str(), "{env:#}");
+            assert_eq!(upstream["errorCode"], "gem_upstream_build_kept", "{env:#}");
+            assert!(upstream.get("uuid").is_none(), "{env:#}");
+            assert_eq!(patched["action"], action, "{dropped}: {env:#}");
+            assert_eq!(patched["purl"], linux_purl.as_str(), "{env:#}");
+            assert_eq!(patched["uuid"], LINUX_UUID, "{env:#}");
+            assert_eq!(patched["errorCode"], code, "{dropped}: {env:#}");
+            assert!(
+                env["warnings"].as_array().is_none_or(Vec::is_empty),
+                "{dropped}: {env:#}"
+            );
+        };
+
+        // 1. `vendor --check` verifies the copy.
+        let (code, env, stderr) = run_json(root, &["vendor", "--check", "--json"], &server.uri());
+        assert_eq!(code, 0, "{dropped}: {env:#}\n{stderr}");
+        assert_eq!(env["summary"]["verified"], 1, "{env:#}");
+        assert_eq!(env["summary"]["failed"], 0, "{env:#}");
+        assert_trees(&env, "verified", "vendor_check_ok");
+
+        // 2. A later run, previewed and wet: in step, nothing written.
+        for more in [&["--dry-run"][..], &[]] {
+            let (code, env, stderr) = run_json(root, &with(VENDOR, more), &server.uri());
+            assert_eq!(code, 0, "{dropped}: {env:#}\n{stderr}");
+            assert_eq!(env["summary"]["applied"], 0, "{env:#}");
+            assert_eq!(env["summary"]["failed"], 0, "{env:#}");
+            assert_trees(&env, "skipped", "already_vendored");
+        }
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), removed);
+        assert_eq!(std::fs::read(&state_path).unwrap(), state);
+        assert!(
+            tree(root, DARWIN).is_dir() && tree(root, LINUX).is_dir(),
+            "{dropped}: the copy keeps every tree"
+        );
+
+        // 3. `vex`, offline: each tree as it is.
+        let out = root.join("vex.json");
+        let vex = [
+            "vex",
+            "--offline",
+            "--json",
+            "--product",
+            "pkg:gem/app@1.0.0",
+            "--output",
+            out.to_str().unwrap(),
+        ];
+        let (code, env, stderr) = run_json(root, &vex, &server.uri());
+        assert_eq!(code, 0, "{dropped}: {env:#}\n{stderr}");
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        let status_of = |purl: &str| -> Vec<&str> {
+            let statements = doc["statements"].as_array().unwrap().iter();
+            statements
+                .filter(|statement| statement.to_string().contains(purl))
+                .map(|statement| statement["status"].as_str().unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(
+            status_of(&linux_purl),
+            ["not_affected"],
+            "{dropped}: {doc:#}"
+        );
+        assert_eq!(status_of(&darwin_purl), ["affected"], "{dropped}: {doc:#}");
+
+        // 4. Revert: the registry lock without the removed platform.
+        let (code, env, stderr) = run_json(root, &["vendor", "--revert", "--json"], &server.uri());
+        assert_eq!(code, 0, "{dropped}: {env:#}\n{stderr}");
+        assert!(
+            env["warnings"].as_array().is_none_or(Vec::is_empty),
+            "{dropped}: {env:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile")).unwrap(),
+            GEMFILE
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            without(&lock()),
+            "{dropped}"
+        );
+        assert!(!root.join(".socket/vendor").exists(), "{dropped}");
+    }
+}
