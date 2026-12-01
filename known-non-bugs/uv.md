@@ -122,3 +122,6 @@ Moved from state/uv.md on 2026-11-27 when the state file was compacted. Search w
 - `--patch-mirror-url` on the same host as the existing pin's origin, outside the mirror base → `redirect_uv_lock_unsupported` + `redirect_mirror_pin_not_moved`: by contract that pin is the user's (run 49).
 - A pin on a `--patch-server-url` origin isn't taken over onto a mirror. Only Socket's patch server or the new origin are, per the contract (run 49).
 - Vendored into uv.lock while a Bazel pip hub reads an exported requirements file holding the package: the hub builds unpatched bytes and vex says `not_affected`. Acknowledged as "not judged yet" in `bazel/built.rs` tests (experimental Bazel). Not filed (run 49).
+- Mock harness: don't export `UV_PYTHON` while testing old uv. uv 0.1.44 `pip install` then targets that system interpreter, not `.venv`, and reports "Audited N packages" into an empty venv (run 50).
+- Hosted `vex` on mock pins needs the same `--patch-server-url` as the scan, or it says "No patches in this project" (harness, run 50).
+- Hosted rollback of a `[[distribution]]` lock (uv 0.2.34) now restores byte-identically and `sync --locked` passes. The older note that it's refused is superseded (run 50).
