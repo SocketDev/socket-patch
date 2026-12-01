@@ -26,7 +26,7 @@ below is about what a package manager installs and builds.
 | Go (`golang`) | ✅ `go.mod` `replace` → `.socket/go-patches/` — see [Go: directory replaces and go.sum](#go-directory-replaces-and-gosum) | ✅ `replace` → the committed vendor tree | ✅ (free tier) fork-style `replace` → `patch.socket.dev/gopatch/<uuid>` + committed `go.sum` pin; see [Go notes](#go-directory-replaces-and-gosum). Paid hosted patches are unsupported; `redirect_golang_unsupported` names the vendored remedy |
 | Maven (`maven`) — Maven and Gradle | ✅ in place in every copy the build consumes: each `~/.m2` copy it reads and each Gradle `files-2.1` copy; `~/.m2` `.sha1`/`.md5` sidecars are rewritten, Gradle copies get advisories; jar-member records swap in the patch service's whole jar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) | ✅ suffixed Maven repository (`<version>-socket.<hex8>` pin + `.mvn/maven.config` + fallback file repository) for every pom root, single-module or reactor, or Gradle 6.8+ same-GAV repository with settings wiring and SHA-256 checks (a root with both `pom.xml` and a Gradle build wires both); see [JVM vendoring](design/maven-vendoring.md) and [Gradle](#gradle) | ✅ fail-closed by a Socket-only `<version>-socket.<hex8>` suffix: pom projects get a pinned `<version>` (`${property}` versions are refused); Gradle 6.8+ builds get an owned settings script, lock-entry rewrites and a resolution tripwire — see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) |
 | sbt / Mill / scala-cli (`maven`) | ✅ Coursier caches (sbt 1.3+, sbt 2, Mill, scala-cli) and Ivy caches (sbt 0.13–1.2, `useCoursier := false`) patched in place, Coursier checksum sidecars resynced — see [Scala build tools](#scala-build-tools-sbt-mill-scala-cli) | ✅ sbt 0.13.18+: generated `socket-patch-vendor.sbt` over the committed suffixed `.socket/vendor/maven2` tree; scala-cli directory builds: owned `socket-patch.scala` + same-GAV `.socket/vendor/coursier` tree (Linux / macOS); Mill: not wired (agent or hosted guidance) | ✅ sbt 0.13.18+: one generated `socket-patch.sbt`, gated on sbt's own `sbt update` records; Mill / scala-cli: paste-able snippets only (`redirect_mill_manual_snippet`, `redirect_scala_cli_manual_snippet`) |
-| NuGet (`nuget`) | ✅ in-place patching deletes `.nupkg.metadata` and advises on the `.nupkg.sha512` tamper-evidence sidecar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) | ✅ committed folder feed (its `.gitignore` re-includes the nupkg against `*.nupkg` rules) + `packageSourceMapping` + `packages.lock.json` contentHash pin. In a Bazel workspace whose rules_csharp `nuget.from_lock` reads the project's lock, also a block in the root `MODULE.bazel`, or the package is declined (`vendor_nuget_bazel_workspace`); see [Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub) | ✅ `nuget.config` source + source-mapping, `packages.lock.json` contentHash rewrite. See the locked-mode note in [Maven & NuGet caveats](#maven--nuget-caveats). In a Bazel workspace whose rules_csharp `nuget.from_lock` hub would not take the pin (it reads the lock and not that `nuget.config`, or has the package from a lock the run does not re-pin), nothing is written (`redirect_bazel_nuget_config_undeclared`, `redirect_bazel_nuget_lock_not_repinned`); see [Bazel workspaces: NuGet](#bazel-workspaces-nuget) |
+| NuGet (`nuget`) | ✅ in-place patching deletes `.nupkg.metadata` and advises on the `.nupkg.sha512` tamper-evidence sidecar; it warns about build output that still holds the previous file and notes assembly signatures the patch invalidated — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) | ✅ committed folder feed (its `.gitignore` re-includes the nupkg against `*.nupkg` rules) + `packageSourceMapping` + `packages.lock.json` contentHash pin. In a Bazel workspace whose rules_csharp `nuget.from_lock` reads the project's lock, also a block in the root `MODULE.bazel`, or the package is declined (`vendor_nuget_bazel_workspace`); see [Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub) | ✅ `nuget.config` source + source-mapping, `packages.lock.json` contentHash rewrite. See the locked-mode note in [Maven & NuGet caveats](#maven--nuget-caveats). In a Bazel workspace whose rules_csharp `nuget.from_lock` hub would not take the pin (it reads the lock and not that `nuget.config`, or has the package from a lock the run does not re-pin), nothing is written (`redirect_bazel_nuget_config_undeclared`, `redirect_bazel_nuget_lock_not_repinned`); see [Bazel workspaces: NuGet](#bazel-workspaces-nuget) |
 | Composer (`composer`) | ✅ in place (`vendor/`) | ✅ `composer.lock` `dist: path` rewrite; declined in a Bazel workspace, see [Bazel workspaces: Composer](#bazel-workspaces-composer) | ✅ `composer.lock` dist url + shasum rewrite; the entry's `source` and `dist.mirrors` are removed. See [composer-compatibility.md](testing/composer-compatibility.md) |
 | Deno (`deno`) | ✅ in place (the only mode for Deno) | ❌ refused (`vendor_unsupported_ecosystem`) | ❌ not supported |
 
@@ -1719,6 +1719,62 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   warning; the feed + source mapping still force the patched copy).
 
 * **NuGet package signatures.** The server constructs the patched `.nupkg` and removes invalidated upstream signatures. The CLI verifies and stores the served archive without repacking it. Vendoring uses a folder feed with source mapping; installations requiring signed packages need an appropriate server artifact and signing policy.
+
+* **NuGet agent mode: rebuild after `apply`.** Agent mode patches a package where NuGet
+  restored it (the global packages folder, a restore's package folder, a
+  packages.config folder). A .NET application does not run from there: the build copies
+  each referenced assembly into the project's output (`bin/<Configuration>/<tfm>/`, a
+  publish directory), and that copy is what gets loaded. A project built before `apply`
+  keeps running the unpatched assembly until it is built again, and after `rollback` it
+  keeps the patched one. `apply` and `rollback` look for such copies and warn
+  (`nuget_stale_output_copies`), naming each one:
+
+  ```
+  Warning: pkg:nuget/Newtonsoft.Json@13.0.3: 2 copies of Newtonsoft.Json.dll under this
+  project's bin and publish directories still hold the unpatched file:
+  bin/Release/net8.0/Newtonsoft.Json.dll, bin/Release/net8.0/publish/Newtonsoft.Json.dll. …
+  ```
+
+  `dotnet build` and `dotnet publish` copy the patched file again on their own (they
+  copy a referenced file whose size or timestamp differs from the output's copy, and a
+  patched file is written new), but only into the output they write: a `dotnet build` of
+  the Debug configuration leaves a Release build and a publish directory as they were.
+  Rebuild or republish each output the warning lists, or delete it. The warning repeats
+  on later runs until none is left, and it never changes the exit code.
+
+  The search covers directories named `bin` or `publish` under the project (`--cwd`),
+  the SDK's `artifacts/` layout included. It does not evaluate project files, so output
+  written elsewhere (`OutputPath`, `PublishDir`, `dotnet publish -o /some/where`) is not
+  seen, and neither is an assembly inside a single-file bundle or one a build rewrote
+  (trimmed, ReadyToRun-compiled): rebuild those too. A `--global` run has no project and
+  searches nothing. The cleanest order is restore, `apply`, then build, as in CI on a
+  fresh checkout, where there is no earlier output to go stale.
+
+  The search is bounded (10,000 project directories, searched breadth-first with each
+  directory's own `bin` and `publish` first, 10,000 directories inside output trees and
+  512 same-named files). In a repository large enough to reach a limit it says that it
+  stopped and names the first directories it did not search: a limit is never reached
+  silently.
+
+  When a newer patch replaces the one a project was built from, the output still holds
+  the replaced patch's file. The run that makes the replacement names those copies too,
+  as holding `the file this run replaced in the package`.
+
+* **NuGet agent mode: assembly signatures.** A patch replaces a compiled assembly, and a
+  signature only fits the bytes it was made for. When the original was strong-name
+  signed or Authenticode signed and the patched file carries no valid signature of that
+  kind, `apply` says so once per package (`nuget_assembly_signature_invalidated`, a
+  `Note:` line; a `sidecars[]` record under `--json`). Whether it matters depends on
+  where the assembly runs:
+
+  | Signature | Where it is checked |
+  |---|---|
+  | Strong name | .NET 5+ and .NET Core never validate it. .NET Framework skips validation by default for a fully signed assembly that a full-trust application loads from its own directory (the strong-name bypass); it validates where the bypass is turned off (`AllowStrongNameBypass`, `bypassTrustedAppStrongNames`) or does not apply (partial trust, a delay-signed assembly, one loaded from outside the application directory), and it checks an assembly's integrity when it is added to the Global Assembly Cache. |
+  | Authenticode | Where a policy or a tool verifies publisher signatures: App Control for Business (WDAC) signer rules, AppLocker publisher rules, `signtool verify`. |
+
+  The check compares the original file with the patched one; it does not verify a
+  signature. A patched assembly that carries a different signature was signed again by
+  whoever built it and is not reported.
 
 ## Bazel workspaces: NuGet
 
