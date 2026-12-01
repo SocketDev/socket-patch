@@ -148,6 +148,31 @@ fn rollback_prompt(manifest: usize, vendored: usize, hosted: usize, orphans: usi
     as_question(&join_clauses(&clauses))
 }
 
+/// The human lines of the warning-severity sidecar advisories of
+/// `results` (a PyPI `RECORD` whose rows could not be put back, or that
+/// does not describe a restored file): `<purl>: <message>`, once per
+/// package and message, without the `Warning: ` label. An error-severity
+/// record is its package's failure and is printed with it. `rollback` and
+/// `remove` print these; under `--json` they are rollback's `sidecars[]`.
+pub(crate) fn sidecar_warning_lines(results: &[RollbackResult]) -> Vec<String> {
+    use socket_patch_core::patch::sidecars::SidecarSeverity;
+    let mut lines: Vec<String> = Vec::new();
+    for result in results {
+        let warning = result
+            .sidecar
+            .as_ref()
+            .and_then(|record| record.advisory.as_ref())
+            .filter(|advisory| advisory.severity == SidecarSeverity::Warning);
+        if let Some(advisory) = warning {
+            let line = format!("{}: {}", result.package_key, advisory.message);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    lines
+}
+
 /// `Error: Failed to roll back <purl>: <why>` — the per-package failure
 /// line `--silent` runs print inline (their summary is muted).
 pub(crate) fn format_rollback_failure(purl: &str, why: &str) -> String {
@@ -2939,24 +2964,13 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
                     run_warnings.extend(codes.iter().map(|c| (c.to_string(), detail.clone())));
                 }
             }
-            // A restored package's sidecar advisory (a PyPI `RECORD` whose
-            // rows could not be put back) is `sidecars[]` under `--json`; a
-            // person reads it here, each distinct one once, as after an
-            // apply. An error-severity record is its package's failure and
-            // is printed with it.
-            let mut sidecar_notes = HashSet::new();
-            for advisory in results
-                .iter()
-                .filter_map(|r| r.sidecar.as_ref())
-                .filter_map(|record| record.advisory.as_ref())
-            {
-                use socket_patch_core::patch::sidecars::SidecarSeverity;
-                if advisory.severity == SidecarSeverity::Warning
-                    && sidecar_notes.insert(advisory.message.as_str())
-                {
-                    human_warnings.push(("sidecar_advisory".into(), advisory.message.clone()));
-                }
-            }
+            // A restored package's sidecar advisory is `sidecars[]` under
+            // `--json`; a person reads it here.
+            human_warnings.extend(
+                sidecar_warning_lines(&results)
+                    .into_iter()
+                    .map(|line| ("sidecar_advisory".to_string(), line)),
+            );
 
             // ── status / exit ────────────────────────────────────────────
             // Not-installed entries never flip the exit code (see

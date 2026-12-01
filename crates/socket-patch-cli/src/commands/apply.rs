@@ -2134,7 +2134,10 @@ pub(crate) async fn run_locked(
                 // a Gradle cache copy) is `sidecars[]` under `--json`; a
                 // person reads it here, each distinct one once. An
                 // error-severity record is its package's failure and is
-                // printed with it.
+                // printed with it. A PyPI `RECORD` that was not brought in
+                // line is about its own package (which rows, and why), so
+                // that line names the package and is printed once for it;
+                // the others say the same of every package of their kind.
                 let mut advised = HashSet::new();
                 for result in &results {
                     use socket_patch_core::patch::sidecars::SidecarSeverity;
@@ -2162,8 +2165,17 @@ pub(crate) async fn run_locked(
                             SidecarSeverity::Warning => "Warning",
                             SidecarSeverity::Error => continue,
                         };
-                        if advised.insert(advisory.message.clone()) {
-                            eprintln!("{label}: {}", advisory.message);
+                        let line = if advisory.code == SidecarAdvisoryCode::PypiRecordStale {
+                            format!(
+                                "{}: {}",
+                                normalize_purl(&result.package_key),
+                                advisory.message
+                            )
+                        } else {
+                            advisory.message.clone()
+                        };
+                        if advised.insert(line.clone()) {
+                            eprintln!("{label}: {line}");
                         }
                     }
                 }

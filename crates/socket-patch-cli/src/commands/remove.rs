@@ -1069,6 +1069,14 @@ pub async fn run(args: RemoveArgs) -> i32 {
                     })
                     .collect();
                 print_run_warnings(&args.common, &rollback_warnings);
+                // A restored package's sidecar advisory (a PyPI `RECORD`
+                // that could not be put back): said here as `rollback`
+                // says it. The envelope has no `sidecars[]`.
+                if loud {
+                    for line in super::rollback::sidecar_warning_lines(&outcome.results) {
+                        eprintln!("Warning: {line}");
+                    }
+                }
 
                 if loud {
                     // Vendor-owned targets say nothing here: the vendored
