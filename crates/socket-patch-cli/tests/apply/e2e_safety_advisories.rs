@@ -543,6 +543,21 @@ fn pypi_apply_rewrites_record_rows_and_rollback_restores_them() {
         serde_json::json!([{ "path": RECORD_REL, "action": "rewritten" }])
     );
     assert!(records[0].get("advisory").is_none(), "{env}");
+
+    // `remove` rolls back the same way: apply the patch again, then remove
+    // it, and RECORD is what pip wrote once more.
+    pip_install_with_record_and_patch(
+        cwd,
+        &site_packages,
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+    );
+    apply_and_parse(cwd, &site_packages, &[]);
+    assert_eq!(read_record(), patched);
+    let (code, env) = record_run(cwd, &site_packages, "remove", &[RECORD_PURL, "--yes"], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_ORIGINAL);
+    assert!(!added.exists());
+    assert_eq!(read_record(), original);
 }
 
 /// PyPI: a row that does not describe the file as it was before the patch

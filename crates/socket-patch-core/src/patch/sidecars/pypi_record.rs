@@ -538,7 +538,7 @@ fn payload(rewritten: Option<String>, advisory: Option<SidecarAdvisory>) -> Opti
     })
 }
 
-/// The PyPI arm of [`super::dispatch_fixup_with`]: bring the `RECORD` rows
+/// The PyPI arm of [`super::dispatch_fixup_after`]: bring the `RECORD` rows
 /// of the files `patched` in line with them, `pre` being what [`snapshot`]
 /// read before the write.
 ///
@@ -1251,6 +1251,28 @@ mod tests {
         let payload = site.apply(&[("demo/mod.py", PATCHED)]).await.unwrap();
         assert!(payload.advisory.is_none());
         assert_eq!(site.verify_hashed_rows(), 1);
+    }
+
+    /// A rollback that stopped between restoring the file and writing
+    /// `RECORD` leaves rows of the patched bytes over the release's file.
+    /// The patch is still recorded, so an apply (which finds the row
+    /// already describing what it writes) followed by a rollback puts the
+    /// installer's row back.
+    #[tokio::test]
+    async fn a_record_left_stale_by_an_interrupted_rollback_is_repaired_by_apply_then_rollback() {
+        let site = Site::new();
+        site.put("demo/mod.py", ORIGINAL);
+        site.set_record(&format!("{}\n", row("demo/mod.py", PATCHED)));
+
+        assert!(site.apply(&[("demo/mod.py", PATCHED)]).await.is_none());
+        assert_eq!(site.verify_hashed_rows(), 1);
+
+        let payload = site
+            .roll_back(&[("demo/mod.py", Some(ORIGINAL))])
+            .await
+            .unwrap();
+        assert!(payload.advisory.is_none());
+        assert_eq!(site.record(), format!("{}\n", row("demo/mod.py", ORIGINAL)));
     }
 
     /// Without the bytes a file held before the write, a row that

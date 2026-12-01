@@ -1018,16 +1018,24 @@ keeps it in line with the files it patches, and `rollback` / `remove` put it bac
   `warning`) is emitted by `apply` only when some row of a patched file was left as it was, and
   its message ends with the reason; it rides beside `files` when other rows were rewritten, and
   alone (`files: []`) when none was. `rollback` reports it only when rows that describe the
-  patched files could not be written back. Without `--json`, `apply` and `rollback` print the
+  patched files could not be written back. `remove` puts the rows back as `rollback` does; its
+  envelope carries no `sidecars[]` (for any ecosystem). Without `--json`, `apply` and `rollback` print the
   advisory as a `Warning:` line on stderr, each distinct one once and muted by `--silent` (see
   "`sidecars[]` and failure"); a `RECORD` brought in line prints nothing.
 - **Not rewritten by a run that writes no file.** `apply` over files that are already patched, and
   `rollback` over files that are already original, leave `RECORD` alone: without the bytes a file
-  held before, a row that disagrees with it cannot be told from one somebody else wrote. A
-  `RECORD` left stale by a release without this rewrite (or by a run killed between its last
-  rename and the `RECORD` write) therefore stays stale across re-runs of `apply`, with no
-  advisory; `socket-patch rollback` followed by `socket-patch apply` brings it in line, as does a
-  reinstall of the package followed by `apply`.
+  held before, a row that disagrees with it cannot be told from one somebody else wrote. Two
+  states are therefore not repaired by running the same command again, and neither is reported:
+  - *Rows of the release's bytes over patched files*: an environment patched by a release without
+    this rewrite, or an `apply` killed between its last rename and the `RECORD` write.
+    `socket-patch rollback` followed by `socket-patch apply` brings it in line (the rollback
+    leaves the rows, which are right again, and the apply rewrites them).
+  - *Rows of the patched bytes over restored files*: a `rollback` killed between its last rename
+    and the `RECORD` write (the manifest still records the patch). `socket-patch apply` followed
+    by `socket-patch rollback` brings it in line (the apply finds the rows describing what it
+    writes, and the rollback puts them back).
+
+  Reinstalling the package (then `apply`, to patch it again) repairs either.
 - A dry run and `apply --check` never write `RECORD`. `.pyc` rows are not touched (the bytecode of
   a patched module is deleted, and Python compiles it again on import).
 
