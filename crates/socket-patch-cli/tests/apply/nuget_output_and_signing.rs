@@ -17,7 +17,7 @@
 //!   own beside the package's (a `Note:` line naming the package for a
 //!   person), on the run that writes the assembly.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use socket_patch_core::patch::sidecars::nuget_signing::fixtures::{assembly, Assembly};
 use wiremock::matchers::{method, path, path_regex};
@@ -365,7 +365,7 @@ fn rollback_names_output_copies_that_still_hold_the_patch() {
 #[test]
 fn output_behind_a_symbolic_link_is_not_read() {
     let project = Project::new();
-    let outside: &Path = project.cwd.parent().unwrap();
+    let outside = project.cwd.parent().unwrap();
     let real = outside.join("elsewhere").join("Debug");
     std::fs::create_dir_all(&real).unwrap();
     std::fs::write(real.join("Newtonsoft.Json.dll"), &project.original).unwrap();
