@@ -1561,9 +1561,16 @@ the model is **not uniform** today:
     with no other copy is `package_not_installed`, as any package that is not installed: a calm
     skip (exit 0) when the project's lock resolves it, which is a fresh clone before
     `bundle install`, and the all-miss error (exit 1) when no lock resolves it and no other
-    targeted patch matched. The discovery crawl of `scan --mode agent` is not narrowed by this
-    rule: it can still select and download a patch for such a copy, which the apply then reports
-    as not installed.
+    targeted patch matched.
+
+  `scan --mode agent` selects by the same rule, so that it never records a patch its apply step
+  then reports as not installed. A gem whose every copy is one `apply` does not write, and that
+  the project's lock does not list, is another project's and is no candidate: it is not counted
+  (`scannedPackages`), queried or shown, and nothing is downloaded or recorded for it. A gem the
+  lock does list stays a candidate: its patch is recorded, and the apply step reports it
+  `package_not_installed` (lockfile-only, exit 0) until `bundle install` puts it in the path. The
+  prune pass (`--prune` / `--sync`) still counts such a copy as installed, so a record an earlier
+  release wrote for it is kept until `rollback` or `remove` restores the copy.
 
   `apply --check` and `vex` judge the same copies. `rollback` and `remove` resolve without this
   rule: they restore every copy they find in the `gem env` homes, because a release before this

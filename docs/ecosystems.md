@@ -5138,6 +5138,11 @@ and follows the same principle. It writes the copies Bundler loads for the proje
   the patched code too. Set a `path` (the `bundle config` line above) to keep the patch inside the
   project.
 
+An agent-mode scan selects patches by the same rule. A gem that is only in a shared gem home,
+and that `Gemfile.lock` doesn't list, is another project's: the scan doesn't report it, and
+downloads and records no patch for it. A gem the lock does list is the project's even before it
+is installed, so the scan records its patch.
+
 On a fresh clone with a `path`, run `bundle install` before `apply`. Before it the path holds no
 gem, so `apply` patches nothing and reports the gems as not installed (`0 of 1 targeted patch
 applied, 0 already patched, 1 not found on disk`). It exits 0 when `Gemfile.lock` lists them.
@@ -5148,8 +5153,10 @@ Releases up to 5.1.0 patched a copy in a shared gem home under a `path` as well.
 `remove` still restore such a copy when they find it. Once `vendor/bundle` holds the project's
 gems they look only there too: `rollback` then keeps the patch recorded and warns that the shared
 copy is still patched, naming the command that restores it (`socket-patch rollback <purl> -g`).
-`apply --global` patches the gems in the shared gem homes whatever the project's Bundler settings
-are.
+A manifest written by such a release may still record a patch for a gem of another project:
+`apply` now reports it as not installed, and `socket-patch rollback <purl>` restores that copy
+and removes the record. `apply --global` patches the gems in the shared gem homes whatever the
+project's Bundler settings are.
 
 ## Ruby gems: gems vendored mode refuses
 
