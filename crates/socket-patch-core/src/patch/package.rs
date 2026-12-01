@@ -74,7 +74,11 @@ pub(crate) fn canonical_member_key(name: &str) -> Option<String> {
     Some(segs.join("/"))
 }
 
-/// Read a `.tar.gz` archive into a map of `normalized_path -> bytes`.
+/// Read a `.tar.gz` archive into a map of `normalized_path -> bytes`: the
+/// regular files under `package/`, keyed by the rest of their path. An
+/// entry anywhere else is held to the same path-safety gate and size
+/// limits and then left out, since an npm-family installer writes it
+/// somewhere else or nowhere.
 ///
 /// Returns an error if any entry path is absolute or contains `..`
 /// components. Symlinks and other non-regular entries are silently
@@ -868,6 +872,16 @@ fn members_of_tar<R: Read>(
             ));
         }
 
+        // The installers drop the first path segment of every entry,
+        // whatever it is, and an entry that has none. Only what is under
+        // `package/` lands where this map keys it, so nothing else is read
+        // into it: an entry named `lib/util.js` or `index.js`, keyed as it
+        // is named, would stand in for `package/lib/util.js` or
+        // `package/index.js`, where no installer writes it.
+        if strip_package_prefix && !path_str.starts_with("package/") {
+            continue;
+        }
+
         out.insert(normalized, read_member(&mut entry, size)?);
     }
 
@@ -959,7 +973,7 @@ mod tests {
             &archive,
             &[
                 ("package/index.js", b"patched index"),
-                ("lib/util.js", b"patched util"),
+                ("package/lib/util.js", b"patched util"),
             ],
         );
 
@@ -968,6 +982,52 @@ mod tests {
         // The "package/" prefix is stripped.
         assert_eq!(map.get("index.js").unwrap(), b"patched index");
         assert_eq!(map.get("lib/util.js").unwrap(), b"patched util");
+    }
+
+    /// The installers drop the first segment of an entry's path whatever
+    /// it is, and an entry that has none: `lib/util.js` is installed as
+    /// `util.js`, and `index.js` at the root is not installed. The decoder
+    /// used to key both as they are named, where they stood in for
+    /// `package/lib/util.js` and `package/index.js`: a tarball held the
+    /// original file under `package/` and the patched bytes beside it, and
+    /// the patched bytes were what got hashed. Only what is under
+    /// `package/` is read.
+    #[test]
+    fn the_decoder_reads_only_what_is_under_package() {
+        let original = raw_tar(&[
+            ("package/index.js", FILE, b"original"),
+            ("package/lib/util.js", FILE, b"original"),
+        ]);
+        for beside in [
+            raw_tar(&[("index.js", FILE, b"patched")]),
+            raw_tar(&[("lib/util.js", FILE, b"patched")]),
+            raw_tar(&[("./index.js", FILE, b"patched")]),
+            raw_tar(&[("other/index.js", FILE, b"patched")]),
+            raw_tar(&[("PACKAGE/index.js", FILE, b"patched")]),
+            raw_tar(&[("packages/index.js", FILE, b"patched")]),
+        ] {
+            let tgz = gzip(&[&original[..], &beside, &[0u8; 1024]].concat());
+            let map = read_archive_bytes_to_map(&tgz).unwrap();
+            assert_eq!(map.len(), 2, "{:?}", map.keys());
+            assert_eq!(map["index.js"], b"original");
+            assert_eq!(map["lib/util.js"], b"original");
+        }
+        // An entry that is left out is still held to the path-safety gate
+        // and to the limits.
+        let unsafe_path = gzip(&[&original[..], &raw_tar(&[("../x.js", FILE, b"x")])].concat());
+        assert!(matches!(
+            read_archive_bytes_to_map(&unsafe_path),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        let claim = gzip(&[&original[..], &raw_entry(b"big.bin", 1 << 30, b"tiny")].concat());
+        assert!(too_large(read_archive_bytes_to_map(&claim)).starts_with("it unpacks to at least"));
+        // A source distribution is read without the prefix: nothing of
+        // this applies to it.
+        let sdist = raw_tar_gz(&[("six-1.16.0/six.py", FILE, b"x")]);
+        assert_eq!(
+            read_sdist_tar_bytes_to_map_strict(&sdist).unwrap()["six-1.16.0/six.py"],
+            b"x"
+        );
     }
 
     /// Craft a single-entry ustar archive with `name` written verbatim
@@ -1199,13 +1259,21 @@ mod tests {
         // tar `Builder` would otherwise normalize the prefix away).
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("arc.tar.gz");
-        write_raw_archive(&archive, b"./lib/util.js", b"ok");
+        write_raw_archive(&archive, b"package/./lib/util.js", b"ok");
 
         let map = read_archive_to_map(&archive).unwrap();
         // The entry survives validation (the `./` segment is preserved in the
         // key, matching the existing non-canonicalizing behavior).
         assert_eq!(map.len(), 1, "curdir-prefixed real path must be accepted");
-        assert_eq!(map.values().next().map(|v| v.as_slice()), Some(&b"ok"[..]));
+        assert_eq!(
+            map.get("./lib/util.js").map(Vec::as_slice),
+            Some(&b"ok"[..])
+        );
+
+        // The same in front of the archive's first segment: accepted, and
+        // not under `package/`.
+        write_raw_archive(&archive, b"./lib/util.js", b"ok");
+        assert!(read_archive_to_map(&archive).unwrap().is_empty());
     }
 
     /// A FIFO planted at the archive path must be rejected promptly with an
@@ -1285,7 +1353,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("rt.tar.gz");
         let original: &[u8] = b"hello world";
-        write_archive(&archive, &[("only.txt", original)]);
+        write_archive(&archive, &[("package/only.txt", original)]);
         let map = read_archive_to_map(&archive).unwrap();
         assert_eq!(map.get("only.txt").map(|v| v.as_slice()), Some(original));
     }
@@ -1661,7 +1729,7 @@ mod tests {
 
     /// The four ways a tarball got the patched bytes past the decoder and
     /// the original bytes installed that the second review of the check
-    /// found, and three more of the same kind. In each the decoder reads
+    /// found, and three more of the same kind. In each the decoder read
     /// the patched bytes for the patched file, and npm 11.19.1 or Yarn
     /// 1.22.19 (the one named) installs the original.
     #[test]
@@ -1694,6 +1762,7 @@ mod tests {
         let original = file("package/index.js", b"original");
         let patched = file("package/index.js", b"patched");
 
+        // (who installs the original, the patched file, the entries, why)
         let shapes: Vec<(&str, &str, Vec<Vec<u8>>, &str)> = vec![
             (
                 "npm, Yarn 1: a long name, a global PAX comment, then the patched entry, which \
@@ -1824,9 +1893,15 @@ mod tests {
         let mut wrong = Vec::new();
         for (label, patched_file, entries, why) in shapes {
             let tgz = gzip(&[&package_json[..], &entries.concat(), &marker].concat());
-            // What the hash check is given for the patched file.
+            // What the hash check is given for the patched file: the
+            // patched bytes, but for an entry outside `package/`, which
+            // the decoder no longer reads.
             let decoded = read_archive_bytes_to_map(&tgz).unwrap();
-            assert_eq!(decoded[patched_file], b"patched", "{label}");
+            let read = match why.ends_with("is not under `package/`") {
+                true => &b"original"[..],
+                false => b"patched",
+            };
+            assert_eq!(decoded[patched_file], read, "{label}");
             let verdict = non_canonical(&tgz, &[format!("package/{patched_file}")]);
             if !matches!(&verdict, Ok(Some(said)) if said == why) {
                 wrong.push(format!("{label}: {verdict:?}"));

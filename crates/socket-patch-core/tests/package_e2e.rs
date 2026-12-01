@@ -127,13 +127,17 @@ fn read_archive_to_map_strips_package_prefix() {
         &archive,
         &[
             ("package/index.js", b"patched index"),
-            ("lib/util.js", b"patched util"),
+            ("package/lib/util.js", b"patched util"),
+            // Outside `package/`: an installer drops the first segment, so
+            // this is `util.js` to it and no `lib/util.js`.
+            ("lib/util.js", b"elsewhere"),
+            ("index.js", b"elsewhere"),
         ],
     );
 
     let map = read_archive_to_map(&archive).unwrap();
     assert_eq!(map.len(), 2);
-    // `package/` prefix removed; `lib/` kept verbatim.
+    // `package/` prefix removed; what is outside `package/` is not read.
     assert_eq!(map.get("index.js").unwrap(), b"patched index");
     assert_eq!(map.get("lib/util.js").unwrap(), b"patched util");
 }
@@ -241,7 +245,13 @@ fn read_archive_to_map_skips_symlinks_but_keeps_regular_siblings() {
 
     // Mixed archive carrying both a regular file and a symlink.
     let mixed = tmp.path().join("mixed.tar.gz");
-    write_archive_with_regular_and_symlink(&mixed, "real.js", b"real bytes", "link", "target");
+    write_archive_with_regular_and_symlink(
+        &mixed,
+        "package/real.js",
+        b"real bytes",
+        "package/link",
+        "target",
+    );
     let map = read_archive_to_map(&mixed).unwrap();
     assert_eq!(map.len(), 1, "only the regular file survives: {map:?}");
     assert_eq!(
