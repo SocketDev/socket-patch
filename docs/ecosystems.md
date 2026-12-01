@@ -5172,11 +5172,13 @@ RUN bundle install
 
 A vendored run says so in its next steps when the project root has a `Dockerfile` or
 `Containerfile` whose stage runs `bundle install` after copying the `Gemfile` or its lock
-(`Gemfile*`, `gems.rb`, `gems.locked`) and before copying the project (`COPY . .`) or
-`.socket`. The check reads the instructions as written: it does not expand build arguments,
-read `.dockerignore`, look at a `RUN` with a bind mount, or read a Dockerfile in another
-directory or under another name. A `.dockerignore` that excludes `.socket` breaks the build
-the same way, also when the whole project is copied first.
+(also as `Gemfile*`) and before copying the project (`COPY . .`), `.socket`, `.socket/vendor`
+or `.socket/vendor/gem`. A stage built on an earlier stage of the file (`FROM base AS build`)
+starts with what that stage copied. The check reads the instructions as written: it does not
+expand build arguments, read `.dockerignore`, check where a copy of `.socket` puts it, judge
+a `RUN` that has a bind mount or sets `BUNDLE_GEMFILE=`, or read
+a Dockerfile in another directory or under another name. A `.dockerignore` that excludes
+`.socket` breaks the build the same way, also when the whole project is copied first.
 
 Hosted mode needs only the two files in that step (the patched gems come from the patch
 registry), and agent mode changes neither file.
