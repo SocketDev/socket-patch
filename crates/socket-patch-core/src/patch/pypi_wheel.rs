@@ -47,8 +47,8 @@
 //! and through
 //! [`select_installed_variants`](crate::patch::apply::select_installed_variants)
 //! `apply --check`, `scan`, `get`, `rollback` and `vex`. `vendor` commits
-//! one artifact per package, so there the copy's own record is the only
-//! one vendored ([`own_wheel_record`]).
+//! one artifact per package, so its installed-variant probe takes the
+//! copy's own record and no other ([`own_wheel_record`]).
 //!
 //! A copy with no `WHEEL` metadata (an `.egg-info` install), or one whose
 //! tags cannot be read, names no wheel. No record is its own, and only a

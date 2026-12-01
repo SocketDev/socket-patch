@@ -3423,12 +3423,12 @@ impl<'a> CandidateGates<'a> {
         let ledger_answers_probe =
             lookup_entry(&ledger.entries, candidate).is_some_and(|e| e.uuid == record.uuid);
         let mut superseded = false;
-        // A PyPI copy says which wheel it was installed from, and one
-        // artifact is vendored for a package: the record made from that
-        // wheel, not the sdist's or another wheel's beside it. This asks
-        // no file, so `--force` does not skip it.
-        if probe_applicable && !ledger_answers_probe {
+        if probe_applicable && !self.force && !ledger_answers_probe {
             if let StagedSource::Installed(dir) = group.staged {
+                // A PyPI copy says which wheel it was installed from, and
+                // that wheel's record is the installed variant: the
+                // sdist's or another wheel's beside it is not vendored.
+                // Part of the probe, so `--force` vendors every record.
                 let candidates = group.candidates.iter().map(String::as_str);
                 if socket_patch_core::patch::pypi_wheel::own_wheel_record(dir, candidates)
                     .await
@@ -3436,10 +3436,6 @@ impl<'a> CandidateGates<'a> {
                 {
                     return CandidateVerdict::Skip;
                 }
-            }
-        }
-        if probe_applicable && !self.force && !ledger_answers_probe {
-            if let StagedSource::Installed(dir) = group.staged {
                 if let Some((file, info)) = representative_file(&record.files) {
                     if !variant_matches_installed(Some(
                         &verify_file_patch(dir, file, info).await.status,
@@ -6739,8 +6735,9 @@ mod variant_probe_tests {
     /// probe, was admitted beside the wheel's, and then failed in the
     /// backend ("prebuilt wheel ... does not carry the patched files at
     /// their recorded paths"). The copy's `WHEEL` names the wheel it came
-    /// from, and that wheel's record alone is vendored (#2194), under
-    /// `--force` too. A copy that names no wheel is probed as before.
+    /// from, and that wheel's record alone is vendored (#2194). `--force`
+    /// bypasses the probe, this part of it included, and a copy that
+    /// names no wheel is probed as before.
     #[tokio::test]
     async fn a_wheels_install_vendors_its_wheels_record_and_not_the_sdists() {
         const OWN: &str = "pkg:pypi/foo@1.0.0?artifact_id=py3-none-any-whl";
@@ -6798,17 +6795,17 @@ mod variant_probe_tests {
             .await;
 
             let acted_on = |purl: &str| env.events.iter().any(|e| e.purl.as_deref() == Some(purl));
+            let case = format!("names its wheel: {names_its_wheel}, --force: {force}");
             assert!(
                 acted_on(OWN),
-                "names its wheel: {names_its_wheel}, --force: {force}: the wheel's record reaches \
-                 the backend;                  events: {:?}",
+                "{case}: the wheel's record reaches the backend; events: {:?}",
                 env.events
             );
             assert_eq!(
                 acted_on(SOURCE),
-                !names_its_wheel,
-                "names its wheel: {names_its_wheel}, --force: {force}: the sdist's record is left \
-                 out exactly                  when the copy says which wheel it came from; events: {:?}",
+                !names_its_wheel || force,
+                "{case}: the sdist's record is left out exactly when the copy says which \
+                 wheel it came from and the probe runs; events: {:?}",
                 env.events
             );
         }
