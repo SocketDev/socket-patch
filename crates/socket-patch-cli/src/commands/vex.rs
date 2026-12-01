@@ -2844,10 +2844,16 @@ fn omission_phrase(reason: &str) -> &'static str {
         "vendor_artifact_missing" => "the vendored artifact is missing",
         "vendor_artifact_unreadable" => "the vendored artifact cannot be read",
         "vendor_artifact_too_large" => {
-            "the vendored artifact is past the limits it is read within (200,000 entries, or \
-             100 times its own size inflated and 1 GiB for a jar, 512 MiB for a tarball, wheel \
-             or .nupkg), so its contents were not checked; run socket-patch repair to restore \
-             the recorded artifact"
+            // The numbers are the limits themselves, not a copy of them.
+            static PHRASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            PHRASE.get_or_init(|| {
+                format!(
+                    "the vendored artifact is past the limits it is read within ({}), so its \
+                     contents were not checked; run socket-patch repair to restore the recorded \
+                     artifact",
+                    socket_patch_core::vendor::archive_limits_summary()
+                )
+            })
         }
         "vendor_artifact_non_canonical" => {
             "the vendored tarball holds a second entry the package manager would extract \

@@ -164,18 +164,16 @@ pub fn read_archive_bytes_to_map_strict(
     read_archive_from_reader(bytes, &budget_of(bytes), true, true)
 }
 
-/// [`read_archive_bytes_to_map`] keyed the way npm-family installers
-/// extract a tarball: the first path segment stripped whatever its name
-/// (`package/`, `left-pad-1.3.0/` from `git archive --prefix`, a GitHub
-/// release's `<repo>-<tag>/`), where the lenient decoder strips only a
-/// literal `package/` (#1516). A member that two different roots both
-/// spell is dropped: which one the installer keeps depends on archive
-/// order, which the map does not record. Members directly at the archive
-/// root (no first segment to strip) are dropped too.
-pub(crate) fn read_archive_bytes_to_map_any_root(
-    bytes: &[u8],
-) -> Result<HashMap<String, Vec<u8>>, ArchiveError> {
-    let raw = read_archive_from_reader(bytes, &budget_of(bytes), false, false)?;
+/// The members `raw`, keyed by their whole paths, keyed the way
+/// npm-family installers extract a tarball: the first path segment
+/// stripped whatever its name (`package/`, `left-pad-1.3.0/` from
+/// `git archive --prefix`, a GitHub release's `<repo>-<tag>/`), where the
+/// lenient decoder strips only a literal `package/` (#1516). A member that
+/// two different roots both spell is dropped: which one the installer
+/// keeps depends on archive order, which the map does not record. Members
+/// directly at the archive root (no first segment to strip) are dropped
+/// too.
+fn fold_any_root(raw: HashMap<String, Vec<u8>>) -> HashMap<String, Vec<u8>> {
     let mut out: HashMap<String, Vec<u8>> = HashMap::new();
     let mut ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut roots: HashMap<String, String> = HashMap::new();
@@ -199,7 +197,7 @@ pub(crate) fn read_archive_bytes_to_map_any_root(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// The first of `files` (package-relative paths, as a patch record keys
@@ -357,9 +355,49 @@ fn read_archive_from_reader<R: Read>(
     // byte past the budget fails the read, and the walk with it: a reader
     // that only stopped there would hand the tar parser an end of input,
     // which between two entries reads as the end of the archive.
+    read_archive_from_reader_keeping(reader, budget, strict, strip_package_prefix, &|_| true)
+}
+
+/// [`read_archive_from_reader`] that holds only the members `keep` takes,
+/// by the key the map would give them. Every entry is still walked, and
+/// counted and inflated within `budget`, so the outcome is the one of the
+/// full read: the same error, or the same members less those not kept.
+fn read_archive_from_reader_keeping<R: Read>(
+    reader: R,
+    budget: &Budget,
+    strict: bool,
+    strip_package_prefix: bool,
+    keep: &dyn Fn(&str) -> bool,
+) -> Result<HashMap<String, Vec<u8>>, ArchiveError> {
     let mut inflated = Bounded::new(GzDecoder::new(reader), budget);
-    let members = members_of_tar(&mut inflated, budget, strict, strip_package_prefix);
+    let members = members_of_tar(&mut inflated, budget, strict, strip_package_prefix, keep);
     within_budget(members, &inflated, budget)
+}
+
+/// The member `name` of the npm tarball `bytes` as
+/// [`read_archive_bytes_to_map`] holds it, and no other member. For a
+/// caller that wants the manifest of a package: a tarball that unpacks to
+/// 800 MiB is not held to read the name in its `package.json`.
+pub fn read_archive_member(bytes: &[u8], name: &str) -> Result<Option<Vec<u8>>, ArchiveError> {
+    let mut members =
+        read_archive_from_reader_keeping(bytes, &budget_of(bytes), false, true, &|key| {
+            key == name
+        })?;
+    Ok(members.remove(name))
+}
+
+/// [`read_archive_member`] of a tarball under any top-level directory
+/// ([`fold_any_root`]).
+pub(crate) fn read_archive_member_any_root(
+    bytes: &[u8],
+    name: &str,
+) -> Result<Option<Vec<u8>>, ArchiveError> {
+    let raw = read_archive_from_reader_keeping(bytes, &budget_of(bytes), false, false, &|key| {
+        key.trim_start_matches("./")
+            .split_once('/')
+            .is_some_and(|(_, rest)| rest.trim_start_matches('/') == name)
+    })?;
+    Ok(fold_any_root(raw).remove(name))
 }
 
 /// [`read_archive_from_reader`] over the tar stream `inflated`.
@@ -368,6 +406,7 @@ fn members_of_tar<R: Read>(
     budget: &Budget,
     strict: bool,
     strip_package_prefix: bool,
+    keep: &dyn Fn(&str) -> bool,
 ) -> Result<HashMap<String, Vec<u8>>, ArchiveError> {
     let mut tar = Archive::new(inflated);
 
@@ -501,7 +540,11 @@ fn members_of_tar<R: Read>(
             ));
         }
 
-        out.insert(normalized, read_member(&mut entry, size)?);
+        // A member that is not kept is not read: the walk passes over its
+        // content, which is inflated and counted all the same.
+        if keep(&normalized) {
+            out.insert(normalized, read_member(&mut entry, size)?);
+        }
     }
 
     Ok(out)
@@ -1317,6 +1360,70 @@ mod tests {
             why.starts_with("it unpacks to more than 64 MiB, over 100 times its own size ("),
             "{why}"
         );
+    }
+
+    /// One member of a tarball is read as the member map holds it, and
+    /// the others are not held: a caller that wants a package's manifest
+    /// does not hold a package of 800 MiB for it. The walk is the same, so
+    /// the same tarballs fail, by the same errors.
+    #[test]
+    fn one_member_is_read_without_the_others() {
+        let big = crate::patch::archive_limits::noise(3 * MIB);
+        let tgz = raw_tar_gz(&[
+            ("package/package.json", FILE, b"{\"name\":\"first\"}"),
+            ("package/big.bin", FILE, &big[..]),
+            ("package/package.json", FILE, b"{\"name\":\"last\"}"),
+        ]);
+        let whole = read_archive_bytes_to_map(&tgz).unwrap();
+        assert_eq!(whole.len(), 2);
+        assert_eq!(
+            read_archive_member(&tgz, "package.json").unwrap().as_ref(),
+            whole.get("package.json")
+        );
+        assert_eq!(whole["package.json"], b"{\"name\":\"last\"}");
+        assert_eq!(read_archive_member(&tgz, "absent.js").unwrap(), None);
+        let kept =
+            read_archive_from_reader_keeping(&tgz[..], &budget_of(&tgz), false, true, &|key| {
+                key == "package.json"
+            })
+            .unwrap();
+        assert_eq!(kept.len(), 1, "the 3 MiB member is not held");
+
+        // Under another top-level directory, and under two of them.
+        let rooted = raw_tar_gz(&[
+            ("left-pad-v1/package.json", FILE, b"{\"name\":\"rooted\"}"),
+            ("left-pad-v1/big.bin", FILE, &big[..]),
+        ]);
+        assert_eq!(
+            read_archive_member_any_root(&rooted, "package.json").unwrap(),
+            Some(b"{\"name\":\"rooted\"}".to_vec())
+        );
+        assert_eq!(read_archive_member(&rooted, "package.json").unwrap(), None);
+        let two_roots = raw_tar_gz(&[
+            ("a/package.json", FILE, b"{}"),
+            ("b/package.json", FILE, b"{}"),
+        ]);
+        assert_eq!(
+            read_archive_member_any_root(&two_roots, "package.json").unwrap(),
+            None
+        );
+
+        // The limits hold for what is passed over: a member that is not
+        // kept, and declares more than the tarball may unpack to.
+        let mut over = raw_tar(&[("package/package.json", FILE, b"{}")]);
+        over.extend_from_slice(&ustar_block(b"package/big.bin", FILE, 80 * MIB as u64));
+        let tgz = gzip(&over);
+        let full = read_archive_bytes_to_map(&tgz).unwrap_err();
+        let one = read_archive_member(&tgz, "package.json").unwrap_err();
+        assert!(full.is_too_large() && one.is_too_large(), "{full} / {one}");
+        assert_eq!(full.to_string(), one.to_string());
+        // And an entry that fails the read fails it for one member too.
+        let unsafe_path = raw_tar_gz(&[
+            ("package/package.json", FILE, b"{}"),
+            ("/etc/passwd", FILE, b"x"),
+        ]);
+        assert!(read_archive_bytes_to_map(&unsafe_path).is_err());
+        assert!(read_archive_member(&unsafe_path, "package.json").is_err());
     }
 
     /// The size in a member's header is its author's claim. Before any of

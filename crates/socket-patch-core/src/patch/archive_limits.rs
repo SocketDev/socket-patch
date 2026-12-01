@@ -226,7 +226,7 @@ impl Budget {
             format!(
                 "{unpacks_to}, over {} times its own size ({}) and the {} every archive may use",
                 limits.max_inflate_ratio,
-                size(self.archive_len),
+                own_size(self.archive_len),
                 size(limits.ratio_floor_bytes)
             )
         }
@@ -250,6 +250,29 @@ pub(crate) fn larger_on_disk(archive_len: u64, max: u64) -> String {
         size(archive_len),
         size(max)
     )
+}
+
+/// The limits in words, for a message that states them.
+pub(crate) fn summary() -> String {
+    format!(
+        "{MAX_ENTRIES} entries, or {} unpacked and {MAX_INFLATE_RATIO} times its own size",
+        size(MAX_INFLATED_BYTES)
+    )
+}
+
+/// An archive's own size, where an error states a multiple of it: to a
+/// tenth of a MiB, rounded down. Rounded up to a whole MiB, an archive of
+/// 1.2 MiB read as one of 2 MiB, whose allowance would be 200 MiB and not
+/// the 120 MiB it was held to.
+fn own_size(bytes: u64) -> String {
+    let (whole, rest) = (bytes / MIB, bytes % MIB);
+    if whole == 0 {
+        format!("{} KiB", bytes.div_ceil(KIB))
+    } else if rest == 0 {
+        format!("{whole} MiB")
+    } else {
+        format!("{whole}.{} MiB", rest * 10 / MIB)
+    }
 }
 
 /// `bytes` rounded up to whole KiB below 1 MiB and to whole MiB above, so a
@@ -398,6 +421,24 @@ mod tests {
         assert_eq!(
             capped.exceeded(Unpacked::Unknown),
             "it unpacks to more than 1024 MiB, the limit for one archive"
+        );
+
+        // An archive's own size is shown to a tenth of a MiB, rounded
+        // down: one of 1.2 MiB is allowed 120 MiB, and is not "2 MiB".
+        let odd = limits.budget(MIB + 205 * KIB);
+        assert_eq!(odd.bytes(), 100 * (MIB + 205 * KIB));
+        assert_eq!(
+            odd.exceeded(Unpacked::Declared(300 * MIB)),
+            "it unpacks to 300 MiB, over 100 times its own size (1.2 MiB) and the 64 MiB every \
+             archive may use"
+        );
+        assert_eq!(own_size(2 * MIB), "2 MiB");
+        assert_eq!(own_size(2 * MIB - 1), "1.9 MiB");
+        assert_eq!(own_size(80 * KIB), "80 KiB");
+        // The limits in words are the constants.
+        assert_eq!(
+            summary(),
+            "200000 entries, or 1024 MiB unpacked and 100 times its own size"
         );
 
         // A small archive is held to its own size.

@@ -139,9 +139,9 @@ pub use state::{
     LEDGER_GITIGNORED, VENDOR_STATE_REL,
 };
 pub use verify::{
-    artifact_is_file_shaped, check_vendored_artifact, compute_dir_inventory,
-    compute_package_dir_inventory, describe_artifact_failure, file_sha256_hex,
-    vendored_jar_versioned_copies, ArtifactHealth, VendoredJarCopies,
+    archive_limits_summary, artifact_is_file_shaped, check_vendored_artifact,
+    compute_dir_inventory, compute_package_dir_inventory, describe_artifact_failure,
+    file_sha256_hex, vendored_jar_versioned_copies, ArtifactHealth, VendoredJarCopies,
 };
 // The hosted→vendored takeover refuses a berry project the backend would
 // refuse BEFORE it reverts the hosted redirect.
@@ -630,30 +630,34 @@ fn fallback_scans_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
 /// entry the caps reject — falls back to an exhaustive index scan, which is
 /// what keeps the result identical to reading every entry: the name path only ever admits an entry whose hash IS one of
 /// the wanted ones, and the scan then supplies every hash still outstanding.
+/// The entry's bytes, or `None` when either cap rejects it.
+///
+/// SECURITY: `size` is only the archive-DECLARED uncompressed size; the
+/// entry reader is bounded solely by the COMPRESSED size, so a zip bomb
+/// can declare a tiny size (past the gate) yet decompress far beyond the
+/// cap. Bound the decompressed read itself and drop any entry that
+/// overflows, before its bytes are all in memory.
+fn capped(size: u64, entry: &mut impl std::io::Read, most: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    if size > most {
+        return None;
+    }
+    // Nothing is reserved on the declared size. It is the archive's claim:
+    // up to what the whole archive may unpack to, for each of its entries,
+    // and a reservation the machine cannot make aborts the process. The
+    // buffer grows with what the entry inflates to.
+    let mut content = Vec::new();
+    entry
+        .by_ref()
+        .take(most + 1)
+        .read_to_end(&mut content)
+        .ok()?;
+    (content.len() as u64 <= most).then_some(content)
+}
+
 fn harvest_zip_blobs(path: &Path, wanted: &[(String, String)]) -> HashMap<String, Vec<u8>> {
     use crate::hash::git_sha256::compute_git_sha256_from_bytes;
-
-    /// The entry's bytes, or `None` when either cap rejects it.
-    ///
-    /// SECURITY: `size` is only the archive-DECLARED uncompressed size; the
-    /// entry reader is bounded solely by the COMPRESSED size, so a zip bomb
-    /// can declare a tiny size (past the gate) yet decompress far beyond the
-    /// cap. Bound the decompressed read itself and drop any entry that
-    /// overflows, before its bytes are all in memory.
-    fn capped(size: u64, entry: &mut impl std::io::Read, most: u64) -> Option<Vec<u8>> {
-        use std::io::Read as _;
-
-        if size > most {
-            return None;
-        }
-        let mut content = Vec::with_capacity(size as usize);
-        entry
-            .by_ref()
-            .take(most + 1)
-            .read_to_end(&mut content)
-            .ok()?;
-        (content.len() as u64 <= most).then_some(content)
-    }
 
     let mut out: HashMap<String, Vec<u8>> = HashMap::new();
     // The caller's metadata gate already refused a non-regular path; the
@@ -1394,6 +1398,22 @@ mod harvest_tests {
             .expect("central directory header");
         bytes[cd + 24..cd + 28].copy_from_slice(&forged.to_le_bytes());
         std::fs::write(path, &bytes).unwrap();
+    }
+
+    /// The size a zip entry declares reserves nothing. Each entry of a
+    /// committed archive of eleven megabytes may declare a gigabyte, and a
+    /// reservation of that size that fails (a commit limit, `ulimit -v`)
+    /// aborts the process. The buffer holds what the entry inflates to.
+    #[test]
+    fn a_zip_entry_s_declared_size_reserves_nothing() {
+        let gib = 1024 * 1024 * 1024;
+        let content = capped(gib, &mut &b"ten bytes!"[..], gib).unwrap();
+        assert_eq!(content, b"ten bytes!");
+        assert!(content.capacity() < 64 * 1024, "{}", content.capacity());
+        // Past the cap by what it declares, or by what it inflates to.
+        assert!(capped(9, &mut &[0u8; 4][..], 8).is_none());
+        assert!(capped(4, &mut &[0u8; 9][..], 8).is_none());
+        assert_eq!(capped(8, &mut &[0u8; 8][..], 8).map(|c| c.len()), Some(8));
     }
 
     /// A patched member of more than the 64 MiB one member could be is

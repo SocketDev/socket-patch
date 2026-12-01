@@ -1667,9 +1667,10 @@ async fn record_pnpm_file_copies(
                     }
                     Some(rel) => match ctx.read_advisory_bytes(&rel).await {
                         Some(bytes) => tokio::task::spawn_blocking(move || {
-                            let map =
-                                crate::patch::package::read_archive_bytes_to_map(&bytes).ok()?;
-                            serde_json::from_slice::<Value>(map.get("package.json")?).ok()
+                            let manifest =
+                                crate::patch::package::read_archive_member(&bytes, "package.json")
+                                    .ok()??;
+                            serde_json::from_slice::<Value>(&manifest).ok()
                         })
                         .await
                         .ok()

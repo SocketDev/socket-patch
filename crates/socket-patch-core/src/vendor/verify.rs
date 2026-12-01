@@ -9,8 +9,7 @@
 //! (bounded by [`crate::patch::archive_limits`] — the artifacts are
 //! committed and tamper-able, so a crafted archive must not OOM an audit).
 //! A `.jar` has its record members hashed as they are inflated, within the
-//! jar limits of [`crate::patch::jar_members`]: a jar may inflate to twice
-//! what a reader that holds every member may.
+//! same limits ([`crate::patch::jar_members`]), and is not held.
 //!
 //! Fail-closed order (each failure is a stable snake_case routing tag):
 //! `no_files` → `vendor_path_unsafe` → `vendor_uuid_mismatch` →
@@ -724,6 +723,12 @@ fn unread_tag(tag: String) -> String {
 
 /// What to say of an archive past the limits when its reader's words are
 /// not at hand.
+/// The limits an archive is read within, in words, for a message that
+/// states them.
+pub fn archive_limits_summary() -> String {
+    crate::patch::archive_limits::summary()
+}
+
 const PAST_THE_LIMITS: &str = "it holds or unpacks to more than an archive of its size may";
 
 /// Which limit the archive `bytes` is past (`name` tells a tarball from a
