@@ -2809,7 +2809,8 @@ fn omission_phrase(reason: &str) -> &'static str {
         "vendor_artifact_non_canonical" => {
             "the vendored tarball holds a second entry the package manager would extract \
              over a patched file (another top-level directory, a second spelling of the \
-             name, or a link), so what installs is not what was checked"
+             name, a link, or a name given by a header before the entry), so what installs \
+             is not what was checked"
         }
         "vendor_lock_pin_mismatch" => {
             "the lockfile pins the vendored tarball to a sha512 that is not that file's, so \

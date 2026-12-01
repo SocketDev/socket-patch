@@ -1281,8 +1281,8 @@ pub async fn describe_artifact_failure(
                 "vendor_artifact_unreadable" => "cannot be read",
                 "vendor_artifact_non_canonical" => {
                     "holds a second entry the package manager would extract over a patched \
-                     file (another top-level directory, a second spelling of the name, or a \
-                     link)"
+                     file (another top-level directory, a second spelling of the name, a \
+                     link, or a name given by a header before the entry)"
                 }
                 "vendor_inventory_mismatch" => "has files that differ from its recorded inventory",
                 _ => "failed verification",

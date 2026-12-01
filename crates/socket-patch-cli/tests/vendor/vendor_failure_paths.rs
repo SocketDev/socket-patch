@@ -1783,3 +1783,119 @@ fn check_sees_a_second_entry_past_the_first_zero_block_and_gzip_member() {
         );
     }
 }
+
+/// A second entry can be given a patched file's name by a header before it
+/// (a GNU long name, a PAX header) while its own header names another
+/// file. The installers and this crate's tar reader read such a header
+/// alike only in its usual shape: in each tarball here npm 11 writes the
+/// original bytes to `index.js`, and the check read the entry as
+/// `harmless.js` and verified. Each is `vendor_artifact_non_canonical`;
+/// a long path named the usual way checks clean.
+#[test]
+fn check_sees_a_second_entry_named_by_a_header_before_it() {
+    let fx = npm_fixture();
+    let (code, env) = vendor_cli(fx.root(), &[]);
+    assert_eq!(code, 0, "{env:#}");
+
+    // One raw tar entry: a header of type `flag`, with the ustar magic or
+    // without it, then the content padded to a block.
+    let entry = |name: &str, flag: u8, magic: bool, content: &[u8]| -> Vec<u8> {
+        let mut header = if magic {
+            tar::Header::new_ustar()
+        } else {
+            tar::Header::new_old()
+        };
+        header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::new(flag));
+        header.set_cksum();
+        let mut out = header.as_bytes().to_vec();
+        out.extend_from_slice(content);
+        out.resize(out.len() + (512 - content.len() % 512) % 512, 0);
+        out
+    };
+    let gzip = |bytes: &[u8]| -> Vec<u8> {
+        use std::io::Write as _;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    };
+    // PAX records, each `<length> <key>=<value>` and a newline.
+    let pax = |records: &[(&str, &str)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        for (key, value) in records {
+            let rest = format!(" {key}={value}\n");
+            let mut len = rest.len() + 1;
+            while len.to_string().len() + rest.len() != len {
+                len = len.to_string().len() + rest.len();
+            }
+            out.extend_from_slice(format!("{len}{rest}").as_bytes());
+        }
+        out
+    };
+    let package = [
+        entry(
+            "package/package.json",
+            b'0',
+            true,
+            br#"{"name":"left-pad","version":"1.3.0"}"#,
+        ),
+        entry("package/index.js", b'0', true, PATCHED_INDEX),
+    ]
+    .concat();
+    let harmless = entry("package/harmless.js", b'0', true, ORIG_INDEX);
+    let (zero, marker, junk) = ([0u8; 512], [0u8; 1024], [0x41u8; 512]);
+    let long = b"package/index.js\0";
+
+    let deep = format!("package/{}/{}.js", "d".repeat(90), "b".repeat(120));
+    let usual = [
+        &package[..],
+        &entry(
+            "PaxHeader/deep",
+            b'x',
+            true,
+            &pax(&[("path", &deep), ("size", "5")]),
+        ),
+        &entry(&deep[..99], b'0', true, b"deep\n"),
+        &marker,
+    ]
+    .concat();
+    replace_committed_tarball(&fx, &gzip(&usual));
+    let (code, env) = vendor_cli(fx.root(), &["--check"]);
+    assert_eq!(code, 0, "a long path behind a PAX header: {env:#}");
+
+    for (label, named) in [
+        (
+            "a long name without the ustar magic",
+            entry("././@LongLink", b'L', false, long),
+        ),
+        (
+            "a PAX header with two paths",
+            entry(
+                "PaxHeader/x",
+                b'x',
+                true,
+                &pax(&[("path", "package/fine.js"), ("path", "package/index.js")]),
+            ),
+        ),
+        (
+            "after a zero block, a long name and a block that is no header",
+            [&zero[..], &entry("././@LongLink", b'L', true, long), &junk].concat(),
+        ),
+    ] {
+        replace_committed_tarball(
+            &fx,
+            &gzip(&[&package[..], &named, &harmless, &marker].concat()),
+        );
+        let (code, env) = vendor_cli(fx.root(), &["--check"]);
+        assert_eq!(code, 1, "{label}: {env:#}");
+        let failed = find_event(&env, "failed", Some("vendor_check_failed"));
+        assert!(
+            failed["reason"]
+                .as_str()
+                .is_some_and(|m| m.contains("(vendor_artifact_non_canonical)")),
+            "{label}: {env:#}"
+        );
+    }
+}
