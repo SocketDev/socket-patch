@@ -2017,8 +2017,12 @@ mod tests {
         let why = "it is a precompiled arm64-darwin gem, which Bundler loads in place of the \
                    ruby gem the lock names, and the patched gem of this lock is the ruby gem, \
                    which `bundle install` builds";
-        let spec = home.join("specifications/nokogiri-1.0.0-arm64-darwin.gemspec");
-        let archive = home.join("cache/nokogiri-1.0.0-arm64-darwin.gem");
+        // Joined a component at a time, as the code builds them: on Windows
+        // a `/` inside a component stays a `/`.
+        let spec = home
+            .join("specifications")
+            .join("nokogiri-1.0.0-arm64-darwin.gemspec");
+        let archive = home.join("cache").join("nokogiri-1.0.0-arm64-darwin.gem");
         assert_eq!(
             out.warnings,
             [(
@@ -2043,8 +2047,8 @@ mod tests {
             summary.bullets,
             [format!(
                 "Not refreshed ({why}): nokogiri 1.0.0. Run `rm -f {} {} && bundle install`.",
-                spec.display(),
-                archive.display()
+                shell_word(&spec),
+                shell_word(&archive)
             )]
         );
     }
@@ -3080,8 +3084,10 @@ mod tests {
         let off = policy(&proj, false, false, false);
         let stale = [local.clone()];
         let out = report(withdrawn, &stale, &pass(&stale, &off).await, &off);
-        let spec = home.join("specifications/rexml-1.0.0-arm64-darwin.gemspec");
-        let archive = home.join("cache/rexml-1.0.0-arm64-darwin.gem");
+        let spec = home
+            .join("specifications")
+            .join("rexml-1.0.0-arm64-darwin.gemspec");
+        let archive = home.join("cache").join("rexml-1.0.0-arm64-darwin.gem");
         assert_eq!(
             out.warnings,
             [(
@@ -3137,6 +3143,36 @@ mod tests {
                 shell_word(&archive)
             )]
         );
+
+        // The tree of another Ruby beside the gem home (#2242): Bundler
+        // puts upstream's gem into the gem home of the Ruby that runs it,
+        // so a withdrawn copy left before any Ruby was asked is removed
+        // with its gem directory, as any other stale copy is.
+        let other = home.with_file_name("3.3.0");
+        std::fs::create_dir_all(other.join("gems")).unwrap();
+        std::fs::create_dir_all(other.join("specifications")).unwrap();
+        let out = report(withdrawn, &stale, &tried, &on);
+        let bullets = out.summary.expect("a summary").bullets;
+        assert_eq!(bullets.len(), 1, "{bullets:?}");
+        let command = format!(
+            "Re-run `socket-patch scan` to retry, or run `rm -rf {} {} ",
+            shell_word(&dir),
+            shell_word(&spec)
+        );
+        assert!(
+            bullets[0].contains(&command)
+                && bullets[0].contains("&& bundle install`")
+                && bullets[0].contains(BESIDE_ANOTHER_RUBY)
+                && !bullets[0].contains("rm -f "),
+            "{bullets:?}"
+        );
+        let detail = &out.warnings[0].1;
+        assert!(
+            detail.contains(&format!("remove {}, {}", dir.display(), spec.display()))
+                && detail.contains(BESIDE_ANOTHER_RUBY),
+            "{detail}"
+        );
+        std::fs::remove_dir_all(&other).unwrap();
 
         // In a gem home other projects load: left alone, with the flag
         // that covers it.
