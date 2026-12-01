@@ -377,8 +377,8 @@ on 11.29.0 and 12.25.1: after the install the only file that names the
 upstream entry's directory is the launcher inside that entry itself.
 
 `vex` and `apply --check` judge the copies the install links. For a package
-version that sits in two entries of one store they read every link below
-the scanned directory, and leave out an entry that no path from outside
+version that sits in two entries of one store with other bytes in each
+they read every link below the scanned directory, and leave out an entry that no path from outside
 the store's entries leads into (see "npm: which `node_modules` trees are
 crawled" in [ecosystems](../ecosystems.md) for the rule and for the layouts
 where every entry is still judged, Windows among them). There the upstream

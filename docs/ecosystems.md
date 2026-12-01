@@ -860,10 +860,12 @@ an unlinked entry of Bun's store, which Bun never prunes.
 For pnpm the rule is narrow:
 
 - It applies to a package version only when its copies sit in two or more
-  entries of one store, which is what such an install leaves. A version
-  that sits in one entry is judged as before, whether or not anything
-  links it (a removed package, an upgraded-away version), and the project
-  is not read for it.
+  entries of one store and do not hold the same bytes in each, which is
+  what such an install leaves. A version that sits in one entry is judged
+  as before, whether or not anything links it (a removed package, an
+  upgraded-away version). So are copies that hold the same bytes, file
+  for file, as the peer variants of a package do: leaving one of them out
+  would change no verdict. The project is not read for either.
 - For a version in two entries, every symbolic link below one directory
   is read: the scanned directory, or the project that holds the store's
   `node_modules` when the scan started inside it (a run from a workspace
@@ -907,6 +909,9 @@ judged, as before:
 - when the scanned directory neither holds the store's project nor lies
   inside it: a `--global` run, or a `node_modules` that is a link to
   another checkout's (a git worktree that shares an install);
+- when the project that holds the store lies above the git checkout the
+  run started in: a project run reads no project file outside its
+  checkout;
 - when the install record (`node_modules/.modules.yaml`) is missing or
   unreadable, or records `node-linker=hoisted` or `pnp`, `shamefully-hoist`
   (a `publicHoistPattern` of `*`), a store layout other than the one pnpm
@@ -927,14 +932,16 @@ judged, as before:
   holds the store;
 - when a directory below the one that is read, the type of one of its
   children or the target of a link cannot be read (a link whose target is
-  not there is left out), or it holds more than 1,000,000 directories;
+  not there is left out), or it holds more than 500,000 directories and
+  links;
 - when a link resolves to a directory outside the one that is read: what
   the `node_modules` of that directory links is not read. A `link:`
   dependency on another checkout is such a link, and so is a
   convenience link to a build tool's output elsewhere on the disk;
 - when a link resolves into the store by a path that names none of its
   entries: the store's own path spelled another way (macOS reaches a
-  volume under `/System/Volumes/Data` as well), or a child of the store
+  volume under `/System/Volumes/Data` as well, and a file system that
+  folds case need not give one spelling back), or a child of the store
   that is not one of the entries it lists (a name in another case, on a
   file system that folds case);
 - when no link resolves into any entry at all.

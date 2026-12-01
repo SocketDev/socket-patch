@@ -2007,7 +2007,7 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
         let reachable = pnpm_links::reachable_store_entries(&warm, &entries);
         assert!(
             unpatched.contains("leaf@1.0.0") && unpatched.is_disjoint(&reachable),
-            "{tag}: {unpatched:?} hold the upstream leaf, and a link leads into one:              {reachable:?}"
+            "{tag}: {unpatched:?} hold the upstream leaf, and a link leads into one: {reachable:?}"
         );
 
         // The leaf the install links, back on the upstream bytes (a new

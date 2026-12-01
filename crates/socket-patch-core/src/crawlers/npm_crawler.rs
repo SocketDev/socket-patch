@@ -911,7 +911,10 @@ fn orphaned_pnpm_store_entry_sync(
 /// - on Windows, where pnpm links directories with junctions;
 /// - when neither of the two directories holds the other (a
 ///   `node_modules` that is a link to another checkout's, a global
-///   install);
+///   install), or the directory that holds the store's `node_modules`
+///   lies above the git checkout the scan runs in, which a project run
+///   does not read
+///   ([`upward_readable`](crate::utils::repo_root::upward_readable));
 /// - when the store is not the one `node_modules/.modules.yaml` records,
 ///   or the record is not of the isolated linker over a flat store (see
 ///   [`Layout::is_isolated`](crate::formats::pnpm::modules_yaml::Layout::is_isolated):
@@ -929,13 +932,14 @@ fn orphaned_pnpm_store_entry_sync(
 ///   store below it);
 /// - when a directory below `tree`, the type of one of its children or
 ///   the target of a link cannot be read, or `tree` holds more than
-///   [`LINK_SWEEP_DIR_BUDGET`] directories;
+///   [`LINK_SWEEP_BUDGET`] directories and links;
 /// - when a link resolves to a directory outside `tree` (a `link:`
 ///   dependency on another checkout, a former workspace member): what
 ///   its `node_modules` links is not read;
 /// - when a link resolves into the store by a path that is spelled
 ///   another way than the store's (macOS reaches a volume under
-///   `/System/Volumes/Data` as well), or to a child of the store that
+///   `/System/Volumes/Data` as well, and a file system that folds case
+///   need not give one spelling back), or to a child of the store that
 ///   could be an entry and is not one of those listed, so that its entry
 ///   cannot be named;
 /// - when no link reaches any entry (`symlink=false`).
@@ -950,6 +954,7 @@ fn live_pnpm_store_entries_sync(
     use crate::formats::pnpm::workspace::lock_text_member_importers_exact;
     use crate::utils::fs::read_regular_to_string_sync;
     use crate::utils::relpath::normalize_lexically;
+    use crate::utils::repo_root::{upward_readable, ReadScope};
 
     if cfg!(windows) {
         return None;
@@ -961,6 +966,11 @@ fn live_pnpm_store_entries_sync(
     let tree = if project.starts_with(&scanned) {
         scanned.as_path()
     } else if scanned.starts_with(project) {
+        // The project above the scanned directory is read like any other
+        // file a project run looks up above it: not past the checkout.
+        if !upward_readable(ReadScope::Workspace, &scanned, project) {
+            return None;
+        }
         project
     } else {
         return None;
@@ -997,23 +1007,25 @@ fn live_pnpm_store_entries_sync(
         .or_insert_with(|| links_below_sync(tree).map(Arc::new))
         .clone()?;
 
-    // A link that leads out of `tree`: a directory behind it is not read,
-    // and a path spelled another way than `store` may still lie in it.
-    // The directories found to be no part of the store are checked once.
-    let store_id = same_file::Handle::from_path(&store).ok()?;
+    // A link whose target is not below `store` as the store is spelled.
+    // A directory outside `tree` behind it is not read. And wherever it
+    // leads, it may still lie in the store by another spelling of the
+    // store's path, so each directory above it is held against the store
+    // by identity, once (nothing is opened: a target may be a pipe).
+    let store_id = file_id(&store)?;
     let mut elsewhere: HashSet<&Path> = HashSet::new();
     for link in links.iter() {
-        if link.target.starts_with(tree) {
+        if link.target.starts_with(&store) {
             continue;
         }
-        if link.target.is_dir() {
+        if !link.target.starts_with(tree) && link.target.is_dir() {
             return None;
         }
         for dir in link.target.ancestors() {
             if !elsewhere.insert(dir) {
                 break;
             }
-            if same_file::Handle::from_path(dir).is_ok_and(|id| id == store_id) {
+            if file_id(dir).is_none_or(|id| id == store_id) {
                 return None;
             }
         }
@@ -1070,6 +1082,23 @@ fn live_pnpm_store_entries_sync(
     (!live.is_empty()).then(|| live.into_iter().map(OsStr::to_os_string).collect())
 }
 
+/// The device and inode of the file at `path`, which name one file however
+/// its path is spelled. Read with `stat`, so nothing is opened. `None`
+/// when it cannot be read, and on a platform without the pair.
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Whether a child of a pnpm store named `name` can be an entry dir: not
 /// the hidden metadata, and not the `node_modules` hoist dir.
 fn is_pnpm_store_entry_name(name: &OsStr) -> bool {
@@ -1106,14 +1135,17 @@ struct SweptLink {
     target: PathBuf,
 }
 
-/// How many directories [`links_below_sync`] reads before it gives up: a
-/// tree this large is no single project (a home directory, a disk), and
-/// the caller keeps every store entry instead of waiting on it.
-const LINK_SWEEP_DIR_BUDGET: usize = 1_000_000;
+/// How many directories and links [`links_below_sync`] reads before it
+/// gives up: a tree this large is no single project (a home directory, a
+/// disk), and the caller keeps every store entry instead of waiting on
+/// it. A monorepo with a store of 5,200 entries holds about 98,000
+/// directories and 20,000 links. The links are kept, so this bounds the
+/// memory as well.
+const LINK_SWEEP_BUDGET: usize = 500_000;
 
-/// [`links_below_within_sync`] under [`LINK_SWEEP_DIR_BUDGET`].
+/// [`links_below_within_sync`] under [`LINK_SWEEP_BUDGET`].
 fn links_below_sync(tree: &Path) -> Option<Vec<SweptLink>> {
-    links_below_within_sync(tree, LINK_SWEEP_DIR_BUDGET)
+    links_below_within_sync(tree, LINK_SWEEP_BUDGET)
 }
 
 /// Every symbolic link below the real directory `tree` that resolves,
@@ -1126,8 +1158,8 @@ fn links_below_sync(tree: &Path) -> Option<Vec<SweptLink>> {
 ///
 /// `None` when the answer would not be complete: a directory, the type of
 /// a child or the target of a link cannot be read, or the tree holds more
-/// than `budget` directories, itself included. Each level of the tree is
-/// read in parallel.
+/// than `budget` directories (itself included) and links. Each level of
+/// the tree is read in parallel.
 fn links_below_within_sync(tree: &Path, mut budget: usize) -> Option<Vec<SweptLink>> {
     let mut links = Vec::new();
     let mut frontier = vec![tree.to_path_buf()];
@@ -1155,11 +1187,81 @@ fn links_below_within_sync(tree: &Path, mut budget: usize) -> Option<Vec<SweptLi
         frontier = Vec::new();
         for read in reads {
             let (found, dirs) = read?;
+            budget = budget.checked_sub(found.len())?;
             links.extend(found);
             frontier.extend(dirs);
         }
     }
     Some(links)
+}
+
+/// How much of one copy [`package_bytes_digest_sync`] reads before it
+/// gives up, in bytes and in files and links.
+const SAME_BYTES_BUDGET: (u64, usize) = (64 * 1024 * 1024, 50_000);
+
+/// Whether the package dirs `copies` hold the same files with the same
+/// bytes. Copies of one release that came from one tarball do, as the
+/// peer variants of a package; a copy that an install left behind and
+/// the one it wrote from another source do not. `false` as well when a
+/// copy cannot be read through, so that it is never taken for the same.
+fn same_package_bytes_sync<'a>(copies: impl IntoIterator<Item = &'a Path>) -> bool {
+    let mut digests = copies.into_iter().map(package_bytes_digest_sync);
+    let Some(Some(first)) = digests.next() else {
+        return false;
+    };
+    digests.all(|digest| digest == Some(first))
+}
+
+/// A digest of every file and link below the package dir `package`, by
+/// path and bytes, the package's own `node_modules` left aside: pnpm
+/// writes the launchers of the package's commands there, and those name
+/// the entry. `None` when a directory, a file or a link cannot be read,
+/// when a child is none of the three, or past [`SAME_BYTES_BUDGET`].
+fn package_bytes_digest_sync(package: &Path) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    let (mut bytes_left, mut files_left) = SAME_BYTES_BUDGET;
+    // Every file and link, by its path from `package`.
+    let mut files: Vec<(PathBuf, bool)> = Vec::new();
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
+        for child in std::fs::read_dir(package.join(&dir)).ok()? {
+            let child = child.ok()?;
+            let kind = child.file_type().ok()?;
+            let path = dir.join(child.file_name());
+            if kind.is_dir() {
+                if !(dir.as_os_str().is_empty() && child.file_name() == "node_modules") {
+                    dirs.push(path);
+                }
+            } else if kind.is_file() || kind.is_symlink() {
+                files_left = files_left.checked_sub(1)?;
+                files.push((path, kind.is_symlink()));
+            } else {
+                return None;
+            }
+        }
+    }
+    files.sort();
+    let mut hasher = Sha256::new();
+    for (path, is_link) in files {
+        let bytes = if is_link {
+            std::fs::read_link(package.join(&path))
+                .ok()?
+                .into_os_string()
+                .into_encoded_bytes()
+        } else {
+            let file = package.join(&path);
+            bytes_left = bytes_left.checked_sub(std::fs::metadata(&file).ok()?.len())?;
+            std::fs::read(file).ok()?
+        };
+        let name = path.as_os_str().as_encoded_bytes();
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name);
+        hasher.update([u8::from(is_link)]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Some(hasher.finalize().into())
 }
 
 /// What [`live_bun_store_entries_sync`] found, by index into the
@@ -1370,9 +1472,12 @@ const WORKSPACE_GLOB_DIR_BUDGET: usize = 20_000;
 /// same links whichever copies are asked about.
 ///
 /// A pnpm store is judged only for a package version whose copies sit in
-/// two or more of its entries, which is what an in-place install that
+/// two or more of its entries and do not hold the same bytes in each (see
+/// [`same_package_bytes_sync`]), which is what an in-place install that
 /// changed the package's source leaves. Any other copy is kept as it is,
-/// and the project is not read for it.
+/// and the project is not read for it: one entry cannot hide a leftover,
+/// and leaving out a copy that holds the same bytes as the others changes
+/// no verdict (the peer variants of a package).
 #[derive(Default)]
 pub struct LiveStoreEntries {
     /// The directory the crawl scanned: the links below it decide which
@@ -1433,7 +1538,7 @@ impl LiveStoreEntries {
     /// Bun global store entry's shared dir, #635), by the `.bun` entry the
     /// path itself names.
     fn orphaned_copies_sync(&mut self, paths: &[PathBuf]) -> HashSet<PathBuf> {
-        let located: Vec<(&PathBuf, StoreLayout, PathBuf, OsString)> = paths
+        let located: Vec<(&PathBuf, StoreLayout, PathBuf, OsString, PathBuf)> = paths
             .iter()
             .filter_map(|path| {
                 let real = std::fs::canonicalize(path).ok()?;
@@ -1446,21 +1551,30 @@ impl LiveStoreEntries {
                     }
                     Some((layout, std::fs::canonicalize(store).ok()?, entry))
                 })?;
-                Some((path, layout, store, entry))
+                Some((path, layout, store, entry, real))
             })
             .collect();
-        // The pnpm stores that hold these copies in more than one entry.
-        let mut first: HashMap<&Path, &OsStr> = HashMap::new();
-        let mut split: HashSet<&Path> = HashSet::new();
-        for (_, layout, store, entry) in &located {
-            if *layout == StoreLayout::Pnpm
-                && *first.entry(store.as_path()).or_insert(entry.as_os_str()) != entry.as_os_str()
-            {
-                split.insert(store.as_path());
+        // The pnpm stores that hold these copies in more than one entry
+        // dir, and not as the same bytes in each.
+        let mut entry_copies: HashMap<&Path, HashMap<&OsStr, &Path>> = HashMap::new();
+        for (_, layout, store, entry, real) in &located {
+            if *layout == StoreLayout::Pnpm && is_pnpm_store_entry_name(entry) {
+                entry_copies
+                    .entry(store.as_path())
+                    .or_default()
+                    .entry(entry.as_os_str())
+                    .or_insert(real.as_path());
             }
         }
+        let split: HashSet<&Path> = entry_copies
+            .into_iter()
+            .filter(|(_, copies)| {
+                copies.len() > 1 && !same_package_bytes_sync(copies.values().copied())
+            })
+            .map(|(store, _)| store)
+            .collect();
         let mut orphans = HashSet::new();
-        for (path, layout, store, entry) in &located {
+        for (path, layout, store, entry, _) in &located {
             // Only an entry dir is judged: a copy that the hoist dir or a
             // hidden child of the store holds is in no entry.
             if *layout == StoreLayout::Pnpm
@@ -8197,9 +8311,12 @@ mod tests {
     }
 
     /// The package dir of `name@version` in the entry `entry` of `store`.
+    /// Its `index.js` names the entry, so two entries of one version hold
+    /// other bytes, as a leftover and the copy that replaced it do.
     fn pnpm_entry(store: &Path, entry: &str, name: &str, version: &str) -> PathBuf {
         let dir = store.join(entry).join("node_modules").join(name);
         write_pkg(&dir, name, version);
+        std::fs::write(dir.join("index.js"), format!("// {entry}\n")).unwrap();
         dir
     }
 
@@ -8796,6 +8913,24 @@ mod tests {
                     abs_link(&file, &root.join("tools/file"));
                 }),
             ),
+            // Opening a pipe nothing writes to never returns.
+            (
+                "links to a named pipe, outside the project and inside it",
+                Box::new(|root: &Path| {
+                    for (pipe, link) in [
+                        (root.ancestors().nth(2).unwrap().join("pipe"), "tools/ctl"),
+                        (root.join("run/pipe"), "tools/own"),
+                    ] {
+                        std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+                        let made = std::process::Command::new("mkfifo")
+                            .arg(&pipe)
+                            .status()
+                            .unwrap();
+                        assert!(made.success(), "mkfifo {pipe:?}");
+                        abs_link(&pipe, &root.join(link));
+                    }
+                }),
+            ),
             (
                 "a link to a directory inside the project",
                 Box::new(|root: &Path| {
@@ -8904,25 +9039,47 @@ mod tests {
             "no store is judged and no tree is read"
         );
 
-        // Two peer variants of one version, both linked, are both kept;
-        // they are judged, so the project is read for them.
+        // Two peer variants of one version come from one tarball and hold
+        // the same bytes: leaving one out would change no verdict, so
+        // neither is judged and the project is not read, linked or not.
+        // The launcher pnpm writes into a package's own `node_modules`
+        // names the entry, and does not count.
         let peers = [
             pnpm_entry(&store, "dep@1.0.0_peer@1.0.0", "dep", "1.0.0"),
             pnpm_entry(&store, "dep@1.0.0_peer@2.0.0", "dep", "1.0.0"),
         ];
+        for (peer, entry) in peers.iter().zip(["peer@1.0.0", "peer@2.0.0"]) {
+            std::fs::write(peer.join("index.js"), "module.exports = 'dep'\n").unwrap();
+            let bin = peer.join("node_modules/.bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("dep"), format!("exec node dep@1.0.0_{entry}\n")).unwrap();
+        }
+        let (kept, live) = judge_lists(&root, &[&[&peers[0], &peers[1]], &[&removed]]).await;
+        assert_eq!(kept, vec![peers.to_vec(), vec![removed.clone()]]);
+        assert!(
+            live.stores.is_empty() && live.sweeps.is_empty(),
+            "copies that hold the same bytes are not judged"
+        );
+
+        // With other bytes in one of them they are judged by the links:
+        // both are kept while both are linked, and the project is read.
+        std::fs::write(peers[1].join("index.js"), "module.exports = 'other'\n").unwrap();
         rel_link(
             ".pnpm/dep@1.0.0_peer@1.0.0/node_modules/dep",
             &nm.join("dep"),
         );
-        rel_link(
-            "../dep@1.0.0_peer@2.0.0/node_modules/dep",
-            &store.join("node_modules/dep"),
-        );
+        let hoisted = store.join("node_modules/dep");
+        rel_link("../dep@1.0.0_peer@2.0.0/node_modules/dep", &hoisted);
         let (kept, live) = judge_lists(&root, &[&[&peers[0], &peers[1]], &[&removed]]).await;
         assert_eq!(kept, vec![peers.to_vec(), vec![removed.clone()]]);
         assert_eq!(
             swept_below(&live, &root),
             vec![std::fs::canonicalize(&root).unwrap()]
+        );
+        std::fs::remove_file(&hoisted).unwrap();
+        assert_eq!(
+            live_copies(&root, &[&peers[0], &peers[1]]).await,
+            vec![peers[0].clone()]
         );
 
         // The leftover of an in-place install is left out, and the store's
@@ -8959,11 +9116,11 @@ mod tests {
             live_copies(&root, &[&stale, &hoisted, &hidden, &through, &routed]).await,
             vec![hoisted.clone(), hidden.clone(), through, routed]
         );
-        // Also when no entry but the leftover's holds a copy of the list.
-        assert_eq!(
-            live_copies(&root, &[&stale, &hoisted, &hidden]).await,
-            vec![hoisted, hidden]
-        );
+        // A copy in no entry is no second entry: with the leftover's the
+        // only entry that holds the version, nothing is judged.
+        let (kept, live) = judge_lists(&root, &[&[&stale, &hoisted, &hidden]]).await;
+        assert_eq!(kept, vec![vec![stale, hoisted, hidden]]);
+        assert!(live.stores.is_empty() && live.sweeps.is_empty());
     }
 
     /// #2353: the links are read below the outer of the scanned directory
@@ -8992,6 +9149,19 @@ mod tests {
         let link = abs_link(&stale, &root.join("vendor/x"));
         assert_eq!(live_copies(&member, &copies).await, both);
         std::fs::remove_file(link).unwrap();
+
+        // A project run reads no project file above its git checkout. With
+        // the member a checkout of its own, the project above it is not
+        // read and every entry is kept; with the checkout at the project,
+        // it is.
+        std::fs::create_dir(member.join(".git")).unwrap();
+        let (kept, live) = judge_lists(&member, &[&copies]).await;
+        assert_eq!(kept, vec![both.clone()]);
+        assert!(live.sweeps.is_empty(), "nothing above the checkout is read");
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::remove_dir(member.join(".git")).unwrap();
+        assert_eq!(live_copies(&member, &copies).await, vec![routed.clone()]);
+        std::fs::remove_dir(root.join(".git")).unwrap();
 
         let (kept, live) = judge_lists(&base, &[&copies]).await;
         assert_eq!(kept, vec![vec![routed.clone()]]);
@@ -9038,8 +9208,8 @@ mod tests {
     /// #2353: the sweep lists every link below a tree, in whatever
     /// directory, with the real path it resolves to, and follows none: a
     /// link behind a link to a directory outside the tree is not read. A
-    /// link whose target is not there is left out. One directory more than
-    /// the budget, and there is no answer.
+    /// link whose target is not there is left out. One directory or link
+    /// more than the budget, and there is no answer.
     #[cfg(unix)]
     #[test]
     fn test_links_below_lists_every_link_and_follows_none() {
@@ -9088,13 +9258,75 @@ mod tests {
             Some(links)
         };
         expected.sort();
-        assert_eq!(found(10), Some(expected.clone()));
-        assert_eq!(found(9), None);
+        // Ten directories and the five links that resolve.
+        assert_eq!(found(15), Some(expected.clone()));
+        assert_eq!(found(14), None);
         assert_eq!(
             links_below_sync(&tree).map(|links| links.len()),
             Some(expected.len())
         );
         assert!(links_below_sync(&tree.join("missing")).is_none());
+    }
+
+    /// #2353: two copies of a package hold the same bytes when every file
+    /// and link below them does, by path and content, whatever sits in
+    /// each package's own `node_modules`. A copy that cannot be read
+    /// through is never the same as another.
+    #[cfg(unix)]
+    #[test]
+    fn test_same_package_bytes_compares_every_file_and_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = |name: &str| {
+            let dir = tmp.path().join(name);
+            write_pkg(&dir, "dep", "1.0.0");
+            std::fs::create_dir_all(dir.join("lib/node_modules/inner")).unwrap();
+            std::fs::write(dir.join("lib/index.js"), "module.exports = 1\n").unwrap();
+            std::fs::write(dir.join("lib/node_modules/inner/index.js"), "inner\n").unwrap();
+            std::os::unix::fs::symlink("lib/index.js", dir.join("main.js")).unwrap();
+            std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+            std::fs::write(dir.join("node_modules/.bin/dep"), name).unwrap();
+            dir
+        };
+        let (a, b) = (copy("a"), copy("b"));
+        let same = |a: &Path, b: &Path| same_package_bytes_sync([a, b]);
+        assert!(same(&a, &b));
+        assert!(same_package_bytes_sync([a.as_path()]));
+        assert!(!same_package_bytes_sync(std::iter::empty::<&Path>()));
+
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 7] = [
+            ("other bytes in a file", |b| {
+                std::fs::write(b.join("lib/index.js"), "module.exports = 2\n").unwrap()
+            }),
+            ("other bytes in a nested node_modules", |b| {
+                std::fs::write(b.join("lib/node_modules/inner/index.js"), "other\n").unwrap()
+            }),
+            ("one file more", |b| {
+                std::fs::write(b.join("lib/extra.js"), "").unwrap()
+            }),
+            ("a file under another name", |b| {
+                std::fs::rename(b.join("lib/index.js"), b.join("lib/main.js")).unwrap()
+            }),
+            ("a link to another target", |b| {
+                std::fs::remove_file(b.join("main.js")).unwrap();
+                std::os::unix::fs::symlink("lib/other.js", b.join("main.js")).unwrap();
+            }),
+            ("a file in place of a link", |b| {
+                std::fs::remove_file(b.join("main.js")).unwrap();
+                std::fs::write(b.join("main.js"), "lib/index.js").unwrap();
+            }),
+            ("a copy that is not there", |b| {
+                std::fs::remove_dir_all(b).unwrap()
+            }),
+        ];
+        for (case, change) in changes {
+            std::fs::remove_dir_all(&b).unwrap();
+            let b = copy("b");
+            assert!(same(&a, &b), "{case}: before the change");
+            change(&b);
+            assert!(!same(&a, &b), "{case}");
+            assert!(!same(&b, &a), "{case}, the other way round");
+        }
     }
 
     /// #2353: the entries of a store are its real dirs, read from a whole
