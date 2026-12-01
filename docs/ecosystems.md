@@ -1692,6 +1692,16 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   searches nothing. The cleanest order is restore, `apply`, then build, as in CI on a
   fresh checkout, where there is no earlier output to go stale.
 
+  The search is bounded (10,000 project directories, searched breadth-first with each
+  directory's own `bin` and `publish` first, 10,000 directories inside output trees and
+  512 same-named files). In a repository large enough to reach a limit it says that it
+  stopped and names the first directories it did not search: a limit is never reached
+  silently.
+
+  When a newer patch replaces the one a project was built from, the output still holds
+  the replaced patch's file. The run that makes the replacement names those copies too,
+  as holding `the file this run replaced in the package`.
+
 * **NuGet agent mode: assembly signatures.** A patch replaces a compiled assembly, and a
   signature only fits the bytes it was made for. When the original was strong-name
   signed or Authenticode signed and the patched file carries no valid signature of that
