@@ -616,7 +616,7 @@ pub async fn hosted_build_records(
 ) -> Result<Vec<(String, Option<String>)>, String> {
     let (gem, _) = gem_of(purl).ok_or("invalid gem coordinates")?;
     let found = client
-        .search_patches_by_package(purl)
+        .search_patches_by_package(crate::utils::purl::strip_purl_qualifiers(purl))
         .await
         .map_err(|_| "gem patch search failed")?;
     let mut uuids: Vec<_> = found
