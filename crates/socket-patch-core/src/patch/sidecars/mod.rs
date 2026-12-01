@@ -16,7 +16,10 @@
 //!   cannot honestly recompute `contentHash` without the original
 //!   `.nupkg`; deletion is the "unknown" state vs. tampering-flag
 //!   for a stale hash). A signed-package `.nupkg.sha512` marker
-//!   surfaces an advisory ALONGSIDE the metadata deletion.
+//!   surfaces an advisory ALONGSIDE the metadata deletion. A replaced
+//!   assembly that was strong-name or Authenticode signed gets an Info
+//!   advisory on a record of its own ([`nuget_signing`]), which the
+//!   agent-mode apply adds around its write.
 //! - **PyPI / gem / Go**: advisory only — emit a structured
 //!   advisory so downstream tooling consequences are programmatic.
 //! - **Maven** ([`maven`]): a `~/.m2` artifact's `.sha1` / `.md5`
@@ -41,6 +44,7 @@ pub(crate) mod cargo;
 pub mod coursier;
 pub mod maven;
 pub(crate) mod nuget;
+pub mod nuget_signing;
 mod types;
 
 pub use types::{

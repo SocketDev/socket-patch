@@ -483,9 +483,19 @@ fn stage_conda_copy(cwd: &Path, copy: &CondaCopy<'_>) -> std::path::PathBuf {
     if let Some(installer) = copy.installer {
         std::fs::write(dist_info.join("INSTALLER"), format!("{installer}\n")).unwrap();
     }
+    // The `Tag:` line names the wheel the copy came from, as a real
+    // `WHEEL` does: a compiled conda build carries the local build's.
+    let tag = if copy.purelib {
+        "py3-none-any"
+    } else {
+        "cp313-cp313-linux_x86_64"
+    };
     std::fs::write(
         dist_info.join("WHEEL"),
-        format!("Wheel-Version: 1.0\nRoot-Is-Purelib: {}\n", copy.purelib),
+        format!(
+            "Wheel-Version: 1.0\nRoot-Is-Purelib: {}\nTag: {tag}\n",
+            copy.purelib
+        ),
     )
     .unwrap();
     let target = site_packages.join(copy.file);

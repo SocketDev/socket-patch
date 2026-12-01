@@ -2273,7 +2273,11 @@ pub(super) fn apply_pkg_override(
 /// vendored value counts too: after a workspace-only takeover (#854) or
 /// an earlier skipped copy, the lock recording it still shows the
 /// workspace file governs, and a copy now would shadow it.
-fn workspace_overrides_govern(pkg: &Value, ws_text: Option<&str>, lock: &[String]) -> bool {
+pub(crate) fn workspace_overrides_govern(
+    pkg: &Value,
+    ws_text: Option<&str>,
+    lock: &[String],
+) -> bool {
     if pkg.get("pnpm").and_then(|p| p.get("overrides")).is_some() {
         return false;
     }
@@ -2375,13 +2379,14 @@ fn ws_overrides_section(lines: &[String]) -> Option<(usize, usize, usize)> {
     Some((start, end, indent))
 }
 
-/// The `(key, value)` entries of a pnpm-workspace.yaml's block-style
-/// `overrides:` section, values as YAML reads them ([`ws_override_value`]).
+/// The `(key, value)` entries of the block-style top-level `overrides:`
+/// section of a pnpm-workspace.yaml, or of one document of a pnpm lock
+/// (the same shape), values as YAML reads them ([`ws_override_value`]).
 /// Empty for a missing or flow-style section: VEX discovery asks which
 /// packages the map routes, and a shape the surgery cannot read routes none
 /// it can vouch for.
-pub(crate) fn workspace_override_entries(ws_text: &str) -> Vec<(String, String)> {
-    let lines = split_lines(ws_text);
+pub(crate) fn override_section_entries(text: &str) -> Vec<(String, String)> {
+    let lines = split_lines(text);
     let Some((start, end, indent)) = ws_overrides_section(&lines) else {
         return Vec::new();
     };
@@ -2390,6 +2395,41 @@ pub(crate) fn workspace_override_entries(ws_text: &str) -> Vec<(String, String)>
         .filter_map(|l| parse_key_line(l, indent))
         .map(|(key, _repr, rest)| (key.to_string(), ws_override_value(rest).to_string()))
         .collect()
+}
+
+/// Whether a top-level `overrides:` key carries an inline value (a flow
+/// mapping, an alias): a shape the line reader does not follow.
+fn has_inline_overrides(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
+        workspace::top_level_key(l)
+            .is_some_and(|(key, value)| key == "overrides" && !value.is_empty())
+    })
+}
+
+/// Whether a pnpm-workspace.yaml carries an inline `overrides:` value,
+/// which [`check_workspace_override`] refuses to edit, whatever it holds.
+pub(crate) fn override_section_inline(text: &str) -> bool {
+    has_inline_overrides(&split_lines(text))
+}
+
+/// Whether a pnpm-workspace.yaml may declare overrides that
+/// [`override_section_entries`] cannot read: the shapes
+/// [`check_workspace_override`] refuses to edit (a document that is not a
+/// single block mapping, an inline `overrides:` value that holds
+/// entries). pnpm reads them all the same, so a reader that finds no entry
+/// there cannot say the file declares none.
+pub(crate) fn override_section_unreadable(text: &str) -> bool {
+    let lines = split_lines(text);
+    // An empty mapping or a null declares nothing, inline or not.
+    let holds_entries = |value: &str| {
+        let value: String = value.split_whitespace().collect();
+        !matches!(value.as_str(), "" | "{}" | "~" | "null")
+    };
+    workspace::block_insert_point(&lines).is_err()
+        || lines.iter().any(|l| {
+            workspace::top_level_key(l)
+                .is_some_and(|(key, value)| key == "overrides" && holds_entries(value))
+        })
 }
 
 /// Pre-flight mirror check for pnpm-workspace.yaml (analogous to
@@ -2415,10 +2455,7 @@ fn check_workspace_override(
              corrupting it — rewrite it as a single block mapping and re-run"
         ));
     }
-    if lines.iter().any(|l| {
-        workspace::top_level_key(l)
-            .is_some_and(|(key, value)| key == "overrides" && !value.is_empty())
-    }) {
+    if has_inline_overrides(&lines) {
         return Err(format!(
             "{PNPM_WORKSPACE} has an inline `overrides:` mapping the pair surgery cannot \
              edit — rewrite it as a block mapping (`overrides:` then indented entries) \

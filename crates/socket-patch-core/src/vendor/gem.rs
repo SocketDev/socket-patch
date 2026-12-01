@@ -114,6 +114,7 @@ use crate::patch::path_safety::is_safe_single_segment;
 use crate::patch::redirect::gem_line_tail_blocks_edit;
 use crate::utils::fs::{atomic_write_bytes_preserving_mode, read_regular_to_string};
 use crate::utils::line_endings::{self, to_lf, LineEndings};
+use crate::utils::path_spelling::{canonical_path_text, PathNeedle};
 use crate::utils::purl::{build_gem_purl, parse_gem_purl, purl_qualifier};
 
 use super::common::{
@@ -325,22 +326,41 @@ fn version_not_locked_detail(name: &str, version: &str) -> String {
 /// extension ([`native_extensions_remedy`]).
 pub const NATIVE_EXTENSIONS_UNSUPPORTED: &str = "native_extensions_unsupported";
 
-/// Skip code of a gem refused with [`NATIVE_EXTENSIONS_UNSUPPORTED`] that
-/// already holds the selected patch in a mode the refusal names: the
-/// lock pins that patch hosted, or the manifest records it for agent
-/// mode, and every installed copy holds it. An expected skip, not a
-/// failure: the remedy the refusal
-/// offers is already in place, and a run that asked for it again would
-/// fail every time (#2269).
+/// Refusal code of a gem whose Gemfile declaration vendored mode cannot
+/// edit: a `gem` line inside a block, or a direct dependency declared
+/// where no `gem` line names it. The refusal names the mode that can
+/// patch the gem as it is declared.
+pub const GEMFILE_DECLARATION_NOT_EDITABLE: &str = "gemfile_declaration_not_editable";
+
+/// Whether `code` is a refusal that sends the user to another mode for
+/// the gem ([`NATIVE_EXTENSIONS_UNSUPPORTED`],
+/// [`GEMFILE_DECLARATION_NOT_EDITABLE`]), and so becomes the skip
+/// [`GEM_PATCHED_IN_OTHER_MODE`] once the gem holds the selected patch
+/// there.
+pub fn refusal_names_another_mode(code: &str) -> bool {
+    code == NATIVE_EXTENSIONS_UNSUPPORTED || code == GEMFILE_DECLARATION_NOT_EDITABLE
+}
+
+/// Skip code of a gem refused with a code that
+/// [`refusal_names_another_mode`] and that already holds the selected
+/// patch in hosted or agent mode: the lock pins that patch hosted, or the
+/// manifest records it for agent mode, and every installed copy holds it.
+/// An expected skip, not a failure: the remedy the refusal offers is
+/// already in place, and a run that asked for it again would fail every
+/// time (#2269, #2395).
 pub const GEM_PATCHED_IN_OTHER_MODE: &str = "vendor_gem_patched_in_other_mode";
 
 /// The detail of a [`GEM_PATCHED_IN_OTHER_MODE`] skip of the gem `name`,
+/// refused with `refusal` (a code that [`refusal_names_another_mode`]),
 /// which holds the patch `uuid` in `mode` (`hosted` or `agent`).
-pub fn patched_in_other_mode_detail(name: &str, mode: &str, uuid: &str) -> String {
-    format!(
-        "{name} builds a native extension, which vendored mode cannot vendor; it stays patched \
-         in {mode} mode (patch {uuid})"
-    )
+pub fn patched_in_other_mode_detail(refusal: &str, name: &str, mode: &str, uuid: &str) -> String {
+    let why = match refusal {
+        GEMFILE_DECLARATION_NOT_EDITABLE => {
+            format!("vendored mode cannot edit the Gemfile declaration of {name}")
+        }
+        _ => format!("{name} builds a native extension, which vendored mode cannot vendor"),
+    };
+    format!("{why}; it stays patched in {mode} mode (patch {uuid})")
 }
 
 /// The refusals the backend raises for the gem purls of `purls` from
@@ -467,7 +487,7 @@ pub async fn gem_vendor_target_preflight(
                 .map_or(Ok(()), Err)
         })
         .err()
-        .map(|detail| ("gemfile_declaration_not_editable", detail))
+        .map(|detail| (GEMFILE_DECLARATION_NOT_EDITABLE, detail))
 }
 
 async fn gem_prelude(
@@ -990,12 +1010,7 @@ fn gem_edits(
             )
         }) {
         Ok(p) => p,
-        Err(detail) => {
-            return Err(Box::new(refused(
-                "gemfile_declaration_not_editable",
-                detail,
-            )))
-        }
+        Err(detail) => return Err(Box::new(refused(GEMFILE_DECLARATION_NOT_EDITABLE, detail))),
     };
     // ── gemspec development dependency (#985) ────────────────────────────
     let project_root = prelude.gemfile_path.parent().unwrap_or(Path::new("."));
@@ -1006,10 +1021,7 @@ fn gem_edits(
         name,
         version,
     ) {
-        return Err(Box::new(refused(
-            "gemfile_declaration_not_editable",
-            detail,
-        )));
+        return Err(Box::new(refused(GEMFILE_DECLARATION_NOT_EDITABLE, detail)));
     }
     // ── Gemfile.lock edit (pure text surgery, computed before any write) ──
     // A lock-shape failure therefore costs no download / copy / patch and no
@@ -2140,7 +2152,10 @@ async fn materialise_patched_copy(
 /// A fragment that no longer looks like what vendor wrote — a hand edit, a
 /// `bundle update`, a newer vendor run — gets a `vendor_lock_entry_drifted`
 /// warning, and then neither file is written: the Gemfile and the lock are
-/// reverted together or not at all (#988).
+/// reverted together or not at all (#988). When neither file names the copy
+/// dir any more (`bundle remove`, a move to another release), such a
+/// fragment warns `vendor_lock_entry_removed` instead: neither file is
+/// written then either, and the copy is removed (#2325).
 pub async fn revert_gem(entry: &VendorEntry, project_root: &Path, dry_run: bool) -> RevertOutcome {
     revert_gem_opts(entry, project_root, RevertOpts::new(dry_run)).await
 }
@@ -2219,7 +2234,26 @@ pub async fn revert_gem_opts(
         version: version.into_owned(),
     };
     let mut files = RevertFiles::new(project_root);
+    // Whether either file still names the entry's copy dir, or a copy of
+    // this gem under another patch uuid (a re-vendor that was interrupted,
+    // a merge that kept an older ledger: this entry may hold the only
+    // pre-vendor originals of that wiring), in any spelling and any case.
+    // Read before any record is reverted, so that only the user's own edits
+    // count. A file that cannot be read may name one.
+    let needle = PathNeedle::keep(&uuid_dir_rel);
+    let mut referenced = false;
+    for name in [GEMFILE_LOCK, GEMFILE] {
+        referenced |= match files.text(name).await {
+            Ok(Some(file)) => {
+                needle.found_in(file.text())
+                    || names_a_vendored_copy_of(file.text(), &own.name, &own.version)
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        };
+    }
     let mut drifted = false;
+    let mut removed = false;
     for w in entry.wiring.iter().rev() {
         let restored = match w.kind.as_str() {
             LOCK_WIRING_KIND => revert_lock_record(&mut files, w, &own).await,
@@ -2236,6 +2270,26 @@ pub async fn revert_gem_opts(
         let key = w.key_label();
         match restored {
             Ok(RecordRevert::Done) => {}
+            // REMOVED, not drift (#2325): the user dropped the gem (`bundle
+            // remove`) or moved it to another release, and bundler took
+            // every fragment that routed through the copy out with it. With
+            // neither file naming the copy dir any more there is nothing to
+            // restore and nothing of the user's to protect, so the revert
+            // converges: the pair is theirs and stays as found, and the copy
+            // goes.
+            Ok(RecordRevert::Drifted) if !referenced => {
+                removed = true;
+                warnings.push(VendorWarning::new(
+                    super::LOCK_ENTRY_REMOVED_CODE,
+                    format!(
+                        "{} no longer carries what vendor wrote for {key}, and neither \
+                         {GEMFILE} nor {GEMFILE_LOCK} names a vendored copy of the gem \
+                         any more (it was removed from the project, moved to another \
+                         release or pointed at another source); nothing to restore",
+                        w.file
+                    ),
+                ));
+            }
             Ok(RecordRevert::Drifted) => {
                 drifted = true;
                 warnings.push(VendorWarning::new(
@@ -2270,10 +2324,11 @@ pub async fn revert_gem_opts(
         warnings,
         error: None,
     };
-    // All-or-nothing: a drifted record leaves every file as found. A record
-    // of a kind this build cannot read still lets the known ones restore
-    // (forward compatibility); its warning keeps the artifact below.
-    if !drifted && !opts.dry_run {
+    // All-or-nothing: a drifted record, or one with nothing left to
+    // restore, leaves every file as found. A record of a kind this build
+    // cannot read still lets the known ones restore (forward
+    // compatibility); its warning keeps the artifact below.
+    if !drifted && !removed && !opts.dry_run {
         if let Err(e) = files.write_changed().await {
             return RevertOutcome {
                 success: false,
@@ -2292,6 +2347,27 @@ pub async fn revert_gem_opts(
         KeepPolicy::OnDrift,
     )
     .await
+}
+
+/// Whether a line of `text` (a Gemfile or a Gemfile.lock) names a
+/// socket-patch copy of the gem `name` at `version` under any patch uuid:
+/// a path below `.socket/vendor/gem/` with a `<name>-<version>` segment
+/// (the copy dir, or a platform copy `<name>-<version>-<platform>`), in any
+/// spelling and any ASCII case. Errs towards `true`: the caller keeps an
+/// artifact and a ledger entry while it holds.
+fn names_a_vendored_copy_of(text: &str, name: &str, version: &str) -> bool {
+    let vendor_dir = PathNeedle::keep(".socket/vendor/gem");
+    let segment = format!("/{name}-{version}").to_ascii_lowercase();
+    text.split('\n')
+        .filter(|line| vendor_dir.found_in(line))
+        .any(|line| {
+            let line = canonical_path_text(line).to_ascii_lowercase();
+            line.match_indices(&segment).any(|(at, _)| {
+                // `rack-3.2.6` is not `rack-3.2.60` or `rack-3.2.6.1`.
+                !line[at + segment.len()..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.')
+            })
+        })
 }
 
 // ── Gemfile editing ──────────────────────────────────────────────────────────
@@ -6337,6 +6413,254 @@ mod tests {
             );
             assert!(root.join(copy_rel()).exists(), "{edited_line}");
         }
+    }
+
+    /// What `bundle remove rack` and a move to rack 3.2.7 leave of the
+    /// [`GEMFILE_DIRECT`] / [`LOCK_DIRECT`] pair: `(what, Gemfile, lock)`.
+    fn dropped_gem_pairs() -> [(&'static str, &'static str, &'static str); 2] {
+        [
+            (
+                "bundle remove",
+                "source \"https://rubygems.org\"\n\ngem \"puma\"\n",
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    puma (6.4.2)\n      nio4r (~> 2.0)\n\nPLATFORMS\n  arm64-darwin-23\n  ruby\n\nDEPENDENCIES\n  puma\n\nBUNDLED WITH\n   2.5.22\n",
+            ),
+            (
+                "upgrade",
+                "source \"https://rubygems.org\"\n\ngem \"puma\"\ngem \"rack\", \"3.2.7\"\n",
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    puma (6.4.2)\n      nio4r (~> 2.0)\n    rack (3.2.7)\n\nPLATFORMS\n  arm64-darwin-23\n  ruby\n\nDEPENDENCIES\n  puma\n  rack (= 3.2.7)\n\nBUNDLED WITH\n   2.5.22\n",
+            ),
+        ]
+    }
+
+    /// Vendor rack into a fresh [`GEMFILE_DIRECT`] project, then leave the
+    /// pair as the user's `gemfile` and `lock`.
+    async fn vendored_then_edited(
+        gemfile: &str,
+        lock: &str,
+    ) -> (tempfile::TempDir, PathBuf, VendorEntry) {
+        let (tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let (result, entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        tokio::fs::write(root.join(GEMFILE), gemfile).await.unwrap();
+        tokio::fs::write(root.join(GEMFILE_LOCK), lock)
+            .await
+            .unwrap();
+        (tmp, root, entry.unwrap())
+    }
+
+    /// The pair as it stands on disk.
+    async fn read_pair(root: &Path) -> (String, String) {
+        (
+            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+            tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// #2325: the user dropped the vendored gem (`bundle remove`) or moved
+    /// it to another release, so neither file names the copy any more. That
+    /// is not drift: there is nothing to restore, the pair is the user's
+    /// and stays byte-identical, and the copy goes so the caller can drop
+    /// the ledger record.
+    #[tokio::test]
+    async fn revert_of_a_gem_the_project_dropped_removes_the_copy() {
+        for (what, gemfile, lock) in dropped_gem_pairs() {
+            let (_tmp, root, entry) = vendored_then_edited(gemfile, lock).await;
+
+            let outcome = revert_gem(&entry, &root, false).await;
+            assert!(outcome.success, "{what}: {:?}", outcome.error);
+            assert!(!outcome.drift_skipped(), "{what}: {:?}", outcome.warnings);
+            assert!(
+                outcome.lock_entry_removed(),
+                "{what}: {:?}",
+                outcome.warnings
+            );
+            assert!(!outcome.kept_artifact, "{what}");
+            assert_eq!(
+                read_pair(&root).await,
+                (gemfile.to_string(), lock.to_string()),
+                "{what}: the user's pair is left alone"
+            );
+            assert!(
+                !root.join(format!(".socket/vendor/gem/{UUID}")).exists(),
+                "{what}: the copy nothing references is removed"
+            );
+        }
+    }
+
+    /// #2325: a dry run and a `--preserve-state` revert of a dropped gem
+    /// report it the same way, and neither deletes the copy.
+    #[tokio::test]
+    async fn revert_of_a_dropped_gem_keeps_the_copy_on_a_dry_run_and_under_keep_artifact() {
+        for (what, gemfile, lock) in dropped_gem_pairs() {
+            for (mode, opts) in [
+                ("dry run", RevertOpts::new(true)),
+                (
+                    "keep artifact",
+                    RevertOpts {
+                        keep_artifact: true,
+                        ..RevertOpts::new(false)
+                    },
+                ),
+            ] {
+                let (_tmp, root, entry) = vendored_then_edited(gemfile, lock).await;
+                let outcome = revert_gem_opts(&entry, &root, opts).await;
+                assert!(outcome.success, "{what}, {mode}: {:?}", outcome.error);
+                assert!(
+                    !outcome.drift_skipped() && outcome.lock_entry_removed(),
+                    "{what}, {mode}: {:?}",
+                    outcome.warnings
+                );
+                assert!(!outcome.kept_artifact, "{what}, {mode}");
+                assert_eq!(
+                    read_pair(&root).await,
+                    (gemfile.to_string(), lock.to_string()),
+                    "{what}, {mode}"
+                );
+                assert!(root.join(copy_rel()).exists(), "{what}, {mode}");
+            }
+        }
+    }
+
+    /// A record that cannot be restored stays drift while either file still
+    /// names the copy, in any spelling: bundler may still load the gem from
+    /// it, so the copy and both files are kept as found.
+    #[tokio::test]
+    async fn revert_of_a_dropped_gem_is_drift_while_a_file_names_the_copy() {
+        let (_, gemfile, lock) = dropped_gem_pairs()[0];
+        let copy = copy_rel();
+        let cases = [
+            (
+                "a Gemfile comment",
+                format!("{gemfile}# gem \"rack\", path: \"{copy}\"\n"),
+                lock.to_string(),
+            ),
+            (
+                "a Gemfile path spelled with backslashes in another case",
+                format!(
+                    "{gemfile}gem \"rack\", path: '{}'\n",
+                    copy.replace('/', "\\").to_ascii_uppercase()
+                ),
+                lock.to_string(),
+            ),
+            (
+                "a lock PATH section of another gem",
+                gemfile.to_string(),
+                format!("PATH\n  remote: {copy}\n  specs:\n    rackup (1.0.0)\n\n{lock}"),
+            ),
+        ];
+        for (what, gemfile, lock) in cases {
+            let (_tmp, root, entry) = vendored_then_edited(&gemfile, &lock).await;
+            let outcome = revert_gem(&entry, &root, false).await;
+            assert!(outcome.success, "{what}: {:?}", outcome.error);
+            assert!(outcome.drift_skipped(), "{what}: {:?}", outcome.warnings);
+            assert!(
+                !outcome.lock_entry_removed(),
+                "{what}: {:?}",
+                outcome.warnings
+            );
+            assert!(outcome.kept_artifact, "{what}");
+            assert_eq!(read_pair(&root).await, (gemfile, lock), "{what}");
+            assert!(root.join(copy_rel()).exists(), "{what}");
+        }
+    }
+
+    /// The files route the gem through a copy under ANOTHER patch uuid (a
+    /// re-vendor that was interrupted, a merge that kept an older ledger):
+    /// the project is still vendored and this entry may hold the only
+    /// pre-vendor originals, so it is drift, not a dropped gem. A copy of
+    /// another gem, or of another release, under that uuid is no such
+    /// reference.
+    #[tokio::test]
+    async fn revert_keeps_an_entry_whose_gem_is_wired_to_another_uuid() {
+        const OTHER: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        let (tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let (result, entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        let entry = entry.unwrap();
+        let (gemfile, lock) = read_pair(&root).await;
+        let (gemfile, lock) = (gemfile.replace(UUID, OTHER), lock.replace(UUID, OTHER));
+        assert!(gemfile.contains(OTHER) && lock.contains(OTHER));
+        tokio::fs::write(root.join(GEMFILE), &gemfile)
+            .await
+            .unwrap();
+        tokio::fs::write(root.join(GEMFILE_LOCK), &lock)
+            .await
+            .unwrap();
+
+        let outcome = revert_gem(&entry, &root, false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(outcome.drift_skipped(), "{:?}", outcome.warnings);
+        assert!(!outcome.lock_entry_removed(), "{:?}", outcome.warnings);
+        assert!(outcome.kept_artifact);
+        assert_eq!(read_pair(&root).await, (gemfile, lock));
+        assert!(root.join(copy_rel()).exists());
+        drop(tmp);
+
+        let other = format!(".socket/vendor/gem/{OTHER}");
+        for (line, names) in [
+            (format!("  remote: {other}/rack-3.2.6"), true),
+            (format!("gem 'rack', path: '{other}/rack-3.2.6/'"), true),
+            (format!("  remote: {other}/rack-3.2.6-x86_64-linux"), true),
+            (
+                format!(
+                    "gem 'rack', path: '{}\\RACK-3.2.6'",
+                    other.replace('/', "\\")
+                ),
+                true,
+            ),
+            (format!("  remote: {other}/rack-3.2.60"), false),
+            (format!("  remote: {other}/rack-3.2.6.1"), false),
+            (format!("  remote: {other}/rack-test-3.2.6"), false),
+            (format!("  remote: {other}/rackup-3.2.6"), false),
+            ("  remote: vendor/forks/rack-3.2.6".to_string(), false),
+        ] {
+            assert_eq!(
+                names_a_vendored_copy_of(&line, "rack", "3.2.6"),
+                names,
+                "{line}"
+            );
+        }
+    }
+
+    /// #2325 with a CHECKSUMS section: `bundle remove` drops the gem's
+    /// checksum line with its spec, so the checksum record has nothing to
+    /// restore either.
+    #[tokio::test]
+    async fn revert_of_a_dropped_gem_with_checksums_removes_the_copy() {
+        let (_tmp, root, installed, blobs, record) =
+            fixture_318(SPIKE_GEMFILE_CHECKSUMS, SPIKE_LOCK_CHECKSUMS_BEFORE).await;
+        let (result, entry, _w) =
+            unwrap_done(run_vendor_318(&root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        let entry = entry.unwrap();
+        assert!(
+            entry
+                .wiring
+                .iter()
+                .any(|w| w.kind == LOCK_CHECKSUM_WIRING_KIND),
+            "the fixture records a checksum line"
+        );
+        let gemfile = "source \"https://rubygems.org\"\n";
+        let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n\nPLATFORMS\n  aarch64-linux\n  ruby\n\nDEPENDENCIES\n\nCHECKSUMS\n\nBUNDLED WITH\n   2.7.2\n";
+        tokio::fs::write(root.join(GEMFILE), gemfile).await.unwrap();
+        tokio::fs::write(root.join(GEMFILE_LOCK), lock)
+            .await
+            .unwrap();
+
+        let outcome = revert_gem(&entry, &root, false).await;
+        assert!(outcome.success, "{:?}", outcome.error);
+        assert!(!outcome.drift_skipped(), "{:?}", outcome.warnings);
+        assert!(outcome.lock_entry_removed(), "{:?}", outcome.warnings);
+        assert!(!outcome.kept_artifact);
+        assert_eq!(
+            read_pair(&root).await,
+            (gemfile.to_string(), lock.to_string())
+        );
+        assert!(!root.join(format!(".socket/vendor/gem/{UUID}")).exists());
     }
 
     /// The user already put the gem back on the registry by hand, with a

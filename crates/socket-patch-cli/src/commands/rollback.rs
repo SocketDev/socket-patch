@@ -695,9 +695,16 @@ pub(crate) enum InnerSelection<'a> {
     /// patches found in manifest" line for an unscoped run with no work
     /// in ANY leg (a hosted-/vendored-only project has work, so it is
     /// not "no patches").
+    ///
+    /// `replacing` is set by an agent-mode `scan` / `get` that rolls a
+    /// recorded patch back because another patch replaces it
+    /// (`roll_back_replaced_patches`): the apply of the new patch follows
+    /// in the same run, so what this rollback says about build output is
+    /// worded for a replacement, not for a package left unpatched.
     Scope {
         purls: &'a HashSet<String>,
         announce_empty: bool,
+        replacing: bool,
     },
 }
 
@@ -2551,6 +2558,7 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
             && !has_work
             && !eco_filtered_everything
             && unsupported.is_empty(),
+        replacing: false,
     };
     let agent_leg = rollback_patches_inner(
         &args.common,
@@ -4106,6 +4114,26 @@ pub(crate) async fn rollback_patches_inner(
         );
     }
 
+    // A NuGet package's copies in this project's build output still hold
+    // the patched file until the project is built again: the mirror of
+    // apply's check (#2198). Read-only; a package an earlier run restored
+    // counts too, and a global run has no project to search. A rollback
+    // that makes way for another patch says so: the package is patched
+    // again by the same run.
+    let held = match &selection {
+        InnerSelection::Scope {
+            replacing: true, ..
+        } => socket_patch_core::utils::nuget_output_copies::Held::Replaced,
+        _ => socket_patch_core::utils::nuget_output_copies::Held::Patched,
+    };
+    let stale_output = socket_patch_core::utils::nuget_output_copies::audit(
+        common.read_scope(),
+        &common.cwd,
+        restored_nuget_packages(&results, manifest, held),
+    )
+    .await;
+    warnings.extend(stale_output.warnings());
+
     superseded_left.sort();
     superseded_left.dedup();
     Ok(RollbackOutcome {
@@ -4118,6 +4146,44 @@ pub(crate) async fn rollback_patches_inner(
         warnings,
         superseded: superseded_left,
     })
+}
+
+/// The NuGet packages of `results` with the files that hold their original
+/// bytes now, restored by this run or found that way, for the build-output
+/// check: a copy still holding a file's patched bytes is stale, and holds
+/// `held` (the patched file, or the file of a patch this run replaces). A
+/// dry run's would-restore file is not there yet.
+fn restored_nuget_packages(
+    results: &[RollbackResult],
+    manifest: &PatchManifest,
+    held: socket_patch_core::utils::nuget_output_copies::Held,
+) -> Vec<socket_patch_core::utils::nuget_output_copies::PatchedPackage> {
+    use socket_patch_core::patch::rollback::VerifyRollbackStatus;
+    use socket_patch_core::utils::nuget_output_copies::PatchedPackage;
+    let mut packages = Vec::new();
+    for result in results {
+        if !result.success || Ecosystem::from_purl(&result.package_key) != Some(Ecosystem::Nuget) {
+            continue;
+        }
+        let Some(record) = manifest.patches.get(&result.package_key) else {
+            continue;
+        };
+        let mut package = PatchedPackage::new(&result.package_key, Path::new(&result.package_path));
+        for (key, info) in &record.files {
+            let restored = result.files_rolled_back.contains(key)
+                || result
+                    .files_verified
+                    .iter()
+                    .any(|v| v.file == *key && v.status == VerifyRollbackStatus::AlreadyOriginal);
+            if restored {
+                package.track(key, held, &info.after_hash, &info.before_hash);
+            }
+        }
+        if !package.is_empty() {
+            packages.push(package);
+        }
+    }
+    packages
 }
 
 /// One copy `rollback_patches_inner` restores.

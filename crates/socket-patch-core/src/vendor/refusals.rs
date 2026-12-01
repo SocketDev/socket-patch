@@ -467,9 +467,32 @@ mod tests {
         assert!(!refusal_is_benign(
             crate::vendor::gem::NATIVE_EXTENSIONS_UNSUPPORTED
         ));
-        let detail = crate::vendor::gem::patched_in_other_mode_detail("json", "hosted", "u-1");
+        let detail = crate::vendor::gem::patched_in_other_mode_detail(
+            crate::vendor::gem::NATIVE_EXTENSIONS_UNSUPPORTED,
+            "json",
+            "hosted",
+            "u-1",
+        );
         assert!(
             detail.contains("json builds a native extension")
+                && detail.contains("patched in hosted mode (patch u-1)"),
+            "{detail}"
+        );
+        // #2395: the same skip for a gem refused for its declaration.
+        assert!(crate::vendor::gem::refusal_names_another_mode(
+            crate::vendor::gem::GEMFILE_DECLARATION_NOT_EDITABLE
+        ));
+        assert!(!crate::vendor::gem::refusal_names_another_mode(
+            crate::vendor::gem::GEM_VERSION_NOT_LOCKED
+        ));
+        let detail = crate::vendor::gem::patched_in_other_mode_detail(
+            crate::vendor::gem::GEMFILE_DECLARATION_NOT_EDITABLE,
+            "rake",
+            "hosted",
+            "u-1",
+        );
+        assert!(
+            detail.contains("cannot edit the Gemfile declaration of rake")
                 && detail.contains("patched in hosted mode (patch u-1)"),
             "{detail}"
         );

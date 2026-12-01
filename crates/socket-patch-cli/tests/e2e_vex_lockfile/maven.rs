@@ -1615,6 +1615,116 @@ fn maven_scan_hosted_wiring_reattests_without_manifest_or_ledger() {
     });
 }
 
+/// When a hosted pin's jar is judged for unpatched versioned copies of a
+/// patched class (a multi-release jar, `multi_release_unpatched_copy`), and
+/// when it is not. Hosted mode never downloads the jar, so `vex` can only
+/// read one that a build left in a local cache:
+///
+/// * no suffixed jar cached (a checkout that has not built yet): attested
+///   from the pin, the jar unread;
+/// * the suffixed jar cached, with such a copy: omitted, and the warning
+///   names the jar and the copy;
+/// * the same jar under `--no-verify`, which reads no installed jar:
+///   attested;
+/// * the same jar without `Multi-Release: true`: attested, no runtime reads
+///   the copy;
+/// * the `--vex` of a `scan --mode hosted` run over the project, with that
+///   jar cached: attested. The run attests the pins it confirmed from the
+///   pin, whatever a cache holds.
+#[test]
+fn maven_hosted_versioned_copy_is_judged_only_where_vex_reads_the_jar() {
+    const CLASS: &str = "org/slf4j/Logger.class";
+    const CLASS_FOR_9: &str = "META-INF/versions/9/org/slf4j/Logger.class";
+    const OLD: &[u8] = b"class Logger, vulnerable";
+    const NEW: &[u8] = b"class Logger, fixed";
+    const MULTI_RELEASE: &[u8] = b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n";
+    let served = |manifest: &[u8]| {
+        zip_bytes(&[
+            ("META-INF/MANIFEST.MF", manifest),
+            (CLASS, NEW),
+            (CLASS_FOR_9, OLD),
+        ])
+    };
+    let class_view = || view(MVN_HOSTED_UUID, MVN_PURL, &[(CLASS, OLD, NEW)]);
+
+    let fx = Fx::new();
+    copy_golden(&fx, "maven/pom/basic/expected");
+    let api = Api::serve(vec![(MVN_HOSTED_UUID, class_view())]);
+    let args = ["--proxy-url", &api.uri()];
+    let sfx_dir = fx.m2().join(format!("org/slf4j/slf4j-api/{MVN_SUFFIXED}"));
+    let sfx_jar = sfx_dir.join(format!("slf4j-api-{MVN_SUFFIXED}.jar"));
+
+    // Not downloaded: the pin is all there is.
+    let (code, env) = fx.vex(&args);
+    assert_attested(&fx, code, &env, MVN_HOSTED_UUID, MVN_PURL, "redirected");
+
+    // Downloaded: the jar is read, and the copy for Java 9 is not the
+    // patch's.
+    put(
+        &sfx_dir,
+        &format!("slf4j-api-{MVN_SUFFIXED}.pom"),
+        b"<project/>",
+    );
+    std::fs::write(&sfx_jar, served(MULTI_RELEASE)).unwrap();
+    let (code, env) = fx.vex(&args);
+    assert_omitted(
+        code,
+        &env,
+        MVN_PURL,
+        "multi_release_unpatched_copy",
+        "cached suffixed jar with an unpatched versioned copy",
+    );
+    let warned = env["warnings"].to_string();
+    assert!(
+        warned.contains(&format!(
+            "slf4j-api-{MVN_SUFFIXED}.jar carries an unpatched copy of {CLASS} at {CLASS_FOR_9}"
+        )),
+        "{env}"
+    );
+
+    // `--no-verify` reads no installed jar.
+    let (code, env) = fx.vex(&["--proxy-url", &api.uri(), "--no-verify"]);
+    assert_attested(&fx, code, &env, MVN_HOSTED_UUID, MVN_PURL, "redirected");
+
+    // Not a multi-release jar: the copy is inert.
+    std::fs::write(&sfx_jar, served(b"Manifest-Version: 1.0\r\n\r\n")).unwrap();
+    let (code, env) = fx.vex(&args);
+    assert_attested(&fx, code, &env, MVN_HOSTED_UUID, MVN_PURL, "redirected");
+
+    // The `--vex` of a hosted scan attests the pin it confirms, with the
+    // flagged jar in the cache.
+    let golden = "maven/pom/basic";
+    let fx = Fx::new();
+    copy_golden(&fx, &format!("{golden}/input"));
+    let base = fx.m2().join("org/slf4j/slf4j-api/1.7.36");
+    put(&base, "slf4j-api-1.7.36.pom", b"<project><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>1.7.36</version></project>");
+    put(&base, MVN_JAR_KEY, MVN_PRISTINE);
+    let sfx_dir = fx.m2().join(format!("org/slf4j/slf4j-api/{MVN_SUFFIXED}"));
+    put(
+        &sfx_dir,
+        &format!("slf4j-api-{MVN_SUFFIXED}.pom"),
+        b"<project/>",
+    );
+    put(
+        &sfx_dir,
+        &format!("slf4j-api-{MVN_SUFFIXED}.jar"),
+        &served(MULTI_RELEASE),
+    );
+    let api = serve_hosted_api(golden, MVN_PURL, MVN_HOSTED_UUID, class_view());
+    let (code, env, stderr) = scan_hosted_vex(&fx, &api);
+    assert_eq!(code, Some(0), "scan --mode hosted --vex: {env}\n{stderr}");
+    assert_doc_attests(&fx.embedded_doc(), MVN_HOSTED_UUID, MVN_PURL, "redirected");
+    // The standalone run over the same checkout reads the jar.
+    let (code, env) = fx.vex(&["--proxy-url", &api.uri()]);
+    assert_omitted(
+        code,
+        &env,
+        MVN_PURL,
+        "multi_release_unpatched_copy",
+        "standalone vex after the hosted scan",
+    );
+}
+
 /// DOCUMENTED LIMITATION (design scope): an AGENT-mode patch (`apply`
 /// rewrites the installed jar in place) has no lockfile wiring — only the
 /// manifest records it. `apply --vex` attests it; with the manifest gone
