@@ -1460,9 +1460,16 @@ async fn generate_vex(
 
     // A multi-release jar that holds a patched class again per Java
     // release, without the patch (#2199): the skip carries the code, this
-    // says which jar and which copy. Only for a purl still omitted for it:
-    // an in-run hosted pin is attested from the pin, whatever an earlier
-    // install left behind. (A vendored jar's is a note of the plan.)
+    // says which jar and which copy. Only for a purl still omitted for it.
+    // (A vendored jar's is a note of the plan.)
+    //
+    // A hosted pin is judged only where this run read its jar, which is
+    // the gap every installed evidence of a hosted pin has: a pin whose
+    // suffixed jar no local cache holds is attested from the pin (the
+    // lockfile basis above), and so is a pin this very run wrote or
+    // confirmed (`assume_applied`), whatever a cache holds. Neither reads
+    // the jar, so neither sees such a copy; nothing downloads it to look.
+    // The contract and `docs/ecosystems.md` say so.
     for (purl, what) in std::mem::take(&mut outcome.multi_release_copies) {
         const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
         let omitted = |f: &FailedPatch| f.purl == purl && f.reason == CODE;

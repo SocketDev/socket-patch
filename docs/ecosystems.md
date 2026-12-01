@@ -1654,25 +1654,39 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   and a tripwire fails the build if the base version still resolves. See
   [Gradle](#gradle) for the rules and refusals; `redirect_gradle_manual_snippet` now
   appears only beside a refusal.
-* **Other copies of a patched class (Maven, every mode).** A patch replaces a class in
-  one jar. The JVM can load the same class from other places, and only one of them is
-  checked:
+* **Other copies of a patched class (Maven).** A patch replaces a class in one jar. The
+  JVM can load the same class from other places, and only one of them is checked:
   * **Multi-release jars: checked.** A jar whose manifest says `Multi-Release: true`
     may hold a class once more per Java release, under `META-INF/versions/<n>/`, and a
     Java runtime of release `<n>` or later loads that copy instead of the base one
     (`log4j-api` and `h2` ship such jars). When a patch changes `a/B.class` and the jar
     also holds `META-INF/versions/9/a/B.class`, that copy must be one the patch lists,
     or hold the patched bytes. Otherwise the patched class is in the jar while Java 9
-    and later still run the old code, and socket-patch says so under one code in every
-    mode, `multi_release_unpatched_copy`, naming the jar, the class and the copy:
+    and later still run the old code, and socket-patch says so wherever a command
+    reads the jar, under one code, `multi_release_unpatched_copy`, naming the jar, the
+    class and the copy:
     * agent mode: the jar is patched and stays patched, and `apply` reports the patch
       as incomplete and exits 1 (`apply --check` reports the same as drift);
     * vendored mode: the jar is vendored, with a `vendor_jvm_degraded` warning
       (`reason: multi_release_unpatched_copy`), exit 0;
-    * hosted mode: nothing is said when the pin is written, because the jar is not
-      read then; `vex` reads the jar once a build has downloaded it;
-    * `vex` writes no statement for the package in any mode, since a statement would
-      say the vulnerable code cannot run.
+    * hosted mode: nothing is said when the pin is written, because hosted mode
+      never downloads or reads the jar;
+    * `vex` writes no statement for the package wherever it reads such a jar, since
+      a statement would say the vulnerable code cannot run. It reads the installed
+      jar of an agent-mode patch and the committed jar of a vendored one (that one
+      under `--no-verify` too). For a hosted pin it reads the jar only where a build
+      has left it: the suffixed version in the Maven local repository, in a Gradle
+      cache or in a hosted sbt build's download directory.
+
+    That leaves hosted mode with a gap, and it is the one hosted mode already has
+    for every other kind of evidence: a hosted pin whose jar no local cache holds
+    is attested from the pin alone. So `vex` on a checkout that has not built yet
+    writes `not_affected` for a patch whose jar has such a copy, and so does the
+    `--vex` of the `scan --mode hosted` or `get --mode hosted` run that writes or
+    confirms the pin, even when a cache holds the jar: that run attests what it
+    just pinned without reading anything. Run `vex` on a machine that has built
+    the project to have the jar judged. `--no-verify` reads no installed or
+    downloaded jar in any mode.
 
     Nothing is undone or refused: the base class is patched, which is what a Java 8
     runtime loads. Running the command again does not clear it. It takes a patch that
@@ -2242,9 +2256,12 @@ on a very large cache warns `vex_gradle_derived_cache_unchecked` and does not
 withhold; a derived-cache check that does not finish at all withholds the statement
 (`vex_gradle_derived_cache_check_failed`). A multi-release jar that holds a patched
 class again under `META-INF/versions/<n>/`, without the patch, withholds it too
-(`multi_release_unpatched_copy`), whichever mode put the jar there: the installed
-jar in agent mode, the downloaded suffixed jar of a hosted pin, the committed jar of
-a vendored tree.
+(`multi_release_unpatched_copy`) wherever `vex` reads the jar: the installed jar in
+agent mode, the committed jar of a vendored tree, and the suffixed jar of a hosted
+pin once a build has downloaded it into a cache `vex` reads. A hosted pin whose jar
+is in no such cache, and the `--vex` of the hosted `scan` that wrote the pin, are
+attested from the pin without the jar being read (see **Other copies of a patched
+class** under [Maven & NuGet caveats](#maven--nuget-caveats)).
 
 ## Scala build tools: sbt, Mill, scala-cli
 
