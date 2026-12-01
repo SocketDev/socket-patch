@@ -9124,6 +9124,16 @@ snapshots:
             )]
         );
         assert!(done.pnpm_named_registries);
+        // The run reports the approval it took out, as an entry of the
+        // route of its own kind.
+        let removed = crate::hosted::guidance::pnpm_registry_entries_removed(&done.rewrite.edits);
+        assert_eq!(
+            removed
+                .iter()
+                .map(|entry| (entry.kind.as_str(), entry.key.as_str()))
+                .collect::<Vec<_>>(),
+            [("allowBuild", key.as_str())]
+        );
     }
 
     /// pnpm writes the id's key itself (`pnpm approve-builds`). An entry

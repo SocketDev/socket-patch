@@ -203,6 +203,8 @@ install from an empty store each time:
 | `pkg: false` and `'pkg@socket-<id>:<version>': true` | not measured | installs, script skipped (12.25.1) |
 | no entry | `ERR_PNPM_IGNORED_BUILDS` | `ERR_PNPM_IGNORED_BUILDS` |
 
+A key with a `*` is no pattern: `'*': true` and `'pkg*': true` approve nothing
+on 11.29.0 or 12.25.1, routed or not (the install fails as with no entry).
 `onlyBuiltDependencies` in the workspace file, and `pnpm.allowBuilds` or
 `pnpm.onlyBuiltDependencies` in package.json, decide nothing on any of the
 four (11.29.0 and 12.25.1 measured): the install fails as with no entry. A

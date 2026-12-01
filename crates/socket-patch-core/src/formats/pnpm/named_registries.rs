@@ -400,14 +400,10 @@ impl MapKind {
         match self {
             MapKind::Registry => owned.alias(&entry.key),
             MapKind::Override => owned.route(&entry.key, &entry.value).is_some(),
-            // As hosted mode writes it, to the letter: a line of ours the
-            // user edited (another spelling of the value, the comment
-            // gone) is theirs.
             MapKind::Build => {
                 owned.build(&entry.key).is_some()
                     && entry.note.starts_with(BUILD_NOTE)
-                    && entry.value == "true"
-                    && !entry.quoted
+                    && entry.boolean() == Some(true)
             }
         }
     }
@@ -792,8 +788,9 @@ fn unread_build_lines(lines: &[String], name: &str) -> (bool, bool) {
                     .strip_prefix(name)
                     .is_some_and(|rest| rest.starts_with('@'))
         });
-        // An alias or a merge key is a plain scalar: `'*-prebuilt'` in
-        // quotes is a package pattern.
+        // An alias or a merge key is a plain scalar: a quoted `'*'` is a
+        // key like any other (and approves nothing: pnpm reads no
+        // patterns here).
         aliased |= tokens(&outside_quotes(text))
             .iter()
             .any(|token| token.starts_with('*') || token == "<<");
@@ -801,20 +798,34 @@ fn unread_build_lines(lines: &[String], name: &str) -> (bool, bool) {
     (names, aliased)
 }
 
-/// `text` without what its quotes enclose.
+/// `text` without its quoted scalars. A quote opens one only at the
+/// start of a scalar (after a blank or a flow indicator), a `\\` escapes
+/// the next character of a double-quoted one, and `''` is a quote inside
+/// a single-quoted one.
 fn outside_quotes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut quote = None;
-    for c in text.chars() {
+    let mut previous = ' ';
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match quote {
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
+            Some('\'') if c == '\'' && chars.peek() == Some(&'\'') => {
+                chars.next();
+            }
             Some(open) if c == open => quote = None,
             Some(_) => {}
-            None if matches!(c, '\'' | '"') => {
+            None if matches!(c, '\'' | '"')
+                && (previous.is_whitespace() || "{[,:".contains(previous)) =>
+            {
                 quote = Some(c);
                 out.push(' ');
             }
             None => out.push(c),
         }
+        previous = c;
     }
     out
 }
@@ -1047,12 +1058,15 @@ fn edit_map(
         .collect();
     for entry in &section.entries {
         if !kind.ours(owned, entry) {
-            // The user's own entry under a key we want, that is not what
-            // is wanted: a second entry of the key would be a duplicate.
-            if theirs.contains(entry.key.as_str()) {
-                seen.insert(entry.key.as_str());
-            } else if wanted.contains_key(&entry.key) {
-                return Err(format!("already sets `{}` in `{}`", entry.key, kind.key()));
+            // The user's own entry under a key we want. An approval under
+            // a wanted id is what is wanted; anything else would make a
+            // second entry of the key a duplicate.
+            if wanted.contains_key(&entry.key) {
+                if kind == MapKind::Build && entry.boolean() == Some(true) {
+                    seen.insert(entry.key.as_str());
+                } else {
+                    return Err(format!("already sets `{}` in `{}`", entry.key, kind.key()));
+                }
             }
             last_kept = entry.line;
             continue;
@@ -1068,7 +1082,11 @@ fn edit_map(
             continue;
         }
         last_kept = entry.line;
-        let Some(value) = want.filter(|value| **value != entry.value) else {
+        // An approval of ours says `true` however the file spells it, and
+        // is left as spelled: a rewrite would drop the comment that makes
+        // it ours.
+        let Some(value) = want.filter(|value| kind != MapKind::Build && **value != entry.value)
+        else {
             continue;
         };
         let cr = if lines[entry.line].ends_with('\r') {
@@ -2361,11 +2379,17 @@ mod tests {
                 "leaf",
                 BuildDecision::Undecided,
             ),
-            // A quoted `*` is a package pattern, no alias.
+            // A quoted `*` is a key like any other, no alias, and no
+            // approval of this package: pnpm reads no patterns here.
             (
                 "allowBuilds:\n  '*-prebuilt': false\n  leaf: true\n",
                 "leaf",
                 BuildDecision::Approved,
+            ),
+            (
+                "allowBuilds:\n  '*': true\n  \"le*\": true\n",
+                "leaf",
+                BuildDecision::Undecided,
             ),
             // Two entries that agree.
             (
@@ -2404,6 +2428,16 @@ mod tests {
         ] {
             assert_eq!(decision(text, name), Ok(want), "{text:?}");
         }
+        // What is read for an alias is what no quotes enclose: an escaped
+        // quote closes nothing, and a quote inside a scalar opens nothing.
+        for (text, outside) in [
+            (r#""a\"*b": true"#, " : true"),
+            ("'it''s *': 1", " : 1"),
+            ("it's: *x", "it's: *x"),
+            (r#"{"*": true, plain: *x}"#, "{ : true, plain: *x}"),
+        ] {
+            assert_eq!(outside_quotes(text), outside, "{text}");
+        }
         // The approval hosted mode repeated is no decision of the user's.
         let ours = format!("allowBuilds:\n{}\n", build_line("leaf", LEAF));
         assert_eq!(decision(&ours, "leaf"), Ok(BuildDecision::Undecided));
@@ -2430,6 +2464,7 @@ mod tests {
                 "YAML alias",
             ),
             ("allowBuilds:\n  <<: *builds\n  mid: true\n", "YAML alias"),
+            ("allowBuilds:\n  \"a\\\"\": *shared\n", "YAML alias"),
             (
                 "allowBuilds:\n  leaf: true\n  'leaf@1.0.0': false\n",
                 "both approves and denies",
@@ -2592,14 +2627,29 @@ mod tests {
                 "{pair:?}"
             );
         }
-        // A line of ours whose value the user respelled is theirs as it
-        // is: nothing rewrites it, so its comment stays.
+        // A line of ours whose value the user respelled stays ours, and
+        // as spelled: nothing rewrites it, so it keeps the comment and
+        // still leaves with the route.
         let respelled = ours.replace("true #", "True #");
         let text = format!("allowBuilds:\n  leaf: true\n{respelled}\n{maps}");
         assert_eq!(
             planned(Some(&text), &wanted_approved(&[("leaf", LEAF)])),
             Plan::InSync
         );
+        assert_eq!(
+            unwound(&text, &[]),
+            rewritten("allowBuilds:\n  leaf: true\n")
+        );
+        // Each entry of the user's is judged by its own value: a denial
+        // beside an approval under the same id is still in the way.
+        let both = format!(
+            "allowBuilds:\n  leaf: true\n{theirs}\n{}\n",
+            theirs.replace("true", "false")
+        );
+        match planned(Some(&both), &wanted_approved(&[("leaf", LEAF)])) {
+            Plan::Unsupported(why) => assert!(why.contains("already sets"), "{why}"),
+            other => panic!("{other:?}"),
+        }
         // A denial under the id, and a line of ours the user turned into
         // one, are the user's too: an approval beside it is refused.
         for denied in [

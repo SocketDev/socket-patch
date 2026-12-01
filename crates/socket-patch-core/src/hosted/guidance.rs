@@ -138,10 +138,19 @@ impl RegistryEntry {
     }
 }
 
+/// The release (`name@version`) of an `allowBuilds` key of the registry
+/// route (`name@socket-<id>:version`).
+fn build_key_release(key: &str) -> Option<String> {
+    let at = key.rfind('@').filter(|&at| at > 0)?;
+    let (_, version) = key[at + 1..].split_once(':')?;
+    Some(format!("{}@{version}", &key[..at]))
+}
+
 /// The entries of the pnpm registry route that `edits` take out, in edit
 /// order: what a run reports as cleaned up. An entry that was added, or
 /// rewritten in place (a registry's address under a new grant, an override
-/// repointed at the registry of the patch that replaces another), is none.
+/// repointed at the registry of the patch that replaces another, a build
+/// approval moved to that registry's id), is none.
 pub fn pnpm_registry_entries_removed(
     edits: &[crate::patch::redirect::FileEdit],
 ) -> Vec<RegistryEntry> {
@@ -170,7 +179,17 @@ pub fn pnpm_registry_entries_removed(
             (REDIRECT_PNPM_WORKSPACE_OVERRIDE_EDIT_KIND, "removed") => {
                 out.push(entry(RegistryEntryKind::Override, original));
             }
-            (REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND, "removed") => {
+            // An approval moved to the registry of the patch that replaces
+            // another is none: the same edits add it for the same release.
+            (REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND, "removed")
+                if !edits.iter().any(|other| {
+                    other.kind == REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND
+                        && other.action == "added"
+                        && other.path == edit.path
+                        && other.key.as_deref().and_then(build_key_release)
+                            == build_key_release(&key)
+                }) =>
+            {
                 out.push(entry(RegistryEntryKind::AllowBuild, original));
             }
             (REDIRECT_PNPM_LOCK_OVERRIDE_EDIT_KIND, "removed") => {
@@ -1488,6 +1507,32 @@ mod tests {
                 Some("true"),
                 None,
             ),
+            // A build approval the route no longer needs, and one moved to
+            // the registry of the patch that replaces another.
+            edit(
+                ws,
+                REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND,
+                "removed",
+                "mid@socket-22222222:1.0.0",
+                Some("true"),
+                None,
+            ),
+            edit(
+                ws,
+                REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND,
+                "removed",
+                "old@socket-44444444:1.0.0",
+                Some("true"),
+                None,
+            ),
+            edit(
+                ws,
+                REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND,
+                "added",
+                "old@socket-55555555:1.0.0",
+                None,
+                Some("true"),
+            ),
         ];
         let removed = pnpm_registry_entries_removed(&edits);
         let shown: Vec<(&str, &str, &str, Option<&str>)> = removed
@@ -1518,6 +1563,7 @@ mod tests {
                     "mid@1.0.0",
                     Some("mid@socket-22222222:1.0.0")
                 ),
+                (ws, "allowBuild", "mid@socket-22222222:1.0.0", Some("true")),
             ]
         );
         assert_eq!(
