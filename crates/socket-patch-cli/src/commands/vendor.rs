@@ -625,10 +625,8 @@ async fn unwired_check_failure(
     // A pnpm lock still wires the artifact, but pnpm installs that lock
     // only with the override its settings no longer declare: say which
     // file, and the remedy the diagnostic ends with (#2382).
-    if entry.ecosystem == "npm" {
-        if let Some(diag) = discovery.vendored_withheld(&entry.uuid) {
-            return format!("wiring incomplete: {}", diag.detail);
-        }
+    if let Some(diag) = discovery.pnpm_override_undeclared(&entry.uuid) {
+        return format!("wiring incomplete: {}", diag.detail);
     }
     // Only the npm-family and Python extractors record every lock entry
     // (`resolved_elsewhere`), so only there does "no lock resolves it"

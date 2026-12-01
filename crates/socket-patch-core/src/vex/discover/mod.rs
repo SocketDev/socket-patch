@@ -1803,18 +1803,22 @@ impl Discovery {
         Some((shadowed, diag))
     }
 
-    /// Why an extractor withheld the vendored wiring of patch `uuid`
-    /// although the files still wire it ([`Discovery::withheld`]): the
-    /// [`DIAG_REF_INVALID`] diagnostic of the withholding file that names
-    /// the patch. Lets a reader of a dead claim say what is missing instead
-    /// of saying nothing wires the artifact.
-    pub fn vendored_withheld(&self, uuid: &str) -> Option<&Diag> {
+    /// The diagnostic of a vendored pnpm lock entry of patch `uuid` that
+    /// was withheld because the project does not declare the override the
+    /// lock records for it (`npm::confirm_pnpm_overrides`): it names the
+    /// file that lacks the declaration and the remedy. Lets a reader of
+    /// the dead claim say what is missing instead of saying nothing wires
+    /// the artifact.
+    pub fn pnpm_override_undeclared(&self, uuid: &str) -> Option<&Diag> {
         self.withheld
             .iter()
             .filter(|w| w.uuid == uuid && w.mode == WiringMode::Vendored)
             .find_map(|w| {
                 self.diagnostics.iter().find(|d| {
-                    d.code == DIAG_REF_INVALID && d.file == w.file && d.detail.contains(uuid)
+                    d.code == DIAG_REF_INVALID
+                        && d.file == w.file
+                        && d.detail.contains(npm::PNPM_OVERRIDE_UNDECLARED)
+                        && d.detail.contains(uuid)
                 })
             })
     }

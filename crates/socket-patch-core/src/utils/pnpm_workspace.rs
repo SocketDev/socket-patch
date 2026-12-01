@@ -983,52 +983,9 @@ fn lockfile_off(setting: impl Fn(&str, &str) -> Option<PnpmSetting>) -> Option<S
 
 /// The pnpm major whose settings reading applies to the project at `view`
 /// (see [`lockfile_disabled`]).
-pub(crate) async fn pnpm_major(view: &ProjectView<'_>) -> Option<u32> {
+async fn pnpm_major(view: &ProjectView<'_>) -> Option<u32> {
     let texts = read_texts(view, &[MODULES_YAML, "package.json", PNPM_LOCK]).await;
     pnpm_major_from(|rel| texts.get(rel).cloned())
-}
-
-/// Which override map a pnpm major reads: package.json `pnpm.overrides`,
-/// pnpm-workspace.yaml `overrides:`, or either. pnpm installs a lock only
-/// when the lock's `overrides:` equal the ones this map declares
-/// (`ERR_PNPM_LOCKFILE_CONFIG_MISMATCH` on a frozen install otherwise, and
-/// a plain install resolves afresh), so it is where a vendored override has
-/// to be declared.
-///
-/// Measured with a vendored `left-pad` on pnpm 8.15.9, 9.15.9, 10.28.0,
-/// 11.29.0 and 12.23.0: pnpm 9 and older install the lock only with the
-/// override in package.json, pnpm 10 with it in either file, pnpm 11 and
-/// newer only with it in the workspace file. A major nothing states reads
-/// either, the side that withholds no working wiring.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PnpmOverrideSource {
-    /// pnpm 9 and older.
-    Manifest,
-    /// pnpm 10, or a major the project's files do not state.
-    Either,
-    /// pnpm 11 and newer.
-    Workspace,
-}
-
-impl PnpmOverrideSource {
-    /// The map the pnpm of `major` ([`pnpm_major`]) reads.
-    pub(crate) fn of(major: Option<u32>) -> Self {
-        match major {
-            Some(major) if major >= 11 => PnpmOverrideSource::Workspace,
-            Some(major) if major <= 9 => PnpmOverrideSource::Manifest,
-            _ => PnpmOverrideSource::Either,
-        }
-    }
-
-    /// Whether an override that package.json declares (`manifest`) or the
-    /// workspace file declares (`workspace`) is one this pnpm reads.
-    pub(crate) fn reads(self, manifest: bool, workspace: bool) -> bool {
-        match self {
-            PnpmOverrideSource::Manifest => manifest,
-            PnpmOverrideSource::Either => manifest || workspace,
-            PnpmOverrideSource::Workspace => workspace,
-        }
-    }
 }
 
 /// The pnpm major the project at `view` pins ([`pinned_pnpm_major`]).

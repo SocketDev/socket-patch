@@ -36,8 +36,8 @@ pub(crate) mod workspace;
 
 pub(crate) use version::range_admits;
 pub use version::{
-    matches_file_id_build_keys, registry_route_pins, root_only_workspace_breaks_add,
-    RegistryRoutePins, REGISTRY_ROUTE_FLOOR,
+    matches_file_id_build_keys, pinned_override_source, registry_route_pins,
+    root_only_workspace_breaks_add, OverrideSource, RegistryRoutePins, REGISTRY_ROUTE_FLOOR,
 };
 
 pub use grammar::PnpmDocument;
