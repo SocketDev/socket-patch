@@ -3,8 +3,9 @@
 //!
 //! Each test proves the CLI_CONTRACT "Vendor command contract" pypi row end
 //! to end for one Python tool against the REAL tool baked into
-//! `socket-patch-test-pypi:latest` (Poetry 2.x, PDM 2.27, pipenv 2026.x;
-//! Python 3.11), with state carried across containers via a bind-mounted host
+//! `socket-patch-test-pypi:latest` (Poetry 2.x, pipenv 2026.x and the PDM
+//! release `tests/docker/Dockerfile.pypi` pins; Python 3.11), with state
+//! carried across containers via a bind-mounted host
 //! tempdir (see `docker_vendor_common/mod.rs`):
 //!
 //!   stage 1 (networked): create a real single-dep project on `six==1.16.0`
