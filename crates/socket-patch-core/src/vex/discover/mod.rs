@@ -985,7 +985,9 @@ pub struct Discovery {
     /// Vendored wiring an extractor rejects as [`DIAG_REF_INVALID`] although
     /// the next relock consumes it: cargo's `[patch]` at this copy while
     /// `Cargo.lock` builds another generation's copy (tagged for another
-    /// uuid, or untagged). Not attested, but still wiring: the prune GC must
+    /// uuid, or untagged), or although a rewire completes it: a pnpm lock
+    /// entry whose override the project's settings no longer declare. Not
+    /// attested, but still wiring: the prune GC must
     /// keep such an entry ([`Discovery::vendor_entry_in_use`]). Wiring
     /// dropped as [`DIAG_REF_UNATTRIBUTABLE`] needs no record here: the GC
     /// keeps it through the diagnostic itself. Sorted, deduped.
@@ -1801,6 +1803,26 @@ impl Discovery {
         Some((shadowed, diag))
     }
 
+    /// The diagnostic of a vendored pnpm lock entry of patch `uuid` that
+    /// was withheld because the project does not declare the override the
+    /// lock records for it (`npm::confirm_pnpm_overrides`): it names the
+    /// file that lacks the declaration and the remedy. Lets a reader of
+    /// the dead claim say what is missing instead of saying nothing wires
+    /// the artifact.
+    pub fn pnpm_override_undeclared(&self, uuid: &str) -> Option<&Diag> {
+        self.withheld
+            .iter()
+            .filter(|w| w.uuid == uuid && w.mode == WiringMode::Vendored)
+            .find_map(|w| {
+                self.diagnostics.iter().find(|d| {
+                    d.code == DIAG_REF_INVALID
+                        && d.file == w.file
+                        && d.detail.contains(npm::PNPM_OVERRIDE_UNDECLARED)
+                        && d.detail.contains(uuid)
+                })
+            })
+    }
+
     /// Whether any lock discovery read resolves `purl` (any spelling) at
     /// all: wired to a Socket patch, contested, or from elsewhere
     /// ([`Discovery::resolved_elsewhere`]).
@@ -2418,6 +2440,21 @@ impl<'a> DiscoverCtx<'a> {
     /// `package.json`'s npm `overrides`).
     pub(crate) async fn read_advisory_text(&self, rel: &str) -> Option<String> {
         self.view.read_text(rel).await.ok()
+    }
+
+    /// [`DiscoverCtx::read_advisory_text`] that tells a file that is not
+    /// there (`Ok(None)`) from one that is there and cannot be read
+    /// (`Err`), for a reader that must not take the second for "declares
+    /// nothing".
+    pub(crate) async fn read_advisory_text_if_present(
+        &self,
+        rel: &str,
+    ) -> Result<Option<String>, ()> {
+        match self.view.read_text(rel).await {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
     }
 
     /// Bytes twin of [`DiscoverCtx::read_advisory_text`] (a user's `file:`

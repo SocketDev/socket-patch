@@ -68,8 +68,8 @@ use super::guidance::{
     NPM_OMIT_LOCKFILE_RESOLVED_CODE, NPM_REPLACE_REGISTRY_HOST_CODE, PNPM_REGISTRY_PIN_HINT,
     PNPM_TRUST_RUSH_MIXED_NOTE, PNPM_TRUST_TRADEOFF_AND_CAUTION, PNPM_WORKSPACE_REL,
     REDIRECT_PNPM_LOCK_OVERRIDE_EDIT_KIND, REDIRECT_PNPM_REGISTRY_ALIAS_EDIT_KIND,
-    REDIRECT_PNPM_WORKSPACE_OVERRIDE_EDIT_KIND, REDIRECT_PNPM_WORKSPACE_REGISTRY_EDIT_KIND,
-    REDIRECT_PNPM_WORKSPACE_TRUST_EDIT_KIND,
+    REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND, REDIRECT_PNPM_WORKSPACE_OVERRIDE_EDIT_KIND,
+    REDIRECT_PNPM_WORKSPACE_REGISTRY_EDIT_KIND, REDIRECT_PNPM_WORKSPACE_TRUST_EDIT_KIND,
 };
 use super::vlt::bun_lockb_present;
 
@@ -3863,7 +3863,7 @@ fn pnpm_trust(
     options: &RewriteOptions<'_>,
     route: PnpmRoute,
 ) -> PnpmTrust {
-    use crate::formats::pnpm::named_registries::Plan;
+    use crate::formats::pnpm::named_registries::{MapKind, Plan};
 
     let mut out = PnpmTrust::default();
     // A lock the route only tidied (no hosted pin of this run in it) was
@@ -3984,6 +3984,9 @@ fn pnpm_trust(
     out.route_note = registry
         .as_ref()
         .and_then(|route| crate::hosted::guidance::pnpm_registry_in_range_note(&route.also_locked));
+    // The releases whose build approval this run repeats under the routed
+    // id (`name@version`): why `allowBuilds` gains a line.
+    let mut approved: Vec<String> = Vec::new();
     let detail = if all_locks_legacy {
         pnpm_trust_legacy_detail(&server)
     } else if rush_only {
@@ -4016,6 +4019,11 @@ fn pnpm_trust(
                     new: None,
                 });
             }
+            approved = changes
+                .iter()
+                .filter(|change| change.map == MapKind::Build && change.from.is_none())
+                .filter_map(|change| owned_build_release(&change.key))
+                .collect();
             edits.extend(workspace_route_edits(
                 changes,
                 write == RegistryWrite::Created,
@@ -4211,6 +4219,9 @@ fn pnpm_trust(
             )
         }),
         pin_hint.then(|| PNPM_REGISTRY_PIN_HINT.to_string()),
+        (!approved.is_empty()).then(|| {
+            crate::hosted::guidance::pnpm_registry_build_approval_note(&approved, options.dry_run)
+        }),
         out.route_note.clone(),
     ]
     .into_iter()
@@ -4395,8 +4406,16 @@ fn governing_pnpm_locks<'a>(
         .collect()
 }
 
+/// The release (`name@version`) an `allowBuilds` key of the route names
+/// (`name@<alias>:<version>`).
+fn owned_build_release(key: &str) -> Option<String> {
+    let at = key.rfind('@').filter(|&at| at > 0)?;
+    let (_, version) = key[at + 1..].split_once(':')?;
+    Some(format!("{}@{version}", &key[..at]))
+}
+
 /// The edits behind a pnpm-workspace.yaml change of the registry route,
-/// one per entry of either map.
+/// one per entry of any of its maps.
 fn workspace_route_edits(
     changes: Vec<crate::formats::pnpm::named_registries::Change>,
     created: bool,
@@ -4414,6 +4433,7 @@ fn workspace_route_edits(
             kind: match change.map {
                 MapKind::Registry => REDIRECT_PNPM_WORKSPACE_REGISTRY_EDIT_KIND,
                 MapKind::Override => REDIRECT_PNPM_WORKSPACE_OVERRIDE_EDIT_KIND,
+                MapKind::Build => REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND,
             }
             .into(),
             action: action.into(),
@@ -4611,6 +4631,14 @@ fn is_patch_server(origin: &str, overrides: &[DepOverride], options: &RewriteOpt
 ///   override per dependency, so ours would lose or displace it), each
 ///   lock is one the override edits were captured against, and no package
 ///   version is pinned to two patches ([`release_with_two_patches`]);
+/// * a routed release whose install script the workspace file approves
+///   (`allowBuilds`) keeps that approval: pnpm 12 matches it against the
+///   id it installs the routed release as, so the route repeats it under
+///   that id where the committed pnpm pins prove pnpm 12, and adds nothing
+///   where they prove pnpm 11, which matches the name and refuses such a
+///   key. Pins that prove neither, or a decision that cannot be read,
+///   leave the project off the route ([`routed_build_approvals`]): a
+///   routed lock would fail every install of one of the two;
 /// * the workspace file may be written, or needs no write
 ///   (`--no-trust-lockfile-config`);
 /// * every rules_js hub of a Bazel workspace that reads a governing lock
@@ -5106,6 +5134,7 @@ fn pnpm_registry_route(
              a package version to one registry"
         )]));
     }
+    let approved = routed_build_approvals(view, existing, &pins)?;
     // Each patch's registry, under its name: the one the file already
     // routes a release this run was not granted through, else the name
     // the patch's UUID gives it among the project's patches.
@@ -5186,6 +5215,9 @@ fn pnpm_registry_route(
                 )]));
             }
             wanted.route(&route);
+            if approved.contains(&(pin.name.as_str(), pin.version.as_str())) {
+                wanted.approve(&route);
+            }
             all.insert(release, route);
         }
         lock.finish().map_err(|why| because(key, why))?;
@@ -5248,6 +5280,63 @@ fn pnpm_registry_route(
             also_locked: also_locked_in_range(texts, &all),
         },
     })
+}
+
+/// The releases among `pins` (`(name, version)`) whose build approval the
+/// route repeats under the id pnpm installs the routed release as.
+///
+/// The workspace file (`existing`) approves a package's install script in
+/// `allowBuilds` by its name or `name@version`. pnpm 11 keeps matching
+/// that key once the release is routed and refuses a file that holds the
+/// id's; pnpm 12 matches the id's alone
+/// ([`crate::formats::pnpm::routed_build_keys`]). So a project whose
+/// committed pins prove pnpm 11 needs nothing, whatever it decides, and
+/// one whose pins prove pnpm 12 has its approved releases in the answer.
+/// Anything else keeps a project that approves a routed release off the
+/// route, with the reason: pins that prove neither (one of the two majors
+/// would fail every install of a routed lock), and on pnpm 12 a decision
+/// that cannot be read. A denial applies by name on both and is left
+/// alone.
+fn routed_build_approvals<'a>(
+    view: &ProjectView<'_>,
+    existing: Option<&str>,
+    pins: &'a [(&str, Vec<crate::hosted::guidance::RoutedPin>)],
+) -> Result<BTreeSet<(&'a str, &'a str)>, RouteBlock> {
+    use crate::formats::pnpm::named_registries::{build_decision, BuildDecision};
+    use crate::formats::pnpm::{routed_build_keys, RoutedBuildKeys};
+
+    let mut approved = BTreeSet::new();
+    let Some(text) = existing else {
+        return Ok(approved);
+    };
+    let manifest = read_advisory_text(view, crate::hosted::memory::select::NPM_MANIFEST_REL);
+    let keys = routed_build_keys(manifest.as_deref());
+    if keys == RoutedBuildKeys::ByName {
+        return Ok(approved);
+    }
+    for pin in pins.iter().flat_map(|(_, routed)| routed) {
+        match build_decision(text, &pin.name, &pin.version) {
+            Ok(BuildDecision::Approved) => {
+                approved.insert((pin.name.as_str(), pin.version.as_str()));
+            }
+            Ok(BuildDecision::Denied | BuildDecision::Undecided) => {}
+            Err(why) => {
+                return Err(RouteBlock::Because(vec![format!(
+                    "{PNPM_WORKSPACE_REL} {why}"
+                )]))
+            }
+        }
+    }
+    if approved.is_empty() || keys == RoutedBuildKeys::ById {
+        return Ok(approved);
+    }
+    let releases: Vec<String> = approved
+        .iter()
+        .map(|(name, version)| format!("{name}@{version}"))
+        .collect();
+    Err(RouteBlock::Because(vec![
+        crate::hosted::guidance::pnpm_registry_build_approval_reason(&releases),
+    ]))
 }
 
 /// The routed releases (`routed`) a governing lock (`texts`) also holds
@@ -6130,6 +6219,14 @@ fn confirm(
             // the socket module's go.sum lines outlive a removed replace.
             if purl.starts_with("pkg:golang/") {
                 return ProbeStep::Decided(rewrite.confirmed_golang_uuids.contains(uuid));
+            }
+            // A gem pin is the manifest's source AND the lock section that
+            // resolves the gem from it. The patch registry's `remote:` line
+            // outlives a manifest that stopped naming the source, and
+            // bundler then installs the upstream gem, so the gem rewriter's
+            // own report decides (#2303).
+            if purl.starts_with("pkg:gem/") {
+                return ProbeStep::Decided(rewrite.confirmed_gem_uuids.contains(uuid));
             }
             // A Gradle build: the hosted Gradle planner decides (a snippet
             // pasted into a build script pins nothing it can check). A
@@ -7613,6 +7710,89 @@ mod tests {
         assert!(confirmed.is_empty(), "{confirmed:?}");
     }
 
+    /// The gem twin (#2303): a hosted gem pin is the `source:` option on
+    /// the Gemfile declaration AND the lock's own `GEM` section. With the
+    /// Gemfile half gone, bundler takes the gem from the default source
+    /// again (a frozen install fails), the rewriter refuses the gem, and
+    /// the patch URL on the lock's `remote:` line must not confirm it.
+    #[test]
+    fn a_gem_lock_pin_whose_gemfile_lost_its_source_is_not_confirmed() {
+        use crate::patch::redirect::rewrite_registry_redirect;
+        let candidate = gem_candidate();
+        let gemfile = "source \"https://rubygems.org\"\n\ngem \"rails\", \"7.0.0\"\n".to_string();
+        let lock = format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.0.0)\n\nPLATFORMS\n  \
+             ruby\n\nDEPENDENCIES\n  rails (= 7.0.0)\n\nCHECKSUMS\n  rails (7.0.0) sha256={}\n\n\
+             BUNDLED WITH\n   2.6.2\n",
+            "2".repeat(64)
+        );
+        let mut files = BTreeMap::new();
+        files.insert("Gemfile".to_string(), gemfile.clone());
+        files.insert("Gemfile.lock".to_string(), lock);
+        let run = |files: &BTreeMap<String, String>| {
+            let rewrite = rewrite_registry_redirect(files, std::slice::from_ref(&candidate.dep));
+            let confirmed = confirm(files, &rewrite, std::slice::from_ref(&candidate), false);
+            (rewrite, confirmed)
+        };
+        let (first, confirmed) = run(&files);
+        assert_eq!(confirmed.len(), 1, "{:?}", first.warnings);
+
+        // Rescan with the pair intact: still confirmed, nothing written.
+        let mut pinned = files.clone();
+        pinned.insert("Gemfile".to_string(), first.files["Gemfile"].clone());
+        pinned.insert(
+            "Gemfile.lock".to_string(),
+            first.files["Gemfile.lock"].clone(),
+        );
+        let (again, confirmed) = run(&pinned);
+        assert!(again.files.is_empty(), "{:?}", again.files.keys());
+        assert_eq!(confirmed.len(), 1, "{:?}", again.warnings);
+
+        // The lock keeps the patch registry's section; the Gemfile line
+        // loses its option, names another source, or is gone.
+        // The first and the last are told what happened and the way back.
+        let remedy = "run `bundle install` once without frozen mode";
+        for (orphaned, code, told) in [
+            (
+                gemfile.clone(),
+                "redirect_gem_source_option",
+                Some("rails is NOT patched"),
+            ),
+            (
+                gemfile.replace("\"7.0.0\"", "\"7.0.0\", source: \"https://gems.example/\""),
+                "redirect_gem_source_option",
+                None,
+            ),
+            // No declaration in sight: it may be gone, or out of sight.
+            (
+                "source \"https://rubygems.org\"\n".to_string(),
+                "redirect_gem_declaration_not_visible",
+                Some("rails is not counted as patched"),
+            ),
+        ] {
+            let mut orphan = pinned.clone();
+            orphan.insert("Gemfile".to_string(), orphaned.clone());
+            let (rewrite, confirmed) = run(&orphan);
+            let [warning] = rewrite.warnings.as_slice() else {
+                panic!("{orphaned}: {:?}", rewrite.warnings);
+            };
+            assert_eq!(warning.code, code, "{orphaned}: {warning:?}");
+            assert_eq!(
+                warning.detail.contains("from the Socket patch registry")
+                    && warning.detail.contains(remedy),
+                told.is_some(),
+                "{orphaned}: {warning:?}"
+            );
+            if let Some(told) = told {
+                assert!(warning.detail.contains(told), "{orphaned}: {warning:?}");
+            }
+            // The address of the patch registry carries the grant token.
+            assert!(!warning.detail.contains(FIXTURE_TOKEN), "{warning:?}");
+            assert!(rewrite.files.is_empty(), "{:?}", rewrite.files.keys());
+            assert!(confirmed.is_empty(), "{orphaned}: {confirmed:?}");
+        }
+    }
+
     /// The grant token and patch uuid of the engine fixtures' hosted urls:
     /// real uuids, so lockfile discovery recognizes the pins the rewrite
     /// lands (the engine keeps only the ones it attributes).
@@ -8918,6 +9098,305 @@ snapshots:
         );
     }
 
+    /// A project whose root lock is [`LEFT_PAD_V9_LOCK`], with `manifest`
+    /// its package.json and `workspace` its pnpm-workspace.yaml.
+    fn left_pad_project(manifest: &str, workspace: &str) -> MemoryProject {
+        let mut project = MemoryProject::new();
+        project.insert_text("pnpm-lock.yaml", LEFT_PAD_V9_LOCK);
+        project.insert_text("package.json", manifest);
+        project.insert_text(PNPM_WORKSPACE_REL, workspace);
+        project
+    }
+
+    /// The two maps of the left-pad route, as appended to a file that has
+    /// keys.
+    fn left_pad_maps() -> String {
+        format!(
+            "namedRegistries:\n{}\noverrides:\n{LEFT_PAD_OVERRIDE}\n",
+            left_pad_registry_line()
+        )
+    }
+
+    const LEFT_PAD_APPROVED: &str = "allowBuilds:\n  left-pad: true\n";
+
+    /// The `allowBuilds` line a run adds for the routed left-pad.
+    fn left_pad_build_line() -> String {
+        format!(
+            "  'left-pad@{LEFT_PAD_ALIAS}:1.3.0': true # socket-patch: the approval of \
+             left-pad, as pnpm 12 reads it\n"
+        )
+    }
+
+    /// A ROUTED RELEASE KEEPS ITS BUILD APPROVAL (#2372). pnpm 12 matches
+    /// an `allowBuilds` approval against the id it installs a package as,
+    /// which the route changes to `name@socket-<id>:version`: the user's
+    /// `left-pad: true` stops applying and every install fails with
+    /// ERR_PNPM_IGNORED_BUILDS. So on a project whose committed pin proves
+    /// pnpm 12 the run repeats the approval under that id, beside the
+    /// user's entry, which stays as it is. The added entry follows the
+    /// user's decision: a re-run changes nothing, and once the user denies
+    /// the script (a denial applies by name) it goes.
+    #[tokio::test]
+    async fn a_routed_release_keeps_its_build_approval_on_pnpm_12() {
+        let key = format!("left-pad@{LEFT_PAD_ALIAS}:1.3.0");
+        let candidates = [left_pad_registry_candidate()];
+        let root = left_pad_project(PNPM_12_MANIFEST, LEFT_PAD_APPROVED);
+        let done = registry_rewrite(&root, &candidates).await;
+        assert_eq!(
+            workspace_of(&done),
+            Some(
+                format!(
+                    "{LEFT_PAD_APPROVED}{}{}",
+                    left_pad_build_line(),
+                    left_pad_maps()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(lock_of(&done), Some(left_pad_routed_lock().as_str()));
+        assert_eq!(
+            workspace_edits(&done),
+            [
+                (
+                    REDIRECT_PNPM_WORKSPACE_REGISTRY_EDIT_KIND,
+                    "added",
+                    Some(LEFT_PAD_ALIAS)
+                ),
+                (
+                    REDIRECT_PNPM_WORKSPACE_OVERRIDE_EDIT_KIND,
+                    "added",
+                    Some("left-pad@1.3.0")
+                ),
+                (
+                    REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND,
+                    "added",
+                    Some(key.as_str())
+                ),
+            ]
+        );
+        assert!(done.pnpm_named_registries);
+        // The warning says why `allowBuilds` gained a line, once.
+        let note = crate::hosted::guidance::pnpm_registry_build_approval_note(
+            &["left-pad@1.3.0".to_string()],
+            false,
+        );
+        assert!(
+            pnpm_trust_detail(&done).contains(&note),
+            "{}",
+            pnpm_trust_detail(&done)
+        );
+
+        let written = after(&root, &done);
+        let again = registry_rewrite(&written, &candidates).await;
+        assert!(again.rewrite.files.is_empty(), "{:?}", again.rewrite.files);
+        assert!(again.rewrite.edits.is_empty(), "{:?}", again.rewrite.edits);
+        assert!(!pnpm_trust_detail(&again).contains("approves the install script"));
+
+        let mut denied = written.clone();
+        denied.insert_text(
+            PNPM_WORKSPACE_REL,
+            format!(
+                "allowBuilds:\n  left-pad: false\n{}{}",
+                left_pad_build_line(),
+                left_pad_maps()
+            ),
+        );
+        let done = registry_rewrite(&denied, &candidates).await;
+        assert_eq!(
+            workspace_of(&done),
+            Some(format!("allowBuilds:\n  left-pad: false\n{}", left_pad_maps()).as_str())
+        );
+        assert_eq!(
+            workspace_edits(&done),
+            [(
+                REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND,
+                "removed",
+                Some(key.as_str())
+            )]
+        );
+        assert!(done.pnpm_named_registries);
+        // The run reports the approval it took out, as an entry of the
+        // route of its own kind.
+        let removed = crate::hosted::guidance::pnpm_registry_entries_removed(&done.rewrite.edits);
+        assert_eq!(
+            removed
+                .iter()
+                .map(|entry| (entry.kind.as_str(), entry.key.as_str()))
+                .collect::<Vec<_>>(),
+            [("allowBuild", key.as_str())]
+        );
+    }
+
+    /// pnpm writes the id's key itself (`pnpm approve-builds`). An entry
+    /// under it that this CLI did not add is the user's: the route is
+    /// taken around it, no second entry is added, and no run rewrites it
+    /// or takes it out, also when the user's approval by name is gone.
+    #[tokio::test]
+    async fn an_approval_pnpm_wrote_under_the_id_is_left_alone() {
+        let theirs = format!("  'left-pad@{LEFT_PAD_ALIAS}:1.3.0': true\n");
+        let candidates = [left_pad_registry_candidate()];
+        for workspace in [
+            format!("{LEFT_PAD_APPROVED}{theirs}"),
+            format!("allowBuilds:\n{theirs}"),
+            format!("allowBuilds:\n  left-pad: false\n{theirs}"),
+        ] {
+            let root = left_pad_project(PNPM_12_MANIFEST, &workspace);
+            let done = registry_rewrite(&root, &candidates).await;
+            assert_eq!(
+                workspace_of(&done),
+                Some(format!("{workspace}{}", left_pad_maps()).as_str()),
+                "{workspace:?}"
+            );
+            assert!(done.pnpm_named_registries, "{workspace:?}");
+            assert!(
+                !pnpm_trust_detail(&done).contains("approves the install script"),
+                "{workspace:?}"
+            );
+            let again = registry_rewrite(&after(&root, &done), &candidates).await;
+            assert!(again.rewrite.files.is_empty(), "{:?}", again.rewrite.files);
+        }
+    }
+
+    /// pnpm 11 matches a build approval by the package's name on the route
+    /// too, and refuses a file that holds the routed id's key
+    /// (ERR_PNPM_INVALID_VERSION_UNION): a project whose committed pin
+    /// proves pnpm 11 is routed with its approval as the user wrote it. A
+    /// denial and a package nothing decides need no key on any pnpm.
+    #[tokio::test]
+    async fn no_build_approval_is_added_where_pnpm_matches_the_name() {
+        const PNPM_11: &str =
+            r#"{"name":"app","packageManager":"pnpm@11.29.0","dependencies":{"left-pad":"1.3.0"}}"#;
+        let candidates = [left_pad_registry_candidate()];
+        for (manifest, workspace) in [
+            (PNPM_11, LEFT_PAD_APPROVED),
+            (PNPM_11, "allowBuilds:\n  'left-pad@1.3.0': true\n"),
+            // What pnpm 11 never needs repeated is not read at all.
+            (PNPM_11, "allowBuilds: {left-pad: true}\n"),
+            (
+                PNPM_11,
+                "allowBuilds:\n  left-pad: true\n  'left-pad@1.3.0': false\n",
+            ),
+            (PNPM_12_MANIFEST, "allowBuilds:\n  left-pad: false\n"),
+            (PNPM_12_MANIFEST, "allowBuilds:\n  is-number: true\n"),
+            (PNPM_12_MANIFEST, "allowBuilds: {is-number: true}\n"),
+            (PNPM_12_MANIFEST, "allowBuilds: {left-padding: true}\n"),
+            (PNPM_12_MANIFEST, "allowBuilds:\n  'left-pad@1.2.0': true\n"),
+        ] {
+            let done = registry_rewrite(&left_pad_project(manifest, workspace), &candidates).await;
+            assert_eq!(
+                workspace_of(&done),
+                Some(format!("{workspace}{}", left_pad_maps()).as_str()),
+                "{manifest} {workspace:?}"
+            );
+            assert_eq!(lock_of(&done), Some(left_pad_routed_lock().as_str()));
+            assert!(done.pnpm_named_registries);
+        }
+    }
+
+    /// NO KEY INSTALLS ON BOTH MAJORS, so an approved release is routed
+    /// only on proof of which pnpm installs the project, and the proof is
+    /// what every checkout shares: the pins package.json commits. The pnpm
+    /// that last installed here (`node_modules/.modules.yaml`), a range
+    /// that reaches across pnpm 11 and 12, and a decision the run cannot
+    /// read all leave the project on `trustLockfile`, where the lock keeps
+    /// the package's own key and the approval keeps applying. The warning
+    /// says why.
+    #[tokio::test]
+    async fn an_approval_no_pin_places_keeps_the_project_off_the_route() {
+        const INSTALLED_BY_12: &str = "packageManager: pnpm@12.25.1\n";
+        let unpinned = r#"{"name":"app","dependencies":{"left-pad":"1.3.0"}}"#;
+        let spanning =
+            r#"{"name":"app","engines":{"pnpm":">=11.20"},"dependencies":{"left-pad":"1.3.0"}}"#;
+        let approval = crate::hosted::guidance::pnpm_registry_build_approval_reason(&[
+            "left-pad@1.3.0".to_string(),
+        ]);
+        let candidates = [left_pad_registry_candidate()];
+        for (manifest, workspace, why) in [
+            (unpinned, LEFT_PAD_APPROVED, approval.clone()),
+            (spanning, LEFT_PAD_APPROVED, approval.clone()),
+            (
+                spanning,
+                "allowBuilds:\n  'left-pad@1.3.0 || 1.3.1': true\n",
+                approval.clone(),
+            ),
+            (
+                PNPM_12_MANIFEST,
+                "allowBuilds: {left-pad: true}\n",
+                "pnpm-workspace.yaml sets `allowBuilds` on one line (a flow-style map or a scalar)"
+                    .to_string(),
+            ),
+            (
+                PNPM_12_MANIFEST,
+                "allowBuilds:\n  left-pad: true\n  'left-pad@1.3.0': false\n",
+                "pnpm-workspace.yaml both approves and denies the install script of \
+                 left-pad@1.3.0 in `allowBuilds`"
+                    .to_string(),
+            ),
+            (
+                PNPM_12_MANIFEST,
+                "approved: &approved\n  left-pad: true\nallowBuilds: *approved\n",
+                "pnpm-workspace.yaml takes `allowBuilds` entries from a YAML alias, which \
+                 may decide the install script of left-pad"
+                    .to_string(),
+            ),
+        ] {
+            let mut root = left_pad_project(manifest, workspace);
+            root.insert_text("node_modules/.modules.yaml", INSTALLED_BY_12);
+            let done = registry_rewrite(&root, &candidates).await;
+            let said = format!("{manifest} {workspace:?}");
+            assert!(!done.pnpm_named_registries, "{said}");
+            assert_eq!(
+                workspace_of(&done),
+                Some(format!("{workspace}trustLockfile: true\n").as_str()),
+                "{said}"
+            );
+            let lock = lock_of(&done).expect("the lock is redirected");
+            assert!(lock.contains(&left_pad_url()), "{said}: {lock}");
+            assert!(!lock.contains(LEFT_PAD_ALIAS), "{said}: {lock}");
+            let detail = pnpm_trust_detail(&done);
+            assert!(detail.contains(&blocked(&why)), "{said}: {detail}");
+            assert!(!detail.contains(FIXTURE_TOKEN), "{detail}");
+        }
+    }
+
+    /// A project an earlier run routed without the approval, or under a
+    /// pin that is gone: the next run takes the route back out, the id's
+    /// approval with it, rather than leave a lock one pnpm cannot install.
+    #[tokio::test]
+    async fn a_routed_project_whose_approval_no_pin_places_leaves_the_route() {
+        let key = format!("left-pad@{LEFT_PAD_ALIAS}:1.3.0");
+        let candidates = [left_pad_registry_candidate()];
+        let root = left_pad_project(PNPM_12_MANIFEST, LEFT_PAD_APPROVED);
+        let routed = after(&root, &registry_rewrite(&root, &candidates).await);
+        assert!(routed.text(PNPM_WORKSPACE_REL).unwrap().contains(&key));
+
+        let mut unpinned = routed.clone();
+        unpinned.insert_text(
+            "package.json",
+            r#"{"name":"app","dependencies":{"left-pad":"1.3.0"}}"#,
+        );
+        unpinned.insert_text(
+            "node_modules/.modules.yaml",
+            "packageManager: pnpm@12.25.1\n",
+        );
+        let done = registry_rewrite(&unpinned, &candidates).await;
+        assert!(!done.pnpm_named_registries);
+        assert_eq!(
+            workspace_of(&done),
+            Some(format!("{LEFT_PAD_APPROVED}trustLockfile: true\n").as_str())
+        );
+        let lock = lock_of(&done).expect("the lock leaves the route");
+        assert!(
+            lock.contains(&left_pad_url()) && !lock.contains(LEFT_PAD_ALIAS),
+            "{lock}"
+        );
+        assert!(workspace_edits(&done).contains(&(
+            REDIRECT_PNPM_WORKSPACE_ALLOW_BUILD_EDIT_KIND,
+            "removed",
+            Some(key.as_str())
+        )));
+    }
+
     /// THE MIXED CASE: one pin the patch service gave no registry address
     /// keeps the whole run on `trustLockfile`, with no `namedRegistries`
     /// and no `overrides`, exactly as a run with no address at all; a lock
@@ -9096,6 +9575,35 @@ snapshots:
                 !detail.contains("trustLockfile") && !detail.contains("no registry address"),
                 "{detail}"
             );
+        }
+    }
+
+    /// A run granted only part of the project's patches leaves the build
+    /// approvals of the releases it was not granted where they are, like
+    /// their registries and overrides: nothing is rewritten.
+    #[tokio::test]
+    async fn a_run_granted_one_package_leaves_the_other_approvals() {
+        let routed = three_routed_releases().await;
+        let workspace = routed.text(PNPM_WORKSPACE_REL).expect("a workspace file");
+        let mut approved = routed.clone();
+        approved.insert_text(
+            PNPM_WORKSPACE_REL,
+            format!("{workspace}allowBuilds:\n  ms: true\n  qs: true\n"),
+        );
+        let all = [DEBUG_RELEASE, MS_RELEASE, QS_RELEASE].map(granted_candidate);
+        let done = registry_rewrite(&approved, &all).await;
+        let keyed = after(&approved, &done);
+        let text = keyed.text(PNPM_WORKSPACE_REL).expect("a workspace file");
+        for release in [MS_RELEASE, QS_RELEASE] {
+            let (name, version, _) = release;
+            let key = format!("'{name}@{}:{version}': true", granted_alias(release));
+            assert!(text.contains(&key), "{key}: {text}");
+        }
+        for granted in [DEBUG_RELEASE, MS_RELEASE] {
+            let done = registry_rewrite(&keyed, &[granted_candidate(granted)]).await;
+            assert!(done.rewrite.files.is_empty(), "{:?}", done.rewrite.files);
+            assert!(done.rewrite.edits.is_empty(), "{:?}", done.rewrite.edits);
+            assert!(done.pnpm_named_registries);
         }
     }
 

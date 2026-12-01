@@ -8,16 +8,19 @@ use socket_patch_core::crawlers::{
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::{
-    apply_package_patch, verify_file_patch, ApplyFailureCause, ApplyResult, MismatchPolicy,
-    PatchSources, VerifyStatus,
+    apply_package_patch, gem_copy_holds_earlier_patch, verify_file_patch, ApplyFailureCause,
+    ApplyResult, MismatchPolicy, PatchSources, VerifyStatus,
 };
 use socket_patch_core::patch::apply_lock::LockGuard;
 use socket_patch_core::patch::gem_ext;
 use socket_patch_core::patch::redirect::golang_local::{
     apply_go_redirect, reconcile_go_redirects, verify_go_redirect_state,
 };
-use socket_patch_core::patch::sidecars::{maven as maven_sidecars, SidecarAdvisoryCode};
+use socket_patch_core::patch::sidecars::{
+    maven as maven_sidecars, nuget_signing, SidecarAdvisoryCode, SidecarRecord,
+};
 use socket_patch_core::telemetry::{track_patch_applied, track_patch_apply_failed, TelemetryAuth};
+use socket_patch_core::utils::nuget_output_copies::{self, Held, PatchedPackage};
 use socket_patch_core::utils::purl::parse_golang_purl;
 use socket_patch_core::utils::purl::{normalize_purl, strip_purl_qualifiers};
 use socket_patch_core::utils::purl_key::PurlKey;
@@ -618,6 +621,13 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                     if reason == NO_MATCHING_VARIANT {
                         detail.push_str(&no_variant_check_remedy(&args.common, &failed.purl));
                     }
+                    if reason == MULTI_RELEASE_UNPATCHED_COPY {
+                        // Which jar, which class, which copy.
+                        let jars = outcome.multi_release_copies.iter();
+                        let jars = jars.filter(|(purl, _)| *purl == failed.purl);
+                        let jars: Vec<&str> = jars.map(|(_, what)| what.as_str()).collect();
+                        detail.push_str(&format!(" ({})", jars.join("; ")));
+                    }
                     drifts.push((failed.purl, reason.to_string(), detail));
                 }
             }
@@ -694,9 +704,12 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
             }
             // A go consumer-sync drift names its own go command; apply
             // cannot regenerate vendor/ or go.sum. Nor does it change a
-            // copy no release variant matches: that drift says so itself.
+            // copy no release variant matches, or a versioned copy of a
+            // multi-release jar its patch does not list: those drifts say
+            // so themselves.
             if drifts.iter().any(|(_, code, _)| {
                 code != NO_MATCHING_VARIANT
+                    && code != MULTI_RELEASE_UNPATCHED_COPY
                     && code != socket_patch_core::vendor::go_consumer_sync::VENDOR_MODULES_TXT_CODE
                     && code != socket_patch_core::vendor::go_consumer_sync::REQUIREMENTS_CODE
                     && code != socket_patch_core::vendor::go_consumer_sync::NATIVE_VENDOR_CODE
@@ -1000,9 +1013,20 @@ fn describe_check_failure(reason: &str) -> &'static str {
             "an installed copy matches none of the manifest's release variants \
              (no matching variant found)"
         }
+        MULTI_RELEASE_UNPATCHED_COPY => {
+            "the patch's files are in place, but a jar holds a patched class again for newer \
+             Java releases without the patch (`apply` cannot change that copy, the patch has \
+             to list it), or could not be checked for such a copy"
+        }
         _ => "an installed copy does not verify",
     }
 }
+
+/// `errorCode` of a Maven patch whose members are all in place while its
+/// jar, a multi-release one, holds one of them again under
+/// `META-INF/versions/<n>/` without the patch: `apply` fails that copy
+/// with it, and `apply --check` reports it as drift.
+const MULTI_RELEASE_UNPATCHED_COPY: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
 
 /// What follows the `no_matching_variant` drift of `base_purl` in the
 /// `apply --check` report: `apply` leaves such a copy as it is, so the
@@ -1177,8 +1201,9 @@ pub(crate) fn variant_matches_installed(first_file_status: Option<&VerifyStatus>
 /// Of the manifest's records for one gem version (`variants`), the one
 /// written for the copy at `pkg_path` itself: the record whose `platform`
 /// qualifier names the platform of that (platform gem) copy, when it
-/// matches what is installed there (or under `--force`, which asks no
-/// file). That record alone is then applied to the copy. `None`: the copy
+/// matches what is installed there or the copy holds an earlier patch of
+/// its platform's record ([`variant_is_installed`]), or under `--force`,
+/// which asks no file. That record alone is then applied to the copy. `None`: the copy
 /// is the `ruby` platform's, no record names its platform, or the one that
 /// does is for other bytes; every matching record is applied, as for any
 /// other package.
@@ -1187,6 +1212,7 @@ async fn own_platform_variant<'v>(
     variants: &'v [String],
     manifest: &PatchManifest,
     force: bool,
+    earlier: &EarlierPatch<'_>,
 ) -> Option<&'v String> {
     if variants.len() < 2 {
         return None;
@@ -1197,11 +1223,70 @@ async fn own_platform_variant<'v>(
         return Some(own);
     }
     let patch = manifest.patches.get(own)?;
-    let status = match representative_file(&patch.files) {
-        Some((name, info)) => Some(verify_file_patch(pkg_path, name, info).await.status),
-        None => None,
+    variant_is_installed(pkg_path, own, variants, &patch.files, earlier)
+        .await
+        .then_some(own)
+}
+
+/// What decides whether a copy that matches neither hash of a record may
+/// still be the record's, holding an earlier Socket patch: the stored
+/// blobs, the manifest's other records and the run's mismatch policy.
+struct EarlierPatch<'a> {
+    sources: &'a PatchSources<'a>,
+    manifest: &'a PatchManifest,
+    policy: MismatchPolicy,
+}
+
+/// Whether the copy at `pkg_path` is the distribution of the record
+/// `variant` (one of the base's `variants`), by `telling`, the record's
+/// files that can tell distributions apart. Either its representative
+/// file holds the record's original or patched content
+/// ([`variant_matches_installed`]), or all of this holds:
+///
+/// * the copy is a gem's and its gemspec names the platform the record
+///   was written for, and the file holds a stored Socket blob
+///   ([`gem_copy_holds_earlier_patch`]);
+/// * that blob is not one side of another record of `variants` for the
+///   same file: such a copy is in a state that record describes (the
+///   ruby-platform record's patch on a platform gem's copy, say), not one
+///   an earlier patch left;
+/// * the mismatch policy overwrites Socket content (not `--strict`),
+///   since the engine is then handed the record and writes it over the
+///   earlier patch.
+///
+/// The second way is what lets a newer patch replace an earlier one for
+/// the same release under a record that names its platform (#2376).
+async fn variant_is_installed(
+    pkg_path: &Path,
+    variant: &str,
+    variants: &[String],
+    telling: &HashMap<String, PatchFileInfo>,
+    earlier: &EarlierPatch<'_>,
+) -> bool {
+    let Some((name, info)) = representative_file(telling) else {
+        return variant_matches_installed(None);
     };
-    variant_matches_installed(status.as_ref()).then_some(own)
+    let verified = verify_file_patch(pkg_path, name, info).await;
+    if variant_matches_installed(Some(&verified.status)) {
+        return true;
+    }
+    if !matches!(
+        earlier.policy,
+        MismatchPolicy::SocketContent | MismatchPolicy::Warn
+    ) {
+        return false;
+    }
+    let of_another_record = variants
+        .iter()
+        .filter(|other| other.as_str() != variant)
+        .filter_map(|other| earlier.manifest.patches.get(other)?.files.get(name))
+        .any(|other| {
+            let current = verified.current_hash.as_deref();
+            current == Some(other.before_hash.as_str())
+                || current == Some(other.after_hash.as_str())
+        });
+    !of_another_record
+        && gem_copy_holds_earlier_patch(pkg_path, variant, &verified, earlier.sources).await
 }
 
 /// The file whose verify status decides whether a release variant
@@ -1700,7 +1785,7 @@ fn collect_apply_failures(
     let mut failures: Vec<ApplyFailure> = Vec::new();
     for r in results {
         let (code, error, cause) = match caveats.incomplete_of(r) {
-            Some(copy) => (gem_ext::NOT_REBUILT_REASON, copy.detail.clone(), None),
+            Some(copy) => (copy.code, copy.detail.clone(), None),
             None if !r.success => (
                 if caveats.is_no_variant(r) {
                     NO_MATCHING_VARIANT
@@ -1987,6 +2072,7 @@ pub(crate) async fn run_locked(
             caveats,
             targeted,
             show_summary,
+            nuget,
         }) => {
             let patched_count = results
                 .iter()
@@ -2083,6 +2169,23 @@ pub(crate) async fn run_locked(
                 run_warnings.extend(warnings.iter().cloned());
                 cache_warnings.extend(warnings);
             }
+            // A NuGet package is patched where NuGet restored it, but a
+            // built project runs the copy in its build output, which stays
+            // unpatched until the project is built again (#2198).
+            // Read-only, and a package an earlier run patched counts too.
+            // A global run has no project to search.
+            let stale_output = nuget_output_copies::audit(
+                args.common.read_scope(),
+                &args.common.cwd,
+                nuget.patched.clone(),
+            )
+            .await;
+            run_warnings.extend(
+                stale_output
+                    .warnings()
+                    .into_iter()
+                    .map(|(code, detail)| RunWarning { code, detail }),
+            );
 
             // Run-level advisories + best-effort fallback-home skips on the
             // human path: one gated stderr line each. `--silent` is
@@ -2169,6 +2272,23 @@ pub(crate) async fn run_locked(
                         if advised.insert(line.clone()) {
                             eprintln!("{label}: {line}");
                         }
+                    }
+                }
+                // A NuGet package's signature advisory names its package:
+                // its message lists package-relative files, which two
+                // packages can share. Each distinct one once.
+                let mut signature_notes = HashSet::new();
+                for (purl, _, record) in &nuget.signatures {
+                    let Some(advisory) = &record.advisory else {
+                        continue;
+                    };
+                    let message = advisory
+                        .message
+                        .strip_prefix("NuGet: ")
+                        .unwrap_or(&advisory.message);
+                    let line = format!("Note: {}: {message}", normalize_purl(purl));
+                    if signature_notes.insert(line.clone()) {
+                        eprintln!("{line}");
                     }
                 }
             }
@@ -2291,6 +2411,9 @@ pub(crate) async fn run_locked(
                             ));
                         }
                     }
+                    // A NuGet package's signature advisory: a record of
+                    // its own, after the package's.
+                    env.sidecars.extend(nuget.signatures_of(result).cloned());
                 }
                 // Manifest entries that targeted in-scope ecosystems but
                 // had no installed package on disk — emit one Skipped
@@ -2729,6 +2852,72 @@ struct ApplyOutcome {
     /// the empty-scope no-op or the sources-unavailable bail, which print
     /// their own one-line outcome).
     show_summary: bool,
+    /// What the run's NuGet packages need said beside their results.
+    nuget: NugetNotes,
+}
+
+/// What an in-place NuGet apply reports beside its results (#2198).
+#[derive(Default)]
+struct NugetNotes {
+    /// The `nuget_assembly_signature_invalidated` record of a package whose
+    /// signed assemblies this run replaced, under the result's package key
+    /// and path. It is a record of its own: the package's sidecar record
+    /// (the `.nupkg.metadata` deletion and its advisory) keeps its shape.
+    signatures: Vec<(String, String, SidecarRecord)>,
+    /// The packages the run left patched, with the files that are patched
+    /// now, for the build-output check.
+    patched: Vec<PatchedPackage>,
+}
+
+impl NugetNotes {
+    /// The signature records of `result`'s copy.
+    fn signatures_of<'a>(
+        &'a self,
+        result: &'a ApplyResult,
+    ) -> impl Iterator<Item = &'a SidecarRecord> {
+        self.signatures
+            .iter()
+            .filter(|(purl, path, _)| *purl == result.package_key && *path == result.package_path)
+            .map(|(_, _, record)| record)
+    }
+
+    /// Note the package of `result`, a NuGet apply over the record's
+    /// `files`: its files that hold the patch now, written by this run or
+    /// found patched. A dry run's would-write file is not there yet.
+    ///
+    /// An output copy with a file's original bytes holds the unpatched
+    /// file. One with the bytes this run wrote over, when those were not
+    /// the original, holds a file the run replaced: an earlier patch's
+    /// (the default policy overwrites nothing else), as when one patch
+    /// replaces another that changes the same files.
+    fn note_patched(&mut self, result: &ApplyResult, files: &HashMap<String, PatchFileInfo>) {
+        if !result.success {
+            return;
+        }
+        let mut package = PatchedPackage::new(&result.package_key, Path::new(&result.package_path));
+        for (key, info) in files {
+            let written = result.files_patched.contains(key);
+            let verified = result.files_verified.iter().find(|v| v.file == *key);
+            let patched =
+                written || verified.is_some_and(|v| v.status == VerifyStatus::AlreadyPatched);
+            if !patched {
+                continue;
+            }
+            package.track(key, Held::Unpatched, &info.before_hash, &info.after_hash);
+            // The mismatch-overwrite signature (`mismatch_overwritten_files`).
+            let overwritten = verified
+                .filter(|v| {
+                    written && v.expected_hash.is_some() && v.current_hash != v.expected_hash
+                })
+                .and_then(|v| v.current_hash.as_deref());
+            if let Some(overwritten) = overwritten {
+                package.track(key, Held::Replaced, overwritten, &info.after_hash);
+            }
+        }
+        if !package.is_empty() {
+            self.patched.push(package);
+        }
+    }
 }
 
 /// Run-warning code for the `--offline` sources-unavailable bail.
@@ -3117,18 +3306,23 @@ impl LeftCopy {
     }
 }
 
-/// One gem copy whose patch is incomplete
-/// ([`gem_ext::GemCaveat::Incomplete`]): the files of the patch are
-/// written there and stay written, and the compiled code the copy runs is
-/// not the patch's. Its [`ApplyResult`] is among the run's results, as the
-/// successful write it is (so its sidecar advisory and per-file warnings
-/// are reported like any write's); this entry is what makes the run fail
-/// and the copy read as not patched.
+/// One copy whose patch is incomplete: the files of the patch are written
+/// there and stay written, and what the copy runs is not all the patch's.
+/// A gem copy whose compiled code was not rebuilt from the patched sources
+/// ([`gem_ext::GemCaveat::Incomplete`]), or a multi-release jar that holds
+/// a patched class again under `META-INF/versions/<n>/` without the patch
+/// ([`check_versioned_copies`]). Its [`ApplyResult`] is among the run's
+/// results, as the successful write it is (so its sidecar advisory and
+/// per-file warnings are reported like any write's); this entry is what
+/// makes the run fail and the copy read as not patched.
 struct IncompleteCopy {
     /// The manifest key of the patch.
     purl: String,
     /// The result's `package_path`: which copy.
     path: String,
+    /// The `errorCode` of the copy's event, and the code of its run
+    /// warning: what is not in effect.
+    code: &'static str,
     /// What was written and what is not in effect, in words.
     detail: String,
 }
@@ -3137,7 +3331,7 @@ impl IncompleteCopy {
     /// The copy's event: `failed`, with the files this run wrote.
     fn event(&self, result: &ApplyResult) -> PatchEvent {
         PatchEvent::new(PatchAction::Failed, self.purl.clone())
-            .with_error(gem_ext::NOT_REBUILT_REASON, self.detail.as_str())
+            .with_error(self.code, self.detail.as_str())
             .with_files(patched_files(result))
     }
 
@@ -3177,11 +3371,12 @@ struct GemCaveats {
     /// Copies with nothing of the patch in their build: skipped, and
     /// patched as far as they can be. They have no result.
     not_in_build: Vec<LeftCopy>,
-    /// Copies whose patch is incomplete. They fail the run.
+    /// Copies whose patch is incomplete: a gem's, or a multi-release jar's
+    /// ([`IncompleteCopy`]). They fail the run.
     incomplete: Vec<IncompleteCopy>,
     /// Copies skipped because patching them is not supported yet: a
-    /// compiled conda build of a Python package (the one entry here that
-    /// is not a gem's). They have no result and do not fail the run.
+    /// compiled conda build of a Python package. They have no result and
+    /// do not fail the run.
     unsupported: Vec<UnsupportedCopy>,
     /// Installed copies whose files match no record of their release
     /// (gem or PyPI). Each has a failed result, keyed by the base purl.
@@ -3228,11 +3423,9 @@ impl GemCaveats {
     /// Whether `warning` is the coded copy of an incomplete patch's
     /// `Error:` line, which the human path already printed.
     fn restated_by(&self, warning: &RunWarning) -> bool {
-        warning.code == gem_ext::NOT_REBUILT_REASON
-            && self
-                .incomplete
-                .iter()
-                .any(|copy| copy.warning_detail() == warning.detail)
+        self.incomplete
+            .iter()
+            .any(|copy| copy.code == warning.code && copy.warning_detail() == warning.detail)
     }
 }
 
@@ -3314,6 +3507,7 @@ async fn apply_patches_inner(
                 caveats: GemCaveats::default(),
                 targeted: target_manifest_purls.len(),
                 show_summary: false,
+                nuget: NugetNotes::default(),
             })
         }
     };
@@ -3357,6 +3551,7 @@ async fn apply_patches_inner(
             caveats: GemCaveats::default(),
             targeted: 0,
             show_summary: false,
+            nuget: NugetNotes::default(),
         });
     }
 
@@ -3430,6 +3625,7 @@ async fn apply_patches_inner(
     let mut fallback_skips: Vec<FallbackHomeSkip> = Vec::new();
     let mut unreported: Vec<(String, ApplyFailureCause)> = Vec::new();
     let mut caveats = GemCaveats::default();
+    let mut nuget = NugetNotes::default();
     let mut go_pristine_mods: HashMap<String, PathBuf> = HashMap::new();
 
     // Multi-copy aware: npm nests genuine duplicates of one `name@version`
@@ -3516,6 +3712,7 @@ async fn apply_patches_inner(
             caveats: GemCaveats::default(),
             targeted: target_manifest_purls.len(),
             show_summary: true,
+            nuget: NugetNotes::default(),
         });
     }
 
@@ -3526,6 +3723,11 @@ async fn apply_patches_inner(
         args.common.strict,
         args.common.allow_patch_conflicts,
     );
+    let earlier_patch = EarlierPatch {
+        sources: &sources,
+        manifest: &manifest,
+        policy,
+    };
     let mut has_errors = results.iter().any(|r| !r.success);
 
     // Group release-variant PURLs by base. PyPI (`?artifact_id=`),
@@ -3626,6 +3828,7 @@ async fn apply_patches_inner(
                 };
                 let out = Box::pin(apply_maven_base(&maven)).await;
                 has_errors |= out.failed;
+                caveats.incomplete.extend(out.incomplete);
                 unreported.extend(out.unreported);
                 matched_manifest_purls.extend(out.matched);
                 run_warnings.extend(out.warnings);
@@ -3712,7 +3915,8 @@ async fn apply_patches_inner(
                 // what the copy's binary was built from) and must not be
                 // applied on top.
                 let only_variant = if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
-                    own_platform_variant(pkg_path, &variants, &manifest, args.force).await
+                    own_platform_variant(pkg_path, &variants, &manifest, args.force, &earlier_patch)
+                        .await
                 } else {
                     None
                 };
@@ -3734,14 +3938,30 @@ async fn apply_patches_inner(
                 // written to it, and the copy is skipped below with a
                 // warning instead of failing the run.
                 let conda = Box::pin(conda_copy_view(&base_purl, pkg_path, &variants)).await;
+                // A PyPI copy's own wheel's record is tried first. A record
+                // made from another artifact of the release is judged by
+                // what the copy holds when its turn comes (`pypi_wheel`),
+                // so the order decides which of two records that replace
+                // one file is written.
+                let own_wheel =
+                    if variants.len() > 1 && Ecosystem::from_purl(purl) == Some(Ecosystem::Pypi) {
+                        let keys = variants.iter().map(String::as_str);
+                        socket_patch_core::patch::pypi_wheel::own_wheel_record(pkg_path, keys).await
+                    } else {
+                        None
+                    };
                 let mut ordered_variants: Vec<&String> = variants.iter().collect();
-                if !conda.never_takes.is_empty() {
-                    // By purl within each half, so the run reads the same
+                if !conda.never_takes.is_empty() || own_wheel.is_some() {
+                    // By purl within each group, so the run reads the same
                     // whatever order the manifest's map yields.
-                    ordered_variants.sort_by(|a, b| {
-                        (conda.never_takes.contains(*a), a.as_str())
-                            .cmp(&(conda.never_takes.contains(*b), b.as_str()))
-                    });
+                    let rank = |variant: &String| {
+                        (
+                            conda.never_takes.contains(variant),
+                            own_wheel != Some(variant.as_str()),
+                        )
+                    };
+                    ordered_variants
+                        .sort_by(|a, b| (rank(a), a.as_str()).cmp(&(rank(b), b.as_str())));
                 }
 
                 for variant_purl in ordered_variants {
@@ -3752,12 +3972,32 @@ async fn apply_patches_inner(
                         Some(p) => p,
                         None => continue,
                     };
+                    // A PyPI record made from another artifact of the
+                    // release than the one this copy was installed from
+                    // is the copy's only when every file it lists is,
+                    // under any flag (see core's `pypi_wheel`). A conda
+                    // build never takes a platform wheel's record at all,
+                    // and has its own account of it below.
+                    if !conda.never_takes.contains(variant_purl)
+                        && socket_patch_core::patch::pypi_wheel::anothers_record(
+                            pkg_path,
+                            variant_purl,
+                            variants.iter().map(String::as_str),
+                            &patch.files,
+                        )
+                        .await
+                        .is_some()
+                    {
+                        continue;
+                    }
 
                     // Check the representative file's status (skip when
                     // --force). A mismatch *or* a missing file means this
                     // variant's distribution isn't the one on disk, so skip it —
                     // attempting it would only produce a spurious failure.
-                    // Mirrors `select_installed_variants`, used by rollback/get.
+                    // Mirrors `select_installed_variants`, used by rollback/get,
+                    // but for the earlier-patch case below, which only
+                    // `apply` admits.
                     //
                     // Exempt only an UNQUALIFIED singleton (the common bare
                     // `pkg:gem/name@ver` manifest key): it names no
@@ -3783,6 +4023,14 @@ async fn apply_patches_inner(
                     // #1092): it is no longer the only candidate, so a
                     // mismatch there means another distribution, and the
                     // copy stays gated rather than overwritten.
+                    //
+                    // One mismatch passes the gate: an earlier Socket
+                    // patch on a gem copy whose GEMSPEC names the
+                    // record's platform (`variant_is_installed`). The
+                    // gemspec names the copy's platform whatever its
+                    // files hold, so a record is still never written
+                    // over a copy of another platform, or one with no
+                    // gemspec to say.
                     if !args.force
                         && (variants.len() > 1
                             || variants[0] != base_purl
@@ -3798,15 +4046,18 @@ async fn apply_patches_inner(
                         let telling =
                             gem_ext::discriminating_files(pkg_path, variant_purl, &patch.files)
                                 .await;
-                        let first_status = match representative_file(&telling) {
-                            Some((file_name, file_info)) => Some(
-                                verify_file_patch(pkg_path, file_name, file_info)
-                                    .await
-                                    .status,
-                            ),
-                            None => None,
-                        };
-                        if !variant_matches_installed(first_status.as_ref()) {
+                        // A gem copy that holds an earlier Socket patch
+                        // matches neither hash and is still the record's,
+                        // when its gemspec says so (#2376).
+                        if !variant_is_installed(
+                            pkg_path,
+                            variant_purl,
+                            &variants,
+                            &telling,
+                            &earlier_patch,
+                        )
+                        .await
+                        {
                             continue;
                         }
                     }
@@ -3894,6 +4145,7 @@ async fn apply_patches_inner(
                                 caveats.incomplete.push(IncompleteCopy {
                                     purl: variant_purl.clone(),
                                     path: outcome.result.package_path.clone(),
+                                    code: gem_ext::NOT_REBUILT_REASON,
                                     detail,
                                 });
                                 warn_mismatch_overwrites(&outcome.result, &args.common);
@@ -4143,7 +4395,15 @@ async fn apply_patches_inner(
                             r
                         }
                         None => {
-                            apply_package_patch(
+                            // NuGet: which of the assemblies about to be
+                            // replaced are signed, read before the write.
+                            let is_nuget = Ecosystem::from_purl(purl) == Some(Ecosystem::Nuget);
+                            let signed = if is_nuget && !args.common.dry_run {
+                                Some(nuget_signing::snapshot(pkg_path, patch.files.keys()).await)
+                            } else {
+                                None
+                            };
+                            let result = apply_package_patch(
                                 args.common.read_scope(),
                                 purl,
                                 pkg_path,
@@ -4152,7 +4412,26 @@ async fn apply_patches_inner(
                                 args.common.dry_run,
                                 policy,
                             )
-                            .await
+                            .await;
+                            if is_nuget && result.success {
+                                if let Some(signed) = signed {
+                                    let record = nuget_signing::signature_record(
+                                        purl,
+                                        signed,
+                                        &result.files_patched,
+                                    )
+                                    .await;
+                                    nuget.signatures.extend(record.map(|record| {
+                                        (
+                                            result.package_key.clone(),
+                                            result.package_path.clone(),
+                                            record,
+                                        )
+                                    }));
+                                }
+                                nuget.note_patched(&result, &patch.files);
+                            }
+                            result
                         }
                     };
 
@@ -4246,6 +4525,7 @@ async fn apply_patches_inner(
         caveats,
         targeted: target_manifest_purls.len(),
         show_summary: true,
+        nuget,
     })
 }
 
@@ -4372,6 +4652,10 @@ struct MavenApplied {
     applied: bool,
     /// See [`ApplyOutcome::unreported`].
     unreported: Vec<(String, ApplyFailureCause)>,
+    /// Copies whose jar holds the patch's members and still runs old code
+    /// on some Java runtimes ([`check_versioned_copies`]). They fail the
+    /// run; their results stay the writes they are.
+    incomplete: Vec<IncompleteCopy>,
 }
 
 impl MavenApplied {
@@ -4628,6 +4912,8 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
                         } = copy;
                         check_derived_copies(&mut out, &mut result, &jar_leaf, args, m.derived)
                             .await;
+                        check_versioned_copies(&mut out, &result, &jar_leaf, &patch.files, args)
+                            .await;
                         // A copy's own coded refusal is a run warning too,
                         // as a whole-swap one is.
                         if let Some(refusal) = refusal {
@@ -4880,6 +5166,72 @@ async fn check_derived_copies(
     }
 }
 
+/// After a copy's jar `jar_leaf` holds the members of the record `files`
+/// patched (swapped in by this run, or found so): a multi-release jar may
+/// hold one of them again under `META-INF/versions/<n>/`, and a Java
+/// runtime of that release or later loads that copy instead
+/// (`socket_patch_core::patch::multi_release`). The swap requires every
+/// entry the record does not list to be the installed jar's own, so such a
+/// copy is upstream's, unpatched, unless the record lists it.
+///
+/// The copy's patch is then incomplete ([`IncompleteCopy`],
+/// `multi_release_unpatched_copy`), as a gem's is whose compiled code is
+/// not the patch's: the run fails, because a patch that is only partly in
+/// effect is not a success, and nothing is undone. The patched jar stays
+/// where it is, with its backup, and `rollback` restores it as usual; a
+/// runtime that reads the base entry (Java 8) runs the patched class. A
+/// jar that cannot be checked is reported the same way.
+///
+/// A dry run is told the same, as it is told of a gem patch that would not
+/// take effect: the swap leaves every entry the record does not list as
+/// it is, so the jar on disk already holds the copy in question.
+async fn check_versioned_copies(
+    out: &mut MavenApplied,
+    result: &ApplyResult,
+    jar_leaf: &str,
+    files: &HashMap<String, PatchFileInfo>,
+    args: &ApplyArgs,
+) {
+    use socket_patch_core::patch::multi_release::{check_file_off_thread, UNPATCHED_COPY};
+    if !result.success {
+        return;
+    }
+    let jar = PathBuf::from(&result.package_path).join(jar_leaf);
+    let shown = jar.display().to_string();
+    // A check that does not finish comes back as a jar that could not be
+    // checked, never as a clean one: `apply --check` and `vex` ask the same
+    // helper and get the same answer.
+    let Some(found) = check_file_off_thread(jar, files.clone()).await else {
+        return;
+    };
+    let kept = match args.common.dry_run {
+        true => "Applying patches the class itself and leaves the rest of the jar as it is",
+        false => "The patched class is in place and was left there",
+    };
+    // A copy that is there needs a patch that lists it. A jar that could
+    // not be checked may hold none: all that is known is that it was not
+    // checked.
+    let next = match found.established() {
+        true => {
+            "The patch has to change that copy too, so applying it again does not help: it \
+             takes a patch that lists the versioned copy"
+        }
+        false => "A jar that could not be checked is not reported as patched",
+    };
+    let copy = IncompleteCopy {
+        purl: result.package_key.clone(),
+        path: result.package_path.clone(),
+        code: UNPATCHED_COPY,
+        detail: format!("{}. {kept}. {next}.", found.describe(&shown)),
+    };
+    if args.prints_errors() {
+        eprintln!("{}", format_patch_incomplete(&copy.purl, &copy.detail));
+    }
+    out.warn(UNPATCHED_COPY, copy.warning_detail());
+    out.incomplete.push(copy);
+    out.failed = true;
+}
+
 /// The `package_not_installed` detail of a lockfile-resolved purl.
 const LOCKFILE_ONLY_DETAIL: &str =
     "Resolved by the project lockfile but not installed on this host (lockfile-only)";
@@ -5069,7 +5421,25 @@ async fn no_variant_reason(
     // The file each record is matched by, as the apply loop judged it,
     // where the copy holds it with other content.
     let mut differs: std::collections::BTreeSet<&str> = Default::default();
+    // The file that says a PyPI record was made from another artifact
+    // than the copy's (`pypi_wheel`): one the copy holds with other
+    // content, or does not hold. Named only when no record matched by its
+    // own file differs: beside a record of the copy's own wheel, the
+    // other artifact's file is not what is wrong with the copy.
+    let mut anothers_differs: std::collections::BTreeSet<&str> = Default::default();
+    let mut anothers_lacks: std::collections::BTreeSet<&str> = Default::default();
     for (key, files) in records {
+        let release = records.iter().map(|(key, _)| *key);
+        let anothers =
+            socket_patch_core::patch::pypi_wheel::anothers_record(pkg_path, key, release, files);
+        if let Some((name, status)) = anothers.await {
+            let name = name.strip_prefix("package/").unwrap_or(name);
+            match status {
+                VerifyStatus::NotFound => anothers_lacks.insert(name),
+                _ => anothers_differs.insert(name),
+            };
+            continue;
+        }
         let telling = gem_ext::discriminating_files(pkg_path, key, files).await;
         let Some((name, info)) = representative_file(&telling) else {
             continue;
@@ -5081,7 +5451,17 @@ async fn no_variant_reason(
             }
         }
     }
-    let other_content = !differs.is_empty();
+    // A PyPI copy is found by its metadata, so it is installed whichever
+    // file of another artifact's record it differs in or lacks.
+    let lacks = if differs.is_empty() && anothers_differs.is_empty() {
+        anothers_lacks
+    } else {
+        Default::default()
+    };
+    if differs.is_empty() {
+        differs = anothers_differs;
+    }
+    let other_content = !differs.is_empty() || !lacks.is_empty();
     let python_copy_in_conda = Ecosystem::from_purl(purl) == Some(Ecosystem::Pypi)
         && socket_patch_core::crawlers::pixi_env::conda_prefix_of(pkg_path).is_some();
     if python_copy_in_conda {
@@ -5098,6 +5478,17 @@ async fn no_variant_reason(
     if !other_content {
         return NoVariant {
             reason: "no matching variant found".to_string(),
+            other_content,
+        };
+    }
+    if differs.is_empty() {
+        return NoVariant {
+            reason: format!(
+                "no matching variant found: the copy in {} is installed, but it does not hold \
+                 {}, which the release the patch was made for does, so it was left as it is",
+                pkg_path.display(),
+                lacks.into_iter().collect::<Vec<_>>().join(", ")
+            ),
             other_content,
         };
     }
@@ -5127,9 +5518,11 @@ struct NoVariant {
     reason: String,
     /// The copy holds a file of the patch whose content is neither side of
     /// any record: the package is installed there, edited or as another
-    /// build. `false` when the copy holds none of the files the records
-    /// are matched by (a qualified record cannot be told to belong to
-    /// such a copy, so it stays `package_not_installed`).
+    /// build. Also a PyPI copy that lacks a file of a record made from
+    /// another artifact of its release. `false` when the copy holds none
+    /// of the files the records are matched by (a qualified record cannot
+    /// be told to belong to such a copy, so it stays
+    /// `package_not_installed`).
     other_content: bool,
 }
 
@@ -5914,6 +6307,7 @@ mod tests {
             incomplete: vec![IncompleteCopy {
                 purl: GEM_PURL.to_string(),
                 path: result.package_path.clone(),
+                code: gem_ext::NOT_REBUILT_REASON,
                 detail: "the patch's files were written, but not built".to_string(),
             }],
             ..GemCaveats::default()

@@ -19,6 +19,7 @@ pub(crate) mod line_endings;
 pub mod lock_fragments;
 pub mod notice;
 pub(crate) mod npm_range;
+pub mod nuget_output_copies;
 pub(crate) mod package_manager;
 pub mod path_spelling;
 pub mod pdm_lock;

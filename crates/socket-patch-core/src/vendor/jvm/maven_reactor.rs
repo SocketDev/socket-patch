@@ -12,6 +12,7 @@ use std::ops::Range;
 use serde_json::{json, Value};
 
 use crate::crawlers::maven_selection::{MavenSelection, Verdict};
+use crate::formats::maven::version::VersionRange;
 use crate::formats::maven::{
     classpath_copy, declared_maven, interpolate_keeping, interpolate_strict,
     is_executable_classifier, lookup_property, maven_config_properties as cli_properties,
@@ -919,12 +920,13 @@ pub fn pin_would_move(plan: &JvmPlan) -> Option<&str> {
 
 /// [`wired_checked`], and no declaration of `c`'s g:a is left at a version
 /// that may still read the base: the base itself, as a module or
-/// dependency added since vendoring declares it (#584), or a `${...}` the
-/// checkout does not define or that an inheriting pom or a profile moves
-/// (#513, #459), a version-less one whose local root is left unpinned, or
-/// an executable classifier or type copy of the GA (`tests`, `test-jar`, a
-/// native build) the pin does not retarget. Such a module builds the
-/// unpatched jar, so `vex` must not attest.
+/// dependency added since vendoring declares it (#584), a hard requirement
+/// on it (`[1.0]`, #2378), a `${...}` the checkout does not define or that
+/// an inheriting pom or a profile moves (#513, #459), a version-less one
+/// whose local root is left unpinned, or an executable classifier or type
+/// copy of the GA (`tests`, `test-jar`, a native build) the pin does not
+/// retarget. Such a module builds the unpatched jar, so `vex` must not
+/// attest.
 pub fn attestable_checked(
     read: ReadFn<'_>,
     list: ListFn<'_>,
@@ -973,9 +975,10 @@ fn unattestable_in(reactor: &Reactor, c: &Coords<'_>) -> Option<String> {
     (!at.is_empty()).then(|| {
         format!(
             "{} may still build {ga}:{} rather than {sv}: a base version declared since \
-             vendoring, a version a property, profile or unpinned root may move, or an \
-             executable classifier or type copy the pin does not retarget",
+             vendoring or required as `[{}]`, a version a property, profile or unpinned root \
+             may move, or an executable classifier or type copy the pin does not retarget",
             at.join(", "),
+            c.version,
             c.version
         )
     })
@@ -1539,7 +1542,9 @@ impl Reactor {
     /// What the modules at and below each pom select for `patch`: every
     /// module is asked once, and its answer marked on each pom of its
     /// chain. A module `skip` names has no say (hosted mode leaves out the
-    /// modules a declaration already wires: a pin changes nothing there).
+    /// modules a declaration already wires: a pin changes nothing there),
+    /// and neither has one that requires the base version itself
+    /// ([`Self::requires_base`]): no pin reaches it.
     fn under(
         &self,
         selection: &MavenSelection,
@@ -1549,6 +1554,9 @@ impl Reactor {
         let (g, a, v) = (patch.group_id, patch.artifact_id, patch.version);
         let mut out: BTreeMap<String, Under> = BTreeMap::new();
         for module in self.reactor.iter().filter(|module| !skip(module)) {
+            if self.requires_base(module, g, a, v) {
+                continue;
+            }
             let (own, version) = match selection.verdict(module, g, a, v) {
                 Verdict::Selected => (Own::Selected, None),
                 Verdict::Other(version) => (Own::Other, Some(version)),
@@ -1641,33 +1649,71 @@ impl Reactor {
 
     /// Whether the patch `c` is wired for `module`: Maven reads its
     /// suffixed version there from the nearest management on the module's
-    /// chain (a pin, or the project's own entry), or from a declaration
-    /// the module makes or inherits.
+    /// chain (a pin, or the project's own entry), unless the module
+    /// declares a version itself or inherits one
+    /// ([`Self::own_versions`]), which it reads first. A declared
+    /// suffixed version wires it; another plain version is the one it
+    /// builds, and leaves the management to wire what else it reaches; a
+    /// range, the base version or a version that cannot be read may be
+    /// the base, whatever the management says.
     fn covers(&self, module: &str, c: &Coords<'_>) -> bool {
         let sv = c.suffixed_version();
-        if self
+        let managed = self
             .managed_version(module, c.group_id, c.artifact_id)
             .as_deref()
-            == Some(sv.as_str())
-        {
-            return true;
+            == Some(sv.as_str());
+        let own = self.own_versions(module, c.group_id, c.artifact_id);
+        if own.is_empty() {
+            return managed;
         }
-        self.chain(module).any(|p| {
-            let doc = &self.poms[p].doc;
-            self.keyed_declarations(p, c.group_id, c.artifact_id)
-                .iter()
-                .any(|(dep, _)| {
-                    let section = doc.section_of(*dep);
-                    !section.ends_with("dependencyManagement")
-                        && !section.starts_with("profile:")
-                        && doc.is_main_jar(*dep)
-                        && doc
-                            .child(*dep, "version")
-                            .and_then(|version| self.interpolate(module, &doc.text_of(version)))
-                            .as_deref()
-                            == Some(sv.as_str())
-                })
+        own.iter().all(|own| match own.as_deref() {
+            Some(own) if own == sv || requires_exactly(own, &sv) => true,
+            Some(own) => managed && !is_range(own) && !is_base_like(own, c.version),
+            None => false,
         })
+    }
+
+    /// The versions `module` declares for `g:a`'s main jar itself: the
+    /// `<version>` of each `<dependencies>` entry in the nearest pom on
+    /// its chain that declares it (a module's entry replaces the one it
+    /// would inherit), as `module` interpolates it (`None`: it cannot).
+    /// Maven reads a declared version before any `<dependencyManagement>`,
+    /// so no pin reaches such a module. Empty when those entries carry no
+    /// version, or no pom declares it: the management decides.
+    fn own_versions(&self, module: &str, g: &str, a: &str) -> Vec<Option<String>> {
+        self.chain(module)
+            .find_map(|p| {
+                let doc = &self.poms[p].doc;
+                let entries: Vec<usize> = self
+                    .keyed_declarations(p, g, a)
+                    .into_iter()
+                    .map(|(dep, _)| dep)
+                    .filter(|&dep| doc.section_of(dep) == "dependencies" && doc.is_main_jar(dep))
+                    .collect();
+                (!entries.is_empty()).then(|| {
+                    entries
+                        .into_iter()
+                        .filter_map(|dep| doc.child(dep, "version"))
+                        .map(|version| self.interpolate(module, &doc.text_of(version)))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether `module` builds `base` whatever a pin says: every version
+    /// it declares for `g:a`'s main jar itself is a hard requirement on
+    /// `base` (`[1.0]`), or it declares none and the nearest management
+    /// on its chain, which a pin above it does not override, is one.
+    fn requires_base(&self, module: &str, g: &str, a: &str, base: &str) -> bool {
+        let own = self.own_versions(module, g, a);
+        if own.is_empty() {
+            return self
+                .managed_version(module, g, a)
+                .is_some_and(|v| requires_exactly(&v, base));
+        }
+        own.iter()
+            .all(|v| v.as_deref().is_some_and(|v| requires_exactly(v, base)))
     }
 }
 
@@ -2953,6 +2999,13 @@ impl Reactor {
                     "range",
                     format!("{at}: {ga} version {declared} is left as is, probably unpatched"),
                 ));
+                // A hard requirement on the base version is that version
+                // whatever the repositories list, and a declared version
+                // beats any pin. (What another range selects is asked of
+                // the selection: `unwired_in`.)
+                if !managed_section && requires_exactly(&resolved, patch.version) {
+                    uncertain.insert(at);
+                }
             } else {
                 // Another patch's wiring of the same artifact (a module
                 // that selects another version, patched too) is no
@@ -3318,6 +3371,12 @@ fn is_range(version: &str) -> bool {
         || version.starts_with('(')
         || version == "LATEST"
         || version == "RELEASE"
+}
+
+/// Whether `version` is the hard requirement `[base]`: Maven resolves that
+/// one version without listing what the repositories hold.
+fn requires_exactly(version: &str, base: &str) -> bool {
+    VersionRange::parse(version).is_some_and(|range| range.exact() == Some(base))
 }
 
 /// Whether a pom configures the enforcer rules that forbid POM
@@ -6219,6 +6278,177 @@ mod tests {
             unwired_modules(&read, &lister(&rooted), &patch().coords(), &all).unwrap(),
             None
         );
+    }
+
+    /// `inheriting(name)` with `deps` as its `<dependencies>`.
+    fn declaring(name: &str, deps: &str) -> Vec<u8> {
+        inheriting(name)
+            .replace(
+                "</project>",
+                &format!("  <dependencies>{deps}</dependencies>\n</project>"),
+            )
+            .into_bytes()
+    }
+
+    /// #2378: Maven reads the version a module declares before any
+    /// management, so a pin in the root does not wire a module that
+    /// declares a range of its own (added since the pin was written).
+    /// What that module resolves decides, as for a module no pin reaches.
+    #[test]
+    fn a_pin_does_not_wire_a_module_that_declares_its_own_version() {
+        let (_, rooted) = vendor(&two_modules());
+        assert!(text(&rooted, "pom.xml").contains(PIN_TAG));
+        let unwired = |b: &str, selection: &MavenSelection| {
+            let mut files = rooted.clone();
+            files.insert("b/pom.xml".to_string(), declaring("b", b));
+            let read = |p: &str| files.get(p).cloned();
+            let why = unwired_modules(&read, &lister(&files), &patch().coords(), selection);
+            why.unwrap()
+        };
+        let base = selecting(Some(Ok("1.10.0")), Some(Ok("1.10.0")));
+        for declared in ["[1.10.0]", "[1.9,2.0)", "LATEST"] {
+            let why = unwired(&dep(declared), &base).expect(declared);
+            assert!(why.contains("b/pom.xml resolves it unpatched"), "{why}");
+            let unread = selecting(Some(Ok("1.10.0")), Some(Err("unread")));
+            let why = unwired(&dep(declared), &unread).expect(declared);
+            assert!(
+                why.contains("b/pom.xml may resolve it unpatched (unread)"),
+                "{why}"
+            );
+            // The range selects another version: nothing of this patch.
+            let other = selecting(Some(Ok("1.10.0")), Some(Ok("1.11.0")));
+            assert_eq!(unwired(&dep(declared), &other), None, "{declared}");
+        }
+        // Another plain version is what the module builds, whatever can
+        // be told of the rest: nothing of this patch, as before.
+        let untold = MavenSelection::unavailable("nothing was read");
+        assert_eq!(unwired(&dep("1.11.0"), &untold), None);
+        let why = unwired(&dep("[1.10.0]"), &untold).expect("a range");
+        assert!(
+            why.contains("b/pom.xml may resolve it unpatched (nothing was read)"),
+            "{why}"
+        );
+        // The pin is what a version-less declaration reads, and a module
+        // that declares the suffixed version reads it there.
+        let versionless = dep("").replace("<version></version>", "");
+        assert_eq!(unwired(&versionless, &base), None);
+        assert_eq!(unwired(&dep(SV), &base), None);
+        assert_eq!(unwired(&dep(&format!("[{SV}]")), &base), None);
+        // A module that inherits the declaration reads it as its parent
+        // does.
+        let mut files = rooted.clone();
+        let parent = text(&files, "pom.xml").replace(
+            "</project>",
+            &format!(
+                "  <dependencies>{}</dependencies>\n</project>",
+                dep("[1.10.0]")
+            ),
+        );
+        files.insert("pom.xml".to_string(), parent.into_bytes());
+        let read = |p: &str| files.get(p).cloned();
+        let why = unwired_modules(&read, &lister(&files), &patch().coords(), &base)
+            .unwrap()
+            .expect("inherited");
+        assert!(
+            why.contains("a/pom.xml resolves it unpatched, and 1 more"),
+            "{why}"
+        );
+        // A version-less entry of its own replaces the one a module would
+        // inherit, and reads the pin.
+        files.insert("b/pom.xml".to_string(), declaring("b", &versionless));
+        let read = |p: &str| files.get(p).cloned();
+        let why = unwired_modules(&read, &lister(&files), &patch().coords(), &base)
+            .unwrap()
+            .expect("a inherits");
+        assert!(why.ends_with("a/pom.xml resolves it unpatched"), "{why}");
+    }
+
+    /// #2378: no pin reaches a module that requires the base version
+    /// itself, so it has no say in where one goes. With no other module
+    /// to wire, the plan names the suffixed version nowhere and is
+    /// refused (#513) instead of counting the patch as applied over a pin
+    /// that nothing reads.
+    #[test]
+    fn a_module_that_requires_the_base_version_takes_no_pin() {
+        let mut files = two_modules();
+        files.insert("a/pom.xml".to_string(), declaring("a", &dep("[1.10.0]")));
+        let alone = answering(&files, &[("a/pom.xml", Ok("1.10.0"))]);
+        let plan = run_selecting(&files, &alone);
+        assert_eq!(reasons(&plan), ["range"]);
+        let after = applied(&files, &plan);
+        assert!(!text(&after, "pom.xml").contains(SV));
+        assert_eq!(after["a/pom.xml"], files["a/pom.xml"]);
+        let refusal = left_unwired(&files, &plan).expect("refused");
+        assert_eq!(refusal_reason(&refusal), "nothing_wired");
+        assert!(
+            refusal.detail.contains("(reason: range: a/pom.xml:"),
+            "{}",
+            refusal.detail
+        );
+        // A sibling that reaches the artifact through other artifacts
+        // reads the pin: the root takes it, and the module beside it
+        // keeps the base version.
+        let both = answering(
+            &files,
+            &[("a/pom.xml", Ok("1.10.0")), ("b/pom.xml", Ok("1.10.0"))],
+        );
+        let plan = run_selecting(&files, &both);
+        let after = applied(&files, &plan);
+        assert!(text(&after, "pom.xml").contains(PIN_TAG));
+        assert_eq!(after["a/pom.xml"], files["a/pom.xml"]);
+        assert!(left_unwired(&files, &plan).is_none());
+        let read = |p: &str| after.get(p).cloned();
+        let c = patch().coords();
+        assert!(!attestable_checked(&read, &lister(&after), &c).unwrap());
+        // A pin written before stays where it is.
+        let (_, pinned) = vendor(&files);
+        assert!(text(&pinned, "pom.xml").contains(PIN_TAG));
+        let again = run_selecting(&pinned, &alone);
+        assert!(again.writes.is_empty(), "{:?}", pom_rels(&again));
+
+        // The same requirement in the module's own management, nearer
+        // than any pin above it: nothing to wire either.
+        let managing = inheriting("a").replace(
+            "</project>",
+            &format!(
+                "  <dependencyManagement><dependencies>{}</dependencies>\
+                 </dependencyManagement>\n</project>",
+                dep("[1.10.0]")
+            ),
+        );
+        files.insert("a/pom.xml".to_string(), managing.into_bytes());
+        let plan = run_selecting(&files, &alone);
+        assert!(!text(&applied(&files, &plan), "pom.xml").contains(SV));
+        let refusal = left_unwired(&files, &plan).expect("refused");
+        assert!(
+            refusal.detail.contains("(reason: range: a/pom.xml:"),
+            "{}",
+            refusal.detail
+        );
+
+        // A module that declares the artifact with no version replaces
+        // the requirement it would inherit: the pin is what it reads, so
+        // it has its say, and the sibling that inherits has none.
+        let requiring = PARENT_OF_TWO.replace(
+            "</project>",
+            &format!(
+                "  <dependencies>{}</dependencies>\n</project>",
+                dep("[1.10.0]")
+            ),
+        );
+        let versionless = dep("").replace("<version></version>", "");
+        let redeclaring = String::from_utf8(declaring("a", &versionless)).unwrap();
+        let files = fs(&[
+            ("pom.xml", &requiring),
+            ("a/pom.xml", &redeclaring),
+            ("b/pom.xml", &inheriting("b")),
+        ]);
+        let inherits = answering(&files, &[("b/pom.xml", Ok("1.10.0"))]);
+        let plan = run_selecting(&files, &inherits);
+        assert!(!text(&applied(&files, &plan), "pom.xml").contains(SV));
+        let plan = run_selecting(&files, &both);
+        assert!(text(&applied(&files, &plan), "pom.xml").contains(PIN_TAG));
+        assert!(left_unwired(&files, &plan).is_none());
     }
 
     /// A declaration that names the base version is rewritten whatever
@@ -9318,6 +9548,66 @@ mod tests {
         ]);
         let (_, after) = vendor(&files);
         assert_eq!(attestable(&after), (true, true));
+    }
+
+    /// #2378: a hard requirement on the base version (`[1.10.0]`) is that
+    /// version whatever the repositories list, and Maven reads a declared
+    /// version before any pin. The module keeps the unpatched jar beside a
+    /// rewritten sibling: not attestable.
+    #[test]
+    fn a_hard_requirement_on_the_base_version_is_not_attestable() {
+        let defining = ROOT.replace(
+            "  <modules>",
+            "  <properties><ct.version>[1.10.0]</ct.version></properties>\n  <modules>",
+        );
+        for (root, declared) in [
+            (ROOT, "[1.10.0]"),
+            (ROOT, "[ 1.10.0 ]"),
+            (defining.as_str(), "${ct.version}"),
+        ] {
+            let a = module("a", &dep(declared));
+            let files = fs(&[
+                ("pom.xml", root),
+                ("a/pom.xml", &a),
+                ("b/pom.xml", &module("b", &dep("1.10.0"))),
+            ]);
+            let (plan, after) = vendor(&files);
+            assert_eq!(reasons(&plan), ["range"], "{declared}");
+            assert_eq!(text(&after, "a/pom.xml"), a, "{declared}");
+            assert_eq!(text(&after, "b/pom.xml"), module("b", &dep(SV)));
+            assert_eq!(attestable(&after), (true, false), "{declared}");
+            let read = |p: &str| after.get(p).cloned();
+            let why = unattestable_checked(&read, &lister(&after), &patch().coords())
+                .unwrap()
+                .expect("why");
+            assert!(why.starts_with("a/pom.xml:10 may still build "), "{why}");
+        }
+        // A hard requirement on another version builds that version, and
+        // what an open range selects is not read off the poms: neither is
+        // a declaration left at the base (`unwired_modules` asks the
+        // selection). A managed entry alone puts nothing on a classpath.
+        let managing = ROOT.replace(
+            "  <build>",
+            &format!(
+                "  <dependencyManagement><dependencies>{}</dependencies>\
+                 </dependencyManagement>\n  <build>",
+                dep("[1.10.0]")
+            ),
+        );
+        for (root, declared) in [
+            (ROOT, "[1.11.0]"),
+            (ROOT, "[1.9,2.0)"),
+            (ROOT, "[1.10.0],[1.12.0]"),
+            (managing.as_str(), "[1.11.0]"),
+        ] {
+            let files = fs(&[
+                ("pom.xml", root),
+                ("a/pom.xml", &module("a", &dep(declared))),
+                ("b/pom.xml", &module("b", &dep("1.10.0"))),
+            ]);
+            let (_, after) = vendor(&files);
+            assert_eq!(attestable(&after), (true, true), "{declared}");
+        }
     }
 
     /// A `<classifier>` copy of the GA is its own coordinate: the

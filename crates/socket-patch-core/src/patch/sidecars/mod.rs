@@ -17,7 +17,10 @@
 //!   cannot honestly recompute `contentHash` without the original
 //!   `.nupkg`; deletion is the "unknown" state vs. tampering-flag
 //!   for a stale hash). A signed-package `.nupkg.sha512` marker
-//!   surfaces an advisory ALONGSIDE the metadata deletion.
+//!   surfaces an advisory ALONGSIDE the metadata deletion. A replaced
+//!   assembly that was strong-name or Authenticode signed gets an Info
+//!   advisory on a record of its own ([`nuget_signing`]), which the
+//!   agent-mode apply adds around its write.
 //! - **PyPI** ([`pypi_record`]): rewrite the `.dist-info/RECORD` rows of
 //!   the patched files (and put them back on rollback), so an uninstall
 //!   and an integrity check see the files as they are. Only rows that
@@ -49,6 +52,7 @@ pub(crate) mod cargo;
 pub mod coursier;
 pub mod maven;
 pub(crate) mod nuget;
+pub mod nuget_signing;
 pub mod pypi_record;
 mod types;
 

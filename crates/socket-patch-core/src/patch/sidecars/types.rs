@@ -128,6 +128,9 @@ pub struct SidecarAdvisory {
 ///   home every build of this account reads, not just this project.
 /// * `GradleJarLockedByDaemon` — Windows refused the write because a
 ///   process (normally a Gradle daemon) holds the jar open.
+/// * `NugetAssemblySignatureInvalidated` — an assembly the patch replaced
+///   was strong-name or Authenticode signed, and the patched file carries
+///   no valid signature of that kind (see `sidecars::nuget_signing`).
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SidecarAdvisoryCode {
@@ -141,6 +144,7 @@ pub enum SidecarAdvisoryCode {
     GradleDaemonStale,
     GradleGlobalCacheShared,
     GradleJarLockedByDaemon,
+    NugetAssemblySignatureInvalidated,
 }
 
 /// Severity bucket. UI consumers use this for badge color; jq
@@ -252,6 +256,10 @@ mod tests {
             (
                 SidecarAdvisoryCode::GradleJarLockedByDaemon,
                 "gradle_jar_locked_by_daemon",
+            ),
+            (
+                SidecarAdvisoryCode::NugetAssemblySignatureInvalidated,
+                "nuget_assembly_signature_invalidated",
             ),
         ];
         for (variant, expected) in cases {
