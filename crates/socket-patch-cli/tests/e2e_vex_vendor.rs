@@ -1445,6 +1445,128 @@ fn vendored_bun_orphaned_store_entry_is_not_out_of_sync() {
     }
 }
 
+/// REGRESSION (#2353): pnpm keeps a store entry it no longer uses (pnpm
+/// 7 to 11 for up to 7 days, pnpm 12 until `pnpm prune`). After the
+/// in-place `pnpm install` that consumes a vendored tarball, the
+/// pre-vendor `lodash@4.17.21` registry entry stays in
+/// `node_modules/.pnpm`, pristine, while the importer links the tarball's
+/// entry (`lodash@file+.socket+vendor+npm+<uuid>+lodash-4.17.21.tgz`, the
+/// name real pnpm 10.34.9 and 12.25.1 give it). Nothing can load the
+/// orphan, so it is no installed copy: no `vendored_tree_out_of_sync`
+/// warning, which re-running the install could never clear. The control's
+/// linked copy is unpatched beside a patched entry nothing links, and
+/// must still warn.
+#[cfg(unix)]
+#[test]
+fn vendored_pnpm_store_entry_nothing_links_is_not_out_of_sync() {
+    let purl = "pkg:npm/lodash@4.17.21";
+    let uuid = "0a0a0a0a-1111-4111-8111-0a0a0a0a0a0a";
+    let patched = b"patched npm bytes\n";
+    let pristine = b"original unpatched bytes\n";
+    for live_patched in [true, false] {
+        let label = format!("linked copy patched {live_patched}");
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let cwd = &tmp.path().join("app");
+        std::fs::create_dir_all(cwd).unwrap();
+
+        let after_hash = compute_git_sha256_from_bytes(patched);
+        let rel = format!(".socket/vendor/npm/{uuid}/lodash-4.17.21.tgz");
+        let sha256 = sha256_hex(&write_member_tgz(
+            &cwd.join(&rel),
+            "package/index.js",
+            patched,
+        ));
+        let record = make_record(
+            uuid,
+            "package/index.js",
+            &after_hash,
+            "GHSA-sync-aaaa",
+            &["CVE-2026-10"],
+        );
+        let wiring = write_matrix_wiring(cwd, "npm", uuid, &rel);
+        let mut state = VendorState::new();
+        state.entries.insert(
+            purl.to_string(),
+            detached_matrix_entry("npm", purl, uuid, &rel, sha256, record, wiring),
+        );
+        std::fs::write(
+            cwd.join(".socket/vendor/state.json"),
+            serde_json::to_string_pretty(&state).expect("serialize vendor state"),
+        )
+        .expect("write vendor state.json");
+
+        // What a pnpm install records beside the packages (pnpm 12.25.1).
+        let nm = cwd.join("node_modules");
+        let store = nm.join(".pnpm");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            nm.join(".modules.yaml"),
+            r#"{"hoistedDependencies":{},"hoistPattern":["*"],"layoutVersion":5,"nodeLinker":"isolated","packageManager":"pnpm@12.25.1","publicHoistPattern":[],"virtualStoreDir":".pnpm"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            store.join("lock.yaml"),
+            format!(
+                "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      lodash:\n        \
+                 specifier: file:{rel}\n        version: file:{rel}\n\npackages:\n\n  \
+                 lodash@file:{rel}:\n    resolution: {{integrity: sha512-cGF0Y2hlZA==, \
+                 tarball: file:{rel}}}\n    version: 4.17.21\n\nsnapshots:\n\n  \
+                 lodash@file:{rel}: {{}}\n"
+            ),
+        )
+        .unwrap();
+        let live_entry = format!("lodash@file+.socket+vendor+npm+{uuid}+lodash-4.17.21.tgz");
+        let (live_bytes, orphan_bytes) = if live_patched {
+            (&patched[..], &pristine[..])
+        } else {
+            (&pristine[..], &patched[..])
+        };
+        for (entry, bytes) in [
+            ("lodash@4.17.21", orphan_bytes),
+            (live_entry.as_str(), live_bytes),
+        ] {
+            let pkg = store.join(entry).join("node_modules/lodash");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("package.json"),
+                r#"{"name":"lodash","version":"4.17.21"}"#,
+            )
+            .unwrap();
+            std::fs::write(pkg.join("index.js"), bytes).unwrap();
+        }
+        std::os::unix::fs::symlink(
+            format!(".pnpm/{live_entry}/node_modules/lodash"),
+            nm.join("lodash"),
+        )
+        .unwrap();
+
+        let vex_path = cwd.join("out.vex.json");
+        let out = cli()
+            .args([
+                "vex",
+                "--cwd",
+                cwd.to_str().unwrap(),
+                "--json",
+                "--output",
+                vex_path.to_str().unwrap(),
+                "--product",
+                "pkg:npm/app@1.0.0",
+            ])
+            .output()
+            .expect("invoke vex");
+        let env: Value = serde_json::from_slice(&out.stdout).expect("envelope JSON on stdout");
+        assert!(out.status.success(), "{label}: {env}");
+        assert_eq!(env["status"], "success", "{label}: {env}");
+        let out_of_sync = env["warnings"].as_array().is_some_and(|ws| {
+            ws.iter().any(|w| {
+                w["code"] == "vendored_tree_out_of_sync"
+                    && w["detail"].as_str().is_some_and(|d| d.contains(purl))
+            })
+        });
+        assert_eq!(out_of_sync, !live_patched, "{label}: {env}");
+    }
+}
+
 /// REGRESSION (#325): the lock rewires the hoisted `lodash@4.17.21` to the
 /// vendored tarball, but a parent package also BUNDLES `lodash@4.17.21`
 /// (`inBundle: true`). npm unpacks that copy from the parent's tarball, so

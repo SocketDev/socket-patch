@@ -2475,6 +2475,112 @@ fn bun_hosted_ref_ignores_orphaned_registry_store_entry() {
     }
 }
 
+/// #2353: on pnpm 11.20 and later a hosted scan routes the patched release
+/// through the registry of its patch, so the in-place `pnpm install`
+/// writes the entry `left-pad@socket-<id>+1.3.0`, links the importer to it
+/// and leaves the upstream `left-pad@1.3.0` entry in the store with
+/// nothing linking to it (real pnpm 12.25.1 / 11.29.0 layout; pnpm 12
+/// keeps it until `pnpm prune`). Nothing can load the orphan, so it is no
+/// installed copy: the patched linked copy attests, where vex refused the
+/// patch as `not_applied` and the reinstall it asked for changed nothing.
+///
+/// The link decides, never the entry's name or its bytes. While the copy
+/// the importer links is pristine, the patch is refused, whichever entry
+/// that copy is in, and a patched entry nothing links does not vouch for
+/// it.
+#[cfg(unix)]
+#[test]
+fn pnpm_hosted_ref_is_judged_by_the_store_entry_the_install_links() {
+    let (pristine, patched) = (
+        &b"module.exports = 'pristine'\n"[..],
+        &b"module.exports = 'patched'\n"[..],
+    );
+    let purl = "pkg:npm/left-pad@1.3.0";
+    let url = hosted_npm_url("left-pad", "1.3.0", UUID);
+    let alias = format!("socket-{}", &UUID[..8]);
+    let registry = url.strip_suffix("left-pad-1.3.0.tgz").unwrap();
+    let lock = format!(
+        "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+         excludeLinksFromLockfile: false\n\noverrides:\n  left-pad@1.3.0: {alias}:1.3.0\n\n\
+         importers:\n\n  .:\n    dependencies:\n      left-pad:\n        \
+         specifier: {alias}:1.3.0\n        version: {alias}:1.3.0\n\npackages:\n\n  \
+         left-pad@{alias}:1.3.0:\n    resolution: {{integrity: {SRI}, tarball: {url}}}\n\n\
+         snapshots:\n\n  left-pad@{alias}:1.3.0: {{}}\n"
+    );
+    let upstream_entry = "left-pad@1.3.0";
+    let routed_entry = format!("left-pad@{alias}+1.3.0");
+    // (the entry the importer links, its bytes, the other entry's bytes,
+    // whether the patch attests)
+    for (linked, linked_bytes, other_bytes, attests) in [
+        (routed_entry.as_str(), patched, pristine, true),
+        (routed_entry.as_str(), pristine, patched, false),
+        (upstream_entry, pristine, patched, false),
+    ] {
+        let label = format!("the importer links {linked}, attests {attests}");
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = &tmp.path().join("app");
+        put(
+            cwd,
+            "package.json",
+            br#"{ "name": "app", "version": "1.0.0", "dependencies": { "left-pad": "1.3.0" } }"#,
+        );
+        put(
+            cwd,
+            "pnpm-workspace.yaml",
+            format!(
+                "packages:\n  - '.'\nnamedRegistries:\n  {alias}: {registry}\noverrides:\n  \
+                 'left-pad@1.3.0': '{alias}:1.3.0'\n"
+            )
+            .as_bytes(),
+        );
+        put(cwd, "pnpm-lock.yaml", lock.as_bytes());
+        // What the install records beside the packages (pnpm 12.25.1).
+        put(
+            cwd,
+            "node_modules/.modules.yaml",
+            br#"{"hoistedDependencies":{},"hoistPattern":["*"],"layoutVersion":5,"nodeLinker":"isolated","packageManager":"pnpm@12.25.1","publicHoistPattern":[],"virtualStoreDir":".pnpm"}"#,
+        );
+        put(cwd, "node_modules/.pnpm/lock.yaml", lock.as_bytes());
+        for entry in [upstream_entry, routed_entry.as_str()] {
+            let dir = format!("node_modules/.pnpm/{entry}/node_modules/left-pad");
+            put(
+                cwd,
+                &format!("{dir}/package.json"),
+                br#"{ "name": "left-pad", "version": "1.3.0" }"#,
+            );
+            let bytes = if entry == linked {
+                linked_bytes
+            } else {
+                other_bytes
+            };
+            put(cwd, &format!("{dir}/index.js"), bytes);
+        }
+        std::os::unix::fs::symlink(
+            format!(".pnpm/{linked}/node_modules/left-pad"),
+            cwd.join("node_modules/left-pad"),
+        )
+        .unwrap();
+        let (_rt, server) = serve_patch_views(vec![(
+            UUID.to_string(),
+            one_file_view(UUID, purl, "package/index.js", pristine, patched),
+        )]);
+
+        let (code, env) = vex_json(cwd, &["--proxy-url", &server.uri()]);
+        if attests {
+            assert_attested(cwd, code, &env, UUID, &label);
+        } else {
+            assert_eq!(code, Some(1), "{label}: {env}");
+            assert_eq!(skipped_reason(&env, purl), "not_applied", "{label}: {env}");
+        }
+        for entry in [upstream_entry, routed_entry.as_str()] {
+            assert!(
+                cwd.join("node_modules/.pnpm").join(entry).is_dir(),
+                "{label}: vex leaves both entries in the store"
+            );
+        }
+    }
+}
+
 /// The patch view for `name@version` (the [`left_pad_view`] shape).
 fn npm_view(name: &str, version: &str, after_hash: &str) -> Value {
     let mut view = left_pad_view(after_hash);

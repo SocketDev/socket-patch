@@ -513,3 +513,68 @@ fn check_remedy_keeps_global_prefix_and_heals_the_checked_tree() {
     assert_eq!(code, 0, "the remedy healed the checked tree: {stderr}");
     assert_eq!(std::fs::read(&index).unwrap(), PATCHED);
 }
+
+/// #2353: pnpm keeps a store entry it no longer uses (pnpm 7 to 11 for up
+/// to 7 days, pnpm 12 until `pnpm prune`), with nothing linking to it. Such
+/// an entry is no installed copy for `--check`, as for `vex`: the copy the
+/// importer links decides. A patched linked copy is in sync beside an
+/// unlinked entry of another peer set that holds the original bytes, and
+/// an unpatched linked copy is drift beside a patched unlinked one.
+#[cfg(unix)]
+#[test]
+fn check_judges_the_pnpm_store_entry_the_install_links() {
+    for (linked_bytes, unlinked_bytes, in_sync) in
+        [(PATCHED, ORIGINAL, true), (ORIGINAL, PATCHED, false)]
+    {
+        let tmp = project(None);
+        let nm = tmp.path().join("node_modules");
+        let store = nm.join(".pnpm");
+        let linked = "check-target@1.0.0_peer@2.0.0";
+        for (entry, bytes) in [
+            (linked, linked_bytes),
+            ("check-target@1.0.0_peer@1.0.0", unlinked_bytes),
+        ] {
+            let pkg = store.join(entry).join("node_modules/check-target");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("package.json"),
+                r#"{ "name": "check-target", "version": "1.0.0" }"#,
+            )
+            .unwrap();
+            std::fs::write(pkg.join("index.js"), bytes).unwrap();
+        }
+        // What the install records beside the packages (pnpm 12.25.1).
+        std::fs::write(
+            nm.join(".modules.yaml"),
+            r#"{"hoistedDependencies":{},"hoistPattern":["*"],"layoutVersion":5,"nodeLinker":"isolated","packageManager":"pnpm@12.25.1","publicHoistPattern":[],"virtualStoreDir":".pnpm"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            store.join("lock.yaml"),
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
+             check-target:\n        specifier: 1.0.0\n        version: 1.0.0(peer@2.0.0)\n\n\
+             packages:\n\n  check-target@1.0.0:\n    resolution: {integrity: sha512-x}\n\n\
+             snapshots:\n\n  check-target@1.0.0(peer@2.0.0): {}\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            format!(".pnpm/{linked}/node_modules/check-target"),
+            nm.join("check-target"),
+        )
+        .unwrap();
+
+        let (code, stdout, stderr) = run_check(tmp.path(), &["--json"]);
+        let env = parse_json_envelope(stdout.trim());
+        if in_sync {
+            assert_eq!(code, 0, "the linked copy is patched: {env}\n{stderr}");
+        } else {
+            assert_eq!(code, 1, "the linked copy is unpatched: {env}\n{stderr}");
+            assert!(
+                events(&env).iter().any(|e| e["action"] == "failed"
+                    && e["purl"] == PURL
+                    && e["errorCode"] == "not_applied"),
+                "{env}"
+            );
+        }
+    }
+}
