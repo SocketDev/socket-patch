@@ -405,13 +405,16 @@ async fn dir_holds_shared_library(dir: &Path) -> bool {
 }
 
 /// The `.dist-info` or `.egg-info` directory of `name` at `version` in
-/// `site_packages`.
+/// `site_packages`: the `.dist-info` when the release has both (an
+/// `.egg-info` an older install left beside it), whichever is listed
+/// first.
 pub(crate) async fn metadata_dir(
     site_packages: &Path,
     name: &str,
     version: &str,
 ) -> Option<PathBuf> {
     let wanted = canonicalize_pypi_name(name);
+    let mut egg_info = None;
     for entry in list_dir_entries(site_packages).await {
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
@@ -433,10 +436,13 @@ pub(crate) async fn metadata_dir(
         if found.is_some_and(|(found_name, found_version)| {
             canonicalize_pypi_name(&found_name) == wanted && found_version == version
         }) {
-            return Some(dir);
+            if dist_info {
+                return Some(dir);
+            }
+            egg_info.get_or_insert(dir);
         }
     }
-    None
+    egg_info
 }
 
 #[cfg(test)]
@@ -508,6 +514,36 @@ mod tests {
 
     async fn compiled(purl: &str, site: &Path) -> Option<Option<bool>> {
         conda_build(purl, site).await.map(|build| build.compiled)
+    }
+
+    /// A release with a `.dist-info` and an `.egg-info` an older install
+    /// left beside it is read by its `.dist-info`, whichever the directory
+    /// lists first: its `INSTALLER`, `WHEEL` and `RECORD` are the ones the
+    /// installer keeps. An `.egg-info` on its own is still found.
+    #[tokio::test]
+    async fn the_dist_info_of_a_release_is_preferred_to_its_egg_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        let site = conda_site(tmp.path());
+        // Several names, so that one is listed before the `.dist-info` on
+        // any filesystem.
+        for python in ["3.8", "3.9", "3.10", "3.11", "3.12", "3.14"] {
+            let dir = site.join(format!("demo-1.0-py{python}.egg-info"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("PKG-INFO"), "Name: demo\nVersion: 1.0\n").unwrap();
+        }
+        egg_info(&site, "demo", "1.0", "demo\n");
+        egg_info(&site, "legacy", "2.0", "legacy\n");
+        dist_info(&site, "demo", "1.0", Some("pip"), Some(true));
+
+        assert_eq!(
+            metadata_dir(&site, "demo", "1.0").await,
+            Some(site.join("demo-1.0.dist-info"))
+        );
+        assert_eq!(
+            metadata_dir(&site, "legacy", "2.0").await,
+            Some(site.join("legacy-2.0-py3.13.egg-info"))
+        );
+        assert_eq!(metadata_dir(&site, "demo", "2.0").await, None);
     }
 
     #[tokio::test]
