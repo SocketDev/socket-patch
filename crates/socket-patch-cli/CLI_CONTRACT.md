@@ -1879,7 +1879,13 @@ worse, lets a warm cache silently serve unpatched bytes):
 * `vendor --revert` restores the originals (fragments that no longer match — a user re-resolved —
   are left alone with a `vendor_lock_entry_drifted` warning; the drift-kept artifact and entry stay,
   every backend alike — gem included as of v5.0, where a MISSING `Gemfile`/`Gemfile.lock` instead
-  warns `vendor_lockfile_missing` and still removes the artifact; composer / maven / nuget, whose
+  warns `vendor_lockfile_missing` and still removes the artifact, and where a fragment that cannot
+  be restored once neither `Gemfile` nor `Gemfile.lock` names the `.socket/vendor/gem/<uuid>` dir,
+  or a vendored copy of the gem under another patch uuid, in any spelling — the gem was dropped
+  with `bundle remove`, or moved to another release — is not drift: it warns
+  `vendor_lock_entry_removed`, both files stay as the user left them, and the artifact and entry
+  are removed, so `vendor --revert` / `rollback` / `remove` / `scan --prune` clean up after it (a
+  file of the two that cannot be read fails the revert, which keeps both); composer / maven / nuget, whose
   whole-file wiring cannot tell a converged fragment from a drifted one, keep the artifact exactly
   while the live `composer.lock` / `pom.xml` / `nuget.config` still names its
   `.socket/vendor/<eco>/<uuid>` dir — a file that no longer references it is warned about and the
