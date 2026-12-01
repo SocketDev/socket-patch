@@ -2467,6 +2467,55 @@ mod tests {
         );
     }
 
+    /// A tarball that unpacks to more than the 512 MiB the limit was is
+    /// read, and checked as canonical: `mkl` 2025.0.1 unpacks to 521 MiB.
+    /// One that declares more than the 1 GiB the limit is fails by that
+    /// limit, before its content is read.
+    #[test]
+    fn a_tarball_past_the_old_512_mib_limit_is_read() {
+        let filler = crate::patch::archive_limits::noise(6 * MIB);
+        let big = 520 * MIB as u64;
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        for (name, size) in [
+            ("package/noise.bin", filler.len() as u64),
+            ("package/big.bin", big),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(name).unwrap();
+            header.set_size(size);
+            header.set_mode(0o644);
+            header.set_cksum();
+            if name.ends_with("noise.bin") {
+                builder.append(&header, &filler[..]).unwrap();
+            } else {
+                builder
+                    .append(&header, std::io::repeat(0x20).take(size))
+                    .unwrap();
+            }
+        }
+        let tgz = builder.into_inner().unwrap().finish().unwrap();
+        assert_eq!(non_canonical(&tgz, &[]).unwrap(), None);
+        let decoded = read_archive_bytes_to_map(&tgz).unwrap();
+        assert_eq!(decoded["big.bin"].len() as u64, big);
+        drop(decoded);
+
+        // 11 MiB of the tarball's own, so that it may unpack to the limit,
+        // and a header that declares one byte more than is left of it.
+        let mut over = raw_tar(&[
+            ("package/noise.bin", FILE, &filler[..]),
+            ("package/more.bin", FILE, &filler[..5 * MIB]),
+        ]);
+        over.extend_from_slice(&ustar_block(b"package/big.bin", FILE, 1024 * MIB as u64));
+        let error = read_archive_bytes_to_map(&gzip(&over)).unwrap_err();
+        assert!(error.is_too_large(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("over the limit of 1024 MiB for one archive"),
+            "{error}"
+        );
+    }
+
     /// `entry`, one raw entry, with a header that carries no ustar magic,
     /// as a tar from before ustar wrote it.
     fn without_magic(mut entry: Vec<u8>) -> Vec<u8> {

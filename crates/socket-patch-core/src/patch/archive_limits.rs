@@ -30,18 +30,17 @@
 //! * `max_entries`: 200,000 entries, the jar reader's count
 //!   ([`crate::patch::jar_members`]). Six times the largest tarball measured
 //!   above and nine times the largest wheel.
-//! * `max_inflated_bytes`: 512 MiB inflated in one read of one archive.
-//!   Both readers hold what they inflate, so this, beside the archive's own
-//!   bytes, is what reading one archive may take in memory, and it is half
-//!   of what the jar reader, which holds a digest per member, may inflate.
-//!   It is what a download at the patch service's 256 MiB cap unpacks to
-//!   at 2:1 and one at the registries' 128 MiB cap at 4:1 (compiled wheels
-//!   sit between 1.6:1 and 4.3:1), the size a committed artifact is read up
-//!   to, and what the registry extractors may unpack to disk
-//!   (`vendor::registry_fetch`). Every tarball measured is under half of
-//!   it. Two wheels measured within the download cap are past it and stay
-//!   refused: `mkl-2025.0.1` (176.2 MiB, 521.1 MiB unpacked) and
-//!   `tensorflow_cpu-2.18.0` (219.6 MiB, 945.6 MiB unpacked).
+//! * `max_inflated_bytes`: 1 GiB inflated in one read of one archive, which
+//!   is what the jar reader, which holds a digest per member, may inflate
+//!   and what the registry extractors may unpack to disk
+//!   (`vendor::registry_fetch`). Both readers here hold what they inflate,
+//!   so this, beside the archive's own bytes, is what reading one archive
+//!   may take in memory (see "What a read costs" below). It is what a
+//!   download at the 256 MiB cap unpacks to at 4:1 (compiled wheels sit
+//!   between 1.6:1 and 4.3:1). The two largest wheels measured within the
+//!   download cap are within it: `mkl-2025.0.1` (176.2 MiB, 521.1 MiB
+//!   unpacked) and `tensorflow_cpu-2.18.0` (219.6 MiB, 945.6 MiB unpacked,
+//!   603.3 MiB of it one member). It was 512 MiB, which refused both.
 //! * `max_inflate_ratio` past `ratio_floor_bytes`: no more than 100 times
 //!   the archive's own size, once past the 64 MiB (the old limit) every
 //!   archive may use, so nothing that was read whole before is refused now.
@@ -49,7 +48,22 @@
 //!   between 1.6:1 and 11:1 by their members' bytes, and the tarball of
 //!   31,858 small files is 26:1 counted as the tarball reader counts it
 //!   (below). This keeps a small hostile archive from spending the whole
-//!   512 MiB.
+//!   1 GiB: one must be 10.3 MiB on disk to inflate that far.
+//!
+//! # What a read costs
+//!
+//! A read holds every member once, beside the archive's own bytes. Measured
+//! on macOS (aarch64, a debug build) with an npm tarball of 17 MiB that
+//! unpacks to 1,000 MiB, `vendor` peaked at 1,079 MiB resident,
+//! `vendor --check` at 1,053 MiB and `vex` at 1,059 MiB; with one that
+//! unpacks to 500 MiB, at 574, 553 and 557 MiB. So a read takes what it
+//! inflates, the archive and some 60 MiB: at the limits, 1.3 GiB for a
+//! download of 256 MiB and 1.6 GiB for a committed file of 512 MiB. A
+//! crafted archive must be 10.3 MiB itself to cost the first. A check that
+//! hashed each member as it inflates would hold the archive alone; every
+//! caller takes the map of members today (the checks of a tarball and of a
+//! wheel, the reuse of a committed artifact, the repair download), so that
+//! is a change to each of them, which this limit does not wait for.
 //!
 //! There is no separate limit on one member: `libxgboost.so` is 238.5 MiB
 //! and `_catboost.so` 281.9 MiB, so a member may be as large as what is left
@@ -75,6 +89,26 @@ use std::io::Read;
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 
+// One set of limits on a package, for every path that reads, unpacks or
+// downloads one, so that a package one path takes is not refused by
+// another for its size alone. The other modules name these.
+
+/// Entries one package may hold.
+pub(crate) const MAX_ENTRIES: usize = 200_000;
+/// Bytes one package may unpack to: in memory for the readers that hold
+/// what they inflate, on disk for the extractors.
+pub(crate) const MAX_INFLATED_BYTES: u64 = 1024 * MIB;
+/// Unpacked bytes allowed per archive byte, past [`RATIO_FLOOR_BYTES`].
+pub(crate) const MAX_INFLATE_RATIO: u64 = 100;
+/// What any archive may unpack to, however small it is.
+pub(crate) const RATIO_FLOOR_BYTES: u64 = 64 * MIB;
+/// Bytes of one package that are downloaded, from the patch service or a
+/// registry. A download is held in memory.
+pub(crate) const MAX_DOWNLOAD_BYTES: u64 = 256 * MIB;
+/// Bytes of one committed artifact, or of one file of a committed
+/// directory, that are read. A committed file is held in memory.
+pub(crate) const MAX_ON_DISK_BYTES: u64 = 512 * MIB;
+
 /// The limits one read of one archive is held to (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArchiveLimits {
@@ -91,10 +125,10 @@ pub(crate) struct ArchiveLimits {
 impl ArchiveLimits {
     /// The limits of the readers that hold every member in memory.
     pub(crate) const IN_MEMORY: Self = Self {
-        max_entries: 200_000,
-        max_inflated_bytes: 512 * MIB,
-        max_inflate_ratio: 100,
-        ratio_floor_bytes: 64 * MIB,
+        max_entries: MAX_ENTRIES,
+        max_inflated_bytes: MAX_INFLATED_BYTES,
+        max_inflate_ratio: MAX_INFLATE_RATIO,
+        ratio_floor_bytes: RATIO_FLOOR_BYTES,
     };
 
     /// One limit on the inflated bytes and no other: for an extractor with
@@ -332,7 +366,11 @@ mod tests {
         // Below 655 KiB the floor is the larger.
         assert_eq!(limits.budget(655 * KIB).bytes(), 64 * MIB);
         assert_eq!(limits.budget(MIB).bytes(), 100 * MIB);
-        assert_eq!(limits.budget(6 * MIB).bytes(), 512 * MIB);
+        // Past the 512 MiB the limit was, and within the 1 GiB it is.
+        assert_eq!(limits.budget(6 * MIB).bytes(), 600 * MIB);
+        assert_eq!(limits.budget(10 * MIB).bytes(), 1000 * MIB);
+        assert_eq!(limits.budget(11 * MIB).bytes(), 1024 * MIB);
+        assert_eq!(limits.budget(u64::MAX).bytes(), 1024 * MIB);
 
         // An extractor's single limit is the same for an archive of any size.
         let extractor = ArchiveLimits::inflated_only(4000);
@@ -352,19 +390,19 @@ mod tests {
             "it holds more than 200000 entries, the limit for one archive"
         );
 
-        // Large enough for the whole 512 MiB.
+        // Large enough for the whole 1 GiB.
         let capped = limits.budget(220 * MIB);
         assert_eq!(
-            capped.exceeded(Unpacked::Declared(946 * MIB)),
-            "it unpacks to 946 MiB, over the limit of 512 MiB for one archive"
+            capped.exceeded(Unpacked::Declared(1100 * MIB)),
+            "it unpacks to 1100 MiB, over the limit of 1024 MiB for one archive"
         );
         assert_eq!(
-            capped.exceeded(Unpacked::AtLeast(512 * MIB + 1)),
-            "it unpacks to at least 513 MiB, over the limit of 512 MiB for one archive"
+            capped.exceeded(Unpacked::AtLeast(1024 * MIB + 1)),
+            "it unpacks to at least 1025 MiB, over the limit of 1024 MiB for one archive"
         );
         assert_eq!(
             capped.exceeded(Unpacked::Unknown),
-            "it unpacks to more than 512 MiB, the limit for one archive"
+            "it unpacks to more than 1024 MiB, the limit for one archive"
         );
 
         // A small archive is held to its own size.

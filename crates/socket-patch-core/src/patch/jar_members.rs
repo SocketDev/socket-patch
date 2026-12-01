@@ -77,15 +77,15 @@ use sha2::{Digest, Sha256};
 use crate::hash::git_sha256::compute_git_sha256_from_std_reader;
 
 /// Entries one jar may hold (see the module docs).
-pub(crate) const MAX_ENTRIES: usize = 200_000;
+pub(crate) const MAX_ENTRIES: usize = super::archive_limits::MAX_ENTRIES;
 /// Bytes the central directory of one jar may take.
 pub(crate) const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 /// Bytes one pass over one jar may inflate.
-pub(crate) const MAX_INFLATED_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_INFLATED_BYTES: u64 = super::archive_limits::MAX_INFLATED_BYTES;
 /// Inflated bytes allowed per archive byte, past [`RATIO_FLOOR_BYTES`].
-pub(crate) const MAX_INFLATE_RATIO: u64 = 100;
+pub(crate) const MAX_INFLATE_RATIO: u64 = super::archive_limits::MAX_INFLATE_RATIO;
 /// What any archive may inflate to, however small it is.
-pub(crate) const RATIO_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const RATIO_FLOOR_BYTES: u64 = super::archive_limits::RATIO_FLOOR_BYTES;
 
 /// Why a jar could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]

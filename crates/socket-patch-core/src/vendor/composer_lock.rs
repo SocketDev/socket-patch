@@ -4219,12 +4219,12 @@ mod tests {
         assert_eq!(tokio::fs::read(ledger).await.unwrap(), ledger_before);
     }
 
-    /// A package past the inventory's 10,000-file cap (well within the
-    /// extractor's entry cap) still vendors: the lock is wired, the entry
-    /// records no inventory and says so, and exact repair refuses it
-    /// cleanly instead of guessing.
+    /// A package of more than 10,000 files, where the inventory stopped and
+    /// the entry recorded none, vendors with its inventory: the cap is the
+    /// 200,000 entries one package may hold. An entry without an inventory
+    /// is still one that exact repair refuses cleanly instead of guessing.
     #[tokio::test]
-    async fn fresh_composer_vendor_past_the_inventory_cap_records_no_inventory() {
+    async fn fresh_composer_vendor_past_the_old_inventory_cap_records_its_inventory() {
         let lock = lock_value("psr/log", "3.0.2", false);
         let (dir, blobs, installed, record) = fixture(&lock).await;
         let root = dir.path();
@@ -4236,12 +4236,15 @@ mod tests {
             unwrap_done(run_vendor(root, &blobs, &installed, &record, PURL, false).await);
         assert!(result.success, "{:?}", result.error);
         let entry = entry.expect("the package is vendored");
-        assert!(entry.artifact.file_inventory.is_none());
+        let inventory = entry.artifact.file_inventory.as_ref();
+        assert!(
+            inventory.is_some_and(|files| files.len() > 10_000),
+            "the inventory of more than 10,000 files is recorded"
+        );
         assert!(
             warnings
                 .iter()
-                .any(|w| w.code == "vendor_inventory_unrecorded"
-                    && w.detail.contains("exceeds 10000 files")),
+                .all(|w| w.code != "vendor_inventory_unrecorded"),
             "{warnings:?}"
         );
         let lock_after = tokio::fs::read_to_string(root.join(COMPOSER_LOCK))
@@ -4249,7 +4252,9 @@ mod tests {
             .unwrap();
         assert!(lock_after.contains(&copy_rel()), "{lock_after}");
         let cfg = composer_service_cfg("http://127.0.0.1:1", VendorSource::Service, false);
-        let err = super::super::redownload::restore(root, &entry, &record, &cfg)
+        let mut bare = entry.clone();
+        bare.artifact.file_inventory = None;
+        let err = super::super::redownload::restore(root, &bare, &record, &cfg)
             .await
             .unwrap_err();
         assert!(err.contains("no complete file inventory"), "{err}");
