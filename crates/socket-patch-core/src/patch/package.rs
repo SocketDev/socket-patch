@@ -402,6 +402,23 @@ fn count_header<R: Read>(
     count_entry(entry_count, budget)
 }
 
+/// The name `name` as a reason shows it. What a tarball calls an entry is
+/// its author's: up to 64 KiB of anything, a newline or a terminal escape
+/// included. It is escaped as `{:?}` escapes it and cut at 120 characters.
+fn shown(name: &[u8]) -> String {
+    const MOST: usize = 120;
+    let name = String::from_utf8_lossy(name);
+    let mut shown: String = name
+        .chars()
+        .take(MOST)
+        .flat_map(char::escape_debug)
+        .collect();
+    if name.chars().nth(MOST).is_some() {
+        shown.push_str("...");
+    }
+    format!("`{shown}`")
+}
+
 /// What the header before an entry says of it.
 #[derive(Default)]
 struct Named {
@@ -486,6 +503,14 @@ impl Shape {
     ) -> std::io::Result<Option<String>> {
         let header = entry.header();
         let flag = header.entry_type().as_byte();
+        // The readers agree on a size in octal. Where one is in the
+        // base-256 form they differ on the bytes they take it from.
+        if header.as_bytes()[124] & 0x80 != 0 {
+            return Ok(Some(format!(
+                "the size of {} is not written in octal",
+                shown(&entry.path_bytes())
+            )));
+        }
         if !matches!(flag, b'L' | b'x' | b'g') {
             return self.entry(entry, flag);
         }
@@ -547,32 +572,25 @@ impl Shape {
         let name = named
             .name
             .unwrap_or_else(|| entry.path_bytes().into_owned());
-        let shown = String::from_utf8_lossy(&name).into_owned();
+        let shown = shown(&name);
         let kind = match flag {
             b'0' | 0 => Kind::File,
             b'5' => Kind::Directory,
             b'1' | b'2' => Kind::Link,
             flag => {
                 return Ok(Some(format!(
-                    "`{shown}` is an entry of type `{}`, which is no file, directory or link",
+                    "{shown} is an entry of type `{}`, which is no file, directory or link",
                     flag.escape_ascii()
                 )))
             }
         };
-        // The readers agree on a size in octal. Where one is in the
-        // base-256 form they differ on the bytes they take it from.
-        if header.as_bytes()[124] & 0x80 != 0 {
-            return Ok(Some(format!(
-                "the size of `{shown}` is not written in octal"
-            )));
-        }
         let size = header.entry_size()?;
         // Read raw, the entry is as long as its own header says. A PAX
         // size that says otherwise moves where a reader that applies it
         // looks for the next header.
         if named.size.is_some_and(|pax| pax != size) {
             return Ok(Some(format!(
-                "the PAX header before `{shown}` gives it another size than its own header"
+                "the PAX header before {shown} gives it another size than its own header"
             )));
         }
         // npm and Yarn 1 read no content after a directory, whatever size
@@ -580,25 +598,25 @@ impl Shape {
         // one: what follows is read as headers, which this crate's reader
         // skips as content.
         if kind != Kind::File && size != 0 {
-            return Ok(Some(format!(
-                "`{shown}` is a directory or link with content"
-            )));
+            return Ok(Some(format!("{shown} is a directory or link with content")));
         }
         if kind == Kind::File && name.ends_with(b"/") {
-            return Ok(Some(format!("the file `{shown}` is named as a directory")));
+            return Ok(Some(format!("the file {shown} is named as a directory")));
         }
         // The decoder reads what is under `package/`. The installers drop
         // the first segment whatever it is, and an entry that has none.
         let inside = match name.strip_prefix(b"package") {
             Some(rest) if rest.is_empty() || rest.starts_with(b"/") => rest,
-            _ => return Ok(Some(format!("`{shown}` is not under `package/`"))),
+            _ => return Ok(Some(format!("{shown} is not under `package/`"))),
         };
         let path = Self::fold(&String::from_utf8_lossy(inside).replace('\\', "/"));
         if path.is_empty() {
             // `package/` itself.
             return Ok((kind != Kind::Directory)
-                .then(|| format!("`{shown}` is no directory, where `package/` must be")));
+                .then(|| format!("{shown} is no directory, where `package/` must be")));
         }
+        // The same name as the installers land it, for the reasons below.
+        let at = self::shown(path.as_bytes());
 
         // Each patched file is one entry.
         let patched = self.written.get_mut(&path).map(|count| {
@@ -606,7 +624,7 @@ impl Shape {
             *count
         });
         if patched.is_some_and(|count| count > 1) {
-            return Ok(Some(format!("more than one entry is written to `{path}`")));
+            return Ok(Some(format!("more than one entry is written to {at}")));
         }
 
         // A link is alone at its path: an installer that extracts links
@@ -614,7 +632,10 @@ impl Shape {
         // whatever it points at.
         let beneath_link = above(&path).find(|dir| self.links.contains(*dir));
         if let Some(link) = beneath_link {
-            return Ok(Some(format!("`{path}` is beneath the link `{link}`")));
+            return Ok(Some(format!(
+                "{at} is beneath the link {}",
+                self::shown(link.as_bytes())
+            )));
         }
         let alone = match kind {
             Kind::Link => !self.taken.contains(&path) && self.links.insert(path.clone()),
@@ -622,7 +643,7 @@ impl Shape {
         };
         if !alone {
             return Ok(Some(format!(
-                "a link is not the only entry at `{path}`, or has entries beneath it"
+                "a link is not the only entry at {at}, or has entries beneath it"
             )));
         }
         if kind != Kind::Link {
@@ -637,15 +658,19 @@ impl Shape {
         // And that one entry is a file, with directories above it and
         // nothing beneath it.
         if patched.is_some() {
-            return Ok((kind != Kind::File).then(|| format!("`{path}` is no file")));
+            return Ok((kind != Kind::File).then(|| format!("{at} is no file")));
         }
         if let Some(file) = above(&path).find(|dir| self.written.contains_key(*dir)) {
-            return Ok(Some(format!("`{path}` is beneath the file `{file}`")));
+            return Ok(Some(format!(
+                "{at} is beneath the file {}",
+                self::shown(file.as_bytes())
+            )));
         }
         if kind != Kind::Directory {
             if let Some(file) = self.above.get(&path) {
                 return Ok(Some(format!(
-                    "`{path}` is no directory, where a directory of `{file}` must be"
+                    "{at} is no directory, where a directory of {} must be",
+                    self::shown(file.as_bytes())
                 )));
             }
         }
@@ -1889,6 +1914,28 @@ mod tests {
                 vec![patched.clone(), behind(SYMLINK)],
                 "`package/x/` is a directory or link with content",
             ),
+            (
+                "npm: the same behind a file that a PAX path names as a directory",
+                "index.js",
+                vec![
+                    patched.clone(),
+                    naming(b'x', &pax(&[("path", "package/x/")])),
+                    ustar_block(b"package/fine.js", FILE, hidden.len() as u64).to_vec(),
+                    hidden.clone(),
+                ],
+                "the file `package/x/` is named as a directory",
+            ),
+            (
+                "npm: the same behind a file that a long name names as a directory",
+                "index.js",
+                vec![
+                    patched.clone(),
+                    naming(b'L', b"package/x/\0"),
+                    ustar_block(b"package/fine.js", FILE, hidden.len() as u64).to_vec(),
+                    hidden.clone(),
+                ],
+                "the file `package/x/` is named as a directory",
+            ),
         ];
         let mut wrong = Vec::new();
         for (label, patched_file, entries, why) in shapes {
@@ -1908,6 +1955,99 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        // A file is a directory to the installers by the name it is given,
+        // not by its own header's: one whose own name ends in a slash,
+        // behind a header that names it as a file, is a file to npm and to
+        // Yarn 1 as it is to the decoder, content and all.
+        for named in [
+            naming(b'x', &pax(&[("path", "package/fine.js")])),
+            naming(b'L', b"package/fine.js\0"),
+        ] {
+            let tgz = gzip(
+                &[
+                    &package_json[..],
+                    &patched,
+                    &named,
+                    &ustar_block(b"package/x/", FILE, hidden.len() as u64),
+                    &hidden,
+                    &marker,
+                ]
+                .concat(),
+            );
+            assert_eq!(
+                non_canonical(&tgz, &["package/index.js".to_string()]).unwrap(),
+                None
+            );
+            let decoded = read_archive_bytes_to_map(&tgz).unwrap();
+            assert_eq!(decoded["index.js"], b"patched");
+            assert_eq!(decoded["fine.js"], hidden);
+        }
+    }
+
+    /// What a tarball calls an entry is shown escaped and cut short: a
+    /// name can be 64 KiB of anything.
+    #[test]
+    fn a_reason_shows_a_name_escaped_and_cut_short() {
+        let files = vec!["package/index.js".to_string()];
+        let name = format!("evil\n\u{1b}[31m`{}", "x".repeat(300));
+        let tgz = gzip(
+            &[
+                raw_tar(&[("package/index.js", FILE, b"patched")]),
+                raw_tar(&[("././@LongLink", b'L', name.as_bytes())]),
+                raw_tar(&[("package/cut.js", FILE, b"x")]),
+                vec![0u8; 1024],
+            ]
+            .concat(),
+        );
+        let why = non_canonical(&tgz, &files).unwrap().unwrap();
+        assert_eq!(
+            why,
+            format!(
+                "`evil\\n\\u{{1b}}[31m`{}...` is not under `package/`",
+                "x".repeat(120 - 11)
+            )
+        );
+        assert_eq!(shown(b"package/index.js"), "`package/index.js`");
+        assert_eq!(shown(&[b'a'; 120]), format!("`{}`", "a".repeat(120)));
+        assert_eq!(shown(&[b'a'; 121]), format!("`{}...`", "a".repeat(120)));
+        assert_eq!(shown(b"caf\xc3\xa9 \xff"), "`caf\u{e9} \u{fffd}`");
+    }
+
+    /// The tarballs releases before 5.0 packed on the user's machine and
+    /// committed: regular files under `package/`, each behind a GNU header
+    /// that the tar crate writes, with a GNU long name where a path is
+    /// longer than 100 bytes, and the two zero blocks at the end.
+    #[test]
+    fn a_tarball_as_an_earlier_release_packed_it_is_canonical() {
+        let deep = format!("package/{}/deep.js", vec!["d".repeat(30); 5].join("/"));
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::new(6)));
+        for (name, data, mode) in [
+            ("package/bin/cli.js", &b"#!/usr/bin/env node\n"[..], 0o755),
+            (deep.as_str(), b"deep", 0o644),
+            ("package/index.js", b"patched", 0o644),
+            ("package/package.json", b"{}", 0o644),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(data.len() as u64);
+            header.set_mode(mode);
+            header.set_mtime(499_162_500);
+            header.set_uid(0);
+            header.set_gid(0);
+            builder.append_data(&mut header, name, data).unwrap();
+        }
+        let tgz = builder.into_inner().unwrap().finish().unwrap();
+        // The long path is behind a long name.
+        let mut raw = Vec::new();
+        GzDecoder::new(&tgz[..]).read_to_end(&mut raw).unwrap();
+        assert!(raw.chunks(512).any(|block| block[156] == b'L'));
+
+        let files = vec!["package/index.js".to_string(), deep.clone()];
+        assert_eq!(non_canonical(&tgz, &files).unwrap(), None);
+        let decoded = read_archive_bytes_to_map(&tgz).unwrap();
+        assert_eq!(decoded[deep.strip_prefix("package/").unwrap()], b"deep");
+        assert_eq!(decoded.len(), 4);
     }
 
     /// An entry is a file, a directory or a link, and its size is written
@@ -1955,6 +2095,16 @@ mod tests {
         assert_eq!(
             check(big),
             Some("the size of `package/big.bin` is not written in octal".to_string())
+        );
+        // The same on a header that names an entry.
+        let mut long = raw_tar(&[("././@LongLink", b'L', b"")]);
+        long[124..136].copy_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        long[148..156].fill(b' ');
+        let sum: u32 = long[..512].iter().map(|&b| b as u32).sum();
+        long[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        assert_eq!(
+            check(long),
+            Some("the size of `././@LongLink` is not written in octal".to_string())
         );
     }
 
@@ -2283,7 +2433,11 @@ mod tests {
                 let twice = gzip(&[&package[..], named, second, &marker].concat());
                 assert_eq!(
                     non_canonical(&twice, &files).unwrap(),
-                    Some(format!("more than one entry is written to `{patched}`")),
+                    // A name this long is cut where it is shown.
+                    Some(format!(
+                        "more than one entry is written to {}",
+                        shown(patched.as_bytes())
+                    )),
                     "{label}"
                 );
             }
