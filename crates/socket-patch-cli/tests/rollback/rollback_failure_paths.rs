@@ -1979,3 +1979,117 @@ fn discovered_local_go_redirect_drops_wiring_not_cache_copy() {
         "the rolled-back entry must leave the manifest; manifest={m}"
     );
 }
+
+/// Two records of one Go module, as a version bump leaves them: the
+/// manifest still holds the record of the version the project moved off,
+/// and the one `replace` Go allows per module serves the version it moved
+/// to. Undoing the stale record removes that record's own copy and leaves
+/// the other version's directive, copy and record as they were (#2414).
+#[test]
+fn undoing_a_stale_go_record_keeps_the_replace_of_the_version_in_use() {
+    use socket_patch_core::vendor::go_mod_edit::{ensure_replace_entry, GO_PATCHES_DIR};
+
+    const MODULE: &str = "github.com/covgap/bumped";
+    const STALE: &str = "pkg:golang/github.com/covgap/bumped@v0.8.1";
+    const LIVE: &str = "pkg:golang/github.com/covgap/bumped@v0.9.1";
+    let original: &[u8] = b"package bumped\n\nfunc V() string { return \"orig\" }\n";
+    let patched: &[u8] = b"package bumped\n\nfunc V() string { return \"patched\" }\n";
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    for command in ["rollback", "remove"] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(
+            root.join("go.mod"),
+            format!("module covgapproj\n\ngo 1.21\n\nrequire {MODULE} v0.9.1\n"),
+        )
+        .expect("write go.mod");
+        rt.block_on(ensure_replace_entry(
+            root,
+            MODULE,
+            "v0.9.1",
+            GO_PATCHES_DIR,
+            false,
+        ))
+        .expect("install the replace of the version in use");
+        let go_mod = std::fs::read(root.join("go.mod")).expect("read go.mod");
+
+        let cache = tempfile::tempdir().expect("cache tempdir");
+        let copy = |version: &str| {
+            root.join(GO_PATCHES_DIR)
+                .join(format!("{MODULE}@{version}"))
+        };
+        for version in ["v0.8.1", "v0.9.1"] {
+            let cached = cache.path().join(format!("{MODULE}@{version}"));
+            std::fs::create_dir_all(&cached).expect("create cache module dir");
+            std::fs::write(cached.join("bumped.go"), original).expect("write cache copy");
+            std::fs::create_dir_all(copy(version)).expect("create go-patches copy");
+            std::fs::write(copy(version).join("bumped.go"), patched).expect("write patched copy");
+        }
+
+        let socket = root.join(".socket");
+        let mut patches = serde_json::Map::new();
+        for (purl, uuid) in [
+            (STALE, "abababab-abab-4bab-8bab-abababababab"),
+            (LIVE, "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd"),
+        ] {
+            patches.insert(
+                purl.to_string(),
+                patch_entry_value(
+                    uuid,
+                    "package/bumped.go",
+                    &git_sha256(original),
+                    &git_sha256(patched),
+                ),
+            );
+        }
+        std::fs::write(
+            socket.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({ "patches": patches })).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        let (code, stdout, stderr) = common::run_with_env(
+            root,
+            &[
+                command,
+                STALE,
+                "--json",
+                "--yes",
+                "--offline",
+                "--lock-timeout",
+                "5",
+            ],
+            &[(
+                "GOMODCACHE",
+                cache.path().to_str().expect("utf8 cache path"),
+            )],
+        );
+        assert_eq!(code, 0, "{command}: stdout=\n{stdout}\nstderr=\n{stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&std::fs::read(root.join("go.mod")).expect("read go.mod")),
+            String::from_utf8_lossy(&go_mod),
+            "{command} of {STALE} must leave the replace of v0.9.1; stdout=\n{stdout}"
+        );
+        assert!(
+            copy("v0.9.1").join("bumped.go").is_file(),
+            "{command}: the copy of the version in use stays"
+        );
+        assert!(
+            !copy("v0.8.1").exists(),
+            "{command}: the stale record's own copy is removed"
+        );
+        let m: Value = serde_json::from_slice(
+            &std::fs::read(socket.join("manifest.json")).expect("read manifest"),
+        )
+        .expect("manifest is JSON");
+        assert!(
+            m["patches"].get(STALE).is_none() && m["patches"].get(LIVE).is_some(),
+            "{command}: only the stale record leaves the manifest; manifest={m}"
+        );
+    }
+}
