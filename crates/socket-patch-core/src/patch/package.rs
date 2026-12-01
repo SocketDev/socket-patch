@@ -221,9 +221,12 @@ fn fold_any_root(raw: HashMap<String, Vec<u8>>) -> HashMap<String, Vec<u8>> {
 /// files: an upstream tarball with a link, a non-ASCII name or a case twin
 /// somewhere else still passes.
 ///
-/// Every entry up to the tar end-of-archive marker is judged or the call
-/// fails: a tarball past a limit is [`ArchiveError::TooLarge`], never one
-/// whose entries beyond the limit went unseen.
+/// The walk reads what the decoder reads: one gzip member, up to the first
+/// all-zero block of its tar stream. Within that every entry is judged or
+/// the call fails: a tarball past a limit is [`ArchiveError::TooLarge`],
+/// never one whose entries beyond the limit went unseen. An entry behind
+/// that block or in a second gzip member, which some installers read on
+/// to, is seen by neither (#2330).
 pub(crate) fn shadowed_member(
     bytes: &[u8],
     files: &[String],
@@ -1450,52 +1453,63 @@ mod tests {
         assert_eq!(bytes, content[..1000]);
     }
 
-    /// A tarball that unpacks to more than the 512 MiB the limit was is
-    /// read, and checked for a second entry: `mkl` 2025.0.1 unpacks to 521
-    /// MiB. One that declares more than the 1 GiB the limit is fails by
-    /// that limit, before its content is read.
+    /// The whole-archive limit is 1 GiB, and was 512 MiB (`mkl` 2025.0.1
+    /// unpacks to 521 MiB). Shown at a 1024th of both, since a tarball of
+    /// 520 MiB took 590 MiB to read here: one that unpacks to more than the
+    /// limit was is read and checked for a second entry, and one that
+    /// declares more than the limit is fails by that limit, before its
+    /// content is read.
     #[test]
     fn a_tarball_past_the_old_512_mib_limit_is_read() {
-        let filler = crate::patch::archive_limits::noise(6 * MIB);
-        let big = 520 * MIB as u64;
-        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-        for (name, size) in [
-            ("package/noise.bin", filler.len() as u64),
-            ("package/big.bin", big),
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_path(name).unwrap();
-            header.set_size(size);
-            header.set_mode(0o644);
-            header.set_cksum();
-            if name.ends_with("noise.bin") {
-                builder.append(&header, &filler[..]).unwrap();
-            } else {
-                builder
-                    .append(&header, std::io::repeat(0x20).take(size))
-                    .unwrap();
-            }
-        }
-        let tgz = builder.into_inner().unwrap().finish().unwrap();
-        let files = vec!["package/big.bin".to_string()];
-        assert_eq!(shadowed_member(&tgz, &files).unwrap(), None);
-        let decoded = read_archive_bytes_to_map(&tgz).unwrap();
-        assert_eq!(decoded["big.bin"].len() as u64, big);
-        drop(decoded);
+        const KIB: u64 = 1024;
+        assert_eq!(
+            ArchiveLimits::IN_MEMORY.max_inflated_bytes,
+            1024 * 1024 * KIB
+        );
+        let scaled = |max_inflated_bytes: u64| ArchiveLimits {
+            max_inflated_bytes,
+            ratio_floor_bytes: 64 * KIB,
+            ..ArchiveLimits::IN_MEMORY
+        };
+        let (was, is) = (scaled(512 * KIB), scaled(1024 * KIB));
+        let read = |tgz: &[u8], limits: ArchiveLimits| {
+            read_archive_from_reader(tgz, &limits.budget(tgz.len() as u64), false, true)
+        };
 
-        // 11 MiB of the tarball's own, so that it may unpack to the limit,
-        // and a header that declares one byte more than is left of it.
-        let mut over = raw_tar(&[
+        // 8 KiB of the tarball's own, so that it may unpack to a hundred
+        // times that, and 512 KiB of one byte.
+        let filler = crate::patch::archive_limits::noise(8 * KIB as usize);
+        let tgz = raw_tar_gz(&[
             ("package/noise.bin", FILE, &filler[..]),
-            ("package/more.bin", FILE, &filler[..5 * MIB]),
+            (
+                "package/big.bin",
+                FILE,
+                &vec![0x20u8; 512 * KIB as usize][..],
+            ),
         ]);
-        over.extend_from_slice(&ustar_block(b"package/big.bin", FILE, 1024 * MIB as u64));
-        let error = read_archive_bytes_to_map(&gzip(&over)).unwrap_err();
+        let files = vec!["package/big.bin".to_string()];
+        let budget = is.budget(tgz.len() as u64);
+        assert_eq!(shadowed_member_within(&tgz, &files, &budget).unwrap(), None);
+        assert_eq!(read(&tgz, is).unwrap()["big.bin"].len() as u64, 512 * KIB);
+        let refused = read(&tgz, was).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("over the limit of 512 KiB for one archive"),
+            "{refused}"
+        );
+
+        // 11 KiB of the tarball's own, so that it may unpack to the limit,
+        // and a header that declares as much as the limit after them.
+        let more = crate::patch::archive_limits::noise(11 * KIB as usize);
+        let mut over = raw_tar(&[("package/noise.bin", FILE, &more[..])]);
+        over.extend_from_slice(&ustar_block(b"package/big.bin", FILE, 1024 * KIB));
+        let error = read(&gzip(&over), is).unwrap_err();
         assert!(error.is_too_large(), "{error}");
         assert!(
             error
                 .to_string()
-                .contains("over the limit of 1024 MiB for one archive"),
+                .contains("over the limit of 1 MiB for one archive"),
             "{error}"
         );
     }

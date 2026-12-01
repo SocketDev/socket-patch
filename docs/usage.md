@@ -209,9 +209,10 @@ artifacts can be reused offline; new artifacts require the patch service. For
 changes to v4's local artifact building, see the [migration guide](migrating-to-v5.md#service-only-vendoring).
 
 Archives are read within fixed limits. An npm tarball, a Python wheel or source
-distribution, a `.nupkg` or a jar may hold 200,000 entries and unpack to 1 GiB, and to
-no more than 100 times its own size once past 64 MiB. What is unpacked is held in
-memory, beside the archive.
+distribution or a `.nupkg` may hold 200,000 entries and unpack to 1 GiB, and to
+no more than 100 times its own size once past 64 MiB; what is unpacked is held in
+memory, beside the archive. A jar has the same limits and is not held: its files
+are hashed one by one as they are unpacked.
 A package past a limit is not vendored, and a committed one fails `vendor --check`
 and is left out by `vex` (`vendor_artifact_too_large`). The message names the limit
 and what the archive unpacks to.

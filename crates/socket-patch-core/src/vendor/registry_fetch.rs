@@ -35,6 +35,39 @@ pub(crate) const MAX_TOTAL_DECOMPRESSED_BYTES: u64 =
 pub(crate) const MAX_ENTRY_BYTES: u64 = MAX_TOTAL_DECOMPRESSED_BYTES;
 pub(crate) const MAX_ENTRIES: usize = crate::patch::archive_limits::MAX_ENTRIES;
 
+/// The caps of the extractors here as one value, so that a test can run
+/// them against caps it can reach: at the real ones a fixture one byte past
+/// a cap is a gigabyte of content.
+#[derive(Clone, Copy)]
+struct ExtractCaps {
+    entries: usize,
+    entry_bytes: u64,
+    total_bytes: u64,
+}
+
+const EXTRACT_CAPS: ExtractCaps = ExtractCaps {
+    entries: MAX_ENTRIES,
+    entry_bytes: MAX_ENTRY_BYTES,
+    total_bytes: MAX_TOTAL_DECOMPRESSED_BYTES,
+};
+
+#[cfg(test)]
+thread_local! {
+    /// The caps a test set for its own thread, where it set any.
+    static TEST_EXTRACT_CAPS: std::cell::Cell<Option<ExtractCaps>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The caps an extraction is held to: [`EXTRACT_CAPS`], or under test the
+/// ones the test set for its thread.
+fn extract_caps() -> ExtractCaps {
+    #[cfg(test)]
+    if let Some(caps) = TEST_EXTRACT_CAPS.with(std::cell::Cell::get) {
+        return caps;
+    }
+    EXTRACT_CAPS
+}
+
 #[derive(Debug)]
 pub enum FetchError {
     /// The entry cannot be verified against the lockfile (no integrity
@@ -383,10 +416,15 @@ fn plan_zip(
     strip_first: bool,
     skip_file_name: Option<&str>,
 ) -> Result<ZipPlan, String> {
+    let ExtractCaps {
+        entries: max_entries,
+        entry_bytes: max_entry_bytes,
+        total_bytes: max_total_bytes,
+    } = extract_caps();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("unreadable zip: {e}"))?;
-    if archive.len() > MAX_ENTRIES {
-        return Err(format!("zip exceeds {MAX_ENTRIES} entries"));
+    if archive.len() > max_entries {
+        return Err(format!("zip exceeds {max_entries} entries"));
     }
     let mut plan = ZipPlan {
         entries: Vec::new(),
@@ -434,18 +472,18 @@ fn plan_zip(
             break;
         }
         let declared = file.size();
-        if declared > MAX_ENTRY_BYTES {
+        if declared > max_entry_bytes {
             plan.header_refusal = Some((
                 i,
-                format!("zip entry `{rel_str}` is {declared} bytes (cap {MAX_ENTRY_BYTES})"),
+                format!("zip entry `{rel_str}` is {declared} bytes (cap {max_entry_bytes})"),
             ));
             break;
         }
         total += declared;
-        if total > MAX_TOTAL_DECOMPRESSED_BYTES {
+        if total > max_total_bytes {
             plan.header_refusal = Some((
                 i,
-                format!("zip decompresses past the {MAX_TOTAL_DECOMPRESSED_BYTES}-byte cap"),
+                format!("zip decompresses past the {max_total_bytes}-byte cap"),
             ));
             break;
         }
@@ -779,11 +817,16 @@ fn go_glob_match(pattern: &[u8], name: &[u8]) -> bool {
 /// Runs in the ecosystem-agnostic service-download path whenever the
 /// service reports a `dirhashH1`.
 pub(crate) fn go_h1_of_zip(bytes: &[u8]) -> Result<String, String> {
+    let ExtractCaps {
+        entries: max_entries,
+        entry_bytes: max_entry_bytes,
+        total_bytes: max_total_bytes,
+    } = extract_caps();
     use std::io::Read as _;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("unreadable module zip: {e}"))?;
-    if archive.len() > MAX_ENTRIES {
-        return Err(format!("module zip exceeds {MAX_ENTRIES} entries"));
+    if archive.len() > max_entries {
+        return Err(format!("module zip exceeds {max_entries} entries"));
     }
     let mut files: Vec<(String, String)> = Vec::new();
     let mut total: u64 = 0;
@@ -799,9 +842,9 @@ pub(crate) fn go_h1_of_zip(bytes: &[u8]) -> Result<String, String> {
             return Err("module zip entry name contains a newline".to_string());
         }
         let declared = file.size();
-        if declared > MAX_ENTRY_BYTES {
+        if declared > max_entry_bytes {
             return Err(format!(
-                "module zip entry `{name}` is {declared} bytes (cap {MAX_ENTRY_BYTES})"
+                "module zip entry `{name}` is {declared} bytes (cap {max_entry_bytes})"
             ));
         }
         // The caps count ACTUAL decompressed bytes — the declared size is
@@ -819,17 +862,17 @@ pub(crate) fn go_h1_of_zip(bytes: &[u8]) -> Result<String, String> {
                 break;
             }
             entry_bytes += n as u64;
-            if entry_bytes > MAX_ENTRY_BYTES {
+            if entry_bytes > max_entry_bytes {
                 return Err(format!(
-                    "module zip entry `{name}` decompresses past the {MAX_ENTRY_BYTES}-byte cap"
+                    "module zip entry `{name}` decompresses past the {max_entry_bytes}-byte cap"
                 ));
             }
             hasher.update(&buf[..n]);
         }
         total += entry_bytes;
-        if total > MAX_TOTAL_DECOMPRESSED_BYTES {
+        if total > max_total_bytes {
             return Err(format!(
-                "module zip decompresses past the {MAX_TOTAL_DECOMPRESSED_BYTES}-byte cap"
+                "module zip decompresses past the {max_total_bytes}-byte cap"
             ));
         }
         files.push((name, hex::encode(hasher.finalize())));
@@ -884,11 +927,16 @@ pub(crate) fn extract_zip_with_prefix_skipping(
     prefix: &str,
     skip_file_name: Option<&str>,
 ) -> Result<(), String> {
+    let ExtractCaps {
+        entries: max_entries,
+        entry_bytes: max_entry_bytes,
+        total_bytes: max_total_bytes,
+    } = extract_caps();
     use std::io::Read as _;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("unreadable module zip: {e}"))?;
-    if archive.len() > MAX_ENTRIES {
-        return Err(format!("module zip exceeds {MAX_ENTRIES} entries"));
+    if archive.len() > max_entries {
+        return Err(format!("module zip exceeds {max_entries} entries"));
     }
     let mut out = EntrySink::new(dest).skipping(skip_file_name);
     let mut total: u64 = 0;
@@ -915,15 +963,15 @@ pub(crate) fn extract_zip_with_prefix_skipping(
         // path when the service reports no `dirhashH1`), so it must bound
         // itself.
         let declared = file.size();
-        if declared > MAX_ENTRY_BYTES {
+        if declared > max_entry_bytes {
             return Err(format!(
-                "module zip entry `{name}` is {declared} bytes (cap {MAX_ENTRY_BYTES})"
+                "module zip entry `{name}` is {declared} bytes (cap {max_entry_bytes})"
             ));
         }
         total += declared;
-        if total > MAX_TOTAL_DECOMPRESSED_BYTES {
+        if total > max_total_bytes {
             return Err(format!(
-                "module zip decompresses past the {MAX_TOTAL_DECOMPRESSED_BYTES}-byte cap"
+                "module zip decompresses past the {max_total_bytes}-byte cap"
             ));
         }
         let mut target = out.open(Path::new(rel))?;
@@ -1274,7 +1322,7 @@ fn walk_tar_gz(
     skip_file_name: Option<&str>,
     strict: bool,
 ) -> Result<(), String> {
-    let max_inflated = MAX_TOTAL_DECOMPRESSED_BYTES;
+    let max_inflated = extract_caps().total_bytes;
     walk_tar_gz_within(
         bytes,
         dest,
@@ -1318,6 +1366,11 @@ fn walk_tar(
     skip_file_name: Option<&str>,
     strict: bool,
 ) -> Result<(), String> {
+    let ExtractCaps {
+        entries: max_entries,
+        entry_bytes: max_entry_bytes,
+        ..
+    } = extract_caps();
     let mut archive = tar::Archive::new(inflated);
     let mut out = EntrySink::new(dest).skipping(skip_file_name);
     let mut count = 0usize;
@@ -1327,8 +1380,8 @@ fn walk_tar(
     {
         let mut entry = entry.map_err(|e| format!("unreadable tarball entry: {e}"))?;
         count += 1;
-        if count > MAX_ENTRIES {
-            return Err(format!("tarball exceeds {MAX_ENTRIES} entries"));
+        if count > max_entries {
+            return Err(format!("tarball exceeds {max_entries} entries"));
         }
         // Regular files only: symlinks/hardlinks/devices never extract
         // (a symlink could redirect later entries out of the stage).
@@ -1369,9 +1422,9 @@ fn walk_tar(
             ));
         }
         let size = entry.header().size().unwrap_or(u64::MAX);
-        if size > MAX_ENTRY_BYTES {
+        if size > max_entry_bytes {
             return Err(format!(
-                "tarball entry `{rel_str}` is {size} bytes (cap {MAX_ENTRY_BYTES})"
+                "tarball entry `{rel_str}` is {size} bytes (cap {max_entry_bytes})"
             ));
         }
         let mut target = out.open(&rel)?;
@@ -1768,24 +1821,55 @@ mod tests {
         assert!(err.contains("declares"), "{err}");
     }
 
-    /// A module zip of more entries than the 60,000 the cap was, one of
-    /// them larger than the 128 MiB one entry could be, is hashed: the caps
-    /// are the 200,000 entries and the 1 GiB one package may hold, and an
-    /// entry may be as large as the package. (`@mui/icons-material` holds
-    /// 31,858 entries and `@next/swc-linux-x64-gnu` one of 135.7 MiB.)
+    /// The extractors run `f` against `caps` on this thread.
+    fn with_caps<T>(caps: ExtractCaps, f: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_EXTRACT_CAPS.with(|caps| caps.set(None));
+            }
+        }
+        TEST_EXTRACT_CAPS.with(|set| set.set(Some(caps)));
+        let _reset = Reset;
+        f()
+    }
+
+    /// Caps a fixture can reach: 64 KiB an entry, 256 KiB in all, 40 entries.
+    const SMALL_CAPS: ExtractCaps = ExtractCaps {
+        entries: 40,
+        entry_bytes: 64 * 1024,
+        total_bytes: 256 * 1024,
+    };
+
+    /// The caps are the one set every path holds a package to, and there is
+    /// no limit on one entry below what the package may unpack to: it was
+    /// 128 MiB, which refused the 135.7 MiB file of `@next/swc-linux-x64-gnu`.
+    /// An entry as large as the whole is taken, shown against small caps.
     #[test]
-    fn a_module_zip_past_the_old_caps_is_hashed() {
+    fn an_entry_may_be_as_large_as_the_package() {
         assert_eq!(MAX_ENTRIES, 200_000);
         assert_eq!(MAX_ENTRY_BYTES, 1024 * 1024 * 1024);
         assert_eq!(MAX_TOTAL_DECOMPRESSED_BYTES, MAX_ENTRY_BYTES);
         assert_eq!(MAX_DOWNLOAD_BYTES, 256 * 1024 * 1024);
-        let big = vec![0u8; 129 * 1024 * 1024];
-        let names: Vec<String> = (0..60_001).map(|i| format!("f{i}")).collect();
-        let mut files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
-        files.push(("big.bin", &big));
-        let zip_bytes = make_module_zip("m@v1/", &files);
-        let h1 = go_h1_of_zip(&zip_bytes).unwrap();
+        assert_eq!(EXTRACT_CAPS.entry_bytes, EXTRACT_CAPS.total_bytes);
+
+        let caps = ExtractCaps {
+            entry_bytes: SMALL_CAPS.total_bytes,
+            ..SMALL_CAPS
+        };
+        let whole = vec![0u8; caps.total_bytes as usize];
+        let zip_bytes = make_module_zip("m@v1/", &[("big.bin", &whole)]);
+        let h1 = with_caps(caps, || go_h1_of_zip(&zip_bytes)).unwrap();
         assert!(h1.starts_with("h1:"), "{h1}");
+        let tmp = tempfile::tempdir().unwrap();
+        with_caps(caps, || {
+            extract_zip_with_prefix(&zip_bytes, tmp.path(), "m@v1/")
+        })
+        .unwrap();
+        // Against the caps as they were in proportion, an entry of a
+        // quarter of the whole at most, the same zip is refused.
+        let err = with_caps(SMALL_CAPS, || go_h1_of_zip(&zip_bytes)).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
     }
 
     #[test]
@@ -1793,13 +1877,18 @@ mod tests {
         // A module zip whose entry DECLARES a tiny size while its deflate
         // stream inflates past the per-entry cap must refuse instead of
         // hashing unbounded decompressed bytes (a capped download can still
-        // inflate ~1000×; the declared-size checks alone are bypassable).
-        let big = vec![0u8; (MAX_ENTRY_BYTES + 64 * 1024) as usize];
+        // inflate ~1000x; the declared-size checks alone are bypassable).
+        // Run against a small cap: at the real one this was a gigabyte of
+        // zeros, allocated, deflated and inflated.
+        let big = vec![0u8; (SMALL_CAPS.entry_bytes + 4096) as usize];
         let mut zip_bytes = make_module_zip("m@v1/", &[("big.bin", &big)]);
-        drop(big);
         patch_declared_uncompressed_size(&mut zip_bytes, 4096);
-        let err = go_h1_of_zip(&zip_bytes).unwrap_err();
+        let err = with_caps(SMALL_CAPS, || go_h1_of_zip(&zip_bytes)).unwrap_err();
         assert!(err.contains("cap"), "{err}");
+        // An entry of exactly the cap is hashed.
+        let at_the_cap = vec![0u8; SMALL_CAPS.entry_bytes as usize];
+        let zip_bytes = make_module_zip("m@v1/", &[("big.bin", &at_the_cap)]);
+        with_caps(SMALL_CAPS, || go_h1_of_zip(&zip_bytes)).unwrap();
     }
 
     #[test]
@@ -2035,11 +2124,13 @@ mod tests {
 
     #[test]
     fn entry_count_caps_fail_closed() {
-        // 60,001 empty entries: the zip caps refuse up front (archive.len()
+        // One entry more than the cap, run against a cap of 40 (at the real
+        // one this built two archives of 200,001 entries): the zip caps
+        // refuse up front (archive.len()
         // is header data), the tar cap refuses during iteration. Entries are
         // empty/dir-typed so the fixtures stay small and nothing extracts.
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        for i in 0..=MAX_ENTRIES {
+        for i in 0..=SMALL_CAPS.entries {
             writer
                 .start_file(
                     format!("m@v1/f{i}"),
@@ -2050,13 +2141,16 @@ mod tests {
         }
         let zip_bytes = writer.finish().unwrap().into_inner();
         let tmp = tempfile::tempdir().unwrap();
-        let err = extract_zip(&zip_bytes, tmp.path(), false).unwrap_err();
+        let err = with_caps(SMALL_CAPS, || extract_zip(&zip_bytes, tmp.path(), false)).unwrap_err();
         assert!(err.contains("entries"), "{err}");
         assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
-        let err = go_h1_of_zip(&zip_bytes).unwrap_err();
+        let err = with_caps(SMALL_CAPS, || go_h1_of_zip(&zip_bytes)).unwrap_err();
         assert!(err.contains("entries"), "{err}");
         let tmp = tempfile::tempdir().unwrap();
-        let err = extract_zip_with_prefix(&zip_bytes, tmp.path(), "m@v1/").unwrap_err();
+        let err = with_caps(SMALL_CAPS, || {
+            extract_zip_with_prefix(&zip_bytes, tmp.path(), "m@v1/")
+        })
+        .unwrap_err();
         assert!(err.contains("entries"), "{err}");
 
         // Tar twin: dir-typed entries count toward the cap without any
@@ -2065,7 +2159,7 @@ mod tests {
             Vec::new(),
             flate2::Compression::fast(),
         ));
-        for i in 0..=MAX_ENTRIES {
+        for i in 0..=SMALL_CAPS.entries {
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Directory);
             header.set_size(0);
@@ -2077,8 +2171,15 @@ mod tests {
         }
         let tgz = builder.into_inner().unwrap().finish().unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let err = extract_tgz(&tgz, tmp.path()).unwrap_err();
+        let err = with_caps(SMALL_CAPS, || extract_tgz(&tgz, tmp.path())).unwrap_err();
         assert!(err.contains("entries"), "{err}");
+
+        // At the cap, not past it.
+        let names: Vec<String> = (0..SMALL_CAPS.entries).map(|i| format!("f{i}")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        let at_the_cap = make_module_zip("m@v1/", &files);
+        with_caps(SMALL_CAPS, || go_h1_of_zip(&at_the_cap)).unwrap();
+        assert_eq!(EXTRACT_CAPS.entries, 200_000);
     }
 
     #[test]
@@ -3063,47 +3164,57 @@ mod tests {
     #[test]
     fn total_decompressed_cap_fails_closed_across_zip_extractors() {
         // The per-entry actual-bytes guards mean only HONEST content reaches
-        // the total cap: four entries of exactly MAX_ENTRY_BYTES land the
-        // running total exactly ON the 512 MB cap, and a fifth 1-byte entry
-        // pushes past it — the cheapest honest fixture that trips the check.
-        // (The suite's most expensive test: ~512 MB of zeros deflate once,
-        // and each extractor inflates them back before refusing entry 5.)
+        // the total cap: four entries of exactly the entry cap land the
+        // running total exactly ON the total cap, which every extractor
+        // takes, and a fifth 1-byte entry pushes past it. Run against small
+        // caps (64 KiB an entry, 256 KiB in all): at the real ones, where
+        // an entry may be as large as the whole, this was a gigabyte of
+        // zeros deflated once and inflated by each extractor.
         use std::io::Write as _;
-        let zeros = vec![0u8; MAX_ENTRY_BYTES as usize];
-        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        for i in 0..4 {
-            writer
-                .start_file(
-                    format!("m@v1/z{i}.bin"),
-                    zip::write::SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated),
-                )
-                .unwrap();
-            writer.write_all(&zeros).unwrap();
-        }
-        drop(zeros);
-        writer
-            .start_file(
-                "m@v1/tip.bin",
-                zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated),
-            )
-            .unwrap();
-        writer.write_all(b"x").unwrap();
-        let bytes = writer.finish().unwrap().into_inner();
+        let zip_of = |tip: bool| {
+            let zeros = vec![0u8; SMALL_CAPS.entry_bytes as usize];
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let mut names: Vec<String> = (0..4).map(|i| format!("m@v1/z{i}.bin")).collect();
+            if tip {
+                names.push("m@v1/tip.bin".to_string());
+            }
+            for name in names {
+                let content = if name.ends_with("tip.bin") {
+                    &b"x"[..]
+                } else {
+                    &zeros[..]
+                };
+                writer
+                    .start_file(
+                        name,
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated),
+                    )
+                    .unwrap();
+                writer.write_all(content).unwrap();
+            }
+            writer.finish().unwrap().into_inner()
+        };
+        with_caps(SMALL_CAPS, || {
+            // Exactly at the cap: every extractor takes it.
+            let at_the_cap = zip_of(false);
+            let tmp = tempfile::tempdir().unwrap();
+            extract_zip(&at_the_cap, tmp.path(), /*strip_first=*/ false).unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            extract_zip_with_prefix(&at_the_cap, tmp.path(), "m@v1/").unwrap();
+            go_h1_of_zip(&at_the_cap).unwrap();
 
-        {
+            // One byte past it.
+            let bytes = zip_of(true);
             let tmp = tempfile::tempdir().unwrap();
             let err = extract_zip(&bytes, tmp.path(), /*strip_first=*/ false).unwrap_err();
             assert!(err.contains("decompresses past"), "{err}");
-        }
-        {
             let tmp = tempfile::tempdir().unwrap();
             let err = extract_zip_with_prefix(&bytes, tmp.path(), "m@v1/").unwrap_err();
             assert!(err.contains("decompresses past"), "{err}");
-        }
-        // The dirhash pre-pass counts ACTUAL decompressed bytes, in memory.
-        let err = go_h1_of_zip(&bytes).unwrap_err();
-        assert!(err.contains("decompresses past"), "{err}");
+            // The dirhash pre-pass counts ACTUAL decompressed bytes, in memory.
+            let err = go_h1_of_zip(&bytes).unwrap_err();
+            assert!(err.contains("decompresses past"), "{err}");
+        });
     }
 }
