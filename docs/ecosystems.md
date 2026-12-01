@@ -1677,12 +1677,12 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   bin/Release/net8.0/Newtonsoft.Json.dll, bin/Release/net8.0/publish/Newtonsoft.Json.dll. …
   ```
 
-  `dotnet build` and `dotnet publish` copy the patched file again on their own (the
-  patched file is newer than the output's copy), but only into the output they write: a
-  `dotnet build` of the Debug configuration leaves a Release build and a publish
-  directory as they were. Rebuild or republish each output the warning lists, or delete
-  it. The warning repeats on later runs until none is left, and it never changes the
-  exit code.
+  `dotnet build` and `dotnet publish` copy the patched file again on their own (they
+  copy a referenced file whose size or timestamp differs from the output's copy, and a
+  patched file is written new), but only into the output they write: a `dotnet build` of
+  the Debug configuration leaves a Release build and a publish directory as they were.
+  Rebuild or republish each output the warning lists, or delete it. The warning repeats
+  on later runs until none is left, and it never changes the exit code.
 
   The search covers directories named `bin` or `publish` under the project (`--cwd`),
   the SDK's `artifacts/` layout included. It does not evaluate project files, so output
