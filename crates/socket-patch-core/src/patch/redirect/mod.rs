@@ -13953,6 +13953,125 @@ mod tests {
         untouched(&r, "redirect_maven_selection_undetermined", "undetermined");
     }
 
+    /// A dep the reactor planner plans, in a reactor root or in a single
+    /// pom whose declaration reads a `${property}`, is settled in one place
+    /// ([`settle_maven_plan`]). The checksum lines that a grant with a
+    /// malformed hash must not leave behind go with the pin there as they
+    /// do for a literal version: they are dropped where the plan wires the
+    /// dep, this run or an earlier one, and left where it wires nothing.
+    /// A plan that wires nothing touches no `.mvn` file at all: it writes
+    /// no filter line and no filter file either.
+    #[test]
+    fn maven_planned_dep_drops_stale_checksums_only_where_it_is_wired() {
+        let mut dep = granted_maven_override();
+        dep.integrity.sha256 = Some("sha256-q83vEjRWeJA=".into());
+        let stale = format!(
+            "{}  org/slf4j/slf4j-api/{MAVEN_SUFFIXED}/slf4j-api-{MAVEN_SUFFIXED}.jar\n",
+            "c".repeat(64)
+        );
+        let with_stale = |mut files: BTreeMap<String, String>| {
+            files.insert(MVN_CHECKSUMS.to_string(), stale.clone());
+            files
+        };
+        let run = |files: &BTreeMap<String, String>, picks: &[(&str, Result<&str, &str>)]| {
+            let modules: Vec<&str> = files
+                .keys()
+                .map(String::as_str)
+                .filter(|rel| rel.ends_with("pom.xml"))
+                .collect();
+            let picks: Vec<_> = picks
+                .iter()
+                .map(|(pom, pick)| (*pom, "org.slf4j", "slf4j-api", *pick))
+                .collect();
+            let selection = MavenSelection::answering(&modules, &picks);
+            rewrite_registry_redirect_with_host(
+                files,
+                std::slice::from_ref(&dep),
+                &BTreeMap::new(),
+                None,
+                false,
+                &std::collections::BTreeSet::new(),
+                &yarnrc::OuterYarnMirror::default(),
+                &CratesIoSource::Registry,
+                Some(&selection),
+            )
+        };
+        let reactor = with_stale(poms(&[
+            ("pom.xml", REACTOR_ROOT),
+            ("a/pom.xml", &reactor_module("a", "")),
+            ("b/pom.xml", &reactor_module("b", "")),
+        ]));
+        let property = with_stale(poms(&[(
+            "pom.xml",
+            &property_pom("<slf4j.version>1.7.36</slf4j.version>", ""),
+        )]));
+
+        // Wired this run: the stale line goes, and the filter comes with
+        // the pin. Wired by that run and scanned again: a stale line that
+        // is back goes again, and nothing else is written.
+        for (what, files, picks, pinned) in [
+            (
+                "reactor",
+                &reactor,
+                &[("a/pom.xml", Ok("1.7.36")), ("b/pom.xml", Ok("2.0.9"))][..],
+                "a/pom.xml",
+            ),
+            (
+                "property",
+                &property,
+                &[("pom.xml", Ok("1.7.36"))][..],
+                "pom.xml",
+            ),
+        ] {
+            let landed = run(files, picks);
+            assert!(landed.files[pinned].contains(MAVEN_SUFFIXED), "{what}");
+            assert!(
+                !landed.files[MVN_CHECKSUMS].contains(MAVEN_SUFFIXED),
+                "{what}: {}",
+                landed.files[MVN_CHECKSUMS]
+            );
+            assert!(landed.files.contains_key(MAVEN_FILTER), "{what}");
+
+            let mut wired = files.clone();
+            wired.extend(landed.files.clone());
+            let again = run(&with_stale(wired), picks);
+            assert_eq!(
+                again.files.keys().collect::<Vec<_>>(),
+                [MVN_CHECKSUMS],
+                "{what}"
+            );
+            assert!(
+                !again.files[MVN_CHECKSUMS].contains(MAVEN_SUFFIXED),
+                "{what}: {}",
+                again.files[MVN_CHECKSUMS]
+            );
+        }
+
+        // Planned, and not wired: no module's selection can be read and no
+        // pom names the version, so the plan is a note and nothing else.
+        let unread = "the pom of ch.qos.logback:logback-classic:1.4.14 is not in the local \
+                      Maven repository";
+        let r = run(
+            &reactor,
+            &[("a/pom.xml", Err(unread)), ("b/pom.xml", Err(unread))],
+        );
+        assert!(r.files.is_empty(), "reactor: {:?}", r.files.keys());
+        assert!(r.edits.is_empty(), "reactor: {:?}", r.edits);
+        assert_eq!(warning_codes(&r), ["redirect_maven_selection_undetermined"]);
+
+        // The same for a single pom: a property no pom of the checkout
+        // defines, in a build whose selection cannot be read.
+        let undefined = with_stale(poms(&[("pom.xml", &property_pom("<other>1</other>", ""))]));
+        let r = run(&undefined, &[("pom.xml", Err(unread))]);
+        assert!(r.files.is_empty(), "property: {:?}", r.files.keys());
+        assert!(r.edits.is_empty(), "property: {:?}", r.edits);
+        assert!(
+            warning_codes(&r).contains(&"redirect_maven_dep_unpinned"),
+            "{:?}",
+            r.warnings
+        );
+    }
+
     /// `plain` as a hosted scan of an earlier release left it, and what
     /// that scan writes today: the project wired for `dep`, with the
     /// Trusted Checksums directory named through `${session.rootDirectory}`
