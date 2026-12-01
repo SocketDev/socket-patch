@@ -1284,13 +1284,19 @@ six.py,sha256=TOOfQi7n…BBrM,34549                   six.py,sha256=njH3cchi…b
   CRLF, uv LF).
 - A file the patch adds gets a row at the end. Without one, uninstalling or
   upgrading the package would leave that file behind in site-packages, where it
-  could be imported next to a version it was not written for.
+  could be imported next to a version it was not written for. A file the patch
+  adds that is already there with the patch's content is taken for the patch's
+  own: it gets its row, and `rollback` deletes it. If another package also
+  installs that very file with the same content, both `RECORD`s list it
+  afterwards, and uninstalling or upgrading the patched package (or rolling the
+  patch back) removes it for the other package too. Reinstall that package to
+  get the file back.
 - `rollback` (and `remove`) restores the rows with the files, and takes the added
   row out again. After apply then rollback the `RECORD` is byte for byte what the
   installer wrote.
 - A row is only rewritten when it describes the file as it was just before the
   patch. A row somebody else changed, a row with no hash or with another hash
-  algorithm, and a file that has no row are left as they are, and `apply` warns
+  algorithm, and a replaced file that has no row are left as they are, and `apply` warns
   (`pypi_record_stale` in `--json`) that the `RECORD` does not describe the patched
   files. The same warning covers an install with no `RECORD` to rewrite
   (`.egg-info`, distro packages), a `RECORD` that is a symbolic link, and one that

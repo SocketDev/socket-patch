@@ -1004,7 +1004,13 @@ keeps it in line with the files it patches, and `rollback` / `remove` put it bac
   LF) and its place in the file are kept, and no other row is read or re-hashed.
 - **A file the patch adds**: a row is appended after the installer's rows, so an uninstall or an
   upgrade of the distribution removes the file with the rest. Whether the file ends with a line
-  terminator is kept.
+  terminator is kept. A file the patch adds that is already there with the patched bytes and has
+  no row gets its row too, whoever put it there (an interrupted run, or anything else): the CLI
+  takes a patch-added file at its patched content for the patch's own, as `rollback` does when
+  it deletes such a file. When another distribution also ships that file with the same bytes,
+  both `RECORD`s then list it, and uninstalling or upgrading the patched distribution, like
+  rolling the patch back, removes it from under the other one; reinstalling that distribution
+  puts it back.
 - **Rollback** writes the restored file's hash and size back into the row and removes the row of a
   file it deletes. An apply followed by a rollback leaves `RECORD` byte for byte what it was.
 - **Only rows that describe the bytes the patch replaced are touched.** A row is rewritten only
@@ -1015,7 +1021,8 @@ keeps it in line with the files it patches, and `rollback` / `remove` put it bac
   a file the patch adds) and by `afterHash` on rollback. A row that already describes the file is
   left alone (nothing is written and nothing reported when every row does). A row with another
   hash or size, another algorithm (`sha384=`, `md5=`), no hash, a second row for the same path,
-  and a file that was there with no row are somebody else's state and stay as they are. So a newer
+  and a file the patch replaces that has no row (or one the patch adds over a file that held
+  other bytes) are somebody else's state and stay as they are. So a newer
   patch applied over an older one rewrites the row the older apply wrote, and its rollback returns
   the installer's row.
 - **One write with the files.** The new `RECORD` is staged with the patched files and renamed

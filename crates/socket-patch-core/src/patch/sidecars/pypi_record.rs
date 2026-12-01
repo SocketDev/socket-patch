@@ -21,14 +21,18 @@
 //!   describes the other side gets the new hash and size written into
 //!   those two fields, in place: the path as written, the quoting, `=`
 //!   padding, an empty size, the line terminator and the row's position
-//!   are all kept. A file the patch created gets a row appended; a row
-//!   that describes a file the restore deleted is removed. Append and
-//!   remove are inverses, so an apply followed by a rollback leaves
-//!   `RECORD` byte for byte what it was.
+//!   are all kept. A file the patch adds gets a row appended: one this
+//!   run created, and one found there already with the patched bytes and
+//!   no row (an interrupted run wrote it, or anything else did: a
+//!   patch-added file at its patched content is the patch's, as it is to
+//!   the rollback, which deletes it). A row that describes a file the
+//!   restore deleted is removed. Append and remove are inverses, so an
+//!   apply followed by a rollback leaves `RECORD` byte for byte what it
+//!   was.
 //! - Every other row is somebody else's state and stays as it is: a hash
 //!   that matches neither side, another algorithm, no hash, a size that
-//!   disagrees, two rows for one path, no row for a file that was already
-//!   there.
+//!   disagrees, two rows for one path, no row for a file the patch
+//!   replaces (or adds over a file that held other bytes).
 //!
 //! The new `RECORD` is planned before the package's write is committed
 //! ([`plan`]) and staged in that same write, as a change the package is
@@ -651,8 +655,11 @@ pub(crate) async fn plan(
         match (found, &now) {
             // Nothing lists a file that is not there.
             ([], State::Absent) => {}
-            // A file the patch created: listed, so an uninstall takes it
-            // along. A file that was there unlisted stays unlisted.
+            // A file the patch adds: listed, so an uninstall takes it
+            // along. That is one this run creates (the disk held none), and
+            // one already at its target that the record says the patch
+            // adds, whoever wrote it. A file that held other bytes, or that
+            // the patch replaces, stays unlisted.
             ([], State::File(content)) => {
                 if matches!(was(path).await, Was::Known(State::Absent))
                     && !path.contains(['\r', '\n'])
@@ -2507,6 +2514,28 @@ mod tests {
         let result = patch.apply(&site).await;
         assert!(result.sidecar.unwrap().advisory.is_none());
         assert_eq!(site.record(), patched_record());
+    }
+
+    /// A file the patch adds that is already there with the patched bytes
+    /// and no row, before any run of the patch (another distribution ships
+    /// it too, say), is taken for the patch's own: the apply lists it like
+    /// a file it created, and the rollback deletes it and takes its row
+    /// out, as it deletes every patch-added file that holds the patched
+    /// bytes.
+    #[tokio::test]
+    async fn an_added_file_already_there_with_the_patched_bytes_is_the_patchs() {
+        let (site, patch, original) = two_file_install();
+        site.put("demo/_added.py", ADDED);
+
+        let result = patch.apply(&site).await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(site.record(), patched_record());
+        assert!(result.sidecar.unwrap().advisory.is_none());
+
+        let result = patch.roll_back(&site).await;
+        assert!(result.success, "{:?}", result.error);
+        assert!(!site.path("demo/_added.py").exists());
+        assert_eq!(site.record(), original);
     }
 
     /// A distribution with both a `.dist-info` and a leftover `.egg-info`
