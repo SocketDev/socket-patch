@@ -26,7 +26,7 @@ below is about what a package manager installs and builds.
 | Go (`golang`) | ✅ `go.mod` `replace` → `.socket/go-patches/` — see [Go: directory replaces and go.sum](#go-directory-replaces-and-gosum) | ✅ `replace` → the committed vendor tree | ✅ (free tier) fork-style `replace` → `patch.socket.dev/gopatch/<uuid>` + committed `go.sum` pin; see [Go notes](#go-directory-replaces-and-gosum). Paid hosted patches are unsupported; `redirect_golang_unsupported` names the vendored remedy |
 | Maven (`maven`) — Maven and Gradle | ✅ in place in every copy the build consumes: each `~/.m2` copy it reads and each Gradle `files-2.1` copy; `~/.m2` `.sha1`/`.md5` sidecars are rewritten, Gradle copies get advisories; jar-member records swap in the patch service's whole jar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) | ✅ suffixed Maven repository (`<version>-socket.<hex8>` pin + `.mvn/maven.config` + fallback file repository) for every pom root, single-module or reactor, or Gradle 6.8+ same-GAV repository with settings wiring and SHA-256 checks (a root with both `pom.xml` and a Gradle build wires both); see [JVM vendoring](design/maven-vendoring.md) and [Gradle](#gradle) | ✅ fail-closed by a Socket-only `<version>-socket.<hex8>` suffix: pom projects get a pinned `<version>` (`${property}` versions are refused); Gradle 6.8+ builds get an owned settings script, lock-entry rewrites and a resolution tripwire — see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) |
 | sbt / Mill / scala-cli (`maven`) | ✅ Coursier caches (sbt 1.3+, sbt 2, Mill, scala-cli) and Ivy caches (sbt 0.13–1.2, `useCoursier := false`) patched in place, Coursier checksum sidecars resynced — see [Scala build tools](#scala-build-tools-sbt-mill-scala-cli) | ✅ sbt 0.13.18+: generated `socket-patch-vendor.sbt` over the committed suffixed `.socket/vendor/maven2` tree; scala-cli directory builds: owned `socket-patch.scala` + same-GAV `.socket/vendor/coursier` tree (Linux / macOS); Mill: not wired (agent or hosted guidance) | ✅ sbt 0.13.18+: one generated `socket-patch.sbt`, gated on sbt's own `sbt update` records; Mill / scala-cli: paste-able snippets only (`redirect_mill_manual_snippet`, `redirect_scala_cli_manual_snippet`) |
-| NuGet (`nuget`) | ✅ in-place patching deletes `.nupkg.metadata` and advises on the `.nupkg.sha512` tamper-evidence sidecar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) | ✅ committed folder feed (its `.gitignore` re-includes the nupkg against `*.nupkg` rules) + `packageSourceMapping` + `packages.lock.json` contentHash pin. In a Bazel workspace whose rules_csharp `nuget.from_lock` reads the project's lock, also a block in the root `MODULE.bazel`, or the package is declined (`vendor_nuget_bazel_workspace`); see [Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub) | ✅ `nuget.config` source + source-mapping, `packages.lock.json` contentHash rewrite. See the locked-mode note in [Maven & NuGet caveats](#maven--nuget-caveats). In a Bazel workspace whose rules_csharp `nuget.from_lock` hub would not take the pin (it reads the lock and not that `nuget.config`, or has the package from a lock the run does not re-pin), nothing is written (`redirect_bazel_nuget_config_undeclared`, `redirect_bazel_nuget_lock_not_repinned`); see [Bazel workspaces: NuGet](#bazel-workspaces-nuget) |
+| NuGet (`nuget`) | ✅ in-place patching deletes `.nupkg.metadata` and advises on the `.nupkg.sha512` tamper-evidence sidecar; it warns about build output that still holds the previous file and notes assembly signatures the patch invalidated — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) | ✅ committed folder feed (its `.gitignore` re-includes the nupkg against `*.nupkg` rules) + `packageSourceMapping` + `packages.lock.json` contentHash pin. In a Bazel workspace whose rules_csharp `nuget.from_lock` reads the project's lock, also a block in the root `MODULE.bazel`, or the package is declined (`vendor_nuget_bazel_workspace`); see [Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub) | ✅ `nuget.config` source + source-mapping, `packages.lock.json` contentHash rewrite. See the locked-mode note in [Maven & NuGet caveats](#maven--nuget-caveats). In a Bazel workspace whose rules_csharp `nuget.from_lock` hub would not take the pin (it reads the lock and not that `nuget.config`, or has the package from a lock the run does not re-pin), nothing is written (`redirect_bazel_nuget_config_undeclared`, `redirect_bazel_nuget_lock_not_repinned`); see [Bazel workspaces: NuGet](#bazel-workspaces-nuget) |
 | Composer (`composer`) | ✅ in place (`vendor/`) | ✅ `composer.lock` `dist: path` rewrite; declined in a Bazel workspace, see [Bazel workspaces: Composer](#bazel-workspaces-composer) | ✅ `composer.lock` dist url + shasum rewrite; the entry's `source` and `dist.mirrors` are removed. See [composer-compatibility.md](testing/composer-compatibility.md) |
 | Deno (`deno`) | ✅ in place (the only mode for Deno) | ❌ refused (`vendor_unsupported_ecosystem`) | ❌ not supported |
 
@@ -238,6 +238,32 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   which pnpm applies through `overrides` without a lock; `vex` attests such a
   vendored pin only while the override map that pnpm reads still routes the
   package to its artifact, and omits it otherwise (`vex_lock_not_read`).
+  **A vendored override has to stay declared.** pnpm installs a lock only
+  when the lock's `overrides:` equal the ones its settings declare: with a
+  vendored override missing from the place pnpm reads, a frozen install
+  fails (`ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`) and a plain `pnpm install`
+  takes the package from the registry again. pnpm older than 10.5.1 reads
+  `package.json` alone (`pnpm.overrides`, over the top-level
+  `resolutions`); pnpm 10.5.1 through 10.x reads `package.json` when it
+  declares any override, and `overrides:` in `pnpm-workspace.yaml` when it
+  declares none; pnpm 11 and newer read the workspace file alone. Which
+  pnpm that is comes from the pins `package.json` commits
+  (`packageManager`, `devEngines`, `engines.pnpm`), each counted when
+  every release it admits reads the same place, and else from the lock (a
+  pnpm 7 or 8 lock, or pnpm 11's env document). The install record in
+  `node_modules` is not read, so a commit reads the same on every machine.
+  With no pin either file counts, and with pins that name different
+  releases the override counts when one of them reads it.
+  So a `pnpm-workspace.yaml` left out of the commit, a `package.json` put
+  back by a merge, or a move from pnpm 9 to 11 leaves the lock wired and
+  the patch uninstallable. `vendor --check` then fails the package (`wiring
+  incomplete`, naming the file) and `vex` omits it (`patched_ref_invalid`,
+  `vendor_unwired`). Re-running `socket-patch vendor` declares the override
+  again; before pnpm 10.5.1 it writes no `pnpm.overrides` table while
+  `pnpm-workspace.yaml` carries overrides the lock records, and the message
+  then gives the entry to add. Not checked this way: a Rush lock, a lock
+  entry that records no override, and a declaration `socket-patch` cannot
+  read (an inline `overrides:` mapping, a `package.json` that is not JSON).
   **One mode for a package and its dependency.** pnpm 12.23 and newer refuse
   a lock in which a package fetched from a hosted patch depends on a local
   file (`ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`), on every install, frozen or
@@ -289,6 +315,37 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   eight digits, or the project already has a registry of its own under that
   name, the name takes four more digits at a time until it is free.
 
+  **Install scripts you approved.** pnpm 12 matches an `allowBuilds`
+  approval against the id it installs a package as, and installs a routed
+  release as `picomatch@socket-58f14d5a:2.3.1`. An approval under the name
+  (`picomatch: true`, `'picomatch@2.3.1': true`) would stop applying, and
+  every install would fail with `ERR_PNPM_IGNORED_BUILDS`. pnpm 11 matches
+  the name and refuses a file that holds the id's key, so no set of entries
+  installs on both. The CLI therefore goes by the pnpm your package.json pins
+  (`packageManager`, `devEngines.packageManager` or `engines.pnpm`):
+
+  - pinned to pnpm 12 or later: your approval is repeated under the id, in
+    the same map; your own entry is left as it is. Commit the line with the
+    rest:
+
+    ```yaml
+    allowBuilds:
+      picomatch: true
+      'picomatch@socket-58f14d5a:2.3.1': true # socket-patch: the approval of picomatch, as pnpm 12 reads it
+    ```
+
+  - pinned to pnpm 11: nothing is added, the name still matches.
+  - not pinned, or pinned to a range that admits both (`>=11.20`): the project
+    stays on `trustLockfile`, where the approval keeps applying, and the
+    warning says so. Pin pnpm and re-run the scan to switch over.
+
+  The added line follows your decision (it goes when you remove the approval
+  or turn it into `false`) and leaves with the route. Its comment is what
+  marks it as the CLI's: an entry under the same key without it, such as the
+  one `pnpm approve-builds` writes, is yours and is never changed or
+  removed. A denial (`false`) applies by name on every pnpm and needs
+  nothing.
+
   When a patch is replaced by a newer one for the same release, the new patch
   has a new UUID, so its registry has a new name and a new address. The next
   scan then changes the `namedRegistries` line, the override's value and, in
@@ -310,7 +367,8 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
 
   The route is cleaned up automatically when a patch is no longer needed, so
   nothing of it is left for you to delete. Cleanup is per patch: a patch's
-  registry, its override and the lock's record of that override go together.
+  registry, its override, the approval repeated for it and the lock's record
+  of that override go together.
   They are unused once no lockfile resolves that release through the
   registry: you removed the dependency, upgraded it past the patched release,
   the patch was withdrawn or replaced, you ran `remove`, or the project left
@@ -1752,6 +1810,67 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   and a tripwire fails the build if the base version still resolves. See
   [Gradle](#gradle) for the rules and refusals; `redirect_gradle_manual_snippet` now
   appears only beside a refusal.
+* **Other copies of a patched class (Maven).** A patch replaces a class in one jar. The
+  JVM can load the same class from other places, and only one of them is checked:
+  * **Multi-release jars: checked.** A jar whose manifest says `Multi-Release: true`
+    may hold a class once more per Java release, under `META-INF/versions/<n>/`, and a
+    Java runtime of release `<n>` or later loads that copy instead of the base one
+    (`log4j-api` and `h2` ship such jars). When a patch changes `a/B.class` and the jar
+    also holds `META-INF/versions/9/a/B.class`, that copy must be one the patch lists,
+    or hold the patched bytes. Otherwise the patched class is in the jar while Java 9
+    and later still run the old code, and socket-patch says so wherever a command
+    reads the jar, under one code, `multi_release_unpatched_copy`, naming the jar, the
+    class and the copy:
+    * agent mode: the jar is patched and stays patched, and `apply` reports the patch
+      as incomplete and exits 1 (`apply --check` reports the same as drift);
+    * vendored mode: the jar is vendored, with a `vendor_jvm_degraded` warning
+      (`reason: multi_release_unpatched_copy`), exit 0;
+    * hosted mode: nothing is said when the pin is written, because hosted mode
+      never downloads or reads the jar;
+    * `vex` writes no statement for the package wherever it reads such a jar, since
+      a statement would say the vulnerable code cannot run. It reads the installed
+      jar of an agent-mode patch and the committed jar of a vendored one (that one
+      under `--no-verify` too). For a hosted pin it reads the jar only where a build
+      has left it: the suffixed version in the Maven local repository, in a Gradle
+      cache or in a hosted sbt build's download directory.
+
+    That leaves hosted mode with a gap, and it is the one hosted mode already has
+    for every other kind of evidence: a hosted pin whose jar no local cache holds
+    is attested from the pin alone. So `vex` on a checkout that has not built yet
+    writes `not_affected` for a patch whose jar has such a copy, and so does the
+    `--vex` of the `scan --mode hosted` run that writes or confirms the pin, even
+    when a cache holds the jar: that run attests what it just pinned without
+    reading anything. Run `vex` on a machine that has built the project to have
+    the jar judged. `--no-verify` reads no installed or downloaded jar in any
+    mode.
+
+    Nothing is undone or refused: the base class is patched, which is what a Java 8
+    runtime loads. Running the command again does not clear it. It takes a patch that
+    lists the versioned copy, and the patch service is expected to publish patches
+    that do; this check is how the CLI notices one that does not. The rules are the
+    JDK's: the copies count only with `Multi-Release: true` in the main section of
+    the manifest (any letter case; any other value, or no such attribute, and the
+    entries under `META-INF/versions/` are never read), only under exactly
+    `META-INF/versions/<n>/` with a plain decimal `<n>`, and never for a name under
+    `META-INF/`. `<n>` counts from 8: the specification starts at 9, but JDK 17 and
+    later also load a copy under `META-INF/versions/8/`. A manifest that cannot be
+    read, in a jar that holds such a copy, is reported the same way (the copy may be
+    live). A record that replaces the jar file whole lists no classes, so nothing is
+    looked for in its jar.
+  * **Jars nested in an application archive: not detected.** A Spring Boot executable
+    jar keeps its dependencies under `BOOT-INF/lib/`, and a war under `WEB-INF/lib/`.
+    socket-patch patches the dependency your build resolves (in the local repository,
+    the Gradle cache or the vendored tree), so an archive built after the patch
+    holds the patched jar. An archive built before it, or one you only download,
+    still holds the old jar, and nothing here reads inside such archives or reports
+    them. Rebuild the application after patching.
+  * **Shaded, relocated or repackaged copies: not detected.** An uber jar or a
+    library that shades another one holds a copy of its classes, often under a
+    renamed package (`com.example.shaded.org.apache…`). That copy belongs to another
+    artifact with other coordinates, and a patch for the original does not reach it,
+    nor is it reported. When the shading happens in your own build (the Maven Shade
+    or Gradle Shadow plugin), the plugin takes the jar the build resolves, so a build
+    that runs after the patch shades the patched jar.
 * **NuGet locked mode (hosted + vendored).** With a `packages.lock.json` and
   `dotnet restore --locked-mode`, the rewritten `contentHash` pins the patched `.nupkg` —
   a tampered or wrong package fails restore with `NU1403`. Without a lockfile there is no
@@ -1759,6 +1878,62 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   warning; the feed + source mapping still force the patched copy).
 
 * **NuGet package signatures.** The server constructs the patched `.nupkg` and removes invalidated upstream signatures. The CLI verifies and stores the served archive without repacking it. Vendoring uses a folder feed with source mapping; installations requiring signed packages need an appropriate server artifact and signing policy.
+
+* **NuGet agent mode: rebuild after `apply`.** Agent mode patches a package where NuGet
+  restored it (the global packages folder, a restore's package folder, a
+  packages.config folder). A .NET application does not run from there: the build copies
+  each referenced assembly into the project's output (`bin/<Configuration>/<tfm>/`, a
+  publish directory), and that copy is what gets loaded. A project built before `apply`
+  keeps running the unpatched assembly until it is built again, and after `rollback` it
+  keeps the patched one. `apply` and `rollback` look for such copies and warn
+  (`nuget_stale_output_copies`), naming each one:
+
+  ```
+  Warning: pkg:nuget/Newtonsoft.Json@13.0.3: 2 copies of Newtonsoft.Json.dll under this
+  project's bin and publish directories still hold the unpatched file:
+  bin/Release/net8.0/Newtonsoft.Json.dll, bin/Release/net8.0/publish/Newtonsoft.Json.dll. …
+  ```
+
+  `dotnet build` and `dotnet publish` copy the patched file again on their own (they
+  copy a referenced file whose size or timestamp differs from the output's copy, and a
+  patched file is written new), but only into the output they write: a `dotnet build` of
+  the Debug configuration leaves a Release build and a publish directory as they were.
+  Rebuild or republish each output the warning lists, or delete it. The warning repeats
+  on later runs until none is left, and it never changes the exit code.
+
+  The search covers directories named `bin` or `publish` under the project (`--cwd`),
+  the SDK's `artifacts/` layout included. It does not evaluate project files, so output
+  written elsewhere (`OutputPath`, `PublishDir`, `dotnet publish -o /some/where`) is not
+  seen, and neither is an assembly inside a single-file bundle or one a build rewrote
+  (trimmed, ReadyToRun-compiled): rebuild those too. A `--global` run has no project and
+  searches nothing. The cleanest order is restore, `apply`, then build, as in CI on a
+  fresh checkout, where there is no earlier output to go stale.
+
+  The search is bounded (10,000 project directories, searched breadth-first with each
+  directory's own `bin` and `publish` first, 10,000 directories inside output trees and
+  512 same-named files). In a repository large enough to reach a limit it says that it
+  stopped and names the first directories it did not search: a limit is never reached
+  silently.
+
+  When a newer patch replaces the one a project was built from, the output still holds
+  the replaced patch's file. The run that makes the replacement names those copies too,
+  as holding `the file this run replaced in the package`.
+
+* **NuGet agent mode: assembly signatures.** A patch replaces a compiled assembly, and a
+  signature only fits the bytes it was made for. When the original was strong-name
+  signed or Authenticode signed and the patched file carries no valid signature of that
+  kind, `apply` says so once per package (`nuget_assembly_signature_invalidated`, a
+  `Note:` line; a `sidecars[]` record under `--json`). Whether it matters depends on
+  where the assembly runs:
+
+  | Signature | Where it is checked |
+  |---|---|
+  | Strong name | .NET 5+ and .NET Core never validate it. .NET Framework skips validation by default for a fully signed assembly that a full-trust application loads from its own directory (the strong-name bypass); it validates where the bypass is turned off (`AllowStrongNameBypass`, `bypassTrustedAppStrongNames`) or does not apply (partial trust, a delay-signed assembly, one loaded from outside the application directory), and it checks an assembly's integrity when it is added to the Global Assembly Cache. |
+  | Authenticode | Where a policy or a tool verifies publisher signatures: App Control for Business (WDAC) signer rules, AppLocker publisher rules, `signtool verify`. |
+
+  The check compares the original file with the patched one; it does not verify a
+  signature. A patched assembly that carries a different signature was signed again by
+  whoever built it and is not reported.
 
 ## Bazel workspaces: NuGet
 
@@ -2180,6 +2355,13 @@ Guards:
   to come from the unpatched jar fails that copy (`gradle_transform_copy_stale`); one
   that cannot be matched is reported (`gradle_transform_copy_unverified`). Run
   `gradle --stop`, delete the named directories, and apply again.
+- **Multi-release jars.** A patched class that the jar also holds under
+  `META-INF/versions/<n>/`, without the patch, is what Java `<n>` and later load. The
+  jar is patched and left patched, and the patch is reported as incomplete
+  (`multi_release_unpatched_copy`, exit 1), in `~/.m2` as in the Gradle cache. Applying
+  again does not change it; it takes a patch that lists the versioned copy. See
+  **Other copies of a patched class** under
+  [Maven & NuGet caveats](#maven--nuget-caveats).
 - On Windows a jar held open by a daemon is reported as `gradle_jar_locked_by_daemon`.
   Run `gradle --stop` and retry.
 
@@ -2263,7 +2445,10 @@ Classifier jars a build declares are vendored too, and a derived `maven-metadata
 keeps ranges on the vendored version. Existing pgp-only verification entries, and the
 classifier jars the tree serves, get a checksum. Refusals use `vendor_jvm_shape_unsupported` /
 `vendor_jvm_upstream_unavailable`, and partial wiring uses `vendor_jvm_degraded`
-(VEX withheld). Each detail starts with `reason: <reason>:`. The tree root owns a
+(VEX withheld). Each detail starts with `reason: <reason>:`. One such reason is not
+about wiring: `multi_release_unpatched_copy`, for a vendored jar that holds a patched
+class again under `META-INF/versions/<n>/` without the patch (in a Maven, sbt or
+scala-cli build as well). The tree root owns a
 `.gitignore` (`!*`) so a `*.jar` rule (GitHub's stock Java.gitignore) cannot drop the
 vendored jars from the commit; a rule that ignores `.socket/` itself is refused
 (`vendor_artifact_gitignored`) before anything is written.
@@ -2281,7 +2466,15 @@ to come from the unpatched jar, or an older one that does not match the patched 
 withholds the statement (`vex_gradle_unpatched_copy`). A derived-cache walk cut short
 on a very large cache warns `vex_gradle_derived_cache_unchecked` and does not
 withhold; a derived-cache check that does not finish at all withholds the statement
-(`vex_gradle_derived_cache_check_failed`).
+(`vex_gradle_derived_cache_check_failed`). A multi-release jar that holds a patched
+class again under `META-INF/versions/<n>/`, without the patch, withholds it too
+(`multi_release_unpatched_copy`) wherever `vex` reads the jar: the installed jar in
+agent mode, the committed jar of a vendored tree, and the suffixed jar of a hosted
+pin once a build has downloaded it into a cache `vex` reads. A hosted pin whose jar
+is in no such cache, and the pins that the `--vex` of a `scan --mode hosted` run
+wrote or confirmed, are attested from the pin without the jar being read (see
+**Other copies of a patched class** under
+[Maven & NuGet caveats](#maven--nuget-caveats)).
 
 ## Scala build tools: sbt, Mill, scala-cli
 
@@ -4999,9 +5192,9 @@ wire is skipped, neither file changes for it, and the warning says why and what 
 | Warning | The gem is skipped when |
 |---|---|
 | `redirect_gem_unrecognized_declaration` | its declaration cannot be edited in place: a heredoc or a `do` block among its arguments, other code before it on its line, a last argument that may be an options hash (`gem "rack", OPTS`). Write it as one `gem "<name>", …` call with literal arguments on a line of its own. |
-| `redirect_gem_source_option` | the declaration already selects a source (`source:`, `git:`, `github:`, `path:`, a `**opts` splat that may hold one), sits inside a `source` / `git` / `github` / `path` block, or the lock resolves the gem from a `GIT` / `PATH` section. Bundler allows one source per gem. |
+| `redirect_gem_source_option` | the declaration already selects a source (`source:`, `git:`, `github:`, `path:`, a `**opts` splat that may hold one), sits inside a `source` / `git` / `github` / `path` block, or the lock resolves the gem from a `GIT` / `PATH` section. Bundler allows one source per gem. Also a lock entry still pinned to the patch registry after the declaration lost its `source:` option: the gem is not patched then, see "Keep the Gemfile and the lock together" below. |
 | `redirect_gem_declared_more_than_once` | the Gemfile declares it more than once. Merge the declarations into one. |
-| `redirect_gem_declaration_not_visible` | the lock lists it as a direct dependency, but it is declared where the scan cannot edit: an `eval_gemfile`d file, a loop, a gemspec. Declare it with a literal `gem "<name>"` line in the Gemfile, in place of any other `gem` call that declares it (a gemspec's development dependency stays), or patch it with `--mode agent`. Vendored mode refuses it for the same reason. |
+| `redirect_gem_declaration_not_visible` | the lock lists it as a direct dependency, but it is declared where the scan cannot edit: an `eval_gemfile`d file, a loop, a gemspec. Declare it with a literal `gem "<name>"` line in the Gemfile, in place of any other `gem` call that declares it (a gemspec's development dependency stays), or patch it with `--mode agent`. Vendored mode refuses it for the same reason. Over a lock that still resolves the gem from the patch registry, the warning also names `bundle install` without frozen mode, for a declaration that was removed. |
 | `redirect_gem_dependency_not_locked` | the Gemfile declares it and the lock's `DEPENDENCIES` does not list it. Run `bundle lock` and re-run. |
 | `redirect_gem_lock_unconvergeable` | the lock cannot be brought in line with the Gemfile: it has no `BUNDLED WITH` section to say which layout its Bundler accepts, or a Bundler < 2.2 lock lists its sources in an order the Gemfile's `source` lines do not explain. Run `bundle lock` with your current Bundler and re-run. Also a Gemfile with more than one top-level `source` line: Bundler 2.2 to 2.7 lock all its gems in one `GEM` section that names every source, which hosted mode does not rewrite, and `bundle lock` writes the same lock again. Keep the source that serves the gem as the one top-level `source` and move each other one into a `source "<url>" do … end` block around the gems that come from it (Bundler's own deprecation warning asks for the same), then run `bundle lock` and re-run; or use `--mode agent`. A Bundler 2.2 release before 2.2.25 keeps the one section even then, so run that `bundle lock` with a later Bundler; the warning says so when the lock was written by one. |
 | `redirect_gem_platform_unsupported` | the lock holds a platform-specific build of the gem (`nokogiri (1.18.10-x86_64-linux-gnu)`) that the patch has no patched build for. The warning names the builds the lock holds, the ones that are missing, and what the patch registry serves. See "Precompiled platform gems" below. |
@@ -5058,6 +5251,9 @@ it warns `patched_ref_unattributable`, naming the gem and what the Gemfile says 
 writes no statement for it. To patch the gem again, run `bundle install` once without frozen
 mode so the lock follows the Gemfile, then re-run `socket-patch scan` (or `vendor`): a hosted
 scan skips a gem whose lock entry is still pinned to a source (`redirect_gem_source_option`).
+That scan reports the gem as skipped (`redirect_unconfirmed`), not as patched, and its `--vex`
+writes no statement for the gem. Where the lock keeps the gem in a `GEM` section of the patch
+registry alone (Bundler 2.2 and later), its warning names this state and the same way back.
 `rollback` and `remove` still see and unwind a hosted lock section left this way.
 
 ## Ruby gems: gems already installed
@@ -5209,17 +5405,23 @@ other ecosystems (npm, PyPI, Cargo, Go, Composer, Gradle) to hosted mode. Once a
 patches of two modes, a `scan` with no `--mode` stops and asks which mode to use, so pass `--mode`
 on later runs.
 
-A later `scan --mode vendored` doesn't refuse a gem with a native extension again once it holds
+A later `scan --mode vendored` doesn't refuse a gem again for its native extension or for its
+declaration (`native_extensions_unsupported`, `gemfile_declaration_not_editable`) once it holds
 the selected patch in hosted or agent mode: `Gemfile.lock` pins the patch hosted, or the manifest
 records it for agent mode, and every installed copy of the gem holds it. It skips the gem with
-`vendor_gem_patched_in_other_mode`, a line that names the mode (`Skipping pkg:gem/json@2.9.1: json
-builds a native extension, which vendored mode cannot vendor; it stays patched in hosted mode
-(patch <uuid>)`), counts it as patched in the closing totals, and exits 0 when nothing else
-failed. The hosted pin or the agent-mode patch stays exactly as it was. The gem is refused again,
-and the run exits 1, when it holds no patch, when it holds a different one from the patch the scan
-selects (after the patch service published a newer one, say), or when an installed copy doesn't
-hold the patch yet (a hosted pin whose gem was not reinstalled). Patch the gem again in the mode
-it is in, as the refusal says, and the next vendored scan skips it.
+`vendor_gem_patched_in_other_mode`, a line that says why vendored mode leaves the gem alone and
+names the mode (`Skipping pkg:gem/json@2.9.1: json builds a native extension, which vendored mode
+cannot vendor; it stays patched in hosted mode (patch <uuid>)`, or `Skipping pkg:gem/rake@13.4.2:
+vendored mode cannot edit the Gemfile declaration of rake; it stays patched in hosted mode (patch
+<uuid>)`), counts it as patched in the closing totals, and exits 0 when nothing else failed. The
+hosted pin or the agent-mode patch stays exactly as it was. The gem is refused again, and the run
+exits 1, when it holds no patch, when it holds a different one from the patch the scan selects
+(after the patch service published a newer one, say), or when an installed copy doesn't hold the
+patch yet (a hosted pin whose gem was not reinstalled). Patch the gem again in the mode it is in,
+as the refusal says, and the next vendored scan skips it. The gem must be installed for the skip:
+on a checkout with no copy of it (before `bundle install`), the scan refuses it as before. A
+`--dry-run` doesn't read the installed copies: it still lists a hosted gem declared inside a block
+as `would-refuse`.
 
 ## Ruby gems: native extensions
 

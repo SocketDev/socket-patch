@@ -619,6 +619,134 @@ async fn gem_hosted_redirect_fresh_checkout_stays_quiet() {
     );
 }
 
+/// #2303: a hosted pin is the `source:` option on the Gemfile declaration
+/// and the gem's own `GEM` section in the lock. When the Gemfile loses the
+/// option while the lock keeps the section (a merge that took the other
+/// side of the Gemfile, a `git checkout` of that one file), Bundler takes
+/// the gem from the default source again: a frozen install fails and an
+/// ordinary one installs the upstream gem. The re-scan must report the gem
+/// as skipped, not as patched, say what happened and how to get the patch
+/// back, write nothing, and its `--vex` must not attest the gem.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_rescan_over_a_gemfile_that_lost_its_source_is_not_reported_patched() {
+    let server = MockServer::start().await;
+    mount_api(&server, None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let gemfile = format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n");
+    std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+    std::fs::write(
+        proj.join("Gemfile.lock"),
+        format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    {DEP} ({DEP_VERSION})\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  {DEP} (= {DEP_VERSION})\n\n\
+             BUNDLED WITH\n   2.6.9\n"
+        ),
+    )
+    .unwrap();
+    // No gems installed: a fresh checkout, as CI has before `bundle install`.
+
+    let (code, stdout, stderr) = hosted_scan_json(&proj, &server.uri());
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(hosted_pinned(&env), 1, "envelope: {env}");
+    let pinned_gemfile = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+    let pinned_lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(pinned_gemfile.contains("source: \""), "{pinned_gemfile}");
+    assert!(pinned_lock.contains(&format!("{DEP} (= {DEP_VERSION})!")));
+
+    // The pair intact: the re-scan still counts the pin, and its `--vex`
+    // attests it.
+    let vex_path = proj.join("out.vex.json");
+    let vex_scan = || {
+        let _ = std::fs::remove_file(&vex_path);
+        let (code, stdout, stderr) = common::run_with_env(
+            &proj,
+            &[
+                "scan",
+                "--mode",
+                "hosted",
+                "--json",
+                "--yes",
+                "--cwd",
+                proj.to_str().unwrap(),
+                "--api-url",
+                &server.uri(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--vex",
+                vex_path.to_str().unwrap(),
+                "--vex-product",
+                "pkg:gem/app@1.0.0",
+            ],
+            &[],
+        );
+        let env = common::parse_json_envelope(&stdout);
+        (code, env, stderr, std::fs::read_to_string(&vex_path).ok())
+    };
+    let (code, env, stderr, doc) = vex_scan();
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(hosted_pinned(&env), 1, "envelope: {env}");
+    assert!(doc.is_some_and(|doc| doc.contains(PURL)), "{env}");
+
+    // The Gemfile goes back to what it was; the lock keeps the section.
+    std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+    let (code, env, stderr, doc) = vex_scan();
+    assert_eq!(
+        hosted_pinned(&env),
+        0,
+        "nothing installs the patch, so it is not a pin: {env}\nstderr:\n{stderr}"
+    );
+    let skipped: Vec<&serde_json::Value> = env["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["action"] == "skipped" && e["errorCode"] == "redirect_unconfirmed")
+        .collect();
+    assert_eq!(skipped.len(), 1, "envelope: {env}");
+    assert_eq!(skipped[0]["purl"], PURL, "envelope: {env}");
+    let warning: Vec<&str> = env["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .filter(|w| w["code"] == "redirect_gem_source_option")
+        .filter_map(|w| w["detail"].as_str())
+        .collect();
+    let [detail] = warning.as_slice() else {
+        panic!("one refusal for the gem: {env}");
+    };
+    assert!(
+        detail.contains("still resolves")
+            && detail.contains("is NOT patched")
+            && detail.contains("run `bundle install` once without frozen mode"),
+        "the refusal says what happened and the way back: {detail}"
+    );
+    assert!(
+        !detail.contains(TOKEN),
+        "no grant token in the text: {detail}"
+    );
+    assert!(
+        !doc.is_some_and(|doc| doc.contains(PURL)),
+        "a gem no install takes from the patch source is never attested: {env}"
+    );
+    // Nothing to attest fails the `--vex` run, as for any other gem the
+    // run could not pin.
+    assert_ne!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+        gemfile,
+        "the Gemfile must stay byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        pinned_lock,
+        "the lock must stay byte-identical"
+    );
+}
+
 /// #1055: the installed copy is a version the project's lock doesn't
 /// resolve (another project put it in the gem home; here the lock resolves
 /// 2.0.0 under `~> 2.0` while only 1.0.0 is installed). Hosted mode must
@@ -6187,5 +6315,266 @@ async fn vendored_scan_still_refuses_a_native_gem_that_is_not_patched() {
         assert_ne!(code, 0, "{case}: {env}");
         assert_eq!(read_pair(&proj), pair_before, "{case}");
         assert_eq!(installed_lib(&gem_dir), left, "{case}");
+    }
+}
+
+/// Declare the fixture gem inside a `group` block, where vendored mode
+/// cannot edit its declaration and hosted mode can.
+fn declare_in_group(proj: &Path) {
+    std::fs::write(
+        proj.join("Gemfile"),
+        format!(
+            "source \"https://rubygems.org\"\n\ngroup :development do\n  \
+             gem \"{DEP}\", \"{DEP_VERSION}\"\nend\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// The refusal of a gem declared inside a block.
+const DECLARATION_NOT_EDITABLE: &str = "gemfile_declaration_not_editable";
+
+/// #2395: vendored mode refuses a gem whose `gem` line sits in a `group`
+/// block and names hosted mode as the way to patch it. Once the gem holds
+/// the same patch in hosted mode, a later `scan --mode vendored` (or `get
+/// --mode vendored`) skips it and says where its patch is: exit 0, the
+/// gem counted as patched, the pair and the install untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_scan_skips_a_grouped_gem_that_holds_the_patch_in_hosted_mode() {
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let home = vendorable_project(&server, &proj).await;
+    declare_in_group(&proj);
+    let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+    let uri = server.uri();
+
+    // The refusal that names hosted mode.
+    let (code, stdout, stderr) = unwind_run(
+        &proj,
+        &uri,
+        &["scan", "--mode", "vendored", "--yes", "--json"],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert!(
+        gem_events(&env).contains(&format!("failed/{DECLARATION_NOT_EDITABLE}")),
+        "premise: {env}\nstderr:\n{stderr}"
+    );
+    assert_ne!(code, 0, "premise: {env}");
+    assert!(env.to_string().contains("--mode hosted"), "premise: {env}");
+
+    // The remedy: the gem is patched in hosted mode and installed.
+    let (code, _, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+    assert_eq!(code, 0, "hosted scan:\n{stderr}");
+    std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+    assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "premise");
+    let pair_before = read_pair(&proj);
+    assert!(pair_before.0.contains("group :development do"), "premise");
+    let home_before = snapshot(&home);
+
+    for _ in 0..2 {
+        let (code, stdout, stderr) = unwind_run(
+            &proj,
+            &uri,
+            &["scan", "--mode", "vendored", "--yes", "--json"],
+        );
+        let env = common::parse_json_envelope(&stdout);
+        let events = gem_events(&env);
+        assert!(
+            events.contains(&format!("skipped/{PATCHED_IN_OTHER_MODE}"))
+                && !events.iter().any(|e| e.starts_with("failed/")),
+            "{events:?}\n{env}\nstderr:\n{stderr}"
+        );
+        assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+        assert_eq!(env["status"], "success", "{env}");
+        let skip = env["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["errorCode"] == PATCHED_IN_OTHER_MODE)
+            .expect("the skip");
+        let why = skip["reason"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("patched in hosted mode")
+                && why.contains("Gemfile")
+                && why.contains(UUID)
+                && !why.contains("native extension"),
+            "{skip}"
+        );
+        assert_eq!(read_pair(&proj), pair_before, "the hosted pin stays");
+        assert!(!proj.join(".socket").join("vendor").exists());
+        assert!(snapshot(&home) == home_before, "the install is untouched");
+    }
+
+    // A human run: no error, and nothing of the gem is left to patch.
+    let (code, stdout, stderr) = unwind_run(&proj, &uri, &["scan", "--mode", "vendored", "--yes"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let shown = format!("{stdout}\n{stderr}");
+    assert!(!shown.contains("rror"), "{shown}");
+    assert!(shown.contains("Nothing left to patch"), "{shown}");
+    assert!(shown.contains("patched in hosted mode"), "{shown}");
+    assert_eq!(read_pair(&proj), pair_before, "the hosted pin stays");
+
+    // `get --mode vendored` reads the same answer.
+    let (code, stdout, stderr) = unwind_run(
+        &proj,
+        &uri,
+        &["get", UUID, "--mode", "vendored", "--yes", "--json"],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert!(
+        gem_events(&env).contains(&format!("skipped/{PATCHED_IN_OTHER_MODE}")),
+        "{env}\nstderr:\n{stderr}"
+    );
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(read_pair(&proj), pair_before, "the hosted pin stays");
+    assert!(!proj.join(".socket").join("vendor").exists());
+    assert!(snapshot(&home) == home_before, "the install is untouched");
+}
+
+/// #2395, the agent half: a gem in a `group` block that agent mode
+/// patched in place (the manifest records the patch and the installed
+/// copy holds it) is a skip of the vendored scan as well, and its
+/// manifest record stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_scan_skips_a_grouped_gem_that_holds_the_patch_in_agent_mode() {
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let home = vendorable_project(&server, &proj).await;
+    declare_in_group(&proj);
+    let gem_dir = agent_patched_install(&proj, &home);
+    let uri = server.uri();
+    let pair_before = read_pair(&proj);
+    let manifest_path = proj.join(".socket").join("manifest.json");
+    let manifest_before = std::fs::read_to_string(&manifest_path).unwrap();
+
+    for run in ["first run", "second run"] {
+        let args = ["scan", "--mode", "vendored", "--yes", "--json"];
+        let (code, stdout, stderr) = unwind_run(&proj, &uri, &args);
+        let env = common::parse_json_envelope(&stdout);
+        let events = gem_events(&env);
+        assert!(
+            events.contains(&format!("skipped/{PATCHED_IN_OTHER_MODE}"))
+                && !events.iter().any(|e| e.starts_with("failed/")),
+            "{run}: {events:?}\n{env}\nstderr:\n{stderr}"
+        );
+        assert_eq!(code, 0, "{run}: {env}\nstderr:\n{stderr}");
+        assert!(
+            env.to_string().contains("patched in agent mode"),
+            "{run}: {env}"
+        );
+        assert_eq!(read_pair(&proj), pair_before, "{run}");
+        assert!(!proj.join(".socket").join("vendor").exists(), "{run}");
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            manifest_before,
+            "{run}: the agent record stays"
+        );
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{run}");
+    }
+}
+
+/// The other side of #2395: a gem in a `group` block that does not hold
+/// the selected patch everywhere is still refused for its declaration,
+/// and the run still fails: an upstream install with no pin and no
+/// record; a hosted pin whose installed copy is still the upstream gem; a
+/// hosted pin with an unpatched copy in the tree of another Ruby; a
+/// hosted pin of an earlier patch than the one the scan selects; a hosted
+/// pin on a checkout with no gem installed (refused without fetching the
+/// patch view).
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_scan_still_refuses_a_grouped_gem_that_is_not_patched() {
+    for case in [
+        "no pin",
+        "hosted pin over an upstream install",
+        "hosted pin, one of two copies unpatched",
+        "hosted pin of an earlier patch",
+        "hosted pin, gem not installed",
+    ] {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let home = vendorable_project(&server, &proj).await;
+        declare_in_group(&proj);
+        let uri = server.uri();
+        let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+        let mut left = UPSTREAM_LIB;
+        if case != "no pin" {
+            let (code, _, stderr) =
+                common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+            assert_eq!(code, 0, "{case}: hosted scan:\n{stderr}");
+            std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+            assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{case}: premise");
+            left = PATCHED_LIB;
+        }
+        match case {
+            "hosted pin over an upstream install" => {
+                // The gem as it is before the pinned build is installed.
+                std::fs::write(gem_dir.join("lib").join("stale_probe_gem.rb"), UPSTREAM_LIB)
+                    .unwrap();
+                left = UPSTREAM_LIB;
+            }
+            "hosted pin, one of two copies unpatched" => {
+                install_real_gem(&home.with_file_name("3.2.0"), UPSTREAM_LIB);
+            }
+            "hosted pin of an earlier patch" => {
+                server.reset().await;
+                mount_newer_patch(&server).await;
+            }
+            "hosted pin, gem not installed" => std::fs::remove_dir_all(&home).unwrap(),
+            _ => {}
+        }
+        let pair_before = read_pair(&proj);
+        let views_before = view_requests(&server).await;
+
+        let (code, stdout, stderr) = unwind_run(
+            &proj,
+            &uri,
+            &["scan", "--mode", "vendored", "--yes", "--json"],
+        );
+        let env = common::parse_json_envelope(&stdout);
+        let events = gem_events(&env);
+        assert!(
+            events
+                .iter()
+                .any(|e| *e == format!("failed/{DECLARATION_NOT_EDITABLE}")),
+            "{case}: {events:?}\n{env}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !env.to_string().contains(PATCHED_IN_OTHER_MODE),
+            "{case}: {env}"
+        );
+        assert_ne!(code, 0, "{case}: {env}");
+        assert_eq!(read_pair(&proj), pair_before, "{case}");
+        let scan_views = view_requests(&server).await - views_before;
+        // `get <uuid>` raises the refusal before its engine, in the one
+        // shape it has for a refused patch, whether or not a copy is
+        // installed.
+        if case.starts_with("hosted pin") && case != "hosted pin of an earlier patch" {
+            let (code, stdout, stderr) = unwind_run(
+                &proj,
+                &uri,
+                &["get", UUID, "--mode", "vendored", "--yes", "--json"],
+            );
+            let env = common::parse_json_envelope(&stdout);
+            assert_eq!(code, 1, "{case}: get: {env}\nstderr:\n{stderr}");
+            assert_eq!(env["status"], "error", "{case}: get: {env}");
+            assert_eq!(
+                env["error"]["code"], DECLARATION_NOT_EDITABLE,
+                "{case}: get: {env}"
+            );
+            assert_eq!(read_pair(&proj), pair_before, "{case}: get");
+        }
+        if case == "hosted pin, gem not installed" {
+            // Nothing to judge by the patch view: refused before any fetch.
+            assert_eq!(scan_views, 0, "{case}");
+        } else {
+            assert_eq!(installed_lib(&gem_dir), left, "{case}");
+        }
+        assert!(
+            !proj.join(".socket").join("vendor").exists(),
+            "{case}: nothing is vendored"
+        );
     }
 }
