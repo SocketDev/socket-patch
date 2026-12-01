@@ -520,6 +520,12 @@ fn check_remedy_keeps_global_prefix_and_heals_the_checked_tree() {
 /// importer links decides. A patched linked copy is in sync beside an
 /// unlinked entry of another peer set that holds the original bytes, and
 /// an unpatched linked copy is drift beside a patched unlinked one.
+///
+/// A link in any `node_modules` of the project counts, also one that no
+/// lockfile names and that reaches the entry through another package: a
+/// directory that left the workspace still loads what its links reach,
+/// so the original bytes there are drift until that `node_modules` is
+/// gone.
 #[cfg(unix)]
 #[test]
 fn check_judges_the_pnpm_store_entry_the_install_links() {
@@ -563,18 +569,49 @@ fn check_judges_the_pnpm_store_entry_the_install_links() {
         )
         .unwrap();
 
-        let (code, stdout, stderr) = run_check(tmp.path(), &["--json"]);
-        let env = parse_json_envelope(stdout.trim());
-        if in_sync {
-            assert_eq!(code, 0, "the linked copy is patched: {env}\n{stderr}");
-        } else {
-            assert_eq!(code, 1, "the linked copy is unpatched: {env}\n{stderr}");
-            assert!(
-                events(&env).iter().any(|e| e["action"] == "failed"
-                    && e["purl"] == PURL
-                    && e["errorCode"] == "not_applied"),
-                "{env}"
-            );
+        let check = |in_sync: bool, what: &str| {
+            let (code, stdout, stderr) = run_check(tmp.path(), &["--json"]);
+            let env = parse_json_envelope(stdout.trim());
+            if in_sync {
+                assert_eq!(code, 0, "{what}: {env}\n{stderr}");
+            } else {
+                assert_eq!(code, 1, "{what}: {env}\n{stderr}");
+                assert!(
+                    events(&env).iter().any(|e| e["action"] == "failed"
+                        && e["purl"] == PURL
+                        && e["errorCode"] == "not_applied"),
+                    "{what}: {env}"
+                );
+            }
+        };
+        check(in_sync, "the copy the importer links decides");
+        if !in_sync {
+            continue;
         }
+
+        // `tools/x` is no importer of the lockfile, and its `dep` reaches
+        // the entry that holds the original bytes.
+        let dep = store.join("dep@1.0.0/node_modules");
+        std::fs::create_dir_all(dep.join("dep")).unwrap();
+        std::fs::write(
+            dep.join("dep/package.json"),
+            r#"{ "name": "dep", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../check-target@1.0.0_peer@1.0.0/node_modules/check-target",
+            dep.join("check-target"),
+        )
+        .unwrap();
+        let stray = tmp.path().join("tools/x/node_modules");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../node_modules/.pnpm/dep@1.0.0/node_modules/dep",
+            stray.join("dep"),
+        )
+        .unwrap();
+        check(false, "tools/x loads the original copy through dep");
+        std::fs::remove_dir_all(&stray).unwrap();
+        check(true, "nothing reaches the original copy any more");
     }
 }
