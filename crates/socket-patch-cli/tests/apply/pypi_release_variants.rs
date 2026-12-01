@@ -399,6 +399,9 @@ fn an_edited_wheels_install_is_not_handed_to_the_sdists_record() {
     let (code, env) = project.json(&["apply"]);
     assert_eq!(code, 1, "apply exits 1: {env}");
     assert_no_matching_variant(&env, "pkg:pypi/urllib3@2.2.2", "urllib3/response.py");
+    // `urllib3/__init__.py` is the wheel's own file. It only differs from
+    // what the sdist's record adds, which is not what is wrong here.
+    assert!(!env.to_string().contains("urllib3/__init__.py"), "{env}");
     assert_eq!(project.installed("urllib3/response.py"), edited);
     assert_eq!(project.installed("urllib3/__init__.py"), INIT);
 }
@@ -538,4 +541,82 @@ fn a_platform_wheels_record_is_matched_file_by_file_where_the_copy_names_no_whee
     assert_eq!(event_of(&env, PILLOW_LINUX), ("applied", None), "{env}");
     assert_eq!(project.installed(EXTENSION), LINUX_SO_PATCHED);
     assert_eq!(project.installed("PIL/Image.py"), IMAGE_PATCHED);
+}
+
+#[test]
+fn another_platforms_record_that_names_a_file_the_copy_lacks_is_reported_with_that_file() {
+    // The Linux wheel's extension module carries its platform in its
+    // name, so the macOS install does not hold it at all.
+    let linux_module = "PIL/_imaging.cpython-313-x86_64-linux-gnu.so";
+    let mut project = pillow_on_macos();
+    project.record(
+        PILLOW_LINUX,
+        UUID_LINUX,
+        &[
+            Replaces {
+                path: "PIL/Image.py",
+                before: Some(IMAGE),
+                after: IMAGE_PATCHED,
+            },
+            Replaces {
+                path: linux_module,
+                before: Some(LINUX_SO),
+                after: LINUX_SO_PATCHED,
+            },
+        ],
+    );
+    for args in [&["apply"][..], &["apply", "--force"][..]] {
+        let (code, env) = project.json(args);
+        assert_eq!(code, 1, "{args:?} exits 1: {env}");
+        assert_no_matching_variant(&env, PILLOW, linux_module);
+        assert_eq!(project.installed("PIL/Image.py"), IMAGE, "{args:?}: {env}");
+        assert!(
+            !project.site().join(linux_module).exists(),
+            "{args:?}: {env}"
+        );
+    }
+}
+
+#[test]
+fn the_copys_own_record_is_written_whatever_order_the_manifest_holds() {
+    // The wheel's record and the sdist's replace one module with
+    // different patched content. Both can be applied to a clean install,
+    // and the one applied first keeps the other out: that is the copy's
+    // own, in every run. Each run is a new process with its own map
+    // order, so the rounds guard against that order deciding.
+    let sdist_patched: &[u8] = b"def read(): return 'patched, as the sdist builds it'\n";
+    for round in 0..8 {
+        let mut project = Project::new("urllib3", "2.2.2", Some(&["py3-none-any"]));
+        project.install("urllib3/response.py", RESPONSE);
+        project.record(
+            URLLIB3_SDIST,
+            UUID_SDIST,
+            &[Replaces {
+                path: "urllib3/response.py",
+                before: Some(RESPONSE),
+                after: sdist_patched,
+            }],
+        );
+        project.record(
+            URLLIB3_WHEEL,
+            UUID_WHEEL,
+            &[Replaces {
+                path: "urllib3/response.py",
+                before: Some(RESPONSE),
+                after: RESPONSE_PATCHED,
+            }],
+        );
+        let (code, env) = project.json(&["apply"]);
+        assert_eq!(code, 0, "round {round}: apply exits 0: {env}");
+        assert_eq!(
+            event_of(&env, URLLIB3_WHEEL),
+            ("applied", None),
+            "round {round}: {env}"
+        );
+        assert_eq!(
+            project.installed("urllib3/response.py"),
+            RESPONSE_PATCHED,
+            "round {round}"
+        );
+    }
 }

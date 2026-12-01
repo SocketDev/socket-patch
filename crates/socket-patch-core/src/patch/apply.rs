@@ -443,7 +443,8 @@ pub async fn verify_file_patch(
 /// classifier jars (`foo-1.0.jar`, `foo-1.0-linux-x86_64.jar`) live in
 /// one version directory and each maps to its own file. For PyPI and
 /// RubyGems exactly one distribution is installed per environment, so
-/// this naturally yields ≤1 index and their behavior is unchanged. The
+/// this usually yields ≤1 index (records of one release that say the
+/// same of the copy all match it). The
 /// narrow download filter (scan/get) and the rollback dedupe share this
 /// helper so release selection stays consistent with apply.
 ///
@@ -455,7 +456,10 @@ pub async fn verify_file_patch(
 /// And one for PyPI: a record made from another artifact of the release
 /// than the one the copy was installed from is matched by every file it
 /// lists, not one
-/// ([`anothers_record`](crate::patch::pypi_wheel::anothers_record)).
+/// ([`anothers_record`](crate::patch::pypi_wheel::anothers_record)). For
+/// such a record a file it adds does count: one the copy already holds
+/// with other content says the record is not the copy's, so a record of
+/// new files alone is not always a match.
 pub async fn select_installed_variants(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],

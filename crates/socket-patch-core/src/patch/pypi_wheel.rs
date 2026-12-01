@@ -43,10 +43,12 @@
 //! changes to the distribution a patch was made for, not to writing one
 //! artifact's files into another's install.
 //!
-//! Every reader that picks records for a copy shares the rule: `apply`,
-//! and through
+//! The readers that pick records for a copy share the rule: `apply`, and
+//! through
 //! [`select_installed_variants`](crate::patch::apply::select_installed_variants)
-//! `apply --check`, `scan`, `get`, `rollback` and `vex`. `vendor` commits
+//! `apply --check`, `rollback` and the download narrowing of `scan` and
+//! `get`. (`vex` reads every PyPI record against every copy, and attests
+//! the ones in effect.) `vendor` commits
 //! one artifact per package, so its installed-variant probe takes the
 //! copy's own record and no other ([`own_wheel_record`]).
 //!
