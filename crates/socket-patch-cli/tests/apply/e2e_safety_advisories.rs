@@ -837,6 +837,75 @@ fn pypi_record_that_cannot_be_written_fails_neither_apply_nor_rollback() {
     );
 }
 
+/// PyPI: a patch whose own file list includes the distribution's
+/// `RECORD`. The patch's `RECORD` is written like any of its files; the
+/// rows are not rewritten on top of it, which the advisory says; and the
+/// rollback puts the installer's file back. Neither run fails.
+#[test]
+fn pypi_patch_that_lists_record_itself_applies_and_rolls_back() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    let site_packages = cwd.join("site-packages");
+    let original = pip_install_with_record_and_patch(
+        cwd,
+        &site_packages,
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+    );
+    let shipped = original.replace(
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+        &record_row("requests/api.py", RECORD_PATCHED),
+    );
+    let socket_dir = cwd.join(".socket");
+    write_minimal_manifest(
+        &socket_dir,
+        RECORD_PURL,
+        "20000001-0000-4001-8001-000000000009",
+        &[
+            PatchEntry {
+                file_name: "package/requests/api.py",
+                before_hash: &git_sha256(RECORD_ORIGINAL),
+                after_hash: &git_sha256(RECORD_PATCHED),
+            },
+            PatchEntry {
+                file_name: "package/requests-2.28.0.dist-info/RECORD",
+                before_hash: &git_sha256(original.as_bytes()),
+                after_hash: &git_sha256(shipped.as_bytes()),
+            },
+        ],
+    );
+    for blob in [original.as_bytes(), shipped.as_bytes()] {
+        write_blob(&socket_dir, &git_sha256(blob), blob);
+    }
+    let record_path = site_packages.join(RECORD_REL);
+    let read_record = || String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap();
+    let api = site_packages.join("requests").join("api.py");
+
+    let env = apply_and_parse(cwd, &site_packages, &[]);
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_PATCHED);
+    assert_eq!(read_record(), shipped);
+    let record = find_sidecar_record(&env, "pypi");
+    assert_eq!(record["files"], serde_json::json!([]));
+    assert_eq!(record["advisory"]["code"], "pypi_record_stale");
+    assert!(
+        record["advisory"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the patch replaces .dist-info/RECORD itself"),
+        "{record}"
+    );
+    assert_eq!(
+        dist_info_names(&site_packages),
+        ["INSTALLER", "METADATA", "RECORD"]
+    );
+
+    let (code, env) = record_run(cwd, &site_packages, "rollback", &["--yes"], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["status"], "success", "{env}");
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_ORIGINAL);
+    assert_eq!(read_record(), original);
+    assert!(sidecars(&env).is_empty(), "{env}");
+}
+
 /// `remove` rolls back through the same engine, and says the same on
 /// stderr when `RECORD` could not be put back; its JSON envelope carries
 /// no `sidecars[]`, as before.

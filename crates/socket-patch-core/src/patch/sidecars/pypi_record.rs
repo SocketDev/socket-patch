@@ -285,12 +285,27 @@ impl Left {
     }
 }
 
-/// An installed distribution's `RECORD`.
+/// An installed distribution's `RECORD`: where it is.
 struct Located {
     dist_info: PathBuf,
     /// `<name>-<version>.dist-info/RECORD`, as its own row names it.
     rel: String,
-    text: String,
+}
+
+/// Whether the patch-file path `path` is the `RECORD` at `rel` (both
+/// relative to site-packages), however it is spelled: compared component
+/// by component, without regard to case, since a patch key need not spell
+/// the `.dist-info` as the directory is named and most file systems these
+/// run on fold case. Two different files that differ only in case count
+/// as the same, which costs a rewrite and never a file.
+fn same_record_path(path: &str, rel: &str) -> bool {
+    let components = |path: &str| -> Vec<String> {
+        path.split(['/', '\\'])
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(str::to_lowercase)
+            .collect()
+    };
+    components(path) == components(rel)
 }
 
 /// The `.dist-info` directory of `name` at `version` in `site`, found
@@ -305,11 +320,8 @@ async fn dist_info_dir(site: &Path, name: &str, version: &str) -> Option<PathBuf
         })
 }
 
-/// The `RECORD` of the distribution `package_key` names in `site` (the
-/// purl may carry qualifiers). What an interrupted write of it left in the
-/// `.dist-info` (its stage, its set-aside original) is removed on the way:
-/// an uninstall removes what `RECORD` lists, so such a file would keep the
-/// directory, and with it the distribution, listed as installed.
+/// Where the `RECORD` of the distribution `package_key` names in `site`
+/// is (the purl may carry qualifiers). Nothing is read or changed.
 async fn locate(package_key: &str, site: &Path) -> Result<Located, Left> {
     let (name, version) =
         parse_pypi_purl(strip_purl_qualifiers(package_key)).ok_or(Left::NoRecord)?;
@@ -321,14 +333,29 @@ async fn locate(package_key: &str, site: &Path) -> Result<Located, Left> {
         .and_then(|name| name.to_str())
         .ok_or(Left::NoRecord)?
         .to_string();
+    Ok(Located {
+        dist_info,
+        rel: format!("{dir_name}/{RECORD}"),
+    })
+}
+
+/// The text of the `RECORD` in `dist_info`. What an interrupted write of
+/// it left there (its stage, its set-aside original) is removed on the
+/// way: an uninstall removes what `RECORD` lists, so such a file would
+/// keep the directory, and with it the distribution, listed as installed.
+///
+/// Only for a `RECORD` the patch does not replace itself: there the stage
+/// in the `.dist-info` is the run's own, of a file of the package, and
+/// removing it fails the package (see [`plan`]).
+async fn read_record(dist_info: &Path) -> Result<String, Left> {
     // Neither the directory nor the file is followed through a link: a
     // linked `RECORD` belongs to whatever it points into (an installer's
     // cache, another environment), not to this copy.
-    match tokio::fs::symlink_metadata(&dist_info).await {
+    match tokio::fs::symlink_metadata(dist_info).await {
         Ok(meta) if meta.is_dir() => {}
         _ => return Err(Left::NotRegular),
     }
-    sweep_optional_leftovers(&dist_info, RECORD).await;
+    sweep_optional_leftovers(dist_info, RECORD).await;
     let path = dist_info.join(RECORD);
     match tokio::fs::symlink_metadata(&path).await {
         Ok(meta) if meta.is_file() && meta.len() <= MAX_RECORD_BYTES => {}
@@ -343,12 +370,7 @@ async fn locate(package_key: &str, site: &Path) -> Result<Located, Left> {
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(Left::Unreadable);
     }
-    let text = String::from_utf8(bytes).map_err(|_| Left::Unreadable)?;
-    Ok(Located {
-        dist_info,
-        rel: format!("{dir_name}/{RECORD}"),
-        text,
-    })
+    String::from_utf8(bytes).map_err(|_| Left::Unreadable)
 }
 
 /// One line of a `RECORD`: the row, and the terminator it was written
@@ -538,7 +560,9 @@ impl Plan {
 /// `pre` says it will hold, else what the disk holds) against what it held
 /// on the other side (`pre`; `sources` for the blobs the patch record
 /// names). See the module docs for the rule. Nothing is written, except
-/// that leftovers of an interrupted `RECORD` write are removed.
+/// that leftovers of an interrupted `RECORD` write are removed. Call it
+/// once for a package's write, before [`Plan::stage`]: a second call would
+/// take the first one's staged `RECORD` for such a leftover.
 pub(crate) async fn plan(
     package_key: &str,
     site: &Path,
@@ -560,11 +584,20 @@ pub(crate) async fn plan(
         Ok(record) => record,
         Err(left) => return Plan::left(left),
     };
-    if paths.contains(&record.rel) {
+    // Decided before anything in the `.dist-info` is looked at: the engine
+    // has staged the patch's files by now, and when `RECORD` is one of
+    // them its stage sits there, under the name a leftover of an
+    // interrupted `RECORD` write has. Nothing may remove it, and no second
+    // `RECORD` may be planned over the one the patch writes.
+    if paths.iter().any(|path| same_record_path(path, &record.rel)) {
         return Plan::left(Left::PatchedRecord);
     }
+    let record_text = match read_record(&record.dist_info).await {
+        Ok(text) => text,
+        Err(left) => return Plan::left(left),
+    };
 
-    let lines = split_lines(&record.text);
+    let lines = split_lines(&record_text);
     let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
     let mut rows: Vec<Row> = Vec::with_capacity(lines.len());
     let mut rows_of: HashMap<String, Vec<usize>> = HashMap::new();
@@ -679,7 +712,7 @@ pub(crate) async fn plan(
         .unwrap_or("\n");
     let text = render(&lines, &edits, &appended, eol);
     Plan {
-        rewrite: (text != record.text).then_some(Rewrite {
+        rewrite: (text != record_text).then_some(Rewrite {
             dist_info: record.dist_info,
             rel: record.rel,
             text,
@@ -1824,6 +1857,30 @@ mod tests {
         assert_eq!(site.record(), format!("{}\n", row("demo/mod.py", PATCHED)));
     }
 
+    #[test]
+    fn a_record_path_is_recognised_however_it_is_spelled() {
+        let rel = "demo-1.0.dist-info/RECORD";
+        for path in [
+            "demo-1.0.dist-info/RECORD",
+            "Demo-1.0.DIST-INFO/record",
+            "./demo-1.0.dist-info/RECORD",
+            "demo-1.0.dist-info//RECORD",
+            "demo-1.0.dist-info/./RECORD",
+            "demo-1.0.dist-info\\RECORD",
+        ] {
+            assert!(same_record_path(path, rel), "{path}");
+        }
+        for path in [
+            "demo-1.0.dist-info/METADATA",
+            "demo-1.0.dist-info/RECORD.jws",
+            "other-1.0.dist-info/RECORD",
+            "RECORD",
+            "demo/RECORD",
+        ] {
+            assert!(!same_record_path(path, rel), "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn snapshot_reads_pypi_packages_only() {
         let site = Site::new();
@@ -2155,6 +2212,134 @@ mod tests {
             .flat_map(|record| &record.files)
             .map(|file| file.path.as_str())
             .collect()
+    }
+
+    /// A patch that lists `RECORD` among its own files, through the engine
+    /// that stages it: the patch's `RECORD` is a file of the package like
+    /// any other, staged before the rows are planned, and nothing here may
+    /// touch that stage. The apply writes it, the rows are not rewritten
+    /// (the patch wrote the file it wants there, which the advisory says),
+    /// a second apply has nothing to do, and the rollback puts the
+    /// installer's file back.
+    #[tokio::test]
+    async fn the_engine_applies_and_rolls_back_a_patch_that_replaces_record_itself() {
+        let dist_info_names = |site: &Site| {
+            let mut names: Vec<String> = std::fs::read_dir(site.path(DIST_INFO))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let site = Site::new();
+        site.put("demo/a.py", ORIGINAL);
+        let installed = format!("{}\n{RECORD_REL},,\n", row("demo/a.py", ORIGINAL));
+        site.set_record(&installed);
+        let shipped = format!("{}\n{RECORD_REL},,\n", row("demo/a.py", PATCHED));
+        let patch = Patch::new(
+            &site,
+            &[
+                ("demo/a.py", Some(ORIGINAL), PATCHED),
+                (RECORD_REL, Some(installed.as_bytes()), shipped.as_bytes()),
+            ],
+        );
+
+        let result = patch.apply(&site).await;
+        assert_eq!(result.files_patched, [RECORD_REL, "demo/a.py"]);
+        assert_eq!(std::fs::read(site.path("demo/a.py")).unwrap(), PATCHED);
+        assert_eq!(site.record(), shipped);
+        let sidecar = result
+            .sidecar
+            .expect("the rows were not this module's to write");
+        assert!(sidecar.files.is_empty(), "{:?}", sidecar.files);
+        assert!(
+            stale(&sidecar).contains("the patch replaces .dist-info/RECORD itself"),
+            "{}",
+            stale(&sidecar)
+        );
+        assert_eq!(dist_info_names(&site), ["METADATA", "RECORD"]);
+
+        // Already patched: nothing to write, nothing to say.
+        let result = patch.apply(&site).await;
+        assert!(result.files_patched.is_empty());
+        assert!(result.sidecar.is_none(), "{:?}", result.sidecar);
+        assert_eq!(site.record(), shipped);
+
+        let result = patch.roll_back(&site).await;
+        assert_eq!(result.files_rolled_back, [RECORD_REL, "demo/a.py"]);
+        assert!(result.sidecar.is_none(), "{:?}", result.sidecar);
+        assert_eq!(std::fs::read(site.path("demo/a.py")).unwrap(), ORIGINAL);
+        assert_eq!(site.record(), installed);
+        assert_eq!(dist_info_names(&site), ["METADATA", "RECORD"]);
+
+        // Already original.
+        let result = patch.roll_back(&site).await;
+        assert!(result.files_rolled_back.is_empty());
+        assert!(result.sidecar.is_none(), "{:?}", result.sidecar);
+        assert_eq!(site.record(), installed);
+    }
+
+    /// The rollback of such a patch on its own, from the state an apply
+    /// leaves: the restore of `RECORD` is staged like any file's, and is
+    /// not touched either.
+    #[tokio::test]
+    async fn the_engine_rolls_back_a_patch_that_replaces_record_itself() {
+        let site = Site::new();
+        let installed = format!("{}\n{RECORD_REL},,\n", row("demo/a.py", ORIGINAL));
+        let shipped = format!("{}\n{RECORD_REL},,\n", row("demo/a.py", PATCHED));
+        site.put("demo/a.py", PATCHED);
+        site.set_record(&shipped);
+        let patch = Patch::new(
+            &site,
+            &[
+                ("demo/a.py", Some(ORIGINAL), PATCHED),
+                (RECORD_REL, Some(installed.as_bytes()), shipped.as_bytes()),
+            ],
+        );
+
+        let result = patch.roll_back(&site).await;
+        assert_eq!(result.files_rolled_back, [RECORD_REL, "demo/a.py"]);
+        assert!(result.sidecar.is_none(), "{:?}", result.sidecar);
+        assert_eq!(std::fs::read(site.path("demo/a.py")).unwrap(), ORIGINAL);
+        assert_eq!(site.record(), installed);
+    }
+
+    /// A patch key may spell the `.dist-info` otherwise than the directory
+    /// is named. On a file system that folds case it is the same `RECORD`,
+    /// so it is the patch's all the same: its stage is left alone, and no
+    /// second `RECORD` is planned over the one the patch writes.
+    #[tokio::test]
+    async fn a_patch_that_names_record_in_another_case_still_owns_it() {
+        let site = Site::new();
+        site.put("demo/a.py", ORIGINAL);
+        let installed = format!("{}\n{RECORD_REL},,\n", row("demo/a.py", ORIGINAL));
+        site.set_record(&installed);
+        if !crate::utils::fs::folds_case(&site.path(DIST_INFO)).await {
+            eprintln!("skipping: this file system does not fold case");
+            return;
+        }
+        // Not what a rewrite of the installer's rows would produce.
+        let shipped = "# the RECORD the patch ships\n".to_string();
+        let patch = Patch::new(
+            &site,
+            &[
+                ("demo/a.py", Some(ORIGINAL), PATCHED),
+                (
+                    "Demo-1.0.DIST-INFO/RECORD",
+                    Some(installed.as_bytes()),
+                    shipped.as_bytes(),
+                ),
+            ],
+        );
+
+        let result = patch.apply(&site).await;
+        assert_eq!(site.record(), shipped);
+        let sidecar = result.sidecar.expect("the advisory");
+        assert!(sidecar.files.is_empty(), "{:?}", sidecar.files);
+        assert!(stale(&sidecar).contains("the patch replaces .dist-info/RECORD itself"));
+
+        patch.roll_back(&site).await;
+        assert_eq!(site.record(), installed);
     }
 
     /// A rollback killed between two of its renames leaves some files
