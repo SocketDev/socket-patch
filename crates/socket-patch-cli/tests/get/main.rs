@@ -6,6 +6,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/gem_env_home.rs"]
+mod gem_env_home;
 #[path = "../npm_e2e_common/manifestless.rs"]
 mod npm_e2e_common;
 #[path = "../prebuilt_common/mod.rs"]
@@ -24,6 +26,7 @@ mod get_edge_cases_e2e;
 mod get_envelope_shape;
 mod get_failure_paths;
 mod get_fixture;
+mod get_gem_unloaded_homes;
 mod get_invariants;
 mod get_modes_e2e;
 mod get_nested_apply_api_flags_e2e;

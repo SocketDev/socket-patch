@@ -2515,6 +2515,29 @@ async fn scan_project(
             None => crawl.await,
         };
 
+    // Agent mode patches installed copies in place, and its apply step
+    // leaves alone a gem copy Bundler never loads for the project (another
+    // project's gem in a `gem env` home, under an explicit or deployment
+    // `path`). A gem with no other copy is not installed for this project
+    // (#2313): it leaves the crawl here, so one the lock lists is found
+    // again below as lockfile-only, like a gem with no copy at all, and
+    // one the lock does not list is no candidate. The purls are kept for
+    // the prune universe: the copies are on disk, and a record an earlier
+    // release wrote for one must stay until `rollback` restores it.
+    let unloaded_gems = if apply {
+        let unloaded = crate::ecosystem_dispatch::gems_apply_never_writes(
+            all_crawled
+                .iter()
+                .map(|pkg| (pkg.purl.clone(), pkg.path.clone())),
+            &crawler_options,
+        )
+        .await;
+        all_crawled.retain(|pkg| !unloaded.contains(&pkg.purl));
+        unloaded
+    } else {
+        HashSet::new()
+    };
+
     // Lockfile supplement: dependencies the project's lockfile resolves
     // that have NO installed copy (fresh clone, partial install). They join
     // discovery and are flagged "not yet installed". Scoped to the crawled
@@ -2614,8 +2637,13 @@ async fn scan_project(
     // `--package` / PATH filters: prune must judge manifest entries against
     // the full installed set, or `scan --ecosystems npm --prune` would
     // delete every other ecosystem's entries. Lockfile-only purls are
-    // included so a wiped node_modules does not prune them.
-    let scanned_purls: HashSet<String> = all_crawled.iter().map(|p| p.purl.clone()).collect();
+    // included so a wiped node_modules does not prune them, and so are the
+    // gems an agent run left out of the crawl above.
+    let scanned_purls: HashSet<String> = all_crawled
+        .iter()
+        .map(|p| p.purl.clone())
+        .chain(unloaded_gems)
+        .collect();
 
     // Vendor-ledger purl keys, shared by the prune exemption (a vendored
     // package's normal state is absent from the crawl) and the
@@ -2747,25 +2775,6 @@ async fn scan_project(
         .into_iter()
         .filter(|pkg| args.common.purl_ecosystem_selected(&pkg.purl))
         .collect();
-
-    // Agent mode patches installed copies in place, and its apply step
-    // leaves alone a gem copy Bundler never loads for the project (another
-    // project's gem in a `gem env` home, under an explicit or deployment
-    // `path`). A gem with no other copy, and not in the lock, is not this
-    // project's: it is not a candidate (#2313). Strictly AFTER the
-    // `scanned_purls` capture, so a prune still counts the copy as
-    // installed and keeps a record an earlier release wrote for it.
-    let filtered_crawled = if apply {
-        discovery::without_unloaded_gems(
-            filtered_crawled,
-            &supplement_purls,
-            &lockfile_only,
-            &crawler_options,
-        )
-        .await
-    } else {
-        filtered_crawled
-    };
 
     let package_specs: Vec<&String> = args
         .packages
@@ -4010,9 +4019,15 @@ async fn scan_project(
     // direct dependencies, so PyPI packages always count. The lockfile
     // inventory leaves out a gem the Bundler lock holds only as
     // precompiled platform builds; the lock names it too.
-    let locked: HashSet<PurlKey> = lockfile_only.locked_purls().map(PurlKey::new).collect();
-    let complete_locks: HashSet<Ecosystem> = lockfile_only
-        .locked_purls()
+    let locked_purls = || {
+        lockfile_only
+            .entries
+            .iter()
+            .map(|entry| entry.purl.as_str())
+            .chain(lockfile_only.platform_gems.iter().map(String::as_str))
+    };
+    let locked: HashSet<PurlKey> = locked_purls().map(PurlKey::new).collect();
+    let complete_locks: HashSet<Ecosystem> = locked_purls()
         .filter_map(Ecosystem::from_purl)
         .filter(|eco| *eco != Ecosystem::Pypi)
         .collect();

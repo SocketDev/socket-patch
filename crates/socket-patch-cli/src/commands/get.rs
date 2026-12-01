@@ -1044,7 +1044,21 @@ async fn filter_to_installed_purls(
             .collect()
     };
     let partitioned = partition_purls(&bases, None);
-    let found = find_packages_for_rollback(&partitioned, &common.crawler_options(), true).await;
+    let mut found = find_packages_for_rollback(&partitioned, &common.crawler_options(), true).await;
+    // Agent mode patches installed copies in place: a gem `apply` has no
+    // copy to write for (another project's, in a `gem env` home Bundler
+    // does not load this project's gems from) is not installed here, as in
+    // `scan --mode agent` (#2313).
+    if mode == super::scan::ScanMode::Agent {
+        let unloaded = crate::ecosystem_dispatch::gems_apply_never_writes(
+            found
+                .iter()
+                .map(|(purl, path)| (purl.clone(), path.clone())),
+            &common.crawler_options(),
+        )
+        .await;
+        found.retain(|purl, _| !unloaded.contains(purl));
+    }
     let mut present: HashSet<PurlKey> = found.keys().map(|k| PurlKey::new(k)).collect();
 
     let ctx = super::context::ProjectContext::new(common);
@@ -1611,8 +1625,21 @@ pub async fn run(args: GetArgs) -> i32 {
             // no environment of its own is otherwise crawled only for the
             // packages it declares.
             let only = args.common.ecosystems.as_deref().filter(|l| !l.is_empty());
-            let (all_packages, _, _) =
+            let (mut all_packages, _, _) =
                 crawl_ecosystems_for_name(&args.common.crawler_options(), only).await;
+            // Agent mode patches installed copies in place: a gem `apply`
+            // has no copy to write for is not installed for this project,
+            // so its name resolves to nothing (#2313).
+            if mode == super::scan::ScanMode::Agent {
+                let unloaded = crate::ecosystem_dispatch::gems_apply_never_writes(
+                    all_packages
+                        .iter()
+                        .map(|pkg| (pkg.purl.clone(), pkg.path.clone())),
+                    &args.common.crawler_options(),
+                )
+                .await;
+                all_packages.retain(|pkg| !unloaded.contains(&pkg.purl));
+            }
 
             if all_packages.is_empty() {
                 status.finish();

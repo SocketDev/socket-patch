@@ -8,6 +8,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/gem_env_home.rs"]
+mod gem_env_home;
 #[path = "../prebuilt_common/mod.rs"]
 mod prebuilt_common;
 #[path = "../common/pty_io.rs"]
