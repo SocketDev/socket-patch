@@ -148,30 +148,31 @@ fn rollback_prompt(manifest: usize, vendored: usize, hosted: usize, orphans: usi
     as_question(&join_clauses(&clauses))
 }
 
-/// The human lines of the warning-severity sidecar advisories of
-/// `results` (a PyPI `RECORD` whose rows could not be put back, or that
-/// does not describe a restored file), each distinct line once, without
-/// the `Warning: ` label and worded as `apply` words them
-/// ([`crate::ui::sidecar_advisory_line`]). An error-severity record is its
-/// package's failure and is printed with it. `rollback` and `remove` print
-/// these; under `--json` they are rollback's `sidecars[]`.
-pub(crate) fn sidecar_warning_lines(results: &[RollbackResult]) -> Vec<String> {
+/// The warning-severity sidecar advisories of `results` (a PyPI `RECORD`
+/// whose rows could not be put back, or that does not describe a restored
+/// file), each with the manifest key of its package. An error-severity
+/// record is its package's failure and is reported with it.
+fn sidecar_warnings(
+    results: &[RollbackResult],
+) -> impl Iterator<Item = (&str, &socket_patch_core::patch::sidecars::SidecarAdvisory)> {
     use socket_patch_core::patch::sidecars::SidecarSeverity;
-    let mut lines: Vec<String> = Vec::new();
-    for result in results {
-        let warning = result
-            .sidecar
-            .as_ref()
-            .and_then(|record| record.advisory.as_ref())
-            .filter(|advisory| advisory.severity == SidecarSeverity::Warning);
-        if let Some(advisory) = warning {
-            let line = crate::ui::sidecar_advisory_line(&result.package_key, advisory);
-            if !lines.contains(&line) {
-                lines.push(line);
-            }
-        }
-    }
-    lines
+    results.iter().filter_map(|result| {
+        let advisory = result.sidecar.as_ref()?.advisory.as_ref()?;
+        (advisory.severity == SidecarSeverity::Warning)
+            .then_some((result.package_key.as_str(), advisory))
+    })
+}
+
+/// The human lines of the [`sidecar_warnings`] of `results`, without the
+/// `Warning: ` label: one for each thing said, naming the packages it is
+/// said of, as `apply` words them ([`crate::ui::sidecar_advisory_lines`]).
+/// `rollback` and `remove` print these; under `--json` they are rollback's
+/// `sidecars[]`.
+pub(crate) fn sidecar_warning_lines(results: &[RollbackResult]) -> Vec<String> {
+    crate::ui::sidecar_advisory_lines(sidecar_warnings(results))
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect()
 }
 
 /// `Error: Failed to roll back <purl>: <why>` — the per-package failure
@@ -7204,12 +7205,12 @@ mod tests {
         ));
     }
 
-    /// The `RECORD` warning of a restored package is one line per package,
-    /// named as `apply` names it: by the purl in display form, not by the
-    /// manifest key (`1.0%2Bcpu`). Two copies of one package say it once;
+    /// The `RECORD` warning of restored packages is one line that names
+    /// them as `apply` names them: by the purl in display form, not by the
+    /// manifest key (`1.0%2Bcpu`). Two copies of one package name it once;
     /// an error-severity record is the package's failure, printed with it.
     #[test]
-    fn sidecar_warning_lines_name_the_package_by_its_display_purl() {
+    fn sidecar_warning_lines_name_the_packages_by_their_display_purls() {
         use socket_patch_core::patch::sidecars::{
             SidecarAdvisory, SidecarAdvisoryCode, SidecarRecord, SidecarSeverity,
         };
@@ -7242,9 +7243,13 @@ mod tests {
         assert_eq!(
             sidecar_warning_lines(&results),
             [
-                "pkg:pypi/foo@1.0+cpu: PyPI: .dist-info/RECORD could not be put back.",
-                "pkg:pypi/bar@2.0: PyPI: .dist-info/RECORD could not be put back.",
+                "2 packages (pkg:pypi/foo@1.0+cpu, pkg:pypi/bar@2.0): PyPI: .dist-info/RECORD \
+              could not be put back."
             ]
+        );
+        assert_eq!(
+            sidecar_warning_lines(&results[..2]),
+            ["pkg:pypi/foo@1.0+cpu: PyPI: .dist-info/RECORD could not be put back."]
         );
     }
 

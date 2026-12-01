@@ -138,27 +138,6 @@ const PYPI_STALE_ELSEWHERE: &str =
     "PyPI: `pip install --force-reinstall` or `uv pip install --reinstall` will revert these \
      patches.";
 
-/// Whether `advisory` is about the one package it is reported for, and
-/// not something every package of its kind in the run would be told in
-/// the same words: a PyPI `RECORD` that was not brought in line for a
-/// reason of that package's own (it has none, a row was left, the write
-/// failed). The advisory of a copy conda built carries no such reason (it
-/// is [`pypi_advisory_message`] and nothing more: the environment's
-/// records describe the unpatched files, for every copy conda built), and
-/// neither does any other ecosystem's.
-///
-/// A caller that prints advisories for people names the package only for
-/// these, and prints each of the others once for the run.
-pub fn is_about_one_package(advisory: &SidecarAdvisory) -> bool {
-    advisory.code == SidecarAdvisoryCode::PypiRecordStale
-        && ![
-            PYPI_STALE_IN_PIXI,
-            PYPI_STALE_IN_CONDA,
-            PYPI_STALE_ELSEWHERE,
-        ]
-        .contains(&advisory.message.as_str())
-}
-
 /// What to tell the operator after an in-place patch of a Python package
 /// in a pixi or conda prefix whose `RECORD` was brought in line: what
 /// [`pypi_advisory_message`] says there about a reinstall, without the
@@ -526,47 +505,6 @@ mod tests {
             "{}",
             advisory.message
         );
-    }
-
-    /// A `RECORD` advisory that carries a reason is about its package; the
-    /// one of a copy conda built, and every other ecosystem's, is about
-    /// all the packages of its kind.
-    #[tokio::test]
-    async fn only_a_record_advisory_with_a_reason_is_about_one_package() {
-        let d = tempfile::tempdir().unwrap();
-        let files = ["certifi/cacert.pem".to_string()];
-        let advisory_in = |site: std::path::PathBuf, purl: &'static str| {
-            std::fs::create_dir_all(&site).unwrap();
-            let files = files.clone();
-            async move {
-                dispatch_fixup(purl, &site, &files)
-                    .await
-                    .unwrap()
-                    .and_then(|record| record.advisory)
-                    .expect("an advisory")
-            }
-        };
-        let certifi = "pkg:pypi/certifi@2026.7.22";
-
-        // A virtualenv copy with no `RECORD`: a reason of its own.
-        let venv = advisory_in(d.path().join(".venv/site-packages"), certifi).await;
-        assert!(venv.message.contains("the distribution has no"));
-        assert!(is_about_one_package(&venv), "{}", venv.message);
-
-        // Copies conda built, in a pixi and in a conda environment.
-        for marker in ["pixi", "conda"] {
-            let prefix = d.path().join(marker);
-            std::fs::create_dir_all(prefix.join("conda-meta")).unwrap();
-            if marker == "pixi" {
-                std::fs::write(prefix.join("conda-meta").join("pixi"), "{}").unwrap();
-            }
-            let built = advisory_in(prefix.join("lib/python3.13/site-packages"), certifi).await;
-            assert_eq!(built.code, SidecarAdvisoryCode::PypiRecordStale);
-            assert!(!is_about_one_package(&built), "{}", built.message);
-        }
-
-        let gem = advisory_in(d.path().join("gems"), "pkg:gem/rails@7.1.0").await;
-        assert!(!is_about_one_package(&gem), "{}", gem.message);
     }
 
     #[tokio::test]

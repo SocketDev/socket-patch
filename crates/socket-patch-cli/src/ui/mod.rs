@@ -24,6 +24,8 @@ mod text;
 
 use std::io::IsTerminal;
 
+use socket_patch_core::patch::sidecars::{SidecarAdvisory, SidecarSeverity};
+
 use crate::args::GlobalArgs;
 
 pub(crate) use prompt::confirm;
@@ -69,27 +71,58 @@ pub(crate) fn reinstall_remedy(purl: &str) -> String {
     }
 }
 
-/// The human line of the sidecar advisory `advisory` of the package
-/// `package_key`, without its `Warning: ` / `Note: ` label: what `apply`,
-/// `rollback` and `remove` print, so the three word it alike. An advisory
-/// about a PyPI `RECORD` that was not brought in line for a reason of the
-/// package's own (which rows, and why) names it, `<purl>: <message>`, the
-/// purl in its display form (`1.0+cpu`, not the manifest key's
-/// `1.0%2Bcpu`). Any other says the same of every package of its kind (a
-/// copy conda built among them) and is the bare message, so a caller that
-/// prints each distinct line once prints it once for all of them.
-pub(crate) fn sidecar_advisory_line(
-    package_key: &str,
-    advisory: &socket_patch_core::patch::sidecars::SidecarAdvisory,
-) -> String {
-    if socket_patch_core::patch::sidecars::is_about_one_package(advisory) {
-        format!(
-            "{}: {}",
-            socket_patch_core::utils::purl::normalize_purl(package_key),
-            advisory.message
-        )
-    } else {
-        advisory.message.clone()
+/// The human lines of a run's sidecar advisories, each with its severity
+/// and without its `Warning: ` / `Note: ` label: what `apply`, `rollback`
+/// and `remove` print, so the three word them alike. `advisories` pairs
+/// each advisory with the manifest key of its package, in the order the
+/// run met them.
+///
+/// Advisories of one severity with the same message are one line, which
+/// names their packages ([`name_packages`]): `<purl>: <message>` for one
+/// package, `<N> packages (<purl>, <purl>, <purl> and <K> more):
+/// <message>` for several. A purl is in its display form (`1.0+cpu`, not
+/// the manifest key's `1.0%2Bcpu`), and a package the run met twice (two
+/// copies of it) is named once. The lines are in the order of each
+/// message's first advisory.
+pub(crate) fn sidecar_advisory_lines<'a>(
+    advisories: impl IntoIterator<Item = (&'a str, &'a SidecarAdvisory)>,
+) -> Vec<(SidecarSeverity, String)> {
+    let mut groups: Vec<(SidecarSeverity, &str, Vec<String>)> = Vec::new();
+    for (package_key, advisory) in advisories {
+        let purl = socket_patch_core::utils::purl::normalize_purl(package_key).into_owned();
+        let group = groups.iter().position(|(severity, message, _)| {
+            *severity == advisory.severity && *message == advisory.message
+        });
+        let group = group.unwrap_or_else(|| {
+            groups.push((advisory.severity, &advisory.message, Vec::new()));
+            groups.len() - 1
+        });
+        let packages = &mut groups[group].2;
+        if !packages.contains(&purl) {
+            packages.push(purl);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(severity, message, packages)| {
+            (severity, format!("{}: {message}", name_packages(&packages)))
+        })
+        .collect()
+}
+
+/// How a line names the packages it is about: the purl of one, or the
+/// count of several with the first three (`4 packages (a, b, c and 1
+/// more)`), so a run over a large environment says a thing once, in a
+/// line that stays readable.
+fn name_packages(purls: &[String]) -> String {
+    const NAMED: usize = 3;
+    if let [purl] = purls {
+        return purl.clone();
+    }
+    let named = purls[..purls.len().min(NAMED)].join(", ");
+    match purls.len().saturating_sub(NAMED) {
+        0 => format!("{} packages ({named})", purls.len()),
+        more => format!("{} packages ({named} and {more} more)", purls.len()),
     }
 }
 
@@ -668,39 +701,82 @@ mod tests {
         move |k| map.get(k).map(|v| v.to_string())
     }
 
-    /// A `RECORD` advisory names its package by the purl's display form,
-    /// whichever command prints it; any other advisory is the bare
-    /// message.
+    /// Advisories that say the same thing are one line that names their
+    /// packages, by the purl's display form: the one package, or the count
+    /// with the first three. A package met twice is named once, the
+    /// severities are kept apart, and the lines follow the order the
+    /// messages were first met in.
     #[test]
-    fn a_sidecar_advisory_line_names_the_package_by_its_display_purl() {
-        use socket_patch_core::patch::sidecars::{
-            SidecarAdvisory, SidecarAdvisoryCode, SidecarSeverity,
-        };
-        let advisory = |code, message: &str| SidecarAdvisory {
+    fn sidecar_advisory_lines_group_the_packages_of_one_message() {
+        use socket_patch_core::patch::sidecars::SidecarAdvisoryCode;
+        let advisory = |code, severity, message: &str| SidecarAdvisory {
             code,
-            severity: SidecarSeverity::Warning,
+            severity,
             message: message.to_string(),
         };
+        let (note, warning) = (SidecarSeverity::Info, SidecarSeverity::Warning);
         let stale = advisory(
             SidecarAdvisoryCode::PypiRecordStale,
+            warning,
             "PyPI: RECORD was not rewritten: it could not be written.",
         );
-        assert_eq!(
-            sidecar_advisory_line(
-                "pkg:pypi/foo@1.0%2Bcpu?artifact_id=py3-none-any-whl",
-                &stale
-            ),
-            "pkg:pypi/foo@1.0+cpu?artifact_id=py3-none-any-whl: PyPI: RECORD was not \
-             rewritten: it could not be written."
-        );
-        let generic = advisory(
+        let gem = advisory(
             SidecarAdvisoryCode::GemBundleInstallReverts,
+            note,
             "Ruby gem: `bundle install --redownload` will revert these patches.",
         );
+        // The same words at another severity are another line.
+        let gem_warning = SidecarAdvisory {
+            severity: warning,
+            ..gem.clone()
+        };
+        let lines = sidecar_advisory_lines([
+            (
+                "pkg:pypi/foo@1.0%2Bcpu?artifact_id=py3-none-any-whl",
+                &stale,
+            ),
+            ("pkg:gem/rails@7.1.0", &gem),
+            ("pkg:pypi/b@2", &stale),
+            ("pkg:pypi/c@3", &stale),
+            ("pkg:pypi/b@2", &stale),
+            ("pkg:pypi/d@4", &stale),
+            ("pkg:gem/rack@3.0.0", &gem_warning),
+            ("pkg:gem/rack@3.0.0", &gem),
+        ]);
         assert_eq!(
-            sidecar_advisory_line("pkg:gem/rails@7.1.0", &generic),
-            generic.message
+            lines,
+            [
+                (
+                    warning,
+                    "4 packages (pkg:pypi/foo@1.0+cpu?artifact_id=py3-none-any-whl, \
+                     pkg:pypi/b@2, pkg:pypi/c@3 and 1 more): PyPI: RECORD was not rewritten: \
+                     it could not be written."
+                        .to_string()
+                ),
+                (
+                    note,
+                    "2 packages (pkg:gem/rails@7.1.0, pkg:gem/rack@3.0.0): Ruby gem: `bundle \
+                     install --redownload` will revert these patches."
+                        .to_string()
+                ),
+                (
+                    warning,
+                    "pkg:gem/rack@3.0.0: Ruby gem: `bundle install --redownload` will revert \
+                     these patches."
+                        .to_string()
+                ),
+            ]
         );
+
+        let names = |count: usize| {
+            let purls: Vec<String> = (1..=count).map(|n| format!("p{n}")).collect();
+            name_packages(&purls)
+        };
+        assert_eq!(names(1), "p1");
+        assert_eq!(names(2), "2 packages (p1, p2)");
+        assert_eq!(names(3), "3 packages (p1, p2, p3)");
+        assert_eq!(names(4), "4 packages (p1, p2, p3 and 1 more)");
+        assert_eq!(names(40), "40 packages (p1, p2, p3 and 37 more)");
     }
 
     #[test]

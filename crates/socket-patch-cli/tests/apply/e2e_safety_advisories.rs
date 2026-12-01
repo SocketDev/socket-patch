@@ -172,12 +172,14 @@ fn find_sidecar_record<'a>(env: &'a serde_json::Value, ecosystem: &str) -> &'a s
 // when they cannot be
 // ─────────────────────────────────────────────────────────────────────
 
-/// Without `--json` a sidecar advisory is a `Warning:` line on stderr. A
-/// PyPI `RECORD` that was not brought in line is about one package, so
-/// each of two packages gets its line, naming it; `--silent` mutes them,
-/// and a run that writes nothing has none to print.
+/// Without `--json` a sidecar advisory is a `Warning:` line on stderr.
+/// Packages that are told the same thing share one line, which names them:
+/// four distributions with no `RECORD` are one warning that names the first
+/// three and counts the fourth. `--silent` mutes it, and a run that writes
+/// nothing has none to print.
 #[test]
 fn sidecar_advisory_is_printed_in_human_output() {
+    const NAMES: [&str; 4] = ["certifi", "idna", "requests", "urllib3"];
     let tmp = tempfile::tempdir().expect("tempdir");
     let cwd = tmp.path();
     let site_packages = cwd.join("site-packages");
@@ -185,7 +187,7 @@ fn sidecar_advisory_is_printed_in_human_output() {
     let (before, after) = (git_sha256(original), git_sha256(patched));
     let socket_dir = cwd.join(".socket");
     let mut patches = serde_json::Map::new();
-    for name in ["requests", "urllib3"] {
+    for name in NAMES {
         let dist_info = site_packages.join(format!("{name}-2.28.0.dist-info"));
         std::fs::create_dir_all(&dist_info).unwrap();
         std::fs::write(
@@ -235,29 +237,25 @@ fn sidecar_advisory_is_printed_in_human_output() {
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(
         advisories(&stderr),
-        2,
-        "one advisory for each package.\nstderr:\n{stderr}"
+        1,
+        "one advisory for the four packages.\nstderr:\n{stderr}"
     );
-    for name in ["requests", "urllib3"] {
-        assert_eq!(
-            stderr
-                .matches(&format!(
-                    "Warning: pkg:pypi/{name}@2.28.0: PyPI: `pip install --force-reinstall` or \
-                     `uv pip install --reinstall` will revert these patches. RECORD was not \
-                     rewritten: the distribution has no .dist-info/RECORD.\n"
-                ))
-                .count(),
-            1,
-            "the line names its package.\nstderr:\n{stderr}"
-        );
-    }
+    assert!(
+        stderr.contains(
+            "Warning: 4 packages (pkg:pypi/certifi@2.28.0, pkg:pypi/idna@2.28.0, \
+             pkg:pypi/requests@2.28.0 and 1 more): PyPI: `pip install --force-reinstall` or `uv \
+             pip install --reinstall` will revert these patches. RECORD was not rewritten: the \
+             distribution has no .dist-info/RECORD.\n"
+        ),
+        "the line names the packages.\nstderr:\n{stderr}"
+    );
 
     // Everything is already patched: nothing written, nothing to advise.
     let (code, _, stderr) = apply(&[]);
     assert_eq!(code, 0, "stderr:\n{stderr}");
     assert_eq!(advisories(&stderr), 0, "stderr:\n{stderr}");
 
-    for name in ["requests", "urllib3"] {
+    for name in NAMES {
         std::fs::write(site_packages.join(format!("{name}.py")), original).unwrap();
     }
     let (code, _, stderr) = apply(&["--silent"]);
@@ -1486,11 +1484,11 @@ fn pixi_wheel_with_a_rewritten_record_keeps_the_reinstall_note() {
             assert_eq!(record["advisory"]["severity"], "info");
             assert_eq!(record["advisory"]["message"], note);
         } else {
-            assert_eq!(
-                stderr.matches(&format!("Note: {note}")).count(),
-                1,
-                "stderr:\n{stderr}"
+            let line = format!(
+                "Note: pkg:pypi/pillow@12.3.0?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl: \
+                 {note}\n"
             );
+            assert_eq!(stderr.matches(&line).count(), 1, "stderr:\n{stderr}");
             assert!(!stderr.contains("Warning:"), "stderr:\n{stderr}");
         }
 
@@ -1577,11 +1575,10 @@ fn pixi_project_apply_needs_no_activation_and_names_pixi() {
 }
 
 /// Two copies conda built, both patched, in one pixi environment. Their
-/// advisory carries no reason of either package's own: it says of every
-/// such copy that pixi's records still describe the unpatched files and
-/// what undoes the patch. It is printed once for the run, without a purl,
-/// as it was before `RECORD` was rewritten for other copies; a pixi
-/// project with fifteen such packages reads one line, not fifteen.
+/// advisory says the same of both: pixi's records still describe the
+/// unpatched files, and what undoes the patch. It is one line for the run,
+/// which names the two packages; a pixi project with fifteen such packages
+/// reads one line, not fifteen.
 #[test]
 fn pixi_project_with_two_conda_built_copies_prints_one_advisory() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1661,10 +1658,11 @@ fn pixi_project_with_two_conda_built_copies_prints_one_advisory() {
             format!("{}\n", record_row(&format!("{name}/core.py"), release))
         );
     }
-    let line = "Warning: PyPI: pixi installed these packages, and its records of them \
-                (conda-meta, .dist-info/RECORD) still describe the unpatched files. `pixi \
-                reinstall`, or an environment pixi rebuilds, will revert these patches; run \
-                `socket-patch apply` after it.\n";
+    let line = "Warning: 2 packages (pkg:pypi/certifi@1.0, pkg:pypi/idna@1.0): PyPI: pixi \
+                installed these packages, and its records of them (conda-meta, \
+                .dist-info/RECORD) still describe the unpatched files. `pixi reinstall`, or an \
+                environment pixi rebuilds, will revert these patches; run `socket-patch apply` \
+                after it.\n";
     assert_eq!(stderr.matches(line).count(), 1, "stderr:\n{stderr}");
     assert_eq!(
         stderr.matches("Warning:").count(),

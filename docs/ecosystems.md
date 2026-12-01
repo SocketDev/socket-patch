@@ -1302,6 +1302,9 @@ six.py,sha256=TOOfQi7n…BBrM,34549                   six.py,sha256=njH3cchi…b
   (`pypi_reinstall_reverts` in `--json`) that `pixi reinstall`, or a reinstall with
   conda or pip, restores the upstream files. In a plain virtualenv a `RECORD`
   brought in line prints nothing.
+- Each of these warnings and notes is printed once for a run and names the
+  packages it is about: the package, or `4 packages (…, …, … and 1 more)` for
+  several. `--json` has one `sidecars[]` record per package.
 - A run that is killed partway is finished by the next one, as far as `RECORD`
   can be. `rollback` run again restores the remaining files and puts back the
   rows of all of them: the machine that applied the patch holds the patched

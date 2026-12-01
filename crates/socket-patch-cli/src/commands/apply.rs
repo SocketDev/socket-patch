@@ -2235,15 +2235,12 @@ pub(crate) async fn run_locked(
                 // A package's sidecar advisory (the PyPI `RECORD`, a gem
                 // `--redownload`, `go mod verify`, a signed NuGet package,
                 // a Gradle cache copy) is `sidecars[]` under `--json`; a
-                // person reads it here, each distinct one once. An
-                // error-severity record is its package's failure and is
-                // printed with it. A PyPI `RECORD` that was not brought in
-                // line is about its own package (which rows, and why), so
-                // that line names the package and is printed once for it;
-                // the others say the same of every package of their kind.
-                let mut advised = HashSet::new();
+                // person reads it here: one line for each thing said,
+                // naming the packages it is said of (see
+                // `ui::sidecar_advisory_lines`). An error-severity record
+                // is its package's failure and is printed with it.
+                let mut advisories = Vec::new();
                 for result in &results {
-                    use socket_patch_core::patch::sidecars::SidecarSeverity;
                     let Some(record) = &result.sidecar else {
                         continue;
                     };
@@ -2259,19 +2256,21 @@ pub(crate) async fn run_locked(
                     } else {
                         Vec::new()
                     };
-                    for advisory in std::iter::once(record)
-                        .chain(&extra)
-                        .filter_map(|r| r.advisory.as_ref())
-                    {
-                        let label = match advisory.severity {
-                            SidecarSeverity::Info => "Note",
-                            SidecarSeverity::Warning => "Warning",
-                            SidecarSeverity::Error => continue,
-                        };
-                        let line = crate::ui::sidecar_advisory_line(&result.package_key, advisory);
-                        if advised.insert(line.clone()) {
-                            eprintln!("{label}: {line}");
-                        }
+                    advisories.extend(
+                        std::iter::once(record)
+                            .chain(&extra)
+                            .filter_map(|r| r.advisory.clone())
+                            .map(|advisory| (result.package_key.as_str(), advisory)),
+                    );
+                }
+                for (severity, line) in crate::ui::sidecar_advisory_lines(
+                    advisories.iter().map(|(key, advisory)| (*key, advisory)),
+                ) {
+                    use socket_patch_core::patch::sidecars::SidecarSeverity;
+                    match severity {
+                        SidecarSeverity::Info => eprintln!("Note: {line}"),
+                        SidecarSeverity::Warning => eprintln!("Warning: {line}"),
+                        SidecarSeverity::Error => {}
                     }
                 }
                 // A NuGet package's signature advisory names its package:
