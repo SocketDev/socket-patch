@@ -1433,6 +1433,23 @@ async fn generate_vex(
     // verification failure.
     outcome.failed.extend(plan.gated.iter().cloned());
 
+    // A multi-release jar that holds a patched class again per Java
+    // release, without the patch (#2199): the skip carries the code, this
+    // says which jar and which copy. Only for a purl still omitted for it:
+    // an in-run hosted pin is attested from the pin, whatever an earlier
+    // install left behind. (A vendored jar's is a note of the plan.)
+    for (purl, what) in std::mem::take(&mut outcome.multi_release_copies) {
+        const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
+        let omitted = |f: &FailedPatch| f.purl == purl && f.reason == CODE;
+        if outcome.failed.iter().any(omitted) {
+            let detail = format!(
+                "{purl}: {what}; no statement is emitted until the patch changes that copy as \
+                 well (applying it again does not)."
+            );
+            note_warning(warnings, common, CODE, detail);
+        }
+    }
+
     // Vendored disclosure: the committed artifact verified (the attestation
     // stands — the plan only takes the vendored basis for an artifact a
     // discovered lockfile / config reference, or the JVM wiring check, shows
@@ -2891,6 +2908,11 @@ fn omission_phrase(reason: &str) -> &'static str {
             "another package bundles its own copy, which no Socket wiring reaches (the \
              warning above names it)"
         }
+        socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY => {
+            "its jar holds a patched class again for newer Java releases \
+             (META-INF/versions), without the patch, and those runtimes load that copy (the \
+             warning above names it)"
+        }
         _ => "the patch could not be verified",
     }
 }
@@ -3636,6 +3658,7 @@ mod tests {
             GO_WORKSPACE_OVERRIDE,
             GO_VERSION_NOT_SELECTED,
             GO_INSTALLED_TOOL_STALE,
+            socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY,
         ] {
             assert_ne!(
                 omission_phrase(tag),

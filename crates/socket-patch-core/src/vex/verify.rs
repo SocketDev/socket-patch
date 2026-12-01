@@ -64,6 +64,13 @@ pub struct VerifyOutcome {
     /// purl that does not verify — the copy a build may still load
     /// unpatched. Callers name them (`vex_gradle_unpatched_copy`).
     pub unpatched_copies: Vec<(String, PathBuf)>,
+    /// Maven: `(purl, what)` for each installed jar of a failed purl whose
+    /// record members all verify while the jar, a multi-release one, holds
+    /// one of them again under `META-INF/versions/<n>/` without the patch
+    /// ([`MULTI_RELEASE_UNPATCHED_COPY`], the purl's reason). `what` names
+    /// the jar, the member and the versioned paths. These are not in
+    /// `unpatched_copies`: running `apply` again does not change them.
+    pub multi_release_copies: Vec<(String, String)>,
     /// The subset of `applied` that is attested with nothing applied: in
     /// every installed copy, no file of the patch is part of the build
     /// installed there (the JRuby build of a gem, for a patch to its C
@@ -244,6 +251,39 @@ pub async fn applied_patches_with_copies(
         } else {
             Err("package_not_found".to_string())
         };
+        // Every listed member of every consumed jar is patched. A
+        // multi-release jar may hold one of them again per Java release,
+        // and a runtime of that release loads that copy instead (#2199): the
+        // record has to list it, or it has to be the patched bytes. Judged
+        // here, after and apart from the member check, so that the check
+        // itself keeps meaning "the record's files are in place" for
+        // everything else that asks it (rollback, variant selection, the
+        // vendored drift probe). A vendored entry's jar is gated before
+        // verification, by the caller that builds the [`VendorContext`].
+        let result = match result {
+            Ok(())
+                if vendor_entry.is_none()
+                    && Ecosystem::from_purl(purl) == Some(Ecosystem::Maven) =>
+            {
+                let hosted = vendor.and_then(|ctx| ctx.hosted.get(purl));
+                let (dirs, rename) = match hosted {
+                    Some(copies) => (copies.paths.as_slice(), copies.rename.as_ref()),
+                    None => (
+                        package_copies.get(purl).map_or(&[][..], Vec::as_slice),
+                        None,
+                    ),
+                };
+                let found = multi_release_copies(purl, record, dirs, rename).await;
+                if found.is_empty() {
+                    Ok(())
+                } else {
+                    out.multi_release_copies
+                        .extend(found.into_iter().map(|what| (purl.clone(), what)));
+                    Err(MULTI_RELEASE_UNPATCHED_COPY.to_string())
+                }
+            }
+            other => other,
+        };
 
         match result {
             Ok(()) => {
@@ -404,6 +444,57 @@ async fn verify_member_copies(
         status_verdict(jvm_jar::verify_members(&dir, jar_leaf, &record.files).await)?;
     }
     Ok(())
+}
+
+/// The omission tag of a Maven purl whose record members all verify while a
+/// jar that holds them, a multi-release one, also holds one of them under
+/// `META-INF/versions/<n>/` without the patch
+/// ([`crate::patch::multi_release`]): a Java runtime of that release or
+/// later loads that copy, so the patch is not what runs there.
+pub const MULTI_RELEASE_UNPATCHED_COPY: &str = crate::patch::multi_release::UNPATCHED_COPY;
+
+/// One clause per jar of `purl` under `dirs` (version directories, as
+/// [`verify_member_copies`] takes them) that holds an unpatched versioned
+/// copy of a member `record` changes, or that could not be checked for one.
+/// `rename` is a hosted pin's file rename ([`HostedCopies::rename`]).
+///
+/// Only a member-keyed record names members to look for. A record that
+/// replaces the jar file whole says nothing of which classes changed, and
+/// its jar is the patch service's build from the first byte to the last.
+async fn multi_release_copies(
+    purl: &str,
+    record: &PatchRecord,
+    dirs: &[PathBuf],
+    rename: Option<&(String, String)>,
+) -> Vec<String> {
+    use crate::patch::jvm_jar::{self, RecordShape};
+    let RecordShape::Members { jar_leaf } = jvm_jar::classify(purl, &record.files) else {
+        return Vec::new();
+    };
+    let jar_leaf = match rename {
+        Some((from, to)) => rename_leaf(&jar_leaf, from, to),
+        None => jar_leaf,
+    };
+    let jars: Vec<PathBuf> = dirs
+        .iter()
+        .flat_map(|dir| jvm_jar::jar_copies(dir, &jar_leaf))
+        .map(|dir| dir.join(&jar_leaf))
+        .collect();
+    if jars.is_empty() {
+        return Vec::new();
+    }
+    let files = record.files.clone();
+    // Off the async workers: a jar's directory is parsed, and its manifest
+    // and the copies in question are inflated.
+    crate::utils::fs::run_blocking(move || {
+        jars.iter()
+            .filter_map(|jar| {
+                let found = crate::patch::multi_release::check_file(jar, &files)?;
+                Some(found.describe(&jar.display().to_string()))
+            })
+            .collect()
+    })
+    .await
 }
 
 /// What one pass over an installed copy's record files proves: the
@@ -3044,6 +3135,151 @@ mod tests {
         assert_eq!(
             verify_hosted_copies(purl, &copies, &record).await,
             Err("file_not_found".to_string())
+        );
+    }
+
+    const MULTI_RELEASE_MANIFEST: &[u8] = b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n";
+
+    /// #2199, agent mode: a multi-release jar whose patched class has an
+    /// unlisted, unpatched copy under `META-INF/versions/9/` is not
+    /// attested, under its own reason and with the jar and the copy named.
+    /// The member check itself still passes (rollback, variant selection
+    /// and the vendored drift probe ask it "are the record's files in
+    /// place"), and the jar is not listed as a copy `apply` could patch. A
+    /// copy the record lists, or one equal to the patched class, attests;
+    /// so does the same jar without the manifest attribute.
+    #[tokio::test]
+    async fn maven_multi_release_unpatched_copy_withholds() {
+        const CLASS: &str = "a/B.class";
+        const V9: &str = "META-INF/versions/9/a/B.class";
+        let purl = "pkg:maven/com.example/lib@1.0";
+        let record = maven_record(&[(CLASS, b"old", b"fixed")]);
+        let judge = |jar: Vec<u8>, record: PatchRecord| async move {
+            let tmp = tempfile::tempdir().unwrap();
+            let m2 = tmp.path().join("m2/com/example/lib/1.0");
+            std::fs::create_dir_all(&m2).unwrap();
+            std::fs::write(m2.join("lib-1.0.jar"), jar).unwrap();
+            assert_eq!(verify_patch_record_for(purl, &m2, &record).await, Ok(()));
+            let mut manifest = PatchManifest::new();
+            manifest.patches.insert(purl.to_string(), record);
+            let copies = HashMap::from([(purl.to_string(), vec![m2.clone()])]);
+            let out = applied_patches_with_copies(&manifest, &copies, None).await;
+            (out, m2.join("lib-1.0.jar"))
+        };
+
+        let flagged = stored_jar(&[
+            ("META-INF/MANIFEST.MF", MULTI_RELEASE_MANIFEST),
+            (CLASS, b"fixed"),
+            (V9, b"old"),
+        ]);
+        let (out, jar) = judge(flagged, record.clone()).await;
+        assert!(out.applied.is_empty(), "{out:?}");
+        assert_eq!(
+            out.failed,
+            [FailedPatch {
+                purl: purl.to_string(),
+                reason: MULTI_RELEASE_UNPATCHED_COPY.to_string(),
+            }]
+        );
+        assert_eq!(MULTI_RELEASE_UNPATCHED_COPY, "multi_release_unpatched_copy");
+        assert!(out.unpatched_copies.is_empty(), "{out:?}");
+        assert_eq!(out.multi_release_copies.len(), 1, "{out:?}");
+        let (named, what) = &out.multi_release_copies[0];
+        assert_eq!(named, purl);
+        assert!(
+            what.starts_with(&format!(
+                "{} carries an unpatched copy of a/B.class at META-INF/versions/9/a/B.class;",
+                jar.display()
+            )),
+            "{what}"
+        );
+
+        for (what, jar, record) in [
+            (
+                "the copy is the patched class",
+                stored_jar(&[
+                    ("META-INF/MANIFEST.MF", MULTI_RELEASE_MANIFEST),
+                    (CLASS, b"fixed"),
+                    (V9, b"fixed"),
+                ]),
+                record.clone(),
+            ),
+            (
+                "the record lists the copy",
+                stored_jar(&[
+                    ("META-INF/MANIFEST.MF", MULTI_RELEASE_MANIFEST),
+                    (CLASS, b"fixed"),
+                    (V9, b"fixed for 9"),
+                ]),
+                maven_record(&[
+                    (CLASS, b"old", b"fixed"),
+                    (V9, b"old for 9", b"fixed for 9"),
+                ]),
+            ),
+            (
+                "not a multi-release jar",
+                stored_jar(&[
+                    ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n\r\n"),
+                    (CLASS, b"fixed"),
+                    (V9, b"old"),
+                ]),
+                record.clone(),
+            ),
+        ] {
+            let (out, _) = judge(jar, record).await;
+            assert_eq!(out.applied, [purl.to_string()], "{what}: {out:?}");
+            assert!(out.multi_release_copies.is_empty(), "{what}: {out:?}");
+        }
+
+        // A record that replaces the jar file whole names no member: its
+        // jar is the patch service's from the first byte to the last, and
+        // nothing is looked for in it.
+        let whole = stored_jar(&[
+            ("META-INF/MANIFEST.MF", MULTI_RELEASE_MANIFEST),
+            (CLASS, b"fixed"),
+            (V9, b"old"),
+        ]);
+        let leaf = maven_record(&[("package/lib-1.0.jar", b"upstream jar", &whole)]);
+        let (out, _) = judge(whole.clone(), leaf).await;
+        assert_eq!(out.applied, [purl.to_string()], "{out:?}");
+    }
+
+    /// #2199, hosted mode: the jar Maven or Gradle downloaded under the
+    /// suffixed version is held to the same rule, under its suffixed name.
+    #[tokio::test]
+    async fn hosted_multi_release_unpatched_copy_withholds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let purl = "pkg:maven/com.example/lib@1.0";
+        let record = maven_record(&[("a/B.class", b"old", b"fixed")]);
+        let served = stored_jar(&[
+            ("META-INF/MANIFEST.MF", MULTI_RELEASE_MANIFEST),
+            ("a/B.class", b"fixed"),
+            ("META-INF/versions/11/a/B.class", b"old"),
+        ]);
+        let version = tmp
+            .path()
+            .join(".gradle/caches/modules-2/files-2.1/com.example/lib/1.0-socket.0123abcd");
+        let dir = version.join(sha1_hex(&served));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lib-1.0-socket.0123abcd.jar"), &served).unwrap();
+        let hosted = HostedCopies {
+            paths: vec![version.clone()],
+            rename: Some(("lib-1.0".to_string(), "lib-1.0-socket.0123abcd".to_string())),
+        };
+        assert_eq!(verify_hosted_copies(purl, &hosted, &record).await, Ok(()));
+        let mut manifest = PatchManifest::new();
+        manifest.patches.insert(purl.to_string(), record);
+        let vendor = VendorContext {
+            hosted: HashMap::from([(purl.to_string(), hosted)]),
+            ..VendorContext::default()
+        };
+        let out = applied_patches_with_copies(&manifest, &HashMap::new(), Some(&vendor)).await;
+        assert!(out.applied.is_empty(), "{out:?}");
+        assert_eq!(out.failed[0].reason, MULTI_RELEASE_UNPATCHED_COPY);
+        let (_, what) = &out.multi_release_copies[0];
+        assert!(
+            what.contains("lib-1.0-socket.0123abcd.jar carries an unpatched copy of a/B.class at META-INF/versions/11/a/B.class"),
+            "{what}"
         );
     }
 
