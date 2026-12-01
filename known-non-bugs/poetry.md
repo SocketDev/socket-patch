@@ -91,3 +91,5 @@ One line per ruled-out false positive or documented limitation. Search with `git
 - Root vendored run on a non-root tree leaves `.socket/` root-owned, so the owner's `vendor --revert` fails with "Check that ./.socket is writable". PR #1636 keeps lockfile owners and lists new `.socket/` files as a deliberate follow-up (r30).
 - Poetry 1.8 `install --sync` without `--with dev` keeps a package from an optional group that an earlier `--with dev` installed. Same on a pristine lock; it's Poetry's behavior (r30).
 - Hosted `scan --dry-run` re-run says "Would patch 1 package" when the pin is already in place, while the real re-run says "already on hosted patches" and writes nothing. Cosmetic (r30).
+- Agent mode, Poetry `installer.no-binary`: a synthetic macOS record whose `.so` is an added file (not replaced) applies to a Linux local build. Real platform records replace their `.so`, so they're skipped (2026-12-01).
+- The apply `skipped` reason "…not installed on this host (lockfile-only)" for another artifact's record of an installed release (the sdist record of a wheel install) is deliberate, pinned by the #2409 tests (2026-12-01).

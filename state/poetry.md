@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled Poetry bug-hunt routine (label pm:poetry).
 
-Last run: 2026-11-29 (run 30), main `cfc870f`, latest release v5.1.0 (2026-11-11), newest Poetry 2.5.2 (2026-11-21).
+Last run: 2026-12-01 (run 31), main `9f2bc04`, latest release v5.1.0 (2026-11-11), newest Poetry 2.5.2 (2026-11-21).
 
-Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373. Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
+Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373, #2426. Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
 
 ## Coverage matrix
 
@@ -12,6 +12,7 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 | --- | --- | --- | --- |
 | Warm venv, `installer.modern-installation = false` (1.4–1.8) | n/a | fail #2373 | fail #2373 |
 | Common path: scan, re-scan, fresh install, import check, `vex`, rollback, reinstall | pass 2.5.2 in-project + default out-of-tree env (2026-11-27) | pass 1.1.15, 1.3.2, 1.8.5, 2.5.2 (2026-11-27), CRLF 2.5.2; rollback advice wrong on 1.1–1.3: fail #2320 | pass 1.1.15, 1.8.5, 2.5.2 incl. `vendor --check` (2026-11-27); revert advice wrong on 1.1–1.3: fail #2320 |
+| PyPI release with several records (wheel + sdist, platform wheels; #2409): apply, `apply --check`, rollback, `vex` | apply / check / rollback pass 1.3.2, 1.8.5, 2.5.2 incl. `installer.no-binary` local build (2026-12-01); `vex` fail #2426 | untested | untested (`own_wheel_record`) |
 | Mode switch hosted → vendored → hosted, fresh install after each, rollback | n/a | pass 2.5.2 (2026-11-27) | pass 2.5.2 (2026-11-27) |
 | Lock formats 1.0 / 1.1 / 2.0 / 2.1, CRLF / mixed EOL, hand-edited units | untested since v5.1.0 | 1.0 (Poetry 1.0.10, pip 24) / 1.1 / 2.0 / 2.1 pass (2026-11-29); mixed EOL pass pre-release | 1.0 / 1.1 / 2.1 pass (2026-11-29) |
 | Groups, extras, markers, `install --sync` / `sync`, `--without` | pass pre-release (r19, 2.5.1) | pass 1.8.5, 2.5.2 (2026-11-29) | pass 2.5.2 (2026-11-29) |
@@ -27,13 +28,14 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 
 ## Backlog
 
-1. Re-check #2320 and #2373 once fixed (1.1.15 / 1.3.2 rollback; 1.4.2 / 1.8.5 with `modern-installation = false`, hosted and vendored, warm venv). For #2373 also measure the rollback direction.
+1. Re-check #2320, #2373 and #2426 once fixed (1.1.15 / 1.3.2 rollback; 1.4.2 / 1.8.5 with `modern-installation = false`, hosted and vendored, warm venv). For #2373 also measure the rollback direction.
 2. Re-run the remaining pre-release cells on main: `source = "pypi"` pins, mixed-EOL locks, cross-scope rollback (#450), agent mode with groups / `sync --without`.
 3. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design, from the review). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. Needs a real scanner run (downloads were denied in r29). `vex --grype-config` (#2252) is new on main; try it.
 4. With `virtualenvs.create = false`, Poetry 2.5 installs into the interpreter Poetry runs on (here `/usr`), not the `python3` on PATH that the no-venv fallback reads (#2170). Measure the pipx / official-installer setup, where these differ, before calling it a bug.
 5. Lead (r24): Poetry 2 `[tool.poetry.requires-plugins]` installs plugins into `<project>/.poetry/plugins`, which no mode crawls. Needs a maintainer call on scope.
 6. Lead (r14): with `virtualenvs.create = false`, the project fallback patches the system interpreter's dpkg-owned copy. Needs a maintainer call.
 7. Hosted with a default / primary mirror source on 1.8.5 and 2.5.2 (refusal wording, re-check on main).
+8. Vendored scan over a multi-record release (wheel + sdist) with Poetry: `own_wheel_record` picks the installed wheel's record; `installer.no-binary` local build (no own record). Needs the mock's vendor artifact routes.
 
 ## Known non-bugs
 
