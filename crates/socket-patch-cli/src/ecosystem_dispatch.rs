@@ -906,12 +906,13 @@ async fn retain_locked_cargo_copies(
 /// non-default gem into that path, so such a copy belongs to other
 /// projects on the machine: patching it would change their code and
 /// nothing this project runs (#2313), and an unpatched one must not block
-/// an attestation (#1098). Default gems stay: Bundler loads those from the
-/// system home under any path. A purl left with no copy is dropped, so it
-/// reads as not installed. Only the commands that patch or attest call
-/// this: rollback and remove still find the copy, since an earlier release
-/// may have patched it.
-async fn retain_bundler_loaded_gem_copies(
+/// an attestation (#1098). Default gems stay, and so does Bundler itself:
+/// Bundler loads those from the gem home they are installed in under any
+/// path. A purl left with no copy is dropped: the gem is not installed
+/// for this project. The commands that patch, attest or select a patch
+/// call this; rollback and remove restore a copy an earlier release
+/// patched, and use it to tell that copy from one nothing touched.
+pub(crate) async fn retain_bundler_loaded_gem_copies(
     copies: &mut HashMap<String, Vec<PathBuf>>,
     options: &CrawlerOptions,
 ) {
@@ -937,10 +938,12 @@ async fn retain_bundler_loaded_gem_copies(
     if unused.is_empty() {
         return;
     }
+    use socket_patch_core::crawlers::ruby_crawler::{is_bundler_copy, is_default_gem_copy};
     for (_, paths) in copies.iter_mut().filter(|(purl, _)| is_gem(purl)) {
         paths.retain(|path| {
             !unused.iter().any(|home| path.starts_with(home))
-                || socket_patch_core::crawlers::ruby_crawler::is_default_gem_copy(path)
+                || is_default_gem_copy(path)
+                || is_bundler_copy(path)
         });
     }
     copies.retain(|_, paths| !paths.is_empty());
@@ -949,11 +952,11 @@ async fn retain_bundler_loaded_gem_copies(
 /// The gems of `crawled` (a purl and the copy of it a crawl found) that
 /// agent `apply` has no copy to write for: every installed copy is one
 /// Bundler never loads for the project
-/// ([`retain_bundler_loaded_gem_copies`]). For an agent-mode scan, which
-/// must not select a patch its apply step then reports as not installed
-/// (#2313). A crawl reports one copy per gem, so a gem that copy rules out
-/// is looked up again the way `apply` looks it up: another gem home may
-/// hold it as a default gem.
+/// ([`retain_bundler_loaded_gem_copies`]). For an agent-mode `scan` or
+/// `get`, to which such a gem is not installed: selecting its patch would
+/// record one the apply step has nowhere to write (#2313). A crawl reports
+/// one copy per gem, so a gem that copy rules out is looked up again the
+/// way `apply` looks it up: another gem home may hold it as a default gem.
 pub(crate) async fn gems_apply_never_writes(
     crawled: impl IntoIterator<Item = (String, PathBuf)>,
     options: &CrawlerOptions,
