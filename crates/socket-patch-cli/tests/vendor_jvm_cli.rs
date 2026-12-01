@@ -1371,9 +1371,10 @@ fn class_patch(root: &Path, manifest: &[u8], listed: bool) {
 /// the copy, so the build stays unpatched there. In a Maven reactor and in
 /// a Gradle build alike the jar is vendored all the same, with a degraded
 /// warning that names the jar, the class and the copy, on the first run
-/// and on an in-sync one; `vendor --check` passes, since the artifact
-/// holds every file of the patch; and `vex` does not attest the package,
-/// with or without `--no-verify`. A revert restores every byte.
+/// and on an in-sync one; `vendor --check` passes and `repair` rebuilds
+/// nothing, since the artifact holds every file of the patch; and `vex`
+/// does not attest the package, with or without `--no-verify`. A revert
+/// restores every byte.
 #[test]
 fn multi_release_unpatched_copy_degrades_vendor_and_withholds_vex() {
     const SAID: &str = "reason: multi_release_unpatched_copy: foo-1.0.jar carries an unpatched \
@@ -1390,6 +1391,11 @@ fn multi_release_unpatched_copy_degrades_vendor_and_withholds_vex() {
             assert!(env.to_string().contains(SAID), "{run}: {env}");
         }
         ok(root, &["vendor", "--check"]);
+        // Nor is it an artifact for `repair` to rebuild.
+        let vendored = snapshot(root);
+        let env = ok(root, &["repair"]);
+        assert_eq!(env["summary"]["rebuilt"], 0, "{env}");
+        assert_eq!(snapshot(root), vendored);
         let vex = root.join("vex.json");
         for no_verify in [false, true] {
             let mut args = vec![
