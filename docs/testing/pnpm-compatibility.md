@@ -329,10 +329,16 @@ registry route gives the dependent a new entry as well
 (`<dependent>_<name>@socket-<id>+<version>`), and the dependent's old entry
 keeps its link to the old `<name>@<version>` entry (pnpm 11.29.0 and
 12.25.1). Vendored mode keeps the dependent's entry and points its link at
-the new one (pnpm 8.15.9, 9.15.9, 10.34.9 and 12.25.1). pnpm 12.25.1 writes
-the path of the store entry into each `.bin` shim and rewrites the shim on
-that install; pnpm 8.15.9, 9.15.9, 10.34.9 and 11.29.0 start a bin through
-the package link beside the shim.
+the new one (pnpm 8.15.9, 9.15.9, 10.34.9 and 12.25.1).
+
+pnpm writes the path of a store entry into `.bin` launchers: 12.25.1 into
+each one, 11.29.0 into those inside a dependent's own `node_modules` (the
+importer's and the hoist directory's go through the package link beside
+them, as on pnpm 8.15.9, 9.15.9 and 10.34.9). The install rewrites them.
+Measured with a patched package that ships a command and has a dependent
+(`json5@1.0.1`), in a single project and a workspace, hosted and vendored,
+on 11.29.0 and 12.25.1: after the install the only file that names the
+upstream entry's directory is the launcher inside that entry itself.
 
 `vex` and `apply --check` judge the copies the install links. For a package
 version that sits in two entries of one store they read every link below

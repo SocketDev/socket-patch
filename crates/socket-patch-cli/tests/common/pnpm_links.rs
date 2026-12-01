@@ -71,6 +71,52 @@ pub fn reachable_store_entries(tree: &Path, store: &Path) -> BTreeSet<String> {
     }
 }
 
+/// The regular files below `tree` that spell out the directory of one of
+/// the entries `entries` of the virtual store `store` (`<entry>/`), read
+/// in every real directory but `.git` and those entries themselves. pnpm
+/// writes such a path into the launcher of a package's command
+/// (`node_modules/.bin`), where no link shows it.
+pub fn files_naming_store_entries(
+    tree: &Path,
+    store: &Path,
+    entries: &BTreeSet<String>,
+) -> Vec<PathBuf> {
+    let tree = std::fs::canonicalize(tree).unwrap();
+    let store = std::fs::canonicalize(store).unwrap();
+    let needles: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|entry| format!("{entry}/").into_bytes())
+        .collect();
+    let mut naming = Vec::new();
+    let mut dirs = vec![tree.clone()];
+    while let Some(dir) = dirs.pop() {
+        for child in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{dir:?}: {e}")) {
+            let child = child.unwrap();
+            let kind = child.file_type().unwrap();
+            let path = child.path();
+            if kind.is_dir() {
+                let skipped = path == tree.join(".git")
+                    || entries.iter().any(|entry| path == store.join(entry));
+                if !skipped {
+                    dirs.push(path);
+                }
+            } else if kind.is_file() {
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+                let names = |needle: &Vec<u8>| {
+                    bytes
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_slice())
+                };
+                if needles.iter().any(names) {
+                    naming.push(path);
+                }
+            }
+        }
+    }
+    naming.sort();
+    naming
+}
+
 /// The entries of the virtual store `store` that hold the package `name`
 /// as a real directory whose `file` satisfies `holds`.
 pub fn store_entries_holding(

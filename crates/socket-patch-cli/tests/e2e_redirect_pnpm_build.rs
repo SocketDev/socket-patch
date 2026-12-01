@@ -1251,11 +1251,13 @@ struct RoutePackage {
 /// The packages the default registry of the registry-route legs serves:
 /// `peer-user` has a peer dependency and a dependency of its own (the
 /// shape a bare registry declaration loses on `pnpm add`), `leaf` is
-/// reached only through other packages, `extra` is there to be added.
+/// reached only through other packages and ships a command (pnpm writes
+/// the path of its store entry into the command's launchers), `extra` is
+/// there to be added.
 fn route_packages() -> Vec<RoutePackage> {
     let package = |name, fields| RoutePackage { name, fields };
     vec![
-        package("leaf", serde_json::json!({})),
+        package("leaf", serde_json::json!({"bin": {"leaf": "index.js"}})),
         package(
             "mid",
             serde_json::json!({"dependencies": {"leaf": "^1.0.0"}}),
@@ -3573,6 +3575,26 @@ async fn registry_route_in_place_install_is_judged_by_every_link(pm: &str, tag: 
     assert!(
         !reachable.contains(&old_dependents[0]),
         "{tag}: nothing links the old entry of the peer-dependent package: {reachable:?}"
+    );
+    // A launcher of `leaf`'s command spells out the path of a store entry,
+    // which no link shows. The install rewrote each one: they name the
+    // entry of the patch's registry, and no file outside the upstream
+    // entries names one of those.
+    let mut upstream_entries = unpatched("leaf");
+    upstream_entries.extend(unpatched("peer-user"));
+    upstream_entries.insert(old_dependents[0].clone());
+    let naming = pnpm_links::files_naming_store_entries(&proj, &store, &upstream_entries);
+    assert!(
+        naming.is_empty(),
+        "{tag}: a file names the directory of an upstream entry ({upstream_entries:?}): {naming:?}"
+    );
+    let routed_leaf = std::collections::BTreeSet::from([format!("leaf@{}+1.0.0", leaf.alias())]);
+    let launchers = pnpm_links::files_naming_store_entries(&proj, &store, &routed_leaf);
+    assert!(
+        launchers
+            .iter()
+            .any(|file| file.ends_with(".bin/leaf")),
+        "{tag}: a launcher of leaf's command must name the routed entry: {launchers:?}"
     );
     let (code, attested, stderr) = route_vex(&proj, &server);
     assert_eq!(code, 0, "{tag}: vex after the in-place install:\n{stderr}");
