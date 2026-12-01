@@ -1629,8 +1629,10 @@ pub async fn run(args: GetArgs) -> i32 {
                 crawl_ecosystems_for_name(&args.common.crawler_options(), only).await;
             // Agent mode patches installed copies in place: a gem `apply`
             // has no copy to write for is not installed for this project,
-            // so its name resolves to nothing (#2313).
-            if mode == super::scan::ScanMode::Agent {
+            // so its name resolves to nothing (#2313). `--save-only`
+            // applies nothing, and records by name as it does by purl or
+            // advisory.
+            if mode == super::scan::ScanMode::Agent && !args.save_only {
                 let unloaded = crate::ecosystem_dispatch::gems_apply_never_writes(
                     all_packages
                         .iter()

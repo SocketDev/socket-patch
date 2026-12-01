@@ -87,6 +87,21 @@ async fn name_of_a_foreign_gem_matches_no_installed_package() {
     assert_eq!(std::fs::read(&home_file).unwrap(), RACK.before());
 }
 
+/// `get rack --save-only` records a patch and applies nothing, so it has
+/// no installed copy to ask for: the name resolves from the crawl as it
+/// always did, and the patch is recorded, as by advisory or by purl.
+#[tokio::test]
+async fn save_only_records_a_foreign_gem_by_name() {
+    let (project, home_file) = project_beside(&RACK);
+    let mock = MockServer::start().await;
+    RACK.mount(&mock).await;
+
+    let (code, stdout, stderr) = get(&project, &mock.uri(), "rack", &["--save-only"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(project.manifest_purls(), vec![RACK.record()]);
+    assert_eq!(std::fs::read(&home_file).unwrap(), RACK.before());
+}
+
 /// `get <GHSA>` for an advisory patched in `rack 3.1.0`, with that version
 /// only in the gem home: narrowed away as not installed here, the calm
 /// skip a version installed nowhere gets. No download, no record, exit 0.
