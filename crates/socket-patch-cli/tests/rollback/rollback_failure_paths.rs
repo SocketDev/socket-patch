@@ -482,6 +482,93 @@ fn bun_orphaned_store_entry_is_still_rolled_back() {
     );
 }
 
+/// #2353: pnpm keeps a store entry it no longer uses (pnpm 12 until
+/// `pnpm prune`). A patched `is-number@6.0.0` entry the project has since
+/// moved off (an in-place `pnpm install` of 7.0.0 re-linked the importer
+/// to the new entry) is an orphan nothing loads now, but a later install
+/// that resolves back to 6.0.0 re-links it as it is. Rollback must still
+/// restore it, as it restores the entry an in-place install leaves behind
+/// when a package changes its source: leaving an unlinked entry out is
+/// for the checks of the live install (`vex`, `apply --check`) only.
+#[cfg(unix)]
+#[test]
+fn pnpm_store_entry_nothing_links_is_still_rolled_back() {
+    let before: &[u8] = b"module.exports = 'original'\n";
+    let after: &[u8] = b"module.exports = 'original' // PATCHED-2353\n";
+    let (before_hash, after_hash) = (git_sha256(before), git_sha256(after));
+    let purl = "pkg:npm/is-number@6.0.0";
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{ "name": "app", "version": "0.0.0", "dependencies": { "is-number": "7.0.0" } }"#,
+    )
+    .expect("write root package.json");
+    let orphan = install_npm_pkg(
+        root,
+        "node_modules/.pnpm/is-number@6.0.0/node_modules",
+        "is-number",
+        "6.0.0",
+        after,
+    );
+    install_npm_pkg(
+        root,
+        "node_modules/.pnpm/is-number@7.0.0/node_modules",
+        "is-number",
+        "7.0.0",
+        b"module.exports = 7\n",
+    );
+    // What the install records beside the packages (pnpm 12.25.1).
+    std::fs::write(
+        root.join("node_modules/.modules.yaml"),
+        r#"{"hoistedDependencies":{},"hoistPattern":["*"],"layoutVersion":5,"nodeLinker":"isolated","packageManager":"pnpm@12.25.1","publicHoistPattern":[],"virtualStoreDir":".pnpm"}"#,
+    )
+    .expect("install record");
+    std::fs::write(
+        root.join("node_modules/.pnpm/lock.yaml"),
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      is-number:\n        \
+         specifier: 7.0.0\n        version: 7.0.0\n\npackages:\n\n  is-number@7.0.0:\n    \
+         resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  is-number@7.0.0: {}\n",
+    )
+    .expect("current lockfile");
+    std::os::unix::fs::symlink(
+        ".pnpm/is-number@7.0.0/node_modules/is-number",
+        root.join("node_modules/is-number"),
+    )
+    .expect("importer link");
+    let socket = write_socket_manifest(
+        root,
+        &[manifest_entry(
+            purl,
+            "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            &before_hash,
+            &after_hash,
+        )],
+    );
+    common::write_blob(&socket, &before_hash, before);
+    common::write_blob(&socket, &after_hash, after);
+
+    let (code, stdout, stderr) = run(root, &["rollback", "--json", "--offline", "--yes"]);
+    assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(
+        rollback_json::not_installed(&v),
+        json!([]),
+        "the orphaned entry must be found; stdout=\n{stdout}"
+    );
+    assert_eq!(
+        rollback_json::agent_rolled_back(&v),
+        json!([purl]),
+        "stdout=\n{stdout}"
+    );
+    assert_eq!(
+        std::fs::read(orphan.join("index.js")).expect("read orphan index.js"),
+        before,
+        "the orphaned entry must be restored; stdout=\n{stdout}\nstderr=\n{stderr}"
+    );
+}
+
 /// A ledger entry whose ecosystem has no vendor backend in this build
 /// fails the vendored leg: exit 1, the purl + error in `vendoredFailed`
 /// with `vendor_revert_failed`, and the manifest entry retained

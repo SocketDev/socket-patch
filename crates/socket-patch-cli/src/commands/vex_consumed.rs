@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(test))]
 use socket_patch_core::crawlers::npm_crawler::with_store_peer_variant_copies;
+use socket_patch_core::crawlers::npm_crawler::LiveStoreEntries;
 use socket_patch_core::crawlers::{
     CargoCrawler, CrawlerOptions, Ecosystem, GoCrawler, MavenCrawler,
 };
@@ -65,7 +66,9 @@ use crate::ecosystem_dispatch::{
 /// the installed-tree lookup. `installed` is that lookup's every-copy
 /// result ([`crate::ecosystem_dispatch::find_manifest_package_copies_reusing`] over
 /// the record view, which holds every hosted purl), including npm store
-/// variants. The shared-location ecosystems read it instead of crawling
+/// variants, and `live` the judgement of the npm stores' live entries that
+/// lookup made, which this one shares: it drops no copy that lookup kept.
+/// The shared-location ecosystems read it instead of crawling
 /// the tree a second time. `prior`
 /// (embedded hosted `scan --vex` only) is scan's npm crawl of the same
 /// tree: the identity fallback takes its packages instead of crawling the
@@ -75,6 +78,7 @@ pub(crate) async fn hosted_consumed_copies(
     hosted: &BTreeMap<String, HostedWiring>,
     installed: &HashMap<String, Vec<PathBuf>>,
     prior: Option<&NpmCrawlSnapshot>,
+    live: &mut LiveStoreEntries,
 ) -> HashMap<String, HostedCopies> {
     let mut out = HashMap::new();
     if hosted.is_empty() {
@@ -115,10 +119,10 @@ pub(crate) async fn hosted_consumed_copies(
                 },
             );
         }
-        // An orphaned Bun store entry is no consumed copy; the
+        // An orphaned Bun or pnpm store entry is no consumed copy; the
         // installed lookup dropped its own, this drops the ones the alias
         // and identity fallbacks' variant expansion added.
-        socket_patch_core::crawlers::npm_crawler::retain_live_store_copies(
+        live.retain_live_copies(
             out.iter_mut()
                 .filter(|(purl, _)| npm.contains(purl))
                 .map(|(_, copies)| &mut copies.paths),
@@ -464,7 +468,11 @@ mod tests {
         )]);
         VARIANT_INPUTS
             .scope(std::cell::RefCell::new(Vec::new()), async {
-                let mut found = hosted_consumed_copies(common, &hosted, installed, None).await;
+                // The judgement `vex` hands over: the installed lookup's,
+                // made for the scanned directory.
+                let mut live = LiveStoreEntries::new(Some(common.cwd.clone()));
+                let mut found =
+                    hosted_consumed_copies(common, &hosted, installed, None, &mut live).await;
                 let paths = found.remove(&purl).unwrap().paths;
                 let calls = VARIANT_INPUTS.with(|inputs| inputs.borrow().clone());
                 (paths, calls)
