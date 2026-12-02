@@ -35,10 +35,19 @@ pub(crate) fn matches(name: &str, package: &str, version: &str) -> bool {
         })
 }
 
+/// The members of the Python distribution `bytes`, named `name`. A
+/// distribution past a limit its reader holds it to fails with the tag
+/// `vendor_artifact_too_large`, whichever archive it is;
+/// [`super::verify::archive_limit_exceeded`] says which limit.
 pub(crate) fn read_members(bytes: &[u8], name: &str) -> Result<HashMap<String, Vec<u8>>, String> {
     let members = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        crate::patch::package::read_sdist_tar_bytes_to_map_strict(bytes)
-            .map_err(|e| e.to_string())?
+        crate::patch::package::read_sdist_tar_bytes_to_map_strict(bytes).map_err(|e| {
+            if e.is_too_large() {
+                super::verify::ARTIFACT_TOO_LARGE.to_string()
+            } else {
+                e.to_string()
+            }
+        })?
     } else {
         super::verify::read_zip_bytes_to_map_strict(bytes)?
     };
@@ -182,9 +191,25 @@ mod tests {
         assert!(read_members(&aliases, "six-1.tar.gz").is_err());
         let link = tar(&[("six-1/six.py", b"", tar::EntryType::Symlink)]);
         assert!(read_members(&link, "six-1.tar.gz").is_err());
+        // A member past the 16 MiB one member was once held to is read.
         let bytes = vec![0; 16 * 1024 * 1024 + 1];
+        let large = tar(&[("six-1/six.py", &bytes, tar::EntryType::Regular)]);
+        assert_eq!(
+            read_members(&large, "six-1.tar.gz").unwrap()["six.py"].len(),
+            bytes.len()
+        );
+        // One that takes the archive past what its own size allows is too
+        // large, by the tag a wheel past a limit fails with.
+        let bytes = vec![0; 80 * 1024 * 1024];
         let oversized = tar(&[("six-1/six.py", &bytes, tar::EntryType::Regular)]);
-        assert!(read_members(&oversized, "six-1.tar.gz").is_err());
+        assert_eq!(
+            read_members(&oversized, "six-1.tar.gz").unwrap_err(),
+            "vendor_artifact_too_large"
+        );
+        assert!(
+            crate::vendor::verify::archive_limit_exceeded(&oversized, "six-1.tar.gz")
+                .starts_with("it unpacks to at least 81 MiB, over 100 times its own size ("),
+        );
     }
 
     #[test]

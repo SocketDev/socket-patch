@@ -148,6 +148,59 @@ fn rollback_prompt(manifest: usize, vendored: usize, hosted: usize, orphans: usi
     as_question(&join_clauses(&clauses))
 }
 
+/// The PyPI `RECORD` warnings of `results` (`pypi_record_stale`: rows that
+/// could not be put back, or that do not describe a restored file), each
+/// with the manifest key of its package. They are the only sidecar
+/// advisories `rollback` and `remove` report outside `sidecars[]`: no
+/// other ecosystem's advisory is printed by either, whatever its severity
+/// (an error-severity record is its package's failure and is reported with
+/// it).
+fn sidecar_warnings(
+    results: &[RollbackResult],
+) -> impl Iterator<Item = (&str, &socket_patch_core::patch::sidecars::SidecarAdvisory)> {
+    use socket_patch_core::patch::sidecars::{SidecarAdvisoryCode, SidecarSeverity};
+    results.iter().filter_map(|result| {
+        let advisory = result.sidecar.as_ref()?.advisory.as_ref()?;
+        (advisory.code == SidecarAdvisoryCode::PypiRecordStale
+            && advisory.severity == SidecarSeverity::Warning)
+            .then_some((result.package_key.as_str(), advisory))
+    })
+}
+
+/// The human lines of the [`sidecar_warnings`] of `results`, without the
+/// `Warning: ` label: one for each thing said, naming the packages it is
+/// said of, as `apply` words them ([`crate::ui::sidecar_advisory_lines`]).
+/// `rollback` and `remove` print these; under `--json` they are rollback's
+/// `sidecars[]` and remove's `warnings[]` ([`sidecar_run_warnings`]).
+pub(crate) fn sidecar_warning_lines(results: &[RollbackResult]) -> Vec<String> {
+    crate::ui::sidecar_advisory_lines(sidecar_warnings(results))
+        .into_iter()
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// The [`sidecar_warnings`] of `results` as run warnings, for an envelope
+/// that has no `sidecars[]` (`remove`'s): one for each package, under the
+/// advisory's own code (`pypi_record_stale`) and with the package named
+/// in the detail as rollback's other per-package warnings name it
+/// (`<purl>: <message>`). Two copies of a package that say the same are
+/// one warning.
+pub(crate) fn sidecar_run_warnings(results: &[RollbackResult]) -> Vec<(String, String)> {
+    let mut warnings: Vec<(String, String)> = Vec::new();
+    for (package_key, advisory) in sidecar_warnings(results) {
+        // The code as `sidecars[]` spells it.
+        let code = serde_json::to_value(advisory.code)
+            .ok()
+            .and_then(|code| code.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let warning = (code, format!("{package_key}: {}", advisory.message));
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    warnings
+}
+
 /// `Error: Failed to roll back <purl>: <why>` — the per-package failure
 /// line `--silent` runs print inline (their summary is muted).
 pub(crate) fn format_rollback_failure(purl: &str, why: &str) -> String {
@@ -3002,6 +3055,14 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
                     run_warnings.extend(codes.iter().map(|c| (c.to_string(), detail.clone())));
                 }
             }
+            // A restored package's PyPI `RECORD` warning is `sidecars[]`
+            // under `--json`; a person reads it here. No other sidecar
+            // advisory is printed by a rollback.
+            human_warnings.extend(
+                sidecar_warning_lines(&results)
+                    .into_iter()
+                    .map(|line| ("sidecar_advisory".to_string(), line)),
+            );
 
             // ── status / exit ────────────────────────────────────────────
             // Not-installed entries never flip the exit code (see
@@ -7242,6 +7303,76 @@ mod tests {
         assert!(!bun_reinstall_advised(
             ["redirect_vlt_reinstall_required"].into_iter()
         ));
+    }
+
+    /// The `RECORD` warning of restored packages is one line that names
+    /// them as `apply` names them: by the purl in display form, not by the
+    /// manifest key (`1.0%2Bcpu`). Two copies of one package name it once;
+    /// an error-severity record is the package's failure, printed with it.
+    #[test]
+    fn sidecar_warning_lines_name_the_packages_by_their_display_purls() {
+        use socket_patch_core::patch::sidecars::{
+            SidecarAdvisory, SidecarAdvisoryCode, SidecarRecord, SidecarSeverity,
+        };
+        let restored = |purl: &str, path: &str, severity| RollbackResult {
+            package_key: purl.to_string(),
+            package_path: path.to_string(),
+            success: true,
+            files_verified: Vec::new(),
+            files_rolled_back: vec!["foo/mod.py".to_string()],
+            error: None,
+            sidecar: Some(SidecarRecord {
+                purl: purl.to_string(),
+                ecosystem: "pypi".to_string(),
+                files: Vec::new(),
+                advisory: Some(SidecarAdvisory {
+                    code: SidecarAdvisoryCode::PypiRecordStale,
+                    severity,
+                    message: "PyPI: .dist-info/RECORD could not be put back.".to_string(),
+                }),
+            }),
+        };
+        let warning = SidecarSeverity::Warning;
+        let results = [
+            restored("pkg:pypi/foo@1.0%2Bcpu", "/venv-a", warning),
+            restored("pkg:pypi/foo@1.0%2Bcpu", "/venv-b", warning),
+            restored("pkg:pypi/bar@2.0", "/venv-a", warning),
+            restored("pkg:pypi/baz@3.0", "/venv-a", SidecarSeverity::Error),
+            failed_rb("pkg:pypi/qux@4.0"),
+        ];
+        assert_eq!(
+            sidecar_warning_lines(&results),
+            [
+                "2 packages (pkg:pypi/foo@1.0+cpu, pkg:pypi/bar@2.0): PyPI: .dist-info/RECORD \
+              could not be put back."
+            ]
+        );
+        assert_eq!(
+            sidecar_warning_lines(&results[..2]),
+            ["pkg:pypi/foo@1.0+cpu: PyPI: .dist-info/RECORD could not be put back."]
+        );
+        // For an envelope without `sidecars[]`: one warning per package,
+        // under the advisory's code, the package by its manifest key.
+        let coded = |purl: &str| {
+            (
+                "pypi_record_stale".to_string(),
+                format!("{purl}: PyPI: .dist-info/RECORD could not be put back."),
+            )
+        };
+        assert_eq!(
+            sidecar_run_warnings(&results),
+            [coded("pkg:pypi/foo@1.0%2Bcpu"), coded("pkg:pypi/bar@2.0")]
+        );
+
+        // Only a `RECORD` warning: another ecosystem's advisory is not
+        // printed by `rollback` or `remove`, whatever its severity.
+        let mut gem = restored("pkg:gem/rails@7.1.0", "/gems/rails-7.1.0", warning);
+        if let Some(advisory) = gem.sidecar.as_mut().and_then(|r| r.advisory.as_mut()) {
+            advisory.code = SidecarAdvisoryCode::GemBundleInstallReverts;
+        }
+        let gem = [gem];
+        assert!(sidecar_warning_lines(&gem).is_empty());
+        assert!(sidecar_run_warnings(&gem).is_empty());
     }
 
     // ── v5.0 envelope (build_rollback_envelope) ─────────────────────────

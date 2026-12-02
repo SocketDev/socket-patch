@@ -168,14 +168,18 @@ fn find_sidecar_record<'a>(env: &'a serde_json::Value, ecosystem: &str) -> &'a s
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// PyPI — advisory-only, code = pypi_record_stale
+// PyPI — `.dist-info/RECORD` rows rewritten; code = pypi_record_stale
+// when they cannot be
 // ─────────────────────────────────────────────────────────────────────
 
-/// Without `--json` a sidecar advisory is a `Warning:` line on stderr,
-/// the same advisory of two packages printed once; `--silent` mutes it,
-/// and a run that writes nothing has none to print.
+/// Without `--json` a sidecar advisory is a `Warning:` line on stderr.
+/// Packages that are told the same thing share one line, which names them:
+/// four distributions with no `RECORD` are one warning that names the first
+/// three and counts the fourth. `--silent` mutes it, and a run that writes
+/// nothing has none to print.
 #[test]
 fn sidecar_advisory_is_printed_in_human_output() {
+    const NAMES: [&str; 4] = ["certifi", "idna", "requests", "urllib3"];
     let tmp = tempfile::tempdir().expect("tempdir");
     let cwd = tmp.path();
     let site_packages = cwd.join("site-packages");
@@ -183,7 +187,7 @@ fn sidecar_advisory_is_printed_in_human_output() {
     let (before, after) = (git_sha256(original), git_sha256(patched));
     let socket_dir = cwd.join(".socket");
     let mut patches = serde_json::Map::new();
-    for name in ["requests", "urllib3"] {
+    for name in NAMES {
         let dist_info = site_packages.join(format!("{name}-2.28.0.dist-info"));
         std::fs::create_dir_all(&dist_info).unwrap();
         std::fs::write(
@@ -223,14 +227,27 @@ fn sidecar_advisory_is_printed_in_human_output() {
         args.extend_from_slice(extra);
         run_with_env(cwd, &args, &[])
     };
-    let advisories = |stderr: &str| stderr.matches("Warning: PyPI: run `pip check`").count();
+    let advisories = |stderr: &str| {
+        stderr
+            .matches("RECORD was not rewritten: the distribution has no .dist-info/RECORD.")
+            .count()
+    };
 
     let (code, stdout, stderr) = apply(&[]);
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(
         advisories(&stderr),
         1,
-        "one advisory for the two packages.\nstderr:\n{stderr}"
+        "one advisory for the four packages.\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Warning: 4 packages (pkg:pypi/certifi@2.28.0, pkg:pypi/idna@2.28.0, \
+             pkg:pypi/requests@2.28.0 and 1 more): PyPI: `pip install --force-reinstall` or `uv \
+             pip install --reinstall` will revert these patches. RECORD was not rewritten: the \
+             distribution has no .dist-info/RECORD.\n"
+        ),
+        "the line names the packages.\nstderr:\n{stderr}"
     );
 
     // Everything is already patched: nothing written, nothing to advise.
@@ -238,7 +255,7 @@ fn sidecar_advisory_is_printed_in_human_output() {
     assert_eq!(code, 0, "stderr:\n{stderr}");
     assert_eq!(advisories(&stderr), 0, "stderr:\n{stderr}");
 
-    for name in ["requests", "urllib3"] {
+    for name in NAMES {
         std::fs::write(site_packages.join(format!("{name}.py")), original).unwrap();
     }
     let (code, _, stderr) = apply(&["--silent"]);
@@ -246,13 +263,13 @@ fn sidecar_advisory_is_printed_in_human_output() {
     assert_eq!(advisories(&stderr), 0, "--silent mutes warnings:\n{stderr}");
 }
 
-/// PyPI: patching a file inside a `dist-info`-discovered package
-/// emits a `pypi_record_stale` advisory at severity `warning`.
+/// PyPI: patching a file of a distribution that has no
+/// `.dist-info/RECORD` to rewrite emits a `pypi_record_stale` advisory at
+/// severity `warning`.
 ///
-/// Locks in the contract: PyPI's sidecar path is advisory-only (no
-/// file rewrites yet — `.dist-info/RECORD` rewriter is a follow-up),
-/// `files[]` is present but empty, and the advisory carries the
-/// stable `pypi_record_stale` enum tag.
+/// Locks in the contract of the fallback: `files[]` is present but
+/// empty, the advisory carries the stable `pypi_record_stale` enum tag,
+/// and its message says why nothing was rewritten.
 #[test]
 fn pypi_apply_emits_pypi_record_stale_advisory() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -321,15 +338,1183 @@ fn pypi_apply_emits_pypi_record_stale_advisory() {
         advisory["severity"], "warning",
         "severity contract: pypi advisory is severity=warning"
     );
-    // The advisory message is the operator-facing remediation guidance —
-    // a bare non-empty check would accept any garbage string. Pin the
-    // stable, load-bearing tokens the production constant carries: the
-    // `pip check` instruction and the `.dist-info/RECORD` it points at.
+    // The advisory message is the operator-facing guidance: what undoes
+    // the patch, and why `RECORD` was not rewritten. It names no tool for
+    // checking `RECORD` (`pip check` compares requirements, not hashes).
     let msg = advisory["message"].as_str().unwrap_or("");
-    assert!(
-        msg.contains("pip check") && msg.contains("RECORD"),
-        "pypi advisory.message must guide the operator to `pip check` the .dist-info/RECORD; got {msg:?}"
+    assert_eq!(
+        msg,
+        "PyPI: `pip install --force-reinstall` or `uv pip install --reinstall` will revert \
+         these patches. RECORD was not rewritten: the distribution has no .dist-info/RECORD."
     );
+    assert!(
+        !dist_info.join("RECORD").exists(),
+        "a RECORD the installer did not write is not created"
+    );
+}
+
+/// The urlsafe, unpadded base64 sha256 a `RECORD` row carries.
+fn record_digest(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(bytes))
+}
+
+/// The row an installer writes for `path` holding `bytes`.
+fn record_row(path: &str, bytes: &[u8]) -> String {
+    format!("{path},sha256={},{}", record_digest(bytes), bytes.len())
+}
+
+const RECORD_ORIGINAL: &[u8] = b"def get(url):\n    return fetch(url)\n";
+const RECORD_PATCHED: &[u8] = b"def get(url):\n    return fetch(checked(url))\n";
+const RECORD_ADDED: &[u8] = b"def checked(url):\n    return url\n";
+const RECORD_PURL: &str = "pkg:pypi/requests@2.28.0";
+const RECORD_REL: &str = "requests-2.28.0.dist-info/RECORD";
+
+/// `requests` 2.28.0 as pip installs it into `site_packages` (a `RECORD`
+/// with CRLF rows, `rows` being the row of `requests/api.py`), and a
+/// manifest in `cwd/.socket` whose patch replaces `requests/api.py` and
+/// adds `requests/_checked.py`, with every blob an offline apply and
+/// rollback read. Returns the `RECORD` text.
+fn pip_install_with_record_and_patch(cwd: &Path, site_packages: &Path, api_row: &str) -> String {
+    let dist_info = site_packages.join("requests-2.28.0.dist-info");
+    std::fs::create_dir_all(&dist_info).unwrap();
+    std::fs::create_dir_all(site_packages.join("requests")).unwrap();
+    let metadata = "Metadata-Version: 2.1\nName: requests\nVersion: 2.28.0\n";
+    std::fs::write(dist_info.join("METADATA"), metadata).unwrap();
+    std::fs::write(dist_info.join("INSTALLER"), "pip\n").unwrap();
+    std::fs::write(site_packages.join("requests").join("__init__.py"), b"").unwrap();
+    std::fs::write(
+        site_packages.join("requests").join("api.py"),
+        RECORD_ORIGINAL,
+    )
+    .unwrap();
+    let record = [
+        "requests/__pycache__/api.cpython-312.pyc,,".to_string(),
+        record_row("requests-2.28.0.dist-info/INSTALLER", b"pip\n"),
+        record_row("requests-2.28.0.dist-info/METADATA", metadata.as_bytes()),
+        format!("{RECORD_REL},,"),
+        record_row("requests/__init__.py", b""),
+        api_row.to_string(),
+    ]
+    .map(|row| format!("{row}\r\n"))
+    .concat();
+    std::fs::write(dist_info.join("RECORD"), &record).unwrap();
+
+    let socket_dir = cwd.join(".socket");
+    write_minimal_manifest(
+        &socket_dir,
+        RECORD_PURL,
+        "20000001-0000-4001-8001-000000000009",
+        &[
+            PatchEntry {
+                file_name: "package/requests/api.py",
+                before_hash: &git_sha256(RECORD_ORIGINAL),
+                after_hash: &git_sha256(RECORD_PATCHED),
+            },
+            PatchEntry {
+                file_name: "package/requests/_checked.py",
+                before_hash: "",
+                after_hash: &git_sha256(RECORD_ADDED),
+            },
+        ],
+    );
+    for blob in [RECORD_ORIGINAL, RECORD_PATCHED, RECORD_ADDED] {
+        write_blob(&socket_dir, &git_sha256(blob), blob);
+    }
+    record
+}
+
+/// `socket-patch <command> --json` on the fixture above, with `extra`
+/// flags and child-only `env`; the exit code and the parsed envelope.
+fn record_run(
+    cwd: &Path,
+    site_packages: &Path,
+    command: &str,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> (i32, serde_json::Value) {
+    let mut args = vec![
+        command,
+        "--json",
+        "--offline",
+        "--cwd",
+        cwd.to_str().unwrap(),
+        "--global-prefix",
+        site_packages.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    let (code, stdout, stderr) = run_with_env(cwd, &args, env);
+    assert!(
+        !stdout.trim().is_empty(),
+        "`{command}` emitted no JSON.\nstderr:\n{stderr}"
+    );
+    (code, parse_json_envelope(&stdout))
+}
+
+/// `socket-patch <command> --json --yes` on the fixture above with
+/// child-only `env`, for a run that may be killed before it prints its
+/// envelope: the exit code and whatever it wrote to stdout.
+fn record_like_run(
+    cwd: &Path,
+    site_packages: &Path,
+    command: &str,
+    env: &[(&str, &str)],
+) -> (i32, String) {
+    let mut args = vec![
+        command,
+        "--json",
+        "--offline",
+        "--cwd",
+        cwd.to_str().unwrap(),
+        "--global-prefix",
+        site_packages.to_str().unwrap(),
+    ];
+    if command != "apply" {
+        args.push("--yes");
+    }
+    let (code, stdout, _) = run_with_env(cwd, &args, env);
+    (code, stdout)
+}
+
+/// The sorted names in the `.dist-info` of the fixture above.
+fn dist_info_names(site_packages: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(site_packages.join("requests-2.28.0.dist-info"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A stub of the Socket API that serves `blob` at any path ending in
+/// `/patches/blob/<hash>` and 404 otherwise: what `rollback` downloads a
+/// before-blob from. The accept thread dies with the test process.
+fn serve_blob(hash: String, blob: Vec<u8>) -> u16 {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub server");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        head.extend_from_slice(&buf[..n]);
+                        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let head = String::from_utf8_lossy(&head).to_string();
+            let path = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("");
+            let response = if path.ends_with(&format!("/patches/blob/{hash}")) {
+                let mut found = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    blob.len()
+                )
+                .into_bytes();
+                found.extend_from_slice(&blob);
+                found
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            };
+            let _ = stream.write_all(&response);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    port
+}
+
+/// The `sidecars[]` of an envelope (`[]` when the key is absent).
+fn sidecars(env: &serde_json::Value) -> Vec<serde_json::Value> {
+    env.get("sidecars")
+        .and_then(|sidecars| sidecars.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// PyPI: an apply rewrites the `RECORD` row of the file it patched and
+/// lists the file it added, reported like cargo's checksum rewrite
+/// (`files: [{path, action: rewritten}]`, no advisory); a dry run and a
+/// second apply change nothing; and a rollback gives `RECORD` back byte
+/// for byte, CRLF rows included.
+#[test]
+fn pypi_apply_rewrites_record_rows_and_rollback_restores_them() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    let site_packages = cwd.join("site-packages");
+    let original = pip_install_with_record_and_patch(
+        cwd,
+        &site_packages,
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+    );
+    let record_path = site_packages.join(RECORD_REL);
+    let read_record = || String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap();
+    let api = site_packages.join("requests").join("api.py");
+    let added = site_packages.join("requests").join("_checked.py");
+
+    // A dry run writes nothing, `RECORD` included.
+    let (code, env) = record_run(cwd, &site_packages, "apply", &["--dry-run"], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(read_record(), original);
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_ORIGINAL);
+    assert!(sidecars(&env).is_empty(), "{env}");
+
+    let env = apply_and_parse(cwd, &site_packages, &[]);
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_PATCHED);
+    assert_eq!(std::fs::read(&added).unwrap(), RECORD_ADDED);
+    let record = find_sidecar_record(&env, "pypi");
+    assert_sidecar_joins_applied_event(&env, record);
+    assert_eq!(record["purl"], RECORD_PURL);
+    assert_eq!(
+        record["files"],
+        serde_json::json!([{ "path": RECORD_REL, "action": "rewritten" }]),
+        "the RECORD rewrite is reported like cargo's checksum rewrite; got {record}"
+    );
+    assert!(
+        record.get("advisory").is_none(),
+        "a RECORD brought in line carries no advisory; got {record}"
+    );
+    // Only the row of the patched file changed, in place; the added file
+    // is listed after the installer's rows; every row keeps its CRLF.
+    let patched = original.replace(
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+        &record_row("requests/api.py", RECORD_PATCHED),
+    ) + &format!("{}\r\n", record_row("requests/_checked.py", RECORD_ADDED));
+    assert_eq!(read_record(), patched);
+
+    // Already patched: no write, no record, and nothing for a person to
+    // read either.
+    let (code, env) = record_run(cwd, &site_packages, "apply", &[], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert!(sidecars(&env).is_empty(), "{env}");
+    assert_eq!(read_record(), patched);
+    let (code, _, stderr) = run_with_env(
+        cwd,
+        &[
+            "apply",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--global-prefix",
+            site_packages.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    // No advisory, under any label or package name.
+    assert!(!stderr.contains("PyPI:"), "stderr:\n{stderr}");
+
+    // The read-only audit finds the patch in place and leaves RECORD be.
+    let (code, env) = record_run(cwd, &site_packages, "apply", &["--check"], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(read_record(), patched);
+
+    // Rollback: the restored file's row is put back, the added file's row
+    // goes with the file.
+    let (code, env) = record_run(cwd, &site_packages, "rollback", &["--yes"], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["status"], "success", "{env}");
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_ORIGINAL);
+    assert!(!added.exists());
+    assert_eq!(
+        read_record(),
+        original,
+        "apply then rollback leaves RECORD byte for byte what pip wrote"
+    );
+    let records = sidecars(&env);
+    assert_eq!(records.len(), 1, "{env}");
+    assert_eq!(records[0]["ecosystem"], "pypi");
+    assert_eq!(
+        records[0]["files"],
+        serde_json::json!([{ "path": RECORD_REL, "action": "rewritten" }])
+    );
+    assert!(records[0].get("advisory").is_none(), "{env}");
+
+    // `remove` rolls back the same way: apply the patch again, then remove
+    // it, and RECORD is what pip wrote once more.
+    pip_install_with_record_and_patch(
+        cwd,
+        &site_packages,
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+    );
+    apply_and_parse(cwd, &site_packages, &[]);
+    assert_eq!(read_record(), patched);
+    let (code, env) = record_run(cwd, &site_packages, "remove", &[RECORD_PURL, "--yes"], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_ORIGINAL);
+    assert!(!added.exists());
+    assert_eq!(read_record(), original);
+}
+
+/// PyPI: a row that does not describe the file as it was before the patch
+/// (here: somebody re-hashed it to other bytes) is not this tool's to
+/// rewrite. The patch still applies; `RECORD` keeps that row, lists the
+/// added file, and the advisory rides beside the rewrite.
+#[test]
+fn pypi_apply_leaves_a_record_row_it_does_not_recognise_and_advises() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    let site_packages = cwd.join("site-packages");
+    let foreign = record_row("requests/api.py", b"somebody else's bytes\n");
+    let original = pip_install_with_record_and_patch(cwd, &site_packages, &foreign);
+    let record_path = site_packages.join(RECORD_REL);
+
+    let env = apply_and_parse(cwd, &site_packages, &[]);
+    assert_eq!(
+        std::fs::read(site_packages.join("requests").join("api.py")).unwrap(),
+        RECORD_PATCHED
+    );
+    let record = find_sidecar_record(&env, "pypi");
+    assert_eq!(
+        record["files"],
+        serde_json::json!([{ "path": RECORD_REL, "action": "rewritten" }])
+    );
+    assert_eq!(record["advisory"]["code"], "pypi_record_stale");
+    assert_eq!(record["advisory"]["severity"], "warning");
+    let message = record["advisory"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("were left as they are"),
+        "the advisory says rows were left alone; got {message:?}"
+    );
+    assert_eq!(
+        String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap(),
+        original.clone() + &format!("{}\r\n", record_row("requests/_checked.py", RECORD_ADDED)),
+        "the foreign row is kept as it was"
+    );
+
+    // The rollback takes back only what the apply wrote.
+    let (code, env) = record_run(cwd, &site_packages, "rollback", &["--yes"], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(
+        String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap(),
+        original
+    );
+}
+
+/// PyPI: a `RECORD` that cannot be written never fails or undoes the
+/// patch (apply), nor the restore (rollback). The run succeeds, the files
+/// are in their target state, `RECORD` holds every byte it held, and the
+/// advisory says what happened. The second commit of each run is the
+/// `RECORD` write (the first is the one patched file).
+#[test]
+fn pypi_record_that_cannot_be_written_fails_neither_apply_nor_rollback() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    let site_packages = cwd.join("site-packages");
+    let original = pip_install_with_record_and_patch(
+        cwd,
+        &site_packages,
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+    );
+    // One patched file, so the commits are countable: drop the added one.
+    write_minimal_manifest(
+        &cwd.join(".socket"),
+        RECORD_PURL,
+        "20000001-0000-4001-8001-000000000009",
+        &[PatchEntry {
+            file_name: "package/requests/api.py",
+            before_hash: &git_sha256(RECORD_ORIGINAL),
+            after_hash: &git_sha256(RECORD_PATCHED),
+        }],
+    );
+    let record_path = site_packages.join(RECORD_REL);
+    let read_record = || String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap();
+    let api = site_packages.join("requests").join("api.py");
+    let fail_record_write = [("SOCKET_PATCH_FAILPOINT", "patch_file_commit@2~fail")];
+
+    let env = apply_and_parse(cwd, &site_packages, &fail_record_write);
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_PATCHED);
+    assert_eq!(read_record(), original);
+    let record = find_sidecar_record(&env, "pypi");
+    assert_eq!(record["files"], serde_json::json!([]));
+    assert_eq!(record["advisory"]["code"], "pypi_record_stale");
+    assert_eq!(record["advisory"]["severity"], "warning");
+    let message = record["advisory"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("RECORD was not rewritten: it could not be written"),
+        "{message:?}"
+    );
+
+    // Bring RECORD in line (rollback, then a clean apply), then fail the
+    // write on the way back.
+    let (code, env) = record_run(cwd, &site_packages, "rollback", &["--yes"], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(read_record(), original);
+    // `rollback` dropped the manifest record with the patch: put it back.
+    write_minimal_manifest(
+        &cwd.join(".socket"),
+        RECORD_PURL,
+        "20000001-0000-4001-8001-000000000009",
+        &[PatchEntry {
+            file_name: "package/requests/api.py",
+            before_hash: &git_sha256(RECORD_ORIGINAL),
+            after_hash: &git_sha256(RECORD_PATCHED),
+        }],
+    );
+    for blob in [RECORD_ORIGINAL, RECORD_PATCHED] {
+        write_blob(&cwd.join(".socket"), &git_sha256(blob), blob);
+    }
+    let env = apply_and_parse(cwd, &site_packages, &[]);
+    assert!(find_sidecar_record(&env, "pypi").get("advisory").is_none());
+    let patched = read_record();
+    assert_ne!(patched, original);
+
+    let (code, env) = record_run(
+        cwd,
+        &site_packages,
+        "rollback",
+        &["--yes"],
+        &fail_record_write,
+    );
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["status"], "success", "{env}");
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_ORIGINAL);
+    assert_eq!(read_record(), patched);
+    let records = sidecars(&env);
+    assert_eq!(records.len(), 1, "{env}");
+    assert_eq!(records[0]["files"], serde_json::json!([]));
+    assert_eq!(records[0]["advisory"]["code"], "pypi_record_stale");
+    assert_eq!(records[0]["advisory"]["severity"], "warning");
+    assert!(
+        records[0]["advisory"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be put back"),
+        "{env}"
+    );
+
+    // A person is told the same, once, on stderr: apply again (cleanly),
+    // then roll back without `--json`.
+    write_minimal_manifest(
+        &cwd.join(".socket"),
+        RECORD_PURL,
+        "20000001-0000-4001-8001-000000000009",
+        &[PatchEntry {
+            file_name: "package/requests/api.py",
+            before_hash: &git_sha256(RECORD_ORIGINAL),
+            after_hash: &git_sha256(RECORD_PATCHED),
+        }],
+    );
+    for blob in [RECORD_ORIGINAL, RECORD_PATCHED] {
+        write_blob(&cwd.join(".socket"), &git_sha256(blob), blob);
+    }
+    // RECORD still describes the patched file (the failed write left it),
+    // which is what this apply writes: nothing to rewrite, nothing said.
+    let env = apply_and_parse(cwd, &site_packages, &[]);
+    assert!(sidecars(&env).is_empty(), "{env}");
+    assert_eq!(read_record(), patched);
+    let (code, stdout, stderr) = run_with_env(
+        cwd,
+        &[
+            "rollback",
+            "--offline",
+            "--yes",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--global-prefix",
+            site_packages.to_str().unwrap(),
+        ],
+        &fail_record_write,
+    );
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        stderr
+            .matches(
+                "Warning: pkg:pypi/requests@2.28.0: PyPI: .dist-info/RECORD could not be put back"
+            )
+            .count(),
+        1,
+        "stderr:\n{stderr}"
+    );
+}
+
+/// PyPI: a patch whose own file list includes the distribution's
+/// `RECORD`. The patch's `RECORD` is written like any of its files; the
+/// rows are not rewritten on top of it, which the advisory says; and the
+/// rollback puts the installer's file back. Neither run fails.
+#[test]
+fn pypi_patch_that_lists_record_itself_applies_and_rolls_back() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    let site_packages = cwd.join("site-packages");
+    let original = pip_install_with_record_and_patch(
+        cwd,
+        &site_packages,
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+    );
+    let shipped = original.replace(
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+        &record_row("requests/api.py", RECORD_PATCHED),
+    );
+    let socket_dir = cwd.join(".socket");
+    write_minimal_manifest(
+        &socket_dir,
+        RECORD_PURL,
+        "20000001-0000-4001-8001-000000000009",
+        &[
+            PatchEntry {
+                file_name: "package/requests/api.py",
+                before_hash: &git_sha256(RECORD_ORIGINAL),
+                after_hash: &git_sha256(RECORD_PATCHED),
+            },
+            PatchEntry {
+                file_name: "package/requests-2.28.0.dist-info/RECORD",
+                before_hash: &git_sha256(original.as_bytes()),
+                after_hash: &git_sha256(shipped.as_bytes()),
+            },
+        ],
+    );
+    for blob in [original.as_bytes(), shipped.as_bytes()] {
+        write_blob(&socket_dir, &git_sha256(blob), blob);
+    }
+    let record_path = site_packages.join(RECORD_REL);
+    let read_record = || String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap();
+    let api = site_packages.join("requests").join("api.py");
+
+    let env = apply_and_parse(cwd, &site_packages, &[]);
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_PATCHED);
+    assert_eq!(read_record(), shipped);
+    let record = find_sidecar_record(&env, "pypi");
+    assert_eq!(record["files"], serde_json::json!([]));
+    assert_eq!(record["advisory"]["code"], "pypi_record_stale");
+    assert!(
+        record["advisory"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the patch replaces .dist-info/RECORD itself"),
+        "{record}"
+    );
+    assert_eq!(
+        dist_info_names(&site_packages),
+        ["INSTALLER", "METADATA", "RECORD"]
+    );
+
+    let (code, env) = record_run(cwd, &site_packages, "rollback", &["--yes"], &[]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["status"], "success", "{env}");
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_ORIGINAL);
+    assert_eq!(read_record(), original);
+    assert!(sidecars(&env).is_empty(), "{env}");
+}
+
+/// `remove` rolls back through the same engine, and says the same on
+/// stderr when `RECORD` could not be put back. Its JSON envelope carries
+/// no `sidecars[]`, so there the advisory is a warning of the run, under
+/// the advisory's code and naming the package.
+#[test]
+fn pypi_remove_says_when_record_could_not_be_put_back() {
+    let fail_record_write = [("SOCKET_PATCH_FAILPOINT", "patch_file_commit@2~fail")];
+    for json in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path();
+        let site_packages = cwd.join("site-packages");
+        pip_install_with_record_and_patch(
+            cwd,
+            &site_packages,
+            &record_row("requests/api.py", RECORD_ORIGINAL),
+        );
+        // One patched file, so the second commit is the `RECORD` write.
+        write_minimal_manifest(
+            &cwd.join(".socket"),
+            RECORD_PURL,
+            "20000001-0000-4001-8001-000000000009",
+            &[PatchEntry {
+                file_name: "package/requests/api.py",
+                before_hash: &git_sha256(RECORD_ORIGINAL),
+                after_hash: &git_sha256(RECORD_PATCHED),
+            }],
+        );
+        apply_and_parse(cwd, &site_packages, &[]);
+        let patched = std::fs::read(site_packages.join(RECORD_REL)).unwrap();
+
+        let mut args = vec![
+            "remove",
+            RECORD_PURL,
+            "--offline",
+            "--yes",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--global-prefix",
+            site_packages.to_str().unwrap(),
+        ];
+        if json {
+            args.push("--json");
+        }
+        let (code, stdout, stderr) = run_with_env(cwd, &args, &fail_record_write);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(
+            std::fs::read(site_packages.join("requests").join("api.py")).unwrap(),
+            RECORD_ORIGINAL
+        );
+        assert_eq!(
+            std::fs::read(site_packages.join(RECORD_REL)).unwrap(),
+            patched
+        );
+        let warning =
+            "Warning: pkg:pypi/requests@2.28.0: PyPI: .dist-info/RECORD could not be put back";
+        if json {
+            let env = parse_json_envelope(&stdout);
+            assert!(env.get("sidecars").is_none(), "{env}");
+            assert!(!stderr.contains(warning), "stderr:\n{stderr}");
+            let stale: Vec<&serde_json::Value> = env["warnings"]
+                .as_array()
+                .map(|warnings| {
+                    warnings
+                        .iter()
+                        .filter(|w| w["code"] == "pypi_record_stale")
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(stale.len(), 1, "{env}");
+            let detail = stale[0]["detail"].as_str().unwrap_or_default();
+            assert!(
+                detail.starts_with(
+                    "pkg:pypi/requests@2.28.0: PyPI: .dist-info/RECORD could not be put back ("
+                ),
+                "{env}"
+            );
+            assert_eq!(env["status"], "success", "{env}");
+        } else {
+            assert_eq!(stderr.matches(warning).count(), 1, "stderr:\n{stderr}");
+        }
+    }
+}
+
+/// `apply`, `rollback` and `remove` name the package of a `RECORD`
+/// warning the same way: by its purl in display form. The manifest key of
+/// a release with a local version carries the `+` percent-encoded
+/// (`1.0%2Bcpu`); all three print `1.0+cpu`.
+#[test]
+fn pypi_record_warnings_name_the_package_alike_in_apply_rollback_and_remove() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    let site_packages = cwd.join("site-packages");
+    let dist_info = site_packages.join("foo-1.0+cpu.dist-info");
+    std::fs::create_dir_all(&dist_info).unwrap();
+    std::fs::create_dir_all(site_packages.join("foo")).unwrap();
+    std::fs::write(
+        dist_info.join("METADATA"),
+        "Metadata-Version: 2.1\nName: foo\nVersion: 1.0+cpu\n",
+    )
+    .unwrap();
+    std::fs::write(dist_info.join("INSTALLER"), "pip\n").unwrap();
+    // A row somebody else wrote: left by the apply, and still wrong about
+    // the file once the rollback restored it. Both warn.
+    std::fs::write(
+        dist_info.join("RECORD"),
+        format!("{}\r\n", record_row("foo/mod.py", b"other bytes\n")),
+    )
+    .unwrap();
+    let module = site_packages.join("foo").join("mod.py");
+    let purl = "pkg:pypi/foo@1.0%2Bcpu";
+    let socket_dir = cwd.join(".socket");
+    let stage = || {
+        std::fs::write(&module, RECORD_ORIGINAL).unwrap();
+        write_minimal_manifest(
+            &socket_dir,
+            purl,
+            "20000001-0000-4001-8001-00000000000b",
+            &[PatchEntry {
+                file_name: "package/foo/mod.py",
+                before_hash: &git_sha256(RECORD_ORIGINAL),
+                after_hash: &git_sha256(RECORD_PATCHED),
+            }],
+        );
+        for blob in [RECORD_ORIGINAL, RECORD_PATCHED] {
+            write_blob(&socket_dir, &git_sha256(blob), blob);
+        }
+    };
+    let run = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend([
+            "--offline",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--global-prefix",
+            site_packages.to_str().unwrap(),
+        ]);
+        let (code, stdout, stderr) = run_with_env(cwd, &all, &[]);
+        assert_eq!(code, 0, "{args:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        stderr
+    };
+    let named = "Warning: pkg:pypi/foo@1.0+cpu: PyPI: ";
+
+    stage();
+    let stderr = run(&["apply"]);
+    assert_eq!(stderr.matches(named).count(), 1, "apply:\n{stderr}");
+    let stderr = run(&["rollback", "--yes"]);
+    assert_eq!(stderr.matches(named).count(), 1, "rollback:\n{stderr}");
+    assert!(!stderr.contains("%2B"), "rollback:\n{stderr}");
+
+    stage();
+    run(&["apply", "--silent"]);
+    let stderr = run(&["remove", purl, "--yes"]);
+    assert_eq!(stderr.matches(named).count(), 1, "remove:\n{stderr}");
+    assert!(
+        !stderr.contains("Warning: pkg:pypi/foo@1.0%2Bcpu"),
+        "remove:\n{stderr}"
+    );
+}
+
+/// The exit status of a run a crash failpoint stopped.
+const KILLED: i32 = 86;
+
+/// An apply killed partway through a package is finished by the next
+/// apply, as far as `RECORD` can be: after its first file (the added
+/// module is there, with no row, and `api.py` is still the release's), and
+/// after its last (both files patched, `RECORD` still the installer's).
+///
+/// The added file is listed in every case: the patch record says it is
+/// new. The row of `api.py` depends on who replaces the file. When the
+/// second run does (the first case), it reads the file before it writes
+/// it. When the killed run already had (the other two), the row can only
+/// be told from somebody else's by the file's original bytes, the
+/// before-blob, which an apply never downloads. The second case stores
+/// that blob, as a machine that rolled the patch back once holds it, and
+/// the run leaves exactly what an uninterrupted apply leaves. The third
+/// does not, which is what a machine that has only ever applied holds:
+/// the row stays, and every run warns and names the remedy.
+#[test]
+fn pypi_apply_killed_partway_is_finished_by_the_next_apply() {
+    for (kill_after, killed_before_api, before_blob_stored) in [
+        ("patch_file_committed", true, false),
+        ("patch_file_committed@2", false, true),
+        ("patch_file_committed@2", false, false),
+    ] {
+        let case = format!("{kill_after}, before-blob stored: {before_blob_stored}");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path();
+        let site_packages = cwd.join("site-packages");
+        // The fixture stores every blob, the before-blob of `api.py`
+        // among them.
+        let original = pip_install_with_record_and_patch(
+            cwd,
+            &site_packages,
+            &record_row("requests/api.py", RECORD_ORIGINAL),
+        );
+        if !before_blob_stored {
+            std::fs::remove_file(
+                cwd.join(".socket")
+                    .join("blobs")
+                    .join(git_sha256(RECORD_ORIGINAL)),
+            )
+            .unwrap();
+        }
+        let record_path = site_packages.join(RECORD_REL);
+        let read_record = || String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap();
+        let api = site_packages.join("requests").join("api.py");
+        let added = site_packages.join("requests").join("_checked.py");
+
+        let (code, _) = record_like_run(
+            cwd,
+            &site_packages,
+            "apply",
+            &[("SOCKET_PATCH_FAILPOINT", kill_after)],
+        );
+        assert_eq!(code, KILLED, "{case}");
+        assert_eq!(std::fs::read(&added).unwrap(), RECORD_ADDED, "{case}");
+        assert_eq!(
+            std::fs::read(&api).unwrap(),
+            if killed_before_api {
+                RECORD_ORIGINAL
+            } else {
+                RECORD_PATCHED
+            },
+            "{case}"
+        );
+        assert_eq!(read_record(), original, "{case}: RECORD was not reached");
+
+        let (code, env) = record_run(cwd, &site_packages, "apply", &[], &[]);
+        assert_eq!(code, 0, "{case}: {env}");
+        assert_eq!(env["status"], "success", "{case}: {env}");
+        assert_eq!(std::fs::read(&api).unwrap(), RECORD_PATCHED, "{case}");
+        let records = sidecars(&env);
+        assert_eq!(records.len(), 1, "{case}: {env}");
+        assert_eq!(
+            records[0]["files"],
+            serde_json::json!([{ "path": RECORD_REL, "action": "rewritten" }]),
+            "{case}"
+        );
+        let added_row = format!("{}\r\n", record_row("requests/_checked.py", RECORD_ADDED));
+        // Whether the row of `api.py` could be shown to be the patch's.
+        let repaired = killed_before_api || before_blob_stored;
+        if repaired {
+            assert!(records[0].get("advisory").is_none(), "{case}: {env}");
+            assert_eq!(
+                read_record(),
+                original.replace(
+                    &record_row("requests/api.py", RECORD_ORIGINAL),
+                    &record_row("requests/api.py", RECORD_PATCHED),
+                ) + &added_row,
+                "{case}"
+            );
+        } else {
+            assert_eq!(
+                records[0]["advisory"]["code"], "pypi_record_stale",
+                "{case}"
+            );
+            assert!(
+                records[0]["advisory"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(
+                        "`socket-patch rollback --preserve-state` followed by `socket-patch apply`"
+                    ),
+                "{case}: {env}"
+            );
+            assert_eq!(read_record(), original.clone() + &added_row, "{case}");
+        }
+
+        // The killed run's `RECORD` stage and set-aside copy are gone
+        // with it: an uninstall would leave them, and the `.dist-info`.
+        assert_eq!(
+            dist_info_names(&site_packages),
+            ["INSTALLER", "METADATA", "RECORD"],
+            "{case}"
+        );
+
+        // The next run: nothing more to do, or the same warning again.
+        let (code, env) = record_run(cwd, &site_packages, "apply", &[], &[]);
+        assert_eq!(code, 0, "{case}: {env}");
+        let records = sidecars(&env);
+        if repaired {
+            assert!(records.is_empty(), "{case}: {env}");
+        } else {
+            assert_eq!(records.len(), 1, "{case}: {env}");
+            assert_eq!(records[0]["files"], serde_json::json!([]), "{case}");
+            assert_eq!(
+                records[0]["advisory"]["code"], "pypi_record_stale",
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A rollback killed partway through a package is finished by the next
+/// rollback, `RECORD` included: after its first file (the added module is
+/// gone, `api.py` is still patched), and after its last (both restored,
+/// `RECORD` still describing the patched files). Either way the second run
+/// gives back the `RECORD` pip wrote, byte for byte, and then drops the
+/// patch from the manifest: no later run could have repaired it.
+#[test]
+fn pypi_rollback_killed_partway_is_finished_by_the_next_rollback() {
+    for (kill_after, killed_before_api) in [
+        ("patch_file_committed", true),
+        ("patch_file_committed@2", false),
+    ] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path();
+        let site_packages = cwd.join("site-packages");
+        let original = pip_install_with_record_and_patch(
+            cwd,
+            &site_packages,
+            &record_row("requests/api.py", RECORD_ORIGINAL),
+        );
+        let record_path = site_packages.join(RECORD_REL);
+        let read_record = || String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap();
+        let api = site_packages.join("requests").join("api.py");
+        let added = site_packages.join("requests").join("_checked.py");
+        apply_and_parse(cwd, &site_packages, &[]);
+        let patched = read_record();
+
+        let (code, _) = record_like_run(
+            cwd,
+            &site_packages,
+            "rollback",
+            &[("SOCKET_PATCH_FAILPOINT", kill_after)],
+        );
+        assert_eq!(code, KILLED, "{kill_after}");
+        assert!(!added.exists(), "{kill_after}");
+        assert_eq!(
+            std::fs::read(&api).unwrap(),
+            if killed_before_api {
+                RECORD_PATCHED
+            } else {
+                RECORD_ORIGINAL
+            },
+            "{kill_after}"
+        );
+        assert_eq!(
+            read_record(),
+            patched,
+            "{kill_after}: RECORD was not reached"
+        );
+
+        let (code, env) = record_run(cwd, &site_packages, "rollback", &["--yes"], &[]);
+        assert_eq!(code, 0, "{kill_after}: {env}");
+        assert_eq!(env["status"], "success", "{kill_after}: {env}");
+        assert_eq!(
+            std::fs::read(&api).unwrap(),
+            RECORD_ORIGINAL,
+            "{kill_after}"
+        );
+        let records = sidecars(&env);
+        assert_eq!(records.len(), 1, "{kill_after}: {env}");
+        assert_eq!(
+            records[0]["files"],
+            serde_json::json!([{ "path": RECORD_REL, "action": "rewritten" }]),
+            "{kill_after}"
+        );
+        assert!(records[0].get("advisory").is_none(), "{kill_after}: {env}");
+        assert_eq!(read_record(), original, "{kill_after}");
+        // This run drops the patch's record, so no later one would look
+        // here again: nothing of the killed run's `RECORD` write is left.
+        assert_eq!(
+            dist_info_names(&site_packages),
+            ["INSTALLER", "METADATA", "RECORD"],
+            "{kill_after}"
+        );
+    }
+}
+
+/// A rollback rerun that cannot tell whose a row is says so. The rollback
+/// was killed after restoring `api.py`; the blob of the patched bytes is
+/// then gone from `.socket/blobs`, so the row of `api.py` (which carries
+/// the patched hash) cannot be shown to be the patch's. It is left, and
+/// the run that finishes the rollback warns that `RECORD` does not
+/// describe the restored file, in `sidecars[]` and on stderr.
+#[test]
+fn pypi_rollback_rerun_that_cannot_repair_record_says_so() {
+    for json in [true, false] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cwd = tmp.path();
+        let site_packages = cwd.join("site-packages");
+        pip_install_with_record_and_patch(
+            cwd,
+            &site_packages,
+            &record_row("requests/api.py", RECORD_ORIGINAL),
+        );
+        let record_path = site_packages.join(RECORD_REL);
+        apply_and_parse(cwd, &site_packages, &[]);
+        let patched = std::fs::read(&record_path).unwrap();
+        let (code, _) = record_like_run(
+            cwd,
+            &site_packages,
+            "rollback",
+            &[("SOCKET_PATCH_FAILPOINT", "patch_file_committed@2")],
+        );
+        assert_eq!(code, KILLED);
+        for blob in [RECORD_PATCHED, RECORD_ADDED] {
+            std::fs::remove_file(cwd.join(".socket").join("blobs").join(git_sha256(blob))).unwrap();
+        }
+
+        let mut args = vec![
+            "rollback",
+            "--offline",
+            "--yes",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--global-prefix",
+            site_packages.to_str().unwrap(),
+        ];
+        if json {
+            args.push("--json");
+        }
+        let (code, stdout, stderr) = run_with_env(cwd, &args, &[]);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(
+            std::fs::read(&record_path).unwrap(),
+            patched,
+            "rows that cannot be shown to be the patch's are left"
+        );
+        if json {
+            let env = parse_json_envelope(&stdout);
+            let records = sidecars(&env);
+            assert_eq!(records.len(), 1, "{env}");
+            assert_eq!(records[0]["files"], serde_json::json!([]));
+            assert_eq!(records[0]["advisory"]["code"], "pypi_record_stale");
+            assert_eq!(records[0]["advisory"]["severity"], "warning");
+        } else {
+            assert_eq!(
+                stderr
+                    .matches(
+                        "Warning: pkg:pypi/requests@2.28.0: PyPI: .dist-info/RECORD rows of \
+                         restored files do not describe them"
+                    )
+                    .count(),
+                1,
+                "stderr:\n{stderr}"
+            );
+        }
+    }
+}
+
+/// An environment a release without the `RECORD` rewrite patched: the
+/// file is patched, `RECORD` still describes the release's file, and the
+/// machine holds only the patched blob (an apply downloads no other). An
+/// `apply` there cannot tell that row from one somebody else wrote, so it
+/// warns on every run and names the remedy. Followed exactly as worded,
+/// the remedy works: `rollback --preserve-state` downloads the
+/// before-blob, restores the file and keeps the patch's record, and the
+/// `apply` after it brings `RECORD` in line.
+#[test]
+fn pypi_record_an_older_release_left_stale_is_repaired_by_the_remedy_the_warning_names() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    let site_packages = cwd.join("site-packages");
+    let original = pip_install_with_record_and_patch(
+        cwd,
+        &site_packages,
+        &record_row("requests/api.py", RECORD_ORIGINAL),
+    );
+    let socket_dir = cwd.join(".socket");
+    write_minimal_manifest(
+        &socket_dir,
+        RECORD_PURL,
+        "20000001-0000-4001-8001-000000000009",
+        &[PatchEntry {
+            file_name: "package/requests/api.py",
+            before_hash: &git_sha256(RECORD_ORIGINAL),
+            after_hash: &git_sha256(RECORD_PATCHED),
+        }],
+    );
+    let api = site_packages.join("requests").join("api.py");
+    std::fs::write(&api, RECORD_PATCHED).unwrap();
+    for blob in [RECORD_ORIGINAL, RECORD_ADDED] {
+        std::fs::remove_file(socket_dir.join("blobs").join(git_sha256(blob))).unwrap();
+    }
+    let record_path = site_packages.join(RECORD_REL);
+    let read_record = || String::from_utf8(std::fs::read(&record_path).unwrap()).unwrap();
+    let at = [
+        "--cwd",
+        cwd.to_str().unwrap(),
+        "--global-prefix",
+        site_packages.to_str().unwrap(),
+    ];
+    let remedy = "`socket-patch rollback --preserve-state` followed by `socket-patch apply`";
+
+    for run in 0..2 {
+        let (code, stdout, stderr) =
+            run_with_env(cwd, &[&["apply", "--offline"][..], &at[..]].concat(), &[]);
+        assert_eq!(code, 0, "run {run}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            stderr.contains("Warning: pkg:pypi/requests@2.28.0: PyPI:") && stderr.contains(remedy),
+            "run {run}: the warning names the remedy.\nstderr:\n{stderr}"
+        );
+        assert_eq!(read_record(), original, "run {run}");
+    }
+
+    // The remedy. The first command needs the file's original bytes, which
+    // it downloads.
+    let port = serve_blob(git_sha256(RECORD_ORIGINAL), RECORD_ORIGINAL.to_vec());
+    let url = format!("http://127.0.0.1:{port}");
+    let api_at = [
+        "--api-url",
+        &url,
+        "--api-token",
+        "test-token",
+        "--org",
+        "testorg",
+    ];
+    let (code, stdout, stderr) = run_with_env(
+        cwd,
+        &[&["rollback", "--preserve-state"][..], &at[..], &api_at[..]].concat(),
+        &[],
+    );
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_ORIGINAL);
+    assert_eq!(read_record(), original, "the rows are right again");
+    assert!(
+        std::fs::read_to_string(socket_dir.join("manifest.json"))
+            .unwrap()
+            .contains(RECORD_PURL),
+        "the patch is still recorded"
+    );
+
+    let (code, stdout, stderr) =
+        run_with_env(cwd, &[&["apply", "--offline"][..], &at[..]].concat(), &[]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(std::fs::read(&api).unwrap(), RECORD_PATCHED);
+    assert_eq!(
+        read_record(),
+        original.replace(
+            &record_row("requests/api.py", RECORD_ORIGINAL),
+            &record_row("requests/api.py", RECORD_PATCHED),
+        )
+    );
+    assert!(!stderr.contains("Warning:"), "stderr:\n{stderr}");
+}
+
+/// A wheel uv installed into a pixi environment has a `RECORD`, which is
+/// rewritten; what is left to say is that pixi can undo the patch. That
+/// stays, as an `info` note under its own code (`Note:` on stderr), in the
+/// words the warning used there, without the part about the records. A
+/// run that writes nothing has no note.
+#[test]
+fn pixi_wheel_with_a_rewritten_record_keeps_the_reinstall_note() {
+    let release = b"# PIL/TarIO.py as PyPI ships it\n";
+    let note = "PyPI: pixi installed these packages. `pixi reinstall`, or an environment pixi \
+                rebuilds, will revert these patches; run `socket-patch apply` after it.";
+    for json in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = stage_conda_copy(
+            tmp.path(),
+            &CondaCopy {
+                name: "pillow",
+                version: "12.3.0",
+                purl: "pkg:pypi/pillow@12.3.0?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl",
+                installer: Some("uv-pixi"),
+                purelib: false,
+                file: "PIL/TarIO.py",
+                installed: release,
+                release,
+            },
+        );
+        let record = target
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("pillow-12.3.0.dist-info")
+            .join("RECORD");
+        std::fs::write(
+            &record,
+            format!("{}\n", record_row("PIL/TarIO.py", release)),
+        )
+        .unwrap();
+
+        let (code, stdout, stderr) = apply_in(tmp.path(), if json { &["--json"] } else { &[] });
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(std::fs::read(&target).unwrap(), CONDA_PATCHED);
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!("{}\n", record_row("PIL/TarIO.py", CONDA_PATCHED))
+        );
+        if json {
+            let env = parse_json_envelope(&stdout);
+            let record = find_sidecar_record(&env, "pypi");
+            assert_eq!(
+                record["files"],
+                serde_json::json!([{
+                    "path": "pillow-12.3.0.dist-info/RECORD",
+                    "action": "rewritten"
+                }])
+            );
+            assert_eq!(record["advisory"]["code"], "pypi_reinstall_reverts");
+            assert_eq!(record["advisory"]["severity"], "info");
+            assert_eq!(record["advisory"]["message"], note);
+        } else {
+            // Like every advisory but a `RECORD` warning: the message
+            // alone, with no package named.
+            let said: Vec<&str> = stderr.lines().filter(|l| l.contains(note)).collect();
+            assert_eq!(said, [format!("Note: {note}")], "stderr:\n{stderr}");
+            assert!(!stderr.contains("Warning:"), "stderr:\n{stderr}");
+        }
+
+        let (code, stdout, stderr) = apply_in(tmp.path(), &[]);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(!stderr.contains("pixi reinstall"), "stderr:\n{stderr}");
+    }
 }
 
 /// A pixi project as `pixi install` leaves it: `pixi.toml`, `pixi.lock`
@@ -401,12 +1586,108 @@ fn pixi_project_apply_needs_no_activation_and_names_pixi() {
             && stderr.contains("`socket-patch apply`"),
         "stderr:\n{stderr}"
     );
-    assert!(!stderr.contains("pip check"), "stderr:\n{stderr}");
 
     // The second run finds the same copy, already patched.
     let (code, stdout, stderr) = run_with_env(cwd, &["apply", "--cwd", cwd.to_str().unwrap()], &[]);
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(stdout.contains("already patched"), "stdout:\n{stdout}");
+}
+
+/// Two copies conda built, both patched, in one pixi environment. Their
+/// advisory says the same of both: pixi's records still describe the
+/// unpatched files, and what undoes the patch. It is one line for the run,
+/// which names the two packages; a pixi project with fifteen such packages
+/// reads one line, not fifteen.
+#[test]
+fn pixi_project_with_two_conda_built_copies_prints_one_advisory() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cwd = tmp.path();
+    std::fs::write(cwd.join("pixi.toml"), "[workspace]\nname = \"a\"\n").unwrap();
+    let prefix = cwd.join(".pixi").join("envs").join("default");
+    std::fs::create_dir_all(prefix.join("conda-meta")).unwrap();
+    std::fs::write(prefix.join("conda-meta").join("pixi"), "{}").unwrap();
+    let site_packages = if cfg!(windows) {
+        prefix.join("Lib").join("site-packages")
+    } else {
+        prefix.join("lib").join("python3.13").join("site-packages")
+    };
+    let (release, patched) = (b"# as PyPI ships it\n", b"# patched\n");
+    let socket_dir = cwd.join(".socket");
+    let mut patches = serde_json::Map::new();
+    for name in ["certifi", "idna"] {
+        let dist_info = site_packages.join(format!("{name}-1.0.dist-info"));
+        std::fs::create_dir_all(&dist_info).unwrap();
+        std::fs::create_dir_all(site_packages.join(name)).unwrap();
+        std::fs::write(
+            dist_info.join("METADATA"),
+            format!("Metadata-Version: 2.4\nName: {name}\nVersion: 1.0\n"),
+        )
+        .unwrap();
+        std::fs::write(dist_info.join("INSTALLER"), "conda\n").unwrap();
+        std::fs::write(
+            dist_info.join("WHEEL"),
+            "Wheel-Version: 1.0\nRoot-Is-Purelib: true\n",
+        )
+        .unwrap();
+        // conda keeps the `RECORD` the wheel was built with.
+        std::fs::write(
+            dist_info.join("RECORD"),
+            format!("{}\n", record_row(&format!("{name}/core.py"), release)),
+        )
+        .unwrap();
+        std::fs::write(site_packages.join(name).join("core.py"), release).unwrap();
+        patches.insert(
+            format!("pkg:pypi/{name}@1.0"),
+            serde_json::json!({
+                "uuid": format!("20000001-0000-4001-8001-0000000001{:02}", patches.len()),
+                "exportedAt": "2024-01-01T00:00:00Z",
+                "files": { format!("{name}/core.py"): {
+                    "beforeHash": git_sha256(release), "afterHash": git_sha256(patched)
+                } },
+                "vulnerabilities": {},
+                "description": "advisory fixture",
+                "license": "MIT",
+                "tier": "free"
+            }),
+        );
+    }
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    std::fs::write(
+        socket_dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({ "patches": patches })).unwrap(),
+    )
+    .unwrap();
+    write_blob(&socket_dir, &git_sha256(patched), patched);
+
+    let (code, stdout, stderr) = apply_in(cwd, &[]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    for name in ["certifi", "idna"] {
+        assert_eq!(
+            std::fs::read(site_packages.join(name).join("core.py")).unwrap(),
+            patched
+        );
+        // A copy conda built keeps its `RECORD`.
+        assert_eq!(
+            std::fs::read_to_string(
+                site_packages
+                    .join(format!("{name}-1.0.dist-info"))
+                    .join("RECORD")
+            )
+            .unwrap(),
+            format!("{}\n", record_row(&format!("{name}/core.py"), release))
+        );
+    }
+    let line = "Warning: 2 packages (pkg:pypi/certifi@1.0, pkg:pypi/idna@1.0): PyPI: pixi \
+                installed these packages, and its records of them (conda-meta, \
+                .dist-info/RECORD) still describe the unpatched files. `pixi reinstall`, or an \
+                environment pixi rebuilds, will revert these patches; run `socket-patch apply` \
+                after it.\n";
+    assert_eq!(stderr.matches(line).count(), 1, "stderr:\n{stderr}");
+    assert_eq!(
+        stderr.matches("Warning:").count(),
+        1,
+        "one line for the two copies.\nstderr:\n{stderr}"
+    );
 }
 
 /// A conda build is not always the PyPI release byte for byte. A copy whose
@@ -1938,4 +3219,221 @@ fn cargo_apply_rewrites_checksum_and_records_files() {
         record.get("advisory").is_none() || record["advisory"].is_null(),
         "cargo checksum rewrite must not emit an advisory; got {record}"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Human output of the advisories that are not about a PyPI `RECORD`
+// ─────────────────────────────────────────────────────────────────────
+
+/// Check the advisory lines of an `apply` without `--json` against the
+/// records in `env`'s `sidecars[]`, the envelope of the same apply over an
+/// identical fixture: each distinct message is printed once, as label,
+/// colon and message, with no package named. The `pypi_record_stale`
+/// advisory is not looked at: its line names its packages. Returns how
+/// many lines were checked.
+fn assert_advisories_printed_as_their_message(env: &serde_json::Value, stderr: &str) -> usize {
+    let mut messages: Vec<(&str, &str)> = Vec::new();
+    for record in env["sidecars"].as_array().into_iter().flatten() {
+        let advisory = &record["advisory"];
+        let label = match advisory["severity"].as_str() {
+            Some("info") => "Note",
+            Some("warning") => "Warning",
+            _ => continue,
+        };
+        if advisory["code"] == "pypi_record_stale" {
+            continue;
+        }
+        let message = advisory["message"].as_str().expect("advisory.message");
+        if !messages.iter().any(|(_, seen)| *seen == message) {
+            messages.push((label, message));
+        }
+    }
+    for (label, message) in &messages {
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains(message))
+            .collect();
+        assert_eq!(said, [format!("{label}: {message}")], "stderr:\n{stderr}");
+    }
+    messages.len()
+}
+
+/// Without `--json`, the advisory of a gem, of a Go module and of a signed
+/// NuGet package is one `Warning: <message>` line: each distinct message
+/// once for the run, however many packages it is about, and no package
+/// named.
+#[test]
+fn advisories_of_other_ecosystems_are_printed_once_without_a_package_name() {
+    struct Case {
+        code: &'static str,
+        /// The directory `--global-prefix` names, and the variable that
+        /// names it too.
+        root: &'static str,
+        env: Option<&'static str>,
+        /// Each package: its purl, and its patched file under `root`.
+        packages: &'static [(&'static str, &'static str)],
+        /// The key of that file in the patch record.
+        key: &'static str,
+        /// Other files of the fixture, under `root`.
+        files: &'static [(&'static str, &'static str)],
+    }
+    let cases = [
+        Case {
+            code: "gem_bundle_install_reverts",
+            root: "gems",
+            env: None,
+            packages: &[
+                ("pkg:gem/rack@3.0.0", "rack-3.0.0/lib/main.rb"),
+                ("pkg:gem/rails@7.1.0", "rails-7.1.0/lib/main.rb"),
+            ],
+            key: "package/lib/main.rb",
+            files: &[],
+        },
+        Case {
+            code: "go_mod_verify_fails",
+            root: "gomodcache",
+            env: Some("GOMODCACHE"),
+            packages: &[(
+                "pkg:golang/github.com/gin-gonic/gin@v1.9.1",
+                "github.com/gin-gonic/gin@v1.9.1/gin.go",
+            )],
+            key: "package/gin.go",
+            files: &[],
+        },
+        Case {
+            code: "nuget_signed_package_tampered",
+            root: "nuget-packages",
+            env: Some("NUGET_PACKAGES"),
+            packages: &[(
+                "pkg:nuget/Newtonsoft.Json@13.0.3",
+                "newtonsoft.json/13.0.3/payload.txt",
+            )],
+            key: "package/payload.txt",
+            files: &[
+                // The crawler takes a version directory with a `lib/` for a
+                // package.
+                ("newtonsoft.json/13.0.3/lib/.keep", ""),
+                (
+                    "newtonsoft.json/13.0.3/.nupkg.metadata",
+                    r#"{"contentHash":"deadbeef"}"#,
+                ),
+                (
+                    "newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg.sha512",
+                    "abc123",
+                ),
+            ],
+        },
+    ];
+    let (original, patched): (&[u8], &[u8]) = (b"original\n", b"patched\n");
+
+    for case in &cases {
+        let stage = |cwd: &Path| {
+            let root = cwd.join(case.root);
+            let write = |rel: &str, bytes: &[u8]| {
+                let path = root.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            };
+            let mut patches = serde_json::Map::new();
+            for (purl, file) in case.packages {
+                write(file, original);
+                patches.insert(
+                    purl.to_string(),
+                    serde_json::json!({
+                        "uuid": format!("20000009-0000-4009-8009-0000000000{:02}", patches.len()),
+                        "exportedAt": "2024-01-01T00:00:00Z",
+                        "files": { case.key: {
+                            "beforeHash": git_sha256(original),
+                            "afterHash": git_sha256(patched)
+                        } },
+                        "vulnerabilities": {},
+                        "description": "advisory fixture",
+                        "license": "MIT",
+                        "tier": "free"
+                    }),
+                );
+            }
+            for (rel, text) in case.files {
+                write(rel, text.as_bytes());
+            }
+            let socket_dir = cwd.join(".socket");
+            std::fs::create_dir_all(&socket_dir).unwrap();
+            std::fs::write(
+                socket_dir.join("manifest.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({ "patches": patches })).unwrap(),
+            )
+            .unwrap();
+            write_blob(&socket_dir, &git_sha256(patched), patched);
+            root
+        };
+
+        let json = tempfile::tempdir().expect("tempdir");
+        let root = stage(json.path());
+        let root_text = root.to_str().unwrap().to_string();
+        let child_env: Vec<(&str, &str)> = case
+            .env
+            .iter()
+            .map(|name| (*name, root_text.as_str()))
+            .collect();
+        let (code, stdout, stderr) = run_with_env(
+            json.path(),
+            &[
+                "apply",
+                "--json",
+                "--cwd",
+                json.path().to_str().unwrap(),
+                "--global-prefix",
+                &root_text,
+            ],
+            &child_env,
+        );
+        assert_eq!(
+            code, 0,
+            "{}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            case.code
+        );
+        let env = parse_json_envelope(&stdout);
+        let records: Vec<&serde_json::Value> = env["sidecars"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|record| record["advisory"]["code"] == case.code)
+            .collect();
+        assert_eq!(records.len(), case.packages.len(), "{}: {env}", case.code);
+
+        let human = tempfile::tempdir().expect("tempdir");
+        let root = stage(human.path());
+        let root_text = root.to_str().unwrap().to_string();
+        let child_env: Vec<(&str, &str)> = case
+            .env
+            .iter()
+            .map(|name| (*name, root_text.as_str()))
+            .collect();
+        let (code, stdout, stderr) = run_with_env(
+            human.path(),
+            &[
+                "apply",
+                "--cwd",
+                human.path().to_str().unwrap(),
+                "--global-prefix",
+                &root_text,
+            ],
+            &child_env,
+        );
+        assert_eq!(
+            code, 0,
+            "{}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            case.code
+        );
+        for (_, file) in case.packages {
+            assert_eq!(std::fs::read(root.join(file)).unwrap(), patched);
+        }
+        assert_eq!(
+            assert_advisories_printed_as_their_message(&env, &stderr),
+            1,
+            "{}: one line for {} package(s).\nstderr:\n{stderr}",
+            case.code,
+            case.packages.len()
+        );
+    }
 }

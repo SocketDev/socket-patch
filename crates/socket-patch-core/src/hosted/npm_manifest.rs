@@ -16,12 +16,10 @@ pub fn decode_hosted_npm_manifest(bytes: &[u8], sha512: Option<&str>) -> Result<
         crate::vendor::registry_fetch::verify_sri(bytes, sri)
             .map_err(|_| "hosted tarball does not match its published sha512".to_string())?;
     }
-    let members = crate::patch::package::read_archive_bytes_to_map(bytes)
-        .map_err(|error| format!("hosted tarball is not a readable npm package: {error}"))?;
-    let manifest = members
-        .get("package.json")
+    let manifest = crate::patch::package::read_archive_member(bytes, "package.json")
+        .map_err(|error| format!("hosted tarball is not a readable npm package: {error}"))?
         .ok_or_else(|| "hosted tarball has no package/package.json".to_string())?;
-    let text = std::str::from_utf8(manifest)
+    let text = std::str::from_utf8(&manifest)
         .map_err(|_| "hosted tarball package.json is not UTF-8".to_string())?;
     let text = crate::formats::text::strip_bom(text);
     if !serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object()) {

@@ -3181,6 +3181,117 @@ fn vendored_pnpm_pin_with_the_lock_off_needs_its_override() {
     assert_vendored_attested(cwd, purl, "the override routes it without a lock");
 }
 
+/// pnpm 11.0.0 to 11.0.2 write the lock entry of a `file:` tarball without
+/// its `tarball` when they rewrite the lock (measured 2026-12-01 against
+/// real pnpm: 11.0.2 drops it, 11.0.3 keeps it). The lock still names the
+/// artifact in its key, its importer and its override, but a frozen install
+/// of it from an empty store asks the registry for the release and fails on
+/// the vendored integrity. So the lock wires nothing an install is sure to
+/// consume: `vex` does not attest the patch, and `vendor --check` fails the
+/// entry, naming the lock that still names the artifact instead of saying
+/// that no lockfile does. The same lock with the tarball attests and
+/// verifies (the control).
+#[test]
+fn pnpm_lock_entry_rewritten_without_its_tarball_is_not_attested() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let uuid = "55555555-5555-4555-8555-555555555555";
+    let purl = "pkg:npm/foo@1.0.0";
+    let rel = write_foo_ledger(
+        cwd,
+        uuid,
+        b"patched foo\n",
+        &[("package.json", "override"), ("pnpm-lock.yaml", "lock")],
+    );
+    std::fs::write(
+        cwd.join("package.json"),
+        format!(
+            r#"{{"name":"app","version":"0.1.0","dependencies":{{"foo":"1.0.0"}},"pnpm":{{"overrides":{{"foo@1.0.0":"file:{rel}"}}}}}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join("pnpm-workspace.yaml"),
+        format!("packages:\n  - '.'\noverrides:\n  foo@1.0.0: file:{rel}\n"),
+    )
+    .unwrap();
+    // The lock as pnpm writes it for the override, with and without the
+    // tarball of the entry.
+    let lock = |tarball: &str| {
+        format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+             excludeLinksFromLockfile: false\n\noverrides:\n  foo@1.0.0: file:{rel}\n\n\
+             importers:\n\n  .:\n    dependencies:\n      foo:\n        \
+             specifier: file:{rel}\n        version: file:{rel}\n\npackages:\n\n  \
+             foo@file:{rel}:\n    \
+             resolution: {{integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=={tarball}}}\n    \
+             version: 1.0.0\n\nsnapshots:\n\n  foo@file:{rel}: {{}}\n"
+        )
+    };
+    let check = || {
+        let out = cli()
+            .args(["vendor", "--check", "--cwd", cwd.to_str().unwrap()])
+            .output()
+            .expect("invoke vendor --check");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), said)
+    };
+
+    std::fs::write(
+        cwd.join("pnpm-lock.yaml"),
+        lock(&format!(", tarball: file:{rel}")),
+    )
+    .unwrap();
+    assert_vendored_attested(cwd, purl, "the entry records its tarball");
+    let (code, said) = check();
+    assert_eq!(code, Some(0), "the wiring is intact: {said}");
+
+    std::fs::write(cwd.join("pnpm-lock.yaml"), lock("")).unwrap();
+    assert_never_attested(cwd, purl);
+    let (code, said) = check();
+    assert_eq!(code, Some(1), "{said}");
+    for part in [
+        "wiring incomplete: pnpm-lock.yaml: packages entry",
+        uuid,
+        "records no tarball for it",
+        "pnpm 11.0.3 and later keep the tarball",
+        "ERR_PNPM_TARBALL_INTEGRITY",
+        "socket-patch scan --mode vendored",
+    ] {
+        assert!(said.contains(part), "{part:?} is missing: {said}");
+    }
+    assert!(
+        !said.contains("wiring missing") && !said.contains("gets the unpatched package"),
+        "{said}"
+    );
+
+    // A lock that pnpm resolved from the registry again and that keeps only
+    // the override line is another state: no pnpm release is to blame, and
+    // the message must not name one.
+    std::fs::write(
+        cwd.join("pnpm-lock.yaml"),
+        format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+             excludeLinksFromLockfile: false\n\noverrides:\n  foo@1.0.0: file:{rel}\n\n\
+             importers:\n\n  .:\n    dependencies:\n      foo:\n        specifier: 1.0.0\n        \
+             version: 1.0.0\n\npackages:\n\n  foo@1.0.0:\n    \
+             resolution: {{integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}}\n\n\
+             snapshots:\n\n  foo@1.0.0: {{}}\n"
+        ),
+    )
+    .unwrap();
+    let (code, said) = check();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        !said.contains("11.0."),
+        "no pnpm release caused this: {said}"
+    );
+}
+
 /// REVIEW (#1033, audit B04): a pnpm lock that also holds a package with
 /// `bundledDependencies` naming the vendored package (or `true`, bundling
 /// every dependency) ships a copy pnpm unpacks from that package's own
