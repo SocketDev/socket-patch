@@ -264,6 +264,19 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   then gives the entry to add. Not checked this way: a Rush lock, a lock
   entry that records no override, and a declaration `socket-patch` cannot
   read (an inline `overrides:` mapping, a `package.json` that is not JSON).
+  **pnpm 11.0.0 to 11.0.2 unwire a vendored package when they rewrite the
+  lock.** An install that changes `pnpm-lock.yaml`, or `pnpm add`, writes
+  the entry of a `file:` tarball without its `tarball` on these three
+  releases (11.0.3 and later, and pnpm 9, 10 and 12, keep it). The
+  installed tree still holds the patched files, but a frozen install of
+  that lock from an empty store asks the registry for the release and
+  fails on the vendored integrity (`ERR_PNPM_TARBALL_INTEGRITY`), so it
+  never installs the unpatched package. `vendor --check` fails the entry
+  (`wiring incomplete`, naming the lock) and `vex` omits it
+  (`vendor_unwired`). The entry still counts as in use: `scan --prune`
+  keeps the vendored patch, and running `socket-patch scan --mode
+  vendored` again writes the entry back, with or without an installed
+  tree. pnpm 11.0.3 or later keeps it.
   **One mode for a package and its dependency.** pnpm 12.23 and newer refuse
   a lock in which a package fetched from a hosted patch depends on a local
   file (`ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`), on every install, frozen or

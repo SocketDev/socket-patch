@@ -3649,7 +3649,11 @@ entry; re-vendoring cannot reach it, #1511), or, for npm and PyPI, a dependency 
 resolves any more (`dependency removed`; `scan --mode vendored --prune` reverts
 the entry), or, for PyPI, a project file that still names the artifact while
 nothing installs from it (`wiring incomplete`, naming the file; re-lock, then
-re-vendor or revert, #1374). For a package-lock entry, drift also includes a
+re-vendor or revert, #1374), or a `pnpm-lock.yaml` that still names the
+artifact in an entry pnpm does not install from (`wiring incomplete`, naming
+the lock: pnpm 11.0.0 to 11.0.2 rewrite the entry of a `file:` tarball
+without its `tarball`, and a frozen install of that lock fails; re-run
+`scan --mode vendored` or `vendor`). For a package-lock entry, drift also includes a
 `package-lock.json` / `npm-shrinkwrap.json` entry for the vendored `name@version`
 that `vendor` would rewire but that does not resolve to the vendored artifact
 (#588); the reason names that entry. It also includes any entry for that

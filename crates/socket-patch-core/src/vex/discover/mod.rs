@@ -1823,6 +1823,24 @@ impl Discovery {
             })
     }
 
+    /// The diagnostic of a vendored pnpm lock entry of patch `uuid` that
+    /// was withheld because it records no tarball
+    /// (`npm::PNPM_TARBALL_DROPPED`: pnpm 11.0.0 to 11.0.2 write it so):
+    /// it names the lock, what an install of it does, and the remedy.
+    pub fn pnpm_tarball_dropped(&self, uuid: &str) -> Option<&Diag> {
+        self.withheld
+            .iter()
+            .filter(|w| w.uuid == uuid && w.mode == WiringMode::Vendored)
+            .find_map(|w| {
+                self.diagnostics.iter().find(|d| {
+                    d.code == DIAG_REF_INVALID
+                        && d.file == w.file
+                        && d.detail.contains(npm::PNPM_TARBALL_DROPPED)
+                        && d.detail.contains(uuid)
+                })
+            })
+    }
+
     /// Whether any lock discovery read resolves `purl` (any spelling) at
     /// all: wired to a Socket patch, contested, or from elsewhere
     /// ([`Discovery::resolved_elsewhere`]).
