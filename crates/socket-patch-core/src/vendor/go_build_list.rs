@@ -396,6 +396,17 @@ pub async fn project_selection(
         super::go_workspace::Loaded::Invalid(_) => return Some(Selection::Unknown),
         super::go_workspace::Loaded::None => {}
     }
+    module_selection(project_root, module, version).await
+}
+
+/// [`project_selection`] of the module at `project_root` on its own, as
+/// module mode (`GOWORK=off`) builds it: from its go.mod and go.sum
+/// (`None` when there is no readable go.mod).
+pub async fn module_selection(
+    project_root: &Path,
+    module: &str,
+    version: &str,
+) -> Option<Selection> {
     let go_mod = read_regular_to_string(&project_root.join("go.mod"))
         .await
         .ok()?;
