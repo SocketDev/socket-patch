@@ -188,8 +188,12 @@ every entry of a patch that fixes content only, are handled exactly as before.
   `0755`, and the bits an installer or a git checkout leaves on them follow
   the umask. One consequence: an install made from the upstream release
   before a permissions-only patch was pinned holds the patched content, so
-  the hosted stale-install check does not see it. Reinstall it (for a gem,
-  `bundle pristine <gem>`).
+  the hosted stale-install check does not see it and it keeps its modes
+  until it is installed again from the patched archive. For a gem that
+  means removing the installed gem's `specifications` entry and its cached
+  `.gem` and running `bundle install`, as the "Gem stale-install guard"
+  section describes for any stale copy; `bundle pristine` reinstalls from
+  the cached upstream archive and does not help.
 - `rollback` and `remove` restore content only. They never give back a write
   bit a patch cleared, so a rolled-back file keeps the tightened mode, and an
   entry whose content the patch did not change has nothing to restore.
