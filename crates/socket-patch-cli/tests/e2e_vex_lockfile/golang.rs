@@ -1151,6 +1151,7 @@ fn golang_named_gowork_reads_its_own_sum_file() {
             Some("package_not_found"),
         ),
     ];
+    let mut wrong = Vec::new();
     for (case, go_sum, work_sum, ci_sum, omitted) in rows {
         for (work, use_dir, dir) in [("ci.work", ".", ""), ("../ci.work", "./app", "../")] {
             let what = format!("{case}, GOWORK={work}");
@@ -1171,12 +1172,23 @@ fn golang_named_gowork_reads_its_own_sum_file() {
             write_redirect_ledger(&fx, GO_PURL, go_record(U), GO_HOSTED_EDITS);
             let gowork = fx.cwd.join(work);
             let run = fx.vex_with(&fx.cwd, &["--offline"], Some(&gowork));
+            // Every row that goes the wrong way is named at once; a row
+            // that goes the right way is then held to its whole shape.
+            let attested = run.code == Some(0);
+            if attested != omitted.is_none() {
+                wrong.push(format!(
+                    "{what}: attested {attested}, go builds the pin {}",
+                    omitted.is_none()
+                ));
+                continue;
+            }
             match omitted {
                 None => assert_attested(&fx, &run, GO_PURL, U, "redirected", &what),
                 Some(reason) => assert_omitted(&run, GO_PURL, reason, &what),
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// LIMITATION (documented, root-only discovery): a Socket replace in a
