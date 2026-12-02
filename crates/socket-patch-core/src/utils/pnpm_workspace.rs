@@ -951,63 +951,68 @@ async fn lockfile_disabled_in(
     })
 }
 
-/// Where each pnpm that the settings of the project at `view` turn the
-/// lock off for reads the overrides it resolves with, and the governing
-/// pnpm as prose when its release is what says so. VEX discovery asks
-/// this: with the lock off, a vendored package installs only through an
-/// override that every one of those reads.
+/// Where each pnpm that installs the project at `view` with its lock off
+/// reads the overrides it resolves with, each with the pin that names it
+/// when one does. VEX discovery asks this: with the lock off, a vendored
+/// package installs only through an override that every one of them
+/// reads.
 ///
-/// The settings file that counts follows the pnpm major
-/// ([`lockfile_disabled`]): the YAML file for pnpm 11 and newer, which
-/// read [`OverrideSource::Workspace`]; `.npmrc` for pnpm 10 and older,
-/// either when no major is known. Which map a pnpm 10 or older reads
-/// follows its release ([`governing_override_source`]). When no release
-/// says, the override has to be where every such pnpm reads it: pnpm 9
-/// and older read package.json alone, and an unknown one is both
-/// [`OverrideSource::Manifest`] and
+/// The pnpm releases the project names come first
+/// ([`governing_override_sources`]): the one that installed it and the
+/// one `packageManager` switches the next install to. A version that
+/// reaches across 10.5.1 (`pnpm@10`) is both readers of pnpm 10.
+///
+/// Then the settings file that turns the lock off, which follows the
+/// pnpm major ([`lockfile_disabled`]): the YAML file for pnpm 11 and
+/// newer, which read [`OverrideSource::Workspace`]; `.npmrc` for pnpm 10
+/// and older, either when no major is known. When no release named
+/// above is a pnpm 10 or older, the override has to be where every such
+/// pnpm reads it: package.json for pnpm 9 and older
+/// ([`OverrideSource::Manifest`]), and for an unknown one that and
 /// [`OverrideSource::ManifestElseWorkspace`].
 ///
-/// [`governing_override_source`]: crate::formats::pnpm::governing_override_source
+/// [`governing_override_sources`]: crate::formats::pnpm::governing_override_sources
 pub(crate) async fn lockfile_off_override_sources(
     view: &ProjectView<'_>,
-) -> (Vec<OverrideSource>, Option<String>) {
+) -> Vec<(OverrideSource, Option<String>)> {
+    use OverrideSource::{Manifest, ManifestElseWorkspace, Workspace};
+
     let workspace = view.read_text(PNPM_WORKSPACE).await.ok();
     let npmrc = view.read_text(".npmrc").await.ok();
     let yaml = lockfile_off(|key, _| pnpm_setting(workspace.as_deref(), None, key, key));
     let rc = lockfile_off(|_, key| pnpm_setting(None, npmrc.as_deref(), key, key));
     let texts = read_texts(view, &[MODULES_YAML, "package.json", PNPM_LOCK]).await;
     let major = pnpm_major_from(|rel| texts.get(rel).cloned());
-    let mut sources = Vec::new();
-    let mut governing = None;
-    if yaml.is_some() && major.is_none_or(|major| major >= 11) {
-        sources.push(OverrideSource::Workspace);
-    }
-    if rc.is_some() && major.is_none_or(|major| major <= 10) {
-        let stated = crate::formats::pnpm::governing_override_source(
-            texts.get("package.json").map(String::as_str),
-            texts.get(MODULES_YAML).map(String::as_str),
-        )
-        .filter(|(source, _)| {
-            matches!(
-                source,
-                OverrideSource::Manifest | OverrideSource::ManifestElseWorkspace
-            )
-        });
-        match stated {
-            Some((source, pin)) => {
-                sources.push(source);
-                governing = Some(pin);
+    let mut readers: Vec<(OverrideSource, Option<String>)> = Vec::new();
+    let mut add = |source: OverrideSource, pin: Option<String>| {
+        if readers.iter().all(|(known, _)| *known != source) {
+            readers.push((source, pin));
+        }
+    };
+    let named = crate::formats::pnpm::governing_override_sources(
+        texts.get("package.json").map(String::as_str),
+        texts.get(MODULES_YAML).map(String::as_str),
+    );
+    for (source, pin) in named {
+        match source {
+            Some(source) => add(source, Some(pin)),
+            None => {
+                add(Manifest, None);
+                add(ManifestElseWorkspace, None);
             }
-            None if major.is_some_and(|major| major < 10) => {
-                sources.push(OverrideSource::Manifest);
-            }
-            None => sources.extend([
-                OverrideSource::Manifest,
-                OverrideSource::ManifestElseWorkspace,
-            ]),
         }
     }
-    (sources, governing)
+    if yaml.is_some() && major.is_none_or(|major| major >= 11) {
+        add(Workspace, None);
+    }
+    let pre_11 = |(source, _): &(OverrideSource, _)| *source != Workspace;
+    if rc.is_some() && major.is_none_or(|major| major <= 10) && !readers.iter().any(pre_11) {
+        readers.push((Manifest, None));
+        if major.is_none_or(|major| major >= 10) {
+            readers.push((ManifestElseWorkspace, None));
+        }
+    }
+    readers
 }
 
 /// Where one settings source turns pnpm's lock off: its `lockfile` when

@@ -260,32 +260,35 @@ pub fn pinned_override_sources(package_json: Option<&str>) -> Vec<(OverrideSourc
     stated
 }
 
-/// The [`OverrideSource`] of the pnpm that governs a project's settings,
+/// Where each pnpm that governs a project's settings reads its overrides,
 /// with its pin as prose: the release that installed the project
-/// (`node_modules/.modules.yaml`), else the one package.json's
-/// `packageManager` pins. That is the pnpm whose major says which file
-/// turns the lock off (`pinned_pnpm_major`), read here at the precision
-/// the override maps need. `None` when neither file names a pnpm version,
-/// or the version named reaches across a boundary (`pnpm@10`).
+/// (`node_modules/.modules.yaml`) and the one package.json's
+/// `packageManager` pins, the two the pnpm major is read from
+/// (`pinned_pnpm_major`), here at the precision the override maps need.
+/// A pin whose version reaches across a boundary (`pnpm@10`) carries
+/// `None`; one that names no version is left out.
 ///
-/// With the lock off nothing fails when an override is declared where
-/// that pnpm does not read it: it installs the registry release and exits
-/// 0. So this asks for the one pnpm that installs the checkout, where
-/// [`pinned_override_sources`] counts every pnpm the commit names.
-pub(crate) fn governing_override_source(
+/// With the lock off nothing fails when an override is declared where a
+/// pnpm does not read it: it installs the registry release and exits 0.
+/// pnpm also switches to the `packageManager` release by itself, so a
+/// record and a pin that differ are the pnpm that installed the tree and
+/// the one that installs it next. Both are returned, for a caller that
+/// asks every one of them to read the override, where
+/// [`pinned_override_sources`] counts a declaration that any pnpm the
+/// commit names reads.
+pub(crate) fn governing_override_sources(
     package_json: Option<&str>,
     modules_yaml: Option<&str>,
-) -> Option<(OverrideSource, String)> {
+) -> Vec<(Option<OverrideSource>, String)> {
     const GOVERNING: [&str; 2] = ["node_modules/.modules.yaml", "package.json packageManager"];
-    let (source, spec, bounds) = pnpm_pins(package_json, modules_yaml)
+    pnpm_pins(package_json, modules_yaml)
         .into_iter()
         .filter(|(source, _)| GOVERNING.contains(source))
-        .find_map(|(source, spec)| {
-            let bounds = version_bounds(&spec)?;
-            Some((source, spec, bounds))
-        })?;
-    let reads = OverrideSource::of(bounds)?;
-    Some((reads, format!("pnpm@{spec} ({source})")))
+        .filter_map(|(source, spec)| {
+            let reads = OverrideSource::of(version_bounds(&spec)?);
+            Some((reads, format!("pnpm@{spec} ({source})")))
+        })
+        .collect()
 }
 
 /// The oldest pnpm hosted mode routes a patched package through a named
@@ -688,16 +691,18 @@ mod tests {
         assert_eq!(pins("{\"packageManager\":\"pnpm@11.0.0\"}"), want);
     }
 
-    /// #2403: the pnpm that governs a project's settings is the one that
-    /// installed it, else the `packageManager` pin, and where it reads
-    /// overrides follows its release. `engines` and `devEngines` name
-    /// what may install, not what does.
+    /// #2403: the pnpm releases that govern a project's settings are the
+    /// one that installed it and the `packageManager` pin, and where each
+    /// reads overrides follows its release. `engines` and `devEngines`
+    /// name what may install, not what does.
     #[test]
-    fn the_governing_pnpm_is_the_install_record_then_the_pin() {
+    fn the_governing_pnpm_releases_are_the_install_record_and_the_pin() {
         let pm = |spec: &str| format!("{{\"packageManager\":\"pnpm@{spec}\"}}");
-        let record = |spec: &str| format!("{{\"packageManager\":\"pnpm@{spec}\"}}");
-        let source = |package_json: Option<&str>, modules_yaml: Option<&str>| {
-            governing_override_source(package_json, modules_yaml).map(|(source, _)| source)
+        let sources = |package_json: Option<&str>, modules_yaml: Option<&str>| {
+            governing_override_sources(package_json, modules_yaml)
+                .into_iter()
+                .map(|(source, _)| source)
+                .collect::<Vec<_>>()
         };
         for (spec, want) in [
             ("8.15.9", Some(OverrideSource::Manifest)),
@@ -710,40 +715,33 @@ mod tests {
             ("11.0.0", Some(OverrideSource::Workspace)),
             // A version that reaches across 10.5.1 names no one reader.
             ("10", None),
-            ("latest", None),
         ] {
-            assert_eq!(source(Some(&pm(spec)), None), want, "{spec}");
-            assert_eq!(source(None, Some(&record(spec))), want, "record {spec}");
+            assert_eq!(sources(Some(&pm(spec)), None), [want], "{spec}");
+            assert_eq!(sources(None, Some(&pm(spec))), [want], "record {spec}");
         }
-        // The install record wins over the pin.
+        // Both are returned, the record first, each with its pin.
         assert_eq!(
-            governing_override_source(Some(&pm("10.28.0")), Some(&record("10.4.1"))),
-            Some((
-                OverrideSource::Manifest,
-                "pnpm@10.4.1 (node_modules/.modules.yaml)".to_string()
-            ))
+            governing_override_sources(Some(&pm("10.4.1")), Some(&pm("10.28.0"))),
+            [
+                (
+                    Some(OverrideSource::ManifestElseWorkspace),
+                    "pnpm@10.28.0 (node_modules/.modules.yaml)".to_string()
+                ),
+                (
+                    Some(OverrideSource::Manifest),
+                    "pnpm@10.4.1 (package.json packageManager)".to_string()
+                ),
+            ]
         );
+        // No version named, another tool's pin, a range of pnpm releases,
+        // or nothing.
         assert_eq!(
-            governing_override_source(Some(&pm("10.28.0")), Some("{}")),
-            Some((
-                OverrideSource::ManifestElseWorkspace,
-                "pnpm@10.28.0 (package.json packageManager)".to_string()
-            ))
+            sources(Some(&pm("10.28.0")), Some(&pm("next"))),
+            [Some(OverrideSource::ManifestElseWorkspace)]
         );
-        // A record that names no version leaves the pin to say, as it
-        // does for the major.
-        assert_eq!(
-            source(Some(&pm("10.28.0")), Some(&record("next"))),
-            Some(OverrideSource::ManifestElseWorkspace)
-        );
-        assert_eq!(source(Some(&pm("10.28.0")), Some(&record("10"))), None);
-        // Another tool's pin, a range of pnpm releases, or nothing.
-        assert_eq!(
-            source(Some(r#"{"packageManager":"yarn@4.5.0"}"#), None),
-            None
-        );
-        assert_eq!(source(Some(r#"{"engines":{"pnpm":"10.4.1"}}"#), None), None);
-        assert_eq!(source(None, None), None);
+        assert!(sources(Some(r#"{"packageManager":"yarn@4.5.0"}"#), Some("{}")).is_empty());
+        assert!(sources(Some(r#"{"engines":{"pnpm":"10.4.1"}}"#), None).is_empty());
+        assert!(sources(None, None).is_empty());
     }
 
     #[test]

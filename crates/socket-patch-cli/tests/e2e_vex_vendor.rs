@@ -3138,8 +3138,10 @@ fn vendored_pin_in_a_lock_npm_install_ignores_is_not_attested() {
 /// `lockfile=false`, the override in `pnpm-workspace.yaml` alone: 10.4.1
 /// and 10.5.0 install the registry release and exit 0, 10.5.1 and 10.28.0
 /// install the artifact, and 10.28.0 installs the registry release once
-/// `package.json` declares an override of its own. `vex` read every pnpm
-/// 10 as reading either file and attested the registry rows.
+/// `package.json` declares an override of its own; a tree 10.28.0
+/// installed whose pin moves to 10.4.1 gets the registry release at the
+/// next install. `vex` read every pnpm 10 as reading either file and
+/// attested the registry rows.
 #[test]
 fn vendored_pnpm_pin_with_the_lock_off_needs_the_override_its_release_reads() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3197,7 +3199,7 @@ fn vendored_pnpm_pin_with_the_lock_off_needs_the_override_its_release_reads() {
     for pnpm in ["10.4.1", "10.5.0"] {
         manifest(pnpm, "");
         not_read_because(&format!(
-            "that is the only place pnpm@{pnpm} (package.json packageManager) reads overrides from"
+            "(pnpm@{pnpm} (package.json packageManager) reads overrides from package.json alone)"
         ));
     }
     // package.json's own overrides replace the workspace file's.
@@ -3207,8 +3209,8 @@ fn vendored_pnpm_pin_with_the_lock_off_needs_the_override_its_release_reads() {
     ] {
         manifest("10.28.0", own);
         not_read_because(
-            "pnpm@10.28.0 (package.json packageManager) reads those in place of \
-             pnpm-workspace.yaml `overrides`",
+            "(pnpm@10.28.0 (package.json packageManager) reads package.json's overrides when it \
+             declares any, and pnpm-workspace.yaml `overrides` when it declares none)",
         );
     }
     // Declared where that pnpm reads it, it attests again.
@@ -3217,6 +3219,22 @@ fn vendored_pnpm_pin_with_the_lock_off_needs_the_override_its_release_reads() {
         &format!(r#","pnpm":{{"overrides":{{"is-number":"7.0.0","foo@1.0.0":"file:{rel}"}}}}"#),
     );
     assert_vendored_attested(cwd, purl, "package.json declares it beside its own");
+
+    // A tree pnpm 10.28.0 installed, whose pin then moves to 10.4.1: the
+    // next install switches to the pinned release, which reads
+    // package.json alone (real pnpm: it installs the registry release).
+    std::fs::create_dir_all(cwd.join("node_modules")).unwrap();
+    std::fs::write(
+        cwd.join("node_modules/.modules.yaml"),
+        r#"{"packageManager":"pnpm@10.28.0"}"#,
+    )
+    .unwrap();
+    manifest("10.28.0", "");
+    assert_vendored_attested(cwd, purl, "the record and the pin agree");
+    manifest("10.4.1", "");
+    not_read_because(
+        "pnpm@10.4.1 (package.json packageManager) reads overrides from package.json alone",
+    );
 }
 
 /// A vendored pnpm lock entry with pnpm's lock turned off
