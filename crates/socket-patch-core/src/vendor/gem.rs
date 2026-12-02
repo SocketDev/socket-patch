@@ -12539,6 +12539,359 @@ mod tests {
     /// A gem bundler locked as precompiled platform gems (see the module
     /// docs): vendored from the patch service's prebuilds, one tree per
     /// locked platform.
+    /// A gem vendored as its own directory is committed whole (#2348): the
+    /// files of the copy that an ignore rule matches are kept in the
+    /// commit, or the gem is refused, as for a gem vendored as platform
+    /// gems.
+    mod committable_gem_trees {
+        use super::*;
+        use crate::vendor::test_support as ts;
+        use crate::vendor::{check_vendored_artifact, ArtifactHealth};
+
+        const AT: &str = "2026-06-09T00:00:00Z";
+        /// The line of GitHub's stock `Rails.gitignore` that matches a file
+        /// gems ship, and one more of its patterns.
+        const RAILS_RULES: &str = ".rspec\n*.log\n";
+        const RSPEC: &str = ".rspec";
+
+        fn copy(root: &Path) -> PathBuf {
+            root.join(copy_rel())
+        }
+
+        fn uuid_dir(root: &Path) -> PathBuf {
+            root.join(format!(".socket/vendor/gem/{UUID}"))
+        }
+
+        /// A project and a service that serves a gem of `files` beside the
+        /// patched `lib/rack.rb`.
+        async fn project_serving(
+            files: &[(&str, &[u8])],
+        ) -> (
+            tempfile::TempDir,
+            PathBuf,
+            PatchRecord,
+            wiremock::MockServer,
+            VendorServiceConfig,
+        ) {
+            let (tmp, root, _installed, _blobs, record) =
+                fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+            let mut data = vec![("lib/rack.rb", PATCHED)];
+            data.extend_from_slice(files);
+            let gem = make_gem(&data);
+            let server = wiremock::MockServer::start().await;
+            let stub = Some((SERVICE_STUB, sri_sha512(SERVICE_STUB)));
+            let stub = stub.as_ref().map(|(bytes, sri)| (*bytes, sri.as_str()));
+            mount_gem_granted(&server, &gem, &sri_sha512(&gem), stub).await;
+            let cfg = gem_service_cfg(&server.uri(), VendorSource::Service, false);
+            (tmp, root, record, server, cfg)
+        }
+
+        async fn vendor(
+            root: &Path,
+            record: &PatchRecord,
+            cfg: &VendorServiceConfig,
+            dry_run: bool,
+        ) -> VendorOutcome {
+            let blobs = root.join("no-blobs");
+            let sources = PatchSources::blobs_only(&blobs);
+            let install = missing_install(root);
+            ts::vendor_gem(
+                PURL,
+                &install,
+                root,
+                record,
+                &sources,
+                AT,
+                dry_run,
+                false,
+                Some(cfg),
+            )
+            .await
+        }
+
+        /// Vendor, persist the entry, and hand back the ledger's copy.
+        async fn vendor_and_persist(
+            root: &Path,
+            record: &PatchRecord,
+            cfg: &VendorServiceConfig,
+        ) -> (VendorEntry, Vec<VendorWarning>) {
+            let (result, entry, warnings) = unwrap_done(vendor(root, record, cfg, false).await);
+            assert!(result.success, "{:?}", result.error);
+            ts::persist(root, PURL, entry.expect("a ledger entry")).await;
+            let entry = crate::vendor::load_state(root).await.unwrap().entries[PURL].clone();
+            (entry, warnings)
+        }
+
+        fn git(root: &Path, args: &[&str]) {
+            let git = crate::utils::process::resolve_tool("git").expect("git");
+            let out = std::process::Command::new(git)
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fn metadata() -> [(&'static str, &'static str); 2] {
+            [
+                (".gitignore", "!*\n"),
+                (".gitattributes", crate::vendor::npm_dir::UUID_GITATTRIBUTES),
+            ]
+        }
+
+        async fn text(path: PathBuf) -> String {
+            tokio::fs::read_to_string(&path)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+
+        /// The report's gem case: a project rule (`.rspec`, from GitHub's
+        /// `Rails.gitignore`) matches a file the gem ships. The uuid dir's
+        /// own `.gitignore` re-includes it, so the commit holds the whole
+        /// copy and a fresh clone passes the check the vendoring checkout
+        /// passes.
+        #[tokio::test]
+        async fn a_file_a_project_rule_ignores_reaches_a_fresh_clone() {
+            let (tmp, root, record, _server, cfg) =
+                project_serving(&[(RSPEC, b"--color\n"), ("spec/run.log", b"ok\n")]).await;
+            if ts::git_project(&root, RAILS_RULES).is_none() {
+                return; // no git, nothing to commit
+            }
+            let (entry, warnings) = vendor_and_persist(&root, &record, &cfg).await;
+            assert!(
+                !warnings.iter().any(|w| w.code.contains("gitignore")),
+                "{warnings:?}"
+            );
+            for (file, want) in metadata() {
+                assert_eq!(text(uuid_dir(&root).join(file)).await, want, "{file}");
+            }
+            let ignored: Vec<String> = [RSPEC, "spec/run.log"]
+                .iter()
+                .map(|file| format!("{}/{file}", copy_rel()))
+                .collect();
+            assert_eq!(
+                crate::vendor::npm_dir::gitignored(&root, &ignored).await,
+                None,
+                "git commits every file of the copy"
+            );
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+
+            git(&root, &["add", "-A"]);
+            git(&root, &["commit", "-q", "-m", "vendor"]);
+            let clone = tmp.path().join("clone");
+            git(
+                tmp.path(),
+                &["clone", "-q", root.to_str().unwrap(), clone.to_str().unwrap()],
+            );
+            assert_eq!(
+                tokio::fs::read(copy(&clone).join(RSPEC)).await.unwrap(),
+                b"--color\n",
+                "the clone holds the file the project rule matches"
+            );
+            let cloned = crate::vendor::load_state(&clone).await.unwrap().entries[PURL].clone();
+            assert_eq!(
+                check_vendored_artifact(&clone, &cloned, &record).await,
+                ArtifactHealth::Healthy
+            );
+        }
+
+        /// A rule that ignores the vendored dir itself cannot be overridden
+        /// from inside it: the gem is refused before anything is downloaded
+        /// or written, in a dry run as in a wet one.
+        #[tokio::test]
+        async fn a_rule_that_ignores_the_vendored_dir_refuses_the_gem() {
+            let (_tmp, root, record, server, cfg) = project_serving(&[]).await;
+            if ts::git_project(&root, "/.socket/vendor/gem/\n").is_none() {
+                return; // no git, nothing to commit
+            }
+            let before = ts::tree_snapshot(&root);
+            for dry_run in [true, false] {
+                let (code, detail) = unwrap_refused(vendor(&root, &record, &cfg, dry_run).await);
+                assert_eq!(code, "vendor_artifact_gitignored", "dry_run={dry_run}: {detail}");
+                assert_eq!(ts::tree_snapshot(&root), before, "dry_run={dry_run}");
+            }
+            assert_eq!(ts::request_count(&server).await, 0);
+            assert!(!root.join(".socket/vendor").exists());
+        }
+
+        /// A `.gitignore` the gem ships (its repository's, listed by
+        /// `git ls-files`) wins over the uuid dir's `!*` for the files
+        /// below it. Each is emptied in the copy, at any depth, and
+        /// reported once; one the patch rewrites keeps the patch's bytes.
+        /// The ledger's inventory is of the copy as vendored, a second run
+        /// is in sync, and `repair`'s restore reproduces the same tree.
+        #[tokio::test]
+        async fn a_gitignore_the_gem_ships_is_emptied_in_the_copy() {
+            const NESTED: &str = "spec/.gitignore";
+            const FIXTURE: &str = "spec/fixtures/big.json";
+            const PATCHED_IGNORE: &str = "ext/.gitignore";
+            let (_tmp, root, mut record, _server, cfg) = project_serving(&[
+                (".gitignore", b"*.lock\n"),
+                ("Gemfile.lock", b"GEM\n"),
+                (NESTED, b"fixtures/\n"),
+                (FIXTURE, b"{}\n"),
+                (PATCHED_IGNORE, b"# the patch's own\n"),
+            ])
+            .await;
+            record.files.insert(
+                PATCHED_IGNORE.to_string(),
+                PatchFileInfo {
+                    before_hash: compute_git_sha256_from_bytes(b"*.o\n"),
+                    after_hash: compute_git_sha256_from_bytes(b"# the patch's own\n"),
+                    mode: None,
+                },
+            );
+            if ts::git_project(&root, "").is_none() {
+                return; // no git, nothing to commit
+            }
+            let (entry, warnings) = vendor_and_persist(&root, &record, &cfg).await;
+            let neutralized: Vec<_> = warnings
+                .iter()
+                .filter(|w| w.code == "vendor_gem_gitignore_neutralized")
+                .collect();
+            assert_eq!(neutralized.len(), 1, "{warnings:?}");
+            for file in [".gitignore", NESTED] {
+                assert!(neutralized[0].detail.contains(file), "{neutralized:?}");
+            }
+            assert!(
+                !neutralized[0].detail.contains(PATCHED_IGNORE),
+                "{neutralized:?}"
+            );
+            let emptied = |copy: &Path| {
+                for file in [".gitignore", NESTED] {
+                    assert_eq!(std::fs::read(copy.join(file)).unwrap(), b"", "{file}");
+                }
+                assert_eq!(
+                    std::fs::read(copy.join(PATCHED_IGNORE)).unwrap(),
+                    b"# the patch's own\n"
+                );
+            };
+            emptied(&copy(&root));
+            let shipped: Vec<String> = ["Gemfile.lock", FIXTURE]
+                .iter()
+                .map(|file| format!("{}/{file}", copy_rel()))
+                .collect();
+            assert_eq!(
+                crate::vendor::npm_dir::gitignored(&root, &shipped).await,
+                None,
+                "git commits the files the gem's own rules named"
+            );
+            let inventory = entry.artifact.file_inventory.as_ref().expect("inventory");
+            assert_eq!(
+                inventory.get(NESTED).map(String::as_str),
+                Some(crate::utils::digest::sha256_hex_of(b"").as_str())
+            );
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+            let (again, rerun_entry, _) = unwrap_done(vendor(&root, &record, &cfg, false).await);
+            assert!(again.success && rerun_entry.is_none(), "{:?}", again.error);
+
+            tokio::fs::remove_dir_all(copy(&root)).await.unwrap();
+            crate::vendor::redownload::restore(&root, &entry, &record, &cfg)
+                .await
+                .expect("restore");
+            emptied(&copy(&root));
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+        }
+
+        /// A copy an earlier release vendored holds the gem's `.gitignore`
+        /// as shipped, and its ledger inventory says so. `repair`'s restore
+        /// reproduces that copy, byte for byte, so the entry still verifies.
+        #[tokio::test]
+        async fn restore_keeps_a_shipped_gitignore_an_earlier_release_recorded() {
+            const SHIPPED: &[u8] = b"*.lock\n";
+            let (_tmp, root, record, _server, cfg) =
+                project_serving(&[(".gitignore", SHIPPED), ("Gemfile.lock", b"GEM\n")]).await;
+            let (mut entry, _) = vendor_and_persist(&root, &record, &cfg).await;
+            // The entry as the earlier release wrote it.
+            tokio::fs::write(copy(&root).join(".gitignore"), SHIPPED)
+                .await
+                .unwrap();
+            entry.artifact.file_inventory = Some(
+                crate::vendor::verify::compute_dir_inventory(&copy(&root))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+
+            tokio::fs::remove_dir_all(copy(&root)).await.unwrap();
+            crate::vendor::redownload::restore(&root, &entry, &record, &cfg)
+                .await
+                .expect("restore");
+            assert_eq!(
+                tokio::fs::read(copy(&root).join(".gitignore")).await.unwrap(),
+                SHIPPED
+            );
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+        }
+
+        /// The uuid dir's `.gitignore` and `.gitattributes` are not part of
+        /// the copy. An in-sync re-run puts back a pair that is missing (a
+        /// copy an earlier release vendored has none), asking the service
+        /// nothing; a dry run writes nothing; and `repair`'s restore, which
+        /// swaps in the copy alone, writes the pair again.
+        #[tokio::test]
+        async fn the_uuid_dir_metadata_is_put_back_by_a_rerun_and_by_restore() {
+            let (_tmp, root, record, server, cfg) =
+                project_serving(&[(RSPEC, b"--color\n")]).await;
+            let (entry, _) = vendor_and_persist(&root, &record, &cfg).await;
+            let requests = ts::request_count(&server).await;
+            let drop_metadata = || {
+                for (file, _) in metadata() {
+                    std::fs::remove_file(uuid_dir(&root).join(file)).unwrap();
+                }
+            };
+
+            drop_metadata();
+            let lost = ts::tree_snapshot(&root);
+            let (preview, ..) = unwrap_done(vendor(&root, &record, &cfg, true).await);
+            assert!(preview.success, "{:?}", preview.error);
+            assert_eq!(ts::tree_snapshot(&root), lost, "a dry run writes nothing");
+            let (again, rerun_entry, warnings) =
+                unwrap_done(vendor(&root, &record, &cfg, false).await);
+            assert!(again.success, "{:?}", again.error);
+            assert!(rerun_entry.is_none() && warnings.is_empty(), "{warnings:?}");
+            for (file, want) in metadata() {
+                assert_eq!(text(uuid_dir(&root).join(file)).await, want, "re-run: {file}");
+            }
+            assert_eq!(ts::request_count(&server).await, requests);
+
+            drop_metadata();
+            tokio::fs::remove_dir_all(copy(&root)).await.unwrap();
+            crate::vendor::redownload::restore(&root, &entry, &record, &cfg)
+                .await
+                .expect("restore");
+            for (file, want) in metadata() {
+                assert_eq!(text(uuid_dir(&root).join(file)).await, want, "restore: {file}");
+            }
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+        }
+    }
+
     mod platform_gems {
         use super::*;
         use crate::vendor::test_support as ts;
