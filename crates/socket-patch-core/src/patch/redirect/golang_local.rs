@@ -882,15 +882,16 @@ pub(crate) async fn selection_refusal(
 /// Failure cleanup for the rebuild legs of [`apply_go_redirect`]. By the time
 /// a rebuild leg fails, any pre-existing copy is already gone (`fresh_copy`
 /// removes the destination first), so a pre-existing socket-owned `replace`
-/// directive that points at it (a re-apply healing drift) would dangle at a
+/// directive for this version (a re-apply healing drift) would dangle at a
 /// deleted/husk directory and every `go build` fails with "replacement
 /// directory does not exist". Tear down to the same end state a failed FIRST
-/// apply leaves: no copy, and no directive that pointed at it (the build
-/// falls back to the unpatched module until a later apply succeeds). Only a
-/// directive into this copy is dropped, so the other backend's and the
-/// user's directives, and the directive of another record of the module
-/// (its copy is intact), are never touched — and on a first apply it is a
-/// no-op.
+/// apply leaves: no copy, and no directive of this record (the build falls
+/// back to the unpatched module until a later apply succeeds). Only the
+/// record's directives are dropped (the ones the owner `base_rel` implies
+/// holds for this version, and any into this copy), so the other backend's
+/// and the user's directives, and the directive of another record of the
+/// module (its copy is intact), are never touched — and on a first apply it
+/// is a no-op.
 async fn teardown_failed_redirect(
     project_root: &Path,
     copy_dir: &Path,
@@ -899,18 +900,26 @@ async fn teardown_failed_redirect(
     base_rel: &str,
 ) {
     let _ = remove_tree_and_prune(copy_dir, &project_root.join(SOCKET_DIR)).await;
-    // The copy is gone: a directive that points at it must go even when
-    // restoring the upstream go.sum lines is refused, or every `go build`
-    // fails on the missing replacement directory.
     let target = replace_target_path(base_rel, module, version);
-    let entries: Vec<_> = read_replace_entries(project_root)
-        .await
-        .into_iter()
-        .filter(|e| e.module == module && e.socket_owned() && e.targets(&target))
-        .collect();
-    if go_mod_edit::drop_replace_entry_for_cleanup(project_root, module, &target).await == Ok(true)
-    {
-        crate::vendor::go_sum_backup::forget(project_root, &entries).await;
+    if let Some(owner) = go_mod_edit::detect_owner(&target) {
+        // The copy is gone: the record's directive must go even when
+        // restoring the upstream go.sum lines is refused, or every `go
+        // build` fails on the missing replacement directory.
+        let taken = go_mod_edit::Taken::Record {
+            owner,
+            version,
+            dir: &target,
+        };
+        let entries: Vec<_> = read_replace_entries(project_root)
+            .await
+            .into_iter()
+            .filter(|e| taken.takes(module, e))
+            .collect();
+        if go_mod_edit::drop_replace_entry_for_cleanup(project_root, module, taken).await
+            == Ok(true)
+        {
+            crate::vendor::go_sum_backup::forget(project_root, &entries).await;
+        }
     }
 }
 
@@ -1704,6 +1713,47 @@ mod tests {
         assert!(root
             .join(".socket/go-patches/github.com/foo/bar@v1.4.2/bar.go")
             .is_file());
+    }
+
+    /// A failed heal of the wrong-path drift drops the directive it was
+    /// healing: keyed at this record's version, it is the record's although
+    /// it points at another copy, and that copy is gone.
+    #[tokio::test]
+    async fn test_failed_heal_drops_its_versions_directive_at_another_copy() {
+        let (dir, _blobs, pristine, files, _after) = fixture().await;
+        let root = dir.path();
+        let go_mod = tokio::fs::read_to_string(root.join("go.mod"))
+            .await
+            .unwrap();
+        let drifted = format!(
+            "{go_mod}\nreplace github.com/foo/bar v1.4.2 => \
+             ./.socket/go-patches/github.com/foo/bar@v1.3.0\n"
+        );
+        tokio::fs::write(root.join("go.mod"), drifted)
+            .await
+            .unwrap();
+        let empty = root.join(".socket/empty-blobs");
+        tokio::fs::create_dir_all(&empty).await.unwrap();
+        let result = apply_go_redirect(
+            PURL,
+            MODULE,
+            VERSION,
+            &pristine,
+            root,
+            GO_PATCHES_DIR,
+            &files,
+            &PatchSources::blobs_only(&empty),
+            false,
+            MismatchPolicy::Warn,
+        )
+        .await;
+        assert!(!result.success, "an apply with no blobs must fail");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("go.mod"))
+                .await
+                .unwrap(),
+            go_mod
+        );
     }
 
     /// Same invariant when the pristine source itself is gone: `fresh_copy`

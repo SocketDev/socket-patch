@@ -169,7 +169,7 @@ impl ReplaceEntry {
 
 /// Which socket-owned `replace` directives of one module a removal takes.
 #[derive(Clone, Copy)]
-enum Taken<'a> {
+pub(crate) enum Taken<'a> {
     /// Every directive this owner holds for the module.
     Owned(ReplaceOwner),
     /// Those whose target lies in this project-relative directory: the
@@ -185,7 +185,7 @@ enum Taken<'a> {
 }
 
 impl Taken<'_> {
-    fn takes(self, module: &str, entry: &ReplaceEntry) -> bool {
+    pub(crate) fn takes(self, module: &str, entry: &ReplaceEntry) -> bool {
         let into = |dir| entry.socket_owned() && entry.targets(dir);
         entry.module == module
             && match self {
@@ -424,19 +424,18 @@ async fn remove_from_replace_files(
     Ok(changed)
 }
 
-/// [`drop_replace_entry`] for the cleanup of a failed apply that has
-/// removed, or is about to remove, `dir`: a directive that points into it
-/// must not survive a refused go.sum restore (a conflicting or unreadable
-/// saved checksum), or every `go build` fails on the missing replacement
-/// directory. The restore is attempted first; when it refuses, the
-/// directive is still dropped and go.sum (and the saved lines) are left as
-/// they were. Returns whether the saved lines were restored.
+/// Drop the directives `taken` selects for the cleanup of a failed apply
+/// that has removed, or is about to remove, the copy they redirect to: a
+/// directive must not survive a refused go.sum restore (a conflicting or
+/// unreadable saved checksum), or every `go build` fails on the missing
+/// replacement directory. The restore is attempted first; when it refuses,
+/// the directive is still dropped and go.sum (and the saved lines) are left
+/// as they were. Returns whether the saved lines were restored.
 pub(crate) async fn drop_replace_entry_for_cleanup(
     project_root: &Path,
     module: &str,
-    dir: &str,
+    taken: Taken<'_>,
 ) -> Result<bool, String> {
-    let taken = Taken::Into(dir);
     if drop_taken(project_root, module, taken, false).await.is_ok() {
         return Ok(true);
     }
