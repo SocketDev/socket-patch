@@ -912,8 +912,9 @@ fn orphaned_pnpm_store_entry_sync(
 /// - when neither of the two directories holds the other (a
 ///   `node_modules` that is a link to another checkout's, a global
 ///   install), or the directory that holds the store's `node_modules`
-///   lies above the git checkout the scan runs in, which a project run
-///   does not read
+///   lies above the git checkout the scan runs in, or above the scanned
+///   directory at or above the home directory, which a project run does
+///   not read
 ///   ([`upward_readable`](crate::utils::repo_root::upward_readable));
 /// - when the install record beside the store (`.modules.yaml`) does not
 ///   name it, or there is none and neither does the one in the modules
