@@ -54,7 +54,10 @@ pub fn reachable_store_entries(tree: &Path, store: &Path) -> BTreeSet<String> {
     let store = std::fs::canonicalize(store).unwrap();
     // Node loads what a link leads to from where it really is: every
     // directory a link leads to outside the trees read so far is read as
-    // well, and so is the `node_modules` of each directory above it.
+    // well, and so is the `node_modules` of each directory above it. A
+    // `node_modules` that is a link is one more link, and what it leads
+    // to is read the same way. Nothing at the temp dir or above it is
+    // read: the tests build below it.
     let stop = std::fs::canonicalize(std::env::temp_dir()).unwrap();
     let mut trees = vec![tree];
     let mut links = Vec::new();
@@ -62,34 +65,28 @@ pub fn reachable_store_entries(tree: &Path, store: &Path) -> BTreeSet<String> {
     while next < trees.len() {
         let found = links_below(&trees[next]);
         next += 1;
-        for (_, target) in &found {
-            let read = |path: &Path| trees.iter().any(|tree| path.starts_with(tree));
-            if target.starts_with(&store) || read(target) {
+        let mut targets: Vec<PathBuf> = found.iter().map(|(_, to)| to.clone()).collect();
+        links.extend(found);
+        while let Some(target) = targets.pop() {
+            let read = trees.iter().any(|tree| target.starts_with(tree));
+            if read || target.starts_with(&store) || !target.is_dir() || stop.starts_with(&target) {
                 continue;
             }
-            // Only a directory is followed, and nothing at the temp dir
-            // or above it is read: the tests build below it.
-            if !target.is_dir() {
-                continue;
-            }
-            let mut open: Vec<PathBuf> = vec![target.clone()];
             for above in target.ancestors().skip(1) {
                 if stop.starts_with(above) {
                     break;
                 }
-                if let Ok(modules) = std::fs::canonicalize(above.join("node_modules")) {
-                    if modules.is_dir() && !modules.starts_with(&store) {
-                        open.push(modules);
-                    }
+                let modules = above.join("node_modules");
+                let Ok(real) = std::fs::canonicalize(&modules) else {
+                    continue;
+                };
+                if real != modules {
+                    links.push((modules, real.clone()));
                 }
+                targets.push(real);
             }
-            for dir in open {
-                if !trees.iter().any(|tree| dir.starts_with(tree)) {
-                    trees.push(dir);
-                }
-            }
+            trees.push(target);
         }
-        links.extend(found);
     }
     let mut reachable = BTreeSet::new();
     loop {

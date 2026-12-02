@@ -874,8 +874,8 @@ For pnpm the rule is narrow:
   member reads the whole project). No directory is skipped by name, so a
   link in `vendor/`, `dist/`, a hidden directory, a package's own
   `node_modules` or a directory that left the workspace counts. Nothing
-  above that directory is read: pnpm writes no link there into a store
-  below it.
+  above that directory is read for its own sake: pnpm writes no link
+  there into a store below it.
 - A link to a directory outside that directory is followed, since node
   loads what is behind it from where it really is. The directory is read
   the same way, and so is each `node_modules` in a directory above it (a
@@ -883,7 +883,10 @@ For pnpm the rule is narrow:
   a `link:` dependency on another checkout and the `bazel-*` links into
   Bazel's output tree are read. A directory is read once, however many
   links lead into it. The home directory and what lies above it are not
-  read.
+  read. A directory above the project is read only this way: when a
+  link leads to it, or its `node_modules` sits above what a link leads
+  to. Only links are read there, as in the project: a path out of such
+  a directory that a file spells out (`require('../util')`) is not.
 - An entry is judged when a link that sits outside the store's entries
   resolves into it (into its package, a file of it, or the entry itself),
   or when a link inside a judged entry does. The store's hoist directory,
