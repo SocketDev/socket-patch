@@ -573,6 +573,7 @@ class NokogiriE2E
     service.bring_up
     gemfile, lock = File.read(File.join(@proj, "Gemfile")), File.read(lock_path)
     platforms = locked_platforms
+    vendored_from_the_lock_alone(lock, platforms) if mode == "vendored"
 
     code, stdout, stderr, secs = sp_service("scan", "--mode", mode, "--yes", "--json")
     check(code.zero?, "`scan --mode #{mode}` succeeds (#{secs.round}s)", "exit #{code}\n#{tail(stdout)}#{tail(stderr)}")
@@ -681,6 +682,30 @@ class NokogiriE2E
     check(!File.exist?(File.join(@proj, ".socket", "vendor", "gem")), "nothing vendored is left") if mode == "vendored"
     bundle_install!
     check(probe == @baseline, "after `bundle install`, Ruby loads what it loaded before the patch")
+  end
+
+  # A vendored scan of a checkout with nothing installed. A lock that names
+  # nokogiri only as platform gems is all the scan has to go by, and it is
+  # enough: the gem is vendored from the patched gem of each locked
+  # platform, and the checkout installs from that tree. (A lock that also
+  # has the ruby platform's entry is refused in vendored mode either way.)
+  def vendored_from_the_lock_alone(lock, platforms)
+    return if lock =~ /^    nokogiri \(#{Regexp.escape(@version)}\)$/
+    checkout = fresh_checkout
+    in_project(checkout) do
+      code, stdout, stderr, = sp_service("scan", "--mode", "vendored", "--yes", "--json")
+      check(code.zero?, "`scan --mode vendored` succeeds on a checkout with nothing installed",
+            "exit #{code}\n#{tail(stdout)}#{tail(stderr)}")
+      vendored = Dir.glob(File.join(@proj, ".socket", "vendor", "gem", "**", "*.gemspec"))
+      check(vendored.size >= platforms.size, "it vendors a patched gem for each platform from the lock alone",
+            "#{vendored.inspect}\n#{tail(stdout)}#{tail(stderr)}")
+      code, out = bundle_install("BUNDLE_FROZEN" => "true")
+      check(code.zero?, "that checkout installs with the lock frozen", tail(out))
+      now = probe
+      check(now[RB_CONST] == 1 && now["loaded_from"].to_s.include?("/.socket/vendor/"),
+            "and Ruby there loads the patched nokogiri from the vendored tree", JSON.pretty_generate(now))
+    end
+    FileUtils.rm_rf(checkout)
   end
 
   def skip(why)

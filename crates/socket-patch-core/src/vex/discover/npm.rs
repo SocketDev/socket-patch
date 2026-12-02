@@ -92,6 +92,11 @@ const PNPM_MANIFEST: &str = "package.json";
 /// finds the diagnostic by it.
 pub(crate) const PNPM_OVERRIDE_UNDECLARED: &str = "the lock records the override";
 
+/// What the diagnostic of a vendored pnpm entry that records no tarball
+/// says of it ([`pnpm_entry_ref`]);
+/// [`Discovery::pnpm_tarball_dropped`] finds the diagnostic by it.
+pub(crate) const PNPM_TARBALL_DROPPED: &str = "records no tarball for it";
+
 /// How the diagnostic of a hosted pnpm pin whose registry route the
 /// workspace file does not declare starts, after the lock's name
 /// ([`confirm_pnpm_routes`]).
@@ -1434,20 +1439,21 @@ impl PnpmOverrideReader {
 /// vendored artifacts its override maps route packages to. pnpm applies
 /// `overrides` while it resolves, with or without a lock, so a vendored
 /// package still installs from its committed artifact exactly when the map
-/// the governing pnpm major reads names it (measured: pnpm 10.34.1 reads
-/// package.json `pnpm.overrides` and, with `lockfile=false` in `.npmrc`,
-/// the workspace file's `overrides:` too; pnpm 11.27.0 reads the workspace
-/// file alone and ignores both `.npmrc`'s `lockfile=false` and
-/// `pnpm.overrides`).
+/// the governing pnpm reads names it. Which map that is follows the pnpm
+/// release, as it does with the lock on ([`OverrideSource`]; measured with
+/// `lockfile=false` in `.npmrc` on pnpm 10.4.1, 10.5.0, 10.5.1 and
+/// 10.28.0, #2403; pnpm 11.27.0 reads the workspace file alone and
+/// ignores both `.npmrc`'s `lockfile=false` and `pnpm.overrides`).
 struct PnpmLockOff {
     source: String,
     maps: PnpmOverrideMaps,
-    /// The lock is off for pnpm 11+, which reads the workspace map alone.
-    needs_workspace: bool,
-    /// The lock is off for pnpm 10 and older, which read `pnpm.overrides`.
-    needs_manifest: bool,
-    /// The project pins pnpm 10, which reads the workspace map as well.
-    pnpm10: bool,
+    /// Where each pnpm that installs the project with its lock off reads
+    /// its overrides, with the pin that names it (`pnpm@10.4.1
+    /// (package.json packageManager)`) when one does
+    /// ([`lockfile_off_override_sources`]).
+    ///
+    /// [`lockfile_off_override_sources`]: crate::utils::pnpm_workspace::lockfile_off_override_sources
+    readers: Vec<(OverrideSource, Option<String>)>,
 }
 
 /// The vendored artifacts the two override maps of a pnpm project route
@@ -1464,6 +1470,13 @@ struct PnpmOverrideMaps {
     /// package.json holds text that is not JSON, or overrides that are not
     /// a table: what it declares cannot be read.
     manifest_unreadable: bool,
+    /// pnpm reads package.json as declaring an override, or may: a table
+    /// with keys as pnpm counts them (a string's characters and an
+    /// array's items are keys too), or a file that cannot be read.
+    /// Measured on pnpm 10.28.0 with the lock off: `null`, `[]`, `""`, a
+    /// number and a boolean declare none, and the workspace file's
+    /// overrides are read; `"x"` and `["x"]` declare, and they are not.
+    manifest_may_declare: bool,
     /// package.json's text and document, for the readers of its pnpm pins
     /// and of what `vendor` would write.
     manifest_text: Option<String>,
@@ -1513,7 +1526,16 @@ impl PnpmOverrideMaps {
             .as_deref()
             .map(crate::vendor::pnpm_lock::override_section_entries)
             .unwrap_or_default();
+        let keyed = |table: &&Value| match table {
+            Value::Object(entries) => !entries.is_empty(),
+            Value::String(text) => !text.is_empty(),
+            Value::Array(items) => !items.is_empty(),
+            _ => false,
+        };
         PnpmOverrideMaps {
+            manifest_may_declare: manifest_read.is_err()
+                || matches!(doc, Some(Err(_)))
+                || tables.iter().any(keyed),
             manifest_table: !merged.is_empty(),
             manifest: vendored(merged.into_iter().collect()),
             manifest_unreadable: manifest_read.is_err()
@@ -1557,14 +1579,10 @@ impl PnpmOverrideMaps {
 
 impl PnpmLockOff {
     async fn read(ctx: &DiscoverCtx<'_>, source: String) -> Self {
-        let (needs_workspace, needs_manifest, major) =
-            crate::utils::pnpm_workspace::lockfile_off_sources(&ctx.view).await;
         PnpmLockOff {
             source,
             maps: PnpmOverrideMaps::read(ctx).await,
-            needs_workspace,
-            needs_manifest,
-            pnpm10: major == Some(10),
+            readers: crate::utils::pnpm_workspace::lockfile_off_override_sources(&ctx.view).await,
         }
     }
 
@@ -1585,21 +1603,60 @@ impl PnpmLockOff {
             })
         };
         let (manifest, workspace) = (routed(&self.maps.manifest), routed(&self.maps.workspace));
-        (!self.needs_workspace || workspace)
-            && (!self.needs_manifest || manifest || (self.pnpm10 && workspace))
+        self.readers
+            .iter()
+            .all(|(reader, _)| reader.reads(manifest, workspace, self.maps.manifest_may_declare))
     }
 
     /// Completes "its pin is in `<lock>`, and …" for a ref no override
-    /// routes.
+    /// routes: the map that has to route it, and what each pnpm the
+    /// project names reads.
     fn unrouted(&self) -> String {
-        let map = match (self.needs_workspace, self.needs_manifest) {
-            (true, false) => "pnpm-workspace.yaml `overrides`",
-            (false, true) => "package.json `pnpm.overrides`",
-            _ => "package.json `pnpm.overrides` and pnpm-workspace.yaml `overrides`",
+        use OverrideSource::{Manifest, ManifestElseWorkspace, Unstated, Workspace};
+
+        let table = format!("{PNPM_MANIFEST} `pnpm.overrides`");
+        let block = format!("{PNPM_WORKSPACE} `overrides`");
+        let declares = self.maps.manifest_may_declare;
+        let reads = |source| self.readers.iter().any(|(reader, _)| *reader == source);
+        // Once package.json routes it, package.json declares an override,
+        // and a pnpm 10.5.1 through 10.x reads that one too.
+        let needs_manifest = reads(Manifest) || (declares && reads(ManifestElseWorkspace));
+        let needs_workspace = reads(Workspace) || (!needs_manifest && reads(ManifestElseWorkspace));
+        let unrouted = match (needs_manifest, needs_workspace) {
+            (true, true) => format!("{table} and {block} do not both route this package to it"),
+            (true, false) => format!("{table} does not route this package to it"),
+            (false, _) if !reads(Workspace) => {
+                format!("neither {table} nor {block} routes this package to it")
+            }
+            (false, _) => format!("{block} does not route this package to it"),
+        };
+        let named: Vec<String> = self
+            .readers
+            .iter()
+            .filter_map(|(reader, pin)| {
+                let pin = pin.as_deref()?;
+                Some(match reader {
+                    Manifest => format!("{pin} reads overrides from {PNPM_MANIFEST} alone"),
+                    ManifestElseWorkspace => format!(
+                        "{pin} reads {PNPM_MANIFEST}'s overrides when it declares any \
+                         (`pnpm.overrides` or `resolutions`), and {block} when it declares none"
+                    ),
+                    Workspace => format!("{pin} reads overrides from {PNPM_WORKSPACE} alone"),
+                    Unstated => return None,
+                })
+            })
+            .collect();
+        let why = match named.as_slice() {
+            [] if needs_manifest && !needs_workspace => format!(
+                " (no install record or `packageManager` pin names a pnpm 10.5.1 through 10.x, \
+                 the releases that read {block})"
+            ),
+            [] => String::new(),
+            named => format!(" ({})", named.join("; ")),
         };
         format!(
             "{}; without the lock pnpm installs a vendored artifact only through an override, \
-             and {map} does not route this package to it",
+             and {unrouted}{why}",
             crate::utils::pnpm_workspace::describe_lockfile_disabled(&self.source)
         )
     }
@@ -1986,6 +2043,44 @@ fn pnpm_entry_ref(
         return;
     };
     let Some(tarball) = resolution.tarball() else {
+        // The entry of a vendored tarball, by its key, with an integrity
+        // and no tarball: what pnpm 11.0.0 to 11.0.2 write when they
+        // resolve a `file:` tarball themselves (11.0.3 and later, and pnpm
+        // 9, 10 and 12, keep the tarball). The override and the importer
+        // still route the package to the artifact, so the entry is not
+        // gone; but a frozen install of this lock from an empty store asks
+        // the registry for the release and fails on the vendored
+        // integrity. It is withheld: not attested, kept by the prune, and
+        // written again by the next vendored run.
+        let vendored = match classify_pnpm_key(key) {
+            PnpmKey::V9File { path, .. } | PnpmKey::LegacyFile { path } => {
+                ctx.locate(path, LocateOpts::LITERAL_CHECKED).vendored
+            }
+            PnpmKey::Registry { .. } | PnpmKey::Other => None,
+        };
+        if let Some(vref) = vendored.filter(|_| resolution.integrity().is_some()) {
+            out.diag(
+                DIAG_REF_INVALID,
+                file,
+                format!(
+                    "{label}: packages entry {key:?} names the vendored artifact of patch {} \
+                     but {PNPM_TARBALL_DROPPED} (pnpm 11.0.0 to 11.0.2 write the entry of a \
+                     `file:` tarball so when they rewrite the lock; pnpm 11.0.3 and later keep \
+                     the tarball). A frozen install of this lock from an empty store asks the \
+                     registry for the release and fails on the vendored integrity \
+                     (ERR_PNPM_TARBALL_INTEGRITY); not counted. Re-run `socket-patch scan \
+                     --mode vendored` or `socket-patch vendor` to write the entry again, and \
+                     commit the lock",
+                    vref.uuid
+                ),
+            );
+            out.withheld.push(super::Recognized {
+                uuid: vref.uuid,
+                mode: WiringMode::Vendored,
+                file: PathBuf::from(file),
+            });
+            return;
+        }
         // A plain registry entry (integrity only) or a directory/git dep.
         out.resolved_elsewhere_in(file, tree.part, pnpm_registry_key_purl(key));
         copies.extend(pnpm_file_copy(package, true));
@@ -4949,10 +5044,11 @@ mod tests {
     }
 
     /// With pnpm's lock off, a vendored entry of the unread lock installs
-    /// only through the override map the governing pnpm major reads
-    /// (measured: pnpm 10.34.1 applies `pnpm.overrides` or the workspace
-    /// file's `overrides:` with `lockfile=false`; pnpm 11.27.0 reads the
-    /// workspace file alone, and ignores `.npmrc`'s `lockfile=false`). An
+    /// only through the override map the governing pnpm reads (measured:
+    /// with `lockfile=false`, pnpm 10.34.1 applies `pnpm.overrides`, and
+    /// the workspace file's `overrides:` while package.json declares
+    /// none; pnpm 11.27.0 reads the workspace file alone, and ignores
+    /// `.npmrc`'s `lockfile=false`). An
     /// entry no such override routes to its artifact is what pnpm replaces
     /// with the registry release, so it is never attested.
     #[tokio::test]
@@ -5032,7 +5128,8 @@ mod tests {
         );
         assert!(!attested(&run(&p).await), "a dependent-scoped override");
 
-        // A pinned pnpm 10 reads either map with `.npmrc`'s setting.
+        // A pinned pnpm 10.5.1 or newer reads the workspace map while
+        // package.json declares no override.
         let p = project();
         p.write(
             "package.json",
@@ -5042,6 +5139,164 @@ mod tests {
         assert!(!attested(&run(&p).await), "pnpm 10, no override");
         p.write("pnpm-workspace.yaml", workspace("", "left-pad@1.3.0"));
         assert!(attested(&run(&p).await), "pnpm 10, workspace override");
+    }
+
+    /// REGRESSION (#2403): with the lock off, the override has to be in
+    /// the map the governing pnpm reads, and that follows its release as
+    /// it does with the lock on ([`OverrideSource`]). Measured with
+    /// `lockfile=false` in `.npmrc` and the vendored override in
+    /// pnpm-workspace.yaml alone: pnpm 10.4.1 and 10.5.0 install the
+    /// registry release and exit 0, 10.5.1 and 10.28.0 install the
+    /// artifact, and 10.28.0 installs the registry release again once
+    /// package.json declares an override of its own (`pnpm.overrides` or
+    /// `resolutions`). Every pnpm 10 was read as reading either map, so
+    /// the upstream rows were attested.
+    #[tokio::test]
+    async fn pnpm_disabled_lockfile_reads_the_map_its_pnpm_10_release_reads() {
+        let rel = format!(".socket/vendor/npm/{UUID_B}/left-pad-1.3.0.tgz");
+        let lock = format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      left-pad:\n        \
+             specifier: file:{rel}\n        version: file:{rel}\n\npackages:\n\n  \
+             left-pad@file:{rel}:\n    resolution: {{integrity: {SRI}, tarball: file:{rel}}}\n    \
+             version: 1.3.0\n"
+        );
+        const PURL: &str = "pkg:npm/left-pad@1.3.0";
+        let routed = format!(r#""left-pad@1.3.0":"file:{rel}""#);
+        let overridden = format!("packages:\n  - '.'\noverrides:\n  left-pad@1.3.0: file:{rel}\n");
+        let (ws, bare) = (overridden.as_str(), "packages:\n  - '.'\n");
+        const OWN: &str = r#","pnpm":{"overrides":{"is-number":"7.0.0"}}"#;
+        const OWN_RES: &str = r#","resolutions":{"is-number":"7.0.0"}"#;
+        const EMPTY: &str = r#","pnpm":{"overrides":{}}"#;
+        let table = format!(r#","pnpm":{{"overrides":{{{routed}}}}}"#);
+        let table_own = format!(r#","pnpm":{{"overrides":{{"is-number":"7.0.0",{routed}}}}}"#);
+        let res = format!(r#","resolutions":{{{routed}}}"#);
+        const NULL_RES: &str = r#","resolutions":null"#;
+        const NO_RES: &str = r#","resolutions":[]"#;
+        const NULL_TABLE: &str = r#","pnpm":{"overrides":null}"#;
+        const TEXT_TABLE: &str = r#","pnpm":{"overrides":"x"}"#;
+        // `(packageManager, package.json's own keys, the workspace file,
+        // the install record, whether pnpm installs the artifact)`.
+        let rows: [(Option<&str>, &str, &str, Option<&str>, bool); 30] = [
+            // pnpm older than 10.5.1 reads package.json alone.
+            (Some("9.15.9"), "", ws, None, false),
+            (Some("10.4.1"), "", ws, None, false),
+            (Some("10.5.0"), "", ws, None, false),
+            (Some("10.4.1"), &table, bare, None, true),
+            (Some("10.4.1"), &res, bare, None, true),
+            // From 10.5.1 the workspace file counts while package.json
+            // declares no override.
+            (Some("10.5.1"), "", ws, None, true),
+            (Some("10.28.0"), "", ws, None, true),
+            (Some("10.28.0"), EMPTY, ws, None, true),
+            // A table with no keys declares nothing; a string has keys.
+            (Some("10.28.0"), NULL_RES, ws, None, true),
+            (Some("10.28.0"), NO_RES, ws, None, true),
+            (Some("10.28.0"), NULL_TABLE, ws, None, true),
+            (Some("10.28.0"), TEXT_TABLE, ws, None, false),
+            (Some("10.28.0"), OWN, ws, None, false),
+            (Some("10.28.0"), OWN_RES, ws, None, false),
+            (Some("10.28.0"), &table_own, ws, None, true),
+            (Some("10.28.0"), &table, bare, None, true),
+            // With no pin, the pnpm that installed the checkout says.
+            (None, "", ws, Some("10.4.1"), false),
+            (None, "", ws, Some("10.28.0"), true),
+            (None, OWN, ws, Some("10.28.0"), false),
+            // A pin that differs from the install record is the pnpm the
+            // next install switches to: both have to read the override.
+            (Some("10.28.0"), "", ws, Some("10.4.1"), false),
+            (Some("10.4.1"), "", ws, Some("10.28.0"), false),
+            (Some("10.4.1"), &table, ws, Some("10.28.0"), true),
+            (Some("11.29.0"), &table, bare, Some("10.28.0"), false),
+            (Some("11.29.0"), &table, ws, Some("10.28.0"), true),
+            // No release named: the override has to be where every pnpm 10
+            // and older reads it. pnpm does not switch to `pnpm@10` ("not a
+            // valid version"), so beside a record the record says.
+            (Some("10"), "", ws, None, false),
+            (Some("10"), &table, ws, None, true),
+            (Some("10"), "", ws, Some("10.28.0"), true),
+            (Some("10"), "", ws, Some("10.4.1"), false),
+            (None, "", ws, None, false),
+            (None, &table, bare, None, true),
+        ];
+        let mut wrong = Vec::new();
+        for (pin, own, workspace, installed, installs) in rows {
+            let p = Project::new();
+            p.write("pnpm-lock.yaml", &lock);
+            p.write(".npmrc", "lockfile=false\n");
+            p.write("pnpm-workspace.yaml", workspace);
+            let pin = pin.map_or(String::new(), |v| {
+                format!(r#""packageManager":"pnpm@{v}","#)
+            });
+            p.write(
+                "package.json",
+                format!(r#"{{"name":"app",{pin}"dependencies":{{"left-pad":"1.3.0"}}{own}}}"#),
+            );
+            if let Some(v) = installed {
+                p.write(
+                    "node_modules/.modules.yaml",
+                    format!(r#"{{"packageManager":"pnpm@{v}"}}"#),
+                );
+            }
+            let out = run(&p).await;
+            assert_refs(&out, &[(PURL, UUID_B, WiringMode::Vendored)]);
+            let attested = marks(&out, PURL).is_empty();
+            if attested != installs {
+                wrong.push(format!(
+                    "{pin}{own} installed by {installed:?}, workspace override {}: attested \
+                     {attested}, pnpm installs the artifact {installs}",
+                    workspace == ws
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // The detail names the map that pnpm reads.
+        let detail = |pin: &str, own: &str| {
+            let p = Project::new();
+            p.write("pnpm-lock.yaml", &lock);
+            p.write(".npmrc", "lockfile=false\n");
+            p.write("pnpm-workspace.yaml", ws);
+            p.write(
+                "package.json",
+                format!(
+                    r#"{{"name":"app","packageManager":"pnpm@{pin}","dependencies":{{"left-pad":"1.3.0"}}{own}}}"#
+                ),
+            );
+            async move {
+                let out = run(&p).await;
+                assert_eq!(marks(&out, PURL), [UnattestedKind::LockNotRead]);
+                out.unattested[0].detail.clone()
+            }
+        };
+        let old = detail("10.4.1", "").await;
+        assert!(
+            old.contains("`lockfile=false` in .npmrc")
+                && old.contains(
+                    "package.json `pnpm.overrides` does not route this package to it \
+                     (pnpm@10.4.1 (package.json packageManager) reads overrides from \
+                     package.json alone)"
+                ),
+            "{old}"
+        );
+        let unnamed = detail("10", "").await;
+        assert!(
+            unnamed.contains(
+                "package.json `pnpm.overrides` does not route this package to it (no install \
+                 record or `packageManager` pin names a pnpm 10.5.1 through 10.x, the releases \
+                 that read pnpm-workspace.yaml `overrides`)"
+            ),
+            "{unnamed}"
+        );
+        let shadowed = detail("10.28.0", OWN_RES).await;
+        assert!(
+            shadowed.contains(
+                "package.json `pnpm.overrides` does not route this package to it \
+                 (pnpm@10.28.0 (package.json packageManager) reads package.json's overrides \
+                 when it declares any (`pnpm.overrides` or `resolutions`), and \
+                 pnpm-workspace.yaml `overrides` when it declares none)"
+            ),
+            "{shadowed}"
+        );
     }
 
     /// The vendored lock `vendor` writes for `left-pad@1.3.0` under
@@ -5240,6 +5495,84 @@ mod tests {
         let live = p.discover().await;
         assert!(live.vendor_entry_live(p.root(), &entry).await);
         assert_eq!(live.vendor_entry_in_use(p.root(), &entry).await, Some(true));
+    }
+
+    /// pnpm 11.0.0 to 11.0.2 write the lock entry of a `file:` tarball
+    /// without its `tarball` when they rewrite the lock (measured against
+    /// real pnpm: 11.0.2 drops it, 11.0.3 keeps it). The override and the
+    /// importer still route the package to the artifact, but a frozen
+    /// install of that lock from an empty store asks the registry for the
+    /// release and fails on the vendored integrity. Such an entry was read
+    /// as a `file:` directory of the user's, so nothing kept the ledger
+    /// entry: `scan --mode vendored` skipped it as no longer used, and
+    /// `scan --prune` reverted the patch. It is dead to the liveness gate
+    /// and still wiring to the prune GC, with a reason that names the
+    /// cause and the remedy. A `file:` directory is not taken for one.
+    #[tokio::test]
+    async fn pnpm_entry_without_its_tarball_is_dead_but_kept_by_the_prune_gc() {
+        let rel = format!(".socket/vendor/npm/{UUID_B}/left-pad-1.3.0.tgz");
+        let entry: crate::vendor::state::VendorEntry = serde_json::from_value(serde_json::json!({
+            "ecosystem": "npm",
+            "basePurl": "pkg:npm/left-pad@1.3.0",
+            "uuid": UUID_B,
+            "artifact": { "path": rel, "sha256": "" },
+            "wiring": [{ "file": "pnpm-lock.yaml", "kind": "lock", "action": "added" }],
+        }))
+        .unwrap();
+        let p = Project::new();
+        p.write(
+            "package.json",
+            format!(r#"{{"name":"app","pnpm":{{"overrides":{{"left-pad@1.3.0":"file:{rel}"}}}}}}"#),
+        );
+        let wired = pnpm_vendored_lock("");
+        let dropped = wired.replace(&format!(", tarball: file:{rel}"), "");
+        assert_ne!(dropped, wired);
+
+        p.write("pnpm-lock.yaml", &dropped);
+        let dead = p.discover().await;
+        assert_refs(&dead, &[]);
+        assert!(dead.shadowed.is_empty() && dead.unattested.is_empty());
+        assert!(!dead.vendor_entry_live(p.root(), &entry).await);
+        assert_eq!(
+            dead.vendor_entry_liveness(p.root(), &entry).await,
+            Some(false)
+        );
+        assert_eq!(dead.vendor_entry_in_use(p.root(), &entry).await, Some(true));
+        assert_eq!(dead.withheld.len(), 1);
+        assert!(dead.pnpm_override_undeclared(UUID_B).is_none());
+        let detail = &dead
+            .pnpm_tarball_dropped(UUID_B)
+            .expect("the entry's own diagnostic")
+            .detail;
+        for part in [
+            "pnpm-lock.yaml: packages entry",
+            UUID_B,
+            "records no tarball for it",
+            "pnpm 11.0.3 and later keep the tarball",
+            "ERR_PNPM_TARBALL_INTEGRITY",
+            "socket-patch scan --mode vendored",
+        ] {
+            assert!(detail.contains(part), "{part:?} is missing: {detail}");
+        }
+
+        // With its tarball the entry is a ref again.
+        p.write("pnpm-lock.yaml", &wired);
+        let live = p.discover().await;
+        assert!(live.vendor_entry_live(p.root(), &entry).await);
+        assert!(live.withheld.is_empty() && live.pnpm_tarball_dropped(UUID_B).is_none());
+
+        // A `file:` directory dependency records no tarball either, and no
+        // integrity: it is the user's, as before.
+        p.write(
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      left-pad:\n        \
+             specifier: file:../lp\n        version: file:../lp\n\npackages:\n\n  \
+             left-pad@file:../lp:\n    resolution: {directory: ../lp, type: directory}\n\n\
+             snapshots:\n\n  left-pad@file:../lp: {}\n",
+        );
+        let directory = p.discover().await;
+        assert!(directory.withheld.is_empty());
+        assert!(directory.pnpm_tarball_dropped(UUID_B).is_none());
     }
 
     /// Which pnpm reads the overrides comes from the pins package.json

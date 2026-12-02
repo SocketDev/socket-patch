@@ -608,6 +608,11 @@ pub(crate) async fn dispatch_revert_one_opts(
 /// * a pnpm lock wires the artifact through an override the project's
 ///   settings do not declare, so pnpm does not install that lock (#2382):
 ///   the extractor's own diagnostic, which names the file and the remedy;
+/// * a pnpm lock still names the artifact in an entry that records no
+///   tarball (pnpm 11.0.0 to 11.0.2 rewrite the entry of a `file:` tarball
+///   so): the extractor's own diagnostic again, since "no lockfile
+///   references it, a fresh install gets the unpatched package" would be
+///   false twice over;
 /// * otherwise a relock dropped the reference while the package stayed.
 async fn unwired_check_failure(
     discovery: &socket_patch_core::vex::discover::Discovery,
@@ -648,6 +653,12 @@ async fn unwired_check_failure(
     // only with the override its settings no longer declare: say which
     // file, and the remedy the diagnostic ends with (#2382).
     if let Some(diag) = discovery.pnpm_override_undeclared(&entry.uuid) {
+        return format!("wiring incomplete: {}", diag.detail);
+    }
+    // A pnpm lock still names the artifact in an entry that records no
+    // tarball (pnpm 11.0.0 to 11.0.2 rewrite it so): the lock is not gone,
+    // and an install of it fails instead of getting the unpatched package.
+    if let Some(diag) = discovery.pnpm_tarball_dropped(&entry.uuid) {
         return format!("wiring incomplete: {}", diag.detail);
     }
     // Only the npm-family and Python extractors record every lock entry
@@ -3276,14 +3287,15 @@ pub(crate) async fn persist_vendor_entry(
     // A group commit keeps its own reference to the ledger it captured, so
     // this may copy once per save.
     *state = std::sync::Arc::try_unwrap(shared).unwrap_or_else(|held| (*held).clone());
-    if let Some(stale) = stale {
+    for stale in stale {
         sweep_stale_artifact(common, env, state, stale).await;
     }
     has_errors
 }
 
-/// The entry a re-vendor under a newer patch uuid replaced, whose uuid dir
-/// is an orphan once the new wiring and ledger are committed.
+/// An entry a re-vendor under another patch uuid replaced (a newer patch
+/// of the purl, or for a gem the patch it is now vendored through), whose
+/// uuid dir is an orphan once the new wiring and ledger are committed.
 pub(crate) struct StaleArtifact {
     candidate: String,
     prev: VendorEntry,
@@ -3303,7 +3315,7 @@ async fn record_vendor_entry(
     mut entry: VendorEntry,
     detached: bool,
     record: &PatchRecord,
-) -> (bool, Option<StaleArtifact>) {
+) -> (bool, Vec<StaleArtifact>) {
     let candidate = candidate.to_string();
     entry.detached = detached;
     // EVERY entry embeds its patch record, not only detached ones, so a
@@ -3317,8 +3329,22 @@ async fn record_vendor_entry(
     // originals and wiring records from the entry it replaces — `--revert`
     // must still undo every surface any earlier vendoring touched. See
     // [`vendor::carry_forward_wiring`].
-    let prev = state.entries.get(&candidate).cloned();
-    if let Some(prev) = &prev {
+    //
+    // A gem has one entry, under the patch it was vendored through, and
+    // that patch can change purl: a gem vendored as platform gems through
+    // the patch of a platform that has since left the lock goes on through
+    // another platform's (#2435). An entry of the gem under another purl
+    // is one this entry replaces, exactly as an entry under this purl is:
+    // its originals carry forward (an entry holds the pre-vendor original
+    // of a fragment only when its own run found it unwired, so whichever
+    // has one has the true one), it leaves the ledger and its copy is
+    // swept.
+    let replaced = replaced_gem_entries(&state.entries, &candidate, &entry);
+    let prevs: Vec<VendorEntry> = std::iter::once(&candidate)
+        .chain(&replaced)
+        .filter_map(|key| state.entries.get(key).cloned())
+        .collect();
+    for prev in &prevs {
         vendor::carry_forward_wiring(prev, &mut entry);
     }
     let new_uuid = entry.uuid.clone();
@@ -3327,6 +3353,9 @@ async fn record_vendor_entry(
     // captured state, committed with the wiring it describes).
     let key = candidate.clone();
     if let Err(e) = save_state_shared(&common.cwd, state, move |s| {
+        for replaced in &replaced {
+            s.entries.remove(replaced);
+        }
         s.entries.insert(key, entry);
     })
     .await
@@ -3335,12 +3364,44 @@ async fn record_vendor_entry(
             PatchEvent::new(PatchAction::Failed, candidate.clone())
                 .with_error("vendor_state_write_failed", e.to_string()),
         );
-        return (true, None);
+        return (true, Vec::new());
     }
-    let stale = prev
-        .filter(|p| p.uuid != new_uuid)
-        .map(|prev| StaleArtifact { candidate, prev });
+    // One sweep per replaced uuid dir.
+    let mut swept: HashSet<String> = HashSet::new();
+    let stale = prevs
+        .into_iter()
+        .filter(|prev| prev.uuid != new_uuid && swept.insert(prev.uuid.clone()))
+        .map(|prev| StaleArtifact {
+            candidate: candidate.clone(),
+            prev,
+        })
+        .collect();
     (false, stale)
+}
+
+/// The keys of the ledger's other entries of the gem `entry` vendors under
+/// `candidate` (sorted; none for another ecosystem): a project holds one
+/// copy of a gem, so an entry of it under another patch's purl is one
+/// `entry` replaces.
+fn replaced_gem_entries(
+    ledger: &HashMap<String, VendorEntry>,
+    candidate: &str,
+    entry: &VendorEntry,
+) -> Vec<String> {
+    if entry.ecosystem != "gem" {
+        return Vec::new();
+    }
+    let mut keys: Vec<String> = ledger
+        .iter()
+        .filter(|(key, prev)| {
+            key.as_str() != candidate
+                && prev.ecosystem == "gem"
+                && PurlKey::same(&prev.base_purl, &entry.base_purl)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort();
+    keys
 }
 
 /// Re-vendor under a newer patch uuid: the old uuid's dir is an orphan now —
@@ -3626,7 +3687,9 @@ impl GemUnits {
     /// The lead is the patch of the ruby gem where the run has it, else the
     /// patch of the first locked platform; a gem already vendored
     /// (`ledger`) keeps the lead it has while that patch is still one of
-    /// them, so its directory does not move.
+    /// them, so its directory does not move. Once it is not (its platform
+    /// left the lock), the gem is vendored through its new lead and the
+    /// entry of the old one is replaced ([`replaced_gem_entries`]).
     async fn of(
         cwd: &Path,
         variant_groups: &mut HashMap<String, Vec<String>>,
@@ -4966,7 +5029,7 @@ pub(crate) async fn vendor_records_reusing(
                         .await;
                         has_errors |= save_failed;
                         socket_patch_core::utils::failpoint::hit("vendor_package_recorded");
-                        if let Some(stale) = stale {
+                        for stale in stale {
                             if group.is_some() {
                                 stale_artifacts.push(stale);
                             } else {
@@ -9088,6 +9151,35 @@ mod revert_dispatch_tests {
         );
     }
 
+    /// #2435: the entries a gem's new entry replaces are the ledger's
+    /// other entries of the same gem release, and nothing else: not its
+    /// own key, another gem, another version or another ecosystem.
+    #[test]
+    fn a_gem_entry_replaces_the_entries_of_the_same_gem_under_other_purls() {
+        let gnu = "pkg:gem/ffi@1.17.4?platform=aarch64-linux-gnu";
+        let musl = "pkg:gem/ffi@1.17.4?platform=aarch64-linux-musl";
+        let ledger: HashMap<String, VendorEntry> = [
+            ("gem", musl),
+            ("gem", gnu),
+            ("gem", "pkg:gem/nokogiri@1.19.7?platform=ruby"),
+            ("pypi", "pkg:pypi/ffi@1.17.4"),
+        ]
+        .into_iter()
+        .map(|(eco, purl)| (purl.to_string(), entry_for(eco, purl)))
+        .collect();
+        let replaced =
+            |eco: &str, purl: &str| replaced_gem_entries(&ledger, purl, &entry_for(eco, purl));
+        assert_eq!(
+            replaced("gem", "pkg:gem/ffi@1.17.4?platform=ruby"),
+            [gnu, musl]
+        );
+        assert_eq!(replaced("gem", musl), [gnu]);
+        let none: [&str; 0] = [];
+        assert_eq!(replaced("gem", "pkg:gem/ffi@1.17.5?platform=ruby"), none);
+        assert_eq!(replaced("gem", "pkg:gem/rack@3.1.16?platform=ruby"), none);
+        assert_eq!(replaced("pypi", "pkg:pypi/ffi@1.17.4?artifact_id=x"), none);
+    }
+
     /// [`Discovery::vendor_entry_in_use`]'s fail-safe arm: with no file of
     /// the entry's ecosystem to read (no lock), every ecosystem — and an
     /// unknown one — reports `None`, "cannot determine", which all callers
@@ -9158,6 +9250,140 @@ mod persist_tests {
             license: String::new(),
             tier: String::new(),
         }
+    }
+
+    /// A gem entry vendored through the patch `purl` (uuid `uuid`), whose
+    /// Gemfile line records `original` as its pre-vendor text.
+    fn gem_entry(purl: &str, uuid: &str, original: Option<&str>) -> VendorEntry {
+        VendorEntry::new(
+            "gem".into(),
+            purl.into(),
+            uuid.into(),
+            VendorArtifact {
+                yarn_berry10c0: None,
+                path: format!(".socket/vendor/gem/{uuid}/ffi-1.17.4"),
+                sha256: String::new(),
+                size: None,
+                platform_locked: None,
+                file_inventory: None,
+            },
+            vec![socket_patch_core::vendor::state::WiringRecord {
+                file: "Gemfile".into(),
+                kind: "gemfile_line".into(),
+                action: socket_patch_core::vendor::state::WiringAction::Rewritten,
+                key: Some("ffi".into()),
+                original: original.map(|text| serde_json::json!(text)),
+                new: Some(serde_json::json!(format!("path: {uuid}"))),
+            }],
+        )
+    }
+
+    /// #2435: a gem vendored through another patch's purl (its lead
+    /// platform left the lock) replaces every entry the ledger holds for
+    /// that gem: one entry is left, under the new purl, with the
+    /// pre-vendor original of whichever entry recorded one, and each
+    /// replaced uuid dir is swept. Another gem's entry is untouched.
+    #[tokio::test]
+    async fn a_gem_vendored_through_another_patch_replaces_its_other_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let common = GlobalArgs {
+            cwd: root.to_path_buf(),
+            json: true,
+            silent: true,
+            ..GlobalArgs::default()
+        };
+        let (gnu, musl, darwin) = (
+            "pkg:gem/ffi@1.17.4?platform=aarch64-linux-gnu",
+            "pkg:gem/ffi@1.17.4?platform=aarch64-linux-musl",
+            "pkg:gem/ffi@1.17.4?platform=arm64-darwin",
+        );
+        let other = "pkg:gem/rack@3.1.16?platform=ruby";
+        let original = "gem \"ffi\", \"1.17.4\"";
+        // The ledger #2435 left behind: the first lead's entry (the one
+        // that saw the unwired Gemfile) beside the second lead's.
+        let mut state = VendorState::default();
+        for (purl, uuid, original) in [
+            (gnu, UUID_A, Some(original)),
+            (musl, UUID_B, None),
+            (other, UUID_A, None),
+        ] {
+            let dir = root.join(format!(".socket/vendor/gem/{uuid}"));
+            tokio::fs::create_dir_all(&dir).await.unwrap();
+            state
+                .entries
+                .insert(purl.to_string(), gem_entry(purl, uuid, original));
+        }
+
+        let mut env = Envelope::new(Command::Vendor);
+        let has_errors = persist_vendor_entry(
+            &common,
+            &mut env,
+            &mut state,
+            darwin,
+            gem_entry(darwin, UUID_C, None),
+            true,
+            &empty_record(),
+        )
+        .await;
+        assert!(!has_errors, "save must succeed: {:?}", env.events);
+        let mut keys: Vec<&str> = state.entries.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, [darwin, other], "one entry of the gem is left");
+        assert_eq!(
+            state.entries[darwin].wiring[0].original,
+            Some(serde_json::json!(original)),
+            "the pre-vendor original is carried to the new entry"
+        );
+        assert!(
+            root.join(format!(".socket/vendor/gem/{UUID_A}")).exists(),
+            "a uuid dir another gem's entry still names is kept"
+        );
+        assert!(
+            !root.join(format!(".socket/vendor/gem/{UUID_B}")).exists(),
+            "a replaced entry's uuid dir is swept"
+        );
+        let saved = vendor::load_state(root).await.unwrap();
+        assert_eq!(saved.entries.len(), 2, "the saved ledger: {saved:?}");
+
+        // With the other gem gone, the first lead's dir is an orphan of
+        // the same replacement: both other entries go, and both dirs.
+        state.entries.remove(other);
+        state
+            .entries
+            .insert(gnu.to_string(), gem_entry(gnu, UUID_A, Some(original)));
+        tokio::fs::create_dir_all(root.join(format!(".socket/vendor/gem/{UUID_C}")))
+            .await
+            .unwrap();
+        let mut env = Envelope::new(Command::Vendor);
+        let has_errors = persist_vendor_entry(
+            &common,
+            &mut env,
+            &mut state,
+            musl,
+            gem_entry(musl, UUID_B, None),
+            true,
+            &empty_record(),
+        )
+        .await;
+        assert!(!has_errors, "save must succeed: {:?}", env.events);
+        assert_eq!(
+            state.entries.keys().collect::<Vec<_>>(),
+            [musl],
+            "both other entries of the gem are replaced"
+        );
+        for uuid in [UUID_A, UUID_C] {
+            assert!(
+                !root.join(format!(".socket/vendor/gem/{uuid}")).exists(),
+                "{uuid}: a replaced entry's uuid dir is swept"
+            );
+        }
+        let removed = env
+            .events
+            .iter()
+            .filter(|e| e.error_code.as_deref() == Some("vendor_stale_artifact_removed"))
+            .count();
+        assert_eq!(removed, 2, "one removal per swept dir: {:?}", env.events);
     }
 
     async fn mk_uuid_dir(root: &Path, uuid: &str) {
