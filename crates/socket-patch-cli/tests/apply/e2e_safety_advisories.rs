@@ -1504,11 +1504,10 @@ fn pixi_wheel_with_a_rewritten_record_keeps_the_reinstall_note() {
             assert_eq!(record["advisory"]["severity"], "info");
             assert_eq!(record["advisory"]["message"], note);
         } else {
-            let line = format!(
-                "Note: pkg:pypi/pillow@12.3.0?artifact_id=cp313-cp313-manylinux_2_28_x86_64-whl: \
-                 {note}\n"
-            );
-            assert_eq!(stderr.matches(&line).count(), 1, "stderr:\n{stderr}");
+            // Like every advisory but a `RECORD` warning: the message
+            // alone, with no package named.
+            let said: Vec<&str> = stderr.lines().filter(|l| l.contains(note)).collect();
+            assert_eq!(said, [format!("Note: {note}")], "stderr:\n{stderr}");
             assert!(!stderr.contains("Warning:"), "stderr:\n{stderr}");
         }
 
@@ -3220,4 +3219,221 @@ fn cargo_apply_rewrites_checksum_and_records_files() {
         record.get("advisory").is_none() || record["advisory"].is_null(),
         "cargo checksum rewrite must not emit an advisory; got {record}"
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Human output of the advisories that are not about a PyPI `RECORD`
+// ─────────────────────────────────────────────────────────────────────
+
+/// Check the advisory lines of an `apply` without `--json` against the
+/// records in `env`'s `sidecars[]`, the envelope of the same apply over an
+/// identical fixture: each distinct message is printed once, as label,
+/// colon and message, with no package named. The `pypi_record_stale`
+/// advisory is not looked at: its line names its packages. Returns how
+/// many lines were checked.
+fn assert_advisories_printed_as_their_message(env: &serde_json::Value, stderr: &str) -> usize {
+    let mut messages: Vec<(&str, &str)> = Vec::new();
+    for record in env["sidecars"].as_array().into_iter().flatten() {
+        let advisory = &record["advisory"];
+        let label = match advisory["severity"].as_str() {
+            Some("info") => "Note",
+            Some("warning") => "Warning",
+            _ => continue,
+        };
+        if advisory["code"] == "pypi_record_stale" {
+            continue;
+        }
+        let message = advisory["message"].as_str().expect("advisory.message");
+        if !messages.iter().any(|(_, seen)| *seen == message) {
+            messages.push((label, message));
+        }
+    }
+    for (label, message) in &messages {
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains(message))
+            .collect();
+        assert_eq!(said, [format!("{label}: {message}")], "stderr:\n{stderr}");
+    }
+    messages.len()
+}
+
+/// Without `--json`, the advisory of a gem, of a Go module and of a signed
+/// NuGet package is one `Warning: <message>` line: each distinct message
+/// once for the run, however many packages it is about, and no package
+/// named.
+#[test]
+fn advisories_of_other_ecosystems_are_printed_once_without_a_package_name() {
+    struct Case {
+        code: &'static str,
+        /// The directory `--global-prefix` names, and the variable that
+        /// names it too.
+        root: &'static str,
+        env: Option<&'static str>,
+        /// Each package: its purl, and its patched file under `root`.
+        packages: &'static [(&'static str, &'static str)],
+        /// The key of that file in the patch record.
+        key: &'static str,
+        /// Other files of the fixture, under `root`.
+        files: &'static [(&'static str, &'static str)],
+    }
+    let cases = [
+        Case {
+            code: "gem_bundle_install_reverts",
+            root: "gems",
+            env: None,
+            packages: &[
+                ("pkg:gem/rack@3.0.0", "rack-3.0.0/lib/main.rb"),
+                ("pkg:gem/rails@7.1.0", "rails-7.1.0/lib/main.rb"),
+            ],
+            key: "package/lib/main.rb",
+            files: &[],
+        },
+        Case {
+            code: "go_mod_verify_fails",
+            root: "gomodcache",
+            env: Some("GOMODCACHE"),
+            packages: &[(
+                "pkg:golang/github.com/gin-gonic/gin@v1.9.1",
+                "github.com/gin-gonic/gin@v1.9.1/gin.go",
+            )],
+            key: "package/gin.go",
+            files: &[],
+        },
+        Case {
+            code: "nuget_signed_package_tampered",
+            root: "nuget-packages",
+            env: Some("NUGET_PACKAGES"),
+            packages: &[(
+                "pkg:nuget/Newtonsoft.Json@13.0.3",
+                "newtonsoft.json/13.0.3/payload.txt",
+            )],
+            key: "package/payload.txt",
+            files: &[
+                // The crawler takes a version directory with a `lib/` for a
+                // package.
+                ("newtonsoft.json/13.0.3/lib/.keep", ""),
+                (
+                    "newtonsoft.json/13.0.3/.nupkg.metadata",
+                    r#"{"contentHash":"deadbeef"}"#,
+                ),
+                (
+                    "newtonsoft.json/13.0.3/newtonsoft.json.13.0.3.nupkg.sha512",
+                    "abc123",
+                ),
+            ],
+        },
+    ];
+    let (original, patched): (&[u8], &[u8]) = (b"original\n", b"patched\n");
+
+    for case in &cases {
+        let stage = |cwd: &Path| {
+            let root = cwd.join(case.root);
+            let write = |rel: &str, bytes: &[u8]| {
+                let path = root.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            };
+            let mut patches = serde_json::Map::new();
+            for (purl, file) in case.packages {
+                write(file, original);
+                patches.insert(
+                    purl.to_string(),
+                    serde_json::json!({
+                        "uuid": format!("20000009-0000-4009-8009-0000000000{:02}", patches.len()),
+                        "exportedAt": "2024-01-01T00:00:00Z",
+                        "files": { case.key: {
+                            "beforeHash": git_sha256(original),
+                            "afterHash": git_sha256(patched)
+                        } },
+                        "vulnerabilities": {},
+                        "description": "advisory fixture",
+                        "license": "MIT",
+                        "tier": "free"
+                    }),
+                );
+            }
+            for (rel, text) in case.files {
+                write(rel, text.as_bytes());
+            }
+            let socket_dir = cwd.join(".socket");
+            std::fs::create_dir_all(&socket_dir).unwrap();
+            std::fs::write(
+                socket_dir.join("manifest.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({ "patches": patches })).unwrap(),
+            )
+            .unwrap();
+            write_blob(&socket_dir, &git_sha256(patched), patched);
+            root
+        };
+
+        let json = tempfile::tempdir().expect("tempdir");
+        let root = stage(json.path());
+        let root_text = root.to_str().unwrap().to_string();
+        let child_env: Vec<(&str, &str)> = case
+            .env
+            .iter()
+            .map(|name| (*name, root_text.as_str()))
+            .collect();
+        let (code, stdout, stderr) = run_with_env(
+            json.path(),
+            &[
+                "apply",
+                "--json",
+                "--cwd",
+                json.path().to_str().unwrap(),
+                "--global-prefix",
+                &root_text,
+            ],
+            &child_env,
+        );
+        assert_eq!(
+            code, 0,
+            "{}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            case.code
+        );
+        let env = parse_json_envelope(&stdout);
+        let records: Vec<&serde_json::Value> = env["sidecars"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|record| record["advisory"]["code"] == case.code)
+            .collect();
+        assert_eq!(records.len(), case.packages.len(), "{}: {env}", case.code);
+
+        let human = tempfile::tempdir().expect("tempdir");
+        let root = stage(human.path());
+        let root_text = root.to_str().unwrap().to_string();
+        let child_env: Vec<(&str, &str)> = case
+            .env
+            .iter()
+            .map(|name| (*name, root_text.as_str()))
+            .collect();
+        let (code, stdout, stderr) = run_with_env(
+            human.path(),
+            &[
+                "apply",
+                "--cwd",
+                human.path().to_str().unwrap(),
+                "--global-prefix",
+                &root_text,
+            ],
+            &child_env,
+        );
+        assert_eq!(
+            code, 0,
+            "{}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            case.code
+        );
+        for (_, file) in case.packages {
+            assert_eq!(std::fs::read(root.join(file)).unwrap(), patched);
+        }
+        assert_eq!(
+            assert_advisories_printed_as_their_message(&env, &stderr),
+            1,
+            "{}: one line for {} package(s).\nstderr:\n{stderr}",
+            case.code,
+            case.packages.len()
+        );
+    }
 }

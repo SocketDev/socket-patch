@@ -148,17 +148,21 @@ fn rollback_prompt(manifest: usize, vendored: usize, hosted: usize, orphans: usi
     as_question(&join_clauses(&clauses))
 }
 
-/// The warning-severity sidecar advisories of `results` (a PyPI `RECORD`
-/// whose rows could not be put back, or that does not describe a restored
-/// file), each with the manifest key of its package. An error-severity
-/// record is its package's failure and is reported with it.
+/// The PyPI `RECORD` warnings of `results` (`pypi_record_stale`: rows that
+/// could not be put back, or that do not describe a restored file), each
+/// with the manifest key of its package. They are the only sidecar
+/// advisories `rollback` and `remove` report outside `sidecars[]`: no
+/// other ecosystem's advisory is printed by either, whatever its severity
+/// (an error-severity record is its package's failure and is reported with
+/// it).
 fn sidecar_warnings(
     results: &[RollbackResult],
 ) -> impl Iterator<Item = (&str, &socket_patch_core::patch::sidecars::SidecarAdvisory)> {
-    use socket_patch_core::patch::sidecars::SidecarSeverity;
+    use socket_patch_core::patch::sidecars::{SidecarAdvisoryCode, SidecarSeverity};
     results.iter().filter_map(|result| {
         let advisory = result.sidecar.as_ref()?.advisory.as_ref()?;
-        (advisory.severity == SidecarSeverity::Warning)
+        (advisory.code == SidecarAdvisoryCode::PypiRecordStale
+            && advisory.severity == SidecarSeverity::Warning)
             .then_some((result.package_key.as_str(), advisory))
     })
 }
@@ -2996,8 +3000,9 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
                     run_warnings.extend(codes.iter().map(|c| (c.to_string(), detail.clone())));
                 }
             }
-            // A restored package's sidecar advisory is `sidecars[]` under
-            // `--json`; a person reads it here.
+            // A restored package's PyPI `RECORD` warning is `sidecars[]`
+            // under `--json`; a person reads it here. No other sidecar
+            // advisory is printed by a rollback.
             human_warnings.extend(
                 sidecar_warning_lines(&results)
                     .into_iter()
@@ -7285,6 +7290,16 @@ mod tests {
             sidecar_run_warnings(&results),
             [coded("pkg:pypi/foo@1.0%2Bcpu"), coded("pkg:pypi/bar@2.0")]
         );
+
+        // Only a `RECORD` warning: another ecosystem's advisory is not
+        // printed by `rollback` or `remove`, whatever its severity.
+        let mut gem = restored("pkg:gem/rails@7.1.0", "/gems/rails-7.1.0", warning);
+        if let Some(advisory) = gem.sidecar.as_mut().and_then(|r| r.advisory.as_mut()) {
+            advisory.code = SidecarAdvisoryCode::GemBundleInstallReverts;
+        }
+        let gem = [gem];
+        assert!(sidecar_warning_lines(&gem).is_empty());
+        assert!(sidecar_run_warnings(&gem).is_empty());
     }
 
     // ── v5.0 envelope (build_rollback_envelope) ─────────────────────────

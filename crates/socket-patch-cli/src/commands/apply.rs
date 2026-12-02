@@ -2235,12 +2235,23 @@ pub(crate) async fn run_locked(
                 // A package's sidecar advisory (the PyPI `RECORD`, a gem
                 // `--redownload`, `go mod verify`, a signed NuGet package,
                 // a Gradle cache copy) is `sidecars[]` under `--json`; a
-                // person reads it here: one line for each thing said,
-                // naming the packages it is said of (see
-                // `ui::sidecar_advisory_lines`). An error-severity record
-                // is its package's failure and is printed with it.
-                let mut advisories = Vec::new();
+                // person reads it here, each distinct one once. An
+                // error-severity record is its package's failure and is
+                // printed with it.
+                //
+                // The exception is a PyPI `RECORD` that was not brought in
+                // line (`pypi_record_stale`), the one advisory about the
+                // packages it is reported for: its line names them, those
+                // told the same thing sharing one, printed where the first
+                // of them is met (`ui::sidecar_advisory_lines`).
+                let record_lines =
+                    crate::ui::sidecar_advisory_lines(results.iter().filter_map(|result| {
+                        let advisory = result.sidecar.as_ref()?.advisory.as_ref()?;
+                        Some((result.package_key.as_str(), advisory))
+                    }));
+                let mut advised = HashSet::new();
                 for result in &results {
+                    use socket_patch_core::patch::sidecars::SidecarSeverity;
                     let Some(record) = &result.sidecar else {
                         continue;
                     };
@@ -2256,21 +2267,29 @@ pub(crate) async fn run_locked(
                     } else {
                         Vec::new()
                     };
-                    advisories.extend(
-                        std::iter::once(record)
-                            .chain(&extra)
-                            .filter_map(|r| r.advisory.clone())
-                            .map(|advisory| (result.package_key.as_str(), advisory)),
-                    );
-                }
-                for (severity, line) in crate::ui::sidecar_advisory_lines(
-                    advisories.iter().map(|(key, advisory)| (*key, advisory)),
-                ) {
-                    use socket_patch_core::patch::sidecars::SidecarSeverity;
-                    match severity {
-                        SidecarSeverity::Info => eprintln!("Note: {line}"),
-                        SidecarSeverity::Warning => eprintln!("Warning: {line}"),
-                        SidecarSeverity::Error => {}
+                    for advisory in std::iter::once(record)
+                        .chain(&extra)
+                        .filter_map(|r| r.advisory.as_ref())
+                    {
+                        let label = match advisory.severity {
+                            SidecarSeverity::Info => "Note",
+                            SidecarSeverity::Warning => "Warning",
+                            SidecarSeverity::Error => continue,
+                        };
+                        if advisory.code == SidecarAdvisoryCode::PypiRecordStale {
+                            let line = record_lines
+                                .iter()
+                                .find(|(message, _)| *message == advisory.message);
+                            if let (Some((_, line)), true) =
+                                (line, advised.insert(advisory.message.clone()))
+                            {
+                                eprintln!("{label}: {line}");
+                            }
+                            continue;
+                        }
+                        if advised.insert(advisory.message.clone()) {
+                            eprintln!("{label}: {}", advisory.message);
+                        }
                     }
                 }
                 // A NuGet package's signature advisory names its package:

@@ -288,6 +288,25 @@ impl Fx {
         }
     }
 
+    /// `socket-patch <args> --cwd <proj>` without `--json`, under the
+    /// fixture's caches: the exit code and stderr.
+    fn run_human(&self, args: &[&str]) -> (Option<i32>, String) {
+        let mut cmd = hermetic::command(Path::new(env!("CARGO_BIN_EXE_socket-patch")));
+        prebuilt_common::jvm_env::isolate_cli(&mut cmd);
+        cmd.args(args)
+            .args(["--cwd", self.proj.to_str().unwrap()])
+            .env("SOCKET_TELEMETRY_DISABLED", "1")
+            .env("SOCKET_NO_CONFIG", "1")
+            .env("GRADLE_USER_HOME", &self.home)
+            .env("MAVEN_REPO_LOCAL", &self.m2)
+            .env_remove("M2_HOME");
+        let out = cmd.output().expect("run socket-patch");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
     /// Every file under the caches and the project (`.socket/manifest.json`
     /// and blobs, and the `vex` output, excluded) by path relative to the
     /// fixture root, with its sha1.
@@ -441,6 +460,60 @@ fn every_hash_copy_is_patched_and_rollback_restores_hash_eq() {
                 "{leaf} in {dir} does not hash to its dir after rollback"
             );
         }
+    }
+}
+
+/// Without `--json` the advisories of a patched Gradle copy are `Note:
+/// <message>` lines, each distinct message once and no package named:
+/// the messages `sidecars[]` carries for the same apply over an identical
+/// cache.
+#[test]
+fn gradle_advisories_are_printed_once_without_a_package_name() {
+    let stage = || {
+        let f = fx(CENTRAL);
+        let files = pristine_files();
+        f.gradle(&as_refs(&files));
+        f.gradle_unpadded(&[(JAR, &pristine_jar())]);
+        f.leaf_manifest();
+        f
+    };
+    let json = stage();
+    let out = json.run(&["apply", "--offline"]);
+    out.ok();
+    let human = stage();
+    let (code, stderr) = human.run_human(&["apply", "--offline"]);
+    assert_eq!(code, Some(0), "{stderr}");
+
+    // A message can name the fixture's own cache.
+    let (from, to) = (json.root.to_str().unwrap(), human.root.to_str().unwrap());
+    let mut lines: Vec<String> = Vec::new();
+    for record in out.json["sidecars"].as_array().expect("sidecars") {
+        let advisory = &record["advisory"];
+        let label = match advisory["severity"].as_str() {
+            Some("info") => "Note",
+            Some("warning") => "Warning",
+            _ => continue,
+        };
+        let message = advisory["message"].as_str().unwrap().replace(from, to);
+        let line = format!("{label}: {message}");
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("--refresh-dependencies")),
+        "{}",
+        out.json
+    );
+    for line in &lines {
+        let message = line.split_once(": ").unwrap().1;
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|said| said.contains(message))
+            .collect();
+        assert_eq!(said, [line.as_str()], "stderr:\n{stderr}");
     }
 }
 

@@ -1069,10 +1069,11 @@ pub async fn run(args: RemoveArgs) -> i32 {
                     })
                     .collect();
                 print_run_warnings(&args.common, &rollback_warnings);
-                // A restored package's sidecar advisory (a PyPI `RECORD`
-                // that could not be put back): said here as `rollback`
-                // says it. The envelope has no `sidecars[]`, so there it
-                // is a warning of the run, one for each package.
+                // A restored package's PyPI `RECORD` warning (it could
+                // not be put back): said here as `rollback` says it, and
+                // like there the only sidecar advisory that is. The
+                // envelope has no `sidecars[]`, so there it is a warning of
+                // the run, one for each package.
                 if loud {
                     for line in super::rollback::sidecar_warning_lines(&outcome.results) {
                         eprintln!("Warning: {line}");
