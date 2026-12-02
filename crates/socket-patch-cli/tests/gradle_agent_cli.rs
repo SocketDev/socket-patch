@@ -484,8 +484,10 @@ fn gradle_advisories_are_printed_once_without_a_package_name() {
     let (code, stderr) = human.run_human(&["apply", "--offline"]);
     assert_eq!(code, Some(0), "{stderr}");
 
-    // A message can name the fixture's own cache.
-    let (from, to) = (json.root.to_str().unwrap(), human.root.to_str().unwrap());
+    // A message can name the fixture's own cache: the two differ in the
+    // name of their temporary directory, however the path is spelled.
+    let name = |f: &Fx| f.root.file_name().unwrap().to_str().unwrap().to_string();
+    let (from, to) = (name(&json), name(&human));
     let mut lines: Vec<String> = Vec::new();
     for record in out.json["sidecars"].as_array().expect("sidecars") {
         let advisory = &record["advisory"];
@@ -494,7 +496,7 @@ fn gradle_advisories_are_printed_once_without_a_package_name() {
             Some("warning") => "Warning",
             _ => continue,
         };
-        let message = advisory["message"].as_str().unwrap().replace(from, to);
+        let message = advisory["message"].as_str().unwrap().replace(&from, &to);
         let line = format!("{label}: {message}");
         if !lines.contains(&line) {
             lines.push(line);
