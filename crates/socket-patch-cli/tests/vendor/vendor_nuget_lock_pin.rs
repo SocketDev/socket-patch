@@ -174,9 +174,9 @@ fn nuget_lock_pin_is_judged_per_package() {
 }
 
 /// The pin is judged on a package that is wired. With the config put back
-/// as well as the lock, nothing routes the package to the vendored feed:
+/// nothing routes the package to the vendored feed, whatever the lock pins:
 /// the check names the wiring that is gone, as `vex` does, and a dry run
-/// would vendor both again.
+/// would vendor both again. The same once the lock is put back too.
 #[test]
 fn nuget_package_with_no_wiring_left_is_reported_as_unwired() {
     let f = Fixture::new("nuget");
@@ -184,26 +184,30 @@ fn nuget_package_with_no_wiring_left_is_reported_as_unwired() {
     let lock = std::fs::read_to_string(f.root.join(LOCK)).unwrap();
     let (code, stdout, stderr) = f.vendor(&[], &[]);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
-    std::fs::write(f.root.join("nuget.config"), &config).unwrap();
-    std::fs::write(f.root.join(LOCK), &lock).unwrap();
 
-    let (code, out) = check(&f);
-    assert_eq!(code, 1, "{out}");
-    for purl in [ALPHA, BETA] {
+    let unwired = |state: &str| {
+        let (code, out) = check(&f);
+        assert_eq!(code, 1, "{state}: {out}");
+        for purl in [ALPHA, BETA] {
+            assert!(
+                out.contains(&format!("{purl}: wiring missing")),
+                "{state}: the failure is the liveness rule's: {out}"
+            );
+        }
+        assert!(!out.contains("contentHash"), "{state}: {out}");
+        let (attested, out) = vex(&f);
         assert!(
-            out.contains(&format!("{purl}: wiring missing")),
-            "the failure is the liveness rule's: {out}"
+            attested.is_empty() && out.contains("(vendor_unwired)"),
+            "{state}: {out}"
         );
-    }
-    assert!(!out.contains("contentHash"), "{out}");
-    let (attested, out) = vex(&f);
-    assert!(
-        attested.is_empty() && out.contains("(vendor_unwired)"),
-        "{out}"
-    );
-    let out = dry_run(&f);
-    assert!(
-        out.contains("Would vendor 2 packages") && !out.contains("nothing to do"),
-        "{out}"
-    );
+        let out = dry_run(&f);
+        assert!(
+            out.contains("Would vendor 2 packages") && !out.contains("nothing to do"),
+            "{state}: {out}"
+        );
+    };
+    std::fs::write(f.root.join("nuget.config"), &config).unwrap();
+    unwired("the config put back, the lock still pinned");
+    std::fs::write(f.root.join(LOCK), &lock).unwrap();
+    unwired("the config and the lock put back");
 }

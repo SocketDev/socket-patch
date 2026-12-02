@@ -5998,12 +5998,6 @@ mod tests {
         tokio::fs::write(&lock, &beside).await.unwrap();
         assert_eq!(pin_mismatch(root).await, None);
 
-        // An artifact path that leaves the root is not read.
-        tokio::fs::write(&lock, lock_json(&upstream)).await.unwrap();
-        let mut outside = entry_with_wiring(UUID, Vec::new());
-        outside.artifact.path = format!("../{}", copy_rel());
-        assert_eq!(lock_pin_mismatch(&outside, root).await, None);
-
         // A lock that is not JSON.
         tokio::fs::write(&lock, "<<<<<<< HEAD\n").await.unwrap();
         assert_eq!(pin_mismatch(root).await, None);
@@ -6012,6 +6006,61 @@ mod tests {
         tokio::fs::write(&lock, lock_json(&upstream)).await.unwrap();
         tokio::fs::remove_file(root.join(copy_rel())).await.unwrap();
         assert_eq!(pin_mismatch(root).await, None);
+    }
+
+    /// An artifact path that leaves the root is not read, whatever lies
+    /// there: here a nupkg the lock does not pin, which would be a mismatch
+    /// if it were hashed.
+    #[tokio::test]
+    async fn lock_pin_mismatch_reads_no_artifact_outside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let outside = dir.path().join(copy_rel());
+        tokio::fs::create_dir_all(outside.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&outside, make_nupkg(PATCHED))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(root.join("app.csproj"), "<Project />")
+            .await
+            .unwrap();
+        let upstream = sha512_base64_of(&make_nupkg(PRISTINE));
+        tokio::fs::write(root.join(PACKAGES_LOCK), lock_json(&upstream))
+            .await
+            .unwrap();
+        let mut entry = entry_with_wiring(UUID, Vec::new());
+        entry.artifact.path = format!("../{}", copy_rel());
+        assert!(root.join(&entry.artifact.path).is_file());
+        assert_eq!(lock_pin_mismatch(&entry, &root).await, None);
+    }
+
+    /// The predicate the check and the writer's re-run share: only an
+    /// entry of the version that carries another hash pins other bytes.
+    #[test]
+    fn pins_other_bytes_needs_an_entry_with_another_hash() {
+        let other = |text: &str| pins_other_bytes(text, "Newtonsoft.Json", "13.0.3", "OURS==");
+        assert!(!other(&lock_json("OURS==")));
+        assert!(other(&lock_json("THEIRS==")));
+        assert!(other(
+            &lock_json("OURS==").replacen("OURS==", "THEIRS==", 1)
+        ));
+        // An entry with no hash beside one pinned at ours: nothing else is
+        // pinned, so a re-run does not call the pin stale.
+        let beside = json!({
+            "version": 1,
+            "dependencies": {
+                "net6.0": { "Newtonsoft.Json": { "resolved": "13.0.3" } },
+                "net8.0": { "Newtonsoft.Json": { "resolved": "13.0.3", "contentHash": "OURS==" } }
+            }
+        })
+        .to_string();
+        assert!(!other(&beside) && pins_any_bytes(&beside, "Newtonsoft.Json", "13.0.3"));
+        assert!(!other(
+            &lock_json("THEIRS==").replace("13.0.3\"", "12.0.1\"")
+        ));
+        assert!(!other("<<<<<<< HEAD\n") && !pins_any_bytes("{}", "Newtonsoft.Json", "13.0.3"));
     }
 
     /// Every lock a project under the root restores into is read, as every
