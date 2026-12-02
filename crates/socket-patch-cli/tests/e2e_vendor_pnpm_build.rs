@@ -880,6 +880,13 @@ fn assert_in_place_install_verifies(
     before: (&[u8], &[u8]),
     bytes: (&[u8], &[u8]),
 ) {
+    // Not run on Windows yet: this suite has no leg on the Windows CI
+    // runner, so the steps below were never tried there. The rule itself
+    // runs there (the unit tests of `crawlers::npm_crawler`, and the
+    // registry-route legs of `e2e_redirect_pnpm_build`).
+    if cfg!(windows) {
+        return;
+    }
     let (pkg_before, lock_before) = before;
     let (orig, patched) = bytes;
     let warm = tmp.join("warm");

@@ -1023,7 +1023,7 @@ fn live_pnpm_store_entries_sync(
     let record_names_store = |modules_dir: &Path| -> Option<bool> {
         let record = match read_regular_to_string_sync(&modules_dir.join(PNPM_MODULES_YAML)) {
             Ok(record) => record,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) if not_there(&e) => return None,
             Err(_) => return Some(false),
         };
         Some(
@@ -1047,7 +1047,7 @@ fn live_pnpm_store_entries_sync(
     // Every importer of both lockfiles is a directory inside the root.
     let wanted = match read_regular_to_string_sync(&project.join(PNPM_LOCK)) {
         Ok(wanted) => Some(wanted),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) if not_there(&e) => None,
         Err(_) => return None,
     };
     for lock in [Some(&current), wanted.as_ref()].into_iter().flatten() {
@@ -1109,7 +1109,10 @@ fn live_pnpm_store_entries_sync(
             return None;
         }
         for dir in link.target.ancestors() {
-            if !elsewhere.insert(dir) {
+            // A directory above the store is not the store, and neither
+            // is any above that: they need not be asked (Windows opens a
+            // directory to tell, which a file server may not allow).
+            if store.starts_with(dir) || !elsewhere.insert(dir) {
                 break;
             }
             if file_id(dir).is_none_or(|id| id == store_id) {
@@ -1242,6 +1245,60 @@ fn node_modules_above_sync<'a>(
     Some(false)
 }
 
+/// Whether the link at `link`, which failed to resolve with `error`,
+/// leads nowhere ([`leads_nowhere`]).
+///
+/// Resolving a link opens what it leads to and then names it, and the
+/// name can fail where the target is there: on Windows a volume without a
+/// drive letter has no path of the kind `canonicalize` gives, and the
+/// failure reads like a directory that is missing. So the target is asked
+/// for by itself as well, and the link leads nowhere only when that fails
+/// the same way.
+///
+/// On Windows a drive letter or a share is there for one session and not
+/// for another (a mapped drive is not seen by an elevated process), and a
+/// link into one that is not there fails like a link to a directory that
+/// is missing. What it leads to cannot be told then, so the drive or
+/// share that the link's own target names must be there.
+fn link_leads_nowhere(link: &Path, error: &std::io::Error) -> bool {
+    if !leads_nowhere(error) || !std::fs::metadata(link).is_err_and(|e| leads_nowhere(&e)) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let Ok(target) = std::fs::read_link(link) else {
+            return false;
+        };
+        match target.components().next() {
+            // A relative target is on the volume of the link itself.
+            Some(prefix @ Component::Prefix(_)) => {
+                let root: PathBuf = [prefix, Component::RootDir].into_iter().collect();
+                std::fs::metadata(root).is_ok()
+            }
+            _ => true,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Whether a read failed because nothing is there by that name. An error
+/// of the system is read by its own code on Windows, as [`leads_nowhere`]
+/// reads one: the `NotFound` kind also holds a network path that cannot
+/// be reached, which says nothing of what is there.
+fn not_there(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if let Some(code) = error.raw_os_error() {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+        return u32::try_from(code)
+            .is_ok_and(|code| code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND);
+    }
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
 /// What names one file however its path is spelled: two paths lead to one
 /// file when their ids are equal.
 #[derive(PartialEq)]
@@ -1364,7 +1421,7 @@ fn links_below_within_sync(tree: &Path, mut budget: usize) -> Option<Vec<SweptLi
                 Ok(children) => children,
                 // Removed since the directory above it was listed (a
                 // build's temp dir): it holds no link any more.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != tree => {
+                Err(e) if not_there(&e) && dir != tree => {
                     return Some((links, dirs));
                 }
                 Err(_) => return None,
@@ -1378,7 +1435,7 @@ fn links_below_within_sync(tree: &Path, mut budget: usize) -> Option<Vec<SweptLi
                     let path = child.path();
                     match std::fs::canonicalize(&path) {
                         Ok(target) => links.push(SweptLink { path, target }),
-                        Err(e) if leads_nowhere(&e) => {}
+                        Err(e) if link_leads_nowhere(&path, &e) => {}
                         Err(_) => return None,
                     }
                 }
@@ -10491,8 +10548,63 @@ mod tests {
                 "{case}: {error:?}"
             );
             expect_eq!(failed, leads_nowhere(&error), true, "{case}: {error:?}");
+            // What it leads to fails the same way when asked for by
+            // itself, so the link is one that leads nowhere.
+            expect_eq!(
+                failed,
+                link_leads_nowhere(&link, &error),
+                true,
+                "{case}: {error:?}"
+            );
         }
         assert!(failed.is_empty(), "{failed:#?}");
+
+        // A link whose target is there is none that leads nowhere,
+        // whatever resolving it failed with: the name of a target can
+        // fail where the target is there.
+        std::fs::create_dir_all(base.join("there")).unwrap();
+        let live = abs_link(&base.join("there"), &base.join("live"));
+        let error = std::io::Error::from_raw_os_error(missing);
+        assert!(leads_nowhere(&error) && !link_leads_nowhere(&live, &error));
+    }
+
+    /// #2353: on Windows a link into a drive that is not there is no link
+    /// that leads nowhere, whatever resolving it fails with (the code is
+    /// printed): the drive may be there for another session. Where a
+    /// junction to such a drive cannot be made, nothing is tested.
+    #[cfg(windows)]
+    #[test]
+    fn test_link_into_a_drive_that_is_not_there_does_not_lead_nowhere() {
+        let Some(letter) = ('D'..='Z')
+            .rev()
+            .find(|letter| std::fs::metadata(format!(r"{letter}:\")).is_err())
+        else {
+            eprintln!("every drive letter is taken: nothing to test");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let base: PathBuf = unverbatim(&std::fs::canonicalize(tmp.path()).unwrap())
+            .components()
+            .collect();
+        let link = base.join("gone");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(format!(r"{letter}:\gone"))
+            .output()
+            .unwrap();
+        if !made.status.success() {
+            eprintln!("no junction to {letter}: can be made: {made:?}");
+            return;
+        }
+        let error = std::fs::canonicalize(&link).unwrap_err();
+        eprintln!(
+            "a junction to {letter}:, which is not there, fails with {:?} ({error})",
+            error.raw_os_error()
+        );
+        assert!(!link_leads_nowhere(&link, &error), "{error:?}");
+        // A sweep that meets it has no answer.
+        assert!(links_below_sync(&base).is_none());
     }
 
     /// #2353: no other failure says that a link leads nowhere. One that
@@ -10528,6 +10640,23 @@ mod tests {
         // Windows goes by the code alone, not by the kind `std` gives it.
         let unnamed = std::io::Error::new(std::io::ErrorKind::NotFound, "no code");
         assert_eq!(leads_nowhere(&unnamed), cfg!(not(windows)));
+
+        // A read that finds nothing: by the code where the system gave
+        // one, so a network path that cannot be reached is no file that
+        // is missing on Windows, and by the kind where it gave none.
+        assert!(not_there(&unnamed));
+        #[cfg(unix)]
+        let (missing, unknown) = (vec![libc::ENOENT], vec![libc::EACCES, libc::ENOTDIR]);
+        #[cfg(windows)]
+        let (missing, unknown) = (vec![2, 3], vec![5, 15, 53, 67, 1921]);
+        for code in missing {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(not_there(&error), "{error:?}");
+        }
+        for code in unknown {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(!not_there(&error), "{error:?}");
+        }
     }
 
     /// #599: Bun never prunes `.bun`. After an in-place `bun install` that

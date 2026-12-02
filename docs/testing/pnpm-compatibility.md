@@ -420,13 +420,19 @@ not there, with `ERROR_PATH_NOT_FOUND` when a directory on the way to the
 target is not there or is a file, and with `ERROR_CANT_RESOLVE_FILENAME`
 when it leads to itself (measured on the same runner, by
 `test_links_that_lead_nowhere_fail_with_the_errors_read_as_such`). Those
-three are the links that lead nowhere on Windows. Every other failure
-keeps every entry: access that is denied, a network path that cannot be
-reached, a link Windows may not follow. Not measured: the code for a
-junction to a file, or to a drive letter that is not there. The identity
-of a file, which tells the store from another spelling of its path, is
-the serial number of its volume and its index there, read from a handle
-that is opened without access to what the file holds.
+three are the links that lead nowhere on Windows, and only when the
+target fails the same way when it is asked for by itself: a target on a
+volume without a drive letter is there, but has no path to name it by.
+Every other failure keeps every entry: access that is denied, a network
+path that cannot be reached, a link Windows may not follow. So does a
+link whose target names a drive or a share that is not there, whatever
+it fails with: a mapped drive is there for one session and not for
+another (`test_link_into_a_drive_that_is_not_there_does_not_lead_nowhere`
+prints the code). Not measured: the code for a junction to a file. The
+identity of a file, which tells the store from another spelling of its
+path, is the serial number of its volume and its index there, read from
+a handle that is opened without access to what the file holds. A
+directory above the store is not asked for it.
 
 A workspace with a `modulesDir` of more than one level is judged from the
 workspace's root. Measured with `modulesDir: sub/node_modules`: pnpm 10.12.1,
@@ -470,8 +476,9 @@ case that links a file runs only where a symbolic link to a file can be
 made: Windows has no junction to a file, and a symbolic link takes Developer
 Mode or an elevated process. The cases that take a directory away with
 `chmod`, link a named pipe, or spell a path through macOS's
-`/System/Volumes/Data` do not run on Windows. The vendored capstone skips
-on the Windows runner.
+`/System/Volumes/Data` do not run on Windows. The vendored capstone has
+no leg on the Windows runner, and its in-place steps are skipped on
+Windows until it has one.
 
 ## Run locally
 
