@@ -238,6 +238,12 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   which pnpm applies through `overrides` without a lock; `vex` attests such a
   vendored pin only while the override map that pnpm reads still routes the
   package to its artifact, and omits it otherwise (`vex_lock_not_read`).
+  Which map that is follows the pnpm release, as described next, and here
+  the release is the one that installed the checkout
+  (`node_modules/.modules.yaml`), else the `packageManager` pin: without a
+  lock nothing fails when the override sits where that pnpm does not read
+  it. When neither names a release of pnpm 10 or older, the override has
+  to be in `package.json`.
   **A vendored override has to stay declared.** pnpm installs a lock only
   when the lock's `overrides:` equal the ones its settings declare: with a
   vendored override missing from the place pnpm reads, a frozen install

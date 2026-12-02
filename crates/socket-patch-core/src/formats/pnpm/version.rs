@@ -260,6 +260,35 @@ pub fn pinned_override_sources(package_json: Option<&str>) -> Vec<(OverrideSourc
     stated
 }
 
+/// The [`OverrideSource`] of the pnpm that governs a project's settings,
+/// with its pin as prose: the release that installed the project
+/// (`node_modules/.modules.yaml`), else the one package.json's
+/// `packageManager` pins. That is the pnpm whose major says which file
+/// turns the lock off (`pinned_pnpm_major`), read here at the precision
+/// the override maps need. `None` when neither file names a pnpm, or the
+/// version named reaches across a boundary or does not parse.
+///
+/// With the lock off nothing fails when an override is declared where
+/// that pnpm does not read it: it installs the registry release and exits
+/// 0. So this asks for the one pnpm that installs the checkout, where
+/// [`pinned_override_sources`] counts every pnpm the commit names.
+pub(crate) fn governing_override_source(
+    package_json: Option<&str>,
+    modules_yaml: Option<&str>,
+) -> Option<(OverrideSource, String)> {
+    let (source, spec) =
+        pnpm_pins(package_json, modules_yaml)
+            .into_iter()
+            .find(|(source, _)| {
+                matches!(
+                    *source,
+                    "node_modules/.modules.yaml" | "package.json packageManager"
+                )
+            })?;
+    let reads = version_bounds(&spec).and_then(OverrideSource::of)?;
+    Some((reads, format!("pnpm@{spec} ({source})")))
+}
+
 /// The oldest pnpm hosted mode routes a patched package through a named
 /// registry for ([`registry_route_pins`]).
 pub const REGISTRY_ROUTE_FLOOR: (u64, u64) = (11, 20);
@@ -658,6 +687,57 @@ mod tests {
         assert_eq!(pins(text), want);
         assert_eq!(pins("packageManager: 'pnpm@11.0.0'\n"), want);
         assert_eq!(pins("{\"packageManager\":\"pnpm@11.0.0\"}"), want);
+    }
+
+    /// #2403: the pnpm that governs a project's settings is the one that
+    /// installed it, else the `packageManager` pin, and where it reads
+    /// overrides follows its release. `engines` and `devEngines` name
+    /// what may install, not what does.
+    #[test]
+    fn the_governing_pnpm_is_the_install_record_then_the_pin() {
+        let pm = |spec: &str| format!("{{\"packageManager\":\"pnpm@{spec}\"}}");
+        let record = |spec: &str| format!("{{\"packageManager\":\"pnpm@{spec}\"}}");
+        let source = |package_json: Option<&str>, modules_yaml: Option<&str>| {
+            governing_override_source(package_json, modules_yaml).map(|(source, _)| source)
+        };
+        for (spec, want) in [
+            ("8.15.9", Some(OverrideSource::Manifest)),
+            ("10.5.0", Some(OverrideSource::Manifest)),
+            ("10.5.1", Some(OverrideSource::ManifestElseWorkspace)),
+            (
+                "10.28.0+sha512.abc",
+                Some(OverrideSource::ManifestElseWorkspace),
+            ),
+            ("11.0.0", Some(OverrideSource::Workspace)),
+            // A version that reaches across 10.5.1 names no one reader.
+            ("10", None),
+            ("latest", None),
+        ] {
+            assert_eq!(source(Some(&pm(spec)), None), want, "{spec}");
+            assert_eq!(source(None, Some(&record(spec))), want, "record {spec}");
+        }
+        // The install record wins over the pin.
+        assert_eq!(
+            governing_override_source(Some(&pm("10.28.0")), Some(&record("10.4.1"))),
+            Some((
+                OverrideSource::Manifest,
+                "pnpm@10.4.1 (node_modules/.modules.yaml)".to_string()
+            ))
+        );
+        assert_eq!(
+            governing_override_source(Some(&pm("10.28.0")), Some("{}")),
+            Some((
+                OverrideSource::ManifestElseWorkspace,
+                "pnpm@10.28.0 (package.json packageManager)".to_string()
+            ))
+        );
+        // Another tool's pin, a range of pnpm releases, or nothing.
+        assert_eq!(
+            source(Some(r#"{"packageManager":"yarn@4.5.0"}"#), None),
+            None
+        );
+        assert_eq!(source(Some(r#"{"engines":{"pnpm":"10.4.1"}}"#), None), None);
+        assert_eq!(source(None, None), None);
     }
 
     #[test]
