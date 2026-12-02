@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::formats::pnpm::workspace::read_package_globs;
+use crate::formats::pnpm::OverrideSource;
 use crate::utils::cargo_workspace::{
     expand_glob_bounded, DirTree, DiskTree, MemoryTree, MAX_MANIFESTS,
 };
@@ -950,23 +951,56 @@ async fn lockfile_disabled_in(
     })
 }
 
-/// Which settings files turn pnpm's lock off for the project at `view`,
-/// as `(pnpm-workspace.yaml, .npmrc)`, with the pnpm major that decides
-/// which one counts ([`lockfile_disabled`]): the YAML file for pnpm 11 and
-/// newer, `.npmrc` for pnpm 10 and older, either when no major is known.
-/// The same majors read their override map from different places (pnpm 11
-/// from the YAML file alone), which is what VEX discovery asks this for.
-pub(crate) async fn lockfile_off_sources(view: &ProjectView<'_>) -> (bool, bool, Option<u32>) {
+/// Where each pnpm that installs the project at `view` with its lock off
+/// reads the overrides it resolves with, each with the pin that names it
+/// when one does. VEX discovery asks this: with the lock off, a vendored
+/// package installs only through an override that every one of them
+/// reads.
+///
+/// The pnpm releases the project names come first
+/// ([`governing_override_sources`]): the one that installed it and the
+/// one `packageManager` switches the next install to.
+///
+/// Then the settings file that turns the lock off, which follows the
+/// pnpm major ([`lockfile_disabled`]): the YAML file for pnpm 11 and
+/// newer, which read [`OverrideSource::Workspace`]; `.npmrc` for pnpm 10
+/// and older, either when no major is known. When no release named
+/// above is a pnpm 10 or older, the override has to be in package.json
+/// ([`OverrideSource::Manifest`]), where every such pnpm reads it: one
+/// from 10.5.1 on reads package.json's overrides in place of the
+/// workspace file's once it declares any.
+///
+/// [`governing_override_sources`]: crate::formats::pnpm::governing_override_sources
+pub(crate) async fn lockfile_off_override_sources(
+    view: &ProjectView<'_>,
+) -> Vec<(OverrideSource, Option<String>)> {
     let workspace = view.read_text(PNPM_WORKSPACE).await.ok();
     let npmrc = view.read_text(".npmrc").await.ok();
     let yaml = lockfile_off(|key, _| pnpm_setting(workspace.as_deref(), None, key, key));
     let rc = lockfile_off(|_, key| pnpm_setting(None, npmrc.as_deref(), key, key));
-    let major = pnpm_major(view).await;
-    (
-        yaml.is_some() && major.is_none_or(|major| major >= 11),
-        rc.is_some() && major.is_none_or(|major| major <= 10),
-        major,
-    )
+    let texts = read_texts(view, &[MODULES_YAML, "package.json", PNPM_LOCK]).await;
+    let major = pnpm_major_from(|rel| texts.get(rel).cloned());
+    let mut readers: Vec<(OverrideSource, Option<String>)> = Vec::new();
+    let mut add = |source: OverrideSource, pin: Option<String>| {
+        if readers.iter().all(|(known, _)| *known != source) {
+            readers.push((source, pin));
+        }
+    };
+    let named = crate::formats::pnpm::governing_override_sources(
+        texts.get("package.json").map(String::as_str),
+        texts.get(MODULES_YAML).map(String::as_str),
+    );
+    for (source, pin) in named {
+        add(source, Some(pin));
+    }
+    if yaml.is_some() && major.is_none_or(|major| major >= 11) {
+        add(OverrideSource::Workspace, None);
+    }
+    let pre_11 = |(source, _): &(OverrideSource, _)| *source != OverrideSource::Workspace;
+    if rc.is_some() && major.is_none_or(|major| major <= 10) && !readers.iter().any(pre_11) {
+        readers.push((OverrideSource::Manifest, None));
+    }
+    readers
 }
 
 /// Where one settings source turns pnpm's lock off: its `lockfile` when
