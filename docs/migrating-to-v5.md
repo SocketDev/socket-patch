@@ -49,6 +49,8 @@ existing scripts against the new CLI; the [changelog](../CHANGELOG.md) and
   Run them from the manifest's project, or use standalone `vex`.
   A manifest file outside a `.socket/` directory (`--manifest-path
   state/patches.json`) moves only the manifest; the project stays `--cwd`.
+  Cleanup beside such a manifest removes unreferenced blobs only: delete a
+  pre-v5 `diffs/` or `packages/` archive left there by hand.
 - `list` succeeds on an empty project. Hosted results identify lockfiles instead
   of a hosted ledger. Scripts must use the updated
   [JSON shapes and exit codes](../crates/socket-patch-cli/CLI_CONTRACT.md#json-output-shapes).

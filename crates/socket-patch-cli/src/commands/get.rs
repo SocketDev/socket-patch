@@ -32,8 +32,9 @@ use crate::commands::agent_download::{
     decide_patch_action, download_patch_records_preflighted, download_patch_records_reusing,
     filter_to_installed_releases, max_vuln_severity, nested_apply_args,
     next_steps as agent_next_steps, patch_event_metadata, record_apply_outcome, recorded_purls,
-    report_lock_failure, roll_back_replaced_patches, run_nested_apply, run_outcome, tag_mode,
-    unwind_new_blobs, vendored_download_refusals, warn_if_manifest_gitignored,
+    report_lock_failure, roll_back_replaced_patches, run_nested_apply, run_outcome,
+    settle_view_judged_refusal, tag_mode, unwind_new_blobs,
+    vendored_download_refusals_and_deferred, warn_if_manifest_gitignored,
     warn_on_vendored_uuid_drift, write_all_patch_blobs, DetachedDownload, PatchAction,
     ALREADY_IN_MANIFEST, BLOB_WRITE_FAILED, RELEASE_NARROWING, REPLACED_PATCH_NOT_RESTORED,
     REPLACED_ROLLED_BACK_UNRECORDED,
@@ -1473,7 +1474,23 @@ pub async fn run(args: GetArgs) -> i32 {
                     &telemetry,
                 )
                 .await;
-                let selected = vec![search_result_from_response(&patch)];
+                // Hosted and vendored mode change what Bundler installs: a
+                // gem the lock names as platform builds moves on every
+                // platform or on none.
+                let selected = if mode == super::scan::ScanMode::Agent {
+                    vec![search_result_from_response(&patch)]
+                } else {
+                    status.set("Reading the project's locked gems...");
+                    let selected = with_gem_fix_builds(
+                        &args.common.cwd,
+                        &api_client,
+                        use_public_proxy,
+                        &patch,
+                    )
+                    .await;
+                    status.finish();
+                    selected
+                };
                 let user_patch_warnings =
                     match super::user_patches::check(&args.common, [&patch.purl]).await {
                         Ok(warnings) => {
@@ -1898,6 +1915,33 @@ pub async fn run(args: GetArgs) -> i32 {
         Err(code) => return code,
     };
 
+    // Hosted and vendored mode change what Bundler installs: a gem the lock
+    // names as platform builds takes one fix for every locked build.
+    // Settled before anything is said of the selection, so that what is
+    // printed as chosen, and what is reported as waiting for a merged
+    // patch, is the selection the run uses.
+    let selected = if mode == super::scan::ScanMode::Agent {
+        selected
+    } else {
+        let (settled, unsettled) = socket_patch_core::hosted::gem_fixes::settle(
+            &socket_patch_core::vendor::lock_inventory::ProjectView::Disk(&args.common.cwd),
+            &api_client,
+            &accessible,
+            selected,
+        )
+        .await;
+        if let Some(detail) = unsettled {
+            if !quiet {
+                eprintln!("Warning: {detail}");
+            }
+            narrow_warnings.push((
+                socket_patch_core::hosted::gem_fixes::GEM_FIX_UNSETTLED.to_string(),
+                detail,
+            ));
+        }
+        settled
+    };
+
     // The candidates can hold several patches per package and the pick
     // was made without the user (paid auto-pick, `--yes`, non-TTY): say
     // which will be installed. A menu pick is not echoed back, and paid
@@ -1935,7 +1979,26 @@ pub async fn run(args: GetArgs) -> i32 {
     // engines. Hosted runs and agent previews need the same narrowing here.
     let agent_preview = args.common.dry_run && mode == super::scan::ScanMode::Agent;
     let selected = if agent_preview || mode == super::scan::ScanMode::Hosted {
-        let (selected, variant_warnings, _) = filter_to_installed_releases(
+        // A hosted run pins what the project's Bundler lock names, on
+        // every platform it names: the patches of a gem the lock names go
+        // by its builds (each platform gem has a patch of its own), not by
+        // the one copy installed on this machine.
+        let (locked_gems, selected) = if mode == super::scan::ScanMode::Hosted {
+            let view =
+                socket_patch_core::vendor::lock_inventory::ProjectView::Disk(&args.common.cwd);
+            let lock = socket_patch_core::hosted::gem_fixes::GemLock::read(
+                &view,
+                selected.iter().map(|patch| patch.purl.as_str()),
+            )
+            .await;
+            let (gems, rest): (Vec<_>, Vec<_>) = selected
+                .into_iter()
+                .partition(|patch| lock.names_gem(&patch.purl));
+            (lock.narrow_selected(gems), rest)
+        } else {
+            (Vec::new(), selected)
+        };
+        let (mut selected, variant_warnings, _) = filter_to_installed_releases(
             &selected,
             args.all_releases,
             &args.common.crawler_options(),
@@ -1948,6 +2011,10 @@ pub async fn run(args: GetArgs) -> i32 {
                 .into_iter()
                 .map(|w| (RELEASE_NARROWING.to_string(), w)),
         );
+        if !locked_gems.is_empty() {
+            selected.extend(locked_gems);
+            crate::commands::agent_download::sort_by_purl(&mut selected);
+        }
         selected
     } else {
         selected
@@ -2490,6 +2557,33 @@ fn get_download_params(args: &GetArgs, save_only: bool, persist_blobs: bool) -> 
     }
 }
 
+/// What `get <uuid>` selects for `patch` in hosted and vendored mode: the
+/// patch itself and, for a gem the project's Bundler lock names as platform
+/// builds, the other patches of its fix that the lock has a build for
+/// ([`socket_patch_core::hosted::gem_fixes::fix_siblings`]). Asking for one
+/// patch of such a gem is asking for its fix: a run that changes what
+/// Bundler installs moves every locked build or none.
+async fn with_gem_fix_builds(
+    cwd: &Path,
+    api_client: &ApiClient,
+    use_public_proxy: bool,
+    patch: &PatchResponse,
+) -> Vec<PatchSearchResult> {
+    let mut selected = vec![search_result_from_response(patch)];
+    selected.extend(
+        socket_patch_core::hosted::gem_fixes::fix_siblings(
+            &socket_patch_core::vendor::lock_inventory::ProjectView::Disk(cwd),
+            api_client,
+            use_public_proxy,
+            &patch.purl,
+            &patch.uuid,
+        )
+        .await,
+    );
+    crate::commands::agent_download::sort_by_purl(&mut selected);
+    selected
+}
+
 /// `get … --mode hosted`: hand the selected (purl, uuid) pairs to scan's
 /// hosted engine ([`super::scan::boxed_run_redirect_selected`]) — lockfile
 /// rewrite only, no manifest, no blobs, no ledger — so the on-disk result
@@ -2603,14 +2697,31 @@ async fn run_get_vendored(
         // Human: `Error (<code>): <detail>` on stderr — an error, so it is
         // exempt from `--silent` like every other `Error (…)` line here.
         let vendor_state = load_state(&args.common.project_root()).await;
-        let refusals = Box::pin(vendored_download_refusals(
+        let (refusals, judged_by_view) = Box::pin(vendored_download_refusals_and_deferred(
             &params,
             selected,
             vendor_state.as_ref().map(|s| &s.entries),
             None,
         ))
         .await;
-        if let Some(VendorRefusal { code, detail }) = refusals.get(&patch.purl) {
+        // A hosted gem refused for its declaration, pinned at this patch
+        // and installed: the view in hand tells whether every installed
+        // copy holds the patch (the skip of a gem already patched in
+        // hosted mode) or the refusal stands, here as well (#2395).
+        let settled = match (refusals.get(&patch.purl), judged_by_view.get(&patch.purl)) {
+            (Some(refusal), _) => Some(refusal.clone()),
+            (None, Some((refusal, pin))) => Some(
+                Box::pin(settle_view_judged_refusal(
+                    &args.common,
+                    patch,
+                    refusal,
+                    pin,
+                ))
+                .await,
+            ),
+            (None, None) => None,
+        };
+        if let Some(VendorRefusal { code, detail }) = settled.as_ref() {
             // An expected skip (a gem version this project doesn't lock)
             // is not an error: the same `skipped` event and `[skip]` line
             // as the search path and `scan`, exit 0, nothing written.
@@ -2744,8 +2855,8 @@ async fn run_get_vendored(
 mod tests {
     use super::*;
     use crate::commands::agent_download::{
-        base64_decode, files_with_both_hashes, format_record_skip, format_save_line,
-        nested_apply_args_from_params, severity_rank, write_blob_entry, APPLY_FAILED,
+        base64_decode, format_record_skip, format_save_line, nested_apply_args_from_params,
+        severity_rank, write_blob_entry, APPLY_FAILED,
     };
     use socket_patch_core::crawlers::CrawlerOptions;
     use socket_patch_core::manifest::records::record_from_patch_response;
@@ -4090,7 +4201,7 @@ mod tests {
         assert_eq!(base64_decode("cGF0Y2hlZAo").unwrap(), b"patched\n");
     }
 
-    // --- files_for_manifest / files_with_both_hashes ---------------------
+    // --- files_for_manifest ----------------------------------------------
     // The download/scan/vendor record builder: a net-new file (afterHash, NO
     // beforeHash) that the patch ADDS must be retained in the manifest
     // record, not silently dropped. E.g. the whole-crate cargo export for
@@ -4146,12 +4257,6 @@ mod tests {
         // New files record an empty-string beforeHash sentinel.
         assert_eq!(added.before_hash, "");
         assert_eq!(added.after_hash, "a".repeat(64));
-
-        // The both-hashes rule (used only for installed-variant matching)
-        // drops the added file.
-        let strict = files_with_both_hashes(&patch);
-        assert_eq!(strict.len(), 1);
-        assert!(!strict.contains_key("lib/rubygems_plugin.rb"));
     }
 
     #[test]
@@ -4170,9 +4275,6 @@ mod tests {
         let kept = files_for_manifest(&patch);
         assert_eq!(kept.len(), 9, "all whole-crate-export files must be kept");
         assert!(kept.values().all(|f| f.before_hash.is_empty()));
-
-        // Guardrail precondition: the both-hashes rule yields an empty map.
-        assert!(files_with_both_hashes(&patch).is_empty());
     }
 
     #[test]

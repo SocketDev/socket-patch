@@ -101,24 +101,16 @@ async fn mount_api_for(server: &MockServer, view_budget: Option<u64>, patched_sh
     mount_api_with(server, view_budget, patched_sha, &[]).await;
 }
 
-/// [`mount_api_for`] with the grant also listing `prebuilds`, the patch's
-/// patched platform gems as `(platform, sha256)` (`gemPlatforms`; absent
-/// from a grant that has none, as the service sends it).
+/// [`mount_api_for`] with the fix also patching the platform gems
+/// `builds`, as `(platform, sha256 of the patched platform gem)`: each has
+/// a patch of its own ([`platform_patch_uuid`]), built from the ruby gem's.
 async fn mount_api_with(
     server: &MockServer,
     view_budget: Option<u64>,
     patched_sha: &str,
-    prebuilds: &[(&str, String)],
+    builds: &[(&str, String)],
 ) {
-    mount_patch_api_with(
-        server,
-        UUID,
-        PATCHED_LIB,
-        view_budget,
-        patched_sha,
-        prebuilds,
-    )
-    .await;
+    mount_patch_api_with(server, UUID, PATCHED_LIB, view_budget, patched_sha, builds).await;
 }
 
 /// [`mount_api_for`] for the patch `uuid`, whose patched lib is
@@ -133,87 +125,212 @@ async fn mount_patch_api(
     mount_patch_api_with(server, uuid, patched_lib, view_budget, patched_sha, &[]).await;
 }
 
-/// The API of the patch `uuid`, whose patched lib is `patched_lib` and
-/// whose grant lists `prebuilds`.
+/// The uuid of the patch of the platform gem `platform` that was built
+/// from the patch `source`: each platform gem of a fix has a patch of its
+/// own.
+fn platform_patch_uuid(source: &str, platform: &str) -> String {
+    let tail = platform
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{}{:012x}", &source[..24], tail & 0xffff_ffff_ffff)
+}
+
+/// The purl the patch of the platform gem `platform` is recorded under.
+fn platform_purl(platform: &str) -> String {
+    format!("{PURL}?platform={platform}")
+}
+
+/// [`mount_fix_api`] with every patch of the fix usable.
 async fn mount_patch_api_with(
     server: &MockServer,
     uuid: &str,
     patched_lib: &str,
     view_budget: Option<u64>,
     patched_sha: &str,
-    prebuilds: &[(&str, String)],
+    builds: &[(&str, String)],
 ) {
-    let mut identifiers = serde_json::json!({
-        "name": DEP,
-        "version": DEP_VERSION,
-        "gemChecksumSha256": patched_sha,
-    });
-    if !prebuilds.is_empty() {
-        identifiers["gemPlatforms"] = prebuilds
-            .iter()
-            .map(|(platform, sha)| {
-                serde_json::json!({ "platform": platform, "gemChecksumSha256": sha })
-            })
-            .collect();
+    mount_fix_api(
+        server,
+        uuid,
+        patched_lib,
+        view_budget,
+        patched_sha,
+        builds,
+        &[],
+    )
+    .await;
+}
+
+/// The API of the fix whose source patch is `uuid` (the ruby gem's patch,
+/// whose patched lib is `patched_lib`), with a patch of its own for each
+/// platform gem in `builds`. Every patch's registry lists every gem of the
+/// fix. `unusable`: `(platform, status)` of the platform patches whose
+/// package reference answers that status (`pending_build`, `withdrawn`)
+/// with nothing to install, and which the registries then do not list;
+/// the platform `ruby` names the fix's source patch.
+async fn mount_fix_api(
+    server: &MockServer,
+    uuid: &str,
+    patched_lib: &str,
+    view_budget: Option<u64>,
+    patched_sha: &str,
+    builds: &[(&str, String)],
+    unusable: &[(&str, &str)],
+) {
+    // `(purl, uuid, platform, sha256)` of each patch, the source first.
+    let mut patches: Vec<(String, String, Option<&str>, String)> = vec![(
+        PURL.to_string(),
+        uuid.to_string(),
+        None,
+        patched_sha.to_string(),
+    )];
+    for (platform, sha) in builds {
+        patches.push((
+            platform_purl(platform),
+            platform_patch_uuid(uuid, platform),
+            Some(platform),
+            sha.clone(),
+        ));
     }
-    let hosted_url = format!(
-        "{}/patch/gem/{DEP}/{DEP_VERSION}/{TOKEN}/{uuid}/{DEP}-{DEP_VERSION}.gem",
-        server.uri()
-    );
-    let index_url = format!("{}/patch-registry/gem/{TOKEN}/{uuid}/", server.uri());
+    let index_of = |uuid: &str| format!("{}/patch-registry/gem/{TOKEN}/{uuid}/", server.uri());
+    let listed: Vec<serde_json::Value> = patches
+        .iter()
+        .map(|(purl, uuid, _, _)| {
+            serde_json::json!({
+                "uuid": uuid, "purl": purl, "tier": "free",
+                "cveIds": [], "ghsaIds": [], "severity": "high",
+                "title": "gem stale-install fixture"
+            })
+        })
+        .collect();
     Mock::given(method("POST"))
         .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "packages": [{
-                "purl": PURL,
-                "patches": [{
-                    "uuid": uuid, "purl": PURL, "tier": "free",
-                    "cveIds": [], "ghsaIds": [], "severity": "high",
-                    "title": "gem stale-install fixture"
-                }]
-            }],
+            "packages": [{ "purl": PURL, "patches": listed }],
             "canAccessPaidPatches": false,
         })))
         .mount(server)
         .await;
+    let found: Vec<serde_json::Value> = patches
+        .iter()
+        .map(|(purl, uuid, _, _)| {
+            serde_json::json!({
+                "uuid": uuid, "purl": purl,
+                "publishedAt": "2026-01-01T00:00:00Z",
+                "description": "x", "license": "MIT", "tier": "free",
+                "vulnerabilities": {}
+            })
+        })
+        .collect();
     Mock::given(method("GET"))
         .and(path_regex(format!(
             "^/v0/orgs/{ORG}/patches/by-package/.+$"
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "patches": [{
-                "uuid": uuid, "purl": PURL,
-                "publishedAt": "2026-01-01T00:00:00Z",
-                "description": "x", "license": "MIT", "tier": "free",
-                "vulnerabilities": {}
-            }],
+            "patches": found,
             "canAccessPaidPatches": false,
         })))
         .mount(server)
         .await;
+    let mut results = serde_json::Map::new();
+    let mut info = String::from("---\n");
+    for (purl, patch_uuid, platform, sha) in &patches {
+        let token = match platform {
+            Some(platform) => format!("{DEP_VERSION}-{platform}"),
+            None => DEP_VERSION.to_string(),
+        };
+        // `ruby` names the source patch, the ruby gem's.
+        let status = unusable
+            .iter()
+            .find(|(unusable, _)| *unusable == platform.unwrap_or("ruby"))
+            .map(|(_, status)| *status);
+        if let Some(status) = status {
+            results.insert(patch_uuid.clone(), serde_json::json!({ "status": status }));
+            continue;
+        }
+        info.push_str(&format!("{token} |checksum:{sha}\n"));
+        let hosted_url = format!(
+            "{}/patch/gem/{DEP}/{DEP_VERSION}/{TOKEN}/{patch_uuid}/{DEP}-{token}.gem",
+            server.uri()
+        );
+        results.insert(
+            patch_uuid.clone(),
+            serde_json::json!({
+                "status": "granted",
+                "url": hosted_url,
+                "purl": purl,
+                "rebuiltFromUuid": platform.map(|_| uuid),
+                "artifacts": [{
+                    "kind": "tarball",
+                    "url": hosted_url,
+                    "integrity": { "sha256": sha }
+                }],
+                "registryOverride": {
+                    "kind": "rubygems-compact-index",
+                    "indexUrl": index_of(patch_uuid),
+                    "identifiers": {
+                        "name": DEP,
+                        "version": DEP_VERSION,
+                        "gemChecksumSha256": sha,
+                    },
+                }
+            }),
+        );
+    }
     Mock::given(method("POST"))
         .and(path(format!("/v0/orgs/{ORG}/patches/package")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "results": {
-                uuid: {
-                    "status": "granted",
-                    "url": hosted_url,
-                    "purl": PURL,
-                    "artifacts": [{
-                        "kind": "tarball",
-                        "url": hosted_url,
-                        "integrity": { "sha256": patched_sha }
-                    }],
-                    "registryOverride": {
-                        "kind": "rubygems-compact-index",
-                        "indexUrl": index_url,
-                        "identifiers": identifiers,
-                    }
-                }
-            }
-        })))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let asked: serde_json::Map<String, serde_json::Value> = body["uuids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|uuid| uuid.as_str())
+                .filter_map(|uuid| Some((uuid.to_string(), results.get(uuid)?.clone())))
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": asked }))
+        })
         .mount(server)
         .await;
+    // What each patch's registry lists: every gem of the fix.
+    for (_, patch_uuid, _, _) in &patches {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/patch-registry/gem/{TOKEN}/{patch_uuid}/info/{DEP}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_string(info.clone()))
+            .mount(server)
+            .await;
+    }
+    // The view of a platform gem's patch: the same lib, under its purl.
+    for (purl, patch_uuid, _, _) in patches.iter().skip(1) {
+        Mock::given(method("GET"))
+            .and(path(format!("/v0/orgs/{ORG}/patches/view/{patch_uuid}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uuid": patch_uuid,
+                "purl": purl,
+                "publishedAt": "2026-01-01T00:00:00Z",
+                "files": {
+                    "lib/stale_probe_gem.rb": {
+                        "beforeHash": compute_git_sha256_from_bytes(UPSTREAM_LIB.as_bytes()),
+                        "afterHash": compute_git_sha256_from_bytes(patched_lib.as_bytes()),
+                    }
+                },
+                "vulnerabilities": {
+                    GHSA: {
+                        "cves": ["CVE-2026-4444"],
+                        "summary": "gem stale-install fixture vuln",
+                        "severity": "high",
+                        "description": "d"
+                    }
+                },
+                "description": "x", "license": "MIT", "tier": "free"
+            })))
+            .mount(server)
+            .await;
+    }
     let view = Mock::given(method("GET"))
         .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -616,6 +733,134 @@ async fn gem_hosted_redirect_fresh_checkout_stays_quiet() {
     assert!(
         stale_warnings(&env).is_empty(),
         "a fresh checkout must not trip the stale warning: {env}"
+    );
+}
+
+/// #2303: a hosted pin is the `source:` option on the Gemfile declaration
+/// and the gem's own `GEM` section in the lock. When the Gemfile loses the
+/// option while the lock keeps the section (a merge that took the other
+/// side of the Gemfile, a `git checkout` of that one file), Bundler takes
+/// the gem from the default source again: a frozen install fails and an
+/// ordinary one installs the upstream gem. The re-scan must report the gem
+/// as skipped, not as patched, say what happened and how to get the patch
+/// back, write nothing, and its `--vex` must not attest the gem.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_rescan_over_a_gemfile_that_lost_its_source_is_not_reported_patched() {
+    let server = MockServer::start().await;
+    mount_api(&server, None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let gemfile = format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n");
+    std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+    std::fs::write(
+        proj.join("Gemfile.lock"),
+        format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    {DEP} ({DEP_VERSION})\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  {DEP} (= {DEP_VERSION})\n\n\
+             BUNDLED WITH\n   2.6.9\n"
+        ),
+    )
+    .unwrap();
+    // No gems installed: a fresh checkout, as CI has before `bundle install`.
+
+    let (code, stdout, stderr) = hosted_scan_json(&proj, &server.uri());
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(hosted_pinned(&env), 1, "envelope: {env}");
+    let pinned_gemfile = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+    let pinned_lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(pinned_gemfile.contains("source: \""), "{pinned_gemfile}");
+    assert!(pinned_lock.contains(&format!("{DEP} (= {DEP_VERSION})!")));
+
+    // The pair intact: the re-scan still counts the pin, and its `--vex`
+    // attests it.
+    let vex_path = proj.join("out.vex.json");
+    let vex_scan = || {
+        let _ = std::fs::remove_file(&vex_path);
+        let (code, stdout, stderr) = common::run_with_env(
+            &proj,
+            &[
+                "scan",
+                "--mode",
+                "hosted",
+                "--json",
+                "--yes",
+                "--cwd",
+                proj.to_str().unwrap(),
+                "--api-url",
+                &server.uri(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--vex",
+                vex_path.to_str().unwrap(),
+                "--vex-product",
+                "pkg:gem/app@1.0.0",
+            ],
+            &[],
+        );
+        let env = common::parse_json_envelope(&stdout);
+        (code, env, stderr, std::fs::read_to_string(&vex_path).ok())
+    };
+    let (code, env, stderr, doc) = vex_scan();
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(hosted_pinned(&env), 1, "envelope: {env}");
+    assert!(doc.is_some_and(|doc| doc.contains(PURL)), "{env}");
+
+    // The Gemfile goes back to what it was; the lock keeps the section.
+    std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+    let (code, env, stderr, doc) = vex_scan();
+    assert_eq!(
+        hosted_pinned(&env),
+        0,
+        "nothing installs the patch, so it is not a pin: {env}\nstderr:\n{stderr}"
+    );
+    let skipped: Vec<&serde_json::Value> = env["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["action"] == "skipped" && e["errorCode"] == "redirect_unconfirmed")
+        .collect();
+    assert_eq!(skipped.len(), 1, "envelope: {env}");
+    assert_eq!(skipped[0]["purl"], PURL, "envelope: {env}");
+    let warning: Vec<&str> = env["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .filter(|w| w["code"] == "redirect_gem_source_option")
+        .filter_map(|w| w["detail"].as_str())
+        .collect();
+    let [detail] = warning.as_slice() else {
+        panic!("one refusal for the gem: {env}");
+    };
+    assert!(
+        detail.contains("still resolves")
+            && detail.contains("is NOT patched")
+            && detail.contains("run `bundle install` once without frozen mode"),
+        "the refusal says what happened and the way back: {detail}"
+    );
+    assert!(
+        !detail.contains(TOKEN),
+        "no grant token in the text: {detail}"
+    );
+    assert!(
+        !doc.is_some_and(|doc| doc.contains(PURL)),
+        "a gem no install takes from the patch source is never attested: {env}"
+    );
+    // Nothing to attest fails the `--vex` run, as for any other gem the
+    // run could not pin.
+    assert_ne!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+        gemfile,
+        "the Gemfile must stay byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        pinned_lock,
+        "the lock must stay byte-identical"
     );
 }
 
@@ -2718,7 +2963,7 @@ async fn refresh_replaces_a_stale_platform_install_with_its_prebuild() {
     let (code, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
     let env = common::parse_json_envelope(&stdout);
     assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
-    assert_eq!(hosted_pinned(&env), 1, "{env}");
+    assert_eq!(hosted_pinned(&env), 2, "one pin per locked build: {env}");
     assert!(
         !stdout.contains("redirect_gem_platform_unsupported"),
         "every locked platform has a prebuild: {env}"
@@ -2937,7 +3182,7 @@ async fn stale_guard_follows_the_builds_the_lock_names_in_a_home_with_both() {
         common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &path_env);
     let env = common::parse_json_envelope(&stdout);
     assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
-    assert_eq!(hosted_pinned(&env), 1, "{env}");
+    assert_eq!(hosted_pinned(&env), 2, "one pin per locked build: {env}");
     let stale = stale_warnings(&env);
     assert_eq!(stale.len(), 1, "one stale copy, the platform build: {env}");
     assert!(
@@ -3023,9 +3268,9 @@ async fn stale_guard_follows_the_builds_the_lock_names_in_a_home_with_both() {
 
 /// A fresh checkout: nothing is installed, and the lock names the gem only
 /// as platform builds. The hosted scan reads the gem from the lock alone
-/// and pins every build to its prebuild. With a prebuild missing for one
-/// locked platform it pins nothing, says which, and leaves both files as
-/// they were.
+/// and pins every build to its own patch, through the registry of the
+/// patch they were built from. With no patch for one locked platform it
+/// pins nothing, says which, and leaves both files as they were.
 #[tokio::test(flavor = "multi_thread")]
 async fn gem_hosted_scan_pins_platform_builds_from_the_lock_alone() {
     let ruby_sha = sha256_of(&real_gem(PATCHED_LIB));
@@ -3055,7 +3300,25 @@ async fn gem_hosted_scan_pins_platform_builds_from_the_lock_alone() {
         let after = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
         let skipped = warnings_with_code(&env, "redirect_gem_platform_unsupported");
         if complete {
-            assert_eq!(hosted_pinned(&env), 1, "{env}");
+            // One pin per locked build, each by the patch of that build.
+            let mut pinned: Vec<(String, String)> = env["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|e| e["details"]["mode"] == "hosted" && e["action"] == "applied")
+                .map(|e| {
+                    let field = |key: &str| e[key].as_str().unwrap_or_default().to_string();
+                    (field("purl"), field("uuid"))
+                })
+                .collect();
+            pinned.sort();
+            let mut expected: Vec<(String, String)> = [PLATFORM, OTHER_PLATFORM]
+                .iter()
+                .map(|p| (platform_purl(p), platform_patch_uuid(UUID, p)))
+                .collect();
+            expected.sort();
+            assert_eq!(pinned, expected, "{env}");
+            assert_eq!(env["summary"]["applied"], 2, "one per locked build: {env}");
             assert!(skipped.is_empty(), "{env}");
             assert!(
                 after.contains(&format!(
@@ -3082,8 +3345,9 @@ async fn gem_hosted_scan_pins_platform_builds_from_the_lock_alone() {
             };
             assert!(
                 detail.contains(&format!(
-                    "no patched build for `{DEP} ({DEP_VERSION}-{OTHER_PLATFORM})`"
-                )) && detail.contains(&format!("patched builds for {PLATFORM}")),
+                    "no patch is available for `{DEP} ({DEP_VERSION}-{OTHER_PLATFORM})` (one \
+                     is available for `{DEP} ({DEP_VERSION}-{PLATFORM})`)"
+                )),
                 "{detail}"
             );
             assert_eq!(after, lock, "the lock is untouched");
@@ -3096,8 +3360,747 @@ async fn gem_hosted_scan_pins_platform_builds_from_the_lock_alone() {
     }
 }
 
+/// A locked platform whose patch cannot be used: its package reference
+/// says the patched gem is still being built, or that the patch was
+/// withdrawn. The gem is skipped whole and neither file changes. The
+/// warning names the build with no patch, and that patch's own event says
+/// what its reference answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_scan_skips_a_gem_whose_platform_patch_is_not_usable() {
+    let ruby_sha = sha256_of(&real_gem(PATCHED_LIB));
+    let builds = [
+        (PLATFORM, sha256_of(&real_gem_for(PATCHED_LIB, PLATFORM))),
+        (
+            OTHER_PLATFORM,
+            sha256_of(&real_gem_for(PATCHED_LIB, OTHER_PLATFORM)),
+        ),
+    ];
+    for status in ["pending_build", "withdrawn"] {
+        let server = MockServer::start().await;
+        mount_fix_api(
+            &server,
+            UUID,
+            PATCHED_LIB,
+            None,
+            &ruby_sha,
+            &builds,
+            &[(OTHER_PLATFORM, status)],
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let gemfile =
+            format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n");
+        let lock = platform_lock(&"1".repeat(64), &"2".repeat(64));
+        std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+        std::fs::write(proj.join("Gemfile.lock"), &lock).unwrap();
+
+        let (code, stdout, stderr) = hosted_scan_json(&proj, &server.uri());
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{status}: {env}\nstderr:\n{stderr}");
+        assert_eq!(hosted_pinned(&env), 0, "{status}: {env}");
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+            lock,
+            "{status}: the lock is untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            gemfile,
+            "{status}: the Gemfile is untouched"
+        );
+        let skipped = warnings_with_code(&env, "redirect_gem_platform_unsupported");
+        let [detail] = skipped.as_slice() else {
+            panic!("{status}: one platform skip: {env}");
+        };
+        assert!(
+            detail.contains(&format!(
+                "no patch is available for `{DEP} ({DEP_VERSION}-{OTHER_PLATFORM})` (one is \
+                 available for `{DEP} ({DEP_VERSION}-{PLATFORM})`)"
+            )),
+            "{status}: {detail}"
+        );
+        // The patch that could not be used is accounted for by itself.
+        let own: Vec<&serde_json::Value> = env["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["uuid"] == platform_patch_uuid(UUID, OTHER_PLATFORM).as_str())
+            .collect();
+        let [event] = own.as_slice() else {
+            panic!("{status}: one event for the unusable patch: {env}");
+        };
+        assert_eq!(event["action"], "skipped", "{status}: {event}");
+        assert_eq!(
+            event["purl"],
+            platform_purl(OTHER_PLATFORM).as_str(),
+            "{status}: {event}"
+        );
+        assert_eq!(event["errorCode"], status, "{status}: {event}");
+    }
+}
+
+/// `get --mode hosted` of a gem locked as platform builds takes the whole
+/// fix: asked for the fix's source patch, for one platform's patch or for
+/// the package, the run pins every locked build to its own patch, through
+/// the source patch's registry.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_get_takes_every_locked_build_of_the_fix() {
+    let ruby_sha = sha256_of(&real_gem(PATCHED_LIB));
+    let builds = [
+        (PLATFORM, sha256_of(&real_gem_for(PATCHED_LIB, PLATFORM))),
+        (
+            OTHER_PLATFORM,
+            sha256_of(&real_gem_for(PATCHED_LIB, OTHER_PLATFORM)),
+        ),
+    ];
+    for asked in [
+        UUID.to_string(),
+        platform_patch_uuid(UUID, PLATFORM),
+        PURL.to_string(),
+    ] {
+        let server = MockServer::start().await;
+        mount_api_with(&server, None, &ruby_sha, &builds).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("Gemfile"),
+            format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Gemfile.lock"),
+            platform_lock(&"1".repeat(64), &"2".repeat(64)),
+        )
+        .unwrap();
+        let uri = server.uri();
+        let (code, stdout, stderr) = common::run_with_env(
+            &proj,
+            &[
+                "get",
+                asked.as_str(),
+                "--mode",
+                "hosted",
+                "--json",
+                "--yes",
+                "--cwd",
+                proj.to_str().unwrap(),
+                "--api-url",
+                uri.as_str(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+            ],
+            &[],
+        );
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{asked}: {env}\nstderr:\n{stderr}");
+        let mut pinned: Vec<(String, String)> = env["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["details"]["mode"] == "hosted" && e["action"] == "applied")
+            .map(|e| {
+                let field = |key: &str| e[key].as_str().unwrap_or_default().to_string();
+                (field("purl"), field("uuid"))
+            })
+            .collect();
+        pinned.sort();
+        let mut expected: Vec<(String, String)> = [PLATFORM, OTHER_PLATFORM]
+            .iter()
+            .map(|p| (platform_purl(p), platform_patch_uuid(UUID, p)))
+            .collect();
+        expected.sort();
+        assert_eq!(pinned, expected, "{asked}: {env}");
+        let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+        assert!(
+            lock.contains(&format!(
+                "/patch-registry/gem/{TOKEN}/{UUID}/\n  specs:\n    {DEP} \
+                 ({DEP_VERSION}-{PLATFORM})\n    {DEP} ({DEP_VERSION}-{OTHER_PLATFORM})\n"
+            )),
+            "{asked}: both builds sit under the source patch's registry:\n{lock}"
+        );
+        assert!(
+            warnings_with_code(&env, "redirect_gem_platform_unsupported").is_empty(),
+            "{asked}: {env}"
+        );
+    }
+}
+
+/// `get` in hosted mode settles a platform-locked gem's fix BEFORE it says
+/// anything of its selection. Two fixes cover every locked build, and the
+/// per-purl ranking takes fix A for the ruby gem and one platform and fix
+/// B for the other platform (its patch there is the newer one). The run
+/// uses fix A for every build, so:
+///
+/// * the `Selected:` echo lists fix A's patch of that platform, the UUID
+///   the run pins, not the ranking's;
+/// * the merged-patch note is computed from that selection: every build
+///   is on fix A, so the gem waits for what fix B fixes. Computed from the
+///   ranking's mix it would find nothing every build leaves, and say
+///   nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_get_echoes_and_judges_the_settled_selection() {
+    const UUID_B: &str = "9b0c1d2e-3f4a-4b5c-8d6e-8f9a0b1c2d3e";
+    const FIXED_BY_A: &str = "GHSA-aaaa-aaaa-aaaa";
+    const FIXED_BY_B: &str = "GHSA-bbbb-bbbb-bbbb";
+    let server = MockServer::start().await;
+    let sha_of = |platform: Option<&str>| match platform {
+        Some(platform) => sha256_of(&real_gem_for(PATCHED_LIB, platform)),
+        None => sha256_of(&real_gem(PATCHED_LIB)),
+    };
+    // Each fix: its source patch and a patch per platform gem, with the
+    // date that ranks it within its purl (the newer one wins).
+    let fixes = [
+        (
+            UUID,
+            FIXED_BY_A,
+            [
+                (None, "2026-03-01T00:00:00Z"),
+                (Some(PLATFORM), "2026-03-01T00:00:00Z"),
+                (Some(OTHER_PLATFORM), "2026-01-01T00:00:00Z"),
+            ],
+        ),
+        (
+            UUID_B,
+            FIXED_BY_B,
+            [
+                (None, "2026-02-01T00:00:00Z"),
+                (Some(PLATFORM), "2026-02-01T00:00:00Z"),
+                (Some(OTHER_PLATFORM), "2026-04-01T00:00:00Z"),
+            ],
+        ),
+    ];
+    let uuid_of = |fix: &str, platform: Option<&str>| match platform {
+        Some(platform) => platform_patch_uuid(fix, platform),
+        None => fix.to_string(),
+    };
+    let mut found = Vec::new();
+    let mut results = serde_json::Map::new();
+    for (fix, advisory, gems) in &fixes {
+        let mut listed = String::from("---\n");
+        for (platform, published) in gems {
+            let uuid = uuid_of(fix, *platform);
+            let (purl, token) = match platform {
+                Some(platform) => (platform_purl(platform), format!("{DEP_VERSION}-{platform}")),
+                None => (PURL.to_string(), DEP_VERSION.to_string()),
+            };
+            let sha = sha_of(*platform);
+            listed.push_str(&format!("{token} |checksum:{sha}\n"));
+            found.push(serde_json::json!({
+                "uuid": uuid, "purl": purl, "publishedAt": published,
+                "description": "x", "license": "MIT", "tier": "free",
+                "vulnerabilities": { *advisory: {
+                    "cves": [], "summary": "s", "severity": "critical", "description": "d"
+                }}
+            }));
+            let url = format!(
+                "{}/patch/gem/{DEP}/{DEP_VERSION}/{TOKEN}/{uuid}/{DEP}-{token}.gem",
+                server.uri()
+            );
+            results.insert(
+                uuid.clone(),
+                serde_json::json!({
+                    "status": "granted",
+                    "url": url,
+                    "purl": purl,
+                    "rebuiltFromUuid": platform.map(|_| *fix),
+                    "artifacts": [{
+                        "kind": "tarball", "url": url, "integrity": { "sha256": sha }
+                    }],
+                    "registryOverride": {
+                        "kind": "rubygems-compact-index",
+                        "indexUrl": format!(
+                            "{}/patch-registry/gem/{TOKEN}/{uuid}/",
+                            server.uri()
+                        ),
+                        "identifiers": {
+                            "name": DEP, "version": DEP_VERSION, "gemChecksumSha256": sha,
+                        },
+                    }
+                }),
+            );
+        }
+        // Every registry of a fix lists every gem of it.
+        for (platform, _) in gems {
+            let uuid = uuid_of(fix, *platform);
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/patch-registry/gem/{TOKEN}/{uuid}/info/{DEP}"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_string(listed.clone()))
+                .mount(&server)
+                .await;
+        }
+    }
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            "^/v0/orgs/{ORG}/patches/by-package/.+$"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "patches": found,
+            "canAccessPaidPatches": false,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/package")))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let asked: serde_json::Map<String, serde_json::Value> = body["uuids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|uuid| uuid.as_str())
+                .filter_map(|uuid| Some((uuid.to_string(), results.get(uuid)?.clone())))
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": asked }))
+        })
+        .mount(&server)
+        .await;
+
+    let (a_arm, a_linux, b_linux) = (
+        uuid_of(UUID, Some(PLATFORM)),
+        uuid_of(UUID, Some(OTHER_PLATFORM)),
+        uuid_of(UUID_B, Some(OTHER_PLATFORM)),
+    );
+    let uri = server.uri();
+    let get = |json: bool| {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("Gemfile"),
+            format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Gemfile.lock"),
+            platform_lock(&"1".repeat(64), &"2".repeat(64)),
+        )
+        .unwrap();
+        let mut args = vec!["get", PURL, "--mode", "hosted", "--yes"];
+        if json {
+            args.push("--json");
+        }
+        let cwd = proj.to_str().unwrap().to_string();
+        args.extend([
+            "--cwd",
+            cwd.as_str(),
+            "--api-url",
+            uri.as_str(),
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+        ]);
+        let (code, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
+        let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+        (code, stdout, stderr, lock)
+    };
+
+    // Human mode: the echo, and the note under it.
+    let (code, stdout, stderr, lock) = get(false);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let echo = stdout
+        .split_once("Selected:\n")
+        .and_then(|(_, rest)| rest.split_once("\n\n"))
+        .map(|(echo, _)| echo)
+        .unwrap_or_else(|| panic!("a `Selected:` block:\n{stdout}"));
+    // The echo shows each patch by the first group of its uuid, which is
+    // its fix's here: three lines of fix A, none of fix B (the ranking's
+    // pick for the other platform, premise below).
+    assert_ne!(a_linux[..8], b_linux[..8], "premise: the fixes show apart");
+    let lines: Vec<&str> = echo.lines().collect();
+    assert_eq!(lines.len(), 3, "the source patch and both builds:\n{echo}");
+    assert!(
+        lines.iter().all(|line| line.contains(&a_linux[..8]))
+            && !echo.contains(&b_linux[..8])
+            && echo.contains(&platform_purl(OTHER_PLATFORM)),
+        "the echo lists the patches the run uses:\n{echo}\nall of stdout:\n{stdout}"
+    );
+    let after_echo = stdout.split_once("Selected:\n").unwrap().1;
+    assert!(
+        after_echo.contains(FIXED_BY_B),
+        "the note names what the settled selection leaves:\n{stdout}"
+    );
+    // And those are the patches the lock is pinned to.
+    assert!(
+        lock.contains(&format!("/patch-registry/gem/{TOKEN}/{UUID}/\n"))
+            && lock.contains(&format!(
+                "  {DEP} ({DEP_VERSION}-{OTHER_PLATFORM}) sha256={}\n",
+                sha_of(Some(OTHER_PLATFORM))
+            )),
+        "{lock}"
+    );
+
+    // `--json`: the same selection in the events, the same note as a warning.
+    let (code, stdout, stderr, _) = get(true);
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    let mut pinned: Vec<&str> = env["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["details"]["mode"] == "hosted" && e["action"] == "applied")
+        .filter_map(|e| e["uuid"].as_str())
+        .collect();
+    pinned.sort_unstable();
+    let mut expected = [a_arm.as_str(), a_linux.as_str()];
+    expected.sort_unstable();
+    assert_eq!(pinned, expected, "{env}");
+    let waiting = warnings_with_code(&env, "merged_patch_pending");
+    let [detail] = waiting.as_slice() else {
+        panic!("one merged-patch warning: {env}");
+    };
+    assert!(
+        detail.contains(FIXED_BY_B) && !detail.contains(FIXED_BY_A),
+        "{detail}"
+    );
+}
+
+/// With the rollout's budget spent, a gem locked as platform builds is
+/// deferred whole, its source patch included: nothing is written, the
+/// builds are reported as deferred, and the run gives no platform warning
+/// for a gem that was only deferred.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_scan_defers_a_platform_gem_whole() {
+    let ruby_sha = sha256_of(&real_gem(PATCHED_LIB));
+    let builds = [
+        (PLATFORM, sha256_of(&real_gem_for(PATCHED_LIB, PLATFORM))),
+        (
+            OTHER_PLATFORM,
+            sha256_of(&real_gem_for(PATCHED_LIB, OTHER_PLATFORM)),
+        ),
+    ];
+    let server = MockServer::start().await;
+    mount_api_with(&server, None, &ruby_sha, &builds).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let gemfile = format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n");
+    let lock = platform_lock(&"1".repeat(64), &"2".repeat(64));
+    std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+    std::fs::write(proj.join("Gemfile.lock"), &lock).unwrap();
+    let uri = server.uri();
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &[
+            "scan",
+            "--mode",
+            "hosted",
+            "--json",
+            "--yes",
+            "--max-new-patches",
+            "0",
+            "--cwd",
+            proj.to_str().unwrap(),
+            "--api-url",
+            uri.as_str(),
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+        ],
+        &[],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(hosted_pinned(&env), 0, "{env}");
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        lock
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+        gemfile
+    );
+    assert!(
+        warnings_with_code(&env, "redirect_gem_platform_unsupported").is_empty(),
+        "a deferred gem has every patch it needs: {env}"
+    );
+    let deferred: Vec<&str> = env["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["action"] == "skipped" && e["errorCode"] == "rollout_deferred")
+        .filter_map(|e| e["purl"].as_str())
+        .collect();
+    assert!(
+        !deferred.is_empty() && deferred.iter().all(|purl| purl.starts_with(PURL)),
+        "the gem's builds are reported as deferred: {env}"
+    );
+}
+
+/// The fix's source patch is not offered to the run, while the patch of
+/// every locked build is: the gem is moved all the same, through the
+/// registry of the first locked build's own patch (any patch registry of a
+/// fix serves every build of it), each build pinned to its own patch, and
+/// a warning says which registry that is and what follows. Once the source
+/// patch is offered, a re-scan leaves the working pair as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_scan_without_the_source_patch_takes_a_builds_registry() {
+    let ruby_sha = sha256_of(&real_gem(PATCHED_LIB));
+    let builds = [
+        (PLATFORM, sha256_of(&real_gem_for(PATCHED_LIB, PLATFORM))),
+        (
+            OTHER_PLATFORM,
+            sha256_of(&real_gem_for(PATCHED_LIB, OTHER_PLATFORM)),
+        ),
+    ];
+    let server = MockServer::start().await;
+    mount_fix_api(
+        &server,
+        UUID,
+        PATCHED_LIB,
+        None,
+        &ruby_sha,
+        &builds,
+        &[("ruby", "forbidden")],
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("Gemfile"),
+        format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Gemfile.lock"),
+        platform_lock(&"1".repeat(64), &"2".repeat(64)),
+    )
+    .unwrap();
+    let pair = || {
+        (
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        )
+    };
+    // The first locked build, as Bundler sorts the platforms.
+    let first = PLATFORM.min(OTHER_PLATFORM);
+    let anchor = platform_patch_uuid(UUID, first);
+    let registry = format!("{}/patch-registry/gem/{TOKEN}/{anchor}/", server.uri());
+
+    let (code, stdout, stderr) = hosted_scan_json(&proj, &server.uri());
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(hosted_pinned(&env), 2, "one pin per locked build: {env}");
+    assert!(
+        warnings_with_code(&env, "redirect_gem_platform_unsupported").is_empty(),
+        "{env}"
+    );
+    let said = warnings_with_code(&env, "redirect_gem_member_registry");
+    let [detail] = said.as_slice() else {
+        panic!("one member-registry warning: {env}");
+    };
+    assert_eq!(
+        *detail,
+        format!(
+            "Gemfile.lock takes {DEP} {DEP_VERSION} from the patch registry of its `{first}` \
+             gem's patch ({anchor}): the patch its builds were built from ({UUID}) is not \
+             available to this run, and every patch registry of a fix serves every build of it. \
+             The `source:` in Gemfile names that registry, so the line changes if `{first}` \
+             leaves Gemfile.lock"
+        )
+    );
+    let (gemfile, moved) = pair();
+    assert!(
+        gemfile.contains(&format!("source: \"{registry}\"")),
+        "{gemfile}"
+    );
+    assert!(
+        moved.contains(&format!(
+            "  remote: {registry}\n  specs:\n    {DEP} ({DEP_VERSION}-{PLATFORM})\n    {DEP} \
+             ({DEP_VERSION}-{OTHER_PLATFORM})\n"
+        )),
+        "{moved}"
+    );
+    for (platform, sha) in &builds {
+        assert!(
+            moved.contains(&format!(
+                "  {DEP} ({DEP_VERSION}-{platform}) sha256={sha}\n"
+            )),
+            "{moved}"
+        );
+    }
+
+    // The re-scans name the patch server, so that the lock's pin on this
+    // loopback registry is read as the hosted pin it is.
+    let uri = server.uri();
+    let rescan = || {
+        common::run_with_env(
+            &proj,
+            &[
+                "scan",
+                "--mode",
+                "hosted",
+                "--json",
+                "--yes",
+                "--cwd",
+                proj.to_str().unwrap(),
+                "--api-url",
+                uri.as_str(),
+                "--patch-server-url",
+                uri.as_str(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+            ],
+            &[],
+        )
+    };
+    // A re-scan without the source patch changes nothing and says the same.
+    let (code, stdout, stderr) = rescan();
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(pair(), (gemfile.clone(), moved.clone()), "{env}");
+    assert_eq!(hosted_pinned(&env), 2, "{env}");
+    assert_eq!(
+        warnings_with_code(&env, "redirect_gem_member_registry").len(),
+        1,
+        "{env}"
+    );
+    assert_eq!(
+        env["updates"],
+        serde_json::json!([]),
+        "the gem is on its fix: no newer patch is announced: {env}"
+    );
+
+    // The source patch is offered now: the pair works, and stays as it is.
+    server.reset().await;
+    mount_api_with(&server, None, &ruby_sha, &builds).await;
+    let (code, stdout, stderr) = rescan();
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(pair(), (gemfile, moved), "nothing is rewritten: {env}");
+    assert_eq!(hosted_pinned(&env), 2, "{env}");
+    assert_eq!(
+        env["updates"],
+        serde_json::json!([]),
+        "the source patch of the same fix is no newer patch: {env}"
+    );
+    assert!(
+        warnings_with_code(&env, "redirect_gem_member_registry").is_empty()
+            && warnings_with_code(&env, "redirect_gem_platform_unsupported").is_empty(),
+        "{env}"
+    );
+}
+
+/// A pair that already takes the gem from its patch registry, as an
+/// earlier run (or an earlier development build, which pinned every
+/// platform entry under the ruby gem's patch) left it:
+///
+/// * with a patch for every locked build the next scan converges: a
+///   `CHECKSUMS` entry that is not its own patch's sha256 is set to it,
+///   and nothing else of either file changes;
+/// * once a locked build has no usable patch the pair is left exactly as
+///   it is, and the warning says how to take the gem back upstream.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_pair_already_moved_converges_or_is_kept() {
+    let ruby_sha = sha256_of(&real_gem(PATCHED_LIB));
+    let builds = [
+        (PLATFORM, sha256_of(&real_gem_for(PATCHED_LIB, PLATFORM))),
+        (
+            OTHER_PLATFORM,
+            sha256_of(&real_gem_for(PATCHED_LIB, OTHER_PLATFORM)),
+        ),
+    ];
+    let server = MockServer::start().await;
+    mount_api_with(&server, None, &ruby_sha, &builds).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("Gemfile"),
+        format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Gemfile.lock"),
+        platform_lock(&"1".repeat(64), &"2".repeat(64)),
+    )
+    .unwrap();
+    let pair = || {
+        (
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        )
+    };
+    let (code, stdout, stderr) = hosted_scan_json(&proj, &server.uri());
+    assert_eq!(code, 0, "{stdout}\nstderr:\n{stderr}");
+    let (gemfile, moved) = pair();
+    assert!(
+        moved.contains(&format!("/patch-registry/gem/{TOKEN}/{UUID}/\n  specs:\n")),
+        "premise: the pair takes the gem from its patch registry:\n{moved}"
+    );
+
+    // The pair as an earlier build pinned it: the same registry, and for
+    // one build the sha256 of an archive that is not its patch's.
+    let earlier = moved.replace(&builds[1].1, &"c".repeat(64));
+    assert_ne!(earlier, moved);
+    std::fs::write(proj.join("Gemfile.lock"), &earlier).unwrap();
+    let (code, stdout, stderr) = hosted_scan_json(&proj, &server.uri());
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(
+        pair(),
+        (gemfile.clone(), moved.clone()),
+        "the checksum follows its patch, and nothing else changes: {env}"
+    );
+    assert!(
+        warnings_with_code(&env, "redirect_gem_platform_unsupported").is_empty(),
+        "{env}"
+    );
+    assert_eq!(hosted_pinned(&env), 2, "one pin per locked build: {env}");
+
+    // One locked build loses its patch: the pair stays, and the run says
+    // how to take the gem back.
+    for kept in [&moved, &earlier] {
+        std::fs::write(proj.join("Gemfile.lock"), kept).unwrap();
+        server.reset().await;
+        mount_fix_api(
+            &server,
+            UUID,
+            PATCHED_LIB,
+            None,
+            &ruby_sha,
+            &builds,
+            &[(OTHER_PLATFORM, "withdrawn")],
+        )
+        .await;
+        let (code, stdout, stderr) = hosted_scan_json(&proj, &server.uri());
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+        assert_eq!(
+            pair(),
+            (gemfile.clone(), kept.clone()),
+            "neither file changes: {env}"
+        );
+        let skipped = warnings_with_code(&env, "redirect_gem_platform_unsupported");
+        let [detail] = skipped.as_slice() else {
+            panic!("one platform skip: {env}");
+        };
+        assert!(
+            detail.contains(&format!(
+                "no patch is available for `{DEP} ({DEP_VERSION}-{OTHER_PLATFORM})`"
+            )) && detail.ends_with(&format!(
+                "Gemfile.lock already takes {DEP} from a Socket patch registry and is left as \
+                 it is: run `socket-patch rollback {PURL}` to put the gem back on its upstream \
+                 registry, or scan again once every locked build has a patch of one fix"
+            )),
+            "{detail}"
+        );
+    }
+}
+
 /// A lock that names the gem only as platform builds, beside a plain
-/// gem, and a patch without a patched build for every locked platform:
+/// gem, and a fix without a patch for every locked platform:
 /// the run refuses the gem. The lock still resolves it, so the closing
 /// totals count its advisory as left to patch, in hosted mode (which
 /// reads the gem from the lock alone) and in vendored mode (which reads
@@ -3193,11 +4196,16 @@ async fn refused_platform_gem_is_counted_as_left_to_patch() {
             &[],
         );
         assert_eq!(code, 0, "{mode}\nstdout:\n{stdout}\nstderr:\n{stderr}");
-        // The premise: the run refused the gem for a platform the patch
-        // has no build for.
+        // The premise: the run refused the gem for a platform that has
+        // no patch.
         let refusal = match mode {
-            "hosted" => format!("no patched build for `{DEP} ({DEP_VERSION}-{OTHER_PLATFORM})`"),
-            _ => format!("the patch service has no prebuilt platform gem of `{DEP}`"),
+            "hosted" => {
+                format!("no patch is available for `{DEP} ({DEP_VERSION}-{OTHER_PLATFORM})`")
+            }
+            _ => format!(
+                "no patch of this fix is available for every platform gem of `{DEP}` that \
+                 Gemfile.lock locks (`{OTHER_PLATFORM}`: no patch on offer"
+            ),
         };
         assert!(
             stderr.contains(&refusal),
@@ -6187,5 +7195,266 @@ async fn vendored_scan_still_refuses_a_native_gem_that_is_not_patched() {
         assert_ne!(code, 0, "{case}: {env}");
         assert_eq!(read_pair(&proj), pair_before, "{case}");
         assert_eq!(installed_lib(&gem_dir), left, "{case}");
+    }
+}
+
+/// Declare the fixture gem inside a `group` block, where vendored mode
+/// cannot edit its declaration and hosted mode can.
+fn declare_in_group(proj: &Path) {
+    std::fs::write(
+        proj.join("Gemfile"),
+        format!(
+            "source \"https://rubygems.org\"\n\ngroup :development do\n  \
+             gem \"{DEP}\", \"{DEP_VERSION}\"\nend\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// The refusal of a gem declared inside a block.
+const DECLARATION_NOT_EDITABLE: &str = "gemfile_declaration_not_editable";
+
+/// #2395: vendored mode refuses a gem whose `gem` line sits in a `group`
+/// block and names hosted mode as the way to patch it. Once the gem holds
+/// the same patch in hosted mode, a later `scan --mode vendored` (or `get
+/// --mode vendored`) skips it and says where its patch is: exit 0, the
+/// gem counted as patched, the pair and the install untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_scan_skips_a_grouped_gem_that_holds_the_patch_in_hosted_mode() {
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let home = vendorable_project(&server, &proj).await;
+    declare_in_group(&proj);
+    let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+    let uri = server.uri();
+
+    // The refusal that names hosted mode.
+    let (code, stdout, stderr) = unwind_run(
+        &proj,
+        &uri,
+        &["scan", "--mode", "vendored", "--yes", "--json"],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert!(
+        gem_events(&env).contains(&format!("failed/{DECLARATION_NOT_EDITABLE}")),
+        "premise: {env}\nstderr:\n{stderr}"
+    );
+    assert_ne!(code, 0, "premise: {env}");
+    assert!(env.to_string().contains("--mode hosted"), "premise: {env}");
+
+    // The remedy: the gem is patched in hosted mode and installed.
+    let (code, _, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+    assert_eq!(code, 0, "hosted scan:\n{stderr}");
+    std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+    assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "premise");
+    let pair_before = read_pair(&proj);
+    assert!(pair_before.0.contains("group :development do"), "premise");
+    let home_before = snapshot(&home);
+
+    for _ in 0..2 {
+        let (code, stdout, stderr) = unwind_run(
+            &proj,
+            &uri,
+            &["scan", "--mode", "vendored", "--yes", "--json"],
+        );
+        let env = common::parse_json_envelope(&stdout);
+        let events = gem_events(&env);
+        assert!(
+            events.contains(&format!("skipped/{PATCHED_IN_OTHER_MODE}"))
+                && !events.iter().any(|e| e.starts_with("failed/")),
+            "{events:?}\n{env}\nstderr:\n{stderr}"
+        );
+        assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+        assert_eq!(env["status"], "success", "{env}");
+        let skip = env["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["errorCode"] == PATCHED_IN_OTHER_MODE)
+            .expect("the skip");
+        let why = skip["reason"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("patched in hosted mode")
+                && why.contains("Gemfile")
+                && why.contains(UUID)
+                && !why.contains("native extension"),
+            "{skip}"
+        );
+        assert_eq!(read_pair(&proj), pair_before, "the hosted pin stays");
+        assert!(!proj.join(".socket").join("vendor").exists());
+        assert!(snapshot(&home) == home_before, "the install is untouched");
+    }
+
+    // A human run: no error, and nothing of the gem is left to patch.
+    let (code, stdout, stderr) = unwind_run(&proj, &uri, &["scan", "--mode", "vendored", "--yes"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let shown = format!("{stdout}\n{stderr}");
+    assert!(!shown.contains("rror"), "{shown}");
+    assert!(shown.contains("Nothing left to patch"), "{shown}");
+    assert!(shown.contains("patched in hosted mode"), "{shown}");
+    assert_eq!(read_pair(&proj), pair_before, "the hosted pin stays");
+
+    // `get --mode vendored` reads the same answer.
+    let (code, stdout, stderr) = unwind_run(
+        &proj,
+        &uri,
+        &["get", UUID, "--mode", "vendored", "--yes", "--json"],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert!(
+        gem_events(&env).contains(&format!("skipped/{PATCHED_IN_OTHER_MODE}")),
+        "{env}\nstderr:\n{stderr}"
+    );
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(read_pair(&proj), pair_before, "the hosted pin stays");
+    assert!(!proj.join(".socket").join("vendor").exists());
+    assert!(snapshot(&home) == home_before, "the install is untouched");
+}
+
+/// #2395, the agent half: a gem in a `group` block that agent mode
+/// patched in place (the manifest records the patch and the installed
+/// copy holds it) is a skip of the vendored scan as well, and its
+/// manifest record stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_scan_skips_a_grouped_gem_that_holds_the_patch_in_agent_mode() {
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let home = vendorable_project(&server, &proj).await;
+    declare_in_group(&proj);
+    let gem_dir = agent_patched_install(&proj, &home);
+    let uri = server.uri();
+    let pair_before = read_pair(&proj);
+    let manifest_path = proj.join(".socket").join("manifest.json");
+    let manifest_before = std::fs::read_to_string(&manifest_path).unwrap();
+
+    for run in ["first run", "second run"] {
+        let args = ["scan", "--mode", "vendored", "--yes", "--json"];
+        let (code, stdout, stderr) = unwind_run(&proj, &uri, &args);
+        let env = common::parse_json_envelope(&stdout);
+        let events = gem_events(&env);
+        assert!(
+            events.contains(&format!("skipped/{PATCHED_IN_OTHER_MODE}"))
+                && !events.iter().any(|e| e.starts_with("failed/")),
+            "{run}: {events:?}\n{env}\nstderr:\n{stderr}"
+        );
+        assert_eq!(code, 0, "{run}: {env}\nstderr:\n{stderr}");
+        assert!(
+            env.to_string().contains("patched in agent mode"),
+            "{run}: {env}"
+        );
+        assert_eq!(read_pair(&proj), pair_before, "{run}");
+        assert!(!proj.join(".socket").join("vendor").exists(), "{run}");
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            manifest_before,
+            "{run}: the agent record stays"
+        );
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{run}");
+    }
+}
+
+/// The other side of #2395: a gem in a `group` block that does not hold
+/// the selected patch everywhere is still refused for its declaration,
+/// and the run still fails: an upstream install with no pin and no
+/// record; a hosted pin whose installed copy is still the upstream gem; a
+/// hosted pin with an unpatched copy in the tree of another Ruby; a
+/// hosted pin of an earlier patch than the one the scan selects; a hosted
+/// pin on a checkout with no gem installed (refused without fetching the
+/// patch view).
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_scan_still_refuses_a_grouped_gem_that_is_not_patched() {
+    for case in [
+        "no pin",
+        "hosted pin over an upstream install",
+        "hosted pin, one of two copies unpatched",
+        "hosted pin of an earlier patch",
+        "hosted pin, gem not installed",
+    ] {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let home = vendorable_project(&server, &proj).await;
+        declare_in_group(&proj);
+        let uri = server.uri();
+        let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+        let mut left = UPSTREAM_LIB;
+        if case != "no pin" {
+            let (code, _, stderr) =
+                common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+            assert_eq!(code, 0, "{case}: hosted scan:\n{stderr}");
+            std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+            assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{case}: premise");
+            left = PATCHED_LIB;
+        }
+        match case {
+            "hosted pin over an upstream install" => {
+                // The gem as it is before the pinned build is installed.
+                std::fs::write(gem_dir.join("lib").join("stale_probe_gem.rb"), UPSTREAM_LIB)
+                    .unwrap();
+                left = UPSTREAM_LIB;
+            }
+            "hosted pin, one of two copies unpatched" => {
+                install_real_gem(&home.with_file_name("3.2.0"), UPSTREAM_LIB);
+            }
+            "hosted pin of an earlier patch" => {
+                server.reset().await;
+                mount_newer_patch(&server).await;
+            }
+            "hosted pin, gem not installed" => std::fs::remove_dir_all(&home).unwrap(),
+            _ => {}
+        }
+        let pair_before = read_pair(&proj);
+        let views_before = view_requests(&server).await;
+
+        let (code, stdout, stderr) = unwind_run(
+            &proj,
+            &uri,
+            &["scan", "--mode", "vendored", "--yes", "--json"],
+        );
+        let env = common::parse_json_envelope(&stdout);
+        let events = gem_events(&env);
+        assert!(
+            events
+                .iter()
+                .any(|e| *e == format!("failed/{DECLARATION_NOT_EDITABLE}")),
+            "{case}: {events:?}\n{env}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !env.to_string().contains(PATCHED_IN_OTHER_MODE),
+            "{case}: {env}"
+        );
+        assert_ne!(code, 0, "{case}: {env}");
+        assert_eq!(read_pair(&proj), pair_before, "{case}");
+        let scan_views = view_requests(&server).await - views_before;
+        // `get <uuid>` raises the refusal before its engine, in the one
+        // shape it has for a refused patch, whether or not a copy is
+        // installed.
+        if case.starts_with("hosted pin") && case != "hosted pin of an earlier patch" {
+            let (code, stdout, stderr) = unwind_run(
+                &proj,
+                &uri,
+                &["get", UUID, "--mode", "vendored", "--yes", "--json"],
+            );
+            let env = common::parse_json_envelope(&stdout);
+            assert_eq!(code, 1, "{case}: get: {env}\nstderr:\n{stderr}");
+            assert_eq!(env["status"], "error", "{case}: get: {env}");
+            assert_eq!(
+                env["error"]["code"], DECLARATION_NOT_EDITABLE,
+                "{case}: get: {env}"
+            );
+            assert_eq!(read_pair(&proj), pair_before, "{case}: get");
+        }
+        if case == "hosted pin, gem not installed" {
+            // Nothing to judge by the patch view: refused before any fetch.
+            assert_eq!(scan_views, 0, "{case}");
+        } else {
+            assert_eq!(installed_lib(&gem_dir), left, "{case}");
+        }
+        assert!(
+            !proj.join(".socket").join("vendor").exists(),
+            "{case}: nothing is vendored"
+        );
     }
 }

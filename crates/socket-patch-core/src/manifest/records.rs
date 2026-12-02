@@ -53,7 +53,10 @@ pub fn build_patch_record(
 /// file is recorded with an empty-string `beforeHash` sentinel, the same
 /// convention `save_and_apply_patch`'s by-uuid path relies on: apply
 /// treats an empty `beforeHash` as "create this file" and
-/// [`select_installed_variants`](crate::patch::apply::select_installed_variants) treats it as non-discriminating.
+/// [`select_installed_variants`](crate::patch::apply::select_installed_variants)
+/// does not pick it as the one file a record is matched by (for a PyPI
+/// record made from another artifact than the installed one, every file
+/// is asked, added ones included; see `patch::pypi_wheel`).
 ///
 /// This is the shared record-building rule for the scan/download/vendor
 /// flows AND the single-uuid apply path, so `get <uuid>` and

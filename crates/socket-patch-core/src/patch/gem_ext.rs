@@ -5274,6 +5274,36 @@ pub async fn own_platform_record<'k>(
     keys.into_iter().find(|key| names_platform(key, &platform))
 }
 
+/// Whether the gem copy at `pkg_path` is, by its own gemspec, of the
+/// platform the manifest record `key` was written for: a platform gem's
+/// copy for the record that names its platform, a `ruby`-platform copy
+/// for the ruby-platform record.
+///
+/// This reads which distribution the copy is without one byte of the
+/// files a patch replaces, so it still answers after an earlier patch
+/// rewrote them. `false` when nothing says so: a dir that is no RubyGems
+/// install, or a copy whose gemspec is unreadable or names another gem
+/// than its dir. `false` as well for the ruby-platform record on a
+/// platform gem's copy: that record is applied to such a copy when its
+/// files match (no record names the platform), which is a statement
+/// about the files, not one the gemspec makes.
+pub async fn copy_is_of_record_platform(pkg_path: &Path, key: &str) -> bool {
+    let Some(copy) = GemCopy::of(pkg_path) else {
+        return false;
+    };
+    let Ok(spec_text) = crate::utils::fs::read_regular_to_string(&copy.spec_path).await else {
+        return false;
+    };
+    let facts = SpecFacts::of(&spec_text, &copy.full_name);
+    if facts.release.is_none() {
+        return false;
+    }
+    match facts.platform {
+        None => is_ruby_platform_record(key),
+        Some(platform) => names_platform(key, &platform),
+    }
+}
+
 /// Whether the manifest record `key` (a purl) is the one written for gems
 /// of `platform`: its `platform` qualifier names it. RubyGems spells the
 /// glibc Linux platform with and without `-gnu`, by version; the two are
@@ -8589,6 +8619,50 @@ mod tests {
     // ── a precompiled copy ──────────────────────────────────────────────
 
     const PREBUILT: &[u8] = b"\xcf\xfa\xed\xfe prebuilt";
+
+    /// The gemspec says which platform's record a copy is of, whatever
+    /// its files hold. With no gemspec, or one for another gem, nothing
+    /// says.
+    #[tokio::test]
+    async fn copy_is_of_the_platform_its_gemspec_names() {
+        let ruby = "pkg:gem/a@1?platform=ruby";
+        let bare = "pkg:gem/a@1";
+        let darwin = "pkg:gem/a@1?platform=arm64-darwin";
+        let linux = "pkg:gem/a@1?platform=x86_64-linux";
+
+        // A platform gem's copy is of its own platform's record alone:
+        // the ruby-platform record is matched to it by files, never here.
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = precompiled_gem(tmp.path());
+        let dir = copy.gem_dir.as_path();
+        assert!(copy_is_of_record_platform(dir, darwin).await);
+        assert!(!copy_is_of_record_platform(dir, linux).await);
+        assert!(!copy_is_of_record_platform(dir, ruby).await);
+        assert!(!copy_is_of_record_platform(dir, bare).await);
+
+        // A ruby-platform copy.
+        let spec = |name: &str| {
+            format!(
+                "Gem::Specification.new do |s|\n  s.name = \"{name}\".freeze\n  \
+                 s.version = \"1\".freeze\nend\n"
+            )
+        };
+        let home = tmp.path().join("plain");
+        let dir = home.join("gems/a-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(home.join("specifications")).unwrap();
+        // No gemspec yet: nothing says which distribution the dir is.
+        assert!(!copy_is_of_record_platform(&dir, ruby).await);
+        // A gemspec for another gem than the dir says nothing either.
+        std::fs::write(home.join("specifications/a-1.gemspec"), spec("b")).unwrap();
+        assert!(!copy_is_of_record_platform(&dir, ruby).await);
+        std::fs::write(home.join("specifications/a-1.gemspec"), spec("a")).unwrap();
+        assert!(copy_is_of_record_platform(&dir, ruby).await);
+        assert!(copy_is_of_record_platform(&dir, bare).await);
+        assert!(!copy_is_of_record_platform(&dir, linux).await);
+        // A dir outside a `gems/` dir is no RubyGems install.
+        assert!(!copy_is_of_record_platform(tmp.path(), ruby).await);
+    }
 
     /// A precompiled `a-1-arm64-darwin` copy in `home`, with a prebuilt
     /// binary for Ruby 3.3 and 3.4 in the rake-compiler layout.

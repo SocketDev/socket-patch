@@ -22,11 +22,11 @@ below is about what a package manager installs and builds.
 | PyPI (`pypi`) — uv / poetry / pdm / pipenv / pip | ✅ in place | ✅ uv project/script locks, PEP 751 `pylock.toml` / `pylock.<name>.toml`, poetry, pdm, pipenv (Pipenv 2018 or later — every `Pipfile.lock` category is rewired, lock-only checkouts included; Pipenv 2023+ does not hash-check local wheels — `vendor_integrity_unverified`; Pipenv 2023.7.9+ exports the vendored wheel without a hash, so `pipenv requirements --hash` output fails pip's hash-checking mode — `pypi_pipenv_hash_export_unsupported`; a venv still holding the upstream release is reported as `pypi_pipenv_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)), and requirements.txt. Native uv vendoring requires uv ≥ 0.2.35 (the `[[package]]` lock grammar); hosted mode covers native `uv.lock` from uv 0.1.45 (the first release whose `uv lock` writes one) and requirements from uv 0.0.5; see [uv compatibility](testing/uv-compatibility.md). Declined where a rules_python hub of a Bazel workspace reads the file, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ requirements.txt including hash continuations, uv project/script locks, and PEP 751 locks. Version/source ambiguity is refused; see [uv compatibility](testing/uv-compatibility.md). Poetry 1.x and 2.x locks are supported; Poetry 0.x ignores URL sources and is refused. See [Poetry compatibility](testing/poetry-compatibility.md). Pipenv `Pipfile.lock` (pipfile-spec 6 — Pipenv 7 and later; `path` references for 7–11, `file` from 2018; lock-only checkouts and Pipenv's out-of-tree venv are discovered; a warm venv that Pipenv will not reinstall over warns `redirect_pypi_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)). `pdm.lock` is supported for the lock formats PDM 0.12–1.4 and 2.8.1+ write (`lock_version` 2 / 4.3–4.5.1); the identity-losing 3.1 / 4.0–4.2 formats (PDM 1.8–2.7) are refused. PDM 2.8.0 writes an indistinguishable `4.3` lock but shares that identity-loss bug, so a rewritten 2.8.0 lock crashes `pdm sync` — upgrade to ≥ 2.8.1. See [PDM compatibility](testing/pdm-compatibility.md). |
 | pixi (`pypi`) — the Python packages of a pixi project, from conda channels or PyPI | ✅ in place, in every environment under `.pixi/envs`: PyPI wheels and pure-Python conda packages (compiled conda packages are not supported yet and are skipped) — see [PyPI: pixi projects](#pypi-pixi-projects) | ❌ refused (`pypi_no_requirements` / `pypi_pyproject_only`, which name agent mode) | ❌ nothing rewritten (`redirect_pypi_pixi_project` names agent mode) |
 | Cargo (`cargo`) | ✅ in-place + `.cargo-checksum.json` rewrite (shared registry-cache caveat — see [Cargo: shared registry cache](#cargo-shared-registry-cache)) | ✅ `[patch.crates-io]` path entry in the root `Cargo.toml` (v5; per-version Socket keys; pre-v5 `.cargo/config*` wiring migrates on re-run) | ✅ per-patch sparse registry (`[registries.socket-patch-<uuid>]` + Cargo.lock source/checksum); needs cargo 1.68+ (sparse registries) — a project whose `rust-version` or `rust-toolchain[.toml]` declares an older cargo is refused (`redirect_cargo_old_cargo`), use `--mode vendored`; direct dependencies only — a crate another dependency also pulls in is refused, use `--mode vendored`; a crate the user overrides with `[patch]` (path, git or another registry) is refused too, the override is left alone; a `cargo vendor` or `cargo local-registry` project (crates.io replaced by an on-disk source in the project's, a parent directory's or `$CARGO_HOME`'s `.cargo/config*`) is refused, use agent mode; with no `Cargo.lock` the graph is unknown, so only a project whose sole dependency is the patched crate is redirected; in a Bazel workspace a crate is not pinned while a rules_rust hub reads the project's Cargo files without its cargo config (`redirect_cargo_bazel_config_unread`), see [Bazel workspaces: Cargo](#bazel-workspaces-cargo) |
-| RubyGems (`gem`) | ✅ in place | ✅ Gemfile + Gemfile.lock path pair (a CRLF `Gemfile.lock`, as a `core.autocrlf` checkout leaves it, is edited and reverted in its own line ending, and a lock mixing CRLF and LF fails closed; a gem locked as precompiled platform gems is vendored from prebuilt patched platform gems, see [Ruby gems: native extensions](#ruby-gems-native-extensions); `Gemfile` spelling only — a `gems.rb` twin, which bundler ≥ 2 loads instead, or a `BUNDLE_GEMFILE`-configured manifest makes vendoring refuse with `gemfile_not_loaded` before any write); declined where a rules_ruby hub of a Bazel workspace reads the pair, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ a `source:` option on the gem's own declaration, the lock converged to match (see [Ruby gems: hosted mode](#ruby-gems-hosted-mode)) — edits `gems.rb` + `gems.locked` or `Gemfile` + `Gemfile.lock`, whichever the project holds (a `Gemfile` + `gems.rb` twin is refused with `redirect_gem_twin_manifest_ambiguous`: bundler 1.x loads the `Gemfile`, bundler ≥ 2 loads `gems.rb`, and nothing in the project says which bundler installs it; bundler 4's `BUNDLE_LOCKFILE` (environment, app config or global config) naming any other lock is refused with `redirect_gem_bundle_lockfile_unsupported`, as is vendoring with `gemfile_not_loaded`; spellings that diverge beyond Socket's own edits fail closed with `redirect_gem_gemfile_spellings_diverge`; `BUNDLE_GEMFILE` from `.bundle/config` (which outranks the environment, as in bundler), the environment, or the global `~/.bundle/config` / `$BUNDLE_USER_CONFIG` (lowest, as in bundler) is followed when it names the project's `Gemfile` / `gems.rb`, and any other configured manifest is refused with `redirect_gem_bundle_gemfile_unsupported`); a Bundler all-source, exact-source or hostname mirror in app config or the scan environment can capture the patch registry, so the redirect is refused with `redirect_gem_mirror_overrides_source` without printing mirror URLs (scope mirrors to `mirror.https://rubygems.org`; user-global config and mirrors set only in a later install environment are not inspected); the `CHECKSUMS` pin needs bundler ≥ 2.6 (an older lock is still pinned by source and installs frozen; the run says once, with `redirect_gem_no_checksums_section`, that it cannot record the checksums); a stale pre-redirect materialization that `bundle install` would reuse instead of refetching is replaced with the verified patched gem when it is the project's own, else flagged `redirect_gem_stale_install` with the remedy (see "Ruby gems: gems already installed" below and CLI_CONTRACT.md's "Gem stale-install guard"). In a Bazel workspace whose rules_ruby call holds the gem to another sha256 in `gem_checksums`, or has a `gem_checksums` that is not written out in the call, nothing is written for it (`redirect_bazel_gem_checksums_pinned`); see [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems) |
+| RubyGems (`gem`) | ✅ in place | ✅ Gemfile + Gemfile.lock path pair (a CRLF `Gemfile.lock`, as a `core.autocrlf` checkout leaves it, is edited and reverted in its own line ending, and a lock mixing CRLF and LF fails closed; a gem locked as precompiled platform gems is vendored from the patched platform gems of its fix, one patch per platform, see [Ruby gems: native extensions](#ruby-gems-native-extensions); `Gemfile` spelling only — a `gems.rb` twin, which bundler ≥ 2 loads instead, or a `BUNDLE_GEMFILE`-configured manifest makes vendoring refuse with `gemfile_not_loaded` before any write); declined where a rules_ruby hub of a Bazel workspace reads the pair, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ a `source:` option on the gem's own declaration, the lock converged to match (see [Ruby gems: hosted mode](#ruby-gems-hosted-mode)) — edits `gems.rb` + `gems.locked` or `Gemfile` + `Gemfile.lock`, whichever the project holds (a `Gemfile` + `gems.rb` twin is refused with `redirect_gem_twin_manifest_ambiguous`: bundler 1.x loads the `Gemfile`, bundler ≥ 2 loads `gems.rb`, and nothing in the project says which bundler installs it; bundler 4's `BUNDLE_LOCKFILE` (environment, app config or global config) naming any other lock is refused with `redirect_gem_bundle_lockfile_unsupported`, as is vendoring with `gemfile_not_loaded`; spellings that diverge beyond Socket's own edits fail closed with `redirect_gem_gemfile_spellings_diverge`; `BUNDLE_GEMFILE` from `.bundle/config` (which outranks the environment, as in bundler), the environment, or the global `~/.bundle/config` / `$BUNDLE_USER_CONFIG` (lowest, as in bundler) is followed when it names the project's `Gemfile` / `gems.rb`, and any other configured manifest is refused with `redirect_gem_bundle_gemfile_unsupported`); a Bundler all-source, exact-source or hostname mirror in app config or the scan environment can capture the patch registry, so the redirect is refused with `redirect_gem_mirror_overrides_source` without printing mirror URLs (scope mirrors to `mirror.https://rubygems.org`; user-global config and mirrors set only in a later install environment are not inspected); the `CHECKSUMS` pin needs bundler ≥ 2.6 (an older lock is still pinned by source and installs frozen; the run says once, with `redirect_gem_no_checksums_section`, that it cannot record the checksums); a stale pre-redirect materialization that `bundle install` would reuse instead of refetching is replaced with the verified patched gem when it is the project's own, else flagged `redirect_gem_stale_install` with the remedy (see "Ruby gems: gems already installed" below and CLI_CONTRACT.md's "Gem stale-install guard"). In a Bazel workspace whose rules_ruby call holds the gem to another sha256 in `gem_checksums`, or has a `gem_checksums` that is not written out in the call, nothing is written for it (`redirect_bazel_gem_checksums_pinned`); see [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems) |
 | Go (`golang`) | ✅ `go.mod` `replace` → `.socket/go-patches/` — see [Go: directory replaces and go.sum](#go-directory-replaces-and-gosum) | ✅ `replace` → the committed vendor tree | ✅ (free tier) fork-style `replace` → `patch.socket.dev/gopatch/<uuid>` + committed `go.sum` pin; see [Go notes](#go-directory-replaces-and-gosum). Paid hosted patches are unsupported; `redirect_golang_unsupported` names the vendored remedy |
 | Maven (`maven`) — Maven and Gradle | ✅ in place in every copy the build consumes: each `~/.m2` copy it reads and each Gradle `files-2.1` copy; `~/.m2` `.sha1`/`.md5` sidecars are rewritten, Gradle copies get advisories; jar-member records swap in the patch service's whole jar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) | ✅ suffixed Maven repository (`<version>-socket.<hex8>` pin + `.mvn/maven.config` + fallback file repository) for every pom root, single-module or reactor, or Gradle 6.8+ same-GAV repository with settings wiring and SHA-256 checks (a root with both `pom.xml` and a Gradle build wires both); see [JVM vendoring](design/maven-vendoring.md) and [Gradle](#gradle) | ✅ fail-closed by a Socket-only `<version>-socket.<hex8>` suffix: pom projects get a pinned `<version>` (`${property}` versions are refused); Gradle 6.8+ builds get an owned settings script, lock-entry rewrites and a resolution tripwire — see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) |
 | sbt / Mill / scala-cli (`maven`) | ✅ Coursier caches (sbt 1.3+, sbt 2, Mill, scala-cli) and Ivy caches (sbt 0.13–1.2, `useCoursier := false`) patched in place, Coursier checksum sidecars resynced — see [Scala build tools](#scala-build-tools-sbt-mill-scala-cli) | ✅ sbt 0.13.18+: generated `socket-patch-vendor.sbt` over the committed suffixed `.socket/vendor/maven2` tree; scala-cli directory builds: owned `socket-patch.scala` + same-GAV `.socket/vendor/coursier` tree (Linux / macOS); Mill: not wired (agent or hosted guidance) | ✅ sbt 0.13.18+: one generated `socket-patch.sbt`, gated on sbt's own `sbt update` records; Mill / scala-cli: paste-able snippets only (`redirect_mill_manual_snippet`, `redirect_scala_cli_manual_snippet`) |
-| NuGet (`nuget`) | ✅ in-place patching deletes `.nupkg.metadata` and advises on the `.nupkg.sha512` tamper-evidence sidecar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) | ✅ committed folder feed (its `.gitignore` re-includes the nupkg against `*.nupkg` rules) + `packageSourceMapping` + `packages.lock.json` contentHash pin. In a Bazel workspace whose rules_csharp `nuget.from_lock` reads the project's lock, also a block in the root `MODULE.bazel`, or the package is declined (`vendor_nuget_bazel_workspace`); see [Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub) | ✅ `nuget.config` source + source-mapping, `packages.lock.json` contentHash rewrite. See the locked-mode note in [Maven & NuGet caveats](#maven--nuget-caveats). In a Bazel workspace whose rules_csharp `nuget.from_lock` hub would not take the pin (it reads the lock and not that `nuget.config`, or has the package from a lock the run does not re-pin), nothing is written (`redirect_bazel_nuget_config_undeclared`, `redirect_bazel_nuget_lock_not_repinned`); see [Bazel workspaces: NuGet](#bazel-workspaces-nuget) |
+| NuGet (`nuget`) | ✅ in-place patching deletes `.nupkg.metadata` and advises on the `.nupkg.sha512` tamper-evidence sidecar; it warns about build output that still holds the previous file and notes assembly signatures the patch invalidated — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) | ✅ committed folder feed (its `.gitignore` re-includes the nupkg against `*.nupkg` rules) + `packageSourceMapping` + `packages.lock.json` contentHash pin. In a Bazel workspace whose rules_csharp `nuget.from_lock` reads the project's lock, also a block in the root `MODULE.bazel`, or the package is declined (`vendor_nuget_bazel_workspace`); see [Bazel workspaces: NuGet](#vendored-mode-under-a-rules_csharp-hub) | ✅ `nuget.config` source + source-mapping, `packages.lock.json` contentHash rewrite. See the locked-mode note in [Maven & NuGet caveats](#maven--nuget-caveats). In a Bazel workspace whose rules_csharp `nuget.from_lock` hub would not take the pin (it reads the lock and not that `nuget.config`, or has the package from a lock the run does not re-pin), nothing is written (`redirect_bazel_nuget_config_undeclared`, `redirect_bazel_nuget_lock_not_repinned`); see [Bazel workspaces: NuGet](#bazel-workspaces-nuget) |
 | Composer (`composer`) | ✅ in place (`vendor/`) | ✅ `composer.lock` `dist: path` rewrite; declined in a Bazel workspace, see [Bazel workspaces: Composer](#bazel-workspaces-composer) | ✅ `composer.lock` dist url + shasum rewrite; the entry's `source` and `dist.mirrors` are removed. See [composer-compatibility.md](testing/composer-compatibility.md) |
 | Deno (`deno`) | ✅ in place (the only mode for Deno) | ❌ refused (`vendor_unsupported_ecosystem`) | ❌ not supported |
 
@@ -238,6 +238,32 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   which pnpm applies through `overrides` without a lock; `vex` attests such a
   vendored pin only while the override map that pnpm reads still routes the
   package to its artifact, and omits it otherwise (`vex_lock_not_read`).
+  **A vendored override has to stay declared.** pnpm installs a lock only
+  when the lock's `overrides:` equal the ones its settings declare: with a
+  vendored override missing from the place pnpm reads, a frozen install
+  fails (`ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`) and a plain `pnpm install`
+  takes the package from the registry again. pnpm older than 10.5.1 reads
+  `package.json` alone (`pnpm.overrides`, over the top-level
+  `resolutions`); pnpm 10.5.1 through 10.x reads `package.json` when it
+  declares any override, and `overrides:` in `pnpm-workspace.yaml` when it
+  declares none; pnpm 11 and newer read the workspace file alone. Which
+  pnpm that is comes from the pins `package.json` commits
+  (`packageManager`, `devEngines`, `engines.pnpm`), each counted when
+  every release it admits reads the same place, and else from the lock (a
+  pnpm 7 or 8 lock, or pnpm 11's env document). The install record in
+  `node_modules` is not read, so a commit reads the same on every machine.
+  With no pin either file counts, and with pins that name different
+  releases the override counts when one of them reads it.
+  So a `pnpm-workspace.yaml` left out of the commit, a `package.json` put
+  back by a merge, or a move from pnpm 9 to 11 leaves the lock wired and
+  the patch uninstallable. `vendor --check` then fails the package (`wiring
+  incomplete`, naming the file) and `vex` omits it (`patched_ref_invalid`,
+  `vendor_unwired`). Re-running `socket-patch vendor` declares the override
+  again; before pnpm 10.5.1 it writes no `pnpm.overrides` table while
+  `pnpm-workspace.yaml` carries overrides the lock records, and the message
+  then gives the entry to add. Not checked this way: a Rush lock, a lock
+  entry that records no override, and a declaration `socket-patch` cannot
+  read (an inline `overrides:` mapping, a `package.json` that is not JSON).
   **One mode for a package and its dependency.** pnpm 12.23 and newer refuse
   a lock in which a package fetched from a hosted patch depends on a local
   file (`ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`), on every install, frozen or
@@ -1686,6 +1712,67 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   and a tripwire fails the build if the base version still resolves. See
   [Gradle](#gradle) for the rules and refusals; `redirect_gradle_manual_snippet` now
   appears only beside a refusal.
+* **Other copies of a patched class (Maven).** A patch replaces a class in one jar. The
+  JVM can load the same class from other places, and only one of them is checked:
+  * **Multi-release jars: checked.** A jar whose manifest says `Multi-Release: true`
+    may hold a class once more per Java release, under `META-INF/versions/<n>/`, and a
+    Java runtime of release `<n>` or later loads that copy instead of the base one
+    (`log4j-api` and `h2` ship such jars). When a patch changes `a/B.class` and the jar
+    also holds `META-INF/versions/9/a/B.class`, that copy must be one the patch lists,
+    or hold the patched bytes. Otherwise the patched class is in the jar while Java 9
+    and later still run the old code, and socket-patch says so wherever a command
+    reads the jar, under one code, `multi_release_unpatched_copy`, naming the jar, the
+    class and the copy:
+    * agent mode: the jar is patched and stays patched, and `apply` reports the patch
+      as incomplete and exits 1 (`apply --check` reports the same as drift);
+    * vendored mode: the jar is vendored, with a `vendor_jvm_degraded` warning
+      (`reason: multi_release_unpatched_copy`), exit 0;
+    * hosted mode: nothing is said when the pin is written, because hosted mode
+      never downloads or reads the jar;
+    * `vex` writes no statement for the package wherever it reads such a jar, since
+      a statement would say the vulnerable code cannot run. It reads the installed
+      jar of an agent-mode patch and the committed jar of a vendored one (that one
+      under `--no-verify` too). For a hosted pin it reads the jar only where a build
+      has left it: the suffixed version in the Maven local repository, in a Gradle
+      cache or in a hosted sbt build's download directory.
+
+    That leaves hosted mode with a gap, and it is the one hosted mode already has
+    for every other kind of evidence: a hosted pin whose jar no local cache holds
+    is attested from the pin alone. So `vex` on a checkout that has not built yet
+    writes `not_affected` for a patch whose jar has such a copy, and so does the
+    `--vex` of the `scan --mode hosted` run that writes or confirms the pin, even
+    when a cache holds the jar: that run attests what it just pinned without
+    reading anything. Run `vex` on a machine that has built the project to have
+    the jar judged. `--no-verify` reads no installed or downloaded jar in any
+    mode.
+
+    Nothing is undone or refused: the base class is patched, which is what a Java 8
+    runtime loads. Running the command again does not clear it. It takes a patch that
+    lists the versioned copy, and the patch service is expected to publish patches
+    that do; this check is how the CLI notices one that does not. The rules are the
+    JDK's: the copies count only with `Multi-Release: true` in the main section of
+    the manifest (any letter case; any other value, or no such attribute, and the
+    entries under `META-INF/versions/` are never read), only under exactly
+    `META-INF/versions/<n>/` with a plain decimal `<n>`, and never for a name under
+    `META-INF/`. `<n>` counts from 8: the specification starts at 9, but JDK 17 and
+    later also load a copy under `META-INF/versions/8/`. A manifest that cannot be
+    read, in a jar that holds such a copy, is reported the same way (the copy may be
+    live). A record that replaces the jar file whole lists no classes, so nothing is
+    looked for in its jar.
+  * **Jars nested in an application archive: not detected.** A Spring Boot executable
+    jar keeps its dependencies under `BOOT-INF/lib/`, and a war under `WEB-INF/lib/`.
+    socket-patch patches the dependency your build resolves (in the local repository,
+    the Gradle cache or the vendored tree), so an archive built after the patch
+    holds the patched jar. An archive built before it, or one you only download,
+    still holds the old jar, and nothing here reads inside such archives or reports
+    them. Rebuild the application after patching.
+  * **Shaded, relocated or repackaged copies: not detected.** An uber jar or a
+    library that shades another one holds a copy of its classes, often under a
+    renamed package (`com.example.shaded.org.apache…`). That copy belongs to another
+    artifact with other coordinates, and a patch for the original does not reach it,
+    nor is it reported. When the shading happens in your own build (the Maven Shade
+    or Gradle Shadow plugin), the plugin takes the jar the build resolves, so a build
+    that runs after the patch shades the patched jar.
 * **NuGet locked mode (hosted + vendored).** With a `packages.lock.json` and
   `dotnet restore --locked-mode`, the rewritten `contentHash` pins the patched `.nupkg` —
   a tampered or wrong package fails restore with `NU1403`. Without a lockfile there is no
@@ -1693,6 +1780,62 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   warning; the feed + source mapping still force the patched copy).
 
 * **NuGet package signatures.** The server constructs the patched `.nupkg` and removes invalidated upstream signatures. The CLI verifies and stores the served archive without repacking it. Vendoring uses a folder feed with source mapping; installations requiring signed packages need an appropriate server artifact and signing policy.
+
+* **NuGet agent mode: rebuild after `apply`.** Agent mode patches a package where NuGet
+  restored it (the global packages folder, a restore's package folder, a
+  packages.config folder). A .NET application does not run from there: the build copies
+  each referenced assembly into the project's output (`bin/<Configuration>/<tfm>/`, a
+  publish directory), and that copy is what gets loaded. A project built before `apply`
+  keeps running the unpatched assembly until it is built again, and after `rollback` it
+  keeps the patched one. `apply` and `rollback` look for such copies and warn
+  (`nuget_stale_output_copies`), naming each one:
+
+  ```
+  Warning: pkg:nuget/Newtonsoft.Json@13.0.3: 2 copies of Newtonsoft.Json.dll under this
+  project's bin and publish directories still hold the unpatched file:
+  bin/Release/net8.0/Newtonsoft.Json.dll, bin/Release/net8.0/publish/Newtonsoft.Json.dll. …
+  ```
+
+  `dotnet build` and `dotnet publish` copy the patched file again on their own (they
+  copy a referenced file whose size or timestamp differs from the output's copy, and a
+  patched file is written new), but only into the output they write: a `dotnet build` of
+  the Debug configuration leaves a Release build and a publish directory as they were.
+  Rebuild or republish each output the warning lists, or delete it. The warning repeats
+  on later runs until none is left, and it never changes the exit code.
+
+  The search covers directories named `bin` or `publish` under the project (`--cwd`),
+  the SDK's `artifacts/` layout included. It does not evaluate project files, so output
+  written elsewhere (`OutputPath`, `PublishDir`, `dotnet publish -o /some/where`) is not
+  seen, and neither is an assembly inside a single-file bundle or one a build rewrote
+  (trimmed, ReadyToRun-compiled): rebuild those too. A `--global` run has no project and
+  searches nothing. The cleanest order is restore, `apply`, then build, as in CI on a
+  fresh checkout, where there is no earlier output to go stale.
+
+  The search is bounded (10,000 project directories, searched breadth-first with each
+  directory's own `bin` and `publish` first, 10,000 directories inside output trees and
+  512 same-named files). In a repository large enough to reach a limit it says that it
+  stopped and names the first directories it did not search: a limit is never reached
+  silently.
+
+  When a newer patch replaces the one a project was built from, the output still holds
+  the replaced patch's file. The run that makes the replacement names those copies too,
+  as holding `the file this run replaced in the package`.
+
+* **NuGet agent mode: assembly signatures.** A patch replaces a compiled assembly, and a
+  signature only fits the bytes it was made for. When the original was strong-name
+  signed or Authenticode signed and the patched file carries no valid signature of that
+  kind, `apply` says so once per package (`nuget_assembly_signature_invalidated`, a
+  `Note:` line; a `sidecars[]` record under `--json`). Whether it matters depends on
+  where the assembly runs:
+
+  | Signature | Where it is checked |
+  |---|---|
+  | Strong name | .NET 5+ and .NET Core never validate it. .NET Framework skips validation by default for a fully signed assembly that a full-trust application loads from its own directory (the strong-name bypass); it validates where the bypass is turned off (`AllowStrongNameBypass`, `bypassTrustedAppStrongNames`) or does not apply (partial trust, a delay-signed assembly, one loaded from outside the application directory), and it checks an assembly's integrity when it is added to the Global Assembly Cache. |
+  | Authenticode | Where a policy or a tool verifies publisher signatures: App Control for Business (WDAC) signer rules, AppLocker publisher rules, `signtool verify`. |
+
+  The check compares the original file with the patched one; it does not verify a
+  signature. A patched assembly that carries a different signature was signed again by
+  whoever built it and is not reported.
 
 ## Bazel workspaces: NuGet
 
@@ -2114,6 +2257,13 @@ Guards:
   to come from the unpatched jar fails that copy (`gradle_transform_copy_stale`); one
   that cannot be matched is reported (`gradle_transform_copy_unverified`). Run
   `gradle --stop`, delete the named directories, and apply again.
+- **Multi-release jars.** A patched class that the jar also holds under
+  `META-INF/versions/<n>/`, without the patch, is what Java `<n>` and later load. The
+  jar is patched and left patched, and the patch is reported as incomplete
+  (`multi_release_unpatched_copy`, exit 1), in `~/.m2` as in the Gradle cache. Applying
+  again does not change it; it takes a patch that lists the versioned copy. See
+  **Other copies of a patched class** under
+  [Maven & NuGet caveats](#maven--nuget-caveats).
 - On Windows a jar held open by a daemon is reported as `gradle_jar_locked_by_daemon`.
   Run `gradle --stop` and retry.
 
@@ -2197,7 +2347,10 @@ Classifier jars a build declares are vendored too, and a derived `maven-metadata
 keeps ranges on the vendored version. Existing pgp-only verification entries, and the
 classifier jars the tree serves, get a checksum. Refusals use `vendor_jvm_shape_unsupported` /
 `vendor_jvm_upstream_unavailable`, and partial wiring uses `vendor_jvm_degraded`
-(VEX withheld). Each detail starts with `reason: <reason>:`. The tree root owns a
+(VEX withheld). Each detail starts with `reason: <reason>:`. One such reason is not
+about wiring: `multi_release_unpatched_copy`, for a vendored jar that holds a patched
+class again under `META-INF/versions/<n>/` without the patch (in a Maven, sbt or
+scala-cli build as well). The tree root owns a
 `.gitignore` (`!*`) so a `*.jar` rule (GitHub's stock Java.gitignore) cannot drop the
 vendored jars from the commit; a rule that ignores `.socket/` itself is refused
 (`vendor_artifact_gitignored`) before anything is written.
@@ -2215,7 +2368,15 @@ to come from the unpatched jar, or an older one that does not match the patched 
 withholds the statement (`vex_gradle_unpatched_copy`). A derived-cache walk cut short
 on a very large cache warns `vex_gradle_derived_cache_unchecked` and does not
 withhold; a derived-cache check that does not finish at all withholds the statement
-(`vex_gradle_derived_cache_check_failed`).
+(`vex_gradle_derived_cache_check_failed`). A multi-release jar that holds a patched
+class again under `META-INF/versions/<n>/`, without the patch, withholds it too
+(`multi_release_unpatched_copy`) wherever `vex` reads the jar: the installed jar in
+agent mode, the committed jar of a vendored tree, and the suffixed jar of a hosted
+pin once a build has downloaded it into a cache `vex` reads. A hosted pin whose jar
+is in no such cache, and the pins that the `--vex` of a `scan --mode hosted` run
+wrote or confirmed, are attested from the pin without the jar being read (see
+**Other copies of a patched class** under
+[Maven & NuGet caveats](#maven--nuget-caveats)).
 
 ## Scala build tools: sbt, Mill, scala-cli
 
@@ -4933,12 +5094,12 @@ wire is skipped, neither file changes for it, and the warning says why and what 
 | Warning | The gem is skipped when |
 |---|---|
 | `redirect_gem_unrecognized_declaration` | its declaration cannot be edited in place: a heredoc or a `do` block among its arguments, other code before it on its line, a last argument that may be an options hash (`gem "rack", OPTS`). Write it as one `gem "<name>", …` call with literal arguments on a line of its own. |
-| `redirect_gem_source_option` | the declaration already selects a source (`source:`, `git:`, `github:`, `path:`, a `**opts` splat that may hold one), sits inside a `source` / `git` / `github` / `path` block, or the lock resolves the gem from a `GIT` / `PATH` section. Bundler allows one source per gem. |
+| `redirect_gem_source_option` | the declaration already selects a source (`source:`, `git:`, `github:`, `path:`, a `**opts` splat that may hold one), sits inside a `source` / `git` / `github` / `path` block, or the lock resolves the gem from a `GIT` / `PATH` section. Bundler allows one source per gem. Also a lock entry still pinned to the patch registry after the declaration lost its `source:` option: the gem is not patched then, see "Keep the Gemfile and the lock together" below. |
 | `redirect_gem_declared_more_than_once` | the Gemfile declares it more than once. Merge the declarations into one. |
-| `redirect_gem_declaration_not_visible` | the lock lists it as a direct dependency, but it is declared where the scan cannot edit: an `eval_gemfile`d file, a loop, a gemspec. Declare it with a literal `gem "<name>"` line in the Gemfile, in place of any other `gem` call that declares it (a gemspec's development dependency stays), or patch it with `--mode agent`. Vendored mode refuses it for the same reason. |
+| `redirect_gem_declaration_not_visible` | the lock lists it as a direct dependency, but it is declared where the scan cannot edit: an `eval_gemfile`d file, a loop, a gemspec. Declare it with a literal `gem "<name>"` line in the Gemfile, in place of any other `gem` call that declares it (a gemspec's development dependency stays), or patch it with `--mode agent`. Vendored mode refuses it for the same reason. Over a lock that still resolves the gem from the patch registry, the warning also names `bundle install` without frozen mode, for a declaration that was removed. |
 | `redirect_gem_dependency_not_locked` | the Gemfile declares it and the lock's `DEPENDENCIES` does not list it. Run `bundle lock` and re-run. |
 | `redirect_gem_lock_unconvergeable` | the lock cannot be brought in line with the Gemfile: it has no `BUNDLED WITH` section to say which layout its Bundler accepts, or a Bundler < 2.2 lock lists its sources in an order the Gemfile's `source` lines do not explain. Run `bundle lock` with your current Bundler and re-run. Also a Gemfile with more than one top-level `source` line: Bundler 2.2 to 2.7 lock all its gems in one `GEM` section that names every source, which hosted mode does not rewrite, and `bundle lock` writes the same lock again. Keep the source that serves the gem as the one top-level `source` and move each other one into a `source "<url>" do … end` block around the gems that come from it (Bundler's own deprecation warning asks for the same), then run `bundle lock` and re-run; or use `--mode agent`. A Bundler 2.2 release before 2.2.25 keeps the one section even then, so run that `bundle lock` with a later Bundler; the warning says so when the lock was written by one. |
-| `redirect_gem_platform_unsupported` | the lock holds a platform-specific build of the gem (`nokogiri (1.18.10-x86_64-linux-gnu)`) that the patch has no patched build for. The warning names the builds the lock holds, the ones that are missing, and what the patch registry serves. See "Precompiled platform gems" below. |
+| `redirect_gem_platform_unsupported` | the lock holds platform-specific builds of the gem (`nokogiri (1.18.10-x86_64-linux-gnu)`) and no one fix has a patch for every one of them. The warning names the builds the lock holds and says which of them have no patch, or which fix patches which. See "Precompiled platform gems" below. |
 
 `--mode agent` can still patch a gem hosted mode skips. `--mode vendored` can too, unless it
 refuses the gem itself (see "Ruby gems: gems vendored mode refuses").
@@ -4954,20 +5115,59 @@ gem, and the lock then has one entry per platform the project supports, usually 
       racc (~> 1.4)
 ```
 
-For such a gem the patch registry serves a patched platform gem (a "prebuild") per platform: the
-upstream platform gem with the patch's files replaced, under the same file name. When the patch
-has a prebuild for every platform the lock names, the scan wires the gem like any other. The
-Gemfile edit is the same, every platform entry moves to the patch registry's `GEM` section with
-its dependency lines (and a plain `nokogiri (1.18.10)` entry beside them moves too),
-`DEPENDENCIES` gains the `!`, and each `CHECKSUMS` entry takes the sha256 of its own prebuild.
-`bundle install` then fetches the one patched platform gem of the machine it runs on and
-compiles nothing, in frozen and deployment mode too.
+A fix for such a gem is one patch per gem: the patch of the ruby gem, and a patch for each
+platform gem that was built from it. Each has its own patch UUID and its own record
+(`pkg:gem/nokogiri@1.18.10?platform=arm64-darwin`). A platform gem's patch is the upstream
+platform gem with the fix's files replaced, under the same file name. The patch registry of any
+of those patches lists and serves every gem of the fix.
 
-When the patch has no prebuild for one of the locked platforms, the gem is skipped with
-`redirect_gem_platform_unsupported` and neither file changes: a machine of that platform would
-otherwise be sent to a registry that has no gem for it. Remove the platform from the lock if the
-project does not need it (`bundle lock --remove-platform <platform>`) and re-run, or wait for the
-prebuild.
+When one fix has a patch for every build the lock names, the scan wires the gem like any other.
+The Gemfile edit is the same, and its `source:` is the registry of the ruby gem's patch, whichever
+platforms the lock names. Every platform entry moves to that registry's `GEM` section with its
+dependency lines (and a plain `nokogiri (1.18.10)` entry beside them moves too), `DEPENDENCIES`
+gains the `!`, and each `CHECKSUMS` entry takes the sha256 of its own platform's patched gem.
+Before it writes, the scan reads what that registry lists for the gem (one small request per
+such gem) and moves the gem only when the registry serves every locked build with the sha256
+the lock is about to pin. `bundle install` then fetches the one patched platform gem of the
+machine it runs on and compiles nothing, in frozen and deployment mode too. The run reports each
+locked build under its own patch: `--json` has one `applied` event per build, and the run's
+`--vex` attests each build by its own patch UUID. A later `socket-patch vex` reads the lock,
+which holds the one registry: it attests the gem by the patch that registry belongs to, the
+ruby gem's.
+
+When the patch of the ruby gem is not available to the run (it is not offered to the
+organisation, say) while every locked build has its own, the gem is moved all the same: any
+patch registry of a fix serves every gem of it, so the registry of the first locked build's
+patch becomes the `source:`. The run says so with `redirect_gem_member_registry`, naming the
+platform: that line of the Gemfile changes if that platform leaves the lock. A gem moved this
+way stays on that registry when the ruby gem's patch turns up later, since the pair works as it
+is.
+
+Adding a platform later is Bundler's own step: `bundle lock --add-platform <platform>` resolves
+the gem from its one source, the patch registry, and adds the entry of that platform's patched
+gem with its checksum. The Gemfile does not change, and the next scan reports the new build
+under its patch.
+
+The gem is skipped with `redirect_gem_platform_unsupported`, and neither file changes, when the
+scan cannot move every locked build together:
+
+- a locked build has no usable patch: none is published for it yet, its patched gem is still
+  being built, or its patch was withdrawn. A machine of that platform would otherwise be sent to
+  a registry that has no gem for it;
+- the locked builds are patched by different fixes and no one fix covers them all. Bundler takes
+  a gem from one source;
+- the patch registry does not serve what the lock would pin, could not be read, or was not read
+  by the run. A gem is never pinned to a registry the run did not look at.
+
+The warning names the builds the lock holds and which of these is the case. Remove the platform
+from the lock if the project does not need it (`bundle lock --remove-platform <platform>`) and
+re-run, or wait for the patch. A lock that already takes the gem from a patch registry is left as
+it is, and the warning then names the way back: `socket-patch rollback pkg:gem/<name>@<version>`
+puts the gem on its upstream registry again.
+
+`socket-patch get <patch uuid> --mode hosted` (or `--mode vendored`) for one patch of such a gem
+takes the whole fix: the patch asked for, and the fix's patch for every other build the lock
+names.
 
 **Undoing it.** `rollback` and `remove` take the option (or the added line) off again and
 restore the lock: the pair is the pre-scan pair byte for byte, with LF or CRLF line endings.
@@ -4992,6 +5192,9 @@ it warns `patched_ref_unattributable`, naming the gem and what the Gemfile says 
 writes no statement for it. To patch the gem again, run `bundle install` once without frozen
 mode so the lock follows the Gemfile, then re-run `socket-patch scan` (or `vendor`): a hosted
 scan skips a gem whose lock entry is still pinned to a source (`redirect_gem_source_option`).
+That scan reports the gem as skipped (`redirect_unconfirmed`), not as patched, and its `--vex`
+writes no statement for the gem. Where the lock keeps the gem in a `GEM` section of the patch
+registry alone (Bundler 2.2 and later), its warning names this state and the same way back.
 `rollback` and `remove` still see and unwind a hosted lock section left this way.
 
 ## Ruby gems: gems already installed
@@ -5143,17 +5346,23 @@ other ecosystems (npm, PyPI, Cargo, Go, Composer, Gradle) to hosted mode. Once a
 patches of two modes, a `scan` with no `--mode` stops and asks which mode to use, so pass `--mode`
 on later runs.
 
-A later `scan --mode vendored` doesn't refuse a gem with a native extension again once it holds
+A later `scan --mode vendored` doesn't refuse a gem again for its native extension or for its
+declaration (`native_extensions_unsupported`, `gemfile_declaration_not_editable`) once it holds
 the selected patch in hosted or agent mode: `Gemfile.lock` pins the patch hosted, or the manifest
 records it for agent mode, and every installed copy of the gem holds it. It skips the gem with
-`vendor_gem_patched_in_other_mode`, a line that names the mode (`Skipping pkg:gem/json@2.9.1: json
-builds a native extension, which vendored mode cannot vendor; it stays patched in hosted mode
-(patch <uuid>)`), counts it as patched in the closing totals, and exits 0 when nothing else
-failed. The hosted pin or the agent-mode patch stays exactly as it was. The gem is refused again,
-and the run exits 1, when it holds no patch, when it holds a different one from the patch the scan
-selects (after the patch service published a newer one, say), or when an installed copy doesn't
-hold the patch yet (a hosted pin whose gem was not reinstalled). Patch the gem again in the mode
-it is in, as the refusal says, and the next vendored scan skips it.
+`vendor_gem_patched_in_other_mode`, a line that says why vendored mode leaves the gem alone and
+names the mode (`Skipping pkg:gem/json@2.9.1: json builds a native extension, which vendored mode
+cannot vendor; it stays patched in hosted mode (patch <uuid>)`, or `Skipping pkg:gem/rake@13.4.2:
+vendored mode cannot edit the Gemfile declaration of rake; it stays patched in hosted mode (patch
+<uuid>)`), counts it as patched in the closing totals, and exits 0 when nothing else failed. The
+hosted pin or the agent-mode patch stays exactly as it was. The gem is refused again, and the run
+exits 1, when it holds no patch, when it holds a different one from the patch the scan selects
+(after the patch service published a newer one, say), or when an installed copy doesn't hold the
+patch yet (a hosted pin whose gem was not reinstalled). Patch the gem again in the mode it is in,
+as the refusal says, and the next vendored scan skips it. The gem must be installed for the skip:
+on a checkout with no copy of it (before `bundle install`), the scan refuses it as before. A
+`--dry-run` doesn't read the installed copies: it still lists a hosted gem declared inside a block
+as `would-refuse`.
 
 ## Ruby gems: native extensions
 
@@ -5166,8 +5375,8 @@ How each mode gets the patched code running:
 
 | Mode | What happens |
 |---|---|
-| Hosted | Bundler installs the patched `.gem` from the patch registry, and RubyGems compiles it like any registry gem. A gem the lock pins as precompiled platform gems (`x86_64-linux-gnu`) is installed from the patched platform gem the registry serves for that platform, with nothing to compile; it is skipped with `redirect_gem_platform_unsupported` only while the patch has no patched build for one of the locked platforms. |
-| Vendored | A gem `Gemfile.lock` pins as precompiled platform gems (one entry per platform, such as `nokogiri (1.18.10-x86_64-linux-gnu)`) is vendored from prebuilt patched platform gems. The patch service builds one for each platform, and the vendored directory holds each of them unpacked (`<name>-<version>/<platform>/`), so Bundler loads the one for the platform it runs on and builds nothing. Every platform in the lock needs one. While the patch service has none for one of them the gem is skipped with `vendor_prebuilt_platform_pending`, which names the platforms that have none: the run does not fail, nothing is written, a patch that is already vendored stays in place, and a later run vendors the gem once every platform has one. A lock that also holds the plain `nokogiri (1.18.10)` entry of the `ruby` platform is refused with `platform_gem_unsupported`. Bundler keeps that entry for `ruby` and for every other platform in the lock that none of the gem's platform builds serves, and the message names those platforms and the `bundle lock --remove-platform` command that takes them out. It says so when the lock names a platform it cannot judge (one of a system other than Linux, macOS, Windows or Java). The same refusal meets a lock written by a Bundler older than 2.3 (its `BUNDLED WITH`), the oldest version the layout is verified on. The vendored directory carries its own `.gitignore` and `.gitattributes`, so a project rule such as `*.so` or a Git LFS filter does not keep the prebuilt binaries out of the commit or change their bytes. Bundler cannot add a platform the vendored directory has no gem for: to add one later, revert the gem (`vendor --revert`), run `bundle lock --add-platform <platform>` and vendor again. Removing one needs no revert: after `bundle lock --remove-platform <platform>` the gem stays vendored for the platforms that remain, and `rollback`, `remove` and `vendor --revert` restore the lock without the removed platform. A gem with a native extension that is locked for the `ruby` platform alone is refused (`native_extensions_unsupported`, or `platform_gem_unsupported` when the installed copy is a precompiled one): Bundler builds no extensions for path-sourced gems. Use hosted or agent mode for that gem. |
+| Hosted | Bundler installs the patched `.gem` from the patch registry, and RubyGems compiles it like any registry gem. A gem the lock pins as precompiled platform gems (`x86_64-linux-gnu`) is installed from the patched platform gem the registry serves for that platform, with nothing to compile; it is skipped with `redirect_gem_platform_unsupported` only while no one fix has a patch for every locked platform. |
+| Vendored | A gem `Gemfile.lock` pins as precompiled platform gems (one entry per platform, such as `nokogiri (1.18.10-x86_64-linux-gnu)`) is vendored from the patched platform gems of one fix. Each platform gem has a patch of its own, built from the patch of the ruby gem, and the vendored directory (named after that patch, so it does not move when the lock's platforms change; where that patch is not available to the run, after the patch of the first locked platform, and a gem already vendored stays in the directory it has) holds each of them unpacked (`<name>-<version>/<platform>/`), so Bundler loads the one for the platform it runs on and builds nothing. The vendor ledger records each platform's tree with its own patch UUID and the checksums of the gem and gemspec it came from, `--json` reports one event per platform gem under its own patch (the summary lines count the gem as one package), and `vex` attests each platform gem by its own patch. Every platform in the lock needs a patch of that fix. While one of them has none the gem is skipped with `vendor_prebuilt_platform_pending`, which names each such platform and why (no patch on offer, a patched gem that is still being built, a patch of another fix): the run does not fail, nothing is written, a patch that is already vendored stays in place, and a later run vendors the gem once every platform has one. A gem that is already vendored this way and whose platforms no longer all have a patch is kept as committed (`vendor_gem_builds_kept`) while its trees still match the ledger. A lock that also holds the plain `nokogiri (1.18.10)` entry of the `ruby` platform is refused with `platform_gem_unsupported`, and so is a lock written by a Bundler older than 2.3 (its `BUNDLED WITH`), the oldest version the layout is verified on. The vendored directory carries its own `.gitignore` and `.gitattributes`, so a project rule such as `*.so` or a Git LFS filter does not keep the prebuilt binaries out of the commit or change their bytes. Bundler cannot add a platform the vendored directory has no gem for: to add one later, revert the gem (`vendor --revert`), run `bundle lock --add-platform <platform>` and vendor again, which puts the gem back in the same directory. A gem with a native extension that is locked for the `ruby` platform alone is refused (`native_extensions_unsupported`, or `platform_gem_unsupported` when the installed copy is a precompiled one): Bundler builds no extensions for path-sourced gems. Use hosted or agent mode for that gem. |
 | Agent (`apply`) | The extension is rebuilt from the gem's source archive with the patch laid over it, using RubyGems' builder and the Ruby that owns the install, and the build is put where Ruby loads it: the extension directory of a gem RubyGems built, the prebuilt binary of a precompiled gem. |
 
 `apply` takes the source gem (`<name>-<version>.gem`) from the gem home's `cache/` directory,

@@ -579,7 +579,8 @@ async fn verify_file(
 /// classifier jars (`foo-1.0.jar`, `foo-1.0-linux-x86_64.jar`) live in
 /// one version directory and each maps to its own file. For PyPI and
 /// RubyGems exactly one distribution is installed per environment, so
-/// this naturally yields ≤1 index and their behavior is unchanged. The
+/// this usually yields ≤1 index (records of one release that say the
+/// same of the copy all match it). The
 /// narrow download filter (scan/get) and the rollback dedupe share this
 /// helper so release selection stays consistent with apply.
 ///
@@ -587,12 +588,27 @@ async fn verify_file(
 /// function: a platform gem's copy takes the record written for its own
 /// platform alone, when that record matches it
 /// ([`own_platform_alone`]).
+///
+/// And one for PyPI: a record made from another artifact of the release
+/// than the one the copy was installed from is matched by every file it
+/// lists, not one
+/// ([`anothers_record`](crate::patch::pypi_wheel::anothers_record)). For
+/// such a record a file it adds does count: one the copy already holds
+/// with other content says the record is not the copy's, so a record of
+/// new files alone is not always a match.
 pub async fn select_installed_variants(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
     let mut matched = Vec::new();
     for (idx, (key, files)) in variants.iter().enumerate() {
+        let release = variants.iter().map(|(key, _)| *key);
+        if crate::patch::pypi_wheel::anothers_record(pkg_path, key, release, files)
+            .await
+            .is_some()
+        {
+            continue;
+        }
         if variant_installed_at(pkg_path, key, files).await {
             matched.push(idx);
         }
@@ -640,12 +656,15 @@ pub async fn select_installed_variants_any(
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
     use crate::crawlers::types::Ecosystem;
-    // Gem copies are selected one by one, so that each takes its own
-    // platform's record alone.
-    if variants
-        .iter()
-        .any(|(key, _)| Ecosystem::from_purl(key) == Some(Ecosystem::Gem))
-    {
+    // Gem and PyPI copies are selected one by one: a gem's takes its own
+    // platform's record alone, and a PyPI copy is asked which artifact of
+    // the release it came from.
+    if variants.iter().any(|(key, _)| {
+        matches!(
+            Ecosystem::from_purl(key),
+            Some(Ecosystem::Gem | Ecosystem::Pypi)
+        )
+    }) {
         let mut matched = std::collections::BTreeSet::new();
         for pkg_path in pkg_paths {
             matched.extend(select_installed_variants(pkg_path, variants).await);
@@ -1781,7 +1800,7 @@ pub const NEW_FILE_COLLISION_MESSAGE: &str =
 /// turns it into a `HashMismatch` with an empty `expected_hash`, so
 /// `Strict` refuses it and explicit mismatch tolerance overwrites it with the
 /// `content_mismatch_overwritten` warning instead of silently.
-fn mark_new_file_collision(verify: &mut VerifyResult, file_info: &PatchFileInfo) {
+pub(crate) fn mark_new_file_collision(verify: &mut VerifyResult, file_info: &PatchFileInfo) {
     if file_info.before_hash.is_empty()
         && verify.status == VerifyStatus::Ready
         && verify.current_hash.is_some()
@@ -2405,6 +2424,33 @@ async fn apply_package_patch_at(
     result.error = join_notes(warnings);
     result.success = true;
     result
+}
+
+/// Whether `verified`, the verify result of a file of the gem record
+/// `key`, shows an earlier Socket patch on a copy of the record's own
+/// platform: the file matches neither hash of the record, its content is
+/// a blob Socket stored, and the gemspec of the copy at `pkg_path` names
+/// the platform the record was written for
+/// ([`copy_is_of_record_platform`](crate::patch::gem_ext::copy_is_of_record_platform)).
+///
+/// A release variant is matched to a copy by a file it replaces
+/// ([`select_installed_variants`]), which cannot match once an earlier
+/// patch for the same release rewrote that file. For such a copy `apply`
+/// asks this instead, and hands the record to [`apply_package_patch`],
+/// whose [`MismatchPolicy::SocketContent`] writes the newer patch over
+/// the earlier one. The stored blob alone never admits a record: it says
+/// who wrote the bytes, not which distribution the copy is.
+pub async fn gem_copy_holds_earlier_patch(
+    pkg_path: &Path,
+    key: &str,
+    verified: &VerifyResult,
+    sources: &PatchSources<'_>,
+) -> bool {
+    use crate::crawlers::types::Ecosystem;
+    verified.status == VerifyStatus::HashMismatch
+        && Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
+        && is_socket_content(sources, verified.current_hash.as_deref()).await
+        && crate::patch::gem_ext::copy_is_of_record_platform(pkg_path, key).await
 }
 
 /// Whether `hash` (a file's current content hash) names a blob Socket

@@ -80,18 +80,28 @@ pub async fn get_corrupt_blobs(manifest: &PatchManifest, blobs_path: &Path) -> H
         if !meta.is_file() {
             continue;
         }
-        let intact = match tokio::fs::File::open(&blob_path).await {
-            Ok(file) => compute_git_sha256_from_reader(meta.len(), file)
-                .await
-                .is_ok_and(|actual| blob_hash_matches(&hash, &actual)),
-            Err(_) => false,
-        };
-        if !intact {
+        if !blob_file_is_intact(&blob_path, &hash).await {
             corrupt.insert(hash);
         }
     }
 
     corrupt
+}
+
+/// Whether the file at `path` holds the blob `hash` names: a regular file
+/// whose bytes hash to that git-sha256. An unreadable file does not.
+///
+/// The sweep asks this of files in a directory the user owns, so the open
+/// is the FIFO-safe one: a pipe swapped in after the caller's `lstat`
+/// fails fast instead of blocking the run, and the size is read off the
+/// handle that is hashed.
+pub(crate) async fn blob_file_is_intact(path: &Path, hash: &str) -> bool {
+    match crate::utils::fs::open_regular_file(path).await {
+        Ok((file, metadata)) => compute_git_sha256_from_reader(metadata.len(), file)
+            .await
+            .is_ok_and(|actual| blob_hash_matches(hash, &actual)),
+        Err(_) => false,
+    }
 }
 
 /// Download all missing `afterHash` blobs referenced in the manifest.
@@ -560,6 +570,37 @@ mod tests {
     use super::*;
     use crate::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
     use std::collections::HashMap;
+
+    /// The sweep hashes files in a directory the user owns. A pipe where a
+    /// blob was a moment ago must read as "not this blob" at once: a plain
+    /// open(2) of a FIFO waits for a writer that never comes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blob_file_is_intact_does_not_block_on_a_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hash = compute_git_sha256_from_bytes(b"contents");
+        let blob = dir.path().join(&hash);
+        std::fs::write(&blob, b"contents").unwrap();
+        assert!(blob_file_is_intact(&blob, &hash).await);
+        assert!(!blob_file_is_intact(&blob, &"0".repeat(64)).await);
+
+        let fifo = dir.path().join("fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        let deadline = std::time::Duration::from_secs(5);
+        let verdict = tokio::time::timeout(deadline, blob_file_is_intact(&fifo, &hash)).await;
+        if verdict.is_err() {
+            // Release the reader wedged in open(2) so the test binary can
+            // exit, then fail.
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+        }
+        assert_eq!(verdict.ok(), Some(false), "a FIFO must fail fast");
+    }
 
     fn make_manifest_with_hashes(after_hashes: &[&str]) -> PatchManifest {
         let mut files = HashMap::new();
