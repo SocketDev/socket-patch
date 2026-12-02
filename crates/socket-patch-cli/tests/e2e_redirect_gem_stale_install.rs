@@ -4102,9 +4102,8 @@ async fn gem_hosted_pair_already_moved_converges_or_is_kept() {
 /// A lock that names the gem only as platform builds, beside a plain
 /// gem, and a fix without a patch for every locked platform:
 /// the run refuses the gem. The lock still resolves it, so the closing
-/// totals count its advisory as left to patch, in hosted mode (which
-/// reads the gem from the lock alone) and in vendored mode (which reads
-/// the installed platform copy).
+/// totals count its advisory as left to patch, in hosted mode (nothing
+/// installed) and in vendored mode (beside the installed platform copy).
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_platform_gem_is_counted_as_left_to_patch() {
     const LEFT: &str =
@@ -4360,6 +4359,198 @@ async fn platform_only_gem_is_looked_up_on_a_fresh_checkout() {
             );
         }
     }
+}
+
+/// The same checkout, with a patch for every locked platform: the
+/// vendored run vendors the gem from the lock alone (#2394). Nothing is
+/// installed, so the patched platform gems the service serves are all it
+/// has: one tree per locked platform under the directory of the fix's
+/// source patch, the lock's entries moved to that path, and the ledger
+/// recording each platform's own patch.
+#[tokio::test(flavor = "multi_thread")]
+async fn platform_only_gem_is_vendored_from_the_lock_alone() {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha512};
+    let server = MockServer::start().await;
+    let platforms = [PLATFORM, OTHER_PLATFORM];
+    let prebuilds = platforms.map(|platform| real_gem_for(PATCHED_LIB, platform));
+    mount_api_with(
+        &server,
+        None,
+        &sha256_of(&real_gem(PATCHED_LIB)),
+        &[
+            (PLATFORM, sha256_of(&prebuilds[0])),
+            (OTHER_PLATFORM, sha256_of(&prebuilds[1])),
+        ],
+    )
+    .await;
+    // The service answers for the gem only when the run asks about it.
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
+        .and(|request: &wiremock::Request| !String::from_utf8_lossy(&request.body).contains(DEP))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "packages": [],
+            "canAccessPaidPatches": false,
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    // The package reference of each platform gem's patch, as vendored mode
+    // reads it: the patched gem and its stub gemspec.
+    let mut results = serde_json::Map::new();
+    for (platform, gem) in platforms.iter().zip(&prebuilds) {
+        let uuid = platform_patch_uuid(UUID, platform);
+        let leaf = format!("{DEP}-{DEP_VERSION}-{platform}");
+        let stub = format!(
+            "Gem::Specification.new do |s|\n  s.name = \"{DEP}\".freeze\n  s.version = \
+             \"{DEP_VERSION}\".freeze\n  s.platform = \"{platform}\".freeze\n  s.summary = \
+             \"fixture\".freeze\n  s.authors = [\"e2e\".freeze]\n  s.licenses = \
+             [\"MIT\".freeze]\n  s.files = [\"lib/stale_probe_gem.rb\".freeze]\n  \
+             s.require_paths = [\"lib\".freeze]\nend\n"
+        );
+        let mut artifacts = Vec::new();
+        for (kind, file, bytes) in [
+            ("tarball", format!("{leaf}.gem"), gem.clone()),
+            (
+                "gem-stub-gemspec",
+                format!("{leaf}.gemspec"),
+                stub.into_bytes(),
+            ),
+        ] {
+            let route = format!("/patch/gem/{DEP}/{DEP_VERSION}/{TOKEN}/{uuid}/{file}");
+            artifacts.push(serde_json::json!({
+                "kind": kind,
+                "url": format!("{}{route}", server.uri()),
+                "integrity": { "sha512": format!(
+                    "sha512-{}",
+                    base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&bytes))
+                ) },
+            }));
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(bytes, "application/octet-stream"),
+                )
+                .mount(&server)
+                .await;
+        }
+        results.insert(
+            uuid,
+            serde_json::json!({
+                "status": "granted",
+                "purl": platform_purl(platform),
+                "url": artifacts[0]["url"],
+                "rebuiltFromUuid": UUID,
+                "artifacts": artifacts,
+            }),
+        );
+    }
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/package")))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+            let asked: serde_json::Map<String, serde_json::Value> = body["uuids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|uuid| uuid.as_str())
+                .filter_map(|uuid| Some((uuid.to_string(), results.get(uuid)?.clone())))
+                .collect();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "results": asked }))
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let gemfile = format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n");
+    let lock = platform_lock(
+        &sha256_of(&real_gem_for(UPSTREAM_LIB, PLATFORM)),
+        &sha256_of(&real_gem_for(UPSTREAM_LIB, OTHER_PLATFORM)),
+    );
+    std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+    std::fs::write(proj.join("Gemfile.lock"), &lock).unwrap();
+
+    let uri = server.uri();
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &[
+            "scan",
+            "--mode",
+            "vendored",
+            "--yes",
+            "--json",
+            "--cwd",
+            proj.to_str().unwrap(),
+            "--api-url",
+            uri.as_str(),
+            "--patch-server-url",
+            uri.as_str(),
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+        ],
+        &[],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert_eq!(env["status"], "success", "{env}");
+    assert_eq!(
+        env["lockfileOnlyPackages"], 1,
+        "the gem is in the lock and not installed: {env}"
+    );
+    assert_eq!(
+        env["summary"]["applied"], 2,
+        "one applied event per platform gem: {env}"
+    );
+    let copy = proj
+        .join(".socket")
+        .join("vendor")
+        .join("gem")
+        .join(UUID)
+        .join(format!("{DEP}-{DEP_VERSION}"));
+    for platform in platforms {
+        assert_eq!(
+            std::fs::read_to_string(copy.join(platform).join("lib").join("stale_probe_gem.rb"))
+                .unwrap_or_default(),
+            PATCHED_LIB,
+            "{platform}: the vendored tree holds the patched file\n{env}\nstderr:\n{stderr}"
+        );
+    }
+    let vendored_lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(
+        vendored_lock.contains(&format!(
+            "PATH\n  remote: .socket/vendor/gem/{UUID}/{DEP}-{DEP_VERSION}"
+        )) && !vendored_lock.contains(&format!("    {DEP} ({DEP_VERSION})\n")),
+        "the lock takes every platform entry from the vendored path:\n{vendored_lock}"
+    );
+    let ledger: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(proj.join(".socket").join("vendor").join("state.json")).unwrap(),
+    )
+    .unwrap();
+    let mut built: Vec<(String, String)> = ledger["entries"]
+        .as_object()
+        .into_iter()
+        .flat_map(|entries| entries.values())
+        .flat_map(|entry| entry["gemBuilds"].as_array().cloned().unwrap_or_default())
+        .map(|build| {
+            let field = |key: &str| build[key].as_str().unwrap_or_default().to_string();
+            (field("platform"), field("uuid"))
+        })
+        .collect();
+    built.sort();
+    let mut expected: Vec<(String, String)> = platforms
+        .iter()
+        .map(|platform| (platform.to_string(), platform_patch_uuid(UUID, platform)))
+        .collect();
+    expected.sort();
+    assert_eq!(
+        built, expected,
+        "each platform's tree under its own patch: {ledger}"
+    );
 }
 
 /// Human output of the run that refreshes: one progress line per kind,

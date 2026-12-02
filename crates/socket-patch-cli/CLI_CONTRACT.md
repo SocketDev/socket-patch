@@ -1788,9 +1788,9 @@ the model is **not uniform** today:
   crawl: one the lock lists is then lockfile-only, exactly as when no gem home holds it
   (`notInstalled`, skipped as `package_not_installed` before any download, nothing recorded), and
   any other is no candidate at all (not counted in `scannedPackages`, not queried, not shown),
-  like a gem that is installed nowhere. That includes a gem the lock holds only as precompiled
-  platform builds: an agent-mode scan's lockfile supplement never names those, so such a gem is
-  not reported as not installed, with or without a copy in a `gem env` home. `get <name>`
+  like a gem that is installed nowhere. A gem the lock holds only as precompiled platform
+  builds is one the lock lists: the lockfile supplement names it in every mode, so it is
+  lockfile-only too, with or without a copy in a `gem env` home. `get <name>`
   resolves a name among the installed packages, so such a gem's name matches nothing, and
   `get <CVE|GHSA>` narrows it away as `package_not_installed`. `--save-only` applies nothing and
   is not narrowed: by name, advisory or purl it records the patch. An exact purl is never
