@@ -1,45 +1,46 @@
 <!-- arch-audit-register -->
 ## Register
 
-[agent] Rendered from `register/10-refactor.md` on the [`arch-audit/ledger`](https://github.com/SocketDev/socket-patch/tree/arch-audit/ledger) branch.
+[agent] Rendered from `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Last updated 2026-12-01 · 72 runs under this charter · `main` at 9f2bc04._
+_Last updated 2026-12-02 · 73 runs under this charter · `main` at 9f2bc04._
 
 ### In flight
 | PR | Issue | State |
 |---|---|---|
 | #2427 | #2404 | ready; it asks about `pinChanged` |
+| #2428 | #2414 | ready; then the undo's reconcile |
 
-**Next PR:** #2381 (false VEX; after #2425), #2403, #2413, #2414, #2380, #2387, #2359, #2353, #2362, #2360, #2375, #2305, #2308, #2310, #2312, #2314 and #2317, #2355, #2364, #2367, #2377, #2287, #2330, #2332, #2290, #2299, #2327 with #2334, #2318, #2348 with #2351, #2321, #2286, #2289, #2315, #2336, #2337, #2345, #2339, #2349 and #2361. Then #2259, #2294, #2296, #2271, L22, #647, #1917, #1926, #1860, #1836, #2306, #2322, #2324, #2328, #2344, #2346, #2356, #2368, #2370, #2371, #2383, #2385, #2401, #2412 and #594 (low), #2319, #2333, #1970, #2363, #2365, #2419, #2421 and #2429 (test only). #2277, #2297, #2309, #2340, #2347 and #2366 wait for a maintainer's answer. Contract sentences for #2393, #2396, #2427: after #2425 and #2402.
+**Next PR:** #2381 (false VEX; after #2425), #2403, #2413, #2380, #2387, #2359, #2353, #2362, #2360, #2375, #2305, #2308, #2310, #2312, #2314 and #2317, #2355, #2364, #2367, #2377, #2287, #2330, #2332, #2290, #2299, #2327 with #2334, #2318, #2348 with #2351, #2321, #2286, #2289, #2315, #2336, #2337, #2345, #2339, #2349 and #2361. Then #2259, #2294, #2296, #2271, L22, #647, #1917, #1926, #1860, #1836, #2306, #2322, #2324, #2328, #2344, #2346, #2356, #2368, #2370, #2371, #2383, #2385, #2401, #2412 and #594 (low), #2319, #2333, #1970, #2363, #2365, #2419, #2421 and #2429 (test only). #2277, #2297, #2309, #2340, #2347 and #2366 wait for a maintainer's answer. Contract sentences for #2393, #2396, #2427: after #2425 and #2402.
 
 ### Merged
 | PR | Fixed |
 |---|---|
 | #2390, #2393, #2396 | cleanup deleted the user's files beside a manifest outside `.socket/` (#2301); a false `not_affected` for a Maven module's own range (#2378) and an undeclared pnpm override (#2382) |
-| #2261, #2265, #2267, #2250, #2246 | an unreadable vendor ledger passed over (#2253, #2249, #1910); a vlt copy read as a hosted pin (#2254); Gradle `--global-prefix` tests that ignored the flag (#1982) |
+| #2261, #2265, #2267, #2250, #2246 | an unreadable vendor ledger passed over (#2253, #2249, #1910); a vlt copy read as a hosted pin (#2254); Gradle tests that ignored `--global-prefix` (#1982) |
 
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| L01–L03, L05, L10–L12, L16–L20, L79, L97, L133 | — | in the entries | rejected (12; L18, L19, L133 read) or already fixed (L05, L11, L12) |
+| L01–L03, L05, L10–L12, L16–L20, L79, L97, L133 | — | in the entries | rejected (12) or already fixed (L05, L11, L12) |
 | L04, L07, L21, L23, L24 | — | CLI `vlt_heal.rs`, `scan/gc.rs`, `vendor.rs` | fixed (#2265: L04; #2261: the rest) |
 | L43, L104, L107, L115 | — | named in the PRs | fixed (#2390, #2393, #2396) |
-| L122 | — | core `vex/discover/npm.rs` | in PR #2427 |
+| L122, L128 | — | core `vex/discover/npm.rs`, `vendor/go_mod_edit.rs` | in PR #2427, #2428 |
 | L134, L135 | `--offline` gates no test fails without: Cargo, Gradle and gem unwinds (L134); nine more (L135) | the 12-01 23:14Z entry | filed #2429; L135 to verify |
-| L119, L120, L124, L125 | — | in the entries | filed #2382, #2312, #2348 (comments); each ran |
-| L08, L09, L13, L15, L26–L29, L31, L32, L35, L39, L45, L62, L66, L70, L73, L76, L80, L87, L110, L112, L116–L118, L123, L130, L131 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112 need a decision; the contract allows L27 to L29, L32, L35, L45. All ran but L28, L29; L08, L13, L118 read. L130, L131 are in #2419 |
-| L22 | the prune GC raises no Go undo warning after it reverts a vendored Go module | CLI `vendor.rs` | filed #1910; ran |
-| the other leads from L06 to L132 | — | in the issues | filed #2259 to #2429: this routine's 71 others in Next PR; each ran |
+| L119, L120, L124, L125 | — | in the entries | filed #2382, #2312, #2348 (comments) |
+| L08, L09, L13, L15, L26–L29, L31, L32, L35, L39, L45, L62, L66, L70, L73, L76, L80, L87, L110, L112, L116–L118, L123, L130, L131 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112 need a decision; the contract allows L27 to L29, L32, L35, L45. L130, L131 are in #2419 |
+| L22 | the prune GC raises no Go undo warning after it reverts a vendored Go module | CLI `vendor.rs` | filed #1910 |
+| the other leads from L06 to L132 | — | in the issues | filed #2259 to #2429: this routine's 70 others in Next PR |
 
-Issues looked at: #1910 fixed in part (#2246, #2261; L22 open); #1014, #1963, #717, #815 rejected and closed; #1917, #1926, #1860, #647, #1836, #594, #1970 confirmed; #1114 fixed in part (#2229; the CI janitor's); 41 more out of charter, in the entries. Every issue open at 18:56Z of 12-01 was looked at.
+Issues: #1910 fixed in part (#2246, #2261; L22 open); #1014, #1963, #717, #815 closed as false; #1917, #1926, #1860, #647, #1836, #594, #1970 confirmed; #1114 fixed in part (#2229; the CI janitor's); 41 more out of charter, in the entries. Every issue open at 18:56Z of 12-01 was looked at.
 
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| agent mode's undo, prune, output and broken inputs; `--json` / `--silent`; Gradle; vlt heal; failing toolchains; credentials in project files; purl spellings; cache crawls; hosted on 20 tools, vendored on 8; `socket.yml` policy and filter; telemetry; `vex --grype-config`; socket-cli config; a monorepo; patch API failing mid-run; `report`; `--update`; a newer patch; linked `.socket/` stores; contract's `jq` recipes; undo targets; in-memory hosted engine; update notice; partial hosted writes; project-patch gate; Cargo's agent mode; a native gem; copy each real tool loads; VEX flags; `--vex` after a failed host command; entrypoint command; closed pipes; rollout limit; undo, lock and drift flags; wrong blobs; linked installs; `-g` with seven real tools; committed trees; 154 gate mutants; patch mirror; failing writes; version and range readers; Node addon; boolean env spellings; pnpm route's cleanup; size limits; tarball and jar readers; VEX product detection; a merge conflict in five locks; path arguments and `--cwd`; `--prune` under filters; modes and owners; kills and signals; webpack build caches; installs and updates after a rewire; Bazel workspaces (no Bazel); v4.0.0 and v5.1.0 projects; escaping and hostile paths; npm launcher; `show`; Go and NuGet Docker suites; real .NET, scala-cli, sbt and Rush; uid 1000; a real terminal; proxies and block pages; npm mirrors; hosted undo on seven registries; release variants; `get`'s targets; `repair --download-only`; installer; pnpm build approvals; Go tools warning; bin shebang rule; store hard links; bundled copies; PyPI installs in place; withdrawn pins; hosted opt-out flags; settings file encodings; hosted lock shapes; `core.autocrlf` clones; patch file shapes; pip requirement files; Maven reactors; classifier requests no script names; a vendored run stopped at each write; half-wired trees; lock pins; `--offline` and `--dry-run` everywhere; an added file on a gem; Composer autoloaders and source installs; npm aliases; two ecosystems in one root; a manifest outside `.socket/`; a Maven module's version against a pin; pnpm overrides in each reader; opt-in and documented variables; a second filesystem; the Coursier and Ivy home; file modes; a cloned vendored Composer tree; Go's `exclude`, crawl scope and stale records; gem refresh | 2026-11-25 to 12-01 | 332b3e8 to 9f2bc04 | the PRs and issues above; the rest clean |
+| agent mode's undo, prune, output and broken inputs; `--json` / `--silent`; Gradle; vlt heal; failing toolchains; credentials in project files; purl spellings; cache crawls; hosted on 20 tools, vendored on 8; `socket.yml` policy and filter; telemetry; `vex --grype-config`; socket-cli config; a monorepo; patch API failing mid-run; `report`; `--update`; a newer patch; linked `.socket/` stores; contract's `jq` recipes; in-memory hosted engine; update notice; partial hosted writes; project-patch gate; Cargo's agent mode; a native gem; copy each real tool loads; VEX flags; `--vex` after a failed host command; entrypoint command; closed pipes; rollout limit; undo, lock and drift flags; wrong blobs; linked installs; `-g` with seven real tools; committed trees; 154 gate mutants; patch mirror; failing writes; version and range readers; Node addon; boolean env spellings; pnpm route's cleanup; size limits; tarball and jar readers; VEX product detection; a merge conflict in five locks; path arguments and `--cwd`; `--prune` under filters; modes and owners; kills and signals; webpack build caches; installs and updates after a rewire; Bazel workspaces (no Bazel); v4.0.0 and v5.1.0 projects; escaping and hostile paths; npm launcher; `show`; Go and NuGet Docker suites; real .NET, scala-cli, sbt and Rush; proxies and block pages; npm mirrors; hosted undo on seven registries; release variants; `get`'s targets; `repair --download-only`; installer; pnpm build approvals; Go tools warning; bin shebang rule; store hard links; bundled copies; PyPI installs in place; withdrawn pins; hosted opt-out flags; settings file encodings; hosted lock shapes; `core.autocrlf` clones; patch file shapes; pip requirement files; Maven reactors; classifier requests no script names; a vendored run stopped at each write; half-wired trees; lock pins; `--offline` and `--dry-run` everywhere; an added file on a gem; Composer autoloaders and source installs; npm aliases; two ecosystems in one root; a manifest outside `.socket/`; a Maven module's version against a pin; pnpm overrides in each reader; opt-in and documented variables; a second filesystem; the Coursier and Ivy home; file modes; a cloned vendored Composer tree; Go's `exclude`, crawl scope and stale records; gem refresh; Go `replace` removals | 2026-11-25 to 12-02 | 332b3e8 to 9f2bc04 | the PRs and issues above; the rest clean |
 
 ### Notes
-- Build with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`. Leave `CARGO_TARGET_DIR` unset: the Cargo suites' `apply` deletes fingerprints in it. Cold builds: CLI 3 min, core's tests 4 (9 GB).
+- Build with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`. Leave `CARGO_TARGET_DIR` unset: the Cargo suites' `apply` deletes fingerprints in it. Cold builds: 3 min each.
 - CI's clippy is `cargo clippy --locked --workspace --all-features -- -D warnings`. `--all-targets` fails on `main`.
 - `--cwd` defaults to `.`: absolutize it before walking `ancestors()`, and test via chdir under `#[serial]`. Run a path argument relative, as `.` and absolute with no `--cwd` (#2336).
 - A write that returns 5xx may have landed: list first. Cite paths and lines, not permalinks (#2287).
@@ -59,6 +60,6 @@ Issues looked at: #1910 fixed in part (#2246, #2261; L22 open); #1014, #1963, #7
 - Put each wiring file back alone, change each lock pin alone, then run `vendor --check`, `vex` and `vendor --dry-run` (#2381, #2382; hosted: 14:55Z of 11-30). Lock off: nothing fails, read the installed bytes (#2403). A file one mode deletes can be what another mode's check reads: grep its name across modes (#2355). Type what CI and a developer type (#2359, #2364); test each exemption of a gate (#2360).
 - Released means an ancestor of the tag. `main` builds as 5.1.0.
 - Pick an area by counting the entries' words per flag and file. An issue's "not run" line is a lead. Compare a rule's contract verbs across backends (#2380).
-- Go: scan with a module cache other projects filled, then `apply` and `apply --check` on a clone with its own (#2413). After a refusal run each undo, then the program (#2414).
+- Go: scan with a module cache other projects filled, then `apply` and `apply --check` on a clone with its own (#2413). After a refusal run each undo, then the program (#2414). Key a removal as Go keys a `replace` (module and version) and run each drifted `go.mod` before review; a bump on real Go: 22:56Z of 12-01 (#2428).
 - Before filing a drift between lock readers, read `docs/design/lock-model-divergences.md`.
 - Nothing pushed names a model (`Assisted-by: Claude Code`); a branch can't be deleted. Re-check the open PRs mid-run. Before dropping a reference, run `list`, a re-scan and `rollback` (#2427).
