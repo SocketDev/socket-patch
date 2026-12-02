@@ -114,12 +114,24 @@ fn nuget_lock_pinned_to_other_bytes_is_not_verified() {
         std::fs::read_to_string(f.root.join(LOCK)).unwrap(),
         upstream
     );
+    // NuGet's record of the bytes it extracted the global copy from.
+    let global = f.store.join("nuget/fx.alpha/1.0.0");
+    std::fs::write(
+        global.join(".nupkg.metadata"),
+        r#"{"version":2,"contentHash":"UPSTREAM=="}"#,
+    )
+    .unwrap();
     let (code, stdout, stderr) = f.vendor(&[], &[]);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
     assert!(
         stdout.contains("a lock pinned Fx.Alpha@1.0.0 to other bytes")
             && !stdout.contains("missing or stale"),
         "the run says what was stale: {stdout}"
+    );
+    assert!(
+        stdout.contains("vendor_nuget_stale_global_package")
+            && stdout.contains(&global.display().to_string()),
+        "the run names the copy a restore still takes: {stdout}"
     );
     assert_eq!(std::fs::read_to_string(f.root.join(LOCK)).unwrap(), pinned);
     let (code, out) = check(&f);

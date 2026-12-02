@@ -669,21 +669,10 @@ pub async fn vendor_nuget(
             // The warning keeps firing on re-runs until the stale copy is
             // gone (#352).
             let mut warnings: Vec<VendorWarning> = block.into_iter().collect();
-            if let (Some(cached), Some(bytes)) = (
-                extracted_content_hash(installed_dir).await,
-                read_zip_artifact(&nupkg_path).await,
-            ) {
-                if cached != sha512_base64_of(&bytes) {
-                    warnings.push(VendorWarning::new(
-                        "vendor_nuget_stale_global_package",
-                        stale_global_package_detail(
-                            name,
-                            version,
-                            installed_dir,
-                            "the vendored feed",
-                        ),
-                    ));
-                }
+            if let Some(bytes) = read_zip_artifact(&nupkg_path).await {
+                let vendored = sha512_base64_of(&bytes);
+                warnings
+                    .extend(stale_global_package(installed_dir, name, version, &vendored).await);
             }
             // A dir vendored before the re-include existed gains it now.
             if !dry_run {
@@ -786,6 +775,10 @@ pub async fn vendor_nuget(
                 ),
             };
             warnings.push(VendorWarning::new("vendor_artifact_rebuilt", detail));
+            // The copy that a restore would still take, as on the first
+            // run and on an in-sync one (#352): after a `--force-evaluate`
+            // this is the run that has to name it.
+            warnings.extend(stale_global_package(installed_dir, name, version, &new_hash).await);
             // The rebuilt nupkg may differ byte-wise from the one the ledger
             // fingerprinted (a service ↔ local flip): hand back a refreshed
             // entry so the ledger sha256 and lock pin describe these bytes.
@@ -985,14 +978,7 @@ pub async fn vendor_nuget(
 
     // A warm global packages folder shadows the vendored feed (#352): the
     // crawler found the package there, extracted from other bytes.
-    if let Some(cached) = extracted_content_hash(installed_dir).await {
-        if cached != new_hash {
-            warnings.push(VendorWarning::new(
-                "vendor_nuget_stale_global_package",
-                stale_global_package_detail(name, version, installed_dir, "the vendored feed"),
-            ));
-        }
-    }
+    warnings.extend(stale_global_package(installed_dir, name, version, &new_hash).await);
 
     // ── marker + ledger entry ────────────────────────────────────────────
     let base_purl = build_nuget_purl(name, version);
@@ -1081,6 +1067,26 @@ pub fn stale_global_package_detail(id: &str, version: &str, dir: &Path, how: &st
          fallback restore key)",
         dir.display()
     )
+}
+
+/// The [`stale_global_package_detail`] warning of a vendored package, when
+/// NuGet's global packages folder holds `installed_dir` extracted from
+/// bytes other than the vendored nupkg's (`vendored_hash`, its
+/// `contentHash`). Every wet path of [`vendor_nuget`] raises it, so the
+/// warning keeps firing until the stale copy is gone.
+async fn stale_global_package(
+    installed_dir: &Path,
+    id: &str,
+    version: &str,
+    vendored_hash: &str,
+) -> Option<VendorWarning> {
+    let cached = extracted_content_hash(installed_dir).await?;
+    (cached != vendored_hash).then(|| {
+        VendorWarning::new(
+            "vendor_nuget_stale_global_package",
+            stale_global_package_detail(id, version, installed_dir, "the vendored feed"),
+        )
+    })
 }
 
 /// The ledger entry for a vendored nupkg: `wiring` is the config + lock
@@ -3370,6 +3376,66 @@ mod tests {
                 .await
                 .unwrap(),
             lock
+        );
+    }
+
+    /// What `dotnet restore --force-evaluate` leaves over a global packages
+    /// folder that holds the upstream package: the lock on the upstream
+    /// hash again, the nupkg and the config as vendored. The re-run pins
+    /// the lock again, says that the pin was what was stale, and names the
+    /// copy a restore would still take.
+    #[tokio::test]
+    async fn stale_lock_pin_is_pinned_again_and_the_global_copy_named() {
+        let (dir, blobs, installed, record) = fixture(true, None).await;
+        let root = dir.path();
+        let upstream = tokio::fs::read_to_string(root.join(PACKAGES_LOCK))
+            .await
+            .unwrap();
+        tokio::fs::write(
+            installed.join(".nupkg.metadata"),
+            "{\"version\":2,\"contentHash\":\"ORIGINALcachedhash==\"}",
+        )
+        .await
+        .unwrap();
+        let (result, ..) = unwrap_done(run_vendor(root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        let pinned = tokio::fs::read_to_string(root.join(PACKAGES_LOCK))
+            .await
+            .unwrap();
+        assert_ne!(pinned, upstream);
+
+        tokio::fs::write(root.join(PACKAGES_LOCK), &upstream)
+            .await
+            .unwrap();
+        let entry = entry_with_wiring(UUID, Vec::new());
+        assert!(lock_pin_mismatch(&entry, root).await.is_some());
+        let (result, _entry, warnings) =
+            unwrap_done(run_vendor(root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(PACKAGES_LOCK))
+                .await
+                .unwrap(),
+            pinned
+        );
+        assert_eq!(lock_pin_mismatch(&entry, root).await, None);
+        let rebuilt: Vec<&VendorWarning> = warnings
+            .iter()
+            .filter(|w| w.code == "vendor_artifact_rebuilt")
+            .collect();
+        assert_eq!(rebuilt.len(), 1, "{warnings:?}");
+        assert!(
+            rebuilt[0].detail.starts_with("a lock pinned")
+                && !rebuilt[0].detail.contains("missing or stale"),
+            "{}",
+            rebuilt[0].detail
+        );
+        assert!(
+            warnings.iter().any(|w| {
+                w.code == "vendor_nuget_stale_global_package"
+                    && w.detail.contains(&installed.display().to_string())
+            }),
+            "{warnings:?}"
         );
     }
 
