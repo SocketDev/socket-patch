@@ -1632,6 +1632,11 @@ async fn run_check(args: &VendorArgs) -> i32 {
                 .await
                 .err();
         }
+        // A NuGet lock that pins other bytes restores those, whatever the
+        // config routes: the pin is read as the writer reads it.
+        if failure.is_none() && entry.ecosystem == "nuget" {
+            failure = vendor::nuget_feed::lock_pin_mismatch(entry, root).await;
+        }
         if let (None, Some(discovery), false) = (
             &failure,
             &discovery,

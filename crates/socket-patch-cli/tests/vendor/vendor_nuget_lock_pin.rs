@@ -1,0 +1,130 @@
+//! A vendored NuGet package keeps its id and version, so the lock's
+//! `contentHash` is all that ties a restore to the vendored nupkg while the
+//! global packages folder holds the upstream package: `vendor` pins it, and
+//! `dotnet restore --force-evaluate` there (NuGet's remedy for the NU1403
+//! the pin raises) writes the upstream hash back and restores the upstream
+//! package. `vendor --check`, `vex` and `vendor --dry-run` must read the pin
+//! the way the writer does.
+
+use crate::fx::Fixture;
+
+const LOCK: &str = "packages.lock.json";
+const ALPHA: &str = "pkg:nuget/Fx.Alpha@1.0.0";
+const BETA: &str = "pkg:nuget/Fx.Beta@1.0.0";
+
+/// The fixture, vendored, with the lock as it was before (every pin the
+/// upstream nupkg's) and as `vendor` left it (every pin the vendored one's).
+fn vendored() -> (Fixture, String, String) {
+    let f = Fixture::new("nuget");
+    let upstream = std::fs::read_to_string(f.root.join(LOCK)).unwrap();
+    let (code, stdout, stderr) = f.vendor(&[], &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let pinned = std::fs::read_to_string(f.root.join(LOCK)).unwrap();
+    assert_ne!(pinned, upstream, "vendor pins the lock");
+    (f, upstream, pinned)
+}
+
+/// `vendor --check`: the exit code and both output streams.
+fn check(f: &Fixture) -> (i32, String) {
+    let (code, stdout, stderr) = f.run(&["vendor", "--check"], &[]);
+    (code, format!("{stdout}\n{stderr}"))
+}
+
+/// `vex`: the purls it attests `not_affected`, and both output streams.
+fn vex(f: &Fixture) -> (Vec<String>, String) {
+    let (_, stdout, stderr) = f.run(&["vex", "--product", "pkg:nuget/app@1.0.0"], &[]);
+    let attested = [ALPHA, BETA]
+        .into_iter()
+        .filter(|purl| {
+            serde_json::from_str::<serde_json::Value>(&stdout)
+                .ok()
+                .and_then(|doc| doc["statements"].as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .any(|statement| {
+                    statement["status"] == "not_affected"
+                        && statement["products"]
+                            .to_string()
+                            .to_lowercase()
+                            .contains(&purl.to_lowercase())
+                })
+        })
+        .map(str::to_string)
+        .collect();
+    (attested, format!("{stdout}\n{stderr}"))
+}
+
+/// The control: the lock `vendor` wrote is verified and attested.
+#[test]
+fn nuget_lock_pinned_to_the_vendored_nupkg_is_verified() {
+    let (f, ..) = vendored();
+    let (code, out) = check(&f);
+    assert_eq!(code, 0, "{out}");
+    let (attested, out) = vex(&f);
+    assert_eq!(attested, [ALPHA, BETA], "{out}");
+}
+
+/// What `dotnet restore --force-evaluate` leaves over a global packages
+/// folder that holds the upstream packages: the config still maps each id
+/// to its vendored feed, and the lock pins the upstream `contentHash` again.
+#[test]
+fn nuget_lock_pinned_to_other_bytes_is_not_verified() {
+    let (f, upstream, pinned) = vendored();
+    std::fs::write(f.root.join(LOCK), &upstream).unwrap();
+
+    let (code, out) = check(&f);
+    let (attested, vex_out) = vex(&f);
+    assert_eq!(
+        (code, attested.len()),
+        (1, 0),
+        "(vendor --check exit code, not_affected statements)\n{out}\n{vex_out}"
+    );
+    for purl in [ALPHA, BETA] {
+        assert!(
+            out.contains(&format!("{purl}: {LOCK} pins ")),
+            "the failure names the lock: {out}"
+        );
+    }
+    assert!(
+        vex_out.contains("(vendor_lock_pin_mismatch): Fx.Alpha@1.0.0, Fx.Beta@1.0.0"),
+        "{vex_out}"
+    );
+
+    // The remedy the failure names: a wet run pins the lock again.
+    assert!(out.contains("re-run `socket-patch vendor`"), "{out}");
+    let (code, stdout, stderr) = f.vendor(&[], &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(std::fs::read_to_string(f.root.join(LOCK)).unwrap(), pinned);
+    let (code, out) = check(&f);
+    assert_eq!(code, 0, "{out}");
+    let (attested, out) = vex(&f);
+    assert_eq!(attested, [ALPHA, BETA], "{out}");
+}
+
+/// One package's pin is not another's: only the package whose entry pins
+/// other bytes fails the check and loses its statement.
+#[test]
+fn nuget_lock_pin_is_judged_per_package() {
+    let (f, upstream, pinned) = vendored();
+    let upstream: serde_json::Value = serde_json::from_str(&upstream).unwrap();
+    let mut lock: serde_json::Value = serde_json::from_str(&pinned).unwrap();
+    let hash =
+        |doc: &serde_json::Value| doc["dependencies"]["net8.0"]["Fx.Alpha"]["contentHash"].clone();
+    assert_ne!(hash(&lock), hash(&upstream));
+    lock["dependencies"]["net8.0"]["Fx.Alpha"]["contentHash"] = hash(&upstream);
+    std::fs::write(
+        f.root.join(LOCK),
+        serde_json::to_string_pretty(&lock).unwrap(),
+    )
+    .unwrap();
+
+    let (code, out) = check(&f);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains(&format!("{ALPHA}: {LOCK} pins ")), "{out}");
+    assert!(
+        out.contains(&format!("{BETA}: committed artifact and wiring verified")),
+        "{out}"
+    );
+    let (attested, out) = vex(&f);
+    assert_eq!(attested, [BETA], "{out}");
+}
