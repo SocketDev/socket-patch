@@ -46,12 +46,13 @@ precompiled platform builds. Known limitations of this release:
 - **PDM support in hosted and vendored mode is experimental.** PDM 2.29.8
   writes `lock_version = "4.6.0"`, which hosted and vendored mode refuse, and
   a project patched earlier cannot be rolled back once PDM has rewritten its
-  lock in that format. Locks written by PDM 2.8.1 to 2.29.7 work, and agent
-  mode is not affected.
+  lock in that format. Locks written by PDM 0.12 to 1.4 and 2.8.1 to 2.29.7
+  work, and agent mode is not affected.
 - **Yarn Plug'n'Play is not supported.** A Yarn project installed with the
   Plug'n'Play linker is not scanned or patched in any mode
-  (`yarn_pnp_unsupported`; vendored mode refuses it). Set
-  `nodeLinker: node-modules` to patch a Yarn berry project.
+  (`yarn_pnp_unsupported`; vendored mode refuses it). Use the node-modules or
+  pnpm linker (`nodeLinker: node-modules`) to patch a Yarn berry project, or
+  `yarn patch <pkg>` to keep Plug'n'Play.
 
 ### Added
 
@@ -114,7 +115,7 @@ precompiled platform builds. Known limitations of this release:
     nothing written), because a ruleset that installs from the lock fails on
     the vendored path. The new `--allow-vendored-in-bazel` flag (env
     `SOCKET_ALLOW_VENDORED_IN_BAZEL`) lifts this refusal and the PyPI,
-    RubyGems and NuGet ones above: the package is then vendored by its path,
+    RubyGems and NuGet ones below: the package is then vendored by its path,
     as outside Bazel, for a project whose lock a hub names and which Bazel
     does not build. A package that an earlier release or a run with the flag
     vendored is not declined on later runs, and `vendor --revert` never is.
@@ -467,14 +468,17 @@ precompiled platform builds. Known limitations of this release:
     `patches_truncated`, per-outcome counts and the distinct ecosystems and
     modes; a patch UUID identifies the package version it is for, and no
     package name, path or file list is sent. Every failure event carries an
-    `error_code`, and every event's `context` carries `channel` (`npm`,
-    `cargo`, `homebrew`, `pypi`, `launcher_cache` or `standalone`), the
-    install channel and never the path. Counts that were wrong or missing are
-    fixed: `scan` and `get` report agent-mode downloads, `vendor --revert`
+    `error_code`, a failed patch's `code` is the cause of its failure, and
+    `metadata.failure_codes` counts the failed patches per code. Every event's
+    `context` carries `channel` (`npm`, `cargo`, `homebrew`, `pypi`,
+    `launcher_cache` or `standalone`), the install channel and never the path,
+    and `ci`, whether the run is in CI (`CI` or `GITHUB_ACTIONS` is set) and
+    never which provider, repository or job. Counts that were wrong or missing
+    are fixed: `scan` and `get` report agent-mode downloads, `vendor --revert`
     reports what it takes out, vendor events carry `mode` and the command the
     user ran, rollback events carry `dry_run` and `targeted`, `remove` sends
     one event per run, and `removed_count` counts patches taken out rather
-    than manifest records (#2178).
+    than manifest records (#2178, #2247).
   - **The free tier is defined, and paid-only advisories are counted as
     such.** The README and docs now say what the free tier is: every patch for
     a critical vulnerability, merged patches included. An advisory on a
@@ -1029,9 +1033,9 @@ precompiled platform builds. Known limitations of this release:
   Python, Bundler, Go, Composer and Hatch environment (#2054, #2055, #2056,
   #2057, #2063, #2064, #2065, #2066, #2067).
 - Other CI, test, docs and refactor work with no change in behavior: #2058,
-  #2061, #2071, #2099, #2116, #2141, #2142, #2148, #2173, #2176, #2179, #2206,
-  #2209, #2217, #2218, #2225, #2234, #2239, #2241, #2245, #2260, #2267, #2278,
-  #2280, #2388, #2405, #2432.
+  #2061, #2071, #2094, #2099, #2116, #2141, #2142, #2148, #2173, #2176, #2179,
+  #2206, #2209, #2217, #2218, #2225, #2234, #2239, #2241, #2245, #2260, #2267,
+  #2278, #2280, #2388, #2405, #2432.
 
 ### Performance
 
