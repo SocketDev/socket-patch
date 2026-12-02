@@ -1471,8 +1471,13 @@ pub async fn vendor_gem_builds<'a>(
     // below.
     let file_inventory =
         inventory_or_warn(copy_dir, &format!("{name}@{version}"), &mut warnings).await;
-    if let Err(refusal) =
-        keep_copy_committable(project_root, copy_rel, file_inventory.as_ref(), &mut warnings).await
+    if let Err(refusal) = keep_copy_committable(
+        project_root,
+        copy_rel,
+        file_inventory.as_ref(),
+        &mut warnings,
+    )
+    .await
     {
         let _ = remove_tree(uuid_dir).await;
         prune_empty_vendor_levels(uuid_dir).await;
@@ -12717,7 +12722,12 @@ mod tests {
             let clone = tmp.path().join("clone");
             git(
                 tmp.path(),
-                &["clone", "-q", root.to_str().unwrap(), clone.to_str().unwrap()],
+                &[
+                    "clone",
+                    "-q",
+                    root.to_str().unwrap(),
+                    clone.to_str().unwrap(),
+                ],
             );
             assert_eq!(
                 tokio::fs::read(copy(&clone).join(RSPEC)).await.unwrap(),
@@ -12743,7 +12753,10 @@ mod tests {
             let before = ts::tree_snapshot(&root);
             for dry_run in [true, false] {
                 let (code, detail) = unwrap_refused(vendor(&root, &record, &cfg, dry_run).await);
-                assert_eq!(code, "vendor_artifact_gitignored", "dry_run={dry_run}: {detail}");
+                assert_eq!(
+                    code, "vendor_artifact_gitignored",
+                    "dry_run={dry_run}: {detail}"
+                );
                 assert_eq!(ts::tree_snapshot(&root), before, "dry_run={dry_run}");
             }
             assert_eq!(ts::request_count(&server).await, 0);
@@ -12863,7 +12876,9 @@ mod tests {
                 .await
                 .expect("restore");
             assert_eq!(
-                tokio::fs::read(copy(&root).join(".gitignore")).await.unwrap(),
+                tokio::fs::read(copy(&root).join(".gitignore"))
+                    .await
+                    .unwrap(),
                 SHIPPED
             );
             assert_eq!(
@@ -12879,8 +12894,7 @@ mod tests {
         /// swaps in the copy alone, writes the pair again.
         #[tokio::test]
         async fn the_uuid_dir_metadata_is_put_back_by_a_rerun_and_by_restore() {
-            let (_tmp, root, record, server, cfg) =
-                project_serving(&[(RSPEC, b"--color\n")]).await;
+            let (_tmp, root, record, server, cfg) = project_serving(&[(RSPEC, b"--color\n")]).await;
             let (entry, _) = vendor_and_persist(&root, &record, &cfg).await;
             let requests = ts::request_count(&server).await;
             let drop_metadata = || {
@@ -12899,7 +12913,11 @@ mod tests {
             assert!(again.success, "{:?}", again.error);
             assert!(rerun_entry.is_none() && warnings.is_empty(), "{warnings:?}");
             for (file, want) in metadata() {
-                assert_eq!(text(uuid_dir(&root).join(file)).await, want, "re-run: {file}");
+                assert_eq!(
+                    text(uuid_dir(&root).join(file)).await,
+                    want,
+                    "re-run: {file}"
+                );
             }
             assert_eq!(ts::request_count(&server).await, requests);
 
@@ -12909,7 +12927,11 @@ mod tests {
                 .await
                 .expect("restore");
             for (file, want) in metadata() {
-                assert_eq!(text(uuid_dir(&root).join(file)).await, want, "restore: {file}");
+                assert_eq!(
+                    text(uuid_dir(&root).join(file)).await,
+                    want,
+                    "restore: {file}"
+                );
             }
             assert_eq!(
                 check_vendored_artifact(&root, &entry, &record).await,
