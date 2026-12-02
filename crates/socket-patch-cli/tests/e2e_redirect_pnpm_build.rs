@@ -1942,10 +1942,7 @@ async fn registry_route_survives_resolution_and_cleans_up(pm: &str, tag: &str) {
     // entries in the store with nothing linking to them. `vex` judges the
     // copies the install links: both patches attest, and a linked copy
     // put back on the upstream bytes is refused again.
-    //
-    // pnpm links directories with junctions on Windows, which vex does not
-    // read as links: it judges every entry there.
-    if !cfg!(windows) {
+    {
         let warm = tmp.path().join("warm");
         std::fs::create_dir_all(&warm).unwrap();
         for file in ["package.json", ".npmrc"] {
@@ -3609,7 +3606,6 @@ async fn pnpm11_registry_route_is_left_for_a_bazel_hub_added_later() {
 /// has one; the root then pins pnpm in `engines`, since the scan takes the
 /// pnpm that installed the project from `node_modules/.modules.yaml`, and
 /// that record is written below the `modulesDir`.
-#[cfg(unix)]
 fn write_route_workspace(proj: &Path, registry: &MockServer, modules_dir: Option<&str>) {
     let put = |path: &str, bytes: &[u8]| {
         let path = proj.join(path);
@@ -3653,7 +3649,6 @@ fn write_route_workspace(proj: &Path, registry: &MockServer, modules_dir: Option
 
 /// What `vex` says of the project at `dir`: its exit code, the advisories
 /// it attests with their status, and its stderr.
-#[cfg(unix)]
 fn route_vex(dir: &Path, server: &MockServer) -> (i32, Vec<(String, String)>, String) {
     let (code, stdout, stderr) = run_socket(
         dir,
@@ -3690,7 +3685,6 @@ fn route_vex(dir: &Path, server: &MockServer) -> (i32, Vec<(String, String)>, St
 /// the default registry, scanned, and installed again over the same
 /// `node_modules`, as a scan asks. `None` when the fixture install fails
 /// where the toolchain is not required.
-#[cfg(unix)]
 fn route_workspace_installed_in_place(
     tmp: &Path,
     proj: &Path,
@@ -3757,7 +3751,6 @@ fn route_workspace_installed_in_place(
 ///   directory or a real package's own `node_modules` is a path node can
 ///   load it by. The independent reading finds it, and `vex` refuses the
 ///   patch as `not_applied` until the link is gone.
-#[cfg(unix)]
 async fn registry_route_in_place_install_is_judged_by_every_link(pm: &str, tag: &str) {
     if !has_corepack_pm(pm) {
         println!("SKIP {tag}: `corepack {pm}` unavailable");
@@ -3804,14 +3797,42 @@ async fn registry_route_in_place_install_is_judged_by_every_link(pm: &str, tag: 
         1,
         "{tag}: the old entry of the peer-dependent package keeps its link to the old leaf"
     );
-    for (through, name) in [
-        ("node_modules/peer-user", "peer-user"),
-        ("packages/b/node_modules/leaf", "leaf"),
-        ("packages/b/node_modules/needs-leaf/../leaf", "leaf"),
-        ("packages/a/node_modules/mid/../leaf", "leaf"),
-        ("node_modules/.pnpm/node_modules/leaf", "leaf"),
+    // What a dependent loads is the package beside it in its store entry
+    // (Windows folds a `..` before it follows the link, so the entry is
+    // resolved first).
+    let beside = |dependent: &str| {
+        let real = std::fs::canonicalize(proj.join(dependent))
+            .unwrap_or_else(|e| panic!("{tag}: {dependent}: {e}"));
+        real.parent().unwrap().join("leaf")
+    };
+    for (through, name, package) in [
+        (
+            "node_modules/peer-user",
+            "peer-user",
+            proj.join("node_modules/peer-user"),
+        ),
+        (
+            "packages/b/node_modules/leaf",
+            "leaf",
+            proj.join("packages/b/node_modules/leaf"),
+        ),
+        (
+            "packages/b/node_modules/needs-leaf/../leaf",
+            "leaf",
+            beside("packages/b/node_modules/needs-leaf"),
+        ),
+        (
+            "packages/a/node_modules/mid/../leaf",
+            "leaf",
+            beside("packages/a/node_modules/mid"),
+        ),
+        (
+            "node_modules/.pnpm/node_modules/leaf",
+            "leaf",
+            proj.join("node_modules/.pnpm/node_modules/leaf"),
+        ),
     ] {
-        let index = std::fs::read_to_string(proj.join(through).join("index.js"))
+        let index = std::fs::read_to_string(package.join("index.js"))
             .unwrap_or_else(|e| panic!("{tag}: {name} through {through}: {e}"));
         assert!(
             index.starts_with(MARKER),
@@ -3880,8 +3901,7 @@ async fn registry_route_in_place_install_is_judged_by_every_link(pm: &str, tag: 
             host.join("node_modules/leaf"),
         ),
     ] {
-        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&old_leaf, &link).unwrap();
+        pnpm_links::link_dir(&old_leaf, &link);
         assert_eq!(
             std::fs::read_to_string(link.join("index.js")).unwrap(),
             route_index("leaf", false),
@@ -3903,7 +3923,7 @@ async fn registry_route_in_place_install_is_judged_by_every_link(pm: &str, tag: 
             stderr.contains("leaf@1.0.0") && stderr.contains("not_applied"),
             "{tag}: a link from {from}: the refusal says why:\n{stderr}"
         );
-        std::fs::remove_file(&link).unwrap();
+        pnpm_links::unlink(&link);
     }
     let (code, attested, stderr) = route_vex(&proj, &server);
     assert_eq!(code, 0, "{tag}: vex without the links:\n{stderr}");
@@ -3913,19 +3933,17 @@ async fn registry_route_in_place_install_is_judged_by_every_link(pm: &str, tag: 
     );
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
-#[ignore = "wall-bound real-pnpm installs (~1min); runs on Linux and macOS as an e2e CI matrix leg"]
+#[ignore = "wall-bound real-pnpm installs (~1min); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm12_registry_route_in_place_install_is_judged_by_every_link() {
     registry_route_in_place_install_is_judged_by_every_link(PNPM_NAMED_REGISTRY, "pnpm12-in-place")
         .await;
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
-#[ignore = "wall-bound real-pnpm installs (~1min); runs on Linux and macOS as an e2e CI matrix leg"]
+#[ignore = "wall-bound real-pnpm installs (~1min); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm11_registry_route_in_place_install_is_judged_by_every_link() {
     registry_route_in_place_install_is_judged_by_every_link(PNPM_TERTIARY, "pnpm11-in-place").await;
 }
@@ -3945,7 +3963,6 @@ async fn pnpm11_registry_route_in_place_install_is_judged_by_every_link() {
 /// member's own modules dir refuses its patch until the link is gone. A
 /// run from a member finds no patch to attest: the scan's files are the
 /// workspace root's.
-#[cfg(unix)]
 async fn registry_route_in_place_install_under_a_nested_modules_dir(pm: &str, tag: &str) {
     if !has_corepack_pm(pm) {
         println!("SKIP {tag}: `corepack {pm}` unavailable");
@@ -3981,7 +3998,9 @@ async fn registry_route_in_place_install_under_a_nested_modules_dir(pm: &str, ta
         std::fs::canonicalize(store.join(&routed).join("node_modules/leaf")).unwrap(),
         "{tag}: a member's links sit in its own modulesDir"
     );
-    let current = std::fs::read_to_string(store.join("lock.yaml")).unwrap();
+    let current = std::fs::read_to_string(store.join("lock.yaml"))
+        .unwrap()
+        .replace("\r\n", "\n");
     assert!(
         current.contains("\n  packages/b:\n") && !proj.join("sub/packages").exists(),
         "{tag}: the lockfile in the store names the members from the workspace root:\n{current}"
@@ -4009,7 +4028,7 @@ async fn registry_route_in_place_install_under_a_nested_modules_dir(pm: &str, ta
     // to load it: the independent reading finds it, and vex refuses the
     // patch until the link is gone.
     let link = proj.join("packages/a/sub/node_modules/old-leaf");
-    std::os::unix::fs::symlink(store.join("leaf@1.0.0/node_modules/leaf"), &link).unwrap();
+    pnpm_links::link_dir(&store.join("leaf@1.0.0/node_modules/leaf"), &link);
     let reachable = pnpm_links::reachable_store_entries(&proj, &store);
     assert!(
         reachable.contains("leaf@1.0.0"),
@@ -4023,7 +4042,7 @@ async fn registry_route_in_place_install_under_a_nested_modules_dir(pm: &str, ta
             && stderr.contains("not_applied"),
         "{tag}: a link from a member's modules dir must refuse leaf: {attested:?}\n{stderr}"
     );
-    std::fs::remove_file(&link).unwrap();
+    pnpm_links::unlink(&link);
     let (code, attested, stderr) = route_vex(&proj, &server);
     assert_eq!(code, 0, "{tag}: vex without the link:\n{stderr}");
     assert!(
@@ -4035,10 +4054,9 @@ async fn registry_route_in_place_install_under_a_nested_modules_dir(pm: &str, ta
     assert!(attested.is_empty(), "{tag}: {attested:?}\n{stderr}");
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
-#[ignore = "wall-bound real-pnpm installs (~1min); runs on Linux and macOS as an e2e CI matrix leg"]
+#[ignore = "wall-bound real-pnpm installs (~1min); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm12_registry_route_in_place_install_under_a_nested_modules_dir() {
     registry_route_in_place_install_under_a_nested_modules_dir(
         PNPM_NAMED_REGISTRY,
@@ -4047,10 +4065,9 @@ async fn pnpm12_registry_route_in_place_install_under_a_nested_modules_dir() {
     .await;
 }
 
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
-#[ignore = "wall-bound real-pnpm installs (~1min); runs on Linux and macOS as an e2e CI matrix leg"]
+#[ignore = "wall-bound real-pnpm installs (~1min); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm11_registry_route_in_place_install_under_a_nested_modules_dir() {
     registry_route_in_place_install_under_a_nested_modules_dir(
         PNPM_TERTIARY,

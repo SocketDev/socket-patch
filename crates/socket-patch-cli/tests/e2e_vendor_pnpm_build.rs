@@ -880,11 +880,6 @@ fn assert_in_place_install_verifies(
     before: (&[u8], &[u8]),
     bytes: (&[u8], &[u8]),
 ) {
-    // pnpm links directories with junctions on Windows, which vex does not
-    // read as links: it judges every entry there.
-    if cfg!(windows) {
-        return;
-    }
     let (pkg_before, lock_before) = before;
     let (orig, patched) = bytes;
     let warm = tmp.join("warm");
@@ -1012,9 +1007,7 @@ fn assert_in_place_install_verifies(
     // A link to the upstream entry is a way to load it, in whatever
     // directory it sits: the warning is back until the link is gone.
     let stray = warm.join("vendor/old");
-    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(stale.parent().unwrap(), &stray).unwrap();
+    common::pnpm_links::link_dir(stale.parent().unwrap(), &stray);
     assert!(
         reachable().contains(&upstream_entry),
         "{pm}: the independent reading must find the link: {:?}",
@@ -1025,7 +1018,7 @@ fn assert_in_place_install_verifies(
         stderr.contains(TREE_OUT_OF_SYNC),
         "{pm}: a link in vendor/ loads the upstream entry, so it must warn:\n{stderr}"
     );
-    std::fs::remove_file(&stray).unwrap();
+    common::pnpm_links::unlink(&stray);
     let stderr = vex_warnings("without the link to the upstream entry");
     assert!(
         !stderr.contains(TREE_OUT_OF_SYNC),
