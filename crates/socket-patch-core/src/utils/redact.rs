@@ -169,7 +169,10 @@ fn secret_query_spans(url: &str) -> Vec<Range<usize>> {
     spans
 }
 
-/// `url` with each span replaced by `with` (spans must not overlap).
+/// `url` with each span replaced by `with`. Spans that overlap are cut
+/// as one: in text that is not a well-formed URL (`x?auth=https://u:p@h`,
+/// where the `?` precedes the `://`) the userinfo or the grant token can
+/// lie inside a secret query value, or run across the end of one.
 fn replace_spans<'a>(url: &'a str, mut spans: Vec<Range<usize>>, with: &str) -> Cow<'a, str> {
     if spans.is_empty() {
         return Cow::Borrowed(url);
@@ -178,6 +181,10 @@ fn replace_spans<'a>(url: &'a str, mut spans: Vec<Range<usize>>, with: &str) -> 
     let mut out = String::with_capacity(url.len());
     let mut at = 0;
     for span in spans {
+        if span.start < at {
+            at = at.max(span.end);
+            continue;
+        }
         out.push_str(&url[at..span.start]);
         out.push_str(with);
         at = span.end;
@@ -237,11 +244,14 @@ fn ends_url(c: char) -> bool {
 }
 
 /// Start of the scheme that ends at `sep` (the byte offset of a `://`),
-/// scanning back no further than `floor`.
+/// scanning back no further than `floor`: right after the last character
+/// before `sep` that no scheme can hold, however many bytes it takes.
 fn scheme_start(text: &str, floor: usize, sep: usize) -> usize {
     text[floor..sep]
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-        .map_or(floor, |j| floor + j + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+        .map_or(floor, |(j, c)| floor + j + c.len_utf8())
 }
 
 /// Where a URL starting with the `://` at `sep` and running to at most
@@ -297,6 +307,17 @@ pub fn redact_urls_in(text: &str) -> Cow<'_, str> {
     }
     out.push_str(&text[at..]);
     Cow::Owned(out)
+}
+
+/// [`redact_urls_in`] for a message its builder owns. The constructors of
+/// the message types (a vendor warning or refusal, a restore's refusal, a
+/// run warning) take their text through this, so what is built with one
+/// of them is redacted whatever its caller quotes.
+pub fn redact_message(text: String) -> String {
+    match redact_urls_in(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(redacted) => redacted,
+    }
 }
 
 #[cfg(test)]
@@ -426,6 +447,64 @@ mod tests {
         );
         let none = "nothing here: a://, b";
         assert!(matches!(redact_urls_in(none), Cow::Borrowed(_)));
+    }
+
+    /// The text around a URL is a project's own: a lock key, a manifest
+    /// value, a path. A character of more than one byte right before the
+    /// scheme (or before the `://` itself) is not part of the URL, and the
+    /// scan for the scheme's start steps over all of its bytes.
+    #[test]
+    fn text_that_is_not_ascii_before_a_url_is_kept() {
+        for (text, redacted) in [
+            ("see “https://u:p@h/x”", "see “https://<redacted>@h/x”"),
+            (
+                "(legacy é://bot:TOKEN@pypi.corp.example/simple)",
+                "(legacy é://<redacted>@pypi.corp.example/simple)",
+            ),
+            (
+                "résumé→https://u:p@h/x, 日本語://u:p@h/y",
+                "résumé→https://<redacted>@h/x, 日本語://<redacted>@h/y",
+            ),
+            (
+                "GOPROXY=https://a.example,é,https://u:p@b.example",
+                "GOPROXY=https://a.example,é,https://<redacted>@b.example",
+            ),
+            ("no credential é://h/x here", "no credential é://h/x here"),
+        ] {
+            assert_eq!(redact_urls_in(text), redacted, "{text}");
+        }
+    }
+
+    /// A value that is shown as one URL is whatever a project file holds
+    /// (a registry setting, a wrapper's `distributionUrl`), not always a
+    /// URL. With a `?` before the `://`, the userinfo or the grant token
+    /// lies inside a secret query value, or runs across its end: what
+    /// overlaps is redacted once, whole.
+    #[test]
+    fn credentials_that_overlap_are_redacted_as_one() {
+        for (url, redacted) in [
+            ("x?auth=https://u:p@h", "x?auth=<redacted>"),
+            (
+                "host/login?password=https://u@h/x&page=2",
+                "host/login?password=<redacted>&page=2",
+            ),
+            ("?token=://x@y", "?token=<redacted>"),
+            ("?,key=://T@", "?,key=<redacted>"),
+            // The userinfo runs past the end of the query value.
+            ("x?auth=https://user:PASS&WORD@h/p", "x?auth=<redacted>@h/p"),
+            // The query value starts inside the userinfo.
+            (
+                "x?next=https://user&token=abc@DEF/p",
+                "x?next=https://<redacted>",
+            ),
+            // The grant token runs past the end of the query value.
+            (
+                "x?auth=https://h/patch/npm/TOK&EN/7c8d9e0f-1a2b-4a1b-8c2d-3e4f5a6b7c8d/f.tgz",
+                "x?auth=<redacted>/7c8d9e0f-1a2b-4a1b-8c2d-3e4f5a6b7c8d/f.tgz",
+            ),
+        ] {
+            assert_eq!(redact_url(url), redacted, "{url}");
+        }
     }
 
     /// A comma-joined URL list (GOPROXY) is redacted element by element;

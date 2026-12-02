@@ -11,11 +11,19 @@ pub fn skipped_json(skipped: &SkippedPatch) -> serde_json::Value {
     serde_json::to_value(skipped).expect("SkippedPatch is plain strings: serialization cannot fail")
 }
 
-/// Warnings as `{code, detail}` JSON.
+/// Warnings as `{code, detail}` JSON. Every URL quoted in a `detail` is
+/// redacted ([`crate::utils::redact::redact_urls_in`]): a rewriter names
+/// the lock entry it left alone, and a lock key, a `resolved` or a
+/// private index recorded there can carry credentials.
 pub fn rewrite_warnings_json(warnings: &[RewriteWarning]) -> Vec<serde_json::Value> {
     warnings
         .iter()
-        .map(|w| serde_json::json!({ "code": w.code, "detail": w.detail }))
+        .map(|w| {
+            serde_json::json!({
+                "code": w.code,
+                "detail": crate::utils::redact::redact_urls_in(&w.detail),
+            })
+        })
         .collect()
 }
 
@@ -79,3 +87,39 @@ pub fn redirect_json_block(
 /// The `errorCode` of an `unpinned` `redirect.patches[]` row: the patch was
 /// granted, but no lockfile entry pinning it could be rewritten.
 pub const REDIRECT_UNCONFIRMED: &str = "redirect_unconfirmed";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #2287: a warning's detail is reported with its URLs redacted, and
+    /// is otherwise the rewriter's own text.
+    #[test]
+    fn a_reported_warning_never_quotes_a_credential() {
+        let warning = |detail: &str| RewriteWarning {
+            code: "redirect_yarn_classic_git_skipped".into(),
+            detail: detail.into(),
+        };
+        let reported = rewrite_warnings_json(&[
+            warning(
+                "Lock entry `\"left-pad@git+https://x-access-token:ghp_S3CRET@github.com/acme/left-pad.git\"` \
+                 installs left-pad@1.3.0 from git",
+            ),
+            warning("No package-lock.json present; see https://docs.socket.dev/patch"),
+        ]);
+        assert_eq!(
+            reported,
+            [
+                serde_json::json!({
+                    "code": "redirect_yarn_classic_git_skipped",
+                    "detail": "Lock entry `\"left-pad@git+https://<redacted>@github.com/acme/left-pad.git\"` \
+                               installs left-pad@1.3.0 from git",
+                }),
+                serde_json::json!({
+                    "code": "redirect_yarn_classic_git_skipped",
+                    "detail": "No package-lock.json present; see https://docs.socket.dev/patch",
+                }),
+            ]
+        );
+    }
+}

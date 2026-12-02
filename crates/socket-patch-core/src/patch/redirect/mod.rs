@@ -21021,6 +21021,29 @@ mod tests {
         assert_eq!(codes, ["redirect_yarn_classic_git_skipped"]);
         assert!(r.warnings[0].detail.contains("git"), "{:?}", r.warnings);
 
+        // #2287: the key of a private git remote carries the token CI
+        // cloned it with. The warning a run reports names the entry
+        // without it.
+        files.insert(
+            "yarn.lock".to_string(),
+            format!("# yarn lockfile v1\n\n\n{git_block}").replace(
+                "https://github.com",
+                "https://x-access-token:ghp_S3CRET@github.com",
+            ),
+        );
+        let r = rewrite_registry_redirect(&files, std::slice::from_ref(&ovr));
+        let reported = crate::hosted::render::rewrite_warnings_json(&r.warnings);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(reported[0]["code"], "redirect_yarn_classic_git_skipped");
+        let detail = reported[0]["detail"].as_str().unwrap();
+        assert!(!detail.contains("S3CRET"), "{detail}");
+        assert!(
+            detail.contains(
+                "`\"left-pad@git+https://<redacted>@github.com/stevemao/left-pad.git#v1.3.0\"`"
+            ),
+            "{detail}"
+        );
+
         // Git block beside a registry block: the registry block is wired,
         // the git block left alone, and the uuid flagged so in-run VEX
         // verifies instead of assuming.

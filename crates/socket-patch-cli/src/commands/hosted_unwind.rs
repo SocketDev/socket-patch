@@ -323,6 +323,13 @@ pub(crate) async fn run_hosted_leg(
         .collect();
     out.warnings
         .extend(crate::commands::vlt_heal::rollback_heal(common, &unwound).await);
+    // `rollback` and `remove` print these on stderr and store them in
+    // `warnings[]`. A URL one of them quotes from the project (the key of
+    // a `bun patch` holds the hosted tarball's URL, grant token and all)
+    // is redacted here, once, for both.
+    for (_, detail) in &mut out.warnings {
+        *detail = socket_patch_core::utils::redact::redact_message(std::mem::take(detail));
+    }
     out
 }
 
