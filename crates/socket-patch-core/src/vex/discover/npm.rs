@@ -92,6 +92,11 @@ const PNPM_MANIFEST: &str = "package.json";
 /// finds the diagnostic by it.
 pub(crate) const PNPM_OVERRIDE_UNDECLARED: &str = "the lock records the override";
 
+/// What the diagnostic of a vendored pnpm entry that records no tarball
+/// says of it ([`pnpm_entry_ref`]);
+/// [`Discovery::pnpm_tarball_dropped`] finds the diagnostic by it.
+pub(crate) const PNPM_TARBALL_DROPPED: &str = "records no tarball for it";
+
 pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
     let mut locks: Vec<NpmLockRefs> = Vec::new();
     let mut twin_present = false;
@@ -1825,6 +1830,44 @@ fn pnpm_entry_ref(
         return;
     };
     let Some(tarball) = resolution.tarball() else {
+        // The entry of a vendored tarball, by its key, with an integrity
+        // and no tarball: what pnpm 11.0.0 to 11.0.2 write when they
+        // resolve a `file:` tarball themselves (11.0.3 and later, and pnpm
+        // 9, 10 and 12, keep the tarball). The override and the importer
+        // still route the package to the artifact, so the entry is not
+        // gone; but a frozen install of this lock from an empty store asks
+        // the registry for the release and fails on the vendored
+        // integrity. It is withheld: not attested, kept by the prune, and
+        // written again by the next vendored run.
+        let vendored = match classify_pnpm_key(key) {
+            PnpmKey::V9File { path, .. } | PnpmKey::LegacyFile { path } => {
+                ctx.locate(path, LocateOpts::LITERAL_CHECKED).vendored
+            }
+            PnpmKey::Registry { .. } | PnpmKey::Other => None,
+        };
+        if let Some(vref) = vendored.filter(|_| resolution.integrity().is_some()) {
+            out.diag(
+                DIAG_REF_INVALID,
+                file,
+                format!(
+                    "{label}: packages entry {key:?} names the vendored artifact of patch {} \
+                     but {PNPM_TARBALL_DROPPED} (pnpm 11.0.0 to 11.0.2 write the entry of a \
+                     `file:` tarball so when they rewrite the lock; pnpm 11.0.3 and later keep \
+                     the tarball). A frozen install of this lock from an empty store asks the \
+                     registry for the release and fails on the vendored integrity \
+                     (ERR_PNPM_TARBALL_INTEGRITY); not counted. Re-run `socket-patch scan \
+                     --mode vendored` or `socket-patch vendor` to write the entry again, and \
+                     commit the lock",
+                    vref.uuid
+                ),
+            );
+            out.withheld.push(super::Recognized {
+                uuid: vref.uuid,
+                mode: WiringMode::Vendored,
+                file: PathBuf::from(file),
+            });
+            return;
+        }
         // A plain registry entry (integrity only) or a directory/git dep.
         out.resolved_elsewhere_in(file, tree.part, pnpm_registry_key_purl(key));
         copies.extend(pnpm_file_copy(package, true));
@@ -5079,6 +5122,84 @@ mod tests {
         let live = p.discover().await;
         assert!(live.vendor_entry_live(p.root(), &entry).await);
         assert_eq!(live.vendor_entry_in_use(p.root(), &entry).await, Some(true));
+    }
+
+    /// pnpm 11.0.0 to 11.0.2 write the lock entry of a `file:` tarball
+    /// without its `tarball` when they rewrite the lock (measured against
+    /// real pnpm: 11.0.2 drops it, 11.0.3 keeps it). The override and the
+    /// importer still route the package to the artifact, but a frozen
+    /// install of that lock from an empty store asks the registry for the
+    /// release and fails on the vendored integrity. Such an entry was read
+    /// as a `file:` directory of the user's, so nothing kept the ledger
+    /// entry: `scan --mode vendored` skipped it as no longer used, and
+    /// `scan --prune` reverted the patch. It is dead to the liveness gate
+    /// and still wiring to the prune GC, with a reason that names the
+    /// cause and the remedy. A `file:` directory is not taken for one.
+    #[tokio::test]
+    async fn pnpm_entry_without_its_tarball_is_dead_but_kept_by_the_prune_gc() {
+        let rel = format!(".socket/vendor/npm/{UUID_B}/left-pad-1.3.0.tgz");
+        let entry: crate::vendor::state::VendorEntry = serde_json::from_value(serde_json::json!({
+            "ecosystem": "npm",
+            "basePurl": "pkg:npm/left-pad@1.3.0",
+            "uuid": UUID_B,
+            "artifact": { "path": rel, "sha256": "" },
+            "wiring": [{ "file": "pnpm-lock.yaml", "kind": "lock", "action": "added" }],
+        }))
+        .unwrap();
+        let p = Project::new();
+        p.write(
+            "package.json",
+            format!(r#"{{"name":"app","pnpm":{{"overrides":{{"left-pad@1.3.0":"file:{rel}"}}}}}}"#),
+        );
+        let wired = pnpm_vendored_lock("");
+        let dropped = wired.replace(&format!(", tarball: file:{rel}"), "");
+        assert_ne!(dropped, wired);
+
+        p.write("pnpm-lock.yaml", &dropped);
+        let dead = p.discover().await;
+        assert_refs(&dead, &[]);
+        assert!(dead.shadowed.is_empty() && dead.unattested.is_empty());
+        assert!(!dead.vendor_entry_live(p.root(), &entry).await);
+        assert_eq!(
+            dead.vendor_entry_liveness(p.root(), &entry).await,
+            Some(false)
+        );
+        assert_eq!(dead.vendor_entry_in_use(p.root(), &entry).await, Some(true));
+        assert_eq!(dead.withheld.len(), 1);
+        assert!(dead.pnpm_override_undeclared(UUID_B).is_none());
+        let detail = &dead
+            .pnpm_tarball_dropped(UUID_B)
+            .expect("the entry's own diagnostic")
+            .detail;
+        for part in [
+            "pnpm-lock.yaml: packages entry",
+            UUID_B,
+            "records no tarball for it",
+            "pnpm 11.0.3 and later keep the tarball",
+            "ERR_PNPM_TARBALL_INTEGRITY",
+            "socket-patch scan --mode vendored",
+        ] {
+            assert!(detail.contains(part), "{part:?} is missing: {detail}");
+        }
+
+        // With its tarball the entry is a ref again.
+        p.write("pnpm-lock.yaml", &wired);
+        let live = p.discover().await;
+        assert!(live.vendor_entry_live(p.root(), &entry).await);
+        assert!(live.withheld.is_empty() && live.pnpm_tarball_dropped(UUID_B).is_none());
+
+        // A `file:` directory dependency records no tarball either, and no
+        // integrity: it is the user's, as before.
+        p.write(
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      left-pad:\n        \
+             specifier: file:../lp\n        version: file:../lp\n\npackages:\n\n  \
+             left-pad@file:../lp:\n    resolution: {directory: ../lp, type: directory}\n\n\
+             snapshots:\n\n  left-pad@file:../lp: {}\n",
+        );
+        let directory = p.discover().await;
+        assert!(directory.withheld.is_empty());
+        assert!(directory.pnpm_tarball_dropped(UUID_B).is_none());
     }
 
     /// Which pnpm reads the overrides comes from the pins package.json

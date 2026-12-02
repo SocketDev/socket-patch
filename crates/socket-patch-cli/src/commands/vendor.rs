@@ -608,10 +608,11 @@ pub(crate) async fn dispatch_revert_one_opts(
 /// * a pnpm lock wires the artifact through an override the project's
 ///   settings do not declare, so pnpm does not install that lock (#2382):
 ///   the extractor's own diagnostic, which names the file and the remedy;
-/// * a pnpm lock still names the artifact, but its entry is not one pnpm
-///   installs from (pnpm 11.0.0 to 11.0.2 rewrite the entry of a `file:`
-///   tarball without its `tarball`): name the lock, since "no lockfile
-///   references it" would be false;
+/// * a pnpm lock still names the artifact in an entry that records no
+///   tarball (pnpm 11.0.0 to 11.0.2 rewrite the entry of a `file:` tarball
+///   so): the extractor's own diagnostic again, since "no lockfile
+///   references it, a fresh install gets the unpatched package" would be
+///   false twice over;
 /// * otherwise a relock dropped the reference while the package stayed.
 async fn unwired_check_failure(
     discovery: &socket_patch_core::vex::discover::Discovery,
@@ -654,6 +655,12 @@ async fn unwired_check_failure(
     if let Some(diag) = discovery.pnpm_override_undeclared(&entry.uuid) {
         return format!("wiring incomplete: {}", diag.detail);
     }
+    // A pnpm lock still names the artifact in an entry that records no
+    // tarball (pnpm 11.0.0 to 11.0.2 rewrite it so): the lock is not gone,
+    // and an install of it fails instead of getting the unpatched package.
+    if let Some(diag) = discovery.pnpm_tarball_dropped(&entry.uuid) {
+        return format!("wiring incomplete: {}", diag.detail);
+    }
     // Only the npm-family and Python extractors record every lock entry
     // (`resolved_elsewhere`), so only there does "no lock resolves it"
     // prove the dependency is gone rather than unreadable.
@@ -679,35 +686,6 @@ async fn unwired_check_failure(
                  unpatched package or fails; re-lock the project (e.g. `uv lock`), then \
                  re-run `socket-patch vendor` to rewire it or `socket-patch vendor --revert` \
                  to finish unwinding it"
-            );
-        }
-    }
-    // A pnpm lock that still names the artifact, though not as an entry
-    // pnpm installs from. pnpm 11.0.0 to 11.0.2 leave one: they write the
-    // entry of a `file:` tarball without its `tarball` when they rewrite
-    // the lock, and a frozen install of that lock fails on the integrity
-    // instead of installing the package.
-    if entry.ecosystem == "npm" {
-        let locks: Vec<String> = discovery
-            .recognized_files(
-                &entry.uuid,
-                socket_patch_core::vex::discover::WiringMode::Vendored,
-            )
-            .into_iter()
-            .filter(|file| {
-                file.file_name()
-                    .is_some_and(|name| name == "pnpm-lock.yaml")
-            })
-            .map(|file| file.display().to_string())
-            .collect();
-        if !locks.is_empty() {
-            return format!(
-                "wiring incomplete: {} still names {dir}, but not as an entry pnpm installs \
-                 from, so a fresh install fails or gets the unpatched package (pnpm 11.0.0 to \
-                 11.0.2 write the lock entry without its tarball when they rewrite the lock; \
-                 pnpm 11.0.3 and later keep it); re-run `socket-patch scan --mode vendored` or \
-                 `socket-patch vendor` to rewire it",
-                locks.join(", ")
             );
         }
     }

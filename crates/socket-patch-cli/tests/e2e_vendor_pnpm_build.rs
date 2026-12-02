@@ -1077,6 +1077,14 @@ fn assert_manifestless_vendored_vex(
                 "[{tag}] this pnpm is listed as dropping the tarball when it writes the lock:\n\
                  {relocked}"
             );
+            // With the patched tree still installed, and without it.
+            let not_attested = |state: &str| {
+                let out = run_vex(&bin, fresh, &VexRun::online(&api));
+                assert_ne!(out.code, Some(0), "[{tag}] relocked, {state}: {out}");
+                assert_absent(out.doc.as_ref(), purl);
+                assert_not_attested(&out.envelope, purl, "vendor_unwired");
+            };
+            not_attested("the patched tree installed");
             let empty = fresh.with_file_name("store-relocked");
             std::fs::remove_dir_all(fresh.join("node_modules")).unwrap();
             let frozen = corepack(
@@ -1090,19 +1098,19 @@ fn assert_manifestless_vendored_vex(
                     empty.to_str().unwrap(),
                 ],
             );
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&frozen.stdout),
+                String::from_utf8_lossy(&frozen.stderr)
+            );
+            // Offline pnpm has no tarball to take; online it is the
+            // registry's, which fails the vendored integrity.
             assert!(
-                !frozen.status.success(),
-                "[{tag}] a frozen install of the lock pnpm rewrote must fail from an empty \
-                 store: {frozen:?}"
+                !frozen.status.success() && said.contains("TARBALL"),
+                "[{tag}] a frozen install of the lock pnpm rewrote must fail for want of the \
+                 tarball, from an empty store: {said}"
             );
-            let out = run_vex(&bin, fresh, &VexRun::online(&api));
-            assert_ne!(
-                out.code,
-                Some(0),
-                "[{tag}] relocked without a tarball: {out}"
-            );
-            assert_absent(out.doc.as_ref(), purl);
-            assert_not_attested(&out.envelope, purl, "vendor_unwired");
+            not_attested("no tree installed");
             eprintln!(
                 "VEX-CELL vendored [{tag}] lock-only-revert(overrides kept): not attested, pnpm \
                  rewrote the lock without the tarball"

@@ -273,8 +273,10 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   fails on the vendored integrity (`ERR_PNPM_TARBALL_INTEGRITY`), so it
   never installs the unpatched package. `vendor --check` fails the entry
   (`wiring incomplete`, naming the lock) and `vex` omits it
-  (`vendor_unwired`). Running `socket-patch scan --mode vendored` again
-  writes the entry back; pnpm 11.0.3 or later keeps it.
+  (`vendor_unwired`). The entry still counts as in use: `scan --prune`
+  keeps the vendored patch, and running `socket-patch scan --mode
+  vendored` again writes the entry back, with or without an installed
+  tree. pnpm 11.0.3 or later keeps it.
   **One mode for a package and its dependency.** pnpm 12.23 and newer refuse
   a lock in which a package fetched from a hosted patch depends on a local
   file (`ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`), on every install, frozen or

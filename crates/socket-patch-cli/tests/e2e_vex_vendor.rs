@@ -3132,14 +3132,41 @@ fn pnpm_lock_entry_rewritten_without_its_tarball_is_not_attested() {
     let (code, said) = check();
     assert_eq!(code, Some(1), "{said}");
     for part in [
-        "wiring incomplete: pnpm-lock.yaml still names",
+        "wiring incomplete: pnpm-lock.yaml: packages entry",
         uuid,
-        "pnpm 11.0.3 and later keep it",
+        "records no tarball for it",
+        "pnpm 11.0.3 and later keep the tarball",
+        "ERR_PNPM_TARBALL_INTEGRITY",
         "socket-patch scan --mode vendored",
     ] {
         assert!(said.contains(part), "{part:?} is missing: {said}");
     }
-    assert!(!said.contains("wiring missing"), "{said}");
+    assert!(
+        !said.contains("wiring missing") && !said.contains("gets the unpatched package"),
+        "{said}"
+    );
+
+    // A lock that pnpm resolved from the registry again and that keeps only
+    // the override line is another state: no pnpm release is to blame, and
+    // the message must not name one.
+    std::fs::write(
+        cwd.join("pnpm-lock.yaml"),
+        format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+             excludeLinksFromLockfile: false\n\noverrides:\n  foo@1.0.0: file:{rel}\n\n\
+             importers:\n\n  .:\n    dependencies:\n      foo:\n        specifier: 1.0.0\n        \
+             version: 1.0.0\n\npackages:\n\n  foo@1.0.0:\n    \
+             resolution: {{integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}}\n\n\
+             snapshots:\n\n  foo@1.0.0: {{}}\n"
+        ),
+    )
+    .unwrap();
+    let (code, said) = check();
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        !said.contains("11.0."),
+        "no pnpm release caused this: {said}"
+    );
 }
 
 /// REVIEW (#1033, audit B04): a pnpm lock that also holds a package with

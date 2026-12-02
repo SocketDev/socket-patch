@@ -55,7 +55,11 @@ entry of a `file:` tarball without its `tarball` (measured: 11.0.2 drops it,
 that lock from an empty store then fails (`ERR_PNPM_TARBALL_INTEGRITY` online,
 no tarball offline), so the cell expects `vex` to omit the patch as
 `vendor_unwired` there, and the matrix pins 11.0.0 and 11.0.3 as the two sides
-of the boundary. Running the scan again writes the entry back.
+of the boundary. The lock reader takes such an entry for the vendored one
+it is (by its key, with an integrity and no tarball), not for a `file:`
+directory of the user's: the patch is not attested, `scan --prune` keeps
+it, and running the scan again writes the entry back. Before that, a prune
+on a checkout with no installed tree reverted the patch.
 
 Captured locks under `crates/socket-patch-core/tests/fixtures/pnpm-hosted/`
 keep grammar coverage in ordinary offline tests. Additional tests cover
