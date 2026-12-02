@@ -1499,7 +1499,7 @@ async fn read_go_workspace(
             let mut touched: Vec<std::path::PathBuf> =
                 root.ancestors().map(|dir| dir.join("go.work")).collect();
             if let Loaded::Workspace(ws) = &loaded {
-                touched.push(ws.work_dir().join("go.work.sum"));
+                touched.push(go_workspace::sum_file(&ws.work_file));
                 for member in &ws.members {
                     touched.push(member.dir.join("go.mod"));
                     touched.push(member.dir.join("go.sum"));
