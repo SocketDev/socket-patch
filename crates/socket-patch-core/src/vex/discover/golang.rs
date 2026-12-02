@@ -494,9 +494,10 @@ struct Workspace {
     /// is a member).
     sum_files: Vec<String>,
     /// The other sum files go verifies against, as the loader read them:
-    /// the governing `go.work.sum` and out-of-root members' `go.sum`, when
-    /// they lie inside the repository. `(text, whether its zip lines show
-    /// the selection)`.
+    /// the governing work file's sum file ([`go_workspace::sum_file`]: an
+    /// ancestor's `go.work.sum`, or `ci.work.sum` for a `GOWORK` naming
+    /// `ci.work`) and out-of-root members' `go.sum`, when they lie inside
+    /// the repository. `(text, whether its zip lines show the selection)`.
     outside_sums: Vec<(String, bool)>,
     /// The project root the model's paths are matched against (empty in
     /// memory, where the model's paths are root-relative).

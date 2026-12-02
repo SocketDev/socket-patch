@@ -1109,9 +1109,11 @@ fn golang_go_work_replace_pinned_by_root_go_sum_attests() {
 /// - a `go.work.sum` go cannot parse is not read, so the pin in `go.sum`
 ///   still attests;
 /// - a `ci.work.sum` go cannot parse stops the build, so nothing attests;
-/// - the zip line in `ci.work.sum` (where go writes it) is the pin;
-/// - the zip line in `go.work.sum` alone pins nothing: `go.sum` holds only
-///   the `/go.mod` line, which is never the basis in a workspace.
+/// - the zip line in `ci.work.sum` (where go writes it, and checks the
+///   download against it) is the pin;
+/// - the zip line in `go.work.sum` alone pins nothing (go builds whatever
+///   the proxy serves and records it in `ci.work.sum`): `go.sum` holds
+///   only the `/go.mod` line, which is never the basis in a workspace.
 #[test]
 fn golang_named_gowork_reads_its_own_sum_file() {
     let m = go_socket_module(U);
@@ -1177,7 +1179,7 @@ fn golang_named_gowork_reads_its_own_sum_file() {
             let attested = run.code == Some(0);
             if attested != omitted.is_none() {
                 wrong.push(format!(
-                    "{what}: attested {attested}, go builds the pin {}",
+                    "{what}: attested {attested}, want {}",
                     omitted.is_none()
                 ));
                 continue;
