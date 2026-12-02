@@ -182,7 +182,8 @@ fn grant_tokens_in(url: &str, path: Range<usize>, spans: &mut Vec<Range<usize>>)
 /// first `?` or `#`, and those of the path behind each `://` in it, so
 /// that a URL nested in another, or joined to it, is read for its own
 /// token. Such a path ends at the next `?`, `#` or `&` (a nested URL can
-/// be a query value), or where the next `://` begins.
+/// be a query value), or where the next URL begins: before its scheme,
+/// and before the `,` or `;` that joins it to this one.
 fn grant_token_spans(url: &str) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
     let start = authority_span(url).end;
@@ -191,7 +192,10 @@ fn grant_token_spans(url: &str) -> Vec<Range<usize>> {
     grant_tokens_in(url, own.clone(), &mut spans);
     let mut seps = url.match_indices("://").map(|(sep, _)| sep).peekable();
     while let Some(sep) = seps.next() {
-        let limit = seps.peek().copied().unwrap_or(url.len());
+        let limit = seps.peek().map_or(url.len(), |&next| {
+            let scheme = scheme_start(url, sep + 3, next);
+            scheme - usize::from(scheme > sep + 3 && url[..scheme].ends_with([',', ';']))
+        });
         let start = authority_at(url, sep + 3).end.min(limit);
         let len = url[start..limit]
             .find(['?', '#', '&'])
@@ -386,11 +390,11 @@ fn scheme_start(text: &str, floor: usize, sep: usize) -> usize {
 /// userinfo ([`ends_userinfo`]) and the brackets of an IPv6 host. A URL
 /// nested in this one (`…?url=https://user:token@host/…`) has its own.
 ///
-/// It also ends where the next element of a `,`- or `;`-joined list
-/// begins (a GOPROXY value: `https://a,https://u:p@b,direct`): at the
-/// separator before the next `scheme://`. A `scheme://` after anything
-/// else (`?next=https://…`) is part of the URL, so a query secret after
-/// it stays in its query.
+/// It also ends where the next element of a comma-joined list begins (a
+/// GOPROXY value: `https://a,https://u:p@b,direct`): at the `,` before
+/// the next `scheme://`. A `scheme://` after anything else
+/// (`?next=https://…`, a `;`-joined list) is part of the URL, so a query
+/// secret after it stays in its query.
 fn url_end(text: &str, mut sep: usize) -> usize {
     loop {
         let start = sep + 3;
@@ -411,7 +415,7 @@ fn url_end(text: &str, mut sep: usize) -> usize {
             return text.len();
         };
         let scheme = scheme_start(text, start, next);
-        if scheme > start && scheme < next && text[..scheme].ends_with([',', ';']) {
+        if scheme > start && scheme < next && text[..scheme].ends_with(',') {
             return scheme - 1;
         }
         sep = next;
@@ -420,8 +424,8 @@ fn url_end(text: &str, mut sep: usize) -> usize {
 
 /// `text` with every `scheme://…` URL in it passed through [`redact_url`].
 /// Trailing sentence punctuation (`.`, `,`, `;`, `:`) is not taken as part
-/// of a URL, and each element of a `,`- or `;`-joined URL list is its own
-/// URL ([`url_end`]).
+/// of a URL, and each element of a comma-joined URL list is its own URL
+/// ([`url_end`]).
 pub fn redact_urls_in(text: &str) -> Cow<'_, str> {
     if !text.contains("://") {
         return Cow::Borrowed(text);
@@ -842,9 +846,8 @@ mod tests {
         assert_eq!(redact_url(&artifacts), redacted);
     }
 
-    /// A `,`- or `;`-joined URL list (GOPROXY, NuGet's sources) is redacted
-    /// element by element; a URL nested in a query is still part of its
-    /// URL.
+    /// A comma-joined URL list (GOPROXY) is redacted element by element;
+    /// a URL nested in a query is still part of its URL.
     #[test]
     fn every_element_of_a_url_list_is_redacted() {
         assert_eq!(
