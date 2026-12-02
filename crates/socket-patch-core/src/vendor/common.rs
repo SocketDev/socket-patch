@@ -88,10 +88,15 @@ pub(crate) fn synthesized_result(
 }
 
 /// Shared helper the vendor backends delegate to: a [`VendorOutcome::Refused`].
+///
+/// Every URL quoted in `detail` is redacted, as in
+/// [`VendorWarning::new`]: a refusal is the `Cannot vendor …` line and the
+/// `error` of a `--json` event, and what it quotes from a lockfile (a
+/// Cargo source, a yarn lock key, a registry) can carry credentials.
 pub(crate) fn refused(code: &'static str, detail: impl Into<String>) -> VendorOutcome {
     VendorOutcome::Refused {
         code,
-        detail: detail.into(),
+        detail: crate::utils::redact::redact_message(detail.into()),
     }
 }
 
@@ -905,6 +910,47 @@ mod tests {
     use super::*;
 
     use crate::hash::git_sha256::compute_git_sha256_from_bytes;
+
+    /// #2287: a refusal quotes lock text (a Cargo source, a yarn lock key,
+    /// a registry URL), and lands on the terminal, in CI logs and in the
+    /// `--json` events. Whoever builds one gets its URLs redacted, as a
+    /// [`VendorWarning`] does.
+    #[test]
+    fn a_refusal_never_quotes_a_credential() {
+        for (quoted, shown) in [
+            (
+                "git+https://x-access-token:ghp_S3CRET@github.com/acme/cfg-if.git?rev=0123456#0123456789abcdef",
+                "git+https://<redacted>@github.com/acme/cfg-if.git?rev=0123456#0123456789abcdef",
+            ),
+            (
+                "registry+https://bot:S3CRET@cargo.corp.example/index",
+                "registry+https://<redacted>@cargo.corp.example/index",
+            ),
+            (
+                "sparse+https://cargo.corp.example/index/?token=S3CRET",
+                "sparse+https://cargo.corp.example/index/?token=<redacted>",
+            ),
+        ] {
+            let VendorOutcome::Refused { code, detail } = refused(
+                "vendor_source_unsupported",
+                format!("cfg-if@1.0.4 resolves from {quoted}; server patches require the crates.io package"),
+            ) else {
+                panic!("refused() builds a refusal");
+            };
+            assert_eq!(code, "vendor_source_unsupported");
+            assert_eq!(
+                detail,
+                format!("cfg-if@1.0.4 resolves from {shown}; server patches require the crates.io package")
+            );
+        }
+        // Text without a credential is carried as it was written.
+        let VendorOutcome::Refused { detail, .. } =
+            refused("x", "see https://docs.socket.dev/patch for more")
+        else {
+            panic!("refused() builds a refusal");
+        };
+        assert_eq!(detail, "see https://docs.socket.dev/patch for more");
+    }
 
     /// A manifest re-rendered in its own layout is byte-identical to itself
     /// whenever it is in the canonical pretty shape (what yarn / npm write):

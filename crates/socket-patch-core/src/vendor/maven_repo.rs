@@ -1470,7 +1470,7 @@ async fn unpin_unselected(
     let VendorOutcome::Refused { code, detail } = outcome else {
         return outcome;
     };
-    let keep = |detail: String| VendorOutcome::Refused { code, detail };
+    let keep = |detail: String| refused(code, detail);
     if code != super::jvm::sbt_gate::MAVEN_NOT_SELECTED {
         return keep(detail);
     }
