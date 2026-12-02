@@ -50,6 +50,21 @@ pub(crate) fn configured_modules_dirs(project: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// The modules dir that the settings files of `project` itself name
+/// (`modulesDir:` in its `pnpm-workspace.yaml`, else `modules-dir` in its
+/// `.npmrc`), resolved against it like pnpm does and honored only
+/// strictly inside it. Unlike [`configured_modules_dirs`], no directory
+/// above `project` is read and no child is listed: `None` when the
+/// project's own files do not say.
+pub(crate) fn declared_modules_dir(project: &Path) -> Option<PathBuf> {
+    let read = |name: &str| crate::utils::fs::read_regular_to_string_sync(&project.join(name)).ok();
+    let raw = setting_from(
+        read("pnpm-workspace.yaml").as_deref(),
+        read(".npmrc").as_deref(),
+    )?;
+    Some(project.join(super::npm_crawler::resolve_modules_folder(&[], &raw)?))
+}
+
 /// Whether the project holds an installed pnpm store: a [`MODULES_YAML`]
 /// record or a `.pnpm` virtual store in `node_modules` or in one of its
 /// [`configured_modules_dirs`]. The configured dirs are read only when
