@@ -2875,7 +2875,7 @@ fn omission_phrase(reason: &str) -> &'static str {
              name, or a link), so what installs is not what was checked"
         }
         "vendor_lock_pin_mismatch" => {
-            "the lockfile pins the vendored tarball to a sha512 that is not that file's, so \
+            "the lockfile pins the vendored artifact to a sha512 that is not that file's, so \
              an install does not deliver it; re-run socket-patch scan --mode vendored"
         }
         "vendor_path_unsafe" => "the vendored artifact path is unsafe",

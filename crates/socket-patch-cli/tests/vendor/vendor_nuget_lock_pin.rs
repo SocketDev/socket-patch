@@ -98,7 +98,9 @@ fn nuget_lock_pinned_to_other_bytes_is_not_verified() {
         );
     }
     assert!(
-        vex_out.contains("(vendor_lock_pin_mismatch): Fx.Alpha@1.0.0, Fx.Beta@1.0.0"),
+        vex_out.contains("(vendor_lock_pin_mismatch): Fx.Alpha@1.0.0, Fx.Beta@1.0.0")
+            && vex_out.contains("pins the vendored artifact to a sha512")
+            && !vex_out.contains("tarball"),
         "{vex_out}"
     );
 
