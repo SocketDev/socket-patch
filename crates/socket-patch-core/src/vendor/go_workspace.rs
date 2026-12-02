@@ -697,17 +697,11 @@ impl GoWorkspace {
 
     /// What MVS selects over the graph [`GoWorkspace::read_graph`] read,
     /// and whether every go.mod it needed was there; `None` before the
-    /// read. A requirement on a `use` member needs none: go builds that
-    /// module from the member's directory, whose go.mod is already read.
+    /// read.
     pub fn module_graph(&self) -> Option<ModuleGraph> {
         let graph = self.graph.as_ref()?;
         Some(ModuleGraph {
-            complete: graph.iter().all(|(key, dep)| {
-                dep.is_some()
-                    || key
-                        .rsplit_once('@')
-                        .is_some_and(|(path, _)| self.main_module(path).is_some())
-            }),
+            complete: graph.values().all(Option::is_some),
             selected: selected_versions(&self.members, graph),
         })
     }

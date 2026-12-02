@@ -303,17 +303,18 @@ fn locate_module(
 ///   selects it, or the files cannot say (the answer `apply` goes by), so
 ///   a patch the build still links is never lost to the scope.
 ///
-/// `cwd` under a workspace that does not `use` its go.mod is scoped as
-/// the module it is: go refuses to build it there, and its own files are
-/// what `GOWORK=off` builds.
+/// A `use` member another member requires is left out: go builds it from
+/// its directory, never from the cache. `cwd` under a workspace that does
+/// not `use` its go.mod is scoped as the module it is: go refuses to
+/// build it there, and its own files are what `GOWORK=off` builds.
 ///
 /// `None`, and the crawl walks the whole cache, when those files are not
 /// the build's or cannot be read:
 ///
 /// - `-modfile` names another file, with its own `.sum` (go refuses it in
 ///   a workspace);
-/// - go refuses the workspace: an invalid `GOWORK`, or a work file it
-///   cannot read or parse;
+/// - go refuses the workspace: an invalid `GOWORK`, a work file it cannot
+///   read or parse, or one that uses no module;
 /// - a member's go.mod cannot be read, or the member is outside the
 ///   repository root, where no project file is read;
 /// - a sum file is there but cannot be read;
@@ -337,6 +338,9 @@ async fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
             return own_module_scope(cwd).await
         }
     };
+    if ws.members.is_empty() {
+        return None;
+    }
     let mut scope = Vec::new();
     let mut replaces = ws.replaces();
     for member in &ws.members {
@@ -371,6 +375,8 @@ async fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
             Selection::Selected | Selection::Unknown
         )
     }));
+    // go builds a `use` member from its directory, at no version.
+    scope.retain(|(module, _)| ws.main_module(module).is_none());
     Some(scope)
 }
 
@@ -1703,9 +1709,11 @@ mod tests {
             assert_eq!(f.crawl().await, module);
             std::fs::remove_file(f.project.join("go.work")).unwrap();
 
-            // A go.work go cannot parse.
+            // A go.work go cannot parse, and one that uses no module.
             write(&work, "go 1.22\nuse (\n\t./project\n");
             assert_eq!(f.crawl().await, walked);
+            write(&work, "go 1.22\n");
+            assert_eq!(f.crawl_at(&root).await, walked);
 
             // cwd holds a go.mod the workspace does not `use`: go refuses
             // to build it there, and its own files are what it is.
@@ -1946,9 +1954,11 @@ mod tests {
         }
 
         /// Members that require each other, the layout workspaces exist
-        /// for: go builds the required member from its directory and never
-        /// downloads it, so its go.mod is not in the cache. The graph is
-        /// still whole, and a workspace with no sum file is still scoped.
+        /// for, through the directory replace go needs for an unpublished
+        /// version. The graph reads the member's own go.mod, so a
+        /// workspace with no sum file is still scoped; and a copy of the
+        /// member in the cache (a `GOWORK=off` build's) is not crawled,
+        /// since go builds a member from its directory.
         #[tokio::test]
         #[serial_test::serial]
         async fn a_workspace_whose_members_require_each_other_is_scoped() {
@@ -1960,7 +1970,7 @@ mod tests {
             );
             write(
                 &f.project.join("go.mod"),
-                "module example.com/app\n\ngo 1.22\n\nrequire (\n\texample.com/lib v0.0.0\n\tgithub.com/gin-gonic/gin v1.9.1\n)\n",
+                "module example.com/app\n\ngo 1.22\n\nrequire (\n\texample.com/lib v0.0.0\n\tgithub.com/gin-gonic/gin v1.9.1\n)\n\nreplace example.com/lib => ../lib\n",
             );
             write(
                 &root.join("lib/go.mod"),
@@ -1968,6 +1978,7 @@ mod tests {
             );
             f.go_sum(&[("github.com/gin-gonic/gin", "v1.9.1")], &[]);
             f.stage("github.com/gin-gonic/gin", "v1.9.1")
+                .stage("example.com/lib", "v0.0.0")
                 .stage("example.com/unrelated", "v0.1.0");
             write(
                 &f.cache
