@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 use super::listing::{list_dir_sync, ListedEntry};
 use super::types::{CrawledPackage, CrawlerOptions};
 use crate::patch::path_safety;
-use crate::utils::fs::{is_dir_sync, run_blocking};
-use crate::vendor::go_mod_edit;
+use crate::utils::fs::{is_dir_sync, read_regular_to_string, run_blocking};
 use crate::vendor::go_sum_edit::go_sum_lines;
+use crate::vendor::{go_mod_edit, go_workspace};
 
 #[cfg(test)]
 mod oracle;
@@ -105,7 +105,7 @@ impl GoCrawler {
             .is_ok();
 
         // A go.work root with no module of its own builds its members.
-        let has_go_work = crate::vendor::go_workspace::root_work_file(&options.cwd).is_some();
+        let has_go_work = go_workspace::root_work_file(&options.cwd).is_some();
 
         if has_go_mod || has_go_sum || has_go_work {
             return Ok(Self::get_gomodcache().map_or_else(Vec::new, |p| vec![p]));
@@ -117,18 +117,19 @@ impl GoCrawler {
 
     /// Crawl the Go module cache and return all discovered packages.
     ///
-    /// A local project only gets the modules its `go.sum` records and its
-    /// go.mod requires, each looked up in the cache ([`go_sum_scope`],
-    /// [`locate_module`]), so a module another project left in
-    /// `GOMODCACHE` is never crawled and the cache tree is not walked.
-    /// `--global`, `--global-prefix` and a project those two files do not
-    /// speak for ([`go_sum_scope`] lists the cases) walk the whole cache.
+    /// A local project only gets the modules its build's sum files record
+    /// and its go.mod files require, each looked up in the cache
+    /// ([`go_sum_scope`], [`locate_module`]), so a module another project
+    /// left in `GOMODCACHE` is never crawled and the cache tree is not
+    /// walked. `--global`, `--global-prefix` and a project those files do
+    /// not speak for ([`go_sum_scope`] lists the cases) walk the whole
+    /// cache.
     ///
     /// The whole crawl is one blocking-pool task (a module cache holds tens
     /// of thousands of directories; one runtime hop per readdir and stat
     /// dominated the crawl). The walk visits entries in the same
     /// depth-first, readdir order as before so the first-seen PURL dedup
-    /// keeps the same winners; located modules come out in `go.sum` order.
+    /// keeps the same winners; located modules come out in sum-file order.
     pub async fn crawl_all(&self, options: &CrawlerOptions) -> Vec<CrawledPackage> {
         let cache_paths = self
             .get_module_cache_paths(options)
@@ -137,11 +138,13 @@ impl GoCrawler {
         if cache_paths.is_empty() {
             return Vec::new();
         }
-        let project =
-            (!options.global && options.global_prefix.is_none()).then(|| options.cwd.clone());
+        let scope = if options.global || options.global_prefix.is_some() {
+            None
+        } else {
+            go_sum_scope(&options.cwd).await
+        };
 
         run_blocking(move || {
-            let scope = project.as_deref().and_then(go_sum_scope);
             let mut packages = Vec::new();
             let mut seen = HashSet::new();
             for cache_path in &cache_paths {
@@ -267,54 +270,130 @@ fn locate_module(
     })
 }
 
-/// The `(module, version)` of every module-zip line of `<cwd>/go.sum`
-/// (`/go.mod` lines hash only a manifest and are skipped), in file order,
-/// then every `require` of `<cwd>/go.mod` not already listed, sorted. The
+/// The `(module, version)` pairs a local project's crawl looks up in the
+/// cache: [`module_scope`] of every module go builds for it, and for a
+/// workspace the zip lines of `go.work.sum` as well.
+///
+/// The modules built are the project's own in module mode, and every
+/// `use` member of the workspace in effect otherwise
+/// ([`go_workspace::load`], the reader hosted and vendored modes use): a
+/// workspace build selects one version of a module for all its members,
+/// whichever of them the scan runs in. go checks each module zip it links
+/// against those members' `go.sum` files and `go.work.sum`, and records
+/// one no member's `go.sum` lists in `go.work.sum`, so a module that
+/// provides a package to the build has a zip line in one of them or is
+/// required by a member.
+///
+/// `None`, and the crawl walks the whole cache, when those files are not
+/// the build's or cannot be read:
+///
+/// - `-modfile` names another file, with its own `.sum` (go refuses it in
+///   a workspace);
+/// - go refuses the workspace: an invalid `GOWORK`, or a `go.work` it
+///   cannot read or parse;
+/// - `cwd` holds a go.mod the workspace does not `use` (go refuses to
+///   build it there);
+/// - a member's go.mod cannot be read, or the member is outside the
+///   repository root, where no project file is read;
+/// - a `go.sum` or `go.work.sum` is there but cannot be read;
+/// - a module has no `go.sum` and is one [`module_scope`] cannot speak
+///   for.
+async fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
+    if go_workspace::modfile_setting(cwd).is_some() {
+        return None;
+    }
+    let ws = match go_workspace::load(cwd).await {
+        go_workspace::Loaded::None => {
+            let go_mod = read_regular_to_string(&cwd.join("go.mod"))
+                .await
+                .ok()
+                .map(|text| go_mod_edit::normalize_for_read(&text));
+            return module_scope(go_mod.as_deref(), read_sum(&cwd.join("go.sum")).await);
+        }
+        go_workspace::Loaded::Invalid(_) => return None,
+        go_workspace::Loaded::Workspace(ws) => ws,
+    };
+    if ws.member_at(cwd).is_none() && tokio::fs::metadata(cwd.join("go.mod")).await.is_ok() {
+        return None;
+    }
+    let mut scope = Vec::new();
+    for member in &ws.members {
+        let go_sum = match &member.go_sum {
+            Some(text) => SumFile::Text(text.clone()),
+            None => read_sum(&member.dir.join("go.sum")).await,
+        };
+        scope.extend(module_scope(Some(member.go_mod.as_deref()?), go_sum)?);
+    }
+    let work_sum = match &ws.work_sum {
+        Some(text) => SumFile::Text(text.clone()),
+        None => read_sum(&ws.work_dir().join("go.work.sum")).await,
+    };
+    match work_sum {
+        SumFile::Text(text) => scope.extend(zip_lines(&text)),
+        SumFile::Absent => {}
+        SumFile::Unreadable => return None,
+    }
+    Some(scope)
+}
+
+/// A sum file as the scope reads it: its text, or why there is none.
+enum SumFile {
+    Text(String),
+    Absent,
+    /// There, but not readable: it may record more than the scope knows.
+    Unreadable,
+}
+
+async fn read_sum(path: &Path) -> SumFile {
+    match read_regular_to_string(path).await {
+        Ok(text) => SumFile::Text(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SumFile::Absent,
+        Err(_) => SumFile::Unreadable,
+    }
+}
+
+/// The `(module, version)` of every module-zip line of a sum file
+/// (`/go.mod` lines hash only a manifest and are skipped), in file order.
+fn zip_lines(sum: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    go_sum_lines(sum)
+        .filter(|line| !line.go_mod)
+        .map(|line| (line.module.to_string(), line.version.to_string()))
+}
+
+/// One module's share of [`go_sum_scope`]: the [`zip_lines`] of its
+/// `go.sum`, then every `require` of its go.mod (`go_mod`, normalized for
+/// reading; `None` when it cannot be read) not already listed, sorted. The
 /// requires keep a module the project still builds against when its own
 /// go.sum lines are gone: a `replace`d module's go.sum records only the
 /// replacement (the hosted rewrite drops the original's lines, as
 /// `go mod tidy` does).
 ///
-/// A project with no `go.sum` is scoped to its requires alone when they
-/// are the build list: a go.mod that prunes the module graph (go 1.17 or
+/// A module with no `go.sum` is scoped to its requires alone when they
+/// are its build list: a go.mod that prunes the module graph (go 1.17 or
 /// later) requires every module that provides a package to the build, and
 /// one with no requires has no module graph. So a module on the standard
 /// library alone crawls nothing: the modules other projects left in the
 /// cache are not this project's.
 ///
-/// `None`, and the crawl walks the whole cache, when:
-///
-/// - go builds from other files: a Go workspace is in effect
-///   ([`workspace_in_effect`]: its build list spans other modules' `go.sum`
-///   and `go.work.sum`), or `-modfile` names another file, with its own
-///   `.sum`;
-/// - a `go.sum` is there but cannot be read;
-/// - there is no `go.sum` and go.mod cannot be read, or is an older one
-///   with requires: their own requirements are part of its build, and only
-///   the go.mod files in the cache name them.
-fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
-    if workspace_in_effect(cwd) || crate::vendor::go_workspace::modfile_setting(cwd).is_some() {
-        return None;
-    }
-    let go_mod = crate::utils::fs::read_regular_to_string_sync(&cwd.join("go.mod"))
-        .ok()
-        .map(|text| go_mod_edit::normalize_for_read(&text));
-    let required = go_mod.as_deref().map(go_mod_edit::parse_required_versions);
-    let text = match crate::utils::fs::read_regular_to_string_sync(&cwd.join("go.sum")) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let (go_mod, required) = (go_mod.as_deref()?, required.as_ref()?);
+/// `None` when the two files do not speak for the module's build: its
+/// `go.sum` is there but cannot be read, or there is none and go.mod
+/// cannot be read, or is an older one with requires (their own
+/// requirements are part of its build, and only the go.mod files in the
+/// cache name them).
+fn module_scope(go_mod: Option<&str>, go_sum: SumFile) -> Option<Vec<(String, String)>> {
+    let required = go_mod.map(go_mod_edit::parse_required_versions);
+    let text = match go_sum {
+        SumFile::Text(text) => text,
+        SumFile::Absent => {
+            let (go_mod, required) = (go_mod?, required.as_ref()?);
             if !required.is_empty() && !go_mod_edit::prunes_module_graph(go_mod) {
                 return None;
             }
             String::new()
         }
-        Err(_) => return None,
+        SumFile::Unreadable => return None,
     };
-    let mut scope: Vec<(String, String)> = go_sum_lines(&text)
-        .filter(|line| !line.go_mod)
-        .map(|line| (line.module.to_string(), line.version.to_string()))
-        .collect();
+    let mut scope: Vec<(String, String)> = zip_lines(&text).collect();
     if let Some(required) = required {
         let listed: HashSet<(String, String)> = scope.iter().cloned().collect();
         let mut required: Vec<(String, String)> = required
@@ -325,17 +404,6 @@ fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
         scope.extend(required);
     }
     Some(scope)
-}
-
-/// Whether the go command would build `cwd` in workspace mode (or refuses
-/// to build it over an invalid `GOWORK`), resolved as go resolves it.
-/// Only a local (workspace) crawl asks ([`GoCrawler::crawl_all`] skips the
-/// `go.sum` scope under `--global` / `--global-prefix`).
-fn workspace_in_effect(cwd: &Path) -> bool {
-    !matches!(
-        crate::vendor::go_workspace::resolve_in(crate::utils::repo_root::ReadScope::Workspace, cwd),
-        crate::vendor::go_workspace::GoWork::None
-    )
 }
 
 /// Look up each `recorded` module in cache root `cache_path` instead of
@@ -1286,8 +1354,13 @@ mod tests {
             }
 
             async fn crawl(&self) -> Vec<String> {
+                self.crawl_at(&self.project).await
+            }
+
+            /// The sorted purls of a project crawl run in `cwd`.
+            async fn crawl_at(&self, cwd: &Path) -> Vec<String> {
                 let options = CrawlerOptions {
-                    cwd: self.project.clone(),
+                    cwd: cwd.to_path_buf(),
                     global: false,
                     global_prefix: None,
                 };
@@ -1470,53 +1543,160 @@ mod tests {
             assert_eq!(f.crawl().await, walked);
         }
 
-        /// A workspace's build list spans other modules' go.sum files and
-        /// go.work.sum, so a go.work in cwd or an ancestor (GOWORK unset or
-        /// `auto`), or a GOWORK file, keeps the walk; GOWORK=off scopes
-        /// again.
+        /// `GOWORK` decides whose files are the build's: off, the module's
+        /// own; a go.work in cwd or an ancestor (unset or `auto`) or a
+        /// `GOWORK` file, the workspace's. The walk is kept where go refuses
+        /// the workspace or one of its files cannot be read.
         #[tokio::test]
         #[serial_test::serial]
-        async fn a_workspace_keeps_the_walk_unless_gowork_is_off() {
+        async fn a_workspace_go_refuses_or_that_cannot_be_read_keeps_the_walk() {
             let f = Fixture::new();
+            let root = f.project.parent().unwrap().to_path_buf();
             f.stage("github.com/gin-gonic/gin", "v1.9.1")
+                .stage("example.com/raised", "v1.2.0")
                 .stage("example.com/unrelated", "v0.1.0")
                 .go_sum(&[("github.com/gin-gonic/gin", "v1.9.1")], &[]);
-            let scoped = sorted(&["pkg:golang/github.com/gin-gonic/gin@v1.9.1"]);
+            let module = sorted(&["pkg:golang/github.com/gin-gonic/gin@v1.9.1"]);
+            let workspace = sorted(&[
+                "pkg:golang/example.com/raised@v1.2.0",
+                "pkg:golang/github.com/gin-gonic/gin@v1.9.1",
+            ]);
             let walked = sorted(&[
+                "pkg:golang/example.com/raised@v1.2.0",
                 "pkg:golang/example.com/unrelated@v0.1.0",
                 "pkg:golang/github.com/gin-gonic/gin@v1.9.1",
             ]);
-            assert_eq!(f.crawl().await, scoped);
+            assert_eq!(f.crawl().await, module);
             {
                 // `auto` searches like unset: no go.work, no workspace.
                 let _auto = EnvGuard::set("GOWORK", "auto");
-                assert_eq!(f.crawl().await, scoped);
+                assert_eq!(f.crawl().await, module);
             }
 
-            // go.work in an ancestor of cwd.
-            let parent_work = f.project.parent().unwrap().join("go.work");
-            write(&parent_work, "go 1.22\nuse ./project\n");
-            assert_eq!(f.crawl().await, walked);
+            // go.work in an ancestor of cwd, with a go.work.sum beside it.
+            let work = root.join("go.work");
+            let work_sum = root.join("go.work.sum");
+            write(&work, "go 1.22\nuse ./project\n");
+            write(&work_sum, &format!("example.com/raised v1.2.0 {H1}\n"));
+            assert_eq!(f.crawl().await, workspace);
+            {
+                let _auto = EnvGuard::set("GOWORK", "auto");
+                assert_eq!(f.crawl().await, workspace);
+            }
             {
                 let _off = EnvGuard::set("GOWORK", "off");
-                assert_eq!(f.crawl().await, scoped);
+                assert_eq!(f.crawl().await, module);
             }
-            std::fs::remove_file(&parent_work).unwrap();
+            {
+                // A GOWORK file elsewhere is the workspace, not the go.work
+                // above cwd (absolute on every platform: `/x` has no drive
+                // on Windows, so go rejects it as relative).
+                let elsewhere = root.join("elsewhere/go.work");
+                write(&elsewhere, "go 1.22\nuse ../project\n");
+                let _gowork = EnvGuard::set("GOWORK", &elsewhere);
+                assert_eq!(f.crawl().await, module);
+                // go refuses a GOWORK file that is not there.
+                std::fs::remove_file(&elsewhere).unwrap();
+                assert_eq!(f.crawl().await, walked);
+            }
+            {
+                // And a relative one.
+                let _relative = EnvGuard::set("GOWORK", "go.work");
+                assert_eq!(f.crawl().await, walked);
+            }
 
             // go.work in cwd.
             write(&f.project.join("go.work"), "go 1.22\nuse .\n");
-            assert_eq!(f.crawl().await, walked);
-            {
-                let _auto = EnvGuard::set("GOWORK", "auto");
-                assert_eq!(f.crawl().await, walked);
-            }
+            assert_eq!(f.crawl().await, module);
             std::fs::remove_file(f.project.join("go.work")).unwrap();
 
-            // GOWORK naming a file elsewhere (absolute on every platform:
-            // `/x` has no drive on Windows, so go rejects it as relative).
-            let elsewhere = f.project.parent().unwrap().join("elsewhere/go.work");
-            let _gowork = EnvGuard::set("GOWORK", &elsewhere);
+            // A go.work go cannot parse.
+            write(&work, "go 1.22\nuse (\n\t./project\n");
             assert_eq!(f.crawl().await, walked);
+
+            // cwd holds a go.mod the workspace does not `use`.
+            write(&root.join("lib/go.mod"), "module example.com/lib\n");
+            write(&work, "go 1.22\nuse ./lib\n");
+            assert_eq!(f.crawl().await, walked);
+
+            // A member with no go.mod.
+            write(&work, "go 1.22\nuse (\n\t./project\n\t./gone\n)\n");
+            assert_eq!(f.crawl().await, walked);
+
+            // A member's go.sum, then go.work.sum, there and not readable.
+            write(&work, "go 1.22\nuse (\n\t./project\n\t./lib\n)\n");
+            assert_eq!(f.crawl().await, workspace);
+            mkdir(&root.join("lib/go.sum"));
+            assert_eq!(f.crawl().await, walked);
+            std::fs::remove_dir(root.join("lib/go.sum")).unwrap();
+            std::fs::remove_file(&work_sum).unwrap();
+            mkdir(&work_sum);
+            assert_eq!(f.crawl().await, walked);
+            std::fs::remove_dir(&work_sum).unwrap();
+            assert_eq!(f.crawl().await, module);
+
+            // A member with no go.sum whose older go.mod has requires.
+            write(
+                &root.join("lib/go.mod"),
+                "module example.com/lib\n\nrequire example.com/raised v1.2.0\n",
+            );
+            assert_eq!(f.crawl().await, walked);
+        }
+
+        /// A workspace is scoped as a module is, to the sum files go reads
+        /// for it: each `use` member's go.sum and go.work.sum (where a
+        /// workspace build records the modules no member's go.sum lists),
+        /// plus each member's requires. What other projects left in the
+        /// cache is not crawled, from the workspace root or from a member.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_workspace_crawls_only_the_modules_its_sum_files_record() {
+            let f = Fixture::new();
+            let root = f.project.parent().unwrap();
+            write(
+                &root.join("go.work"),
+                "go 1.22\n\nuse (\n\t./project\n\t./lib\n)\n",
+            );
+            // `project`: one zip line, one `/go.mod`-only line.
+            f.go_sum(
+                &[("github.com/gin-gonic/gin", "v1.9.1")],
+                &[("golang.org/x/text", "v0.14.0")],
+            );
+            // `lib`: a zip line of its own, and a require whose sum lines a
+            // replace took away.
+            write(
+                &root.join("lib/go.mod"),
+                "module example.com/lib\n\ngo 1.22\n\nrequire github.com/Azure/azure-sdk-for-go v1.0.0-RC1\n",
+            );
+            write(
+                &root.join("lib/go.sum"),
+                &format!("example.com/lib-dep v1.0.0 {H1}\nexample.com/lib-dep v1.0.0/go.mod {H1}\n"),
+            );
+            // go.work.sum: a module a dependency raised past both members.
+            write(
+                &root.join("go.work.sum"),
+                &format!(
+                    "example.com/raised v1.2.0 {H1}\nexample.com/raised v1.2.0/go.mod {H1}\n\
+                     golang.org/x/net v0.17.0/go.mod {H1}\n"
+                ),
+            );
+            f.stage("github.com/gin-gonic/gin", "v1.9.1")
+                .stage("github.com/gin-gonic/gin", "v1.8.0")
+                .stage("github.com/Azure/azure-sdk-for-go", "v1.0.0-RC1")
+                .stage("golang.org/x/text", "v0.14.0")
+                .stage("golang.org/x/net", "v0.17.0")
+                .stage("example.com/lib-dep", "v1.0.0")
+                .stage("example.com/raised", "v1.2.0")
+                .stage("example.com/unrelated", "v0.1.0");
+            let built = sorted(&[
+                "pkg:golang/example.com/lib-dep@v1.0.0",
+                "pkg:golang/example.com/raised@v1.2.0",
+                "pkg:golang/github.com/Azure/azure-sdk-for-go@v1.0.0-RC1",
+                "pkg:golang/github.com/gin-gonic/gin@v1.9.1",
+            ]);
+            for cwd in [root.to_path_buf(), f.project.clone(), root.join("lib")] {
+                assert_eq!(f.crawl_at(&cwd).await, built, "from {}", cwd.display());
+            }
         }
 
         /// go.sum is project content joined onto the cache root: traversal
