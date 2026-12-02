@@ -4131,9 +4131,10 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
 /// back the Gemfile byte for byte and the lock bundler writes for that
 /// removal on the registry lock.
 ///
-/// Run with the manifest a scan leaves (the patch of the platform that
-/// left is no longer selected) and with the one a `vendor` re-run reads
-/// (that patch is still recorded).
+/// Run as a vendored scan leaves the project (a detached ledger entry,
+/// and a run that no longer selects the patch of the platform that left)
+/// and as a `vendor` re-run finds it (that patch is still in the
+/// manifest).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "host capstone: shells out to a real bundler >= 2.3; the unpinned `test` job \
             skips it, the e2e job runs it with a pinned toolchain via --ignored"]
@@ -4145,7 +4146,7 @@ async fn gem_vendor_platform_gems_stay_vendored_once_when_the_lead_platform_leav
     };
     for narrowed in [true, false] {
         let what = match narrowed {
-            true => "the scan's manifest",
+            true => "a scan's detached entry",
             false => "the full manifest",
         };
         let tmp = tempfile::tempdir().unwrap();
@@ -4246,6 +4247,13 @@ async fn gem_vendor_platform_gems_stay_vendored_once_when_the_lead_platform_leav
             return;
         }
         if narrowed {
+            // A scan's entry is detached: the ledger keeps it whatever the
+            // run's patches are, so it is this run's to replace.
+            let state_path = proj.join(".socket/vendor/state.json");
+            let state = std::fs::read_to_string(&state_path).unwrap();
+            let mut state: serde_json::Value = serde_json::from_str(&state).unwrap();
+            state["entries"][lead.0.as_str()]["detached"] = serde_json::json!(true);
+            std::fs::write(&state_path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
             stage(&sorted[1..]);
         }
 
@@ -4261,6 +4269,16 @@ async fn gem_vendor_platform_gems_stay_vendored_once_when_the_lead_platform_leav
             vendored(),
             (vec![next.clone()], vec![next.1.clone()]),
             "{what}: one ledger entry and one directory, the next platform's"
+        );
+        let env = parse_json_envelope(&stdout);
+        assert_eq!(env["summary"]["failed"], 0, "{what}: nothing failed: {env}");
+        assert!(
+            env["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|e| e["errorCode"] == "vendor_stale_artifact_removed"),
+            "{what}: the run says it removed the first copy: {env}"
         );
         let copy_rel = format!(".socket/vendor/gem/{}/{PLAT}-{PLAT_VERSION}", next.1);
         let gemfile = std::fs::read_to_string(&gemfile_path).unwrap();
