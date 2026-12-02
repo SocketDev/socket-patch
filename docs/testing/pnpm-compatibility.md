@@ -25,14 +25,14 @@ discovery and tarball endpoints are local test servers.
 | 8.0.0, 8.15.9 | 16.20.2 | 6.0, per-peer package resolutions |
 | 9.0.0, 9.15.9 | 24.11.1 | 9.0, packages/snapshots split |
 | 10.0.0, 10.33.0, 10.34.5 | 24.11.1 | 9.0 |
-| 11.0.0, 11.27.0, 12.0.0, 12.4.2 | 24.11.1 | 9.0, hosted URLs require lockfile trust or the registry route |
+| 11.0.0, 11.0.3, 11.27.0, 11.29.0, 12.0.0, 12.4.2, 12.25.1 | 24.11.1 | 9.0, hosted URLs require lockfile trust or the registry route |
 
 This samples each released major from 1 through 12 and important major
 boundaries; it is not an exhaustive test of every historical patch release or
 future release. Pre-lockfile releases cannot use hosted lockfile redirection.
 Vendored mode has a separate compatibility contract in `docs/ecosystems.md`.
 
-The 24 supported versions exercise scan and explicit-UUID hosted entry points, idempotency,
+The 27 supported versions exercise scan and explicit-UUID hosted entry points, idempotency,
 warm installs, verified VEX, a clean reinstall, a fresh frozen install with a
 dead registry and empty store, an ordinary install, byte-exact rollback,
 lock-only discovery, and rejection of tampered hosted tarballs. pnpm >=6 also
@@ -45,6 +45,17 @@ unchanged and no successful redirect recorded. Its installer removes the
 hosted URL even on a frozen install. For early shrinkwrapVersion 3 locks with
 no positive minor version, upgrade to a tested release (1.43.1 or newer) and
 regenerate the lock before redirecting, or use installed-file agent mode.
+
+The same matrix runs the vendored suite (`e2e_vendor_pnpm_build`) on each
+version. One of its cells puts the lock back as it was while the overrides
+stay, lets a plain `pnpm install` write the lock again, and expects `vex` to
+attest once more. pnpm 11.0.0 to 11.0.2 are the exception: they write the
+entry of a `file:` tarball without its `tarball` (measured: 11.0.2 drops it,
+11.0.3 keeps it, as do 9.0.0 to 10.34.9 and 12.0.0 on). A frozen install of
+that lock from an empty store then fails (`ERR_PNPM_TARBALL_INTEGRITY` online,
+no tarball offline), so the cell expects `vex` to omit the patch as
+`vendor_unwired` there, and the matrix pins 11.0.0 and 11.0.3 as the two sides
+of the boundary. Running the scan again writes the entry back.
 
 Captured locks under `crates/socket-patch-core/tests/fixtures/pnpm-hosted/`
 keep grammar coverage in ordinary offline tests. Additional tests cover

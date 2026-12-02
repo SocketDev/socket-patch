@@ -141,6 +141,20 @@ fn keeps_relative_file_overrides(pm: &str) -> bool {
     matches!(parts.as_slice(), [7, minor, _] if *minor <= 17)
 }
 
+/// pnpm 11.0.0-11.0.2 write the lock entry of a `file:` tarball without its
+/// `tarball` when they resolve it themselves (measured 2026-12-01: 11.0.2
+/// drops it, 11.0.3 keeps it, as do 9.0.0-10.34.9 and 12.0.0 on). The lock
+/// then names the artifact in its key, importer and override, but a frozen
+/// install of it from an empty store asks the registry for the release and
+/// fails on the vendored integrity (`ERR_PNPM_TARBALL_INTEGRITY`).
+fn drops_file_tarball_on_relock(pm: &str) -> bool {
+    let Some(v) = pm.strip_prefix("pnpm@") else {
+        return false;
+    };
+    let parts: Vec<u32> = v.split('.').filter_map(|p| p.parse().ok()).collect();
+    matches!(parts.as_slice(), [11, 0, patch] if *patch <= 2)
+}
+
 /// pnpm 9.0.0-9.0.4: the last releases that absolutize a `file:` override's
 /// importer specifier (measured 2026-09-22: 9.0.4 refuses the relative
 /// spelling under `--frozen-lockfile`, 9.0.5 accepts it).
@@ -1049,13 +1063,65 @@ fn assert_manifestless_vendored_vex(
             patched,
             "[{tag}] a plain install must re-apply the overrides (vendored bytes)"
         );
-        // The lock pnpm just rewrote wires the artifact again.
-        let out = run_vex(&bin, fresh, &VexRun::online(&api));
-        assert_eq!(out.code, Some(0), "[{tag}] reinstalled: {out}");
-        assert_attested(out.doc(), purl, UUID, Marker::Vendored, VENDOR_VULNS);
-        eprintln!(
-            "VEX-CELL vendored [{tag}] lock-only-revert(overrides kept): attested once reinstalled"
-        );
+        let relocked = std::fs::read_to_string(&lock).unwrap();
+        if drops_file_tarball_on_relock(pm) {
+            // This pnpm wrote the entry without its tarball. The installed
+            // tree holds the vendored bytes, but the lock no longer says
+            // where the package comes from: a frozen install of it from an
+            // empty store fails (offline it has no tarball to take, online
+            // the registry's fails the vendored integrity). So the lock
+            // wires nothing an install is sure to consume, and nothing is
+            // attested until the entry is written again.
+            assert!(
+                !relocked.contains("tarball: file:"),
+                "[{tag}] this pnpm is listed as dropping the tarball when it writes the lock:\n\
+                 {relocked}"
+            );
+            let empty = fresh.with_file_name("store-relocked");
+            std::fs::remove_dir_all(fresh.join("node_modules")).unwrap();
+            let frozen = corepack(
+                fresh,
+                pm,
+                &[
+                    "install",
+                    "--frozen-lockfile",
+                    "--offline",
+                    "--store-dir",
+                    empty.to_str().unwrap(),
+                ],
+            );
+            assert!(
+                !frozen.status.success(),
+                "[{tag}] a frozen install of the lock pnpm rewrote must fail from an empty \
+                 store: {frozen:?}"
+            );
+            let out = run_vex(&bin, fresh, &VexRun::online(&api));
+            assert_ne!(
+                out.code,
+                Some(0),
+                "[{tag}] relocked without a tarball: {out}"
+            );
+            assert_absent(out.doc.as_ref(), purl);
+            assert_not_attested(&out.envelope, purl, "vendor_unwired");
+            eprintln!(
+                "VEX-CELL vendored [{tag}] lock-only-revert(overrides kept): not attested, pnpm \
+                 rewrote the lock without the tarball"
+            );
+        } else {
+            // The lock pnpm just rewrote wires the artifact again (pnpm
+            // 9 and later write the tarball beside the integrity).
+            assert!(
+                pnpm_major(pm).is_none_or(|major| major < 9) || relocked.contains("tarball: file:"),
+                "[{tag}] the lock pnpm rewrote must record the tarball:\n{relocked}"
+            );
+            let out = run_vex(&bin, fresh, &VexRun::online(&api));
+            assert_eq!(out.code, Some(0), "[{tag}] reinstalled: {out}");
+            assert_attested(out.doc(), purl, UUID, Marker::Vendored, VENDOR_VULNS);
+            eprintln!(
+                "VEX-CELL vendored [{tag}] lock-only-revert(overrides kept): attested once \
+                 reinstalled"
+            );
+        }
         std::fs::write(&lock, &lock_wired).unwrap();
     });
     eprintln!("MANIFEST-LESS VENDORED VEX OK ({tag})");
