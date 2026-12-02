@@ -1162,7 +1162,7 @@ async fn poetry_revendors_to_a_superseding_patch_over_a_patched_venv() {
 /// ejects the hosted pin: A's record comes from the API, never the
 /// manifest or the venv, and the project ends up vendored at A.
 /// (`scan --mode vendored` is how to move to B; the superseded-install
-/// rule it relies on is covered by `hosted_pin_marks_a_pypi_install_superseded`.)
+/// rule it relies on is covered by `probe_miss_only_drops_a_record_with_siblings`.)
 #[tokio::test]
 async fn hosted_to_vendored_ejects_the_hosted_pin_over_a_hosted_venv() {
     let lanes: [(&str, StageFn); 3] = [
