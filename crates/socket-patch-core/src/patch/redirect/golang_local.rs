@@ -40,7 +40,7 @@ use crate::patch::path_safety;
 use crate::utils::socket_dir::remove_tree_and_prune;
 use crate::vendor::go_build_list::{self, Selection};
 use crate::vendor::go_mod_edit::{
-    self, read_replace_entries, replace_target_path, ReplaceEntry, ReplaceOwner, GO_PATCHES_DIR,
+    self, read_replace_entries, replace_target_path, ReplaceOwner, GO_PATCHES_DIR,
 };
 use crate::vendor::PackageSource;
 
@@ -531,7 +531,7 @@ pub async fn remove_go_redirect(
         .map_err(std::io::Error::other)?;
 
     if !dry_run {
-        forget_saved_sums(project_root, &dropped, module, version, target, owner).await;
+        crate::vendor::go_sum_backup::forget(project_root, &dropped).await;
         let copy_dir = copy_dir_for(project_root, base_rel, module, version);
         // Ignore NotFound. Prunes the emptied `<host>/<org>/` levels and
         // `go-patches/` itself when this was its last module, stopping at
@@ -540,33 +540,6 @@ pub async fn remove_go_redirect(
         let _ = remove_tree_and_prune(&copy_dir, &project_root.join(SOCKET_DIR)).await;
     }
     Ok(())
-}
-
-/// Forget the go.sum lines saved for a copy that is being removed. With
-/// directives that pointed at it (`dropped`), theirs: the drop has put
-/// them back where the build still wants them. With none (a bump moved the
-/// module's one directive to another version), the lines saved under the
-/// record's own `module` and `version`, which nothing would put back.
-async fn forget_saved_sums(
-    project_root: &Path,
-    dropped: &[ReplaceEntry],
-    module: &str,
-    version: &str,
-    target: String,
-    owner: ReplaceOwner,
-) {
-    if !dropped.is_empty() {
-        return crate::vendor::go_sum_backup::forget(project_root, dropped).await;
-    }
-    let own = ReplaceEntry {
-        module: module.to_string(),
-        version: Some(version.to_string()),
-        path: Some(target),
-        rhs_module: None,
-        rhs_version: None,
-        owner: Some(owner),
-    };
-    crate::vendor::go_sum_backup::forget(project_root, &[own]).await;
 }
 
 /// What [`reconcile_go_redirects`] did: the PURLs whose redirects it
@@ -663,8 +636,8 @@ pub async fn reconcile_go_redirects(
             // at ANOTHER version (a bump whose apply hasn't succeeded), and a
             // dangling `replace` target bricks every `go build`. Drop it with
             // the copy (directive first, same order as `remove_go_redirect`).
-            // Path-exact on purpose: a directive already repointed at the
-            // desired version's copy is never touched.
+            // Keyed by the copy on purpose: a directive already repointed at
+            // the desired version's copy is never touched.
             if let Some((module, version)) = parse_golang_purl(&purl) {
                 let (module, version) = (module.as_ref(), version.as_ref());
                 // (a) kept this module's directive: keep its copies too.
@@ -696,9 +669,7 @@ pub async fn reconcile_go_redirects(
                     }
                 }
                 if !dry_run {
-                    let owner = ReplaceOwner::GoPatches;
-                    forget_saved_sums(project_root, &pointing, module, version, target, owner)
-                        .await;
+                    crate::vendor::go_sum_backup::forget(project_root, &pointing).await;
                 }
             }
             if !dry_run {
@@ -2137,15 +2108,8 @@ mod tests {
         // `go mod tidy` under a directory replace drops the module's sums;
         // the copy of them saved beside the copies is what an undo restores.
         tokio::fs::write(root.join("go.sum"), "").await.unwrap();
-        // The lines saved for the version the project moved off are still
-        // there beside them: the bump rewrote the directive, not the file.
         let saved = root.join(GO_PATCHES_DIR).join(".upstream-go.sum");
         assert_eq!(tokio::fs::read_to_string(&saved).await.unwrap(), sums);
-        let stale_sums =
-            "github.com/foo/bar v1.3.0 h1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb=\n";
-        tokio::fs::write(&saved, format!("{stale_sums}{sums}"))
-            .await
-            .unwrap();
         let stale = root.join(".socket/go-patches/github.com/foo/bar@v1.3.0");
         tokio::fs::create_dir_all(&stale).await.unwrap();
         tokio::fs::write(stale.join("bar.go"), PATCHED)
@@ -2173,11 +2137,10 @@ mod tests {
                 "dry_run={dry_run}: the replace of v1.4.2 stays"
             );
             assert_eq!(stale.exists(), dry_run, "the stale record's own copy");
-            let kept = if dry_run { stale_sums } else { "" };
             assert_eq!(
                 tokio::fs::read_to_string(&saved).await.unwrap(),
-                format!("{kept}{sums}"),
-                "dry_run={dry_run}: the stale record's saved lines go with it"
+                sums,
+                "dry_run={dry_run}: the lines saved for v1.4.2 stay saved"
             );
         }
         assert!(root
@@ -2202,64 +2165,6 @@ mod tests {
                 .unwrap(),
             sums
         );
-        assert!(
-            !root.join(GO_PATCHES_DIR).exists(),
-            "nothing of either record is left under .socket/go-patches/"
-        );
-    }
-
-    /// The undo forgets only saved lines it could put back. A directive
-    /// with no version on its left is dropped with the copy it points at,
-    /// but the restore cannot key its lines, so they stay saved.
-    #[tokio::test]
-    async fn test_remove_keeps_saved_sums_it_could_not_restore() {
-        let (dir, blobs, pristine, files, _after) = fixture().await;
-        let root = dir.path();
-        let sums = "github.com/foo/bar v1.4.2 h1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=\n";
-        tokio::fs::write(root.join("go.sum"), sums).await.unwrap();
-        let sources = PatchSources::blobs_only(&blobs);
-        let result = apply_go_redirect(
-            PURL,
-            MODULE,
-            VERSION,
-            &pristine,
-            root,
-            GO_PATCHES_DIR,
-            &files,
-            &sources,
-            false,
-            MismatchPolicy::Warn,
-        )
-        .await;
-        assert!(result.success, "setup apply failed: {:?}", result.error);
-        tokio::fs::write(root.join("go.sum"), "").await.unwrap();
-        let go_mod = tokio::fs::read_to_string(root.join("go.mod"))
-            .await
-            .unwrap();
-        let versionless = go_mod.replace(
-            "replace github.com/foo/bar v1.4.2 =>",
-            "replace github.com/foo/bar =>",
-        );
-        assert_ne!(versionless, go_mod);
-        tokio::fs::write(root.join("go.mod"), versionless)
-            .await
-            .unwrap();
-
-        remove_go_redirect(PURL, root, GO_PATCHES_DIR, ReplaceOwner::GoPatches, false)
-            .await
-            .unwrap();
-        assert!(read_replace_entries(root).await.is_empty());
-        assert!(!root
-            .join(".socket/go-patches/github.com/foo/bar@v1.4.2")
-            .exists());
-        assert_eq!(
-            tokio::fs::read_to_string(root.join("go.sum"))
-                .await
-                .unwrap(),
-            ""
-        );
-        let saved = root.join(GO_PATCHES_DIR).join(".upstream-go.sum");
-        assert_eq!(tokio::fs::read_to_string(&saved).await.unwrap(), sums);
     }
 
     #[tokio::test]
@@ -2382,17 +2287,10 @@ mod tests {
         tokio::fs::write(new_copy.join("bar.go"), PATCHED)
             .await
             .unwrap();
-        // The go.sum lines saved when the stale copy was wired.
-        let saved = root.join(GO_PATCHES_DIR).join(".upstream-go.sum");
-        let sums = "github.com/foo/bar v1.4.2 h1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=\n";
-        tokio::fs::write(&saved, sums).await.unwrap();
 
         let desired: HashSet<String> = ["pkg:golang/github.com/foo/bar@v1.5.0".to_string()]
             .into_iter()
             .collect();
-        let dry = reconcile_go_redirects(root, &desired, true).await.removed;
-        assert!(dry.contains(&PURL.to_string()));
-        assert_eq!(tokio::fs::read_to_string(&saved).await.unwrap(), sums);
         let removed = reconcile_go_redirects(root, &desired, false).await.removed;
         assert!(removed.contains(&PURL.to_string()));
         assert!(
@@ -2401,7 +2299,6 @@ mod tests {
                 .exists(),
             "stale copy is pruned"
         );
-        assert!(!saved.exists(), "its saved go.sum lines go with it");
         assert!(new_copy.exists(), "desired version's copy survives");
         let entries = read_replace_entries(root).await;
         assert!(

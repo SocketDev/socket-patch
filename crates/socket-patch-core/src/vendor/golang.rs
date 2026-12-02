@@ -603,10 +603,10 @@ async fn go_service_redirect(
 /// this uuid also drop the now-dangling vendor `replace` directive. Fall back
 /// to the unpatched-module end state a failed first run leaves, never a
 /// go.mod whose replacement directory no longer exists (every `go build`
-/// would fail). `wired` doubles as the path condition: it asserts the live
-/// directive targets THIS uuid, so a directive pointing at another uuid's
-/// intact copy is never dropped (and the owner filter protects go-patches /
-/// user-authored lines).
+/// would fail). `wired` asserts the live directive targets THIS uuid, and
+/// the drop takes only a directive that points into this uuid dir, so one
+/// pointing at another uuid's intact copy, a go-patches one and a
+/// user-authored one are never dropped.
 async fn teardown_failed_service_copy(
     project_root: &Path,
     base_rel: &str,
