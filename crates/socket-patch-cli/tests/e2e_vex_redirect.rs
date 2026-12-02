@@ -2803,24 +2803,31 @@ fn pnpm_hosted_ref_is_hashed_in_a_store_reached_through_a_linked_node_modules() 
 /// member's dependencies in `<member>/<modulesDir>` (real pnpm 12.25.1
 /// layout). The lockfile in the store names the members from the
 /// workspace root, and none of them is a directory below `sub/`, which
-/// holds the store's `node_modules`. The store's entries are not judged
-/// then: the pristine upstream entry is hashed and refuses the patch,
-/// although nothing links it. The same workspace without the setting is
-/// judged, and attests.
+/// holds the store's `node_modules`. The root is the directory whose
+/// `modulesDir` setting names that `node_modules`: the store is judged
+/// from there, the pristine upstream entry is left out, and the patch is
+/// attested, until a link in the member's own modules dir reaches that
+/// entry. With no setting to say where the root is, the store's entries
+/// are not judged: the upstream entry is hashed and refuses the patch.
 #[cfg(unix)]
 #[test]
-fn pnpm_hosted_ref_is_hashed_in_a_store_under_a_nested_modules_dir() {
+fn pnpm_hosted_ref_in_a_store_under_a_nested_modules_dir_is_judged_from_the_root() {
     let (pristine, patched) = (
         &b"module.exports = 'pristine'\n"[..],
         &b"module.exports = 'patched'\n"[..],
     );
     let purl = "pkg:npm/left-pad@1.3.0";
     let routed = format!("left-pad@socket-{}+1.3.0", &UUID[..8]);
-    for (modules_dir, attests) in [("node_modules", true), ("sub/node_modules", false)] {
+    for (modules_dir, setting, attests) in [
+        ("node_modules", false, true),
+        ("sub/node_modules", true, true),
+        ("sub/node_modules", false, false),
+    ] {
+        let case = format!("{modules_dir}, setting {setting}");
         let tmp = tempfile::tempdir().unwrap();
         let cwd = &tmp.path().join("app");
         write_pnpm_member_routing_left_pad(cwd);
-        if modules_dir != "node_modules" {
+        if setting {
             let workspace = cwd.join("pnpm-workspace.yaml");
             let text = std::fs::read_to_string(&workspace).unwrap();
             std::fs::write(workspace, format!("{text}modulesDir: {modules_dir}\n")).unwrap();
@@ -2835,26 +2842,41 @@ fn pnpm_hosted_ref_is_hashed_in_a_store_under_a_nested_modules_dir() {
         );
         // From `packages/a/<modulesDir>` up to the workspace root.
         let up = "../".repeat(2 + modules_dir.split('/').count());
+        let member_nm = cwd.join("packages/a").join(modules_dir);
         pnpm_link(
             &format!("{up}{modules_dir}/.pnpm/{routed}/node_modules/left-pad"),
-            &cwd.join("packages/a").join(modules_dir).join("left-pad"),
+            &member_nm.join("left-pad"),
         );
         let (_rt, server) = serve_patch_views(vec![(
             UUID.to_string(),
             one_file_view(UUID, purl, "package/index.js", pristine, patched),
         )]);
-
-        let (code, env) = vex_json(cwd, &["--proxy-url", &server.uri()]);
-        if attests {
-            assert_attested(cwd, code, &env, UUID, modules_dir);
-        } else {
-            assert_eq!(code, Some(1), "{modules_dir}: {env}");
+        let refused = |what: &str| {
+            let (code, env) = vex_json(cwd, &["--proxy-url", &server.uri()]);
+            assert_eq!(code, Some(1), "{case}, {what}: {env}");
             assert_eq!(
                 skipped_reason(&env, purl),
                 "not_applied",
-                "{modules_dir}: {env}"
+                "{case}, {what}: {env}"
             );
+        };
+
+        if !attests {
+            refused("the root is not known");
+            continue;
         }
+        let (code, env) = vex_json(cwd, &["--proxy-url", &server.uri()]);
+        assert_attested(cwd, code, &env, UUID, &case);
+        // A link to the pristine entry in the member's own modules dir.
+        let old = member_nm.join("old-left-pad");
+        pnpm_link(
+            &format!("{up}{modules_dir}/.pnpm/left-pad@1.3.0/node_modules/left-pad"),
+            &old,
+        );
+        refused("a link in the member's modules dir");
+        std::fs::remove_file(&old).unwrap();
+        let (code, env) = vex_json(cwd, &["--proxy-url", &server.uri()]);
+        assert_attested(cwd, code, &env, UUID, &format!("{case}, the link removed"));
     }
 }
 

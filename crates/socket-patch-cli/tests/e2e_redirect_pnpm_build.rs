@@ -3938,11 +3938,13 @@ async fn pnpm11_registry_route_in_place_install_is_judged_by_every_link() {
 /// `node_modules/.pnpm`). The lockfile in the store still names the
 /// members by their paths from the workspace root, and none of them is a
 /// directory below `sub/`, the directory that holds the store's
-/// `node_modules`. `vex` cannot tell which directory the members' links
-/// are below, so it keeps every entry: the upstream entries the in-place
-/// install left behind refuse both patches as `not_applied`, as before
-/// #2353, although nothing links them. A run from a member finds no patch
-/// to attest: the scan's files are the workspace root's.
+/// `node_modules`. The root is the directory whose `modulesDir` setting
+/// names that `node_modules`, and `vex` judges the store from there: the
+/// upstream entries the in-place install left behind are left out, and
+/// both patches are attested. A link to the upstream `leaf` from a
+/// member's own modules dir refuses its patch until the link is gone. A
+/// run from a member finds no patch to attest: the scan's files are the
+/// workspace root's.
 #[cfg(unix)]
 async fn registry_route_in_place_install_under_a_nested_modules_dir(pm: &str, tag: &str) {
     if !has_corepack_pm(pm) {
@@ -3993,18 +3995,41 @@ async fn registry_route_in_place_install_under_a_nested_modules_dir(pm: &str, ta
         "{tag}: {unpatched:?} hold the upstream leaf, unlinked: {reachable:?}"
     );
 
+    let not_affected = |patch: &RoutePatch| (patch.advisory(), "not_affected".to_string());
     let (code, attested, stderr) = route_vex(&proj, &server);
-    assert_ne!(code, 0, "{tag}: vex from the root: {attested:?}\n{stderr}");
-    assert!(attested.is_empty(), "{tag}: {attested:?}\n{stderr}");
+    assert_eq!(code, 0, "{tag}: vex from the root: {attested:?}\n{stderr}");
     for patch in &ROUTE_PATCHES {
-        // Named as `<name>@<version>`, in a purl when it is the only one.
-        let release = format!("{}@{ROUTE_VERSION}", patch.name);
         assert!(
-            stderr.contains(&release) && stderr.contains("not_applied"),
-            "{tag}: every entry is judged, so {} is refused:\n{stderr}",
+            attested.contains(&not_affected(patch)),
+            "{tag}: {} must be attested under the nested modulesDir: {attested:?}\n{stderr}",
             patch.name
         );
     }
+    // A link to the upstream leaf in a member's own modules dir is a way
+    // to load it: the independent reading finds it, and vex refuses the
+    // patch until the link is gone.
+    let link = proj.join("packages/a/sub/node_modules/old-leaf");
+    std::os::unix::fs::symlink(store.join("leaf@1.0.0/node_modules/leaf"), &link).unwrap();
+    let reachable = pnpm_links::reachable_store_entries(&proj, &store);
+    assert!(
+        reachable.contains("leaf@1.0.0"),
+        "{tag}: the independent reading must find the link: {reachable:?}"
+    );
+    let (code, attested, stderr) = route_vex(&proj, &server);
+    assert_eq!(code, 0, "{tag}: vex with the link: {attested:?}\n{stderr}");
+    assert!(
+        !attested.contains(&not_affected(leaf))
+            && stderr.contains("leaf@1.0.0")
+            && stderr.contains("not_applied"),
+        "{tag}: a link from a member's modules dir must refuse leaf: {attested:?}\n{stderr}"
+    );
+    std::fs::remove_file(&link).unwrap();
+    let (code, attested, stderr) = route_vex(&proj, &server);
+    assert_eq!(code, 0, "{tag}: vex without the link:\n{stderr}");
+    assert!(
+        attested.contains(&not_affected(leaf)),
+        "{tag}: without the link leaf is attested again: {attested:?}\n{stderr}"
+    );
     let (code, attested, stderr) = route_vex(&proj.join("packages/b"), &server);
     assert_ne!(code, 0, "{tag}: vex from a member: {attested:?}\n{stderr}");
     assert!(attested.is_empty(), "{tag}: {attested:?}\n{stderr}");

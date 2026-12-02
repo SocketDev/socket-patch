@@ -935,10 +935,11 @@ judged, as before:
   inside it: a `--global` run, or a `node_modules` that is a link to
   another checkout's (a git worktree that shares an install);
 - when the project that holds the store lies above the git checkout the
-  run started in: a project run reads no project file outside its
-  checkout;
-- when the install record (`node_modules/.modules.yaml`) is missing or
-  unreadable, or records `node-linker=hoisted` or `pnp`, `shamefully-hoist`
+  run started in, or above the scanned directory at or above the home
+  directory: a project run reads no project file outside its checkout,
+  nor the home directory or above when the run started below it;
+- when the install record (`.modules.yaml`) is missing or unreadable, or
+  records `node-linker=hoisted` or `pnp`, `shamefully-hoist`
   (a `publicHoistPattern` of `*`), a store layout other than the one pnpm
   6 to 12 write, or another virtual store (`virtualStoreDir`);
 - when the lockfile pnpm writes in the store
@@ -947,14 +948,17 @@ judged, as before:
   importers the way pnpm writes them (a merge conflict left in the file,
   for one);
 - when an importer that either lockfile names is not a directory inside
-  the project that holds the store: one outside it (`../shared`, an
-  absolute path, a link that leads out), one that is not on disk (a
-  checkout of part of a workspace), or a file. pnpm links each importer's
-  dependencies below the importer, so such links would not be read. A
-  `modulesDir` of more than one level falls under this too: pnpm 10.12
-  and later put the store in `<modulesDir>/.pnpm` and each member's links
-  in `<member>/<modulesDir>`, so no member is below the directory that
-  holds the store;
+  the workspace's root: one outside it (`../shared`, an absolute path, a
+  link that leads out), one that is not on disk (a checkout of part of a
+  workspace), or a file. pnpm links each importer's dependencies below
+  the importer, so such links would not be read. The root is the
+  directory that holds the store's `node_modules`. Under a `modulesDir`
+  of more than one level it is the nearest directory above that one
+  whose `modulesDir` setting (`pnpm-workspace.yaml`, or `modules-dir` in
+  `.npmrc`) names the store's `node_modules`: pnpm 10.12 and later put
+  the store in `<modulesDir>/.pnpm` and each member's links in
+  `<member>/<modulesDir>`. Where the setting comes from somewhere the
+  project's files do not show, the root is not known;
 - when a directory below the one that is read, the type of one of its
   children or the target of a link cannot be read, or it holds more than
   500,000 directories and links. A link that leads nowhere is left out:
