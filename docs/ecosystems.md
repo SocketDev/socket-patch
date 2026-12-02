@@ -5731,6 +5731,30 @@ a Dockerfile in another directory or under another name. A `.dockerignore` that 
 Hosted mode needs only the two files in that step (the patched gems come from the patch
 registry), and agent mode changes neither file.
 
+## Ruby gems: vendored gems and `.gitignore`
+
+A vendored gem is only portable when git commits every file of its directory. Two kinds of
+ignore rule can keep a file out: a rule of the project (GitHub's `Rails.gitignore` has
+`.rspec`, which gems such as `rest-client` ship), and a `.gitignore` the gem ships inside
+itself. The checkout that vendored the gem holds every file either way, so the loss shows
+only in a fresh clone, where `vendor --check` and `vex` report `vendor_inventory_mismatch`.
+
+Vendored mode therefore writes a `.gitignore` (`!*`) and a `.gitattributes` beside the gem,
+in `.socket/vendor/gem/<patch-uuid>/`, so that the project's rules and filters do not apply
+below it, and it empties each `.gitignore` the gem ships whose rules match a file of the gem
+(`vendor_gem_gitignore_neutralized` names them). One that matches none of the gem's files,
+such as a template the gem copies into new projects, and one the patch itself changes are
+kept as they are. The vendor ledger records the copy as vendored. A rule that ignores `.socket/`, `.socket/vendor/` or the gem's directory as a whole
+cannot be overridden from inside it: the gem is refused with `vendor_artifact_gitignored`
+before anything is downloaded, and so is a gem with a file git would still leave out once
+the copy is written.
+
+A gem that an earlier release vendored has neither file. The next vendored run, or
+`repair`, writes them; commit them with the rest of `.socket/vendor/`. Such a copy also
+keeps the gem's own `.gitignore` as shipped. When that still hides a file, the run that
+writes the two files says so (`vendor_gem_copy_gitignored`); `git add -f` on the directory
+it names commits the whole copy.
+
 ## Ruby gems: gems vendored mode refuses
 
 Vendored mode rewrites one top-level `gem` line to a `path:` source, and Bundler builds nothing

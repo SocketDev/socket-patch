@@ -285,6 +285,7 @@ pub async fn restore(
                             &stage,
                             uuid_dir,
                             true,
+                            entry.artifact.file_inventory.as_ref(),
                             &mut warnings,
                         )
                         .await
@@ -445,11 +446,10 @@ pub async fn restore(
                 .map_err(|e| e.to_string())?;
         }
     }
-    // Likewise a gem vendored as platform gems: only the artifact dir was
-    // swapped in from the stage, and without the uuid dir's own metadata a
-    // `*.so` / `*.bundle` rule drops the prebuilt binaries from the commit.
-    let archive = super::gem::bazel::is_archive(entry);
-    if entry.ecosystem == "gem" && (archive || !entry.gem_tree_platforms().is_empty()) {
+    // Likewise a gem: only the artifact dir was swapped in from the stage,
+    // and without the uuid dir's own metadata a project rule (`*.so`,
+    // `*.bundle`, `.rspec`) drops files of the copy from the commit.
+    if entry.ecosystem == "gem" {
         if let Some(rel) = super::path::vendor_uuid_dir_rel("gem", &entry.uuid) {
             super::gem::restore_uuid_metadata(&root.join(rel))
                 .await
@@ -486,6 +486,27 @@ pub async fn restore_npm_uuid_metadata(entry: &VendorEntry, root: &Path) -> std:
         )));
     };
     super::npm_dir::restore_uuid_metadata(&root.join(uuid_dir)).await
+}
+
+/// [`restore_npm_uuid_metadata`] for a gem entry (its own tree, platform
+/// trees or the archive kept for a Bazel hub): a copy that 5.1 or earlier
+/// vendored as the gem's own tree has neither file, and a project rule
+/// then drops files of it from the commit (#2348). `Ok(true)` when either
+/// was rewritten; a no-op for other ecosystems and for a vendor dir
+/// reached through a symlink.
+pub async fn restore_gem_uuid_metadata(entry: &VendorEntry, root: &Path) -> std::io::Result<bool> {
+    if entry.ecosystem != "gem"
+        || super::path::vendor_dir_symlink(root, "gem", Some(&entry.uuid)).is_some()
+    {
+        return Ok(false);
+    }
+    let Some(uuid_dir) = super::path::vendor_uuid_dir_rel("gem", &entry.uuid) else {
+        return Err(std::io::Error::other(format!(
+            "`{}` is not a canonical patch uuid",
+            entry.uuid
+        )));
+    };
+    super::gem::restore_uuid_metadata(&root.join(uuid_dir)).await
 }
 
 /// Would git commit an npm-family entry's artifact and its uuid-dir
