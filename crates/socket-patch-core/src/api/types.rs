@@ -183,8 +183,9 @@ pub struct PatchFileResponse {
     /// The file's permissions are part of the fix (see [`FileMode`]). Sent
     /// only to a client that asked for it
     /// ([`CAPABILITIES`](crate::api::client::CAPABILITIES)). A spelling
-    /// this release cannot read fails the whole view: the entry could not
-    /// be checked, so the patch is not one to record.
+    /// this release cannot read still parses and is recorded as sent, so
+    /// it fails only its own patch, when that is applied in place
+    /// ([`FileMode::is_readable`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<FileMode>,
 }
