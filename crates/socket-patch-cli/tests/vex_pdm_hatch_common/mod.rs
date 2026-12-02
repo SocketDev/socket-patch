@@ -932,7 +932,7 @@ pub fn tamper_wheel(cwd: &Path) {
     let mut saw_module = false;
     for i in 0..archive.len() {
         let mut member = archive.by_index(i).unwrap();
-        let name = member.name().to_string();
+        let name = member.name().unwrap().into_owned();
         let mut bytes = Vec::new();
         member.read_to_end(&mut bytes).unwrap();
         if name == MODULE {

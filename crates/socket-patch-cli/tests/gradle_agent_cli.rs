@@ -83,7 +83,7 @@ fn service_jar() -> Vec<u8> {
         let mut entry = archive.by_index(i).unwrap();
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf).unwrap();
-        let name = entry.name().to_string();
+        let name = entry.name().unwrap().into_owned();
         let buf = if name == NOTICE {
             b"patched\n".to_vec()
         } else {
@@ -1132,7 +1132,7 @@ fn tampered_service_jar_writes_nothing() {
             let mut entry = honest.by_index(i).unwrap();
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf).unwrap();
-            tampered.start_file(entry.name(), opts).unwrap();
+            tampered.start_file(entry.name().unwrap(), opts).unwrap();
             tampered.write_all(&buf).unwrap();
         }
         if symlink_mode {

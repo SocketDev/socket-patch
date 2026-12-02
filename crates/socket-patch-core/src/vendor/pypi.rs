@@ -12769,7 +12769,8 @@ wheels = [{url = "https://files.pythonhosted.org/six.whl", hash = "sha256:upstre
                 let mut entry = src.by_index(i).unwrap();
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes).unwrap();
-                out.start_file(entry.name().to_string(), opts).unwrap();
+                out.start_file(entry.name().unwrap().into_owned(), opts)
+                    .unwrap();
                 out.write_all(&bytes).unwrap();
             }
             let alt = out.finish().unwrap().into_inner();

@@ -487,7 +487,7 @@ pub(crate) mod fixture {
         let opts = zip::write::SimpleFileOptions::default();
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i).unwrap();
-            let name = entry.name().to_string();
+            let name = entry.name().unwrap().into_owned();
             if name.ends_with('/') || !keep(&name) {
                 continue;
             }
@@ -628,7 +628,8 @@ mod tests {
     fn the_fixture_is_a_resigned_jar() {
         let names = |jar: &[u8]| -> Vec<String> {
             let zip = zip::ZipArchive::new(std::io::Cursor::new(jar)).unwrap();
-            let mut names: Vec<String> = zip.file_names().map(str::to_string).collect();
+            let mut names: Vec<String> =
+                zip.file_names().map(|n| n.unwrap().into_owned()).collect();
             names.retain(|n| n.starts_with("META-INF/") && !n.ends_with('/'));
             names.sort();
             names

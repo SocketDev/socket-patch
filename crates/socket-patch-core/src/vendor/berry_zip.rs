@@ -489,7 +489,7 @@ mod tests {
         let zip_bytes = rebuild_cache_zip(&tgz, "@scope/pkg").unwrap();
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
         let names: Vec<String> = (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         assert_eq!(
             names,
@@ -508,7 +508,7 @@ mod tests {
                 entry.compression(),
                 zip::CompressionMethod::Stored,
                 "{}: every entry stored (the c0)",
-                entry.name()
+                entry.name().unwrap()
             );
         }
     }
