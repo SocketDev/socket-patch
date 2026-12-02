@@ -688,6 +688,13 @@ mod tests {
                 false,
                 "corp (https://corp.example/v3/index.json)",
             ),
+            // #2287: a source's credentials stay out of the refusal.
+            (
+                hosted_config(&routed_to_corp)
+                    .replace("https://corp.example", "https://bot:S3CRET@corp.example"),
+                false,
+                "corp (https://<redacted>@corp.example/v3/index.json)",
+            ),
             (two_patterns, false, "not to the one package"),
             (
                 USER_MAPPING.to_string(),
@@ -701,6 +708,7 @@ mod tests {
                 panic!("{needle}: restored");
             };
             assert!(why.contains(needle), "{needle}: {why}");
+            assert!(!why.contains("S3CRET"), "{why}");
             assert!(why.contains("git checkout -- nuget.config"), "{why}");
             assert_eq!(after, config, "{needle}");
             assert_eq!(lock_after, lock(PATCHED), "{needle}");

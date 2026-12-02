@@ -316,18 +316,23 @@ impl UpstreamClient {
 
     /// [`Self::get_json`] sending `authorization` (a private registry's
     /// credentials) as the `Authorization` header. reqwest drops the header
-    /// on a redirect to another host.
+    /// on a redirect to another host. Every error quotes the URL redacted
+    /// ([`crate::utils::redact::redact_url`], as one URL: it is known whole
+    /// here): a mirror variable (`SOCKET_NPM_REGISTRY`,
+    /// `SOCKET_PYPI_JSON_API`, `SOCKET_PACKAGIST_URL`) or a project's
+    /// registry can carry credentials in it.
     async fn get_json_authorized(
         &self,
         url: &str,
         authorization: Option<&str>,
     ) -> Result<Value, String> {
+        let shown = crate::utils::redact::redact_url(url);
         let _permit = self.permit().await;
         let mut request = self.http.get(url).header("accept", "application/json");
         if let Some(authorization) = authorization {
             let mut value =
                 reqwest::header::HeaderValue::from_str(authorization).map_err(|_| {
-                    format!("GET {url}: the configured credentials are not a valid header")
+                    format!("GET {shown}: the configured credentials are not a valid header")
                 })?;
             value.set_sensitive(true);
             request = request.header(reqwest::header::AUTHORIZATION, value);
@@ -335,16 +340,16 @@ impl UpstreamClient {
         let resp = request
             .send()
             .await
-            .map_err(|e| format!("GET {url}: {}", network_error_detail(&e)))?;
+            .map_err(|e| format!("GET {shown}: {}", network_error_detail(&e)))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(format!("GET {url}: HTTP {status}"));
+            return Err(format!("GET {shown}: HTTP {status}"));
         }
         let text = resp
             .text()
             .await
-            .map_err(|e| format!("reading {url}: {}", network_error_detail(&e)))?;
-        serde_json::from_str(&text).map_err(|e| format!("{url} is not JSON: {e}"))
+            .map_err(|e| format!("reading {shown}: {}", network_error_detail(&e)))?;
+        serde_json::from_str(&text).map_err(|e| format!("{shown} is not JSON: {e}"))
     }
 
     async fn get_text(&self, url: &str) -> Result<String, String> {
@@ -942,6 +947,53 @@ pub(crate) mod peak_server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2287: a JSON lookup's error names the URL it asked without the
+    /// credentials a mirror variable or a project's registry put in it:
+    /// an HTTP error status, a body that is not JSON, and a transport
+    /// failure (reqwest's own text).
+    #[tokio::test]
+    async fn a_failed_json_lookup_never_quotes_a_credential() {
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(matchers::path("/left-pad/1.3.0"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(matchers::path("/left-pad/1.3.1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&server)
+            .await;
+        // The password holds characters that end a URL quoted in text: the
+        // URL is redacted as the one URL it is, so they change nothing.
+        let served = server.uri().replace("http://", "http://bot:S3)CR'ET@");
+        // A server that holds its port for the whole test and hangs up on
+        // every connection: the request fails in transport.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hangs_up = format!("http://bot:S3CRET@{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let client = UpstreamClient::new(false);
+        for (base, version, says) in [
+            (&served, "1.3.0", ": HTTP 404"),
+            (&served, "1.3.1", " is not JSON: "),
+            (&hangs_up, "1.3.0", ": error sending request"),
+        ] {
+            let err = client
+                .npm_dist_on(base, "left-pad", version)
+                .await
+                .unwrap_err();
+            for part in ["S3", "CR", "ET@"] {
+                assert!(!err.contains(part), "{part} in {err}");
+            }
+            let asked = base
+                .replace("bot:S3)CR'ET", "<redacted>")
+                .replace("bot:S3CRET", "<redacted>");
+            assert!(
+                err.contains(&format!("{asked}/left-pad/{version}{says}")),
+                "the error still says where the request went, and why it failed: {err}"
+            );
+        }
+    }
 
     /// #1220: a client built with a cap of 1 (what a tight
     /// `RLIMIT_NOFILE` gives) sends its lookups strictly one at a time,

@@ -894,9 +894,11 @@ pub fn init_scripts_for_build(home: &GradleHome, build_root: &Path) -> InitScrip
     let mut dirs = vec![home.user_home.join("init.d")];
     match dist_init_dirs(&dists, wrapper.name()) {
         Some(found) => dirs.extend(found),
+        // The URL is shown redacted: a distribution server that needs
+        // credentials takes them in `distributionUrl`.
         None if !wrapper.is_stock() => out.unreadable.push(format!(
             "wrapper distribution {} (not unpacked under {})",
-            wrapper.url,
+            crate::utils::redact::redact_url(&wrapper.url),
             dists.display()
         )),
         None => {}
@@ -1011,6 +1013,39 @@ pub fn locked_gavs(cwd: &Path) -> BTreeSet<Gav> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2287: a wrapper's distribution server takes its credentials in
+    /// `distributionUrl`. The note that the distribution is not unpacked
+    /// yet is printed on every scan of the build, so it names the URL
+    /// without them.
+    #[test]
+    fn a_wrapper_distribution_is_named_without_its_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = tmp.path().join("build");
+        std::fs::create_dir_all(build.join("gradle/wrapper")).unwrap();
+        std::fs::write(
+            build.join("gradle/wrapper/gradle-wrapper.properties"),
+            "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\n\
+             distributionUrl=https\\://bot\\:S3CRET@repo.corp.example/gradle-8.14.3-bin.zip\n",
+        )
+        .unwrap();
+        let user_home = tmp.path().join("home");
+        let home = GradleHome {
+            files21: crate::gradle::home::files21_of_user_home(&user_home),
+            user_home,
+            ro_files21: None,
+            gradle_home: None,
+        };
+        let unreadable = init_scripts_for_build(&home, &build).unreadable;
+        assert_eq!(unreadable.len(), 1, "{unreadable:?}");
+        assert!(
+            unreadable[0].starts_with(
+                "wrapper distribution https://<redacted>@repo.corp.example/gradle-8.14.3-bin.zip \
+                 (not unpacked under "
+            ),
+            "{unreadable:?}"
+        );
+    }
 
     /// `Properties.load` drops one leading UTF-8 BOM (#905); the bytes of a
     /// second one are ISO-8859-1 content of the first key.

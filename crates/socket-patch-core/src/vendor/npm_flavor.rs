@@ -27,6 +27,7 @@ use crate::manifest::schema::PatchRecord;
 use crate::patch::apply::PatchSources;
 use crate::utils::fs::read_regular_to_string;
 
+use super::common::refused;
 use super::lock_inventory::ProjectView;
 use super::source::PackageSource;
 use super::state::VendorEntry;
@@ -512,16 +513,13 @@ pub async fn vendor_npm_any<'a>(
     let installed_dir = installed_dir.into();
     let (flavor, probe_warnings) = match detect_vendorable_npm_flavor(project_root).await {
         Ok(found) => found,
-        Err((code, detail)) => return VendorOutcome::Refused { code, detail },
+        Err((code, detail)) => return refused(code, detail),
     };
     if let Some((code, detail)) = member_stray_lock_refusal(project_root).await {
-        return VendorOutcome::Refused { code, detail };
+        return refused(code, detail);
     }
     if let Some(detail) = flavor_change_refusal(project_root, purl, flavor).await {
-        return VendorOutcome::Refused {
-            code: "vendor_flavor_changed",
-            detail,
-        };
+        return refused("vendor_flavor_changed", detail);
     }
     // Every backend takes the identical 9-argument tuple; the macro collapses
     // the seven-way repetition (same shape as the CLI dispatcher's `vend!`).

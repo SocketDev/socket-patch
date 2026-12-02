@@ -251,10 +251,14 @@ pub struct EngineWarning {
 }
 
 impl EngineWarning {
+    /// Every URL quoted in `detail` is redacted
+    /// ([`crate::utils::redact::redact_urls_in`]): the engine's result is
+    /// stored and shown by its caller, and a warning that quotes a
+    /// project's files can carry the credentials they hold.
     pub fn new(code: impl Into<String>, detail: impl Into<String>, root: Option<&str>) -> Self {
         Self {
             code: code.into(),
-            detail: detail.into(),
+            detail: crate::utils::redact::redact_message(detail.into()),
             project_root: root.map(str::to_string),
         }
     }
@@ -545,5 +549,28 @@ mod base64_bytes {
         base64::engine::general_purpose::STANDARD
             .decode(text)
             .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EngineWarning;
+
+    /// #2287: the engine's result is stored and shown by its caller. A
+    /// warning in it never carries a credential a project file holds.
+    #[test]
+    fn a_warning_never_quotes_a_credential() {
+        let w = EngineWarning::new(
+            "redirect_copy_unpatched",
+            "yarn.lock: lock entry `\"left-pad@git+https://x-access-token:ghp_S3CRET@github.com/acme/left-pad.git\"` \
+             installs from git",
+            Some("apps/web"),
+        );
+        assert_eq!(
+            w.detail,
+            "yarn.lock: lock entry `\"left-pad@git+https://<redacted>@github.com/acme/left-pad.git\"` \
+             installs from git"
+        );
+        assert_eq!(w.project_root.as_deref(), Some("apps/web"));
     }
 }
