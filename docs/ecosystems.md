@@ -873,9 +873,19 @@ For pnpm the rule is narrow:
   `node_modules` when the scan started inside it (a run from a workspace
   member reads the whole project). No directory is skipped by name, so a
   link in `vendor/`, `dist/`, a hidden directory, a package's own
-  `node_modules` or a directory that left the workspace counts. A link is
-  resolved, never followed. Nothing above that directory is read: pnpm
-  writes no link there into a store below it.
+  `node_modules` or a directory that left the workspace counts. Nothing
+  above that directory is read: pnpm writes no link there into a store
+  below it.
+- A link that leads out of that directory is followed, since node loads
+  what is behind it from where it really is. A directory behind such a
+  link is read the same way, and so is each `node_modules` in a
+  directory above it, or above a file behind such a link. So a `link:`
+  dependency on another checkout, the `bazel-*` links into Bazel's
+  output tree, and a file of a member that left the workspace (which
+  keeps the links pnpm wrote for it) are all read. The home directory
+  and what lies above it are not looked at, so a link to an interpreter
+  under the home directory (a virtualenv's `python`) and a stray
+  `~/node_modules` change nothing.
 - An entry is judged when a link that sits outside the store's entries
   resolves into it (into its package, a file of it, or the entry itself),
   or when a link inside a judged entry does. The store's hoist directory,
@@ -938,21 +948,12 @@ judged, as before:
   the store in `<modulesDir>/.pnpm` and each member's links in
   `<member>/<modulesDir>`. Where the setting comes from somewhere the
   project's files do not show, the root is not known;
-- when a directory below the one that is read, the type of one of its
-  children or the target of a link cannot be read, or it holds more than
-  500,000 directories and links. A link that leads nowhere is left out:
-  its target is not there, it loops, or its path passes through a file;
-- when a link resolves to a directory outside the one that is read: what
-  the `node_modules` of that directory links is not read. A `link:`
-  dependency on another checkout is such a link, and so is a
-  convenience link to a build tool's output elsewhere on the disk. A
-  link to a file outside counts the same way when a directory above the
-  file holds a `node_modules`: node loads the file from where it is,
-  with the packages it finds there, and a member that left the
-  workspace keeps the links pnpm wrote for it. The home directory and
-  what lies above it are not looked at for this, so a link to an
-  interpreter under the home directory (a virtualenv's `python`) and a
-  stray `~/node_modules` change nothing;
+- when a directory that is read (below the scanned one, or behind a
+  link that leads out of it), the type of one of its children or the
+  target of a link cannot be read, or all that is read comes to more
+  than 500,000 directories and links. A link that leads nowhere is left
+  out: its target is not there, it loops, or its path passes through a
+  file;
 - when a link resolves to the store itself, or into it by a path that
   names none of its entries: the store's own path spelled another way (macOS reaches a
   volume under `/System/Volumes/Data` as well, and a file system that

@@ -45,13 +45,46 @@ fn links_below(tree: &Path) -> Vec<(PathBuf, PathBuf)> {
 }
 
 /// The entries of the virtual store `store` that a path which starts
-/// below `tree` and outside the store's entries leads into: each entry
-/// that a link outside the entries resolves into, each entry that a link
-/// inside one of those resolves into, and so on.
+/// below `tree`, or below what a link leads to outside it, and outside
+/// the store's entries leads into: each entry that a link outside the
+/// entries resolves into, each entry that a link inside one of those
+/// resolves into, and so on.
 pub fn reachable_store_entries(tree: &Path, store: &Path) -> BTreeSet<String> {
     let tree = std::fs::canonicalize(tree).unwrap();
     let store = std::fs::canonicalize(store).unwrap();
-    let links = links_below(&tree);
+    // Node loads what a link leads to from where it really is: every
+    // directory a link leads to outside the trees read so far is read as
+    // well, and so is the `node_modules` of each directory above it.
+    let mut trees = vec![tree];
+    let mut links = Vec::new();
+    let mut next = 0;
+    while next < trees.len() {
+        let found = links_below(&trees[next]);
+        next += 1;
+        for (_, target) in &found {
+            let read = |path: &Path| trees.iter().any(|tree| path.starts_with(tree));
+            if target.starts_with(&store) || read(target) {
+                continue;
+            }
+            let mut open: Vec<PathBuf> = Vec::new();
+            if target.is_dir() {
+                open.push(target.clone());
+            }
+            for above in target.ancestors().skip(1) {
+                if let Ok(modules) = std::fs::canonicalize(above.join("node_modules")) {
+                    if modules.is_dir() && !modules.starts_with(&store) {
+                        open.push(modules);
+                    }
+                }
+            }
+            for dir in open {
+                if !trees.iter().any(|tree| dir.starts_with(tree)) {
+                    trees.push(dir);
+                }
+            }
+        }
+        links.extend(found);
+    }
     let mut reachable = BTreeSet::new();
     loop {
         let before = reachable.len();

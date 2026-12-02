@@ -3911,6 +3911,48 @@ async fn registry_route_in_place_install_is_judged_by_every_link(pm: &str, tag: 
         attested.contains(&not_affected(leaf)),
         "{tag}: without the links leaf is attested again: {attested:?}\n{stderr}"
     );
+
+    // A link that leads out of the project is followed. A directory
+    // beside the project that links nothing of the store changes nothing;
+    // one whose `node_modules` links the upstream leaf, as a member that
+    // left the workspace keeps doing, refuses the patch.
+    let outside = tmp.path().join("shared");
+    std::fs::create_dir_all(outside.join("lib")).unwrap();
+    std::fs::create_dir_all(proj.join("tools")).unwrap();
+    std::os::unix::fs::symlink(outside.join("lib"), proj.join("tools/lib")).unwrap();
+    let (code, attested, stderr) = route_vex(&proj, &server);
+    assert_eq!(
+        code, 0,
+        "{tag}: vex with a link out of the project:\n{stderr}"
+    );
+    assert!(
+        attested.contains(&not_affected(leaf)) && attested.contains(&not_affected(peer_user)),
+        "{tag}: a link to a directory that links nothing must change nothing: \
+         {attested:?}\n{stderr}"
+    );
+    std::fs::create_dir_all(outside.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(&old_leaf, outside.join("node_modules/leaf")).unwrap();
+    let reachable = pnpm_links::reachable_store_entries(&proj, &store);
+    assert!(
+        reachable.contains("leaf@1.0.0"),
+        "{tag}: the independent reading must follow the link out of the project: {reachable:?}"
+    );
+    let (code, attested, stderr) = route_vex(&proj, &server);
+    assert_eq!(code, 0, "{tag}: vex with a stale member outside:\n{stderr}");
+    assert!(
+        !attested.contains(&not_affected(leaf))
+            && attested.contains(&not_affected(peer_user))
+            && stderr.contains("not_applied"),
+        "{tag}: a directory outside that links the upstream leaf must refuse its patch: \
+         {attested:?}\n{stderr}"
+    );
+    std::fs::remove_file(outside.join("node_modules/leaf")).unwrap();
+    let (code, attested, stderr) = route_vex(&proj, &server);
+    assert_eq!(code, 0, "{tag}: vex once the stale link is gone:\n{stderr}");
+    assert!(
+        attested.contains(&not_affected(leaf)),
+        "{tag}: without the stale link leaf is attested again: {attested:?}\n{stderr}"
+    );
 }
 
 #[cfg(unix)]

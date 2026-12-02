@@ -388,6 +388,17 @@ one. `pnpm prune` removes the entry at once (measured on 11.29.0 and
 12.25.1, on the registry route), and a clean `node_modules` has no such
 entry.
 
+A link that leads out of the scanned directory is followed. Measured in a
+Bazel 9.3.2 workspace that links about 1,200 packages with aspect_rules_js
+3.6.0: the `bazel-bin`, `bazel-out`, `bazel-testlogs` and `bazel-<name>`
+links lead into the output tree, which holds about 7,000 directories and
+6,700 links, and from there into the contents of the external repositories
+(about 9,200 directories). After a vendored scan and the `pnpm install`
+over the existing `node_modules`, `vex` reads all of it and attests without
+a warning; a link to the upstream entry in `bazel-bin`, in an external
+repository's contents, or in a `node_modules` above the output tree's
+workspace directory brings the warning back.
+
 A workspace with a `modulesDir` of more than one level is judged from the
 workspace's root. Measured with `modulesDir: sub/node_modules`: pnpm 10.12.1,
 10.34.9, 11.29.0 and 12.25.1 put the virtual store in

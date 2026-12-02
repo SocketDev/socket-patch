@@ -891,8 +891,8 @@ fn orphaned_pnpm_store_entry_sync(
 ///
 /// The links read are all the links there are, not the ones pnpm should
 /// have written: every symbolic link below `tree`, whatever its directory
-/// is named (see [`links_below_sync`]; `sweeps` holds the trees read so
-/// far). An entry is live when a link that sits outside the store's
+/// is named (see [`sweep_tree_sync`]; `sweeps` holds the trees read so
+/// far), and below what a link leads to outside it. An entry is live when a link that sits outside the store's
 /// entries resolves into it, or a link inside a live entry does. So an
 /// entry left out is one that only other left-out entries link, and no
 /// path that starts outside them leads into it. Such chains are what a
@@ -903,11 +903,22 @@ fn orphaned_pnpm_store_entry_sync(
 ///
 /// `tree` is the outer of the directory `scanned` and the workspace's
 /// root (the directory that holds the store's `node_modules`, or the one
-/// a `modulesDir` setting points from). A link outside it is not read (one
-/// in a `node_modules` above it, which pnpm does not write into this
-/// store, or in another checkout), so every entry is kept wherever pnpm
-/// may have written one there, or the links cannot all be read or
-/// followed:
+/// a `modulesDir` setting points from). Nothing above it is read: pnpm
+/// writes no link there into a store below it.
+///
+/// A link that leads out of the trees read is followed, since node loads
+/// what is behind it from where it really is. A directory behind such a
+/// link is read like `tree`. So is each `node_modules` in a directory
+/// above it, or above a file behind such a link, which is where node
+/// looks up the packages of what it loads from there: a member that left
+/// the workspace keeps the links pnpm wrote for it, and Bazel's `bazel-*`
+/// links lead into an output tree with links of its own. The home
+/// directory and what lies above it are not looked at (git's own home
+/// rule, see [`at_or_above_home`](crate::utils::repo_root::at_or_above_home)):
+/// a stray `~/node_modules` says nothing of this project. One budget
+/// holds for all the trees.
+///
+/// Every entry is kept wherever a link may have gone unread:
 ///
 /// - on Windows, where pnpm links directories with junctions;
 /// - when neither of the two directories holds the other (a
@@ -935,15 +946,9 @@ fn orphaned_pnpm_store_entry_sync(
 ///   level, the nearest directory above it whose `modulesDir` setting
 ///   names that `node_modules` (pnpm 10.12 and later put the store
 ///   there); with members found at neither, the root is not known;
-/// - when a directory below `tree`, the type of one of its children or
-///   the target of a link cannot be read, or `tree` holds more than
-///   [`LINK_SWEEP_BUDGET`] directories and links;
-/// - when a link resolves to a directory outside `tree` (a `link:`
-///   dependency on another checkout, a former workspace member): what
-///   the `node_modules` below it link is not read. Nor is what a file
-///   outside `tree` loads, so a link to one counts the same way when a
-///   directory above the file holds a `node_modules` (see
-///   [`node_modules_above_sync`]);
+/// - when a directory that is read, the type of one of its children or
+///   the target of a link cannot be read, or the trees read hold more
+///   than [`LINK_SWEEP_BUDGET`] directories and links between them;
 /// - when a link resolves to the store itself, into it by a path that is
 ///   spelled another way than the store's (macOS reaches a volume under
 ///   `/System/Volumes/Data` as well, and a file system that folds case
@@ -954,7 +959,25 @@ fn orphaned_pnpm_store_entry_sync(
 fn live_pnpm_store_entries_sync(
     store_path: &Path,
     scanned: &Path,
-    sweeps: &mut HashMap<PathBuf, Option<Arc<Vec<SweptLink>>>>,
+    sweeps: &mut HashMap<PathBuf, Option<Arc<Sweep>>>,
+) -> Option<HashSet<OsString>> {
+    live_pnpm_store_entries_under_sync(
+        store_path,
+        scanned,
+        crate::utils::repo_root::home().as_deref(),
+        LINK_SWEEP_BUDGET,
+        sweeps,
+    )
+}
+
+/// [`live_pnpm_store_entries_sync`] with the home directory and the
+/// budget of directories and links given.
+fn live_pnpm_store_entries_under_sync(
+    store_path: &Path,
+    scanned: &Path,
+    home: Option<&Path>,
+    budget: usize,
+    sweeps: &mut HashMap<PathBuf, Option<Arc<Sweep>>>,
 ) -> Option<HashSet<OsString>> {
     use crate::constants::npm_family::PNPM_LOCK;
     use crate::formats::pnpm::grammar::is_pnpm_lock_text;
@@ -975,12 +998,11 @@ fn live_pnpm_store_entries_sync(
     // directory, or holds it and may be read from there: like any other
     // file a project run looks up above the scanned directory, not past
     // the checkout, and not at the home directory.
-    let home = crate::utils::repo_root::home();
     let readable = |dir: &Path| {
         dir.starts_with(&scanned)
             || (scanned.starts_with(dir)
                 && (dir == scanned
-                    || (!crate::utils::repo_root::at_or_above_home(dir, home.as_deref())
+                    || (!crate::utils::repo_root::at_or_above_home(dir, home)
                         && upward_readable(ReadScope::Workspace, &scanned, dir))))
     };
     // The workspace's root, which the lockfiles name their importers
@@ -1080,46 +1102,115 @@ fn live_pnpm_store_entries_sync(
         return None;
     };
     let entries = pnpm_store_entry_names(list_dir_sync(&store))?;
-    let links = sweeps
-        .entry(tree.to_path_buf())
-        .or_insert_with(|| links_below_sync(tree).map(Arc::new))
-        .clone()?;
-
-    // A link whose target is not below `store` as the store is spelled.
-    // A directory outside `tree` behind it is not read. And wherever it
-    // leads, it may still lie in the store by another spelling of the
-    // store's path, so each directory above it is held against the store
-    // by identity, once (nothing is opened: a target may be a pipe).
+    // The trees whose links are read: `tree`, and what a link leads to
+    // outside the trees read so far. Node loads a file from where it
+    // really is, so a directory behind such a link is read like `tree`,
+    // and so is each `node_modules` above that directory, or above a file
+    // behind such a link, which is where node looks up the packages of
+    // what it loads from there (a member that left the workspace keeps
+    // the links pnpm wrote for it). The home directory and what lies
+    // above it are not looked at (git's own home rule): a stray
+    // `~/node_modules` says nothing of this project. One budget holds
+    // for all the trees.
     let store_id = file_id(&store)?;
-    let mut elsewhere: HashSet<&Path> = HashSet::new();
-    // The directories above the files that links out of `tree` lead to.
-    let mut above_files: HashSet<&Path> = HashSet::new();
-    for link in links.iter() {
-        if link.target.starts_with(&store) {
-            // The store itself: a path through the link names any entry.
-            if link.target == store {
-                return None;
+    let mut trees = vec![tree.to_path_buf()];
+    let mut roots: HashSet<PathBuf> = trees.iter().cloned().collect();
+    let mut swept: Vec<Arc<Sweep>> = Vec::new();
+    // The `node_modules` that are links themselves, above what was read.
+    let mut beside: Vec<SweptLink> = Vec::new();
+    let mut budget = budget;
+    // Directories held against the store by identity, and directories
+    // whose `node_modules` was looked for.
+    let mut elsewhere: HashSet<PathBuf> = HashSet::new();
+    let mut above: HashSet<PathBuf> = HashSet::new();
+    let mut next = 0;
+    while next < trees.len() {
+        let root = trees[next].clone();
+        next += 1;
+        let sweep = match sweeps.get(&root) {
+            Some(read) => read.clone()?,
+            None => match sweep_tree_sync(&root, budget) {
+                Ok(sweep) => {
+                    let sweep = Arc::new(sweep);
+                    sweeps.insert(root, Some(sweep.clone()));
+                    sweep
+                }
+                Err(NoSweep::Unreadable) => {
+                    sweeps.insert(root, None);
+                    return None;
+                }
+                Err(NoSweep::OverBudget) => return None,
+            },
+        };
+        budget = budget.checked_sub(sweep.cost)?;
+        for link in &sweep.links {
+            if link.target.starts_with(&store) {
+                // The store itself: a path through the link names any entry.
+                if link.target == store {
+                    return None;
+                }
+                continue;
             }
-            continue;
-        }
-        // Out of `tree`: nothing behind a directory is read, and node
-        // loads a file from where it really is, with the packages of the
-        // `node_modules` above it.
-        if !link.target.starts_with(tree)
-            && (link.target.is_dir()
-                || node_modules_above_sync(&link.target, home.as_deref(), &mut above_files)?)
-        {
-            return None;
-        }
-        for dir in link.target.ancestors() {
-            if !elsewhere.insert(dir) {
-                break;
+            if !link.target.ancestors().any(|dir| roots.contains(dir)) {
+                let mut open = Vec::new();
+                if link.target.is_dir() {
+                    open.push(link.target.clone());
+                }
+                for dir in link.target.ancestors().skip(1) {
+                    if crate::utils::repo_root::at_or_above_home(dir, home)
+                        || !above.insert(dir.to_path_buf())
+                    {
+                        break;
+                    }
+                    let nm = dir.join("node_modules");
+                    match std::fs::canonicalize(&nm) {
+                        Ok(real) if real.is_dir() => {
+                            if real == store {
+                                return None;
+                            }
+                            if real != nm {
+                                beside.push(SweptLink {
+                                    path: nm,
+                                    target: real.clone(),
+                                });
+                            }
+                            if !real.starts_with(&store) {
+                                open.push(real);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) if leads_nowhere(&e) => {}
+                        Err(_) => return None,
+                    }
+                }
+                for dir in open {
+                    if !dir.ancestors().any(|above| roots.contains(above)) {
+                        roots.insert(dir.clone());
+                        trees.push(dir);
+                    }
+                }
             }
-            if file_id(dir).is_none_or(|id| id == store_id) {
-                return None;
+            // Wherever the link leads, it may lie in the store by another
+            // spelling of the store's path: each directory above it is
+            // held against the store by identity, once (nothing is
+            // opened: a target may be a pipe).
+            for dir in link.target.ancestors() {
+                if !elsewhere.insert(dir.to_path_buf()) {
+                    break;
+                }
+                if file_id(dir).is_none_or(|id| id == store_id) {
+                    return None;
+                }
             }
         }
+        swept.push(sweep);
     }
+    let links = || {
+        swept
+            .iter()
+            .flat_map(|sweep| sweep.links.iter())
+            .chain(&beside)
+    };
 
     // The entry of this store that a real path lies in.
     let entry_of = |path: &Path| -> Option<&OsStr> {
@@ -1145,7 +1236,7 @@ fn live_pnpm_store_entries_sync(
     let mut frontier: Vec<&OsStr> = Vec::new();
     // The entries each entry's own links resolve into.
     let mut linked: HashMap<&OsStr, Vec<&OsStr>> = HashMap::new();
-    for link in links.iter() {
+    for link in links() {
         let Some(target) = entry_of(&link.target) else {
             if in_unlisted_child(&link.target) {
                 return None;
@@ -1189,34 +1280,6 @@ fn leads_nowhere(error: &std::io::Error) -> bool {
     {
         false
     }
-}
-
-/// Whether a directory above the file `file` holds a `node_modules` dir,
-/// which is where node looks up the packages of a file it loads from
-/// there. pnpm links a workspace member's dependencies in the member's
-/// `node_modules`, and a member that left the workspace keeps them. The
-/// home directory and what lies above it are not looked at (git's own
-/// home rule, see [`at_or_above_home`](crate::utils::repo_root::at_or_above_home)):
-/// a stray `~/node_modules` says nothing of this project. `seen` holds
-/// the directories already found to have none. `None` when one cannot be
-/// told.
-fn node_modules_above_sync<'a>(
-    file: &'a Path,
-    home: Option<&Path>,
-    seen: &mut HashSet<&'a Path>,
-) -> Option<bool> {
-    for dir in file.ancestors().skip(1) {
-        if crate::utils::repo_root::at_or_above_home(dir, home) || !seen.insert(dir) {
-            break;
-        }
-        match std::fs::metadata(dir.join("node_modules")) {
-            Ok(meta) if meta.is_dir() => return Some(true),
-            Ok(_) => {}
-            Err(e) if leads_nowhere(&e) => {}
-            Err(_) => return None,
-        }
-    }
-    Some(false)
 }
 
 /// The device and inode of the file at `path`, which name one file however
@@ -1280,7 +1343,31 @@ struct SweptLink {
 /// memory as well.
 const LINK_SWEEP_BUDGET: usize = 500_000;
 
+/// The links of one tree ([`sweep_tree_sync`]).
+struct Sweep {
+    links: Vec<SweptLink>,
+    /// The directories and links read for it, counted against the budget
+    /// again by each store that is judged by it.
+    cost: usize,
+}
+
+/// Why a tree has no [`Sweep`].
+enum NoSweep {
+    /// A directory, the type of a child or the target of a link cannot be
+    /// read: so it is on every read.
+    Unreadable,
+    /// It holds more than the budget that was left.
+    OverBudget,
+}
+
+/// [`sweep_tree_sync`]'s links, for a caller with one tree.
+#[cfg(test)]
+fn links_below_within_sync(tree: &Path, budget: usize) -> Option<Vec<SweptLink>> {
+    sweep_tree_sync(tree, budget).ok().map(|sweep| sweep.links)
+}
+
 /// [`links_below_within_sync`] under [`LINK_SWEEP_BUDGET`].
+#[cfg(test)]
 fn links_below_sync(tree: &Path) -> Option<Vec<SweptLink>> {
     links_below_within_sync(tree, LINK_SWEEP_BUDGET)
 }
@@ -1293,15 +1380,18 @@ fn links_below_sync(tree: &Path) -> Option<Vec<SweptLink>> {
 /// or outside it. A link that leads nowhere (see [`leads_nowhere`]) is
 /// left out.
 ///
-/// `None` when the answer would not be complete: a directory, the type of
-/// a child or the target of a link cannot be read, or the tree holds more
+/// No answer when it would not be complete: a directory, the type of a
+/// child or the target of a link cannot be read, or the tree holds more
 /// than `budget` directories (itself included) and links. Each level of
 /// the tree is read in parallel.
-fn links_below_within_sync(tree: &Path, mut budget: usize) -> Option<Vec<SweptLink>> {
+fn sweep_tree_sync(tree: &Path, budget: usize) -> Result<Sweep, NoSweep> {
     let mut links = Vec::new();
     let mut frontier = vec![tree.to_path_buf()];
+    let mut left = budget;
     while !frontier.is_empty() {
-        budget = budget.checked_sub(frontier.len())?;
+        left = left
+            .checked_sub(frontier.len())
+            .ok_or(NoSweep::OverBudget)?;
         let reads = par_map(frontier, |dir| {
             let mut links = Vec::new();
             let mut dirs = Vec::new();
@@ -1332,13 +1422,16 @@ fn links_below_within_sync(tree: &Path, mut budget: usize) -> Option<Vec<SweptLi
         });
         frontier = Vec::new();
         for read in reads {
-            let (found, dirs) = read?;
-            budget = budget.checked_sub(found.len())?;
+            let (found, dirs) = read.ok_or(NoSweep::Unreadable)?;
+            left = left.checked_sub(found.len()).ok_or(NoSweep::OverBudget)?;
             links.extend(found);
             frontier.extend(dirs);
         }
     }
-    Some(links)
+    Ok(Sweep {
+        links,
+        cost: budget - left,
+    })
 }
 
 /// How much of one copy [`package_bytes_digest_sync`] reads before it
@@ -1638,7 +1731,7 @@ pub struct LiveStoreEntries {
     /// The trees whose links were read so far (see [`links_below_sync`]),
     /// so that several pnpm stores below one scanned directory share one
     /// read of it.
-    sweeps: HashMap<PathBuf, Option<Arc<Vec<SweptLink>>>>,
+    sweeps: HashMap<PathBuf, Option<Arc<Sweep>>>,
 }
 
 impl LiveStoreEntries {
@@ -8945,9 +9038,38 @@ mod tests {
                     abs_link(&store.join("minimist@1.2.2"), &store.join("alias"))
                 }),
             ),
-            // Node loads a linked file from where it is: beside the
-            // `node_modules` of a member that left the workspace, which is
-            // not read, so every entry is kept while the link is there.
+            // Node loads what a link leads to from where it really is: a
+            // directory outside the project is read like the project, and
+            // so is each `node_modules` above it, or above a file outside.
+            (
+                "a link to a directory outside the project that links the leftover",
+                Box::new(|root: &Path| {
+                    let shared = root.parent().unwrap().join("shared");
+                    abs_link(&root.join(LEFTOVER), &shared.join("node_modules/minimist"));
+                    abs_link(&shared, &root.join("tools/shared"))
+                }),
+            ),
+            (
+                "a link to a directory below the node_modules of one outside the project",
+                Box::new(|root: &Path| {
+                    let shared = root.parent().unwrap().join("shared");
+                    abs_link(&root.join(LEFTOVER), &shared.join("node_modules/@s/mini"));
+                    std::fs::create_dir_all(shared.join("lib/deep")).unwrap();
+                    abs_link(&shared.join("lib/deep"), &root.join("tools/deep"))
+                }),
+            ),
+            (
+                "a chain of two directories outside the project",
+                Box::new(|root: &Path| {
+                    let (x, y) = (
+                        root.parent().unwrap().join("x"),
+                        root.parent().unwrap().join("y"),
+                    );
+                    abs_link(&root.join(LEFTOVER), &y.join("vendor/minimist"));
+                    abs_link(&y, &x.join("deps/y"));
+                    abs_link(&x, &root.join("tools/x"))
+                }),
+            ),
             (
                 "a link to a file of a former member outside the project",
                 Box::new(|root: &Path| {
@@ -9204,36 +9326,59 @@ mod tests {
                 }),
             ),
         ];
-        // A link to a file outside the project, with no `node_modules` in
-        // a directory above the file: a file named so, and a link named
-        // so whose target is not there, are none. Only on a machine with
-        // no `node_modules` above the temp dir itself.
+        // What a link leads to outside the project is read, and links
+        // nothing of the store: a file with a `node_modules` above it, a
+        // file below a file and a dangling link of that name, a pipe, and
+        // directories that link each other and the project.
         let mut cases = cases;
-        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-        let home = crate::utils::repo_root::home();
-        let above_temp =
-            node_modules_above_sync(&temp.join("x/file"), home.as_deref(), &mut HashSet::new());
-        if above_temp == Some(false) {
-            cases.push((
-                "a link to a file outside the project",
-                Box::new(|root: &Path| {
-                    let outside = root.ancestors().nth(2).unwrap().join("elsewhere");
-                    std::fs::create_dir_all(outside.join("deep")).unwrap();
-                    std::fs::write(outside.join("deep/file"), "").unwrap();
-                    abs_link(&outside.join("deep/file"), &root.join("tools/file"));
-                    std::fs::write(outside.join("node_modules"), "").unwrap();
-                    rel_link("nowhere", &outside.join("deep/node_modules"));
-                }),
-            ));
-            cases.push((
-                "a link to a named pipe outside the project",
-                Box::new(|root: &Path| {
-                    let pipe = root.ancestors().nth(2).unwrap().join("pipe");
-                    mkfifo(&pipe);
-                    abs_link(&pipe, &root.join("tools/ctl"));
-                }),
-            ));
-        }
+        cases.push((
+            "a link to a file outside the project",
+            Box::new(|root: &Path| {
+                let outside = root.ancestors().nth(2).unwrap().join("elsewhere");
+                std::fs::create_dir_all(outside.join("deep")).unwrap();
+                std::fs::write(outside.join("deep/file"), "").unwrap();
+                abs_link(&outside.join("deep/file"), &root.join("tools/file"));
+                std::fs::write(outside.join("node_modules"), "").unwrap();
+                rel_link("nowhere", &outside.join("deep/node_modules"));
+            }),
+        ));
+        cases.push((
+            "a link to a file outside the project below a node_modules",
+            Box::new(|root: &Path| {
+                let shared = root.parent().unwrap().join("shared");
+                write_pkg(&shared.join("node_modules/real"), "real", "1.0.0");
+                abs_link(root, &shared.join("node_modules/app"));
+                std::fs::create_dir_all(shared.join("lib/deep")).unwrap();
+                std::fs::write(shared.join("lib/deep/gen.js"), "").unwrap();
+                abs_link(
+                    &shared.join("lib/deep/gen.js"),
+                    &root.join("scripts/gen.js"),
+                );
+            }),
+        ));
+        cases.push((
+            "a link to a named pipe outside the project",
+            Box::new(|root: &Path| {
+                let pipe = root.ancestors().nth(2).unwrap().join("pipe");
+                mkfifo(&pipe);
+                abs_link(&pipe, &root.join("tools/ctl"));
+            }),
+        ));
+        cases.push((
+            "links to directories outside the project",
+            Box::new(|root: &Path| {
+                let (x, y) = (
+                    root.parent().unwrap().join("x"),
+                    root.parent().unwrap().join("y"),
+                );
+                write_pkg(&y.join("node_modules/real"), "real", "1.0.0");
+                abs_link(&y, &x.join("deps/y"));
+                abs_link(&x, &y.join("deps/x"));
+                abs_link(root, &y.join("app"));
+                abs_link(&x, &root.join("node_modules/linked"));
+                abs_link(&x.join("deps"), &root.join("bazel-bin"));
+            }),
+        ));
         for (case, change) in cases {
             let (_tmp, _, root) = pnpm_project_dir();
             let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
@@ -9256,51 +9401,89 @@ mod tests {
         assert!(made.success(), "mkfifo {path:?}");
     }
 
-    /// #2353: node looks up the packages of a file in the `node_modules`
-    /// of each directory above it, up to the home directory, which is
-    /// not looked at, nor is anything above it. A file or a dangling link
-    /// named `node_modules` is none.
+    /// #2353: what a link leads to outside the project is read up to the
+    /// home directory, which is not looked at, nor is anything above it: a
+    /// `node_modules` there is no part of this project. And the trees
+    /// outside count against the same budget as the project.
     #[cfg(unix)]
     #[test]
-    fn test_node_modules_above_a_file_stops_at_the_home_directory() {
+    fn test_pnpm_store_links_outside_are_read_below_home_and_within_one_budget() {
         let tmp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
         let home = base.join("home");
-        let file = home.join("projects/shared/lib/gen.js");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "").unwrap();
-        let above = |home: &Path| node_modules_above_sync(&file, Some(home), &mut HashSet::new());
+        let root = home.join("projects/app");
+        std::fs::create_dir_all(&root).unwrap();
+        let (nm, _, _) = pnpm_hosted_route_leftover(&root);
+        let store = nm.join(".pnpm");
+        let outside = home.join("projects/shared/lib");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("gen.js"), "").unwrap();
+        abs_link(&outside.join("gen.js"), &root.join("scripts/gen.js"));
+        let leftover = OsString::from("minimist@1.2.2");
+        let live = |home: &Path, budget: usize| {
+            live_pnpm_store_entries_under_sync(
+                &store,
+                &root,
+                Some(home),
+                budget,
+                &mut HashMap::new(),
+            )
+        };
+        let reaches_leftover = |home: &Path| {
+            live(home, LINK_SWEEP_BUDGET)
+                .expect("the store is judged")
+                .contains(&leftover)
+        };
 
-        assert_eq!(above(&home), Some(false));
-        std::fs::write(home.join("projects/shared/lib/node_modules"), "").unwrap();
-        rel_link("nowhere", &home.join("projects/shared/node_modules"));
-        std::fs::create_dir_all(home.join("node_modules")).unwrap();
-        std::fs::create_dir_all(base.join("node_modules")).unwrap();
-        assert_eq!(above(&home), Some(false), "not in the home directory");
-        assert_eq!(
-            above(&base.join("elsewhere")),
-            Some(true),
-            "with the home directory elsewhere"
+        // In the home directory itself, and above it: not looked at.
+        abs_link(&root.join(LEFTOVER), &home.join("node_modules/minimist"));
+        abs_link(&root.join(LEFTOVER), &base.join("node_modules/minimist"));
+        assert!(!reaches_leftover(&home));
+        assert!(
+            reaches_leftover(&base.join("elsewhere")),
+            "with another home"
         );
-        std::fs::create_dir_all(home.join("projects/node_modules")).unwrap();
-        assert_eq!(above(&home), Some(true), "below the home directory");
+        // Below the home directory: read.
+        abs_link(
+            &root.join(LEFTOVER),
+            &home.join("projects/node_modules/minimist"),
+        );
+        assert!(reaches_leftover(&home));
 
-        // A directory found to have none is not asked again.
-        let mut seen = HashSet::new();
-        let other = home.join("other/a/file");
-        assert_eq!(
-            node_modules_above_sync(&other, Some(&home), &mut seen),
-            Some(false)
+        // The home rule holds above the scanned directory, not at it: a
+        // project whose root is the home directory is judged.
+        let at_home = home.join("app");
+        std::fs::create_dir_all(&at_home).unwrap();
+        std::fs::write(
+            at_home.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nmodulesDir: sub/node_modules\n",
+        )
+        .unwrap();
+        let nested = pnpm_install_into(&at_home.join("sub/node_modules"), &["packages/a"]);
+        let nested_stale = pnpm_entry(&nested, "minimist@1.2.2", "minimist", "1.2.2");
+        let nested_routed = pnpm_entry(&nested, ROUTED_ENTRY, "minimist", "1.2.2");
+        write_pkg(&at_home.join("packages/a"), "a", "1.0.0");
+        abs_link(
+            &nested_routed,
+            &at_home.join("packages/a/sub/node_modules/minimist"),
         );
-        std::fs::create_dir_all(home.join("other/node_modules")).unwrap();
-        assert_eq!(
-            node_modules_above_sync(&other, Some(&home), &mut seen),
-            Some(false)
-        );
-        assert_eq!(
-            node_modules_above_sync(&other, Some(&home), &mut HashSet::new()),
-            Some(true)
-        );
+        let judged = live_pnpm_store_entries_under_sync(
+            &nested,
+            &at_home,
+            Some(&at_home),
+            LINK_SWEEP_BUDGET,
+            &mut HashMap::new(),
+        )
+        .expect("a root at the home directory is judged");
+        assert!(!judged.contains(&leftover) && judged.len() == 1);
+        let _ = nested_stale;
+
+        // One budget for the project and what its links lead to.
+        let cost = |tree: &Path| sweep_tree_sync(tree, LINK_SWEEP_BUDGET).ok().unwrap().cost;
+        let whole = cost(&root) + cost(&home.join("projects/node_modules"));
+        assert!(live(&home, whole).is_some());
+        assert!(live(&home, whole - 1).is_none());
+        assert!(live(&home, cost(&root)).is_none());
     }
 
     /// #2353: a pnpm store is judged for a package version only when its
@@ -9831,28 +10014,21 @@ mod tests {
                 }),
             ),
             (
-                "a link to a directory outside the project",
-                Box::new(|root: &Path| {
-                    abs_link(&beside(root), &root.join("node_modules/linked"));
-                }),
-            ),
-            (
                 "a link to the store itself",
                 Box::new(|root: &Path| {
                     abs_link(&root.join("node_modules/.pnpm"), &root.join("vendor/store"));
                 }),
             ),
             (
-                "a link to a file outside the project below an empty node_modules",
+                "a link to a directory outside the project that is a link to the store",
                 Box::new(|root: &Path| {
                     let shared = beside(root);
-                    std::fs::create_dir_all(shared.join("node_modules")).unwrap();
-                    std::fs::create_dir_all(shared.join("lib/deep")).unwrap();
-                    std::fs::write(shared.join("lib/deep/gen.js"), "").unwrap();
                     abs_link(
-                        &shared.join("lib/deep/gen.js"),
-                        &root.join("scripts/gen.js"),
+                        &root.join("node_modules/.pnpm"),
+                        &shared.join("node_modules"),
                     );
+                    std::fs::create_dir_all(shared.join("lib")).unwrap();
+                    abs_link(&shared.join("lib"), &root.join("tools/lib"));
                 }),
             ),
             (
@@ -9931,26 +10107,26 @@ mod tests {
         assert_eq!(global, both);
 
         // Directories that cannot be read (not as root, which reads them
-        // all the same): one below the project, and one that the target
-        // of a link lies behind. That target is a file outside the
-        // project, which keeps every entry by itself on a machine with a
-        // `node_modules` above the temp dir.
-        let mut locked_dirs = vec![(
-            "an unreadable directory below the project",
-            "ws/app/dist/private",
-            None,
-        )];
-        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-        let home = crate::utils::repo_root::home();
-        let above_temp =
-            node_modules_above_sync(&temp.join("x/file"), home.as_deref(), &mut HashSet::new());
-        if above_temp == Some(false) {
-            locked_dirs.push((
+        // all the same): one below the project, one that the target of a
+        // link lies behind, and one below a directory outside the project
+        // that a link leads to.
+        let locked_dirs = [
+            (
+                "an unreadable directory below the project",
+                "ws/app/dist/private",
+                None,
+            ),
+            (
                 "a link whose target lies behind an unreadable directory",
                 "locked",
                 Some(("locked/file", "ws/app/vendor/x")),
-            ));
-        }
+            ),
+            (
+                "an unreadable directory below one outside the project",
+                "ws/out/private",
+                Some(("ws/out", "ws/app/tools/out")),
+            ),
+        ];
         for (case, locked, link) in locked_dirs {
             let (_tmp, base, root) = pnpm_project_dir();
             let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
@@ -9958,7 +10134,9 @@ mod tests {
             std::fs::create_dir_all(&locked).unwrap();
             std::fs::write(locked.join("file"), "").unwrap();
             if let Some((target, link)) = link {
-                std::fs::write(base.join(target), "").unwrap();
+                if !base.join(target).is_dir() {
+                    std::fs::write(base.join(target), "").unwrap();
+                }
                 abs_link(&base.join(target), &base.join(link));
             }
             assert_eq!(
