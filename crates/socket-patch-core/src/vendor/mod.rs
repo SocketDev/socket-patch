@@ -619,18 +619,6 @@ fn fallback_scans_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, FALLBACK_SCANS.with(std::cell::Cell::get))
 }
 
-/// One zip-shaped committed artifact's contribution to the harvest: the
-/// blobs whose git-sha256 is one of the `(record key, afterHash)` pairs in
-/// `wanted`. Synchronous — the caller runs it on the blocking pool.
-///
-/// A zip is addressable by member name and `wanted`'s keys ARE the member
-/// names (modulo the `package/` prefix a manifest key may carry), so the
-/// common case costs one seek and one inflate per needed hash instead of
-/// inflating the whole archive. Everything the name lookup does not settle —
-/// a member renamed since the patch was exported, a duplicate name, an
-/// entry the caps reject — falls back to an exhaustive index scan, which is
-/// what keeps the result identical to reading every entry: the name path only ever admits an entry whose hash IS one of
-/// the wanted ones, and the scan then supplies every hash still outstanding.
 /// The entry's bytes, or `None` when either cap rejects it.
 ///
 /// SECURITY: `size` is only the archive-DECLARED uncompressed size; the
@@ -657,6 +645,18 @@ fn capped(size: u64, entry: &mut impl std::io::Read, most: u64) -> Option<Vec<u8
     (content.len() as u64 <= most).then_some(content)
 }
 
+/// One zip-shaped committed artifact's contribution to the harvest: the
+/// blobs whose git-sha256 is one of the `(record key, afterHash)` pairs in
+/// `wanted`. Synchronous — the caller runs it on the blocking pool.
+///
+/// A zip is addressable by member name and `wanted`'s keys ARE the member
+/// names (modulo the `package/` prefix a manifest key may carry), so the
+/// common case costs one seek and one inflate per needed hash instead of
+/// inflating the whole archive. Everything the name lookup does not settle —
+/// a member renamed since the patch was exported, a duplicate name, an
+/// entry the caps reject — falls back to an exhaustive index scan, which is
+/// what keeps the result identical to reading every entry: the name path only ever admits an entry whose hash IS one of
+/// the wanted ones, and the scan then supplies every hash still outstanding.
 fn harvest_zip_blobs(path: &Path, wanted: &[(String, String)]) -> HashMap<String, Vec<u8>> {
     use crate::hash::git_sha256::compute_git_sha256_from_bytes;
 
