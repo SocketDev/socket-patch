@@ -291,9 +291,10 @@ fn locate_module(
 /// module graph ([`go_workspace::GoWorkspace::read_graph`], the go.mod
 /// files `apply` reads) answers for both:
 ///
-/// - A workspace with no sum file (go has not written it yet, or git
-///   ignores it) may link a version a dependency raised past every
-///   member's require. The versions the graph selects are added.
+/// - A workspace whose sum file is missing or behind (go writes it at the
+///   first build that needs it, and git often ignores it) may link a
+///   version a dependency raised past every member's require. The
+///   versions the workspace's graph selects are added.
 /// - A module Socket replaced that only a dependency requires: go records
 ///   no zip line for a version a replace takes over (`go mod tidy` drops
 ///   the line, and a workspace sum file written anew never gets it), and
@@ -349,19 +350,21 @@ async fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
     }
     let mut work_sum = ws.work_file.clone().into_os_string();
     work_sum.push(".sum");
-    let work_sum = read_sum(Path::new(&work_sum)).await;
-    let replaced = socket_replaced(replaces, &scope);
-    if matches!(work_sum, SumFile::Absent) || !replaced.is_empty() {
-        ws.read_graph().await;
-    }
-    match work_sum {
-        SumFile::Text(text) => scope.extend(zip_lines(&text)),
-        SumFile::Absent => {
-            let graph = ws.module_graph().filter(|graph| graph.complete)?;
-            scope.extend(graph.selected);
+    let has_work_sum = match read_sum(Path::new(&work_sum)).await {
+        SumFile::Text(text) => {
+            scope.extend(zip_lines(&text));
+            true
         }
+        SumFile::Absent => false,
         SumFile::Unreadable => return None,
+    };
+    ws.read_graph().await;
+    let graph = ws.module_graph()?;
+    if !has_work_sum && !graph.complete {
+        return None;
     }
+    scope.extend(graph.selected);
+    let replaced = socket_replaced(replaces, &scope);
     scope.extend(replaced.into_iter().filter(|(module, version)| {
         matches!(
             ws.selection(module, version),
@@ -1794,8 +1797,8 @@ mod tests {
 
         /// A module Socket replaced that only a dependency requires: go
         /// records no zip line for it and no go.mod of the project names
-        /// it, so the replace keeps it in the crawl while the build selects
-        /// it. One the build has dropped is not crawled.
+        /// it. It is crawled while the build selects it, and while nothing
+        /// read says otherwise; one the build has dropped is not.
         #[tokio::test]
         #[serial_test::serial]
         async fn a_socket_replaced_module_only_a_dependency_requires_is_crawled() {
@@ -1803,48 +1806,55 @@ mod tests {
             let root = f.project.parent().unwrap();
             const DEP: &str = "pkg:golang/example.com/dep@v1.0.0";
             const GIN: &str = "pkg:golang/github.com/gin-gonic/gin@v1.9.1";
+            const SOCKET: &str =
+                "replace example.com/dep v1.0.0 => ./.socket/go-patches/example.com/dep@v1.0.0\n";
+            const FORK: &str = "replace example.com/dep v1.0.0 => ../fork\n";
             let gin_mod = f
                 .cache
                 .join("cache/download/github.com/gin-gonic/gin/@v/v1.9.1.mod");
-            write(
-                &f.project.join("go.mod"),
-                "module example.com/app\n\ngo 1.22\n\nrequire github.com/gin-gonic/gin v1.9.1\n",
-            );
-            f.go_sum(&[("github.com/gin-gonic/gin", "v1.9.1")], &[]);
-            f.stage("github.com/gin-gonic/gin", "v1.9.1")
-                .stage("example.com/dep", "v1.0.0")
-                .stage("example.com/unrelated", "v0.1.0");
+            let member = |go: &str, replace: &str| {
+                write(
+                    &f.project.join("go.mod"),
+                    &format!(
+                        "module example.com/app\n\ngo {go}\n\nrequire github.com/gin-gonic/gin v1.9.1\n\n{replace}"
+                    ),
+                )
+            };
             let work = |replace: &str| {
                 write(
                     &root.join("go.work"),
                     &format!("go 1.22\n\nuse ./project\n\n{replace}"),
                 )
             };
+            member("1.22", "");
+            f.go_sum(&[("github.com/gin-gonic/gin", "v1.9.1")], &[]);
+            f.stage("github.com/gin-gonic/gin", "v1.9.1")
+                .stage("example.com/dep", "v1.0.0")
+                .stage("example.com/unrelated", "v0.1.0");
             // A sum file go wrote after the replace: no zip line of it.
             write(
                 &root.join("go.work.sum"),
                 &format!("example.com/dep v1.0.0/go.mod {H1}\n"),
             );
-            let requires_dep =
-                "module github.com/gin-gonic/gin\n\ngo 1.20\n\nrequire example.com/dep v1.0.0\n";
 
-            // The dependency requires it and Socket replaced it.
-            write(&gin_mod, requires_dep);
-            work("replace example.com/dep v1.0.0 => ./.socket/go-patches/example.com/dep@v1.0.0\n");
+            // The dependency's go.mod is not in the cache, so nothing read
+            // says whether the build still needs the module. Socket's
+            // replace of it, in go.work or in the member, keeps it; a
+            // replace of the user's is not Socket's to vouch for.
+            work(SOCKET);
             assert_eq!(f.crawl().await, sorted(&[DEP, GIN]));
-
-            // The same replace in the member's go.mod.
             work("");
-            write(
-                &f.project.join("go.mod"),
-                "module example.com/app\n\ngo 1.22\n\nrequire github.com/gin-gonic/gin v1.9.1\n\n\
-                 replace example.com/dep v1.0.0 => ./.socket/go-patches/example.com/dep@v1.0.0\n",
-            );
+            member("1.22", SOCKET);
             assert_eq!(f.crawl().await, sorted(&[DEP, GIN]));
+            member("1.22", FORK);
+            assert_eq!(f.crawl().await, sorted(&[GIN]));
 
-            // The dependency's go.mod is not in the cache: nothing says the
-            // build dropped the module.
-            std::fs::remove_file(&gin_mod).unwrap();
+            // The dependency requires it: the build selects it.
+            member("1.22", SOCKET);
+            write(
+                &gin_mod,
+                "module github.com/gin-gonic/gin\n\ngo 1.20\n\nrequire example.com/dep v1.0.0\n",
+            );
             assert_eq!(f.crawl().await, sorted(&[DEP, GIN]));
 
             // The build dropped it, or moved past the replaced version.
@@ -1856,46 +1866,35 @@ mod tests {
                 assert_eq!(f.crawl().await, sorted(&[GIN]), "{gin:?}");
             }
 
-            // A replace of the user's is not Socket's to vouch for.
-            write(&gin_mod, requires_dep);
-            write(
-                &f.project.join("go.mod"),
-                "module example.com/app\n\ngo 1.22\n\nrequire github.com/gin-gonic/gin v1.9.1\n\n\
-                 replace example.com/dep v1.0.0 => ../fork\n",
-            );
-            assert_eq!(f.crawl().await, sorted(&[GIN]));
-
             // Module mode. An unpruned go.mod requires only what the
             // project imports, so nothing says the build dropped the
             // module; a pruned one requires every module it builds, so
             // one it does not require is not built.
             std::fs::remove_file(root.join("go.work")).unwrap();
             for (go, built) in [("1.16", sorted(&[DEP, GIN])), ("1.22", sorted(&[GIN]))] {
-                write(
-                    &f.project.join("go.mod"),
-                    &format!(
-                        "module example.com/app\n\ngo {go}\n\nrequire github.com/gin-gonic/gin v1.9.1\n\n\
-                         replace example.com/dep v1.0.0 => ./.socket/go-patches/example.com/dep@v1.0.0\n"
-                    ),
-                );
+                member(go, SOCKET);
                 assert_eq!(f.crawl().await, built, "go {go}");
             }
         }
 
-        /// A workspace with no sum file yet (go writes it at the first
-        /// build that needs it, and git may ignore it) can link a version a
-        /// dependency raised past every member's require. The module graph
-        /// names it; where a go.mod the graph needs is not in the cache,
-        /// nothing bounds the build and the walk is kept.
+        /// A workspace's sum file can be missing or behind (go writes it
+        /// at the first build that needs it, and git often ignores it)
+        /// while the build links a version a dependency raised past every
+        /// member's require. The module graph names that version. Where a
+        /// go.mod the graph needs is not in the cache, a sum file still
+        /// bounds the build; with none, nothing does and the walk is kept.
         #[tokio::test]
         #[serial_test::serial]
-        async fn a_workspace_without_a_sum_file_crawls_what_its_module_graph_selects() {
+        async fn a_workspace_crawls_what_its_module_graph_selects_past_the_sum_files() {
             let f = Fixture::new();
             let root = f.project.parent().unwrap();
             const GIN: &str = "pkg:golang/github.com/gin-gonic/gin@v1.9.1";
+            const DEP_1_0: &str = "pkg:golang/example.com/dep@v1.0.0";
+            const DEP_1_2: &str = "pkg:golang/example.com/dep@v1.2.0";
             let gin_mod = f
                 .cache
                 .join("cache/download/github.com/gin-gonic/gin/@v/v1.9.1.mod");
+            let work_sum = root.join("go.work.sum");
             write(&root.join("go.work"), "go 1.22\n\nuse ./project\n");
             write(
                 &f.project.join("go.mod"),
@@ -1912,39 +1911,72 @@ mod tests {
                 .stage("example.com/dep", "v1.0.0")
                 .stage("example.com/dep", "v1.2.0")
                 .stage("example.com/unrelated", "v0.1.0");
-            write(
-                &f.cache.join("cache/download/example.com/dep/@v/v1.0.0.mod"),
-                "module example.com/dep\n\ngo 1.20\n",
-            );
-            write(
-                &f.cache.join("cache/download/example.com/dep/@v/v1.2.0.mod"),
-                "module example.com/dep\n\ngo 1.20\n",
-            );
+            for version in ["v1.0.0", "v1.2.0"] {
+                write(
+                    &f.cache
+                        .join(format!("cache/download/example.com/dep/@v/{version}.mod")),
+                    "module example.com/dep\n\ngo 1.20\n",
+                );
+            }
+            let stale = format!("example.com/other v1.0.0/go.mod {H1}\n");
 
-            // gin raises dep past the member's require.
+            // gin raises dep past the member's require: with no sum file,
+            // and with one written before the raise.
             write(
                 &gin_mod,
                 "module github.com/gin-gonic/gin\n\ngo 1.20\n\nrequire example.com/dep v1.2.0\n",
             );
-            assert_eq!(
-                f.crawl().await,
-                sorted(&[
-                    "pkg:golang/example.com/dep@v1.0.0",
-                    "pkg:golang/example.com/dep@v1.2.0",
-                    GIN,
-                ])
-            );
+            assert_eq!(f.crawl().await, sorted(&[DEP_1_0, DEP_1_2, GIN]));
+            write(&work_sum, &stale);
+            assert_eq!(f.crawl().await, sorted(&[DEP_1_0, DEP_1_2, GIN]));
 
             // gin's go.mod is not in the cache.
             std::fs::remove_file(&gin_mod).unwrap();
+            assert_eq!(f.crawl().await, sorted(&[DEP_1_0, GIN]));
+            std::fs::remove_file(&work_sum).unwrap();
             assert_eq!(
                 f.crawl().await,
                 sorted(&[
-                    "pkg:golang/example.com/dep@v1.0.0",
-                    "pkg:golang/example.com/dep@v1.2.0",
+                    DEP_1_0,
+                    DEP_1_2,
                     "pkg:golang/example.com/unrelated@v0.1.0",
                     GIN,
                 ])
+            );
+        }
+
+        /// Members that require each other, the layout workspaces exist
+        /// for: go builds the required member from its directory and never
+        /// downloads it, so its go.mod is not in the cache. The graph is
+        /// still whole, and a workspace with no sum file is still scoped.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_workspace_whose_members_require_each_other_is_scoped() {
+            let f = Fixture::new();
+            let root = f.project.parent().unwrap();
+            write(
+                &root.join("go.work"),
+                "go 1.22\n\nuse (\n\t./project\n\t./lib\n)\n",
+            );
+            write(
+                &f.project.join("go.mod"),
+                "module example.com/app\n\ngo 1.22\n\nrequire (\n\texample.com/lib v0.0.0\n\tgithub.com/gin-gonic/gin v1.9.1\n)\n",
+            );
+            write(
+                &root.join("lib/go.mod"),
+                "module example.com/lib\n\ngo 1.22\n",
+            );
+            f.go_sum(&[("github.com/gin-gonic/gin", "v1.9.1")], &[]);
+            f.stage("github.com/gin-gonic/gin", "v1.9.1")
+                .stage("example.com/unrelated", "v0.1.0");
+            write(
+                &f.cache
+                    .join("cache/download/github.com/gin-gonic/gin/@v/v1.9.1.mod"),
+                "module github.com/gin-gonic/gin\n\ngo 1.20\n",
+            );
+            assert_eq!(
+                f.crawl().await,
+                sorted(&["pkg:golang/github.com/gin-gonic/gin@v1.9.1"])
             );
         }
 
