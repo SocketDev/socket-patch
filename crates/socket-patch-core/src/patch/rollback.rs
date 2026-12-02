@@ -701,25 +701,57 @@ async fn rollback_package_patch_at(
         )
         .await;
     }
+    // The files an earlier run already restored, each with the hash the
+    // patch record gives the (patched) bytes it replaced: what a PyPI
+    // `RECORD` row of one may still describe (see `sidecars::pypi_record`).
+    let already_original: Vec<(String, String)> = result
+        .files_verified
+        .iter()
+        .filter(|v| v.status == VerifyRollbackStatus::AlreadyOriginal)
+        .filter_map(|v| Some((v.file.clone(), files.get(&v.file)?.after_hash.clone())))
+        .collect();
+    let pypi_pre_applies = crate::crawlers::Ecosystem::from_purl(package_key)
+        == Some(crate::crawlers::Ecosystem::Pypi);
     if all_original || dry_run {
         // This run restores nothing, so it never reaches the sidecar
         // resync below; an earlier rollback that died after its last
         // rename left the sidecars describing the patched bytes (apply's
         // twin, see `sidecars::recheck`). A sidecar that cannot be resynced
         // fails the package, which keeps its record for the next run.
-        if !dry_run {
+        if !dry_run && pypi_pre_applies {
+            // A `RECORD` that cannot be put back never fails the package;
+            // the warning of its write rides `error` beside `success`.
+            let sources = crate::patch::apply::PatchSources {
+                blobs_path,
+                mem_blobs: None,
+            };
+            let (sidecar, warning) = crate::patch::apply::boxed(|| {
+                crate::patch::sidecars::pypi_record::recheck(
+                    package_key,
+                    pkg_path,
+                    &already_original,
+                    &sources,
+                    true,
+                )
+            })
+            .await;
+            result.sidecar = sidecar;
+            result.error = warning;
+        } else if !dry_run {
             let keys: Vec<String> = result
                 .files_verified
                 .iter()
                 .map(|v| v.file.clone())
                 .collect();
-            result.sidecar = crate::patch::sidecars::recheck(
-                package_key,
-                pkg_path,
-                &keys,
-                true,
-                "sidecar resync failed (the files are already restored)",
-            )
+            result.sidecar = crate::patch::apply::boxed(|| {
+                crate::patch::sidecars::recheck(
+                    package_key,
+                    pkg_path,
+                    &keys,
+                    true,
+                    "sidecar resync failed (the files are already restored)",
+                )
+            })
             .await;
             if let Some(why) = result.sidecar.as_ref().and_then(|s| s.fixup_failure()) {
                 result.error = Some(why.to_string());
@@ -778,6 +810,26 @@ async fn rollback_package_patch_at(
         .filter(|v| v.status != VerifyRollbackStatus::AlreadyOriginal)
         .map(|v| v.file.as_str())
         .collect();
+    // A PyPI `RECORD` row is put back only when it describes the (patched)
+    // bytes the restore replaces, so they are read before anything is
+    // changed (see `sidecars::pypi_record`).
+    let mut pypi_pre = {
+        let to_restore: Vec<String> = result
+            .files_verified
+            .iter()
+            .filter(|v| v.status != VerifyRollbackStatus::AlreadyOriginal)
+            .map(|v| v.file.clone())
+            .collect();
+        crate::patch::apply::boxed(|| {
+            crate::patch::sidecars::pypi_record::snapshot(
+                package_key,
+                pkg_path,
+                &to_restore,
+                &already_original,
+            )
+        })
+        .await
+    };
     let mut write = PackageWrite::new();
     // Each changed file, and whether it was deleted.
     let mut changed: Vec<(&String, bool)> = Vec::new();
@@ -858,6 +910,12 @@ async fn rollback_package_patch_at(
             }
         };
 
+        if let Some(pre) = &mut pypi_pre {
+            match &change {
+                FileChange::Write { content, .. } => pre.will_hold(file_name, content),
+                FileChange::Delete => pre.will_be_gone(file_name),
+            }
+        }
         let deleted = matches!(change, FileChange::Delete);
         write = match stage_change(write, pkg_path, file_name, change).await {
             Ok((write, warning)) => {
@@ -870,6 +928,42 @@ async fn rollback_package_patch_at(
             }
         };
         changed.push((file_name, deleted));
+    }
+
+    // The files whose sidecar entries are resynced: the ones this run
+    // restores, and the ones verified `AlreadyOriginal`. A previous
+    // rollback that stopped partway restored those but never reached its
+    // sidecars, so their entries still carry the PATCHED hashes apply's
+    // fixup wrote. They exist at their before-hash (or, for patch-added
+    // files, are already deleted, which the resync handles by dropping the
+    // entry), so the rehash changes nothing in the common already-synced
+    // case.
+    let resync_files: Vec<String> = changed
+        .iter()
+        .map(|(file, _)| (*file).clone())
+        .chain(already_original.iter().map(|(file, _)| file.clone()))
+        .collect();
+    // A PyPI `RECORD` goes into this same write, behind the files: one
+    // device flush covers them all, and a `RECORD` that cannot be renamed
+    // fails nothing (see `sidecars::pypi_record`).
+    let mut record_plan = None;
+    if let Some(pre) = &pypi_pre {
+        let sources = crate::patch::apply::PatchSources {
+            blobs_path,
+            mem_blobs: None,
+        };
+        let mut plan = crate::patch::apply::boxed(|| {
+            crate::patch::sidecars::pypi_record::plan(
+                package_key,
+                pkg_path,
+                &resync_files,
+                pre,
+                Some(&sources),
+            )
+        })
+        .await;
+        write = crate::patch::apply::boxed(|| plan.stage(write, &mut warnings)).await;
+        record_plan = Some(plan);
     }
 
     let write = match commit_package(write).await {
@@ -887,31 +981,20 @@ async fn rollback_package_patch_at(
     // `.cargo-checksum.json` disagrees with its sources). A resync that
     // fails fails the package and the restored files are put back, so the
     // package stays what its record says: patched. It also rides an
-    // `Error`-severity `sidecar_fixup_failed` record.
-    {
+    // `Error`-severity `sidecar_fixup_failed` record. (A PyPI `RECORD` is
+    // not such a sidecar: it was renamed with the files, or was not, and
+    // neither fails the rollback. See `sidecars::pypi_record`.)
+    if let Some(plan) = record_plan {
+        result.sidecar = plan.rolled_back(package_key, pkg_path, write.optional_failure());
+    } else {
         use crate::patch::sidecars::{
             dispatch_fixup_with, dispatch_rollback_fixup, fixup_failed_record,
         };
-        // Include files verified `AlreadyOriginal` alongside the ones
-        // restored this run: a previous rollback that stopped partway
-        // restored them but never reached this boundary, so their sidecar
-        // entries still carry the PATCHED hashes apply's fixup wrote. They
-        // exist at their before-hash (or, for patch-added files, are
-        // already deleted, which the resync handles by dropping the
-        // entry), so the rehash changes nothing in the common
-        // already-synced case.
-        let resync_files: Vec<String> = changed
-            .iter()
-            .map(|(file, _)| (*file).clone())
-            .chain(
-                result
-                    .files_verified
-                    .iter()
-                    .filter(|v| v.status == VerifyRollbackStatus::AlreadyOriginal)
-                    .map(|v| v.file.clone()),
-            )
-            .collect();
-        match dispatch_rollback_fixup(package_key, pkg_path, &resync_files).await {
+        let resynced = crate::patch::apply::boxed(|| {
+            dispatch_rollback_fixup(package_key, pkg_path, &resync_files)
+        })
+        .await;
+        match resynced {
             Ok(record) => result.sidecar = record,
             Err(e) => {
                 let not_restored = crate::patch::apply::undo_package(write).await;

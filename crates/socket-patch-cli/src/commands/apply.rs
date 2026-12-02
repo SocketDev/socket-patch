@@ -2260,6 +2260,17 @@ pub(crate) async fn run_locked(
                 // person reads it here, each distinct one once. An
                 // error-severity record is its package's failure and is
                 // printed with it.
+                //
+                // The exception is a PyPI `RECORD` that was not brought in
+                // line (`pypi_record_stale`), the one advisory about the
+                // packages it is reported for: its line names them, those
+                // told the same thing sharing one, printed where the first
+                // of them is met (`ui::sidecar_advisory_lines`).
+                let record_lines =
+                    crate::ui::sidecar_advisory_lines(results.iter().filter_map(|result| {
+                        let advisory = result.sidecar.as_ref()?.advisory.as_ref()?;
+                        Some((result.package_key.as_str(), advisory))
+                    }));
                 let mut advised = HashSet::new();
                 for result in &results {
                     use socket_patch_core::patch::sidecars::SidecarSeverity;
@@ -2287,6 +2298,17 @@ pub(crate) async fn run_locked(
                             SidecarSeverity::Warning => "Warning",
                             SidecarSeverity::Error => continue,
                         };
+                        if advisory.code == SidecarAdvisoryCode::PypiRecordStale {
+                            let line = record_lines
+                                .iter()
+                                .find(|(message, _)| *message == advisory.message);
+                            if let (Some((_, line)), true) =
+                                (line, advised.insert(advisory.message.clone()))
+                            {
+                                eprintln!("{label}: {line}");
+                            }
+                            continue;
+                        }
                         if advised.insert(advisory.message.clone()) {
                             eprintln!("{label}: {}", advisory.message);
                         }

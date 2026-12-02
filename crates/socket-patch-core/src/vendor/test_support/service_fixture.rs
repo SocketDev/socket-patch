@@ -113,7 +113,7 @@ impl Fixture {
 pub type Secondary = Vec<(&'static str, String, Vec<u8>)>;
 
 /// Every file member of a jar, whatever its size: a fixture jar may be past
-/// the wheel-sized caps of `read_zip_bytes_to_map`.
+/// the limits of `read_zip_bytes_to_map`, or a bomb by its ratio rule.
 fn jar_members(jar: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
     use std::io::Read as _;
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(jar)).map_err(|e| e.to_string())?;
