@@ -493,8 +493,9 @@ pub async fn apply_go_redirect<'a>(
     result
 }
 
-/// Drop `owner`'s managed `replace` directive + the patched copy under
-/// `base_rel` for a golang PURL.
+/// Undo the redirect of a golang PURL: drop `owner`'s managed `replace`
+/// directive for its version, and any that points at its patched copy
+/// under `base_rel`, and remove the copy.
 pub async fn remove_go_redirect(
     purl: &str,
     project_root: &Path,
@@ -520,17 +521,19 @@ pub async fn remove_go_redirect(
         ));
     }
 
-    let entries: Vec<_> = read_replace_entries(project_root)
-        .await
-        .into_iter()
-        .filter(|entry| entry.module == module && entry.owner == Some(owner))
-        .collect();
-    go_mod_edit::drop_replace_entry(project_root, module, owner, dry_run)
-        .await
-        .map_err(std::io::Error::other)?;
+    // Only the directive of this record: `owner`'s for this version, and
+    // one that points at this record's copy. A module has one socket-owned
+    // `replace`, so beside a second record of the module (the version a
+    // bump moved to) the directive is that record's, and dropping it would
+    // unpatch the version in use.
+    let target = replace_target_path(base_rel, module, version);
+    let dropped =
+        go_mod_edit::drop_record_replace(project_root, module, version, owner, &target, dry_run)
+            .await
+            .map_err(std::io::Error::other)?;
 
     if !dry_run {
-        crate::vendor::go_sum_backup::forget(project_root, &entries).await;
+        crate::vendor::go_sum_backup::forget(project_root, &dropped).await;
         let copy_dir = copy_dir_for(project_root, base_rel, module, version);
         // Ignore NotFound. Prunes the emptied `<host>/<org>/` levels and
         // `go-patches/` itself when this was its last module, stopping at
@@ -583,7 +586,7 @@ pub async fn reconcile_go_redirects(
             if let Err(e) = go_mod_edit::drop_replace_entry(
                 project_root,
                 &entry.module,
-                ReplaceOwner::GoPatches,
+                entry.path.as_deref().unwrap_or_default(),
                 dry_run,
             )
             .await
@@ -635,8 +638,8 @@ pub async fn reconcile_go_redirects(
             // at ANOTHER version (a bump whose apply hasn't succeeded), and a
             // dangling `replace` target bricks every `go build`. Drop it with
             // the copy (directive first, same order as `remove_go_redirect`).
-            // Path-exact on purpose: a directive already repointed at the
-            // desired version's copy is never touched.
+            // Keyed by the copy on purpose: a directive already repointed at
+            // the desired version's copy is never touched.
             if let Some((module, version)) = parse_golang_purl(&purl) {
                 let (module, version) = (module.as_ref(), version.as_ref());
                 // (a) kept this module's directive: keep its copies too.
@@ -644,18 +647,19 @@ pub async fn reconcile_go_redirects(
                     continue;
                 }
                 let target = replace_target_path(GO_PATCHES_DIR, module, version);
-                if entries.iter().any(|e| {
-                    e.owner == Some(ReplaceOwner::GoPatches)
-                        && e.module == module
-                        && e.path.as_deref() == Some(target.as_str())
-                }) {
-                    if let Err(e) = go_mod_edit::drop_replace_entry(
-                        project_root,
-                        module,
-                        ReplaceOwner::GoPatches,
-                        dry_run,
-                    )
-                    .await
+                let pointing: Vec<_> = entries
+                    .iter()
+                    .filter(|e| {
+                        e.owner == Some(ReplaceOwner::GoPatches)
+                            && e.module == module
+                            && e.targets(&target)
+                    })
+                    .cloned()
+                    .collect();
+                if !pointing.is_empty() {
+                    if let Err(e) =
+                        go_mod_edit::drop_replace_entry(project_root, module, &target, dry_run)
+                            .await
                     {
                         // The directive still targets this copy: keep both.
                         out.failed.push((
@@ -665,16 +669,9 @@ pub async fn reconcile_go_redirects(
                         kept.insert(module.to_string());
                         continue;
                     }
-                    if !dry_run {
-                        let matching: Vec<_> = entries
-                            .iter()
-                            .filter(|e| {
-                                e.module == module && e.owner == Some(ReplaceOwner::GoPatches)
-                            })
-                            .cloned()
-                            .collect();
-                        crate::vendor::go_sum_backup::forget(project_root, &matching).await;
-                    }
+                }
+                if !dry_run {
+                    crate::vendor::go_sum_backup::forget(project_root, &pointing).await;
                 }
             }
             if !dry_run {
@@ -890,13 +887,16 @@ pub(crate) async fn selection_refusal(
 /// Failure cleanup for the rebuild legs of [`apply_go_redirect`]. By the time
 /// a rebuild leg fails, any pre-existing copy is already gone (`fresh_copy`
 /// removes the destination first), so a pre-existing socket-owned `replace`
-/// directive — a re-apply healing drift, or a version bump — would dangle at a
+/// directive for this version (a re-apply healing drift) would dangle at a
 /// deleted/husk directory and every `go build` fails with "replacement
 /// directory does not exist". Tear down to the same end state a failed FIRST
-/// apply leaves: no copy, no directive (the build falls back to the unpatched
-/// module until a later apply succeeds). The drop is owner-filtered, keyed by
-/// the owner `base_rel` implies, so the other backend's and the user's
-/// directives are never touched — and on a first apply it is a no-op.
+/// apply leaves: no copy, and no directive of this record (the build falls
+/// back to the unpatched module until a later apply succeeds). Only the
+/// record's directives are dropped (the ones the owner `base_rel` implies
+/// holds for this version, and any into this copy), so the other backend's
+/// and the user's directives, and the directive of another record of the
+/// module (its copy is intact), are never touched — and on a first apply it
+/// is a no-op.
 async fn teardown_failed_redirect(
     project_root: &Path,
     copy_dir: &Path,
@@ -905,17 +905,22 @@ async fn teardown_failed_redirect(
     base_rel: &str,
 ) {
     let _ = remove_tree_and_prune(copy_dir, &project_root.join(SOCKET_DIR)).await;
-    if let Some(owner) = go_mod_edit::detect_owner(&replace_target_path(base_rel, module, version))
-    {
-        // The copy is gone: the directive must go even when restoring the
-        // upstream go.sum lines is refused, or every `go build` fails on the
-        // missing replacement directory.
+    let target = replace_target_path(base_rel, module, version);
+    if let Some(owner) = go_mod_edit::detect_owner(&target) {
+        // The copy is gone: the record's directive must go even when
+        // restoring the upstream go.sum lines is refused, or every `go
+        // build` fails on the missing replacement directory.
+        let taken = go_mod_edit::Taken::Record {
+            owner,
+            version,
+            dir: &target,
+        };
         let entries: Vec<_> = read_replace_entries(project_root)
             .await
             .into_iter()
-            .filter(|e| e.module == module && e.owner == Some(owner))
+            .filter(|e| taken.takes(module, e))
             .collect();
-        if go_mod_edit::drop_replace_entry_for_cleanup(project_root, module, owner).await
+        if go_mod_edit::drop_replace_entry_for_cleanup(project_root, module, taken).await
             == Ok(true)
         {
             crate::vendor::go_sum_backup::forget(project_root, &entries).await;
@@ -1646,6 +1651,117 @@ mod tests {
         );
     }
 
+    /// A failed apply removes the copy it built and a directive that pointed
+    /// at it, never the directive of another record of the module, whose
+    /// copy is intact. (A go 1.16 graph that requires no version of the
+    /// module leaves the build list unknown, so a second record of it is
+    /// not refused before the rebuild.)
+    #[tokio::test]
+    async fn test_failed_apply_keeps_the_directive_of_another_version() {
+        let (dir, blobs, pristine, files, _after) = fixture().await;
+        let root = dir.path();
+        tokio::fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.16\n")
+            .await
+            .unwrap();
+        let sources = PatchSources::blobs_only(&blobs);
+        let result = apply_go_redirect(
+            PURL,
+            MODULE,
+            VERSION,
+            &pristine,
+            root,
+            GO_PATCHES_DIR,
+            &files,
+            &sources,
+            false,
+            MismatchPolicy::Warn,
+        )
+        .await;
+        assert!(result.success, "setup apply failed: {:?}", result.error);
+        let go_mod = tokio::fs::read_to_string(root.join("go.mod"))
+            .await
+            .unwrap();
+
+        // Another version of the module, whose apply fails for want of the
+        // patched blob after its copy was built.
+        let other = root.join("cache/github.com/foo/bar@v1.3.0");
+        tokio::fs::create_dir_all(&other).await.unwrap();
+        tokio::fs::write(other.join("bar.go"), PRISTINE)
+            .await
+            .unwrap();
+        let empty = root.join(".socket/empty-blobs");
+        tokio::fs::create_dir_all(&empty).await.unwrap();
+        let result = apply_go_redirect(
+            "pkg:golang/github.com/foo/bar@v1.3.0",
+            MODULE,
+            "v1.3.0",
+            &other,
+            root,
+            GO_PATCHES_DIR,
+            &files,
+            &PatchSources::blobs_only(&empty),
+            false,
+            MismatchPolicy::Warn,
+        )
+        .await;
+        assert!(!result.success, "an apply with no blobs must fail");
+
+        assert!(!root
+            .join(".socket/go-patches/github.com/foo/bar@v1.3.0")
+            .exists());
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("go.mod"))
+                .await
+                .unwrap(),
+            go_mod,
+            "the replace of v1.4.2 stays"
+        );
+        assert!(root
+            .join(".socket/go-patches/github.com/foo/bar@v1.4.2/bar.go")
+            .is_file());
+    }
+
+    /// A failed heal of the wrong-path drift drops the directive it was
+    /// healing: keyed at this record's version, it is the record's although
+    /// it points at another copy, and that copy is gone.
+    #[tokio::test]
+    async fn test_failed_heal_drops_its_versions_directive_at_another_copy() {
+        let (dir, _blobs, pristine, files, _after) = fixture().await;
+        let root = dir.path();
+        let go_mod = tokio::fs::read_to_string(root.join("go.mod"))
+            .await
+            .unwrap();
+        let drifted = format!(
+            "{go_mod}\nreplace github.com/foo/bar v1.4.2 => \
+             ./.socket/go-patches/github.com/foo/bar@v1.3.0\n"
+        );
+        tokio::fs::write(root.join("go.mod"), drifted)
+            .await
+            .unwrap();
+        let empty = root.join(".socket/empty-blobs");
+        tokio::fs::create_dir_all(&empty).await.unwrap();
+        let result = apply_go_redirect(
+            PURL,
+            MODULE,
+            VERSION,
+            &pristine,
+            root,
+            GO_PATCHES_DIR,
+            &files,
+            &PatchSources::blobs_only(&empty),
+            false,
+            MismatchPolicy::Warn,
+        )
+        .await;
+        assert!(!result.success, "an apply with no blobs must fail");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("go.mod"))
+                .await
+                .unwrap(),
+            go_mod
+        );
+    }
+
     /// Same invariant when the pristine source itself is gone: `fresh_copy`
     /// force-removes the stale copy FIRST and then fails walking the missing
     /// source, so without cleanup the directive dangles at a deleted dir.
@@ -2016,6 +2132,124 @@ mod tests {
         assert!(root.join(".socket/go-patches/github.com/foo").is_dir());
     }
 
+    /// After a version bump the manifest can hold two records of one
+    /// module, while the module's one socket-owned `replace` serves the
+    /// version in use. Undoing the record the project moved off removes
+    /// that record's copy and leaves the directive, the other copy and the
+    /// go.sum lines saved for it as they were (#2414).
+    #[tokio::test]
+    async fn test_remove_keeps_the_directive_of_another_version() {
+        let (dir, blobs, pristine, files, _after) = fixture().await;
+        let root = dir.path();
+        let sums = "github.com/foo/bar v1.4.2 h1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=\n";
+        tokio::fs::write(root.join("go.sum"), sums).await.unwrap();
+        let sources = PatchSources::blobs_only(&blobs);
+        let result = apply_go_redirect(
+            PURL,
+            MODULE,
+            VERSION,
+            &pristine,
+            root,
+            GO_PATCHES_DIR,
+            &files,
+            &sources,
+            false,
+            MismatchPolicy::Warn,
+        )
+        .await;
+        assert!(result.success, "setup apply failed: {:?}", result.error);
+        // `go mod tidy` under a directory replace drops the module's sums;
+        // the copy of them saved beside the copies is what an undo restores.
+        tokio::fs::write(root.join("go.sum"), "").await.unwrap();
+        let saved = root.join(GO_PATCHES_DIR).join(".upstream-go.sum");
+        assert_eq!(tokio::fs::read_to_string(&saved).await.unwrap(), sums);
+        let stale = root.join(".socket/go-patches/github.com/foo/bar@v1.3.0");
+        tokio::fs::create_dir_all(&stale).await.unwrap();
+        tokio::fs::write(stale.join("bar.go"), PATCHED)
+            .await
+            .unwrap();
+        let go_mod = tokio::fs::read_to_string(root.join("go.mod"))
+            .await
+            .unwrap();
+
+        for dry_run in [true, false] {
+            remove_go_redirect(
+                "pkg:golang/github.com/foo/bar@v1.3.0",
+                root,
+                GO_PATCHES_DIR,
+                ReplaceOwner::GoPatches,
+                dry_run,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                tokio::fs::read_to_string(root.join("go.mod"))
+                    .await
+                    .unwrap(),
+                go_mod,
+                "dry_run={dry_run}: the replace of v1.4.2 stays"
+            );
+            assert_eq!(stale.exists(), dry_run, "the stale record's own copy");
+            assert_eq!(
+                tokio::fs::read_to_string(&saved).await.unwrap(),
+                sums,
+                "dry_run={dry_run}: the lines saved for v1.4.2 stay saved"
+            );
+        }
+        assert!(root
+            .join(".socket/go-patches/github.com/foo/bar@v1.4.2/bar.go")
+            .is_file());
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("go.sum"))
+                .await
+                .unwrap(),
+            "",
+            "no checksum of the version in use is put back"
+        );
+
+        // The record of the version in use still undoes its own directive.
+        remove_go_redirect(PURL, root, GO_PATCHES_DIR, ReplaceOwner::GoPatches, false)
+            .await
+            .unwrap();
+        assert!(read_replace_entries(root).await.is_empty());
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("go.sum"))
+                .await
+                .unwrap(),
+            sums
+        );
+    }
+
+    /// A directive keyed at the record's version is the record's wherever
+    /// a drift left it pointing (the wrong-path drift `apply --check`
+    /// names): the undo drops it, or the version would stay redirected
+    /// with no record behind it.
+    #[tokio::test]
+    async fn test_remove_drops_its_versions_directive_at_another_copy() {
+        let (dir, _blobs, _pristine, _files, _after) = fixture().await;
+        let root = dir.path();
+        let go_mod = tokio::fs::read_to_string(root.join("go.mod"))
+            .await
+            .unwrap();
+        let drifted = format!(
+            "{go_mod}\nreplace github.com/foo/bar v1.4.2 => \
+             ./.socket/go-patches/github.com/foo/bar@v1.3.0\n"
+        );
+        tokio::fs::write(root.join("go.mod"), drifted)
+            .await
+            .unwrap();
+
+        remove_go_redirect(PURL, root, GO_PATCHES_DIR, ReplaceOwner::GoPatches, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("go.mod"))
+                .await
+                .unwrap(),
+            go_mod
+        );
+    }
+
     #[tokio::test]
     async fn test_reconcile_keeps_desired_and_user_replaces() {
         let (dir, blobs, pristine, files, _after) = fixture().await;
@@ -2228,7 +2462,8 @@ mod tests {
         )
         .await;
         // Drop the directive but keep the copy.
-        go_mod_edit::drop_replace_entry(root, MODULE, ReplaceOwner::GoPatches, false)
+        let target = replace_target_path(GO_PATCHES_DIR, MODULE, VERSION);
+        go_mod_edit::drop_replace_entry(root, MODULE, &target, false)
             .await
             .unwrap();
 

@@ -194,6 +194,8 @@ mod tests {
 
     const MODULE: &str = "example.com/upstream";
     const VERSION: &str = "v1.0.0";
+    /// The go-patches copy of the module, which its directive points at.
+    const COPY: &str = ".socket/go-patches/example.com/upstream@v1.0.0";
     const SUMS: &str = "example.com/upstream v1.0.0 h1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=\nexample.com/upstream v1.0.0/go.mod h1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb=\n";
 
     #[tokio::test]
@@ -224,7 +226,7 @@ mod tests {
         tokio::fs::remove_dir_all(root.join(GO_PATCHES_DIR))
             .await
             .unwrap();
-        drop_replace_entry(root, MODULE, ReplaceOwner::Vendor, false)
+        drop_replace_entry(root, MODULE, vendor, false)
             .await
             .unwrap();
         assert_eq!(
@@ -252,21 +254,17 @@ mod tests {
         tokio::fs::write(root.join("go.sum"), &conflict)
             .await
             .unwrap();
-        assert!(
-            drop_replace_entry(root, MODULE, ReplaceOwner::GoPatches, false)
-                .await
-                .unwrap_err()
-                .contains("conflicts")
-        );
+        assert!(drop_replace_entry(root, MODULE, COPY, false)
+            .await
+            .unwrap_err()
+            .contains("conflicts"));
         assert_eq!(read(&root.join("go.mod")).await.unwrap(), before);
         assert_eq!(read(&root.join("go.sum")).await.unwrap(), conflict);
         // A dry run makes the same refusal, and writes nothing either.
-        assert!(
-            drop_replace_entry(root, MODULE, ReplaceOwner::GoPatches, true)
-                .await
-                .unwrap_err()
-                .contains("conflicts")
-        );
+        assert!(drop_replace_entry(root, MODULE, COPY, true)
+            .await
+            .unwrap_err()
+            .contains("conflicts"));
         assert_eq!(read(&root.join("go.mod")).await.unwrap(), before);
         assert_eq!(read(&root.join("go.sum")).await.unwrap(), conflict);
     }
@@ -312,12 +310,10 @@ mod tests {
         let both = format!("{SUMS}{}", SUMS.replace("h1:aaaa", "h1:zzzz"));
         tokio::fs::write(&backup, both).await.unwrap();
         tokio::fs::write(root.join("go.sum"), "").await.unwrap();
-        assert!(
-            drop_replace_entry(root, MODULE, ReplaceOwner::GoPatches, false)
-                .await
-                .unwrap_err()
-                .contains("conflicting")
-        );
+        assert!(drop_replace_entry(root, MODULE, COPY, false)
+            .await
+            .unwrap_err()
+            .contains("conflicting"));
         assert_eq!(read(&root.join("go.sum")).await.unwrap(), "");
     }
 
@@ -342,11 +338,7 @@ mod tests {
         let real = tmp.path().join("real.mod");
         tokio::fs::rename(root.join("go.mod"), &real).await.unwrap();
         std::os::unix::fs::symlink(&real, root.join("go.mod")).unwrap();
-        assert!(
-            drop_replace_entry(root, MODULE, ReplaceOwner::GoPatches, false)
-                .await
-                .is_err()
-        );
+        assert!(drop_replace_entry(root, MODULE, COPY, false).await.is_err());
         assert_eq!(read(&root.join("go.sum")).await.unwrap(), "");
     }
 
@@ -366,13 +358,9 @@ mod tests {
             .unwrap();
         // `go mod tidy` under the directory replace drops the sums.
         tokio::fs::write(root.join("go.sum"), "").await.unwrap();
-        drop_replace_entry(root, MODULE, ReplaceOwner::GoPatches, true)
-            .await
-            .unwrap();
+        drop_replace_entry(root, MODULE, COPY, true).await.unwrap();
         assert_eq!(read(&root.join("go.sum")).await.unwrap(), "");
-        drop_replace_entry(root, MODULE, ReplaceOwner::GoPatches, false)
-            .await
-            .unwrap();
+        drop_replace_entry(root, MODULE, COPY, false).await.unwrap();
         assert_eq!(read(&root.join("go.sum")).await.unwrap(), SUMS);
     }
 
@@ -401,9 +389,7 @@ mod tests {
         let bumped =
             "example.com/upstream v1.0.1 h1:ccccccccccccccccccccccccccccccccccccccccccc=\n";
         tokio::fs::write(root.join("go.sum"), bumped).await.unwrap();
-        drop_replace_entry(root, MODULE, ReplaceOwner::GoPatches, false)
-            .await
-            .unwrap();
+        drop_replace_entry(root, MODULE, COPY, false).await.unwrap();
         assert_eq!(read(&root.join("go.sum")).await.unwrap(), bumped);
     }
 }
