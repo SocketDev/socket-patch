@@ -845,8 +845,10 @@ pub(crate) fn collapse_to_first(multi: HashMap<String, Vec<PathBuf>>) -> HashMap
 
 /// For each ecosystem in the partitioned map, create the crawler, discover
 /// source paths, and look up the given PURLs. Returns a unified `purl ->
-/// [paths]` map carrying EVERY physical copy (npm nests duplicates). Used
-/// by `apply`, which patches all copies.
+/// [paths]` map carrying EVERY physical copy (npm nests duplicates) the
+/// project consumes: a Cargo or gem copy it never builds or loads is left
+/// out (see the two `retain_*` calls). Used by `apply`, which patches all
+/// of them, and by `vendor` to ask whether they all hold a patch.
 pub async fn find_all_packages_for_purls(
     partitioned: &HashMap<Ecosystem, Vec<String>>,
     options: &CrawlerOptions,
@@ -871,6 +873,9 @@ pub async fn find_all_packages_for_purls(
     )
     .await;
     retain_locked_cargo_copies(&mut found, options).await;
+    // Boxed, so that this future, which its callers build in their own
+    // frames, does not grow by the gem probes.
+    boxed(|| retain_bundler_loaded_gem_copies(&mut found, options)).await;
     found
 }
 
@@ -894,6 +899,109 @@ async fn retain_locked_cargo_copies(
         return;
     };
     copies.retain(|purl, _| !is_cargo(purl) || locked.contains_purl(purl));
+}
+
+/// Drop the gem copies Bundler never loads for a local project: a copy in
+/// a `gem env` home (the system gems, an rbenv or asdf home, `~/.gem`)
+/// while the project installs into an explicit or deployment `path`
+/// (`RubyCrawler::bundler_unused_system_gem_homes`). Bundler fetches every
+/// non-default gem into that path, so such a copy belongs to other
+/// projects on the machine: patching it would change their code and
+/// nothing this project runs (#2313), and an unpatched one must not block
+/// an attestation (#1098). Default gems stay, and so does Bundler itself:
+/// Bundler loads those from the gem home they are installed in under any
+/// path. A purl left with no copy is dropped: the gem is not installed
+/// for this project. The commands that patch, attest or select a patch
+/// call this; rollback and remove restore a copy an earlier release
+/// patched, and use it to tell that copy from one nothing touched.
+pub(crate) async fn retain_bundler_loaded_gem_copies(
+    copies: &mut HashMap<String, Vec<PathBuf>>,
+    options: &CrawlerOptions,
+) {
+    let is_gem = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
+    // The gem named `bundler` itself, whatever its version or qualifiers:
+    // `bundler-audit` and `bundler-2fa` are other gems.
+    let is_bundler = |purl: &str| {
+        strip_purl_qualifiers(purl)
+            .strip_prefix("pkg:gem/")
+            .and_then(|coordinate| coordinate.rsplit_once('@'))
+            .is_some_and(|(name, _)| name == "bundler")
+    };
+    if options.global || options.global_prefix.is_some() || !copies.keys().any(|p| is_gem(p)) {
+        return;
+    }
+    // A copy in one of the project's own Bundler stores is always loaded.
+    // With every copy there (a populated `vendor/bundle`, where the crawler
+    // never asked `gem env` either) there is no home to ask it for.
+    let stores = RubyCrawler::discover_bundle_stores(&options.cwd)
+        .await
+        .stores;
+    let in_store = |path: &PathBuf| stores.iter().any(|store| path.starts_with(store));
+    if copies
+        .iter()
+        .filter(|(purl, _)| is_gem(purl))
+        .all(|(_, paths)| paths.iter().all(in_store))
+    {
+        return;
+    }
+    let unused = RubyCrawler.bundler_unused_system_gem_homes(options).await;
+    if unused.is_empty() {
+        return;
+    }
+    for (purl, paths) in copies.iter_mut().filter(|(purl, _)| is_gem(purl)) {
+        // Bundler is never installed into a project's `path`: the one that
+        // runs is loaded from the gem home it was installed into, with its
+        // spec outside `specifications/default/`. Which version runs is not
+        // decided here (the lock's `BUNDLED WITH`, `BUNDLER_VERSION` and
+        // Bundler's own switch to the locked version all have a say), so
+        // every installed version stays.
+        if is_bundler(purl) {
+            continue;
+        }
+        paths.retain(|path| {
+            !unused.iter().any(|home| path.starts_with(home))
+                || socket_patch_core::crawlers::ruby_crawler::is_default_gem_copy(path)
+        });
+    }
+    copies.retain(|_, paths| !paths.is_empty());
+}
+
+/// The gems of `crawled` (a purl and the copy of it a crawl found) that
+/// agent `apply` has no copy to write for: every installed copy is one
+/// Bundler never loads for the project
+/// ([`retain_bundler_loaded_gem_copies`]). For an agent-mode `scan` or
+/// `get`, to which such a gem is not installed: selecting its patch would
+/// record one the apply step has nowhere to write (#2313). A crawl reports
+/// one copy per gem, so a gem that copy rules out is looked up again the
+/// way `apply` looks it up: another gem home may hold it as a default gem.
+pub(crate) async fn gems_apply_never_writes(
+    crawled: impl IntoIterator<Item = (String, PathBuf)>,
+    options: &CrawlerOptions,
+) -> HashSet<String> {
+    let mut copies: HashMap<String, Vec<PathBuf>> = crawled
+        .into_iter()
+        .filter(|(purl, _)| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
+        .map(|(purl, path)| (purl, vec![path]))
+        .collect();
+    let crawled: Vec<String> = copies.keys().cloned().collect();
+    boxed(|| retain_bundler_loaded_gem_copies(&mut copies, options)).await;
+    let ruled_out: Vec<String> = crawled
+        .into_iter()
+        .filter(|purl| !copies.contains_key(purl))
+        .collect();
+    if ruled_out.is_empty() {
+        return HashSet::new();
+    }
+    let written: HashSet<PurlKey> =
+        find_all_packages_for_purls(&partition_purls(&ruled_out, None), options, true)
+            .await
+            .keys()
+            .map(|purl| PurlKey::new(purl))
+            .collect();
+    ruled_out
+        .into_iter()
+        .filter(|purl| !written.contains(&PurlKey::new(purl)))
+        .collect()
 }
 
 /// Multi-copy variant of `find_packages_for_rollback` (qualified-aware
@@ -1371,26 +1479,8 @@ pub async fn find_manifest_package_copies_reusing(
             .map(|(_, paths)| paths),
     )
     .await;
-    // A `gem env` home Bundler never loads this project's gems from (an
-    // explicit or deployment `path`) holds no copy the project runs, so an
-    // unpatched one there must not block the attestation (#1098). Default
-    // gems stay: Bundler loads those from the system home under any path.
-    if partitioned.contains_key(&Ecosystem::Gem) {
-        let unused = RubyCrawler
-            .bundler_unused_system_gem_homes(&crawler_options)
-            .await;
-        if !unused.is_empty() {
-            for (_, paths) in copies
-                .iter_mut()
-                .filter(|(purl, _)| purl.starts_with("pkg:gem/"))
-            {
-                paths.retain(|path| {
-                    !unused.iter().any(|home| path.starts_with(home))
-                        || socket_patch_core::crawlers::ruby_crawler::is_default_gem_copy(path)
-                });
-            }
-        }
-    }
+    // Only the gem copies Bundler loads for the project, as for `apply`.
+    boxed(|| retain_bundler_loaded_gem_copies(&mut copies, &crawler_options)).await;
     copies.retain(|_, paths| !paths.is_empty());
     // Verification also READS a `.bundle/config` bundle path the crawler
     // refused as a write root (it resolves outside the project): bundler

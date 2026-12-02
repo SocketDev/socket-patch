@@ -99,6 +99,15 @@ impl<'a> ProjectContext<'a> {
         .await
     }
 
+    /// Whether bundler loads a lock in the project that socket-patch read
+    /// (`gem_lock_read_in`), through the same snapshot as [`Self::locks`].
+    pub(crate) async fn gem_lock_read(&self) -> bool {
+        socket_patch_core::vendor::lock_inventory::gem_lock_read_in(&ProjectView::Snapshot(
+            &self.snapshot,
+        ))
+        .await
+    }
+
     /// The lockfile wiring discovery of `--cwd` ([`super::discover_wiring_in`]).
     pub(crate) async fn discovery(&self) -> &Discovery {
         &self.recorded_discovery().await.0
