@@ -973,25 +973,26 @@ mod tests {
             .mount(&server)
             .await;
         let served = server.uri().replace("http://", "http://bot:S3CRET@");
-        // A port nothing listens on: the connect fails.
-        let dead = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://bot:S3CRET@{}", listener.local_addr().unwrap())
-        };
+        // A server that holds its port for the whole test and hangs up on
+        // every connection: the request fails in transport.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hangs_up = format!("http://bot:S3CRET@{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
         let client = UpstreamClient::new(false);
         for (base, version, says) in [
-            (&served, "1.3.0", "HTTP 404"),
-            (&served, "1.3.1", "is not JSON"),
-            (&dead, "1.3.0", "GET http://<redacted>@127.0.0.1"),
+            (&served, "1.3.0", ": HTTP 404"),
+            (&served, "1.3.1", " is not JSON: "),
+            (&hangs_up, "1.3.0", ": error sending request"),
         ] {
             let err = client
                 .npm_dist_on(base, "left-pad", version)
                 .await
                 .unwrap_err();
             assert!(!err.contains("S3CRET"), "{err}");
+            let asked = base.replace("bot:S3CRET", "<redacted>");
             assert!(
-                err.contains("http://<redacted>@127.0.0.1") && err.contains(says),
-                "the error still says where the request went: {err}"
+                err.contains(&format!("{asked}/left-pad/{version}{says}")),
+                "the error still says where the request went, and why it failed: {err}"
             );
         }
     }

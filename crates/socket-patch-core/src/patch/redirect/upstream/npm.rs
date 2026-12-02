@@ -156,8 +156,14 @@ pub(super) async fn fetch_dists_on<R: Into<ProjectRegistry>>(
                 if let Some((base, why)) = fell_back {
                     // The detail is printed and persisted in `--json`
                     // output (CI logs): never the URL's credentials.
+                    // The cause names the registry as it is configured or,
+                    // where the transport built it, redacted: both read as
+                    // the registry does in this sentence.
                     let clean = crate::utils::redact::strip_url_userinfo(&base);
-                    let why = why.replace(base.trim_end_matches('/'), &clean);
+                    let configured = base.trim_end_matches('/');
+                    let why = why
+                        .replace(configured, &clean)
+                        .replace(&*crate::utils::redact::redact_url(configured), &clean);
                     let base = clean;
                     result.warnings.push((
                         "upstream_registry_fallback",

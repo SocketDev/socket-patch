@@ -829,6 +829,14 @@ mod tests {
         for secret in ["s3cret-token", "ci-user"] {
             assert!(!fallback[0].contains(secret), "{}", fallback[0]);
         }
+        // The cause spells the registry the way the sentence around it does.
+        assert!(
+            fallback[0].contains(&format!(
+                "could not be read (GET http://{host}/private/left-pad/1.3.0: HTTP 404"
+            )),
+            "{}",
+            fallback[0]
+        );
     }
 
     #[tokio::test]
