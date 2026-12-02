@@ -865,7 +865,9 @@ For pnpm the rule is narrow:
   as before, whether or not anything links it (a removed package, an
   upgraded-away version). So are copies that hold the same bytes, file
   for file, as the peer variants of a package do: leaving one of them out
-  would change no verdict. The project is not read for either.
+  would change no verdict. The project is not read for either. Copies of
+  more than 64 MB or 50,000 files are not compared, and count as holding
+  other bytes.
 - For a version in two entries, every symbolic link below one directory
   is read: the scanned directory, or the project that holds the store's
   `node_modules` when the scan started inside it (a run from a workspace

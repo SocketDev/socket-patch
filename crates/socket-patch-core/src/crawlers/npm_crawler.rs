@@ -1285,10 +1285,12 @@ fn same_package_bytes_sync<'a>(copies: impl IntoIterator<Item = &'a Path>) -> bo
 }
 
 /// A digest of every file and link below the package dir `package`, by
-/// path and bytes, the package's own `node_modules` left aside: pnpm
-/// writes the launchers of the package's commands there, and those name
-/// the entry. `None` when a directory, a file or a link cannot be read,
-/// when a child is none of the three, or past [`SAME_BYTES_BUDGET`].
+/// path and bytes, the `.bin` of the package's own `node_modules` left
+/// aside: pnpm writes the launchers of the package's commands there (and
+/// nothing else, on 11.29.0 and 12.25.1), and those name the entry. The
+/// dependencies a package bundles sit beside it and count. `None` when a
+/// directory, a file or a link cannot be read, when a child is none of
+/// the three, or past [`SAME_BYTES_BUDGET`].
 fn package_bytes_digest_sync(package: &Path) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
 
@@ -1302,7 +1304,7 @@ fn package_bytes_digest_sync(package: &Path) -> Option<[u8; 32]> {
             let kind = child.file_type().ok()?;
             let path = dir.join(child.file_name());
             if kind.is_dir() {
-                if !(dir.as_os_str().is_empty() && child.file_name() == "node_modules") {
+                if !(dir == Path::new("node_modules") && child.file_name() == ".bin") {
                     dirs.push(path);
                 }
             } else if kind.is_file() || kind.is_symlink() {
@@ -1638,10 +1640,15 @@ impl LiveStoreEntries {
                     .or_insert(real.as_path());
             }
         }
+        // Nothing is read for a store that cannot be judged in any case.
+        let judged = !cfg!(windows) && self.scanned.is_some();
         let split: HashSet<&Path> = entry_copies
             .into_iter()
-            .filter(|(_, copies)| {
-                copies.len() > 1 && !same_package_bytes_sync(copies.values().copied())
+            .filter(|(store, copies)| {
+                judged
+                    && copies.len() > 1
+                    && !matches!(self.stores.get(*store), Some(None))
+                    && !same_package_bytes_sync(copies.values().copied())
             })
             .map(|(store, _)| store)
             .collect();
@@ -9479,9 +9486,9 @@ mod tests {
     }
 
     /// #2353: two copies of a package hold the same bytes when every file
-    /// and link below them does, by path and content, whatever sits in
-    /// each package's own `node_modules`. A copy that cannot be read
-    /// through is never the same as another.
+    /// and link below them does, by path and content, whatever launchers
+    /// sit in the `.bin` of each package's own `node_modules`. A copy that
+    /// cannot be read through is never the same as another.
     #[cfg(unix)]
     #[test]
     fn test_same_package_bytes_compares_every_file_and_link() {
@@ -9495,6 +9502,8 @@ mod tests {
             std::os::unix::fs::symlink("lib/index.js", dir.join("main.js")).unwrap();
             std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
             std::fs::write(dir.join("node_modules/.bin/dep"), name).unwrap();
+            std::fs::create_dir_all(dir.join("node_modules/bundled")).unwrap();
+            std::fs::write(dir.join("node_modules/bundled/index.js"), "bundled\n").unwrap();
             dir
         };
         let (a, b) = (copy("a"), copy("b"));
@@ -9504,7 +9513,10 @@ mod tests {
         assert!(!same_package_bytes_sync(std::iter::empty::<&Path>()));
 
         type Change = fn(&Path);
-        let changes: [(&str, Change); 7] = [
+        let changes: [(&str, Change); 8] = [
+            ("other bytes in a dependency the package bundles", |b| {
+                std::fs::write(b.join("node_modules/bundled/index.js"), "other\n").unwrap()
+            }),
             ("other bytes in a file", |b| {
                 std::fs::write(b.join("lib/index.js"), "module.exports = 2\n").unwrap()
             }),
@@ -9840,19 +9852,26 @@ mod tests {
 
         // Directories that cannot be read (not as root, which reads them
         // all the same): one below the project, and one that the target
-        // of a link lies behind.
-        for (case, locked, link) in [
-            (
-                "an unreadable directory below the project",
-                "ws/app/dist/private",
-                None,
-            ),
-            (
+        // of a link lies behind. That target is a file outside the
+        // project, which keeps every entry by itself on a machine with a
+        // `node_modules` above the temp dir.
+        let mut locked_dirs = vec![(
+            "an unreadable directory below the project",
+            "ws/app/dist/private",
+            None,
+        )];
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let home = crate::utils::repo_root::home();
+        let above_temp =
+            node_modules_above_sync(&temp.join("x/file"), home.as_deref(), &mut HashSet::new());
+        if above_temp == Some(false) {
+            locked_dirs.push((
                 "a link whose target lies behind an unreadable directory",
                 "locked",
                 Some(("locked/file", "ws/app/vendor/x")),
-            ),
-        ] {
+            ));
+        }
+        for (case, locked, link) in locked_dirs {
             let (_tmp, base, root) = pnpm_project_dir();
             let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
             let locked = base.join(locked);
