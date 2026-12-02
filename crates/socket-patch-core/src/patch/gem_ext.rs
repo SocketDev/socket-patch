@@ -1202,13 +1202,59 @@ impl InstalledGem {
         files: &'f HashMap<String, PatchFileInfo>,
     ) -> std::borrow::Cow<'f, HashMap<String, PatchFileInfo>> {
         use std::borrow::Cow;
-        match self.jvm() {
+        let taken = match self.jvm() {
             Some((copy, platform)) if is_ruby_platform_record(key) => {
                 Cow::Owned(jvm_record(&copy.gem_dir, platform, key, files).await.files)
             }
             _ => Cow::Borrowed(files),
+        };
+        match &self.copy {
+            Some(copy) => without_absent_permissions_only(&copy.gem_dir, taken).await,
+            None => taken,
         }
     }
+}
+
+/// `files` without the entries that fix a file's permissions alone
+/// ([`PatchFileInfo::is_permissions_only`]) and whose file the copy at
+/// `gem_dir` does not hold: there is no file to clear a bit of. An
+/// installed copy lacks files its source gem packs (a precompiled gem
+/// never shipped `ext/**`, a build deletes its `ports/**`); for an entry
+/// that changes content that is what [`files_as_installed`] is for.
+///
+/// A record without such an entry, which is every record without a
+/// `mode`, is returned as it is and nothing on disk is looked at. A plain
+/// function that boxes the lookup, so a caller's poll frame holds a
+/// pointer.
+fn without_absent_permissions_only<'f>(
+    gem_dir: &Path,
+    files: std::borrow::Cow<'f, HashMap<String, PatchFileInfo>>,
+) -> futures_util::future::BoxFuture<'f, std::borrow::Cow<'f, HashMap<String, PatchFileInfo>>> {
+    if !files.values().any(PatchFileInfo::is_permissions_only) {
+        return Box::pin(std::future::ready(files));
+    }
+    let gem_dir = gem_dir.to_path_buf();
+    Box::pin(async move {
+        let mut absent = Vec::new();
+        for (key, info) in files.iter() {
+            let path = normalize_file_path(key);
+            if info.is_permissions_only()
+                && is_safe_relative_subpath(path)
+                && matches!(
+                    tokio::fs::symlink_metadata(gem_dir.join(path)).await,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                absent.push(key.clone());
+            }
+        }
+        if absent.is_empty() {
+            return files;
+        }
+        let mut taken = files.into_owned();
+        taken.retain(|key, _| !absent.contains(key));
+        std::borrow::Cow::Owned(taken)
+    })
 }
 
 /// [`InstalledGem::record_files`] for the gem copy at `pkg_path`.
@@ -5348,21 +5394,24 @@ pub async fn discriminating_files<'f>(
         return Cow::Borrowed(files);
     }
     let gem = InstalledGem::at(pkg_path).await;
+    // The record as the copy takes it: for an MRI copy, `files` less the
+    // permissions-only entries of files it does not hold.
+    let taken = gem.record_files(key, files).await;
     if gem.jvm().is_some() {
-        return gem.record_files(key, files).await;
+        return taken;
     }
-    let scope = gem.scope(files);
+    let scope = gem.scope(&taken);
     let Some(copy) = gem.copy.filter(|_| !scope.inputs.is_empty()) else {
-        return Cow::Borrowed(files);
+        return taken;
     };
     if !scope.builds_extensions && scope.precompiled.is_none() {
-        return Cow::Borrowed(files);
+        return taken;
     }
-    let (_, absent) = files_as_installed(&copy, &scope, files).await;
+    let (_, absent) = files_as_installed(&copy, &scope, &taken).await;
     if absent.is_empty() {
-        return Cow::Borrowed(files);
+        return taken;
     }
-    let mut telling = files.clone();
+    let mut telling = taken.into_owned();
     telling.retain(|key, _| !absent.iter().any(|path| path == normalize_file_path(key)));
     Cow::Owned(telling)
 }
@@ -5860,24 +5909,25 @@ pub async fn apply_gem_package_patch(
     policy: MismatchPolicy,
     env: &RubyEnv,
 ) -> GemApplied {
-    // A record with a file mode this release cannot read is refused by the
-    // engine before anything is written: no build is started for it.
-    if crate::patch::apply::unreadable_mode_entry(files).is_some() {
-        return plain_apply(
-            read_scope,
-            package_key,
-            pkg_path,
-            files,
-            sources,
-            dry_run,
-            policy,
-        )
-        .await;
-    }
     let gem = InstalledGem::at(pkg_path).await;
+    // A permissions-only entry of a file this copy does not hold has no bit
+    // to clear: the copy takes the record without it.
+    let taken = match &gem.copy {
+        Some(copy) => {
+            without_absent_permissions_only(&copy.gem_dir, std::borrow::Cow::Borrowed(files)).await
+        }
+        None => std::borrow::Cow::Borrowed(files),
+    };
+    let files = &*taken;
+    // A record with a file mode this release cannot read goes to the file
+    // engine, which refuses it before anything is written: no build is
+    // started for it, and no part of it is applied to a JVM build. (Through
+    // the one `plain_apply` call below: a second call site would put that
+    // future in this function's poll frame a second time.)
+    let unreadable_mode = crate::patch::apply::unreadable_mode_entry(files).is_some();
     // The JVM build of a gem has no extension to rebuild: the record is
     // applied as far as it concerns that build.
-    if let Some((copy, platform)) = gem.jvm() {
+    if let Some((copy, platform)) = gem.jvm().filter(|_| !unreadable_mode) {
         let jvm = JvmApply {
             read_scope,
             package_key,
@@ -5894,7 +5944,7 @@ pub async fn apply_gem_package_patch(
     }
     let scope = gem.scope(files);
     let copy = gem.copy;
-    if scope.inputs.is_empty() {
+    if unreadable_mode || scope.inputs.is_empty() {
         return plain_apply(
             read_scope,
             package_key,
@@ -8220,6 +8270,37 @@ mod tests {
         assert!(matches!(whole, std::borrow::Cow::Borrowed(_)));
         assert_eq!(*whole, record);
         assert_eq!(*installed_files(tmp.path(), purl, &record).await, record);
+
+        // Except an entry that fixes a file's permissions alone, of a file
+        // the copy does not hold: there is no bit to clear, so the copy
+        // takes the record without it (a precompiled gem never shipped
+        // its `ext/` sources). The same entry of a file it holds stays,
+        // and so does an unchanged-content entry without a mode, which is
+        // the record shape that existed before modes.
+        use crate::manifest::schema::FileMode;
+        let entry = |mode: Option<&str>| PatchFileInfo {
+            before_hash: "a".repeat(64),
+            after_hash: "a".repeat(64),
+            mode: mode.map(|m| FileMode::parse(m).unwrap()),
+        };
+        std::fs::create_dir_all(mri.gem_dir.join("lib")).unwrap();
+        std::fs::write(mri.gem_dir.join("lib/held.rb"), b"x").unwrap();
+        let with_modes: HashMap<String, PatchFileInfo> = HashMap::from([
+            ("ext/a/absent.c".to_string(), entry(Some("0644"))),
+            ("lib/held.rb".to_string(), entry(Some("0644"))),
+            ("lib/absent_without_mode.rb".to_string(), entry(None)),
+        ]);
+        let taken = installed_files(&mri.gem_dir, purl, &with_modes).await;
+        assert_eq!(
+            sorted_keys(&taken),
+            ["lib/absent_without_mode.rb", "lib/held.rb"]
+        );
+        let telling = discriminating_files(&mri.gem_dir, purl, &with_modes).await;
+        assert!(!telling.contains_key("ext/a/absent.c"));
+        assert_eq!(
+            sorted_keys(&rollback_files(&mri.gem_dir, purl, &with_modes).await),
+            ["lib/absent_without_mode.rb", "lib/held.rb"]
+        );
     }
 
     /// With a record for the copy's own platform in the manifest, that

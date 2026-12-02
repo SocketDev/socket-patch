@@ -300,6 +300,11 @@ pub async fn apply_go_redirect<'a>(
     dry_run: bool,
     policy: MismatchPolicy,
 ) -> ApplyResult {
+    // The copy is this tool's own, made from the module and committed: it
+    // is judged by its content ([`redirect_in_sync`], `vex`), so it is
+    // written by its content too, whatever `mode` an entry has.
+    let content_only = crate::patch::apply::without_modes(files);
+    let files = &*content_only;
     let pristine_src = pristine_src.into();
     // SECURITY: refuse coordinates that would escape the copy base.
     // A `..`/separator-laden `module`/`version` (a tampered manifest PURL) would

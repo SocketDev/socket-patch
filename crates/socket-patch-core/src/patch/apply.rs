@@ -351,6 +351,29 @@ pub(crate) fn mode_excess(meta: &std::fs::Metadata, mode: &FileMode) -> u32 {
 /// cannot read ([`VerifyStatus::UnreadableMode`]).
 pub const UNREADABLE_FILE_MODE: &str = "unreadable_file_mode";
 
+/// `files` with no entry's `mode`: the record as a copy takes it that is
+/// judged and written by its content alone (a copy conda built, a local Go
+/// patch copy). A record without a `mode` is returned as it is.
+pub fn without_modes(
+    files: &HashMap<String, PatchFileInfo>,
+) -> Cow<'_, HashMap<String, PatchFileInfo>> {
+    if files.values().all(|info| info.mode.is_none()) {
+        return Cow::Borrowed(files);
+    }
+    Cow::Owned(
+        files
+            .iter()
+            .map(|(name, info)| {
+                let info = PatchFileInfo {
+                    mode: None,
+                    ..info.clone()
+                };
+                (name.clone(), info)
+            })
+            .collect(),
+    )
+}
+
 /// The entry of `files` whose `mode` this release cannot read
 /// ([`FileMode::is_readable`]), the first by file name when there are
 /// several. A record with one is never written in place.
@@ -366,6 +389,12 @@ pub(crate) fn unreadable_mode_entry(
         .min_by(|(a, _), (b, _)| a.cmp(b))
 }
 
+/// Whether `files` has an entry whose `mode` this release cannot read: a
+/// record that is refused whole, never applied in part.
+pub fn has_unreadable_mode(files: &HashMap<String, PatchFileInfo>) -> bool {
+    unreadable_mode_entry(files).is_some()
+}
+
 /// What [`verify_file_patch`] says of a file whose entry has a `mode` this
 /// release cannot read.
 pub(crate) fn unreadable_mode_message(mode: &FileMode) -> String {
@@ -375,51 +404,89 @@ pub(crate) fn unreadable_mode_message(mode: &FileMode) -> String {
     )
 }
 
+/// A boxed [`VerifyResult`] future: what [`verify_file_patch`] and
+/// [`verify_file_content`] return. Boxed by plain functions, so a caller's
+/// poll frame holds a pointer and not the verification's own future: the
+/// deepest commands run close to a 2 MiB thread stack in a debug build.
+pub type VerifyFuture<'a> = futures_util::future::BoxFuture<'a, VerifyResult>;
+
 /// Verify a single file can be patched: its content, and for an entry
 /// with a `mode` its permission bits (a file holding the patched bytes
 /// under a write bit the mode does not grant is `Ready`, with
 /// [`VerifyResult::permissions_only`] set). A file that would be `Ready`
 /// or `AlreadyPatched` under a `mode` this release cannot read is
 /// [`VerifyStatus::UnreadableMode`] instead.
-pub async fn verify_file_patch(
+///
+/// An entry without a `mode` is verified by [`verify_file_content`]'s
+/// code and nothing else.
+pub fn verify_file_patch<'a>(
+    pkg_path: &'a Path,
+    file_name: &'a str,
+    file_info: &'a PatchFileInfo,
+) -> VerifyFuture<'a> {
+    match file_info.mode.as_ref() {
+        None => Box::pin(verify_content(pkg_path, file_name, file_info)),
+        Some(mode) => Box::pin(verify_content_and_mode(
+            pkg_path, file_name, file_info, mode,
+        )),
+    }
+}
+
+/// [`verify_file_patch`] by the file's content alone, whatever `mode` its
+/// entry has: for a copy this tool wrote itself and git may have checked
+/// out since (a vendored artifact), and for a hosted install, whose
+/// permission bits are the archive's and the umask's, never the upstream
+/// package's.
+pub fn verify_file_content<'a>(
+    pkg_path: &'a Path,
+    file_name: &'a str,
+    file_info: &'a PatchFileInfo,
+) -> VerifyFuture<'a> {
+    Box::pin(verify_content(pkg_path, file_name, file_info))
+}
+
+/// [`verify_content`], then the entry's `mode` over a file whose content
+/// is one the entry describes.
+async fn verify_content_and_mode(
     pkg_path: &Path,
     file_name: &str,
     file_info: &PatchFileInfo,
+    mode: &FileMode,
 ) -> VerifyResult {
-    let mode = file_info.mode.as_ref();
-    let mut result = verify_file(pkg_path, file_name, file_info, mode).await;
-    if let Some(mode) = mode.filter(|mode| !mode.is_readable()) {
-        if matches!(
-            result.status,
-            VerifyStatus::Ready | VerifyStatus::AlreadyPatched
-        ) {
-            result.status = VerifyStatus::UnreadableMode;
-            result.message = Some(unreadable_mode_message(mode));
-            result.permissions_only = false;
+    let mut result = verify_content(pkg_path, file_name, file_info).await;
+    if !matches!(
+        result.status,
+        VerifyStatus::Ready | VerifyStatus::AlreadyPatched
+    ) {
+        return result;
+    }
+    // Such a file cannot be judged under a mode this release cannot read.
+    if !mode.is_readable() {
+        result.status = VerifyStatus::UnreadableMode;
+        result.message = Some(unreadable_mode_message(mode));
+        return result;
+    }
+    // An entry with a `mode` is patched by its permission bits too: the
+    // patched bytes under a write bit the mode does not grant are still to
+    // patch, and patching them changes the bits alone.
+    if result.status == VerifyStatus::AlreadyPatched {
+        let path = pkg_path.join(normalize_file_path(file_name));
+        if excess_write_bits(&path, Some(mode)).await != 0 {
+            result.status = VerifyStatus::Ready;
+            result.target_hash = Some(file_info.after_hash.clone());
+            result.permissions_only = true;
         }
     }
     result
 }
 
-/// [`verify_file_patch`] by the file's content alone, whatever `mode` its
-/// entry has: for a copy this tool wrote itself and git may have checked
-/// out since (a vendored artifact), whose permission bits are the
-/// extraction's and the checkout's, never the upstream package's.
-pub async fn verify_file_content(
+/// The file's content against the entry's hashes: `Ready`,
+/// `AlreadyPatched`, `HashMismatch` or `NotFound`. It never reads the
+/// entry's `mode` or the file's permission bits.
+async fn verify_content(
     pkg_path: &Path,
     file_name: &str,
     file_info: &PatchFileInfo,
-) -> VerifyResult {
-    verify_file(pkg_path, file_name, file_info, None).await
-}
-
-/// The file's content against the entry's hashes, and its permission bits
-/// against `mode` when that is one this release reads.
-async fn verify_file(
-    pkg_path: &Path,
-    file_name: &str,
-    file_info: &PatchFileInfo,
-    mode: Option<&FileMode>,
 ) -> VerifyResult {
     let normalized = normalize_file_path(file_name);
     // SECURITY: never resolve a key that escapes the package directory.
@@ -494,20 +561,6 @@ async fn verify_file(
     if current_hash == file_info.after_hash
         || source_hash.as_deref() == Some(file_info.after_hash.as_str())
     {
-        // An entry with a `mode` is patched by its permission bits too: the
-        // patched bytes under a write bit the mode does not grant are still
-        // to patch, and patching them changes the bits alone.
-        if excess_write_bits(&filepath, mode).await != 0 {
-            return VerifyResult {
-                file: file_name.to_string(),
-                status: VerifyStatus::Ready,
-                message: None,
-                current_hash: Some(current_hash),
-                expected_hash: None,
-                target_hash: Some(file_info.after_hash.clone()),
-                permissions_only: true,
-            };
-        }
         return VerifyResult {
             file: file_name.to_string(),
             status: VerifyStatus::AlreadyPatched,
@@ -1909,6 +1962,57 @@ async fn every_file_already_patched(
     true
 }
 
+/// Why [`stage_held_bytes`] staged nothing. The package write is closed
+/// either way.
+enum HeldBytesError {
+    /// The file could not be read, or no longer holds the bytes it was
+    /// verified to hold.
+    Read(String),
+    Stage(PackageWriteError),
+}
+
+/// Stage `file_name` with the bytes it holds, under `mode`: the write of a
+/// file that is `Ready` for its permission bits alone
+/// ([`VerifyResult::permissions_only`]). `verified_hash` is the hash of
+/// the bytes verification found there.
+///
+/// A plain function that boxes its future: the engine awaits it at one
+/// place, so its reads and its stage are no part of the engine's poll
+/// frame, which every in-place apply carries.
+fn stage_held_bytes<'a>(
+    write: PackageWrite,
+    pkg_path: &'a Path,
+    file_name: &'a str,
+    mode: Option<&'a FileMode>,
+    verified_hash: Option<&'a str>,
+) -> futures_util::future::BoxFuture<'a, Result<(PackageWrite, Option<String>), HeldBytesError>> {
+    Box::pin(async move {
+        let path = pkg_path.join(normalize_file_path(file_name));
+        let held = match read_regular_to_bytes(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                abort_package(write).await;
+                return Err(HeldBytesError::Read(e.to_string()));
+            }
+        };
+        let hash = compute_git_sha256_from_bytes(&held);
+        if Some(hash.as_str()) != verified_hash {
+            abort_package(write).await;
+            return Err(HeldBytesError::Read(
+                "the file changed while it was being patched".to_string(),
+            ));
+        }
+        let change = FileChange::Write {
+            content: held,
+            hash,
+            mode: mode.cloned(),
+        };
+        stage_change(write, pkg_path, file_name, change)
+            .await
+            .map_err(HeldBytesError::Stage)
+    })
+}
+
 async fn apply_package_patch_at(
     scope: crate::utils::repo_root::ReadScope,
     package_key: &str,
@@ -1976,8 +2080,10 @@ async fn apply_package_patch_at(
     // writing another distribution's files into this one, so they act as
     // the default policy here (content an earlier Socket patch wrote still
     // gives way to its update). `--strict` stays as strict as it is.
+    let mut conda_copy = false;
     let policy = match crate::patch::conda_copy::conda_build(package_key, pkg_path).await {
         Some(build) => {
+            conda_copy = true;
             let refused =
                 crate::patch::conda_copy::refusal_for(&build, package_key, pkg_path, files);
             // A copy that already holds the patch (an earlier release
@@ -2006,6 +2112,16 @@ async fn apply_package_patch_at(
             }
         }
         None => policy,
+    };
+    // A conda copy's permission bits are conda's, not the PyPI release's
+    // the record was made from, and a compiled build is never written to:
+    // such a copy takes the record's content and no `mode`.
+    let content_only;
+    let files = if conda_copy {
+        content_only = without_modes(files);
+        &*content_only
+    } else {
+        files
     };
 
     // First, verify all files
@@ -2271,40 +2387,28 @@ async fn apply_package_patch_at(
         // included): the stage and rename change its permission bits
         // alone, and no blob is needed for it.
         if let Some(verified_hash) = permissions_only.get(file_name.as_str()) {
-            let held = match read_regular_to_bytes(&pkg_path.join(normalized)).await {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    abort_package(write).await;
-                    result.fail(
-                        ApplyFailureCause::WriteFailed,
-                        format!("Cannot apply patch: {file_name} - {e}"),
-                    );
-                    return result;
-                }
-            };
-            let hash = compute_git_sha256_from_bytes(&held);
-            if Some(hash.as_str()) != *verified_hash {
-                abort_package(write).await;
-                result.fail(
-                    ApplyFailureCause::WriteFailed,
-                    format!(
-                        "Cannot apply patch: {file_name} - the file changed while it was being patched"
-                    ),
-                );
-                return result;
-            }
-            let change = FileChange::Write {
-                content: held,
-                hash,
-                mode: file_info.mode.clone(),
-            };
-            write = match stage_change(write, pkg_path, file_name, change).await {
+            let staged = stage_held_bytes(
+                write,
+                pkg_path,
+                file_name,
+                file_info.mode.as_ref(),
+                *verified_hash,
+            )
+            .await;
+            write = match staged {
                 Ok((write, warning)) => {
                     warnings.extend(warning);
                     write
                 }
-                Err(e) => {
+                Err(HeldBytesError::Stage(e)) => {
                     write_failed(&mut result, e);
+                    return result;
+                }
+                Err(HeldBytesError::Read(why)) => {
+                    result.fail(
+                        ApplyFailureCause::WriteFailed,
+                        format!("Cannot apply patch: {file_name} - {why}"),
+                    );
                     return result;
                 }
             };

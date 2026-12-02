@@ -35,7 +35,9 @@ enum ModeRepr {
     /// `0` and three octal digits: the permission bits.
     Bits(u16),
     /// Any other value, as the manifest or the API response holds it.
-    Unreadable(serde_json::Value),
+    /// Boxed: a `Value` is several times the size of the bits, and every
+    /// file entry would carry the room for one.
+    Unreadable(Box<serde_json::Value>),
 }
 
 impl FileMode {
@@ -107,7 +109,7 @@ impl<'de> Deserialize<'de> for FileMode {
         Ok(value
             .as_str()
             .and_then(Self::parse)
-            .unwrap_or(Self(ModeRepr::Unreadable(value))))
+            .unwrap_or_else(|| Self(ModeRepr::Unreadable(Box::new(value)))))
     }
 }
 

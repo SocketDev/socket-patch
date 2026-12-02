@@ -4946,7 +4946,11 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
             // build still loads the held jar, so a silent skip would leave
             // it unpatched behind a clean exit). An Ivy copy expands the
             // same way over its module's type dirs (`jars/`, `srcs/`, …).
-            let (targets, absent) = if gradle_cache::expands(copy) {
+            // A record with a file mode this release cannot read is handed
+            // over whole, so the engine refuses all of it: split by hash
+            // dir, the dirs without that entry would be written.
+            let whole = socket_patch_core::patch::apply::has_unreadable_mode(&patch.files);
+            let (targets, absent) = if gradle_cache::expands(copy) && !whole {
                 let detailed = gradle_cache::installed_copies_detailed(copy, &patch.files);
                 if detailed.targets.is_empty() {
                     continue;

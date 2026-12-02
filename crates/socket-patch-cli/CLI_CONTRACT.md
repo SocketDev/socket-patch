@@ -180,13 +180,17 @@ every entry of a patch that fixes content only, are handled exactly as before.
   (agent mode). `apply --check` and `vex` judge such a copy by the same rule
   as `apply`: a file with the patched bytes and an excess write bit is not
   applied yet. An entry that fixes a file's permissions alone is no build
-  input of a native gem, so it never starts a rebuild.
+  input of a native gem, so it never starts a rebuild, and a gem copy that
+  does not hold that entry's file takes the record without it.
 - Hosted and vendored copies are judged by their content alone, exactly as
   before, whatever `mode` their entries have: a committed vendored artifact,
   its installed copies, a hosted install and the stale-install checks. Their
   files come from the patched archive, which gives every file `0644` or
   `0755`, and the bits an installer or a git checkout leaves on them follow
-  the umask. One consequence: an install made from the upstream release
+  the umask. The same holds for two copies `apply` itself handles: a local
+  Go patch copy under `.socket/go-patches/`, which this tool writes and the
+  project commits, and a copy conda built, whose bits are conda's and not
+  the PyPI release's. Both are written and judged without the `mode`. One consequence: an install made from the upstream release
   before a permissions-only patch was pinned holds the patched content, so
   the hosted stale-install check does not see it and it keeps its modes
   until it is installed again from the patched archive. For a gem that

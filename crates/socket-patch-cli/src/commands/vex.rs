@@ -1033,6 +1033,7 @@ async fn generate_vex(
             entries: plan.vendor_entries.clone(),
             go_patches,
             hosted,
+            hosted_wired: plan.hosted.keys().cloned().collect(),
         };
         let mut outcome = socket_patch_core::vex::applied_patches_with_copies(
             manifest,

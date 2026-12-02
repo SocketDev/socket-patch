@@ -662,3 +662,28 @@ fn a_permissions_only_entry_has_a_mode_and_unchanged_content() {
     };
     assert!(!added.is_permissions_only());
 }
+
+/// A copy that is judged and written by its content takes the record
+/// without its modes; a record that has none is handed over as it is.
+#[test]
+fn a_content_only_copy_takes_the_record_without_its_modes() {
+    let plain = one(entry(CODE, b"patched\n", None));
+    assert!(matches!(
+        without_modes(&plain),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    let mut with_modes = one(entry(CODE, CODE, Some("0644")));
+    with_modes.insert(
+        "lib/b.rb".to_string(),
+        unreadable_entry(CODE, b"patched\n", r#""644""#),
+    );
+    assert!(has_unreadable_mode(&with_modes));
+    let stripped = without_modes(&with_modes);
+    assert!(!has_unreadable_mode(&stripped));
+    assert_eq!(stripped.len(), 2);
+    for (name, info) in stripped.iter() {
+        assert_eq!(info.mode, None, "{name}");
+        assert_eq!(info.before_hash, with_modes[name].before_hash);
+        assert_eq!(info.after_hash, with_modes[name].after_hash);
+    }
+}

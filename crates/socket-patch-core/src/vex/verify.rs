@@ -105,6 +105,12 @@ pub struct VendorContext {
     /// the caller per package manager. When present for a PURL it REPLACES
     /// the crawler's `package_paths` entry — see [`HostedCopies`].
     pub hosted: HashMap<String, HostedCopies>,
+    /// Every PURL the project wires to a hosted patch, including the ones
+    /// `hosted` has no consumed copies for (the caller resolves those for
+    /// some ecosystems only). An installer wrote their installed copies
+    /// from the patched archive, so they are judged by content
+    /// ([`Judge::Content`]) wherever they are found.
+    pub hosted_wired: std::collections::HashSet<String>,
 }
 
 /// The installed copies a hosted-wired PURL's build consumes — the CLI
@@ -228,18 +234,30 @@ pub async fn applied_patches_with_copies(
         } else if let Some(copies) = vendor.and_then(|ctx| ctx.hosted.get(purl)) {
             verify_hosted_copies(purl, copies, record).await
         } else if let Some(paths) = package_copies.get(purl).filter(|p| !p.is_empty()) {
-            if Ecosystem::from_purl(purl) == Some(Ecosystem::Maven) {
+            // The installed tree. A copy there was patched where it is
+            // installed unless the project wires the package to a hosted
+            // patch, whose installer wrote it from the patched archive.
+            let judge = if vendor.is_some_and(|ctx| ctx.hosted_wired.contains(purl)) {
+                Judge::Content
+            } else {
+                Judge::InPlace
+            };
+            // As `apply` refuses it whole: a record with a file mode this
+            // release cannot read is not applied in place, whatever its
+            // files hold.
+            if judge == Judge::InPlace && crate::patch::apply::has_unreadable_mode(&record.files) {
+                Err(crate::patch::apply::UNREADABLE_FILE_MODE.to_string())
+            } else if Ecosystem::from_purl(purl) == Some(Ecosystem::Maven) {
                 let mut first_failure = None;
                 for copy in paths {
-                    if let Err(reason) = verify_record_for(purl, copy, record, Judge::InPlace).await
-                    {
+                    if let Err(reason) = verify_record_for(purl, copy, record, judge).await {
                         out.unpatched_copies.push((purl.clone(), copy.clone()));
                         first_failure.get_or_insert(reason);
                     }
                 }
                 first_failure.map_or(Ok(()), Err)
             } else if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
-                match verify_every_gem_copy(purl, paths, record).await {
+                match verify_every_gem_copy(purl, paths, record, judge).await {
                     Ok(GemVerdict::CodeNotPresent) => {
                         out.code_not_present.push(purl.clone());
                         Ok(())
@@ -248,7 +266,7 @@ pub async fn applied_patches_with_copies(
                     Err(reason) => Err(reason),
                 }
             } else {
-                verify_every_copy(paths, record, Judge::InPlace).await
+                verify_installed_copies(purl, paths, record, judge).await
             }
         } else {
             Err("package_not_found".to_string())
@@ -649,6 +667,32 @@ fn judge_installed_files(pkg_path: &Path, files: &[(String, String)]) -> Install
     }
 }
 
+/// [`verify_every_copy`] for the copies of `purl` in the installed tree. A
+/// copy conda built is judged by its content whatever `judge` says: its
+/// permission bits are conda's, and `apply` writes it no `mode`
+/// ([`conda_build`](crate::patch::conda_copy::conda_build)).
+async fn verify_installed_copies(
+    purl: &str,
+    paths: &[PathBuf],
+    record: &PatchRecord,
+    judge: Judge,
+) -> Result<(), String> {
+    for path in paths {
+        let judge = match judge {
+            Judge::InPlace
+                if crate::patch::conda_copy::conda_build(purl, path)
+                    .await
+                    .is_some() =>
+            {
+                Judge::Content
+            }
+            judge => judge,
+        };
+        verify_patch_files(path, &record.files, judge).await?;
+    }
+    Ok(())
+}
+
 /// Every copy must pass [`verify_patch_record`]; the first failure's tag
 /// wins. The caller guarantees `paths` is non-empty.
 async fn verify_every_copy(
@@ -693,6 +737,7 @@ async fn verify_every_gem_copy(
     purl: &str,
     paths: &[PathBuf],
     record: &PatchRecord,
+    judge: Judge,
 ) -> Result<GemVerdict, String> {
     use crate::patch::gem_ext::InstalledGem;
     if record.files.is_empty() {
@@ -703,7 +748,7 @@ async fn verify_every_gem_copy(
         let gem = InstalledGem::at(path).await;
         let files = gem.record_files(purl, &record.files).await;
         if !files.is_empty() {
-            verify_patch_files(path, &files, Judge::InPlace).await?;
+            verify_patch_files(path, &files, judge).await?;
             verdict = GemVerdict::Patched;
         }
         gem.verify_native_build(purl, &record.files).await?;
@@ -723,8 +768,9 @@ pub async fn gem_copies_patched_in_place(
     record: &PatchRecord,
 ) -> bool {
     !paths.is_empty()
+        && !crate::patch::apply::has_unreadable_mode(&record.files)
         && matches!(
-            verify_every_gem_copy(purl, paths, record).await,
+            verify_every_gem_copy(purl, paths, record, Judge::InPlace).await,
             Ok(GemVerdict::Patched)
         )
 }
@@ -2015,6 +2061,7 @@ mod tests {
             entries,
             go_patches: HashMap::new(),
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
 
         let paths: HashMap<String, PathBuf> = HashMap::new(); // no installed tree
@@ -2052,6 +2099,7 @@ mod tests {
             entries: HashMap::from([(purl.to_string(), vendor_entry(purl, &rel))]),
             go_patches: HashMap::new(),
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
         let version = root
             .path()
@@ -2108,6 +2156,7 @@ mod tests {
             entries,
             go_patches: HashMap::new(),
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
 
         let out =
@@ -2172,6 +2221,7 @@ mod tests {
             entries,
             go_patches: HashMap::new(),
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
         let mut paths = HashMap::new();
         paths.insert(purl.to_string(), installed);
@@ -2243,6 +2293,7 @@ mod tests {
             entries,
             go_patches: HashMap::new(),
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
         let copies = HashMap::from([(purl.to_string(), installed)]);
 
@@ -2291,6 +2342,7 @@ mod tests {
                 entries: HashMap::from([(purl.to_string(), vendor_entry(purl, &rel))]),
                 go_patches: HashMap::new(),
                 hosted: HashMap::new(),
+                hosted_wired: Default::default(),
             };
             let copies = HashMap::from([(purl.to_string(), installed.clone())]);
 
@@ -2338,6 +2390,7 @@ mod tests {
             entries,
             go_patches: HashMap::new(),
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
         let mut paths = HashMap::new();
         paths.insert(purl.to_string(), cache);
@@ -2391,6 +2444,7 @@ mod tests {
             entries,
             go_patches: HashMap::new(),
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
         let mut paths = HashMap::new();
         paths.insert(purl.to_string(), installed);
@@ -2443,6 +2497,7 @@ mod tests {
             entries,
             go_patches: HashMap::new(),
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
         let mut paths = HashMap::new();
         paths.insert(purl.to_string(), installed);
@@ -2486,6 +2541,7 @@ mod tests {
             entries: HashMap::new(),
             go_patches,
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
 
         // No installed tree (module cache absent) — the redirect copy is
@@ -2939,6 +2995,7 @@ mod tests {
             entries: HashMap::from([(purl.to_string(), entry)]),
             go_patches: HashMap::new(),
             hosted: HashMap::new(),
+            hosted_wired: Default::default(),
         };
         let link = root.join("node_modules/a");
         tokio::fs::create_dir_all(root.join("node_modules"))
@@ -3172,6 +3229,71 @@ mod tests {
                 stale_evidence: true,
             }
         );
+    }
+
+    /// The installed tree of a record with a file mode this release cannot
+    /// read is refused as a whole, as `apply` refuses it: the reason is
+    /// the mode, whatever its other files hold. A package the project
+    /// wires to a hosted patch is judged by its content there, mode or
+    /// not: an installer wrote that copy from the patched archive.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_installed_tree_reads_a_mode_only_for_a_copy_patched_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let purl = "pkg:composer/acme/x@1.0.0";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.js"), b"patched").unwrap();
+        std::fs::write(dir.path().join("other.js"), b"upstream").unwrap();
+        for name in ["index.js", "other.js"] {
+            std::fs::set_permissions(
+                dir.path().join(name),
+                std::fs::Permissions::from_mode(0o664),
+            )
+            .unwrap();
+        }
+        let hash = compute_git_sha256_from_bytes(b"patched");
+        let copies = HashMap::from([(purl.to_string(), vec![dir.path().to_path_buf()])]);
+        let manifest_of = |record: &PatchRecord| {
+            let mut manifest = PatchManifest::new();
+            manifest.patches.insert(purl.to_string(), record.clone());
+            manifest
+        };
+        let hosted = VendorContext {
+            hosted_wired: [purl.to_string()].into(),
+            ..VendorContext::default()
+        };
+
+        // One file under a readable mode, group-writable.
+        let mut readable = record_with_one_file(&hash);
+        readable.files.get_mut("index.js").unwrap().mode =
+            crate::manifest::schema::FileMode::parse("0644");
+        let out = applied_patches_with_copies(&manifest_of(&readable), &copies, None).await;
+        assert_eq!(out.failed[0].reason, "not_applied");
+        let out =
+            applied_patches_with_copies(&manifest_of(&readable), &copies, Some(&hosted)).await;
+        assert_eq!(out.applied, [purl]);
+
+        // A stale file that sorts first, and a mode that cannot be read on
+        // the patched one: the mode is the reason in place.
+        let mut unreadable = record_with_one_file(&hash);
+        unreadable.files.insert(
+            "a-first.js".to_string(),
+            PatchFileInfo {
+                before_hash: compute_git_sha256_from_bytes(b"upstream"),
+                after_hash: compute_git_sha256_from_bytes(b"fixed"),
+                mode: None,
+            },
+        );
+        std::fs::write(dir.path().join("a-first.js"), b"upstream").unwrap();
+        unreadable.files.get_mut("index.js").unwrap().mode =
+            Some(serde_json::from_str(r#""u=rw,go=r""#).unwrap());
+        let out = applied_patches_with_copies(&manifest_of(&unreadable), &copies, None).await;
+        assert!(out.applied.is_empty());
+        assert_eq!(out.failed[0].reason, "unreadable_file_mode");
+        // Hosted: content alone, so the stale file is what fails it.
+        let out =
+            applied_patches_with_copies(&manifest_of(&unreadable), &copies, Some(&hosted)).await;
+        assert_eq!(out.failed[0].reason, "not_applied");
     }
 
     // ── Maven / Gradle copy sets ────────────────────────────────────
