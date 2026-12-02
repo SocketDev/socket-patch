@@ -618,9 +618,7 @@ async fn teardown_failed_service_copy(
         // Before the uuid dir goes: it holds the saved upstream go.sum lines
         // the drop restores. A refused restore still drops the directive,
         // which would otherwise dangle at the deleted copy.
-        let _ =
-            go_mod_edit::drop_replace_entry_for_cleanup(project_root, module, ReplaceOwner::Vendor)
-                .await;
+        let _ = go_mod_edit::drop_replace_entry_for_cleanup(project_root, module, base_rel).await;
     }
     let _ = remove_tree(&uuid_dir).await;
     prune_empty_vendor_levels(&uuid_dir).await;
@@ -712,6 +710,16 @@ pub async fn revert_go_vendor_opts(
             &project_root.join(crate::constants::SOCKET_DIR),
         )
         .await;
+    }
+
+    // A module another vendored record still redirects lost nothing to
+    // this revert: there is no takeover left to restore.
+    if go_mod_edit::read_replace_entries(project_root)
+        .await
+        .iter()
+        .any(|e| e.module == module && e.socket_owned() && !e.targets(&base_rel))
+    {
+        return out;
     }
 
     if entry.took_over_go_patches {
@@ -1654,6 +1662,7 @@ mod tests {
         let mut stale = entry.clone();
         stale.uuid = stale_uuid.to_string();
         stale.base_purl = "pkg:golang/github.com/foo/bar@v1.3.0".to_string();
+        stale.took_over_go_patches = true;
 
         for dry_run in [true, false] {
             let out = revert_go_vendor(&stale, root, dry_run).await;
@@ -1664,6 +1673,11 @@ mod tests {
                 "dry_run={dry_run}: the replace of v1.4.2 stays"
             );
             assert_eq!(stale_dir.exists(), dry_run, "the stale record's own tree");
+            assert!(
+                out.warnings.is_empty(),
+                "the module is still vendored, so no takeover is reported lost: {:?}",
+                out.warnings
+            );
         }
         assert!(root.join(copy_rel()).join("bar.go").is_file());
 

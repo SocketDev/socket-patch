@@ -377,21 +377,19 @@ async fn remove_from_replace_files(
     Ok(changed)
 }
 
-/// Drop every directive `owner` holds for `module`, for the cleanup of a
-/// failed apply that has removed, or is about to remove, the directive's
-/// target: the upsert it undoes rewrites the module's one socket-owned
-/// directive whatever it pointed at. The directive must not survive a
-/// refused go.sum restore (a conflicting or unreadable saved checksum), or
-/// every `go build` fails on the missing replacement directory. The restore
-/// is attempted first; when it refuses, the directive is still dropped and
-/// go.sum (and the saved lines) are left as they were. Returns whether the
-/// saved lines were restored.
+/// [`drop_replace_entry`] for the cleanup of a failed apply that has
+/// removed, or is about to remove, `dir`: a directive that points into it
+/// must not survive a refused go.sum restore (a conflicting or unreadable
+/// saved checksum), or every `go build` fails on the missing replacement
+/// directory. The restore is attempted first; when it refuses, the
+/// directive is still dropped and go.sum (and the saved lines) are left as
+/// they were. Returns whether the saved lines were restored.
 pub(crate) async fn drop_replace_entry_for_cleanup(
     project_root: &Path,
     module: &str,
-    owner: ReplaceOwner,
+    dir: &str,
 ) -> Result<bool, String> {
-    let taken = Taken::Owned(owner);
+    let taken = Taken::Into(dir);
     if drop_taken(project_root, module, taken, false).await.is_ok() {
         return Ok(true);
     }
