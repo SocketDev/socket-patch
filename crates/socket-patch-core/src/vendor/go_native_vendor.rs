@@ -957,6 +957,7 @@ mod tests {
                         crate::manifest::schema::PatchFileInfo {
                             before_hash: String::new(),
                             after_hash: after.to_string(),
+                            mode: None,
                         },
                     )
                 })

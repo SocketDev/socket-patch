@@ -2334,6 +2334,13 @@ impl<'a> DiscoverCtx<'a> {
         self.origin.hosted_uuid(url)
     }
 
+    /// Whether `origin` (`http(s)://host[:port]`) is a patch server's
+    /// under this run's origins: where a registry address has to be for
+    /// the registry to be hosted mode's.
+    pub(crate) fn on_patch_server(&self, origin: &str) -> bool {
+        crate::origin::on_patch_server_origin(origin, self.origin.origins())
+    }
+
     /// [`OriginPolicy::hosted_served_path`] under this run's origins.
     pub(crate) fn hosted_served_path(&self, url: &str) -> Option<Vec<String>> {
         self.origin.hosted_served_path(url)

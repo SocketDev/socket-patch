@@ -2146,6 +2146,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG),
                 after_hash,
+                mode: None,
             },
         );
         let record = crate::manifest::schema::PatchRecord {

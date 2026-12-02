@@ -447,6 +447,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: "bbbb".to_string(),
+                mode: None,
             },
         );
         PatchRecord {

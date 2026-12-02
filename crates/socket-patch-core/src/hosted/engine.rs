@@ -1318,6 +1318,112 @@ fn read_maven_mirrors(
     }
 }
 
+/// The variables of the environment a Maven build takes JVM or Maven
+/// arguments from. Measured on Maven 3.9.9 and 4.0.0-rc-7: a
+/// `-Daether.remoteRepositoryFilter.prefixes…` in any of them configures
+/// the repository filter of the build.
+const MAVEN_ARGUMENT_VARIABLES: [&str; 4] = [
+    "MAVEN_OPTS",
+    "MAVEN_ARGS",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+];
+
+/// What the Maven rewriter weighs for the repository filter, beside the
+/// poms: the filter files hosted mode keeps under `.mvn/socket-patch/`, one
+/// per patch (one already there is not written again), Maven's JVM
+/// arguments (a filter set there is the user's, which the rewriter leaves
+/// alone), and what it cannot see for itself
+/// ([`MAVEN_FILTER_KEY`](crate::patch::redirect::MAVEN_FILTER_KEY)): whether
+/// the directory holds anything else, whether the environment of the
+/// machine that scans configures the filter, whether `.mvn/maven.config`
+/// can take a write, and whether the directory can take a file. Advisory,
+/// like the module poms: the filter is an extra, and nothing here keeps a
+/// pin from landing. So a file under a name hosted mode writes whose
+/// content cannot be read (in memory, one the host lists without content)
+/// is told to the rewriter as a path it must not write: the write would
+/// fail on disk, and the guard refuses one over content nobody read. One
+/// whose bytes are read and are not UTF-8 text is handed over as an empty
+/// file: it lists nothing, and is written over or mended like any such.
+async fn read_maven_filter(
+    view: &ProjectView<'_>,
+    unreadable: &BTreeSet<String>,
+    env: &(dyn crate::gradle::Env + Sync),
+    out: &mut CandidateFiles,
+) {
+    use crate::formats::maven::repository_filter;
+    use crate::patch::redirect::{
+        hosted_maven_filter_dir, maven_config_writable, maven_filter_dir_writable,
+        MavenFilterAround, MAVEN_FILTER_KEY, MVN_CONFIG, MVN_JVM_CONFIG,
+    };
+    let dir = hosted_maven_filter_dir(view).await;
+    if !out.files.contains_key(MVN_JVM_CONFIG) {
+        if let Some(text) = read_advisory(view, unreadable, MVN_JVM_CONFIG).await {
+            out.files.insert(MVN_JVM_CONFIG.to_string(), text);
+        }
+    }
+    let mut occupied = dir.occupied;
+    for rel in dir.owned {
+        match read_pom_text(view, unreadable, &rel).await {
+            Ok(Some(text)) => {
+                out.files.insert(rel, text);
+            }
+            // Not UTF-8 text: a file that is there and lists nothing. The
+            // rewriter is handed it as an empty one, which it writes over
+            // with a pin that lands and mends for a pin in place, as it
+            // does any file that does not list its pin's path. Left out, it
+            // would read as no file, and a pin in place would keep bytes
+            // Maven refuses the pinned version over. (Its bytes were read:
+            // on disk they do not decode, in memory the host gave them. So
+            // the guard, which refuses a write over content nobody read,
+            // has nothing to refuse.)
+            Err(Undecodable) => {
+                out.files.insert(rel, String::new());
+            }
+            // There, and not to be read.
+            Ok(None) => occupied.push(rel),
+        }
+    }
+    occupied.sort();
+    let keeps_lines = dir.others || dir.unlistable || !occupied.is_empty();
+    let dir_unwritable = match view.disk_root() {
+        Some(root) => dir.unlistable || !maven_filter_dir_writable(root).await,
+        // In memory a directory is its files: a file under the directory's
+        // own name leaves no room for one.
+        None => matches!(view, ProjectView::Memory(project)
+            if project.contains(repository_filter::DIR)),
+    };
+    let around = MavenFilterAround {
+        keeps_lines,
+        // Only a machine has an environment (a memory view has none).
+        env: view.disk_root().and_then(|_| {
+            MAVEN_ARGUMENT_VARIABLES
+                .iter()
+                .find(|name| {
+                    env.var(name)
+                        .is_some_and(|value| repository_filter::mentions_filter(&value))
+                })
+                .map(|name| name.to_string())
+        }),
+        config_unwritable: match view.disk_root() {
+            // A config that is not there yet is created, its directory
+            // with it; one that is there is replaced where it stands.
+            Some(root) => {
+                let there = tokio::fs::symlink_metadata(root.join(".mvn")).await.is_ok();
+                there && !maven_config_writable(root).await
+            }
+            None => view.is_symlink(MVN_CONFIG),
+        },
+        occupied,
+        dir_unwritable,
+    };
+    if around != MavenFilterAround::default() {
+        if let Ok(json) = serde_json::to_string(&around) {
+            out.files.insert(MAVEN_FILTER_KEY.to_string(), json);
+        }
+    }
+}
+
 /// An in-memory project's Go files as the hosted engine reads them
 /// ([`read_advisory`]: a link or an entry without content is unreadable,
 /// but still exists).
@@ -1450,23 +1556,23 @@ async fn read_go_workspace(
 
 /// The files a hosted scan with nothing to redirect still reads, so that
 /// the Maven rewriter can heal a `.mvn/maven.config` an earlier release
-/// wrote: `None` unless that file holds the Trusted Checksums block in a
-/// spelling some project is healed out of
-/// ([`crate::formats::maven::trusted_checksums::heal_basedir`]), and then
+/// wrote: `None` unless that file holds lines some project is healed out
+/// of (the Trusted Checksums block, the repository filter's directory
+/// line: [`crate::formats::maven::holds_respellable_lines`]), and then
 /// it, the Maven Wrapper's properties and the root pom, which say which
 /// spelling this project takes. The line an earlier release wrote stops
 /// Maven 3.9.2 to 3.9.8 from starting with `-f` from outside the project
 /// whether or not a patch still applies, so a project whose only patched
 /// dependency was bumped past the patch must not keep it for ever.
 pub async fn read_maven_heal_files(view: &ProjectView<'_>) -> Option<CandidateFiles> {
-    use crate::formats::maven::trusted_checksums::holds_written_block;
+    use crate::formats::maven::holds_respellable_lines;
     use crate::patch::redirect::{MVN_CONFIG, MVN_WRAPPER_PROPERTIES};
     let none = BTreeSet::new();
     let mut out = CandidateFiles::default();
     if !out.read(view, &none, MVN_CONFIG).await {
         return None;
     }
-    if !holds_written_block(out.files.get(MVN_CONFIG)?) {
+    if !holds_respellable_lines(out.files.get(MVN_CONFIG)?) {
         return None;
     }
     for rel in [MVN_WRAPPER_PROPERTIES, "pom.xml"] {
@@ -1683,6 +1789,7 @@ pub async fn read_candidate_files_in(
     // the poms of the modules that select it.
     if candidates.iter().any(|c| c.dep.ecosystem == "maven") {
         read_maven_reactor(view, unreadable, &mut out).await;
+        read_maven_filter(view, unreadable, env, &mut out).await;
         read_maven_mirrors(view, env, &mut out);
     }
 
@@ -6315,6 +6422,10 @@ fn confirm(
                 .map(|(name, content)| (name.as_str(), content)),
         )
         .filter(|(name, _)| !crate::patch::redirect::sbt::is_generated_file(name))
+        // A Maven repository filter file lists the suffixed version of its
+        // patch and pins nothing: one is kept on purpose once its pin is
+        // gone (a superseded patch's, one a rollback could not remove).
+        .filter(|(name, _)| crate::formats::maven::repository_filter::owned_rel(name).is_none())
         .collect();
     // Gradle scripts, locks and owned files never confirm by substring: a
     // pasted snippet or a stale lock line pins nothing (the Gradle planner
@@ -12673,36 +12784,72 @@ snapshots:
     }
 
     /// A scan that redirects nothing reads the Maven files only when
-    /// `.mvn/maven.config` holds a block to heal, and then heals it: on
-    /// disk and in memory alike.
+    /// `.mvn/maven.config` holds lines to heal (the Trusted Checksums
+    /// block, the repository filter's directory line), and then heals
+    /// them: on disk and in memory alike.
     #[tokio::test]
     async fn a_run_with_nothing_to_redirect_heals_the_maven_config() {
+        use crate::formats::maven::repository_filter;
         use crate::formats::maven::trusted_checksums::Basedir::{Launcher, Session};
         use crate::patch::redirect::{MVN_CONFIG, MVN_WRAPPER_PROPERTIES};
         let wrapper_4 = "distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/\
                          apache-maven/4.0.0/apache-maven-4.0.0-bin.zip\n";
-        // (the config, a Maven 4 wrapper, what the heal leaves)
-        for (config, maven_4, healed) in [
+        let filter_lines = |form| format!("{}\n", repository_filter::config_args(form).join("\n"));
+        let checksums = "redirect_maven_trusted_checksums_maven3_only";
+        let filter = "redirect_maven_repository_filter_maven3_only";
+        // (the config, a Maven 4 wrapper, what the heal leaves, what it
+        // says it traded away: only a heal that takes the session's
+        // property out of a project that declares no Maven trades anything)
+        let cases: [(String, bool, Option<String>, &[&str]); 11] = [
             (
                 checksums_block(Session),
                 false,
                 Some(checksums_block(Launcher)),
+                &[checksums],
             ),
             (
                 checksums_block(Launcher),
                 true,
                 Some(checksums_block(Session)),
+                &[],
             ),
             (
                 format!("-T4\n{}", checksums_block(Session)),
                 false,
                 Some(format!("-T4\n{}", checksums_block(Launcher))),
+                &[checksums],
             ),
-            // This project's own spelling, or no block: nothing to do.
-            (checksums_block(Launcher), false, None),
-            (checksums_block(Session), true, None),
-            ("-T4\n".to_string(), false, None),
-        ] {
+            // The filter's directory line on its own, and beside the block.
+            (
+                filter_lines(Session),
+                false,
+                Some(filter_lines(Launcher)),
+                &[filter],
+            ),
+            (
+                filter_lines(Launcher),
+                true,
+                Some(filter_lines(Session)),
+                &[],
+            ),
+            (
+                format!("{}{}", checksums_block(Session), filter_lines(Session)),
+                false,
+                Some(format!(
+                    "{}{}",
+                    checksums_block(Launcher),
+                    filter_lines(Launcher)
+                )),
+                &[checksums, filter],
+            ),
+            // This project's own spelling, or no such line: nothing to do.
+            (checksums_block(Launcher), false, None, &[]),
+            (checksums_block(Session), true, None, &[]),
+            (filter_lines(Launcher), false, None, &[]),
+            (filter_lines(Session), true, None, &[]),
+            ("-T4\n".to_string(), false, None, &[]),
+        ];
+        for (config, maven_4, healed, trade) in cases {
             let tmp = tempfile::tempdir().unwrap();
             let mut memory = MemoryProject::new();
             let mut put = |rel: &str, text: &str| {
@@ -12745,13 +12892,6 @@ snapshots:
                     .iter()
                     .map(|w| w.code.as_str())
                     .collect();
-                // Only the heal that takes the session's property out of a
-                // project that declares no Maven trades anything away.
-                let trade: &[&str] = if maven_4 {
-                    &[]
-                } else {
-                    &["redirect_maven_trusted_checksums_maven3_only"]
-                };
                 assert_eq!(codes, trade, "{config:?}");
 
                 // A caller that cannot write withholds all of it.
@@ -13052,6 +13192,384 @@ snapshots:
         let (_, done) = gradle_rewrite(&p).await;
         assert!(done.rewrite.confirmed_gradle_uuids.contains(GRADLE_UUID));
         assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
+    }
+
+    /// A pin that lands writes the filter file of its Socket repository,
+    /// and the engine reads what the rewriter weighs for it: the filter
+    /// files the checkout already holds (one whose repository goes is
+    /// retired, none is written twice) and Maven's JVM arguments (a
+    /// prefix filter set there is the user's, and is left to them). On
+    /// disk and in memory alike.
+    #[tokio::test]
+    async fn the_maven_repository_filter_is_written_with_what_the_checkout_holds() {
+        use crate::formats::maven::repository_filter::file_rel;
+        let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>x</groupId>\n  <artifactId>y</artifactId>\n  <version>1</version>\n  <dependencies>\n    <dependency>\n      <groupId>com.socketfixture</groupId>\n      <artifactId>victim</artifactId>\n      <version>1.10.0</version>\n    </dependency>\n  </dependencies>\n</project>\n";
+        let filter = file_rel(&format!("socket-patch-{GRADLE_UUID}"));
+        let earlier = file_rel("socket-patch-11111111-2222-4333-8444-555555555555");
+        let jvm = crate::patch::redirect::MVN_JVM_CONFIG;
+        let check = |read: &CandidateFiles, done: &Rewritten, theirs: bool| {
+            let files = &done.rewrite.files;
+            assert!(files["pom.xml"].contains("1.10.0-socket.4d5e6f70"));
+            assert_eq!(read.files.contains_key(jvm), theirs);
+            assert_eq!(
+                files.get(&filter).and_then(|text| text.lines().last()),
+                (!theirs).then_some("/com/socketfixture/victim/1.10.0-socket.4d5e6f70"),
+                "{:?}",
+                done.rewrite.warnings
+            );
+            assert_eq!(
+                done.rewrite
+                    .warnings
+                    .iter()
+                    .any(|w| w.code == "redirect_maven_repository_filter_conflict"),
+                theirs
+            );
+            // A file for a repository no pom declares is read, and left.
+            assert!(read.files.contains_key(&earlier), "{:?}", read.files.keys());
+            assert!(!files.contains_key(&earlier));
+        };
+        for theirs in [false, true] {
+            let mut p = MemoryProject::new();
+            p.insert_text("pom.xml", pom);
+            p.insert_text(&earlier, "");
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("pom.xml"), pom).unwrap();
+            std::fs::create_dir_all(tmp.path().join(".mvn/socket-patch")).unwrap();
+            std::fs::write(tmp.path().join(&earlier), "").unwrap();
+            if theirs {
+                let args = "-Xmx1g -Daether.remoteRepositoryFilter.prefixes=true\n";
+                p.insert_text(jvm, args);
+                std::fs::write(tmp.path().join(jvm), args).unwrap();
+            }
+            for view in [ProjectView::Memory(&p), ProjectView::Disk(tmp.path())] {
+                let (read, done) = gradle_rewrite_in(&view).await;
+                check(&read, &done, theirs);
+            }
+        }
+    }
+
+    /// A filter file lists the suffixed version of its patch, and one is
+    /// kept on purpose once its pin is gone: a superseded patch's stays
+    /// until a rollback, and a rollback leaves one it cannot remove. Such
+    /// a file alone pins nothing. A run that lands no pin for the patch
+    /// (here the pom declares another release) reads the file, and does
+    /// not take the version in it for the patch redirected. On disk and in
+    /// memory alike.
+    #[tokio::test]
+    async fn a_kept_maven_filter_file_alone_confirms_no_patch() {
+        use crate::formats::maven::repository_filter::{file_rel, file_text};
+        let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>x</groupId>\n  <artifactId>y</artifactId>\n  <version>1</version>\n  <dependencies>\n    <dependency>\n      <groupId>com.socketfixture</groupId>\n      <artifactId>victim</artifactId>\n      <version>1.9.0</version>\n    </dependency>\n  </dependencies>\n</project>\n";
+        let id = format!("socket-patch-{GRADLE_UUID}");
+        let filter = file_rel(&id);
+        let kept = file_text(&id, "com.socketfixture", "victim", "1.10.0-socket.4d5e6f70");
+        assert!(kept.contains("1.10.0-socket.4d5e6f70"));
+        let mut p = MemoryProject::new();
+        p.insert_text("pom.xml", pom);
+        p.insert_text(&filter, kept.as_str());
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("pom.xml"), pom).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".mvn/socket-patch")).unwrap();
+        std::fs::write(tmp.path().join(&filter), &kept).unwrap();
+        for view in [ProjectView::Memory(&p), ProjectView::Disk(tmp.path())] {
+            let (read, done) = gradle_rewrite_in(&view).await;
+            assert_eq!(read.files.get(&filter), Some(&kept));
+            assert!(
+                done.rewrite.files.is_empty(),
+                "{:?}",
+                done.rewrite.files.keys()
+            );
+            assert!(done.confirmed.is_empty(), "{:?}", done.confirmed);
+        }
+    }
+
+    /// A filter file that is there and is not UTF-8 text lists nothing,
+    /// and with the filter on Maven refuses the pinned version over it.
+    /// The rewriter is handed it as an empty file: a pin in place has it
+    /// mended like any file that does not list its path, and nothing else
+    /// is written. Its bytes were read (in memory the host gave them), so
+    /// the guard refuses nothing. On disk and in memory alike.
+    #[tokio::test]
+    async fn a_maven_filter_file_that_is_not_text_is_mended_for_a_pin_in_place() {
+        use crate::formats::maven::repository_filter::file_rel;
+        let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>x</groupId>\n  <artifactId>y</artifactId>\n  <version>1</version>\n  <dependencies>\n    <dependency>\n      <groupId>com.socketfixture</groupId>\n      <artifactId>victim</artifactId>\n      <version>1.10.0</version>\n    </dependency>\n  </dependencies>\n</project>\n";
+        let filter = file_rel(&format!("socket-patch-{GRADLE_UUID}"));
+        let candidates = vec![gradle_candidate()];
+        // The project as a first run wires it.
+        let mut plain = MemoryProject::new();
+        plain.insert_text("pom.xml", pom);
+        let (_, first) = gradle_rewrite_in(&ProjectView::Memory(&plain)).await;
+        let wired = &first.rewrite.files;
+        let written = wired[&filter].clone();
+        // Its filter file, since overwritten with bytes that are no text.
+        let garbage: &[u8] = &[0xff, 0xfe, b'\n', 0x80, 0x81];
+        assert!(std::str::from_utf8(garbage).is_err());
+        let mut p = MemoryProject::new();
+        let tmp = tempfile::tempdir().unwrap();
+        for (rel, text) in wired {
+            p.insert_text(rel, text.as_str());
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        p.insert(&filter, MemoryEntry::Binary(garbage.into()));
+        std::fs::write(tmp.path().join(&filter), garbage).unwrap();
+        for view in [ProjectView::Memory(&p), ProjectView::Disk(tmp.path())] {
+            let (read, done) = gradle_rewrite_in(&view).await;
+            assert_eq!(read.files.get(&filter).map(String::as_str), Some(""));
+            let files = &done.rewrite.files;
+            assert_eq!(files.keys().collect::<Vec<_>>(), [&filter]);
+            assert_eq!(files[&filter], written);
+            let edits: Vec<(&str, &str)> = done
+                .rewrite
+                .edits
+                .iter()
+                .map(|e| (e.path.as_str(), e.action.as_str()))
+                .collect();
+            assert_eq!(edits, [(filter.as_str(), "rewritten")]);
+            assert!(
+                done.rewrite.warnings.is_empty(),
+                "{:?}",
+                done.rewrite.warnings
+            );
+            assert!(guard(&view, &done, &candidates).is_none());
+            assert_eq!(done.confirmed.len(), 1, "{:?}", done.confirmed);
+        }
+    }
+
+    /// The repository filter is an extra: nothing around it keeps a pin
+    /// from landing or refuses a run. The engine tells the rewriter what it
+    /// cannot see for itself, and the pin lands without the filter where
+    /// the filter cannot be had:
+    ///
+    /// - `.mvn/maven.config` is a symbolic link (a write would replace it,
+    ///   and the guard refuses the whole run for one), here to a file that
+    ///   already holds the checksum settings, so the filter's two lines
+    ///   are the only write it would take;
+    /// - the environment of the machine that scans configures the filter;
+    /// - a link stands where the pin's filter file would go;
+    /// - the filter's directory takes no file (a regular file under its
+    ///   name, a directory that cannot be written or listed);
+    /// - a file under the pin's own name cannot be read (on disk for want
+    ///   of the permission, in memory because the host gave no content).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_maven_filter_never_keeps_a_pin_from_landing() {
+        use crate::formats::maven::repository_filter::file_rel;
+        use crate::formats::maven::trusted_checksums::Basedir::Launcher;
+        use crate::patch::redirect::{MavenFilterAround, MAVEN_FILTER_KEY, MVN_CONFIG};
+        let pom = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>x</groupId>\n  <artifactId>y</artifactId>\n  <version>1</version>\n  <dependencies>\n    <dependency>\n      <groupId>com.socketfixture</groupId>\n      <artifactId>victim</artifactId>\n      <version>1.10.0</version>\n    </dependency>\n  </dependencies>\n</project>\n";
+        let filter = file_rel(&format!("socket-patch-{GRADLE_UUID}"));
+        let candidates = vec![gradle_candidate()];
+        let around = |read: &CandidateFiles| -> MavenFilterAround {
+            read.files
+                .get(MAVEN_FILTER_KEY)
+                .map(|json| serde_json::from_str(json).unwrap())
+                .unwrap_or_default()
+        };
+        let codes = |done: &Rewritten| -> Vec<String> {
+            done.rewrite
+                .warnings
+                .iter()
+                .map(|w| w.code.clone())
+                .collect()
+        };
+        let landed_unfiltered = |view: &ProjectView<'_>, done: &Rewritten, why: &str| {
+            let files = &done.rewrite.files;
+            assert!(files["pom.xml"].contains("1.10.0-socket.4d5e6f70"), "{why}");
+            assert!(!files.contains_key(&filter), "{why}: {:?}", files.keys());
+            assert!(
+                !files
+                    .get(MVN_CONFIG)
+                    .is_some_and(|config| config.contains(".mvn/socket-patch")),
+                "{why}"
+            );
+            assert!(
+                guard(view, done, &candidates).is_none(),
+                "{why}: the run is not refused"
+            );
+        };
+        let project = || {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("pom.xml"), pom).unwrap();
+            std::fs::create_dir_all(tmp.path().join(".mvn")).unwrap();
+            tmp
+        };
+
+        // Control: nothing to say of the surroundings, and the filter is
+        // written with the pin.
+        let tmp = project();
+        let view = ProjectView::Disk(tmp.path());
+        let (read, done) = gradle_rewrite_in(&view).await;
+        assert_eq!(around(&read), MavenFilterAround::default());
+        assert!(done.rewrite.files.contains_key(&filter));
+        assert!(done.rewrite.files[MVN_CONFIG].contains(".mvn/socket-patch"));
+
+        // A linked config.
+        let tmp = project();
+        std::fs::create_dir_all(tmp.path().join("ci")).unwrap();
+        std::fs::write(
+            tmp.path().join("ci/maven.config"),
+            checksums_block(Launcher),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../ci/maven.config", tmp.path().join(MVN_CONFIG)).unwrap();
+        let view = ProjectView::Disk(tmp.path());
+        let (read, done) = gradle_rewrite_in(&view).await;
+        assert!(around(&read).config_unwritable);
+        landed_unfiltered(&view, &done, "a linked config");
+        assert!(!done.rewrite.files.contains_key(MVN_CONFIG));
+        assert!(!done.rewritten.iter().any(|rel| rel == MVN_CONFIG));
+        assert_eq!(codes(&done), ["redirect_maven_repository_filter_skipped"]);
+
+        // The filter named in the environment of the machine that scans.
+        let tmp = project();
+        let view = ProjectView::Disk(tmp.path());
+        let env = BTreeMap::from([(
+            "MAVEN_OPTS".to_string(),
+            "-Xmx1g -Daether.remoteRepositoryFilter.prefixes=true".to_string(),
+        )]);
+        let (read, done) = gradle_rewrite_with(&view, &env).await;
+        assert_eq!(around(&read).env.as_deref(), Some("MAVEN_OPTS"));
+        landed_unfiltered(&view, &done, "the environment");
+        let conflict = done
+            .rewrite
+            .warnings
+            .iter()
+            .find(|w| w.code == "redirect_maven_repository_filter_conflict")
+            .expect("the conflict is said");
+        assert!(
+            conflict.detail.contains("MAVEN_OPTS"),
+            "{}",
+            conflict.detail
+        );
+        // (A project held in memory has no machine, and so no environment.)
+        let mut memory = MemoryProject::new();
+        memory.insert_text("pom.xml", pom);
+        let (read, done) = gradle_rewrite_with(&ProjectView::Memory(&memory), &env).await;
+        assert_eq!(around(&read), MavenFilterAround::default());
+        assert!(done.rewrite.files.contains_key(&filter));
+
+        // A file of the user's in the directory, and a link where this
+        // pin's own file would go: the link is not read and not written
+        // through, and the directory is known to hold more than ours.
+        let tmp = project();
+        std::fs::create_dir_all(tmp.path().join(".mvn/socket-patch")).unwrap();
+        std::fs::write(
+            tmp.path().join(".mvn/socket-patch/prefixes-central.txt"),
+            "## repository-prefixes/2.0\n/org\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("elsewhere.txt"), "/org\n").unwrap();
+        std::os::unix::fs::symlink("../../elsewhere.txt", tmp.path().join(&filter)).unwrap();
+        let view = ProjectView::Disk(tmp.path());
+        let (read, done) = gradle_rewrite_in(&view).await;
+        let seen = around(&read);
+        assert!(seen.keeps_lines);
+        assert_eq!(seen.occupied, [filter.clone()]);
+        assert!(!read.files.contains_key(&filter), "{:?}", read.files.keys());
+        let files = &done.rewrite.files;
+        assert!(files["pom.xml"].contains("1.10.0-socket.4d5e6f70"));
+        assert!(!files.contains_key(&filter), "{:?}", files.keys());
+        assert!(guard(&view, &done, &candidates).is_none());
+        assert!(
+            codes(&done).contains(&"redirect_maven_repository_filter_skipped".to_string()),
+            "{:?}",
+            done.rewrite.warnings
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("elsewhere.txt")).unwrap(),
+            "/org\n"
+        );
+
+        // The directory itself takes no file: something that is not a
+        // directory stands under its name, or (for anyone but root, who
+        // writes anywhere) it cannot be written, or not even listed. The
+        // write of a filter file there would fail the whole run.
+        use std::os::unix::fs::PermissionsExt as _;
+        let root_user = unsafe { libc::geteuid() } == 0;
+        let modes: &[Option<u32>] = if root_user {
+            &[None]
+        } else {
+            &[None, Some(0o555), Some(0o000)]
+        };
+        for mode in modes {
+            let tmp = project();
+            let dir = tmp.path().join(".mvn/socket-patch");
+            match mode {
+                None => std::fs::write(&dir, "not a directory\n").unwrap(),
+                Some(mode) => {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(*mode)).unwrap();
+                }
+            }
+            let view = ProjectView::Disk(tmp.path());
+            let (read, done) = gradle_rewrite_in(&view).await;
+            if mode.is_some() {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let why = format!("a directory of mode {mode:?}");
+            assert!(around(&read).dir_unwritable, "{why}");
+            landed_unfiltered(&view, &done, &why);
+            assert_eq!(
+                codes(&done),
+                ["redirect_maven_repository_filter_skipped"],
+                "{why}"
+            );
+        }
+        // (A directory that is not there yet is made with the file, where
+        // `.mvn` takes it.)
+        if !root_user {
+            let tmp = project();
+            let mvn = tmp.path().join(".mvn");
+            std::fs::set_permissions(&mvn, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let view = ProjectView::Disk(tmp.path());
+            let (read, _) = gradle_rewrite_in(&view).await;
+            std::fs::set_permissions(&mvn, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(around(&read).dir_unwritable);
+        }
+
+        // A file under the pin's own name that cannot be read: on disk
+        // one without the permission, in memory one the host lists
+        // without its content. Its bytes are not known, so it is no file
+        // of hosted mode's to write over (in memory the guard refuses a
+        // write over content nobody read): the pin lands without it.
+        let unread = |read: &CandidateFiles| {
+            let seen = around(read);
+            assert_eq!(seen.occupied, [filter.clone()]);
+            assert!(seen.keeps_lines && !seen.dir_unwritable);
+            assert!(!read.files.contains_key(&filter), "{:?}", read.files.keys());
+        };
+        if !root_user {
+            let tmp = project();
+            std::fs::create_dir_all(tmp.path().join(".mvn/socket-patch")).unwrap();
+            let file = tmp.path().join(&filter);
+            std::fs::write(&file, "## repository-prefixes/2.0\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let view = ProjectView::Disk(tmp.path());
+            let (read, done) = gradle_rewrite_in(&view).await;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            unread(&read);
+            landed_unfiltered(&view, &done, "an unreadable file");
+            assert_eq!(codes(&done), ["redirect_maven_repository_filter_skipped"]);
+        }
+        let mut memory = MemoryProject::new();
+        memory.insert_text("pom.xml", pom);
+        memory.insert_present(&filter);
+        let view = ProjectView::Memory(&memory);
+        let (read, done) = gradle_rewrite_in(&view).await;
+        unread(&read);
+        landed_unfiltered(&view, &done, "a file without content");
+        assert_eq!(codes(&done), ["redirect_maven_repository_filter_skipped"]);
+        // In memory a directory is its files: a file under the name of the
+        // directory leaves no room for one in it.
+        let mut memory = MemoryProject::new();
+        memory.insert_text("pom.xml", pom);
+        memory.insert_text(".mvn/socket-patch", "not a directory\n");
+        let view = ProjectView::Memory(&memory);
+        let (read, done) = gradle_rewrite_in(&view).await;
+        assert!(around(&read).dir_unwritable);
+        landed_unfiltered(&view, &done, "a file under the directory's name");
+        assert_eq!(codes(&done), ["redirect_maven_repository_filter_skipped"]);
     }
 
     /// On disk the engine reads the mirrors of the Maven settings the

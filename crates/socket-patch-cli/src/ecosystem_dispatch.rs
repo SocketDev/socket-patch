@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::args::GlobalArgs;
 
 use socket_patch_core::crawlers::npm_crawler::{
-    build_npm_purl, parse_package_name, retain_live_store_copies, with_store_peer_variant_copies,
+    build_npm_purl, parse_package_name, with_store_peer_variant_copies, LiveStoreEntries,
 };
 use socket_patch_core::crawlers::walk_pool;
 use socket_patch_core::crawlers::CargoCrawler;
@@ -1446,6 +1446,21 @@ pub async fn find_manifest_package_copies_reusing(
     quiet: bool,
     prior: Option<&NpmCrawlSnapshot>,
 ) -> HashMap<String, Vec<PathBuf>> {
+    find_manifest_package_copies_judged(purls, common, quiet, prior)
+        .await
+        .0
+}
+
+/// [`find_manifest_package_copies_reusing`], with the judgement of the npm
+/// stores' live entries that its copies went through. A caller that
+/// resolves more copies of the same tree (`vex`'s hosted lookup) filters
+/// them by it, so the two lookups agree on every store entry.
+pub(crate) async fn find_manifest_package_copies_judged(
+    purls: &[String],
+    common: &GlobalArgs,
+    quiet: bool,
+    prior: Option<&NpmCrawlSnapshot>,
+) -> (HashMap<String, Vec<PathBuf>>, LiveStoreEntries) {
     let partitioned = partition_purls(purls, common.ecosystems.as_deref());
     let crawler_options = common.crawler_options();
     let mut copies = dispatch_find_with_npm_links(
@@ -1469,10 +1484,13 @@ pub async fn find_manifest_package_copies_reusing(
                 with_store_peer_variant_copies(common.read_scope(), std::mem::take(paths)).await;
         }
     }
-    // A Bun store entry nothing links any more (Bun never prunes `.bun`)
-    // is no copy the install loads, so the check skips it (#599). Rollback
-    // and remove, which resolve without this, still restore it.
-    retain_live_store_copies(
+    // A Bun or pnpm store entry nothing links any more (Bun never prunes
+    // `.bun`; pnpm keeps the entry an in-place install replaced) is no
+    // copy the install loads, so the check skips it (#599, #2353). A pnpm
+    // entry is judged by every link below the scanned project.
+    // Rollback and remove, which resolve without this, still restore it.
+    let mut live = LiveStoreEntries::new((!common.is_global()).then(|| common.cwd.clone()));
+    live.retain_live_copies(
         copies
             .iter_mut()
             .filter(|(purl, _)| purl.starts_with("pkg:npm/"))
@@ -1512,7 +1530,7 @@ pub async fn find_manifest_package_copies_reusing(
         .await;
     }
     copies.retain(|_, paths| !paths.is_empty());
-    copies
+    (copies, live)
 }
 
 // ── JVM copies ──────────────────────────────────────────────────────────
@@ -1631,6 +1649,10 @@ impl JvmScope {
 /// temporary in that fn's poll frame first, and a debug build keeps the
 /// room for it. Here the temporary is in a frame that is gone before
 /// anything is polled: never inlined, or it would be the caller's again.
+///
+/// The core crate has the same helper for the patch engines
+/// (`patch::apply::boxed`), with a `Send` bound this one does not need;
+/// keep the two in step.
 #[inline(never)]
 pub(crate) fn boxed<'a, T, F, Fut>(
     make: F,

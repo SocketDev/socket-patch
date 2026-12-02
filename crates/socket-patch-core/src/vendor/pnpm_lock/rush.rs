@@ -2316,6 +2316,7 @@ mod tests {
                     PatchFileInfo {
                         before_hash: compute_git_sha256_from_bytes(ORIG_INDEX),
                         after_hash,
+                        mode: None,
                     },
                 )]),
                 vulnerabilities: HashMap::new(),

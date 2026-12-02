@@ -36,7 +36,8 @@ use crate::bazel::cargo_bazel::{self, BUILD_FILE};
 use crate::hash::git_sha256::compute_git_sha256_from_bytes;
 use crate::manifest::schema::{PatchFileInfo, PatchRecord};
 use crate::patch::apply::{
-    is_missing_path, is_safe_relative_subpath, normalize_file_path, verify_file_patch, VerifyStatus,
+    is_missing_path, is_safe_relative_subpath, normalize_file_path, verify_file_content,
+    VerifyStatus,
 };
 use crate::patch::file_hash::compute_file_git_sha256;
 use crate::patch::package::read_archive_to_map;
@@ -336,7 +337,7 @@ async fn verify_dir_members(
     cargo_uuid: Option<&str>,
 ) -> Result<(), String> {
     for (file_name, info) in &record.files {
-        let result = verify_file_patch(dir, file_name, info).await;
+        let result = verify_file_content(dir, file_name, info).await;
         match result.status {
             VerifyStatus::AlreadyPatched => continue,
             VerifyStatus::Ready | VerifyStatus::HashMismatch
@@ -350,7 +351,7 @@ async fn verify_dir_members(
             {
                 continue
             }
-            VerifyStatus::Ready | VerifyStatus::HashMismatch => {
+            VerifyStatus::Ready | VerifyStatus::HashMismatch | VerifyStatus::UnreadableMode => {
                 return Err("vendor_hash_mismatch".to_string())
             }
             VerifyStatus::NotFound => return Err("file_not_found".to_string()),
@@ -563,9 +564,9 @@ async fn verify_vlt_dir(
             unpinned_vlt_manifest(project_root, dir, file_name, info).await?;
             continue;
         }
-        match verify_file_patch(dir, file_name, info).await.status {
+        match verify_file_content(dir, file_name, info).await.status {
             VerifyStatus::AlreadyPatched => {}
-            VerifyStatus::Ready | VerifyStatus::HashMismatch => {
+            VerifyStatus::Ready | VerifyStatus::HashMismatch | VerifyStatus::UnreadableMode => {
                 return Err("vendor_hash_mismatch".to_string())
             }
             VerifyStatus::NotFound => return Err("file_not_found".to_string()),
@@ -626,7 +627,7 @@ pub(crate) async fn vlt_installed_copy_matches(
             }
             continue;
         }
-        if verify_file_patch(installed, file_name, info).await.status
+        if verify_file_content(installed, file_name, info).await.status
             != VerifyStatus::AlreadyPatched
         {
             return false;
@@ -671,10 +672,10 @@ async fn unpinned_vlt_manifest(
     file_name: &str,
     info: &PatchFileInfo,
 ) -> Result<(), String> {
-    match verify_file_patch(dir, file_name, info).await.status {
+    match verify_file_content(dir, file_name, info).await.status {
         VerifyStatus::AlreadyPatched => return Ok(()),
         VerifyStatus::NotFound => return Err("file_not_found".to_string()),
-        VerifyStatus::Ready | VerifyStatus::HashMismatch => {}
+        VerifyStatus::Ready | VerifyStatus::HashMismatch | VerifyStatus::UnreadableMode => {}
     }
     let Some(blob) = local_after_blob(project_root, &info.after_hash).await else {
         return Err("vendor_manifest_unverifiable".to_string());
@@ -1372,6 +1373,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "b".into(),
                 after_hash: compute_git_sha256_from_bytes(PATCHED),
+                mode: None,
             },
         );
         PatchRecord {
@@ -1938,6 +1940,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "b".into(),
                 after_hash: compute_git_sha256_from_bytes(untagged.as_bytes()),
+                mode: None,
             },
         );
         let mut ent = entry("cargo", UUID, &rel);
@@ -2171,6 +2174,30 @@ mod tests {
         let rec = record(UUID, "src/lib.rs");
         let ent = entry("cargo", UUID, &rel);
         assert!(verify_vendored_patch_record(root, &ent, &rec).await.is_ok());
+
+        // A committed artifact is judged by its content alone: the bits a
+        // checkout gives its files (group-writable under umask 002) are
+        // not the package's, so an entry's `mode` is not read, whether
+        // this release can read it or not.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("src/lib.rs"),
+                std::fs::Permissions::from_mode(0o666),
+            )
+            .unwrap();
+            for mode in [r#""0644""#, r#""u=rw,go=r""#] {
+                let mut with_mode = rec.clone();
+                with_mode.files.get_mut("src/lib.rs").unwrap().mode =
+                    Some(serde_json::from_str(mode).unwrap());
+                assert_eq!(
+                    verify_vendored_patch_record(root, &ent, &with_mode).await,
+                    Ok(()),
+                    "{mode}"
+                );
+            }
+        }
 
         tokio::fs::write(dir.join("src/lib.rs"), b"tampered")
             .await
@@ -2767,6 +2794,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "b".into(),
                 after_hash: compute_git_sha256_from_bytes(blob),
+                mode: None,
             },
         );
         let mut ent = entry("npm", UUID, &rel);

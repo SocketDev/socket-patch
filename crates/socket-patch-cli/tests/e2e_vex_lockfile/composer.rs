@@ -330,6 +330,7 @@ fn record(uuid: &str) -> PatchRecord {
         PatchFileInfo {
             before_hash: git_sha256(BEFORE),
             after_hash: git_sha256(AFTER),
+            mode: None,
         },
     );
     let mut vulns = std::collections::HashMap::new();

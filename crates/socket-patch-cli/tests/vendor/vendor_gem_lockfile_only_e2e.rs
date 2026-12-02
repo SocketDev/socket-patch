@@ -46,7 +46,7 @@ fn make_gem() -> Vec<u8> {
 /// `remote` with a CHECKSUMS pin (the fetch layer refuses an entry with no
 /// verifier, so without this nothing would ever be downloaded), plus the
 /// manifest and staged after-blob.
-fn write_fixture(root: &Path, remote: &str, gem_sha256: &str) {
+pub(crate) fn write_fixture(root: &Path, remote: &str, gem_sha256: &str) {
     std::fs::write(
         root.join("Gemfile"),
         format!("source \"{remote}\"\ngem \"{NAME}\"\n"),
@@ -133,13 +133,35 @@ async fn mount_gem_download(mock: &MockServer, gem: Vec<u8>) {
 /// guaranteed-dead endpoint (patch staging is satisfied from
 /// `.socket/blobs`, so nothing should reach it).
 fn run_vendor(root: &Path, source: &str, api_url: &str) -> (i32, serde_json::Value, String) {
+    let out = vendor_output(root, source, api_url, true);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let v: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("vendor --json must emit JSON: {e}\n{stdout}\n{stderr}"));
+    (out.status.code().unwrap_or(-1), v, stderr)
+}
+
+/// [`run_vendor`] without `--json`: the exit code and the human stdout and
+/// stderr.
+pub(crate) fn run_vendor_human(root: &Path, source: &str, api_url: &str) -> (i32, String, String) {
+    let out = vendor_output(root, source, api_url, false);
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn vendor_output(root: &Path, source: &str, api_url: &str, json: bool) -> std::process::Output {
     let mut cmd = hermetic::command(&binary());
     hermetic::scrub_extra(&mut cmd, &[hermetic::Extra::Bundle]);
     cmd.env_remove("GEM_HOME").env_remove("GEM_PATH");
     crate::common::jvm_env::isolate_cli(&mut cmd);
+    cmd.arg("vendor");
+    if json {
+        cmd.arg("--json");
+    }
     cmd.args([
-        "vendor",
-        "--json",
         "--vendor-source",
         source,
         "--api-url",
@@ -154,12 +176,7 @@ fn run_vendor(root: &Path, source: &str, api_url: &str) -> (i32, serde_json::Val
     .current_dir(root);
     let fixture = crate::prebuilt_common::Server::project(root);
     fixture.command(&mut cmd);
-    let out = cmd.output().expect("run socket-patch vendor");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let v: serde_json::Value = serde_json::from_str(stdout.trim())
-        .unwrap_or_else(|e| panic!("vendor --json must emit JSON: {e}\n{stdout}\n{stderr}"));
-    (out.status.code().unwrap_or(-1), v, stderr)
+    cmd.output().expect("run socket-patch vendor")
 }
 
 fn failed_event(v: &serde_json::Value) -> &serde_json::Value {

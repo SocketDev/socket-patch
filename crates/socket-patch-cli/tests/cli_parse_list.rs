@@ -95,6 +95,7 @@ fn populated_manifest() -> PatchManifest {
                 .to_string(),
             after_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1111"
                 .to_string(),
+            mode: None,
         },
     );
 
@@ -599,6 +600,7 @@ fn multi_manifest() -> PatchManifest {
                 PatchFileInfo {
                     before_hash: "a".repeat(64),
                     after_hash: "b".repeat(64),
+                    mode: None,
                 },
             );
         }
@@ -952,6 +954,7 @@ fn hosted_record(uuid: &str) -> PatchRecord {
         PatchFileInfo {
             before_hash: "c".repeat(64),
             after_hash: "d".repeat(64),
+            mode: None,
         },
     );
     let mut vulnerabilities = HashMap::new();

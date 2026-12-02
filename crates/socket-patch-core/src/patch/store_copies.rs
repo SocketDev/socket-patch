@@ -165,6 +165,7 @@ mod regression_tests {
             PatchFileInfo {
                 before_hash,
                 after_hash,
+                mode: None,
             },
         );
         (root, primary, copies, blobs, files)

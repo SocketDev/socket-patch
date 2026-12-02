@@ -34,6 +34,7 @@ fn record(uuid: &str, vulns: &[(&str, &[&str])]) -> PatchRecord {
         PatchFileInfo {
             before_hash: "aa".to_string(),
             after_hash: "bb".to_string(),
+            mode: None,
         },
     );
     PatchRecord {

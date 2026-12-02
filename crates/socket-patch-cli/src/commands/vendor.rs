@@ -27,7 +27,7 @@ use socket_patch_core::constants::SOCKET_DIR;
 use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest, write_manifest};
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
-use socket_patch_core::patch::apply::{verify_file_patch, PatchSources};
+use socket_patch_core::patch::apply::{verify_file_content, PatchSources};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::telemetry::{
     track_patch_vendor_failed, track_patch_vendored, TelemetryAuth, MODE_VENDORED,
@@ -2085,6 +2085,24 @@ impl EjectSnapshot {
                 .iter()
                 .map(|s| s.to_string()),
         );
+        // A hosted Maven pin's restore also removes the repository filter
+        // files hosted mode keeps for it, one per patch: its own regular
+        // files only. Anything else in that directory (a subdirectory, a
+        // link, a file of the user's) is not the restore's to touch, and
+        // must not be read as a file here. Nor is one of its own files
+        // that cannot be read: the restore leaves such a file where it is,
+        // and it must not refuse the eject of every pin.
+        let disk = socket_patch_core::vendor::lock_inventory::ProjectView::Disk(root);
+        let filters = socket_patch_core::patch::redirect::hosted_maven_filter_dir(&disk).await;
+        for rel in filters.owned {
+            let path = root.join(&rel);
+            if socket_patch_core::utils::fs::read_regular_to_bytes(&path)
+                .await
+                .is_ok()
+            {
+                planned.insert(rel);
+            }
+        }
         let mut files = std::collections::BTreeMap::new();
         for rel in root_files.iter().chain(planned.iter()) {
             if files.contains_key(rel) {
@@ -3792,7 +3810,7 @@ impl<'a> CandidateGates<'a> {
                 }
                 if let Some((file, info)) = representative_file(&record.files) {
                     if !variant_matches_installed(Some(
-                        &verify_file_patch(dir, file, info).await.status,
+                        &verify_file_content(dir, file, info).await.status,
                     )) {
                         let sole_candidate = group.candidates.len() == 1;
                         let hosted_pinned = (self.hosted_pinned)(candidate);
@@ -5394,6 +5412,18 @@ fn print_vendor_closing(
                     .to_string(),
             );
         }
+        // A gem vendored for Bundler is a `path:` gem: a Dockerfile gem
+        // layer that copies the Gemfile pair alone no longer builds (#2326).
+        let gems = env
+            .events
+            .iter()
+            .filter(|e| e.action == PatchAction::Applied)
+            .filter_map(|e| e.purl.as_deref())
+            .filter(|purl| purl.starts_with("pkg:gem/"))
+            .count();
+        if gems > for_bazel {
+            extra.extend(super::docker_hints::gem_layer_step(&common.cwd));
+        }
         if wired_flavors.contains("bun") && common.cwd.join("bun.lockb").exists() {
             extra.push(
                 "For binary Bun workspaces, also commit the workspace members' \
@@ -6475,6 +6505,7 @@ mod plan_gate_tests {
                 PatchFileInfo {
                     before_hash: "1".repeat(64),
                     after_hash: "2".repeat(64),
+                    mode: None,
                 },
             )]),
             vulnerabilities: HashMap::new(),
@@ -6980,6 +7011,7 @@ mod variant_probe_tests {
                         PatchFileInfo {
                             before_hash: (*before).to_string(),
                             after_hash: (*after).to_string(),
+                            mode: None,
                         },
                     )
                 })
@@ -9784,6 +9816,39 @@ mod eject_snapshot_tests {
         .expect("a FIFO must not wedge the eject snapshot");
         let err = taken.err().expect("a FIFO must fail the snapshot");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// The snapshot takes hosted Maven's own filter files, which the
+    /// restore of a hosted pin removes, and nothing else of that
+    /// directory: a subdirectory or a FIFO there (not hosted mode's, and
+    /// not a file) must not fail the eject of every ecosystem.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_takes_only_hosted_maven_filter_files_of_their_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".mvn/socket-patch");
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        let ours = "prefixes-socket-patch-77777777-7777-4777-8777-777777777777.txt";
+        std::fs::write(dir.join(ours), "## repository-prefixes/2.0\n").unwrap();
+        std::fs::write(dir.join("prefixes-central.txt"), "/org\n").unwrap();
+        let fifo = dir.join("prefixes-socket-patch-88888888-8888-4888-8888-888888888888.txt");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        let snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            EjectSnapshot::take(tmp.path(), &[]),
+        )
+        .await
+        .expect("nothing in the filter directory wedges the snapshot")
+        .expect("nor fails it");
+        let taken: Vec<&str> = snapshot
+            .planned
+            .iter()
+            .map(String::as_str)
+            .filter(|rel| rel.starts_with(".mvn/socket-patch/"))
+            .collect();
+        assert_eq!(taken, [format!(".mvn/socket-patch/{ours}").as_str()]);
+        assert!(snapshot.files[&format!(".mvn/socket-patch/{ours}")].is_some());
     }
 }
 

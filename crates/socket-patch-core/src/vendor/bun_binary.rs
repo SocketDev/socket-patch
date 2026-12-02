@@ -2737,6 +2737,7 @@ mod rebuild_tests {
             crate::manifest::schema::PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(PACKAGE),
                 after_hash,
+                mode: None,
             },
         );
         let manifest_warnings = |w: &[VendorWarning]| {

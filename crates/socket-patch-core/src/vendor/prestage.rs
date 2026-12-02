@@ -619,6 +619,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: "0".repeat(64),
+                mode: None,
             },
         )]);
         let (_, prestaged) = run(&PrestageRecipe::verify_zip(&files), b"not a zip".to_vec()).await;

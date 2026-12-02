@@ -11,6 +11,108 @@ pub struct VulnerabilityInfo {
     pub description: String,
 }
 
+/// The permission bits a patched file may have, for a patch that fixes a
+/// package's file permissions: the `mode` of a file entry, spelled `0` and
+/// three octal digits (`"0644"`, `"0755"`).
+///
+/// It is an upper bound on the write bits of the installed file, never a
+/// mode to set: a file is patched while it has no group-write or
+/// other-write bit that the mode lacks ([`FileMode::excess_write_bits`]),
+/// and patching it clears exactly those bits. Read, execute and owner bits
+/// are never changed, so a read-only (`0444`) or owner-only (`0600`) copy
+/// satisfies `"0644"` as it is.
+///
+/// A `mode` in any other spelling still loads, and is written back as it
+/// was read: it is one this release cannot read
+/// ([`FileMode::is_readable`]), so the patch it belongs to can be neither
+/// applied in place nor reported as applied, and every other patch of the
+/// manifest works as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMode(ModeRepr);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModeRepr {
+    /// `0` and three octal digits: the permission bits.
+    Bits(u16),
+    /// Any other value, as the manifest or the API response holds it.
+    /// Boxed: a `Value` is several times the size of the bits, and every
+    /// file entry would carry the room for one.
+    Unreadable(Box<serde_json::Value>),
+}
+
+impl FileMode {
+    /// The mode `text` spells: exactly `0` and three octal digits.
+    /// Anything else is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.strip_prefix('0')?;
+        if digits.len() != 3 {
+            return None;
+        }
+        digits
+            .bytes()
+            .try_fold(0u16, |bits, digit| match digit {
+                b'0'..=b'7' => Some(bits << 3 | u16::from(digit - b'0')),
+                _ => None,
+            })
+            .map(|bits| Self(ModeRepr::Bits(bits)))
+    }
+
+    /// The permission bits (`0o644`); `None` for a mode this release
+    /// cannot read.
+    pub fn bits(&self) -> Option<u32> {
+        match &self.0 {
+            ModeRepr::Bits(bits) => Some(u32::from(*bits)),
+            ModeRepr::Unreadable(_) => None,
+        }
+    }
+
+    /// Whether this release can read the mode. A file whose entry has one
+    /// it cannot read is never patched and never reported as patched
+    /// ([`VerifyStatus::UnreadableMode`](crate::patch::apply::VerifyStatus::UnreadableMode)).
+    pub fn is_readable(&self) -> bool {
+        self.bits().is_some()
+    }
+
+    /// The group-write and other-write bits a file with permission bits
+    /// `file_mode` has and this mode does not grant: what makes the file
+    /// unpatched, and what patching it clears. `0` when it has none, and
+    /// for a mode this release cannot read, which names no bit to clear
+    /// (such an entry is refused before its file's bits are looked at).
+    pub fn excess_write_bits(&self, file_mode: u32) -> u32 {
+        self.bits().map_or(0, |bits| file_mode & 0o022 & !bits)
+    }
+}
+
+/// `0644` for a mode this release reads; the JSON it was read from
+/// (`"0o644"`, `420`) for one it does not.
+impl std::fmt::Display for FileMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            ModeRepr::Bits(bits) => write!(f, "0{bits:03o}"),
+            ModeRepr::Unreadable(value) => write!(f, "{value}"),
+        }
+    }
+}
+
+impl Serialize for FileMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            ModeRepr::Bits(_) => serializer.collect_str(self),
+            ModeRepr::Unreadable(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FileMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(value
+            .as_str()
+            .and_then(Self::parse)
+            .unwrap_or_else(|| Self(ModeRepr::Unreadable(Box::new(value)))))
+    }
+}
+
 /// Hash information for a single patched file.
 ///
 /// Both hashes are lowercase hex once deserialized, whatever case the
@@ -25,6 +127,21 @@ pub struct PatchFileInfo {
     pub before_hash: String,
     #[serde(deserialize_with = "deserialize_hash")]
     pub after_hash: String,
+    /// Set when the file's permissions are part of the fix (see
+    /// [`FileMode`]). Such an entry may leave the content as it is
+    /// (`before_hash == after_hash`): the fix is the permission bits alone.
+    /// Absent on every other entry, which is patched by its content only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<FileMode>,
+}
+
+impl PatchFileInfo {
+    /// Whether the entry fixes the file's permissions and nothing else: it
+    /// has a `mode` and leaves the content as it is. Such an entry changes
+    /// no byte, so it is no build input and no stale-bytecode source.
+    pub fn is_permissions_only(&self) -> bool {
+        self.mode.is_some() && !self.after_hash.is_empty() && self.before_hash == self.after_hash
+    }
 }
 
 /// The manifest's hash case policy: a loaded hash is lowercase hex.
@@ -182,6 +299,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: "aaa".to_string(),
             after_hash: "bbb".to_string(),
+            mode: None,
         };
         let json = serde_json::to_string(&file_info).unwrap();
         assert!(json.contains("beforeHash"));
@@ -421,6 +539,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: "b1".to_string(),
                     after_hash: "a1".to_string(),
+                    mode: None,
                 },
             );
             files.insert(
@@ -428,6 +547,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: "b2".to_string(),
                     after_hash: "a2".to_string(),
+                    mode: None,
                 },
             );
             let mut vulns = HashMap::new();
@@ -582,6 +702,137 @@ mod tests {
             serde_json::from_str::<PatchManifest>("{}").is_err(),
             "a manifest without a `patches` field must be rejected"
         );
+    }
+
+    /// A file entry's `mode` is `0` and three octal digits, kept as
+    /// written; an entry without one neither reads nor writes the key, so
+    /// every manifest written before the field existed round-trips
+    /// byte-for-byte.
+    #[test]
+    fn test_patch_file_info_mode_round_trips_and_is_absent_by_default() {
+        let plain: PatchFileInfo =
+            serde_json::from_str(r#"{"beforeHash": "a", "afterHash": "b"}"#).unwrap();
+        assert_eq!(plain.mode, None);
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"beforeHash":"a","afterHash":"b"}"#
+        );
+
+        for (text, bits) in [
+            ("0644", 0o644),
+            ("0755", 0o755),
+            ("0000", 0),
+            ("0777", 0o777),
+        ] {
+            let json = format!(r#"{{"beforeHash":"a","afterHash":"a","mode":"{text}"}}"#);
+            let parsed: PatchFileInfo = serde_json::from_str(&json).unwrap();
+            let mode = parsed.mode.as_ref().unwrap();
+            assert!(mode.is_readable(), "{text}");
+            assert_eq!(mode.bits(), Some(bits), "{text}");
+            assert_eq!(mode.to_string(), text);
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+    }
+
+    /// A mode in any other spelling is one this release cannot read. The
+    /// entry still loads, so one such entry cannot take the rest of the
+    /// manifest with it, and the mode is written back exactly as it was
+    /// read, so a rewrite of the manifest never drops or changes it.
+    #[test]
+    fn test_patch_file_info_keeps_a_mode_it_cannot_read_as_written() {
+        for mode in [
+            r#""644""#,
+            r#""00644""#,
+            r#""0o644""#,
+            r#""0788""#,
+            r#""4755""#,
+            r#""rw-r--r--""#,
+            r#""""#,
+            r#""0644 ""#,
+            "420",
+            "true",
+            r#"["0644"]"#,
+            r#"{"bits":"0644","owner":"root"}"#,
+        ] {
+            let json = format!(r#"{{"beforeHash":"a","afterHash":"a","mode":{mode}}}"#);
+            let parsed: PatchFileInfo = serde_json::from_str(&json).unwrap();
+            let held = parsed.mode.as_ref().unwrap();
+            assert!(!held.is_readable(), "mode {mode} must not be read");
+            assert_eq!(held.bits(), None, "{mode}");
+            assert_eq!(held.excess_write_bits(0o777), 0, "{mode}");
+            assert_eq!(held.to_string(), mode, "{mode}");
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json, "{mode}");
+        }
+        // An explicit null is an absent mode, and is not written back.
+        let null: PatchFileInfo =
+            serde_json::from_str(r#"{"beforeHash":"a","afterHash":"b","mode":null}"#).unwrap();
+        assert_eq!(null.mode, None);
+        assert_eq!(
+            serde_json::to_string(&null).unwrap(),
+            r#"{"beforeHash":"a","afterHash":"b"}"#
+        );
+    }
+
+    /// One entry with a mode this release cannot read leaves the manifest
+    /// loadable, every other record as it was, and its own mode in place
+    /// through a load and a save.
+    #[test]
+    fn test_manifest_with_an_unreadable_mode_loads_and_round_trips() {
+        let json = r#"{
+  "patches": {
+    "pkg:gem/a@1.0.0": {
+      "uuid": "11111111-1111-4111-8111-111111111111",
+      "exportedAt": "2026-01-01T00:00:00Z",
+      "files": {
+        "lib/a.rb": { "beforeHash": "aa", "afterHash": "aa", "mode": "u=rw,go=r" }
+      },
+      "vulnerabilities": {},
+      "description": "a",
+      "license": "MIT",
+      "tier": "free"
+    },
+    "pkg:gem/b@1.0.0": {
+      "uuid": "22222222-2222-4222-8222-222222222222",
+      "exportedAt": "2026-01-01T00:00:00Z",
+      "files": {
+        "lib/b.rb": { "beforeHash": "bb", "afterHash": "cc", "mode": "0644" },
+        "lib/c.rb": { "beforeHash": "dd", "afterHash": "ee" }
+      },
+      "vulnerabilities": {},
+      "description": "b",
+      "license": "MIT",
+      "tier": "free"
+    }
+  }
+}"#;
+        let manifest: PatchManifest = serde_json::from_str(json).unwrap();
+        let unreadable = &manifest.patches["pkg:gem/a@1.0.0"].files["lib/a.rb"];
+        assert!(!unreadable.mode.as_ref().unwrap().is_readable());
+        let other = &manifest.patches["pkg:gem/b@1.0.0"].files;
+        assert_eq!(other["lib/b.rb"].mode, FileMode::parse("0644"));
+        assert_eq!(other["lib/c.rb"].mode, None);
+
+        let saved = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+    }
+
+    /// The write bits a mode does not grant are the group-write and
+    /// other-write bits it lacks, and nothing else of a file's mode.
+    #[test]
+    fn test_file_mode_excess_write_bits() {
+        let mode = |text| FileMode::parse(text).unwrap();
+        assert_eq!(mode("0644").excess_write_bits(0o666), 0o022);
+        assert_eq!(mode("0644").excess_write_bits(0o664), 0o020);
+        assert_eq!(mode("0644").excess_write_bits(0o646), 0o002);
+        assert_eq!(mode("0755").excess_write_bits(0o777), 0o022);
+        assert_eq!(mode("0664").excess_write_bits(0o666), 0o002);
+        for held in [0o644, 0o444, 0o600, 0o755, 0o4755, 0o100644, 0o711] {
+            assert_eq!(mode("0644").excess_write_bits(held), 0, "{held:o}");
+        }
+        assert_eq!(mode("0666").excess_write_bits(0o7777), 0);
     }
 
     /// #707: a hand-edited or third-party manifest may spell its hashes in
