@@ -85,6 +85,7 @@ pub fn offers_from_results(results: &[PatchSearchResult], can_access_paid: bool)
         unfiltered,
         selected,
         withheld: BTreeSet::new(),
+        refused: BTreeSet::new(),
     }
 }
 
@@ -196,6 +197,26 @@ impl RecordedIndex {
 /// Classify every selected purl of one project root (§5.1). `recorded` is
 /// the merged view (manifest > hosted pins > vendor ledger).
 pub fn classify(offers: &Offers, recorded: &RecordedIndex, project: &str) -> Vec<Row> {
+    classify_with(offers, recorded, None, project)
+}
+
+/// [`classify`] for a run that changes what Bundler installs (hosted and
+/// vendored mode), which settles the builds of a gem together
+/// (`gem_builds`, by patch purl:
+/// [`GemLock::choose`](crate::hosted::gem_fixes::GemLock::choose)). Each
+/// platform gem of a fix has a patch of its own, and such a project records
+/// one uuid for the gem (the registry its lock names, the directory it is
+/// vendored under), so only the fix a patch belongs to says whether a
+/// build's row is in place or a move to another fix: a row decided there
+/// takes that class. Every other row, and every row of a run that settles
+/// nothing (`None`: agent mode, a report-only scan), is classified by its
+/// own purl, as [`classify`] does.
+pub fn classify_with(
+    offers: &Offers,
+    recorded: &RecordedIndex,
+    gem_builds: Option<&HashMap<String, Recorded>>,
+    project: &str,
+) -> Vec<Row> {
     offers
         .selected
         .iter()
@@ -206,7 +227,9 @@ pub fn classify(offers: &Offers, recorded: &RecordedIndex, project: &str) -> Vec
                 .get(purl)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let (class, writer) = if uuids.is_empty() {
+            let (class, writer) = if let Some(class) = gem_builds.and_then(|g| g.get(purl)) {
+                (class.clone(), selected.clone())
+            } else if uuids.is_empty() {
                 (Recorded::None, selected.clone())
             } else if uuids.contains(&selected.uuid) {
                 (Recorded::Same, selected.clone())
@@ -283,16 +306,32 @@ pub fn lookup_incomplete(
 ///
 /// [`HostedPin::discover`]: crate::patch::redirect::upstream::HostedPin::discover
 /// [`dep_origins`]: crate::patch::redirect::upstream::dep_origins
-pub fn mark_pinned(rows: &mut [Row], pins: &[crate::patch::redirect::upstream::HostedPin]) {
+///
+/// `gem_fixes`: for the gem patches the run holds a reference of, the fix
+/// each belongs to (the uuid of the patch it was built from). The pin of a
+/// gem locked as platform builds names one patch for every build, so a
+/// platform build's row is in place exactly when its patch is of the
+/// pinned patch's fix, and a move to another fix otherwise. The same goes
+/// for the row of the fix's source patch: the pin may name the registry of
+/// a build's own patch (a gem moved while the source patch was not
+/// available), and the source patch of that fix is then no newer patch.
+pub fn mark_pinned(
+    rows: &mut [Row],
+    pins: &[crate::patch::redirect::upstream::HostedPin],
+    gem_fixes: &HashMap<String, String>,
+) {
     let pairs: Vec<(String, String)> = pins
         .iter()
         .map(|p| (p.purl.clone(), p.uuid.to_ascii_lowercase()))
         .collect();
     let index = RecordedIndex::new(None, &pairs);
+    let fix_of = |uuid: &str| gem_fixes.get(uuid).map_or(uuid, String::as_str).to_string();
     for row in rows.iter_mut().filter(|r| r.candidate.recorded.is_new()) {
         let uuids = index.uuids(&row.candidate.purl);
         let selected = row.candidate.uuid.to_ascii_lowercase();
-        if uuids.contains(&selected) {
+        let same_fix = Ecosystem::from_purl(&row.candidate.purl) == Some(Ecosystem::Gem)
+            && uuids.iter().any(|pin| fix_of(pin) == fix_of(&selected));
+        if uuids.contains(&selected) || same_fix {
             row.candidate.recorded = Recorded::Same;
         } else if let Some(old) = uuids.first() {
             row.candidate.recorded = Recorded::Superseded {
@@ -613,6 +652,106 @@ mod tests {
         assert_eq!(all.selected["pkg:npm/a@1"].uuid, "p");
     }
 
+    /// Each platform gem of a fix has a patch of its own, and a hosted or
+    /// vendored project records one uuid for the gem. Only the fix a patch
+    /// belongs to says whether a build's row is in place: a run that
+    /// settles the builds of a gem classifies the row by what was settled,
+    /// and every other row, like every row of a run that settles nothing,
+    /// by its own purl. A row is never called in place only because some
+    /// other build of the gem has a patch recorded.
+    #[test]
+    fn a_platform_gems_row_is_classified_by_its_fix_or_by_its_own_purl() {
+        let ruby = "pkg:gem/nokogiri@1.18.10?platform=ruby";
+        let darwin = "pkg:gem/nokogiri@1.18.10?platform=arm64-darwin";
+        let stored = manifest(&[(ruby, "source")]);
+        let recorded = RecordedIndex::new(Some(&stored), &[]);
+        let offers = offers_from_results(
+            &[
+                offer(ruby, "source", "2026-01-01T00:00:00Z", &["high"]),
+                offer(darwin, "darwin", "2026-01-02T00:00:00Z", &["high"]),
+            ],
+            false,
+        );
+        let class_of = |rows: &[Row], purl: &str| {
+            let row = rows.iter().find(|row| row.candidate.purl == purl);
+            row.expect("row").candidate.recorded.clone()
+        };
+        let moved = Recorded::Superseded {
+            old_uuid: "source".to_string(),
+        };
+        // Nothing settled for the row: compared with the gem's one record.
+        for settled in [None, Some(HashMap::new())] {
+            let rows = classify_with(&offers, &recorded, settled.as_ref(), "");
+            assert_eq!(class_of(&rows, ruby), Recorded::Same);
+            assert_eq!(class_of(&rows, darwin), moved);
+        }
+        // Settled: what was decided for the build.
+        let settled = HashMap::from([(darwin.to_string(), Recorded::Same)]);
+        let rows = classify_with(&offers, &recorded, Some(&settled), "");
+        assert_eq!(class_of(&rows, darwin), Recorded::Same);
+    }
+
+    /// A pin found by the second discovery pass names one patch for every
+    /// build of a gem: a platform build's row is in place when its patch is
+    /// of the pinned patch's fix, and a move to another fix otherwise.
+    #[test]
+    fn a_discovered_gem_pin_marks_a_build_by_its_fix() {
+        let darwin = "pkg:gem/nokogiri@1.18.10?platform=arm64-darwin";
+        let offers = offers_from_results(
+            &[offer(
+                darwin,
+                "darwin-of-a",
+                "2026-01-02T00:00:00Z",
+                &["high"],
+            )],
+            true,
+        );
+        let pin = |uuid: &str| HostedPin {
+            purl: "pkg:gem/nokogiri@1.18.10".into(),
+            uuid: uuid.into(),
+            files: vec!["Gemfile.lock".into()],
+        };
+        let fixes = HashMap::from([("darwin-of-a".to_string(), "source-a".to_string())]);
+        let marked = |pinned: &str, fixes: &HashMap<String, String>| {
+            let mut rows = classify(&offers, &RecordedIndex::default(), "");
+            mark_pinned(&mut rows, &[pin(pinned)], fixes);
+            rows[0].candidate.recorded.clone()
+        };
+        // Pinned to the source patch of the build's own fix: in place.
+        assert_eq!(marked("source-a", &fixes), Recorded::Same);
+        // Pinned to the build's own patch (a build's registry): in place.
+        assert_eq!(marked("darwin-of-a", &fixes), Recorded::Same);
+        // Pinned to another fix: a move, named as one.
+        assert_eq!(
+            marked("source-b", &fixes),
+            Recorded::Superseded {
+                old_uuid: "source-b".to_string()
+            }
+        );
+        // The lock names a build's own registry (the source patch was not
+        // available when the gem was moved): the fix's source patch, which
+        // only lends its registry, is no newer patch for the project.
+        let source_row = offers_from_results(
+            &[offer(
+                "pkg:gem/nokogiri@1.18.10?platform=ruby",
+                "source-a",
+                "2026-01-01T00:00:00Z",
+                &["high"],
+            )],
+            true,
+        );
+        let mut rows = classify(&source_row, &RecordedIndex::default(), "");
+        mark_pinned(&mut rows, &[pin("darwin-of-a")], &fixes);
+        assert_eq!(rows[0].candidate.recorded, Recorded::Same);
+        // The fix is not known: never called in place on a guess.
+        assert_eq!(
+            marked("source-a", &HashMap::new()),
+            Recorded::Superseded {
+                old_uuid: "source-a".to_string()
+            }
+        );
+    }
+
     #[test]
     fn composer_version_spellings_upgrade_without_spending_the_new_patch_budget() {
         let stored = manifest(&[("pkg:composer/psr/log@3.0.2.0", "old")]);
@@ -680,6 +819,7 @@ mod tests {
             )]),
             selected: BTreeMap::from([(purl.to_string(), selected.clone())]),
             withheld: BTreeSet::new(),
+            refused: BTreeSet::new(),
         };
         let recorded = manifest(&[(purl, "old")]);
         let index = RecordedIndex::new(Some(&recorded), &[]);
@@ -765,6 +905,7 @@ mod tests {
                 uuid: "aaaaaaaa-1111-4111-8111-00000000000a".into(),
                 files: vec!["package-lock.json".into()],
             }],
+            &HashMap::new(),
         );
         assert_eq!(rows[0].candidate.recorded, Recorded::Same);
         assert_eq!(rows[1].candidate.recorded, Recorded::None);
@@ -790,6 +931,7 @@ mod tests {
                 uuid: "AAAAAAAA-2222-4222-8222-00000000000A".into(),
                 files: vec!["package-lock.json".into()],
             }],
+            &HashMap::new(),
         );
         assert_eq!(
             rows[0].candidate.recorded,
