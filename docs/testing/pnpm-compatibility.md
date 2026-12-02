@@ -261,7 +261,7 @@ that the `pnpm install` the scan asks for, run over a `node_modules` that
 holds the upstream packages, links the patched entries and keeps the upstream
 ones in the store, where `vex` attests both patches from the linked copies and
 refuses a linked copy that is put back on the upstream bytes (see "The install
-over an existing `node_modules`" below; not on Windows);
+over an existing `node_modules`" below);
 that `pnpm add`, `pnpm update`, `pnpm dedupe` and `pnpm install
 --fix-lockfile` keep both packages routed and patched; and that after each
 cleanup (a
@@ -381,12 +381,50 @@ version that sits in two entries of one store with other bytes in each
 they read every link below the scanned directory, and leave out an entry that no path from outside
 the store's entries leads into (see "npm: which `node_modules` trees are
 crawled" in [ecosystems](../ecosystems.md) for the rule and for the layouts
-where every entry is still judged, Windows among them). There the upstream
+where every entry is still judged). There the upstream
 entry reads as an unpatched copy until it is gone: `vex` omits a hosted
 patch as `not_applied`, or warns `vendored_tree_out_of_sync` for a vendored
 one. `pnpm prune` removes the entry at once (measured on 11.29.0 and
 12.25.1, on the registry route), and a clean `node_modules` has no such
 entry.
+
+Windows is judged the same way. Measured with pnpm 11 and 12 on a
+`windows-latest` CI runner, on the registry route, in the workspace of the
+`*_in_place_install_is_judged_by_every_link` legs below:
+
+- The install leaves the same entries. `leaf@1.0.0` stays beside
+  `leaf@socket-<id>+1.0.0` with the upstream bytes, and the old entries of
+  the dependents keep their links to it. The new entry of the peer-dependent
+  tarball package gets a hashed name there
+  (`needs-leaf@file+needs-leaf-_<hash>`), since pnpm's
+  `virtualStoreDirMaxLength` is shorter on Windows. The rule does not read
+  an entry's name.
+- pnpm links a directory with a symbolic link where it may make one (on
+  that runner, with a relative target) and with a junction where it may
+  not. Both are links to `vex`, and no directory there resolves elsewhere
+  without being one.
+- A real path is spelled `\\?\C:\…`, with every short name written out
+  (`RUNNER~1` as `runneradmin`), the same way for the store and for the
+  target of each link, so the two compare.
+- A launcher is three files (`.bin/<cmd>`, `<cmd>.cmd`, `<cmd>.ps1`) that
+  hold absolute paths with backslashes. After the install the ones that
+  name the old entry sit inside the old entries, which nothing links.
+
+Read from pnpm's source, not measured: `writeModulesManifest` of 9.15.9 and
+11.27.0 records the virtual store in `.modules.yaml` by its absolute path
+on Windows, and by its path from the modules dir elsewhere. Either way the
+record is the store's when the path it names resolves to the store.
+
+Resolving a junction fails with `ERROR_FILE_NOT_FOUND` when its target is
+not there, with `ERROR_PATH_NOT_FOUND` when a directory on the way to the
+target is not there or is a file, and with `ERROR_CANT_RESOLVE_FILENAME`
+when it leads to itself. Those, and a junction to a file
+(`ERROR_DIRECTORY`), are the links that lead nowhere on Windows. Every
+other failure keeps every entry: a drive or a network path that cannot be
+reached, a link Windows may not follow. The identity of a file, which
+tells the store from another spelling of its path, is the serial number of
+its volume and its index there, read from a handle that is opened without
+access to what the file holds.
 
 A workspace with a `modulesDir` of more than one level is judged from the
 workspace's root. Measured with `modulesDir: sub/node_modules`: pnpm 10.12.1,
@@ -407,7 +445,7 @@ upstream entry from `vendor/`, which brings the warning back. Two more
 registry-route legs run the install in a workspace whose patched package is
 hoisted and is also the peer dependency of a tarball package
 (`*_in_place_install_is_judged_by_every_link`,
-`*_in_place_install_under_a_nested_modules_dir`; not on Windows): `vex`
+`*_in_place_install_under_a_nested_modules_dir`): `vex`
 attests both patches; a link to the upstream entry from `vendor/`, `dist/`,
 a hidden directory or a package's own `node_modules` refuses the patch
 until the link is gone; and under the nested `modulesDir` both patches are
@@ -417,9 +455,21 @@ upstream entry. Where `vex` attests, a second reading of the links
 that no path from outside the store's entries leads into an entry that
 holds the upstream bytes, and where a link was added it must find that
 link. Hand-built stores of the same shapes cover the rule offline:
-`crawlers::npm_crawler` (`test_pnpm_store_*`, `test_links_below_*`),
-`e2e_vex_redirect`, `e2e_vex_vendor`, the `apply --check` suite and the
-`rollback` suite, which restores an unlinked entry.
+`crawlers::npm_crawler` (`test_pnpm_store_*`, `test_links_below_*`,
+`test_links_that_lead_nowhere_*`), `e2e_vex_redirect`, `e2e_vex_vendor`,
+the `apply --check` suite and the `rollback` suite, which restores an
+unlinked entry.
+
+The registry-route legs run on Linux, macOS and Windows. On Windows the
+links a leg adds are junctions, beside the symbolic links pnpm writes on
+the runner, and the unit tests of `crawlers::npm_crawler` link their stores
+with junctions there (one with symbolic links, as that runner's are). A
+case that links a file runs only where a symbolic link to a file can be
+made: Windows has no junction to a file, and a symbolic link takes Developer
+Mode or an elevated process. The cases that take a directory away with
+`chmod`, link a named pipe, or spell a path through macOS's
+`/System/Volumes/Data` do not run on Windows. The vendored capstone skips
+on the Windows runner.
 
 ## Run locally
 

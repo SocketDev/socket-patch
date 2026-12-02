@@ -871,11 +871,13 @@ For pnpm the rule is narrow:
 - For a version in two entries, every symbolic link below one directory
   is read: the scanned directory, or the project that holds the store's
   `node_modules` when the scan started inside it (a run from a workspace
-  member reads the whole project). No directory is skipped by name, so a
-  link in `vendor/`, `dist/`, a hidden directory, a package's own
-  `node_modules` or a directory that left the workspace counts. A link is
-  resolved, never followed. Nothing above that directory is read: pnpm
-  writes no link there into a store below it.
+  member reads the whole project). On Windows a junction is read as
+  well: pnpm links a directory with a symbolic link where it may make
+  one, and with a junction where it may not. No directory is skipped by
+  name, so a link in `vendor/`, `dist/`, a hidden directory, a package's
+  own `node_modules` or a directory that left the workspace counts. A
+  link is resolved, never followed. Nothing above that directory is
+  read: pnpm writes no link there into a store below it.
 - An entry is judged when a link that sits outside the store's entries
   resolves into it (into its package, a file of it, or the entry itself),
   or when a link inside a judged entry does. The store's hoist directory,
@@ -910,7 +912,6 @@ dependent).
 Wherever a link into an entry may have gone unread, every entry is
 judged, as before:
 
-- on Windows, where pnpm links directories with junctions;
 - when the scanned directory neither holds the store's project nor lies
   inside it: a `--global` run, or a `node_modules` that is a link to
   another checkout's (a git worktree that shares an install);
@@ -941,7 +942,9 @@ judged, as before:
 - when a directory below the one that is read, the type of one of its
   children or the target of a link cannot be read, or it holds more than
   500,000 directories and links. A link that leads nowhere is left out:
-  its target is not there, it loops, or its path passes through a file;
+  its target is not there, it loops, or its path passes through a file.
+  On Windows a link to a drive or a network path that cannot be reached
+  is not such a link: what it leads to cannot be read;
 - when a link resolves to a directory outside the one that is read: what
   the `node_modules` of that directory links is not read. A `link:`
   dependency on another checkout is such a link, and so is a
