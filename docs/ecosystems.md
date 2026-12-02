@@ -915,8 +915,9 @@ judged, as before:
   inside it: a `--global` run, or a `node_modules` that is a link to
   another checkout's (a git worktree that shares an install);
 - when the project that holds the store lies above the git checkout the
-  run started in: a project run reads no project file outside its
-  checkout;
+  run started in, or above the scanned directory at or above the home
+  directory: a project run reads no project file outside its checkout,
+  nor the home directory or above when the run started below it;
 - when the install record (`.modules.yaml`) is missing or unreadable, or
   records `node-linker=hoisted` or `pnp`, `shamefully-hoist`
   (a `publicHoistPattern` of `*`), a store layout other than the one pnpm
