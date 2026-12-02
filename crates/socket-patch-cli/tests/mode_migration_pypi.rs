@@ -1054,6 +1054,29 @@ async fn pipenv_revendors_to_a_superseding_patch() {
     }
 }
 
+/// The patch of the sdist of the release [`UUID_B`] patches the wheel of.
+const UUID_B_SDIST: &str = "7e5a3c4d-9f6b-4a8c-8dae-3f4a5b6c7d8e";
+
+/// Replace the staged manifest's one record with a copy of it for each of
+/// `artifacts` (`?artifact_id=` and the uuid of that artifact's patch), as
+/// a release with a record per artifact has. Returns the records' purls.
+fn split_manifest_record(root: &Path, artifacts: &[(&str, &str)]) -> Vec<String> {
+    let path = root.join(".socket/manifest.json");
+    let mut manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let record = manifest["patches"][PURL].take();
+    let mut records = serde_json::Map::new();
+    for (id, uuid) in artifacts {
+        let mut record = record.clone();
+        record["uuid"] = json!(uuid);
+        records.insert(format!("{PURL}?artifact_id={id}"), record);
+    }
+    let purls = records.keys().cloned().collect();
+    manifest["patches"] = records.into();
+    std::fs::write(&path, manifest.to_string()).unwrap();
+    purls
+}
+
 /// #2289: a project patched in agent mode whose venv holds patch A's
 /// bytes (or a file somebody edited), while the manifest names the
 /// superseding patch B and nothing is vendored or hosted yet. The copy is
@@ -1061,6 +1084,10 @@ async fn pipenv_revendors_to_a_superseding_patch() {
 /// project to B's wheel, as it does on a checkout with no venv, and leaves
 /// the venv alone. Before the fix it reported `package_not_installed`
 /// ("no installed package found on disk") and exited 1.
+///
+/// The same holds for a release with a record for its wheel and one for
+/// its sdist (`split`): the venv's `WHEEL` names the wheel the copy came
+/// from, so the wheel's record is the copy's and is the one vendored.
 #[tokio::test]
 async fn an_installed_copy_at_other_bytes_is_vendored_not_called_missing() {
     let lanes: [(&str, StageFn); 4] = [
@@ -1070,8 +1097,8 @@ async fn an_installed_copy_at_other_bytes_is_vendored_not_called_missing() {
         ("pipenv", stage_pipenv),
     ];
     for (lane, stage) in lanes {
-        for edited in [false, true] {
-            let lane = format!("{lane}, edited: {edited}");
+        for (edited, split) in [(false, false), (true, false), (false, true), (true, true)] {
+            let lane = format!("{lane}, edited: {edited}, split: {split}");
             let (_tmp, root) = project();
             let files = stage(&root);
             let venv = root.join("../agent-venv");
@@ -1089,6 +1116,12 @@ async fn an_installed_copy_at_other_bytes_is_vendored_not_called_missing() {
             let held = std::fs::read(&six).unwrap();
             let extra = [("VIRTUAL_ENV", venv.to_str().unwrap())];
             stage_manifest_with(&root, UUID_B, PATCHED_B);
+            if split {
+                split_manifest_record(
+                    &root,
+                    &[("py2-py3-none-any-whl", UUID_B), ("tar-gz", UUID_B_SDIST)],
+                );
+            }
 
             let (code, env) = run_cli(&root, &["vendor"], &extra);
             assert!(
@@ -1117,11 +1150,12 @@ async fn an_installed_copy_at_other_bytes_is_vendored_not_called_missing() {
     }
 }
 
-/// #2289, the other half: a release with two records (the wheel's and the
-/// sdist's) whose installed copy holds a file neither was made for.
-/// Nothing can say which record is the copy's, so nothing is vendored and
-/// the run fails as before. The report names the copy and the file for
-/// both records, and no longer says the package is not installed.
+/// #2289, the other half: a release with two records, neither made from
+/// the wheel the installed copy came from (a platform wheel's and the
+/// sdist's), and a copy that holds a file with content neither was made
+/// for. Nothing says which record is the copy's, so nothing is vendored
+/// and the run fails as before. The report names the copy and the file
+/// for both records, and no longer says the package is not installed.
 #[tokio::test]
 async fn an_installed_copy_no_record_was_made_for_is_named_not_called_missing() {
     let (_tmp, root) = project();
@@ -1138,16 +1172,13 @@ async fn an_installed_copy_no_record_was_made_for_is_named_not_called_missing() 
     let extra = [("VIRTUAL_ENV", venv.to_str().unwrap())];
 
     stage_manifest_with(&root, UUID_B, PATCHED_B);
-    let manifest_path = root.join(".socket/manifest.json");
-    let mut manifest: Value =
-        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
-    let record = manifest["patches"][PURL].take();
-    let records = [
-        format!("{PURL}?artifact_id=py2-py3-none-any-whl"),
-        format!("{PURL}?artifact_id=tar-gz"),
-    ];
-    manifest["patches"] = json!({ &records[0]: record.clone(), &records[1]: record });
-    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    let records = split_manifest_record(
+        &root,
+        &[
+            ("cp311-cp311-manylinux_2_28_x86_64-whl", UUID_B),
+            ("tar-gz", UUID_B_SDIST),
+        ],
+    );
 
     let (code, env) = run_cli(&root, &["vendor"], &extra);
     assert_eq!(code, 1, "{env:#}");
@@ -1161,6 +1192,7 @@ async fn an_installed_copy_no_record_was_made_for_is_named_not_called_missing() 
         assert_eq!(event["errorCode"], "package_not_installed", "{event:#}");
         assert!(
             reason.contains("is installed")
+                && reason.contains("nothing says which")
                 && reason.contains("six.py there has neither")
                 && reason.contains("site-packages")
                 && !reason.contains("no installed package"),
