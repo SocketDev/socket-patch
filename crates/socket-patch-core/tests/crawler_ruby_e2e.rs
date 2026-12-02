@@ -81,6 +81,38 @@ fn install_fake_gem_with_gempath(bin_dir: &Path, gemdir: &Path, gempath: &str) {
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// A `gem` that answers the way the real command does under a gemrc that
+/// sets `gemhome` (#2317): `gem env gemdir` and `gem env gempath` name
+/// `gemrc_home`, and only with `--norc` does it name the directories
+/// Ruby itself uses, `ruby_gemdir` and `ruby_gempath`.
+#[cfg(unix)]
+fn install_fake_gem_with_gemrc(
+    bin_dir: &Path,
+    gemrc_home: &Path,
+    ruby_gemdir: &Path,
+    ruby_gempath: &str,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        "#!/bin/sh\n\
+         [ \"$1\" = env ] || exit 1\n\
+         norc=no\n\
+         for arg in \"$@\"; do [ \"$arg\" = --norc ] && norc=yes; done\n\
+         if [ $norc = no ]; then printf '%s\\n' \"{gemrc}\"; exit 0; fi\n\
+         case \"$2\" in\n\
+         gemdir) printf '%s\\n' \"{dir}\" ;;\n\
+         gempath) printf '%s\\n' \"{path}\" ;;\n\
+         *) exit 1 ;;\n\
+         esac\n",
+        gemrc = gemrc_home.display(),
+        dir = ruby_gemdir.display(),
+        path = ruby_gempath,
+    );
+    let bin = bin_dir.join("gem");
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// Swap `PATH` for the duration of `f`, restoring the previous value (or
 /// unsetting it when it started unset) even though `f` returns a value.
 #[cfg(unix)]
@@ -1377,4 +1409,84 @@ async fn moved_bundle_gemfile_root_crawls_the_loaded_copy() {
         assert_eq!(found.first(), Some(&loaded_copy), "{label}: {found:?}");
         assert_eq!(unused, vec![system_gems.clone()], "{label}");
     }
+}
+
+/// A gemrc that sets `gemhome` (or `gempath`) moves the directories the
+/// `gem` command works on, and nothing else: Ruby and Bundler never read
+/// those keys, so `require` and `bundle exec` still load from `Gem.dir`
+/// and `Gem.path`. The project's gems must be looked up there, and the
+/// gemrc's directory, which the project loads nothing from, must not be
+/// read in their place (#2317). Global mode asks the same question.
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn get_gem_paths_reads_rubys_gem_dirs_not_the_gemrcs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+
+    // Where the gemrc sends `gem install`; it holds the gem too.
+    let gemrc_home = tmp.path().join("gemrc-home");
+    stage_gem(&gemrc_home.join("gems"), "colorize", "1.1.0").await;
+    // Ruby's own: the default directory and the user directory.
+    let default_dir = tmp.path().join("default");
+    let user_dir = tmp.path().join("user");
+    let default_copy = stage_gem(&default_dir.join("gems"), "colorize", "1.1.0").await;
+    let user_copy = stage_gem(&user_dir.join("gems"), "multi_json", "1.15.0").await;
+    let gempath = std::env::join_paths([&user_dir, &default_dir]).unwrap();
+
+    let bin = tempfile::tempdir().unwrap();
+    install_fake_gem_with_gemrc(
+        bin.path(),
+        &gemrc_home,
+        &default_dir,
+        gempath.to_str().unwrap(),
+    );
+
+    let (local, global, found) = with_path(bin.path(), || async {
+        let crawler = RubyCrawler;
+        let local = crawler
+            .get_gem_paths_with_env(&options_at(&project), None, None, None, None)
+            .await
+            .unwrap();
+        let global = crawler
+            .get_gem_paths(&CrawlerOptions {
+                global: true,
+                ..options_at(&project)
+            })
+            .await
+            .unwrap();
+        let purls = vec![
+            "pkg:gem/colorize@1.1.0".to_string(),
+            "pkg:gem/multi_json@1.15.0".to_string(),
+        ];
+        let mut found = Vec::new();
+        for gems_dir in &local {
+            let hits = crawler.find_by_purls(gems_dir, &purls).await.unwrap();
+            found.extend(hits.into_values().map(|package| package.path));
+        }
+        found.sort();
+        (local, global, found)
+    })
+    .await;
+
+    let rubys = vec![default_dir.join("gems"), user_dir.join("gems")];
+    assert_eq!(
+        local, rubys,
+        "a project's gems are in Ruby's `Gem.dir` and `Gem.path`"
+    );
+    for dir in &rubys {
+        assert!(
+            global.contains(dir),
+            "global mode must read {dir:?}: {global:?}"
+        );
+    }
+    assert!(
+        !global.contains(&gemrc_home.join("gems")),
+        "the gemrc's directory is not one Ruby loads from: {global:?}"
+    );
+    let mut loaded = vec![default_copy, user_copy];
+    loaded.sort();
+    assert_eq!(found, loaded, "only the copies Ruby loads are found");
 }

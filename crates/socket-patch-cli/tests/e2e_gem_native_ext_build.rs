@@ -5463,3 +5463,133 @@ fn a_home_of_two_rubies_is_attested_from_the_first_graft() {
     assert_eq!(code, 0, "rollback failed:\n{stdout}\n{stderr}");
     assert_tree(&proj.join("vendor"), &tree_before, "after rollback");
 }
+
+// ── A gemrc that moves the `gem` command's directories (#2317) ──────────
+
+/// One line of `cmd args` under `env`.
+fn tool_says(cmd: &str, args: &[&str], env: &[(&str, &str)]) -> String {
+    let out = Command::new(cmd)
+        .args(args)
+        .envs(env.iter().copied())
+        .env_remove("RUBYOPT")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{cmd} {args:?} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The `gem` command applies the gemrc keys `gemhome` and `gempath` to
+/// its own directories; Ruby and Bundler never read them. With the real
+/// `gem` and `ruby`: a gemrc sends the `gem` command to one directory
+/// while Ruby loads from another, both hold the gem, and agent mode must
+/// patch and check the copy Ruby loads and leave the other alone. On
+/// `main` the gemrc's copy was patched and `apply --check` passed over
+/// the unpatched copy Ruby loads.
+#[test]
+#[ignore = "host capstone: asks the real gem and ruby for their directories; \
+            the unpinned `test` job skips it, the pinned-Ruby e2e leg runs it via --ignored"]
+fn a_gemrc_gemhome_is_not_read_in_place_of_rubys_gem_dirs() {
+    if !(tool_works("ruby", &["-v"]) && tool_works("gem", &["--version"])) {
+        assert!(
+            !required(),
+            "SOCKET_PATCH_BUNDLER_E2E_REQUIRED=1 but ruby or gem is missing"
+        );
+        eprintln!("SKIP: ruby or gem is not available");
+        return;
+    }
+    const GEM_PURL: &str = "pkg:gem/sp_gemrc@1.0.0";
+    const BEFORE: &[u8] = b"module SpGemrc\n  VALUE = 1\nend\n";
+    const AFTER: &[u8] = b"module SpGemrc\n  VALUE = 2\nend\n";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let stage = |home: &Path| {
+        let file = home.join("gems/sp_gemrc-1.0.0/lib/sp_gemrc.rb");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, BEFORE).unwrap();
+        std::fs::create_dir_all(home.join("specifications")).unwrap();
+        file
+    };
+    // The home Ruby loads from (`GEM_HOME`), and the one the gemrc names.
+    let ruby_home = root.join("ruby-home");
+    let gemrc_home = root.join("gemrc-home");
+    let ruby_copy = stage(&ruby_home);
+    let gemrc_copy = stage(&gemrc_home);
+    let gemrc = root.join("gemrc");
+    std::fs::write(&gemrc, format!("gemhome: {}\n", gemrc_home.display())).unwrap();
+
+    let proj = root.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("Gemfile"), "source \"https://rubygems.org\"\n").unwrap();
+    std::fs::write(
+        proj.join("Gemfile.lock"),
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    sp_gemrc (1.0.0)\n\n\
+         PLATFORMS\n  ruby\n\nDEPENDENCIES\n  sp_gemrc\n\nBUNDLED WITH\n   2.5.22\n",
+    )
+    .unwrap();
+    let socket = proj.join(".socket");
+    let (bh, ah) = (git_sha256(BEFORE), git_sha256(AFTER));
+    write_minimal_manifest(
+        &socket,
+        GEM_PURL,
+        "23172317-2317-4317-8317-231723172317",
+        &[PatchEntry {
+            file_name: "lib/sp_gemrc.rb",
+            before_hash: &bh,
+            after_hash: &ah,
+        }],
+    );
+    write_blob(&socket, &ah, AFTER);
+    write_blob(&socket, &bh, BEFORE);
+
+    let env = [
+        ("GEMRC", gemrc.to_str().unwrap()),
+        ("GEM_HOME", ruby_home.to_str().unwrap()),
+        ("SOCKET_RUBYGEMS_URL", NO_REGISTRY),
+    ];
+    // The premise, from the real tools: the two disagree under the gemrc.
+    assert_eq!(
+        tool_says("gem", &["env", "gemdir"], &env),
+        gemrc_home.to_str().unwrap(),
+        "the gem command follows the gemrc"
+    );
+    let gem_path = tool_says("ruby", &["-e", "puts Gem.path"], &env);
+    let gem_path: Vec<&str> = gem_path.lines().collect();
+    assert!(
+        gem_path.contains(&ruby_home.to_str().unwrap()),
+        "{gem_path:?}"
+    );
+    assert!(
+        !gem_path.contains(&gemrc_home.to_str().unwrap()),
+        "Ruby does not read the gemrc's gemhome: {gem_path:?}"
+    );
+
+    let run = |args: &[&str]| common::run_with_env(&proj, args, &env);
+    let (code, stdout, stderr) = run(&["apply", "--check", "--ecosystems", "gem"]);
+    assert_eq!(
+        code, 1,
+        "the copy Ruby loads is unpatched:\n{stdout}\n{stderr}"
+    );
+
+    let (code, stdout, stderr) = run(&["apply", "--json", "--offline", "--ecosystems", "gem"]);
+    assert_eq!(code, 0, "apply failed:\n{stdout}\n{stderr}");
+    let event = common::envelope::event_for(&parse_json_envelope(&stdout), GEM_PURL).clone();
+    assert_eq!(event["action"], "applied", "{stdout}");
+    assert_eq!(
+        std::fs::read(&ruby_copy).unwrap(),
+        AFTER,
+        "the copy Ruby loads must be patched"
+    );
+    assert_eq!(
+        std::fs::read(&gemrc_copy).unwrap(),
+        BEFORE,
+        "the gemrc's copy is not one Ruby loads"
+    );
+
+    let (code, stdout, stderr) = run(&["apply", "--check", "--ecosystems", "gem"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+}
