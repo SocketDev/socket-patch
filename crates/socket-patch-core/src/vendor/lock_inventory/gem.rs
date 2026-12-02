@@ -18,7 +18,8 @@ use super::{dedup_prefer_integrity, LockfileEntry, UnsupportedNpmLayout};
 /// indent; deeper lines are dependency ranges) plus the bundler ≥ 2.6
 /// `CHECKSUMS` section's sha256 values when present (older locks stay
 /// discovery-only). Platform-suffixed specs (`nokogiri (1.16.5-arm64-…)`)
-/// are skipped — platform gems are unsupported for vendoring anyway.
+/// are skipped: no one `.gem` stands for such a gem, and
+/// [`gem_platform_only_purls_in`] names the gems the lock holds only so.
 ///
 /// Multi-source locks: bundler ≥ 2 emits ONE GEM section per source
 /// (Gemfile `source … do` blocks; verified against bundler 4.0.15) and
@@ -60,10 +61,11 @@ pub(super) async fn inventory_gemfile_lock_raw_in(
 
 /// The gems the Bundler lock bundler loads resolves only as precompiled
 /// platform builds ([`GemfileLock::platform_only_purls`]), which
-/// [`inventory_gemfile_lock`] leaves out. Hosted mode's lockfile discovery
-/// adds them: it redirects such a gem to its per-platform prebuilds, so a
-/// lock that has no installed copy beside it (a fresh checkout, the
-/// in-memory engine) must still name it.
+/// [`inventory_gemfile_lock`] leaves out. Lockfile discovery adds them:
+/// hosted mode redirects such a gem to its per-platform prebuilds and
+/// vendored mode vendors it from them, so a lock that has no installed
+/// copy beside it (a fresh checkout, the in-memory engine) must still
+/// name it.
 pub async fn gem_platform_only_purls_in(view: &ProjectView<'_>) -> Vec<String> {
     let Some(lock) = bundler_loaded_lock_in(view).await else {
         return Vec::new();
