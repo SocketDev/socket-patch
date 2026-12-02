@@ -574,6 +574,90 @@ mod tests {
         }
     }
 
+    /// Nothing is written to a copy conda built to clear a write bit: its
+    /// permission bits are conda's, so it takes a record without its
+    /// modes. A compiled build whose files hold the record's content is
+    /// reported as patched and left exactly as it is, group- and
+    /// world-writable files included, and one that does not hold it is
+    /// refused as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_conda_build_is_never_written_to_for_a_file_mode() {
+        use crate::manifest::schema::FileMode;
+        use crate::patch::apply::{apply_package_patch, MismatchPolicy, PatchSources};
+        use crate::utils::repo_root::ReadScope;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let site = conda_site(tmp.path());
+        dist_info(&site, "pillow", "12.3.0", Some("conda"), Some(false));
+        let blobs = tempfile::tempdir().unwrap();
+        let file = site.join("PIL").join("Image.py");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"image").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        let held = crate::hash::git_sha256::compute_git_sha256_from_bytes(b"image");
+        let entry = |before: &str, after: &str| {
+            HashMap::from([(
+                "PIL/Image.py".to_string(),
+                PatchFileInfo {
+                    before_hash: before.to_string(),
+                    after_hash: after.to_string(),
+                    mode: FileMode::parse("0644"),
+                },
+            )])
+        };
+        let untouched = || {
+            assert_eq!(std::fs::read(&file).unwrap(), b"image");
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o666
+            );
+            assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+        };
+
+        // The fix is the permissions alone: the content is the record's.
+        let permissions_only = entry(&held, &held);
+        let result = apply_package_patch(
+            ReadScope::Workspace,
+            PLATFORM,
+            &site,
+            &permissions_only,
+            &PatchSources::blobs_only(blobs.path()),
+            false,
+            MismatchPolicy::Strict,
+        )
+        .await;
+        assert!(result.success, "{:?}", result.error);
+        assert!(
+            result.files_patched.is_empty(),
+            "{:?}",
+            result.files_patched
+        );
+        untouched();
+
+        // A content change is still refused for a compiled build.
+        let changes_content = entry(&held, &"a".repeat(64));
+        let result = apply_package_patch(
+            ReadScope::Workspace,
+            PLATFORM,
+            &site,
+            &changes_content,
+            &PatchSources::blobs_only(blobs.path()),
+            false,
+            MismatchPolicy::Strict,
+        )
+        .await;
+        assert!(!result.success);
+        assert!(
+            result.error.as_deref().unwrap_or("").contains(REFUSAL_CODE),
+            "{:?}",
+            result.error
+        );
+        untouched();
+    }
+
     /// A pure-Python conda build is supported. A platform wheel's record
     /// is still not its distribution, and the refusal names the wheel.
     #[tokio::test]
