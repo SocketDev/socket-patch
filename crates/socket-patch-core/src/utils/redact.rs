@@ -237,11 +237,14 @@ fn ends_url(c: char) -> bool {
 }
 
 /// Start of the scheme that ends at `sep` (the byte offset of a `://`),
-/// scanning back no further than `floor`.
+/// scanning back no further than `floor`: right after the last character
+/// before `sep` that no scheme can hold, however many bytes it takes.
 fn scheme_start(text: &str, floor: usize, sep: usize) -> usize {
     text[floor..sep]
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-        .map_or(floor, |j| floor + j + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+        .map_or(floor, |(j, c)| floor + j + c.len_utf8())
 }
 
 /// Where a URL starting with the `://` at `sep` and running to at most
@@ -299,10 +302,10 @@ pub fn redact_urls_in(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// [`redact_urls_in`] for a message its builder owns: the constructors of
+/// [`redact_urls_in`] for a message its builder owns. The constructors of
 /// the message types (a vendor warning or refusal, a restore's refusal, a
-/// run warning) take their text through this, so a caller that quotes a
-/// lockfile or a registry URL cannot forget to.
+/// run warning) take their text through this, so what is built with one
+/// of them is redacted whatever its caller quotes.
 pub fn redact_message(text: String) -> String {
     match redact_urls_in(&text) {
         Cow::Borrowed(_) => text,
@@ -437,6 +440,32 @@ mod tests {
         );
         let none = "nothing here: a://, b";
         assert!(matches!(redact_urls_in(none), Cow::Borrowed(_)));
+    }
+
+    /// The text around a URL is a project's own: a lock key, a manifest
+    /// value, a path. A character of more than one byte right before the
+    /// scheme (or before the `://` itself) is not part of the URL, and the
+    /// scan for the scheme's start steps over all of its bytes.
+    #[test]
+    fn text_that_is_not_ascii_before_a_url_is_kept() {
+        for (text, redacted) in [
+            ("see “https://u:p@h/x”", "see “https://<redacted>@h/x”"),
+            (
+                "(legacy é://bot:TOKEN@pypi.corp.example/simple)",
+                "(legacy é://<redacted>@pypi.corp.example/simple)",
+            ),
+            (
+                "résumé→https://u:p@h/x, 日本語://u:p@h/y",
+                "résumé→https://<redacted>@h/x, 日本語://<redacted>@h/y",
+            ),
+            (
+                "GOPROXY=https://a.example,é,https://u:p@b.example",
+                "GOPROXY=https://a.example,é,https://<redacted>@b.example",
+            ),
+            ("no credential é://h/x here", "no credential é://h/x here"),
+        ] {
+            assert_eq!(redact_urls_in(text), redacted, "{text}");
+        }
     }
 
     /// A comma-joined URL list (GOPROXY) is redacted element by element;
