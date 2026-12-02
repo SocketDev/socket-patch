@@ -265,8 +265,8 @@ pub fn pinned_override_sources(package_json: Option<&str>) -> Vec<(OverrideSourc
 /// (`node_modules/.modules.yaml`), else the one package.json's
 /// `packageManager` pins. That is the pnpm whose major says which file
 /// turns the lock off (`pinned_pnpm_major`), read here at the precision
-/// the override maps need. `None` when neither file names a pnpm, or the
-/// version named reaches across a boundary or does not parse.
+/// the override maps need. `None` when neither file names a pnpm version,
+/// or the version named reaches across a boundary (`pnpm@10`).
 ///
 /// With the lock off nothing fails when an override is declared where
 /// that pnpm does not read it: it installs the registry release and exits
@@ -276,16 +276,15 @@ pub(crate) fn governing_override_source(
     package_json: Option<&str>,
     modules_yaml: Option<&str>,
 ) -> Option<(OverrideSource, String)> {
-    let (source, spec) =
-        pnpm_pins(package_json, modules_yaml)
-            .into_iter()
-            .find(|(source, _)| {
-                matches!(
-                    *source,
-                    "node_modules/.modules.yaml" | "package.json packageManager"
-                )
-            })?;
-    let reads = version_bounds(&spec).and_then(OverrideSource::of)?;
+    const GOVERNING: [&str; 2] = ["node_modules/.modules.yaml", "package.json packageManager"];
+    let (source, spec, bounds) = pnpm_pins(package_json, modules_yaml)
+        .into_iter()
+        .filter(|(source, _)| GOVERNING.contains(source))
+        .find_map(|(source, spec)| {
+            let bounds = version_bounds(&spec)?;
+            Some((source, spec, bounds))
+        })?;
+    let reads = OverrideSource::of(bounds)?;
     Some((reads, format!("pnpm@{spec} ({source})")))
 }
 
@@ -731,6 +730,13 @@ mod tests {
                 "pnpm@10.28.0 (package.json packageManager)".to_string()
             ))
         );
+        // A record that names no version leaves the pin to say, as it
+        // does for the major.
+        assert_eq!(
+            source(Some(&pm("10.28.0")), Some(&record("next"))),
+            Some(OverrideSource::ManifestElseWorkspace)
+        );
+        assert_eq!(source(Some(&pm("10.28.0")), Some(&record("10"))), None);
         // Another tool's pin, a range of pnpm releases, or nothing.
         assert_eq!(
             source(Some(r#"{"packageManager":"yarn@4.5.0"}"#), None),

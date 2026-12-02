@@ -1604,21 +1604,29 @@ impl PnpmLockOff {
     fn unrouted(&self) -> String {
         let table = format!("{PNPM_MANIFEST} `pnpm.overrides`");
         let block = format!("{PNPM_WORKSPACE} `overrides`");
-        let who = self.governing.as_deref().unwrap_or("this project's pnpm");
-        let unrouted = match self.readers.as_slice() {
-            [OverrideSource::Workspace] => format!("{block} does not route this package to it"),
-            [OverrideSource::Manifest] if self.governing.is_some() => format!(
+        let unrouted = match (self.readers.as_slice(), self.governing.as_deref()) {
+            ([OverrideSource::Workspace], _) => {
+                format!("{block} does not route this package to it")
+            }
+            ([OverrideSource::Manifest], Some(who)) => format!(
                 "{table} does not route this package to it, and that is the only place {who} \
                  reads overrides from"
             ),
-            [OverrideSource::ManifestElseWorkspace] if self.manifest_declares() => format!(
-                "{PNPM_MANIFEST} declares overrides that do not route this package to it, and \
-                 {who} reads those in place of {block}"
-            ),
-            [OverrideSource::ManifestElseWorkspace] => {
+            ([OverrideSource::ManifestElseWorkspace], Some(who)) if self.manifest_declares() => {
+                format!(
+                    "{PNPM_MANIFEST} declares overrides that do not route this package to it, \
+                     and {who} reads those in place of {block}"
+                )
+            }
+            ([OverrideSource::ManifestElseWorkspace], _) => {
                 format!("neither {table} nor {block} routes this package to it")
             }
-            readers if !readers.contains(&OverrideSource::Workspace) => {
+            ([OverrideSource::Manifest, OverrideSource::ManifestElseWorkspace], _) => format!(
+                "{table} does not route this package to it, and neither an install record \
+                 nor a `packageManager` pin names a pnpm 10.5.1 through 10.x, the releases that \
+                 read {block}"
+            ),
+            (readers, _) if !readers.contains(&OverrideSource::Workspace) => {
                 format!("{table} does not route this package to it")
             }
             _ => format!("{table} and {block} does not route this package to it"),
@@ -5100,7 +5108,7 @@ mod tests {
         let res = format!(r#","resolutions":{{{routed}}}"#);
         // `(packageManager, package.json's own keys, the workspace file,
         // the install record, whether pnpm installs the artifact)`.
-        let rows: [(Option<&str>, &str, &str, Option<&str>, bool); 16] = [
+        let rows: [(Option<&str>, &str, &str, Option<&str>, bool); 19] = [
             // pnpm older than 10.5.1 reads package.json alone.
             (Some("9.15.9"), "", ws, None, false),
             (Some("10.4.1"), "", ws, None, false),
@@ -5120,10 +5128,13 @@ mod tests {
             // the setting itself.
             (Some("10.28.0"), "", ws, Some("10.4.1"), false),
             (None, "", ws, Some("10.28.0"), true),
+            (None, OWN, ws, Some("10.28.0"), false),
             // No release named: the override has to be where every pnpm 10
             // and older reads it.
             (Some("10"), "", ws, None, false),
             (Some("10"), &table, ws, None, true),
+            (None, "", ws, None, false),
+            (None, &table, bare, None, true),
         ];
         let mut wrong = Vec::new();
         for (pin, own, workspace, installed, installs) in rows {
@@ -5184,6 +5195,15 @@ mod tests {
                      from"
                 ),
             "{old}"
+        );
+        let unnamed = detail("10", "").await;
+        assert!(
+            unnamed.contains(
+                "package.json `pnpm.overrides` does not route this package to it, and neither \
+                 an install record nor a `packageManager` pin names a pnpm 10.5.1 through 10.x, \
+                 the releases that read pnpm-workspace.yaml `overrides`"
+            ),
+            "{unnamed}"
         );
         let shadowed = detail("10.28.0", OWN_RES).await;
         assert!(

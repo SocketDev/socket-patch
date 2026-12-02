@@ -3133,6 +3133,92 @@ fn vendored_pin_in_a_lock_npm_install_ignores_is_not_attested() {
     assert_lock_not_read(cwd, purl);
 }
 
+/// REGRESSION (#2403): with pnpm's lock off the vendored override has to
+/// be in the map the project's pnpm release reads. Real pnpm, `.npmrc`
+/// `lockfile=false`, the override in `pnpm-workspace.yaml` alone: 10.4.1
+/// and 10.5.0 install the registry release and exit 0, 10.5.1 and 10.28.0
+/// install the artifact, and 10.28.0 installs the registry release once
+/// `package.json` declares an override of its own. `vex` read every pnpm
+/// 10 as reading either file and attested the registry rows.
+#[test]
+fn vendored_pnpm_pin_with_the_lock_off_needs_the_override_its_release_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let uuid = "55555555-5555-4555-8555-555555555555";
+    let purl = "pkg:npm/foo@1.0.0";
+    let rel = write_foo_ledger(
+        cwd,
+        uuid,
+        b"patched foo\n",
+        &[
+            ("pnpm-workspace.yaml", "override"),
+            ("pnpm-lock.yaml", "lock"),
+        ],
+    );
+    let manifest = |pnpm: &str, own: &str| {
+        std::fs::write(
+            cwd.join("package.json"),
+            format!(
+                r#"{{"name":"app","version":"0.1.0","packageManager":"pnpm@{pnpm}","dependencies":{{"foo":"1.0.0"}}{own}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    std::fs::write(
+        cwd.join("pnpm-lock.yaml"),
+        format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+             excludeLinksFromLockfile: false\n\noverrides:\n  foo@1.0.0: file:{rel}\n\n\
+             importers:\n\n  .:\n    dependencies:\n      foo:\n        \
+             specifier: file:{rel}\n        version: file:{rel}\n\npackages:\n\n  foo@file:{rel}:\n    \
+             resolution: {{integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==, tarball: file:{rel}}}\n    \
+             version: 1.0.0\n\nsnapshots:\n\n  foo@file:{rel}: {{}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        cwd.join("pnpm-workspace.yaml"),
+        format!("packages:\n  - '.'\noverrides:\n  foo@1.0.0: file:{rel}\n"),
+    )
+    .unwrap();
+    std::fs::write(cwd.join(".npmrc"), "lockfile=false\n").unwrap();
+    let not_read_because = |what: &str| {
+        assert_lock_not_read(cwd, purl);
+        let (_, env) = vex_json(cwd, &["--offline"]);
+        assert!(env.to_string().contains(what), "{what}: {env}");
+    };
+
+    // The releases that read the workspace file.
+    for pnpm in ["10.5.1", "10.28.0"] {
+        manifest(pnpm, "");
+        assert_vendored_attested(cwd, purl, pnpm);
+    }
+    // The ones that read package.json alone.
+    for pnpm in ["10.4.1", "10.5.0"] {
+        manifest(pnpm, "");
+        not_read_because(&format!(
+            "that is the only place pnpm@{pnpm} (package.json packageManager) reads overrides from"
+        ));
+    }
+    // package.json's own overrides replace the workspace file's.
+    for own in [
+        r#","pnpm":{"overrides":{"is-number":"7.0.0"}}"#,
+        r#","resolutions":{"is-number":"7.0.0"}"#,
+    ] {
+        manifest("10.28.0", own);
+        not_read_because(
+            "pnpm@10.28.0 (package.json packageManager) reads those in place of \
+             pnpm-workspace.yaml `overrides`",
+        );
+    }
+    // Declared where that pnpm reads it, it attests again.
+    manifest(
+        "10.28.0",
+        &format!(r#","pnpm":{{"overrides":{{"is-number":"7.0.0","foo@1.0.0":"file:{rel}"}}}}"#),
+    );
+    assert_vendored_attested(cwd, purl, "package.json declares it beside its own");
+}
+
 /// A vendored pnpm lock entry with pnpm's lock turned off
 /// (`lockfile=false` in `.npmrc`): pnpm resolves without the lock, so the
 /// artifact installs only through an override (real pnpm 10.34.1: the
