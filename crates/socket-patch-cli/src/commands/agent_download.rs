@@ -2586,16 +2586,21 @@ pub async fn download_and_apply_patches_into(
         // Past the network, about to write to installed packages: a
         // hot-patch pass is no longer dropped at its time limit.
         crate::hot_patch::mark_apply_started();
+        // Boxed: this frame stays under the whole nested apply (see
+        // `boxed`).
+        let command = telemetry_command(env);
         apply_report = Some(
-            run_nested_apply(
-                telemetry_command(env),
-                nested_apply_args_from_params(params, run, &manifest_path),
-                params.json,
-                !params.user_patch_skips_reported,
-                &recorded,
-                run.api_client,
-                lock,
-            )
+            crate::ecosystem_dispatch::boxed(|| {
+                run_nested_apply(
+                    command,
+                    nested_apply_args_from_params(params, run, &manifest_path),
+                    params.json,
+                    !params.user_patch_skips_reported,
+                    &recorded,
+                    run.api_client,
+                    lock,
+                )
+            })
             .await,
         );
     }

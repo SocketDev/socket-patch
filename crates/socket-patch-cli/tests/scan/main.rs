@@ -8,6 +8,8 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/gem_env_home.rs"]
+mod gem_env_home;
 #[path = "../prebuilt_common/mod.rs"]
 mod prebuilt_common;
 #[path = "../common/pty_io.rs"]
@@ -33,6 +35,7 @@ mod scan_batch_sizing_e2e;
 mod scan_ecosystems_scope_e2e;
 mod scan_failure_paths;
 mod scan_fixture;
+mod scan_gem_unloaded_homes;
 mod scan_invariants;
 mod scan_nested_project_e2e;
 mod scan_ordered_concurrency_e2e;
