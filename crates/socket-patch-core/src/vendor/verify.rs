@@ -721,14 +721,14 @@ fn unread_tag(tag: String) -> String {
     }
 }
 
-/// What to say of an archive past the limits when its reader's words are
-/// not at hand.
 /// The limits an archive is read within, in words, for a message that
 /// states them.
 pub fn archive_limits_summary() -> String {
     crate::patch::archive_limits::summary()
 }
 
+/// What to say of an archive past the limits when its reader's words are
+/// not at hand.
 const PAST_THE_LIMITS: &str = "it holds or unpacks to more than an archive of its size may";
 
 /// Which limit the archive `bytes` is past (`name` tells a tarball from a

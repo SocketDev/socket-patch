@@ -172,8 +172,8 @@ pub async fn restore(
             // installer-shaped strictness of the wheel reader (ASCII names,
             // no case-colliding pair) refuses obfuscated jars that hold
             // both `a.class` and `A.class`, and that reader holds every
-            // member in memory.
-            // The record's members are hashed within the jar limits.
+            // member in memory. The record's members are hashed within the jar
+            // limits.
             super::verify::verify_jar_bytes_members(&archive.bytes, &record.files).map_err(
                 |(tag, why)| format!("{tag}: the downloaded jar cannot be verified: {why}"),
             )?;
