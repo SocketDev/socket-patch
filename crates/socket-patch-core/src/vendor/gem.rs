@@ -2195,7 +2195,9 @@ enum Shipped<'a> {
 /// Whether a rule of the `.gitignore` at `path` matches one of `files`
 /// (paths relative to the directory that holds it), as git reads it: for
 /// the files below it, with a later rule and a negation having the last
-/// word. An unreadable file hides nothing.
+/// word, and with a file under an ignored directory ignored whatever a
+/// negation says of the file itself (git does not look inside such a
+/// directory). An unreadable file hides nothing.
 fn hides_a_file(path: &Path, files: &[&str]) -> bool {
     let Some(dir) = path.parent() else {
         return false;
@@ -2208,9 +2210,17 @@ fn hides_a_file(path: &Path, files: &[&str]) -> bool {
         return false;
     };
     files.iter().any(|file| {
-        rules
-            .matched_path_or_any_parents(Path::new(file), false)
-            .is_ignore()
+        // Top-down, as git walks: the first ignored directory settles it.
+        let file = Path::new(file);
+        let mut dirs: Vec<&Path> = file
+            .ancestors()
+            .skip(1)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect();
+        dirs.reverse();
+        dirs.into_iter()
+            .any(|dir| rules.matched(dir, true).is_ignore())
+            || rules.matched(file, false).is_ignore()
     })
 }
 
@@ -13017,6 +13027,29 @@ mod tests {
                 check_vendored_artifact(&root, &entry, &record).await,
                 ArtifactHealth::Healthy
             );
+        }
+
+        /// Which shipped `.gitignore` hides a file is decided as git
+        /// decides it: a negation cannot re-include a file whose directory
+        /// is ignored, a later rule has the last word, and rules that match
+        /// nothing hide nothing.
+        #[test]
+        fn a_shipped_gitignore_is_read_as_git_reads_it() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join(".gitignore");
+            let hides = |rules: &str, files: &[&str]| {
+                std::fs::write(&path, rules).unwrap();
+                hides_a_file(&path, files)
+            };
+            assert!(hides(
+                "fixtures/\n!fixtures/keep.json\n",
+                &["fixtures/keep.json"]
+            ));
+            assert!(hides("/spec/tmp\n", &["spec/tmp/a/b.txt"]));
+            assert!(hides("*.lock\n", &["Gemfile.lock"]));
+            assert!(!hides("*.lock\n!Gemfile.lock\n", &["Gemfile.lock"]));
+            assert!(!hides("_site\nvendor\n", &["index.md", "lib/x.rb"]));
+            assert!(!hides("/tmp\n", &["lib/tmp.rb"]));
         }
 
         /// The same copy in the checkout of a project that upgraded: the
