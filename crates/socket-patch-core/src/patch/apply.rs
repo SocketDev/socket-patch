@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::hash::git_sha256::compute_git_sha256_from_bytes;
-use crate::manifest::schema::PatchFileInfo;
+use crate::manifest::schema::{FileMode, PatchFileInfo};
 use crate::patch::file_hash::compute_file_git_sha256;
 use crate::utils::fs::read_regular_to_bytes;
 
@@ -18,6 +18,11 @@ pub enum VerifyStatus {
     HashMismatch,
     /// File was not found on disk.
     NotFound,
+    /// The file holds content its entry describes (it would otherwise be
+    /// `Ready` or `AlreadyPatched`), but the entry's `mode` is one this
+    /// release cannot read ([`FileMode::is_readable`]): the file can be
+    /// neither patched nor judged patched. No policy overrides it.
+    UnreadableMode,
 }
 
 /// Result of verifying whether a single file can be patched.
@@ -29,6 +34,10 @@ pub struct VerifyResult {
     pub current_hash: Option<String>,
     pub expected_hash: Option<String>,
     pub target_hash: Option<String>,
+    /// `Ready` for the file's permission bits alone: it holds the patched
+    /// content, with a group-write or other-write bit its entry's `mode`
+    /// does not grant. Patching it replaces the file with the bytes it has.
+    pub permissions_only: bool,
 }
 
 /// How the apply pipeline treats a file whose on-disk content matches
@@ -71,6 +80,9 @@ pub enum AppliedVia {
     /// Bytes came from a per-file blob (`.socket/blobs/` or the in-memory
     /// overlay).
     Blob,
+    /// The file already held the patched bytes; the patch cleared the
+    /// write bits its entry's `mode` does not grant.
+    Permissions,
 }
 
 impl AppliedVia {
@@ -78,6 +90,7 @@ impl AppliedVia {
     pub fn as_tag(&self) -> &'static str {
         match self {
             AppliedVia::Blob => "blob",
+            AppliedVia::Permissions => "permissions",
         }
     }
 }
@@ -286,8 +299,191 @@ pub fn is_valid_blob_hash(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Verify a single file can be patched.
-pub async fn verify_file_patch(
+/// The group-write and other-write bits the file at `path` has and `mode`
+/// (a patch entry's, see [`FileMode`]) does not grant: `0` for an entry
+/// without a mode, for a file that cannot be read, and off Unix, where a
+/// file has no such bits.
+pub(crate) async fn excess_write_bits(path: &Path, mode: Option<&FileMode>) -> u32 {
+    let Some(mode) = mode else {
+        return 0;
+    };
+    match tokio::fs::metadata(path).await {
+        Ok(meta) => mode_excess(&meta, mode),
+        Err(_) => 0,
+    }
+}
+
+/// The permissions of a file with `meta` less the write bits `mode` does
+/// not grant; `None` when it has none of them (and off Unix).
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn without_excess_write_bits(
+    meta: &std::fs::Metadata,
+    mode: &FileMode,
+) -> Option<std::fs::Permissions> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let held = meta.permissions().mode();
+        let excess = mode.excess_write_bits(held);
+        (excess != 0).then(|| std::fs::Permissions::from_mode(held & !excess))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// [`excess_write_bits`] of a file's metadata.
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub(crate) fn mode_excess(meta: &std::fs::Metadata, mode: &FileMode) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        mode.excess_write_bits(meta.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// The failure code of a patch with a file entry whose `mode` this release
+/// cannot read ([`VerifyStatus::UnreadableMode`]).
+pub const UNREADABLE_FILE_MODE: &str = "unreadable_file_mode";
+
+/// `files` with no entry's `mode`: the record as a copy takes it that is
+/// judged and written by its content alone (a copy conda built, a local Go
+/// patch copy). A record without a `mode` is returned as it is.
+pub fn without_modes(
+    files: &HashMap<String, PatchFileInfo>,
+) -> Cow<'_, HashMap<String, PatchFileInfo>> {
+    if files.values().all(|info| info.mode.is_none()) {
+        return Cow::Borrowed(files);
+    }
+    Cow::Owned(
+        files
+            .iter()
+            .map(|(name, info)| {
+                let info = PatchFileInfo {
+                    mode: None,
+                    ..info.clone()
+                };
+                (name.clone(), info)
+            })
+            .collect(),
+    )
+}
+
+/// The entry of `files` whose `mode` this release cannot read
+/// ([`FileMode::is_readable`]), the first by file name when there are
+/// several. A record with one is never written in place.
+pub(crate) fn unreadable_mode_entry(
+    files: &HashMap<String, PatchFileInfo>,
+) -> Option<(&String, &FileMode)> {
+    files
+        .iter()
+        .filter_map(|(name, info)| {
+            let mode = info.mode.as_ref().filter(|mode| !mode.is_readable())?;
+            Some((name, mode))
+        })
+        .min_by(|(a, _), (b, _)| a.cmp(b))
+}
+
+/// Whether `files` has an entry whose `mode` this release cannot read: a
+/// record that is refused whole, never applied in part.
+pub fn has_unreadable_mode(files: &HashMap<String, PatchFileInfo>) -> bool {
+    unreadable_mode_entry(files).is_some()
+}
+
+/// What [`verify_file_patch`] says of a file whose entry has a `mode` this
+/// release cannot read.
+pub(crate) fn unreadable_mode_message(mode: &FileMode) -> String {
+    format!(
+        "its file mode {mode} is not one this release of socket-patch can read \
+         (a mode is spelled like \"0644\"); a newer release may read it"
+    )
+}
+
+/// A boxed [`VerifyResult`] future: what [`verify_file_patch`] and
+/// [`verify_file_content`] return. Boxed by plain functions, so a caller's
+/// poll frame holds a pointer and not the verification's own future: the
+/// deepest commands run close to a 2 MiB thread stack in a debug build.
+pub type VerifyFuture<'a> = futures_util::future::BoxFuture<'a, VerifyResult>;
+
+/// Verify a single file can be patched: its content, and for an entry
+/// with a `mode` its permission bits (a file holding the patched bytes
+/// under a write bit the mode does not grant is `Ready`, with
+/// [`VerifyResult::permissions_only`] set). A file that would be `Ready`
+/// or `AlreadyPatched` under a `mode` this release cannot read is
+/// [`VerifyStatus::UnreadableMode`] instead.
+///
+/// An entry without a `mode` is verified by [`verify_file_content`]'s
+/// code and nothing else.
+pub fn verify_file_patch<'a>(
+    pkg_path: &'a Path,
+    file_name: &'a str,
+    file_info: &'a PatchFileInfo,
+) -> VerifyFuture<'a> {
+    match file_info.mode.as_ref() {
+        None => Box::pin(verify_content(pkg_path, file_name, file_info)),
+        Some(mode) => Box::pin(verify_content_and_mode(
+            pkg_path, file_name, file_info, mode,
+        )),
+    }
+}
+
+/// [`verify_file_patch`] by the file's content alone, whatever `mode` its
+/// entry has: for a copy this tool wrote itself and git may have checked
+/// out since (a vendored artifact), and for a hosted install, whose
+/// permission bits are the archive's and the umask's, never the upstream
+/// package's.
+pub fn verify_file_content<'a>(
+    pkg_path: &'a Path,
+    file_name: &'a str,
+    file_info: &'a PatchFileInfo,
+) -> VerifyFuture<'a> {
+    Box::pin(verify_content(pkg_path, file_name, file_info))
+}
+
+/// [`verify_content`], then the entry's `mode` over a file whose content
+/// is one the entry describes.
+async fn verify_content_and_mode(
+    pkg_path: &Path,
+    file_name: &str,
+    file_info: &PatchFileInfo,
+    mode: &FileMode,
+) -> VerifyResult {
+    let mut result = verify_content(pkg_path, file_name, file_info).await;
+    if !matches!(
+        result.status,
+        VerifyStatus::Ready | VerifyStatus::AlreadyPatched
+    ) {
+        return result;
+    }
+    // Such a file cannot be judged under a mode this release cannot read.
+    if !mode.is_readable() {
+        result.status = VerifyStatus::UnreadableMode;
+        result.message = Some(unreadable_mode_message(mode));
+        return result;
+    }
+    // An entry with a `mode` is patched by its permission bits too: the
+    // patched bytes under a write bit the mode does not grant are still to
+    // patch, and patching them changes the bits alone.
+    if result.status == VerifyStatus::AlreadyPatched {
+        let path = pkg_path.join(normalize_file_path(file_name));
+        if excess_write_bits(&path, Some(mode)).await != 0 {
+            result.status = VerifyStatus::Ready;
+            result.target_hash = Some(file_info.after_hash.clone());
+            result.permissions_only = true;
+        }
+    }
+    result
+}
+
+/// The file's content against the entry's hashes: `Ready`,
+/// `AlreadyPatched`, `HashMismatch` or `NotFound`. It never reads the
+/// entry's `mode` or the file's permission bits.
+async fn verify_content(
     pkg_path: &Path,
     file_name: &str,
     file_info: &PatchFileInfo,
@@ -302,6 +498,7 @@ pub async fn verify_file_patch(
             current_hash: None,
             expected_hash: None,
             target_hash: None,
+            permissions_only: false,
         };
     }
     let filepath = pkg_path.join(normalized);
@@ -323,6 +520,7 @@ pub async fn verify_file_patch(
                     current_hash: None,
                     expected_hash: None,
                     target_hash: Some(file_info.after_hash.clone()),
+                    permissions_only: false,
                 };
             }
             return VerifyResult {
@@ -332,6 +530,7 @@ pub async fn verify_file_patch(
                 current_hash: None,
                 expected_hash: None,
                 target_hash: None,
+                permissions_only: false,
             };
         }
         Err(e) => {
@@ -342,6 +541,7 @@ pub async fn verify_file_patch(
                 current_hash: None,
                 expected_hash: None,
                 target_hash: None,
+                permissions_only: false,
             };
         }
     };
@@ -368,6 +568,7 @@ pub async fn verify_file_patch(
             current_hash: Some(current_hash),
             expected_hash: None,
             target_hash: None,
+            permissions_only: false,
         };
     }
 
@@ -381,6 +582,7 @@ pub async fn verify_file_patch(
             current_hash: Some(current_hash),
             expected_hash: None,
             target_hash: Some(file_info.after_hash.clone()),
+            permissions_only: false,
         };
     }
 
@@ -395,6 +597,7 @@ pub async fn verify_file_patch(
             current_hash: Some(current_hash),
             expected_hash: Some(file_info.before_hash.clone()),
             target_hash: Some(file_info.after_hash.clone()),
+            permissions_only: false,
         };
     }
 
@@ -405,6 +608,7 @@ pub async fn verify_file_patch(
         current_hash: Some(current_hash),
         expected_hash: None,
         target_hash: Some(file_info.after_hash.clone()),
+        permissions_only: false,
     }
 }
 
@@ -595,9 +799,12 @@ async fn variant_installed_at(
     for (dir, copy_files) in crate::crawlers::gradle_cache::installed_copies(pkg_path, &single) {
         for (name, info) in &copy_files {
             let verify = verify_file_patch(&dir, name, info).await;
+            // `UnreadableMode` is a file whose content matches: the
+            // variant is the installed one, and applying it reports the
+            // mode.
             if matches!(
                 verify.status,
-                VerifyStatus::Ready | VerifyStatus::AlreadyPatched
+                VerifyStatus::Ready | VerifyStatus::AlreadyPatched | VerifyStatus::UnreadableMode
             ) {
                 return true;
             }
@@ -641,6 +848,7 @@ pub(crate) async fn apply_file_patch_at(
     let change = FileChange::Write {
         content: patched_content.to_vec(),
         hash: expected_hash.to_string(),
+        mode: None,
     };
     let (write, warning) = stage_change(PackageWrite::new(), pkg_path, file_name, change)
         .await
@@ -659,8 +867,13 @@ pub(crate) async fn apply_file_patch_at(
 /// One file's change in a [`PackageWrite`].
 pub(crate) enum FileChange {
     /// Replace (or create) the file with `content`, which must hash to
-    /// `hash`.
-    Write { content: Vec<u8>, hash: String },
+    /// `hash`. With `mode` (a patch entry's, see [`FileMode`]) the file
+    /// replaced loses the write bits that mode does not grant.
+    Write {
+        content: Vec<u8>,
+        hash: String,
+        mode: Option<FileMode>,
+    },
     /// Remove the file (rollback of a file the patch added).
     Delete,
 }
@@ -939,12 +1152,17 @@ impl PackageWrite {
     /// Stage `content` for the manifest key `file_name` of the package at
     /// `pkg_path`. `Ok(Some(warning))` when the stage could not be given
     /// the file's owner. Nothing the package holds has changed yet.
+    ///
+    /// The stage has the mode of the file it replaces, bit for bit, less
+    /// the group-write and other-write bits `mode` (the entry's, see
+    /// [`FileMode`]) does not grant; without a `mode` nothing is cleared.
     pub(crate) fn stage_write(
         &mut self,
         pkg_path: &Path,
         file_name: &str,
         content: &[u8],
         expected_hash: &str,
+        mode: Option<&FileMode>,
     ) -> std::io::Result<Option<String>> {
         use crate::utils::fs::{stage_blocking, StageAttrs, StageMode, StageSync};
         let normalized = normalize_file_path(file_name);
@@ -976,7 +1194,7 @@ impl PackageWrite {
         if let Some(parent) = &parent {
             self.open_dir(parent)?;
         }
-        let attrs = match &existing {
+        let mut attrs = match &existing {
             Some(meta) => StageAttrs::of(meta),
             None => StageAttrs {
                 mode: StageMode::ReadOnly,
@@ -986,6 +1204,31 @@ impl PackageWrite {
                     .and_then(|meta| StageAttrs::of(&meta).owner),
             },
         };
+        // The write bits the entry's mode does not grant are left out of
+        // the stage's mode, so the rename is also what clears them.
+        let tightened = existing
+            .as_ref()
+            .zip(mode)
+            .and_then(|(meta, mode)| without_excess_write_bits(meta, mode));
+        if let Some(perms) = &tightened {
+            // A captured write (below) is given the mode its file has when
+            // the group commit replaces it, and one that changes no byte is
+            // never written, so a group commit cannot clear the bits; and
+            // nothing is written for real while one is open. No in-place
+            // apply runs inside one: refuse, rather than report bits
+            // cleared that were not.
+            if crate::utils::group_commit::is_capturing(&dest) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "{}: its permission bits cannot be cleared while the run's writes \
+                         are grouped",
+                        dest.display()
+                    ),
+                ));
+            }
+            attrs.mode = StageMode::Of(perms.clone());
+        }
         // Inside an open group commit a commit point under its root is
         // captured instead of written (see `utils::group_commit`).
         if crate::utils::group_commit::capture_write(&dest, content, existing.is_some()) {
@@ -1201,9 +1444,11 @@ pub(crate) async fn stage_change(
     let (pkg_path, file) = (pkg_path.to_path_buf(), file.to_string());
     crate::utils::fs::run_blocking(move || {
         let staged = match &change {
-            FileChange::Write { content, hash } => {
-                write.stage_write(&pkg_path, &file, content, hash)
-            }
+            FileChange::Write {
+                content,
+                hash,
+                mode,
+            } => write.stage_write(&pkg_path, &file, content, hash, mode.as_ref()),
             FileChange::Delete => write.stage_delete(&pkg_path, &file).map(|()| None),
         };
         match staged {
@@ -1631,6 +1876,7 @@ pub(crate) fn mark_new_file_collision(verify: &mut VerifyResult, file_info: &Pat
     if file_info.before_hash.is_empty()
         && verify.status == VerifyStatus::Ready
         && verify.current_hash.is_some()
+        && !verify.permissions_only
     {
         verify.status = VerifyStatus::HashMismatch;
         verify.message = Some(NEW_FILE_COLLISION_MESSAGE.to_string());
@@ -1651,7 +1897,9 @@ async fn mark_crlf_bin_rewrite(
     file_info: &PatchFileInfo,
     verify: &mut VerifyResult,
 ) {
-    if verify.status == VerifyStatus::AlreadyPatched
+    // A bin that is also `Ready` for its permission bits is written in
+    // npm's form by the same write, not replaced with the bytes it holds.
+    if (verify.status == VerifyStatus::AlreadyPatched || verify.permissions_only)
         && verify.current_hash.as_deref() == Some(file_info.after_hash.as_str())
         && crate::patch::npm_bin::needs_fix(
             package_key,
@@ -1663,6 +1911,7 @@ async fn mark_crlf_bin_rewrite(
     {
         verify.status = VerifyStatus::Ready;
         verify.target_hash = Some(file_info.after_hash.clone());
+        verify.permissions_only = false;
     }
 }
 
@@ -1699,8 +1948,10 @@ async fn every_file_already_patched(
     if files.is_empty() {
         return false;
     }
+    // A question about the copy's content: nothing is written to such a
+    // build to clear a write bit, so an entry's `mode` is not read.
     for (file_name, file_info) in files {
-        if verify_file_patch(pkg_path, file_name, file_info)
+        if verify_file_content(pkg_path, file_name, file_info)
             .await
             .status
             != VerifyStatus::AlreadyPatched
@@ -1709,6 +1960,57 @@ async fn every_file_already_patched(
         }
     }
     true
+}
+
+/// Why [`stage_held_bytes`] staged nothing. The package write is closed
+/// either way.
+enum HeldBytesError {
+    /// The file could not be read, or no longer holds the bytes it was
+    /// verified to hold.
+    Read(String),
+    Stage(PackageWriteError),
+}
+
+/// Stage `file_name` with the bytes it holds, under `mode`: the write of a
+/// file that is `Ready` for its permission bits alone
+/// ([`VerifyResult::permissions_only`]). `verified_hash` is the hash of
+/// the bytes verification found there.
+///
+/// A plain function that boxes its future: the engine awaits it at one
+/// place, so its reads and its stage are no part of the engine's poll
+/// frame, which every in-place apply carries.
+fn stage_held_bytes<'a>(
+    write: PackageWrite,
+    pkg_path: &'a Path,
+    file_name: &'a str,
+    mode: Option<&'a FileMode>,
+    verified_hash: Option<&'a str>,
+) -> futures_util::future::BoxFuture<'a, Result<(PackageWrite, Option<String>), HeldBytesError>> {
+    Box::pin(async move {
+        let path = pkg_path.join(normalize_file_path(file_name));
+        let held = match read_regular_to_bytes(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                abort_package(write).await;
+                return Err(HeldBytesError::Read(e.to_string()));
+            }
+        };
+        let hash = compute_git_sha256_from_bytes(&held);
+        if Some(hash.as_str()) != verified_hash {
+            abort_package(write).await;
+            return Err(HeldBytesError::Read(
+                "the file changed while it was being patched".to_string(),
+            ));
+        }
+        let change = FileChange::Write {
+            content: held,
+            hash,
+            mode: mode.cloned(),
+        };
+        stage_change(write, pkg_path, file_name, change)
+            .await
+            .map_err(HeldBytesError::Stage)
+    })
 }
 
 async fn apply_package_patch_at(
@@ -1748,6 +2050,28 @@ async fn apply_package_patch_at(
         return result;
     }
 
+    // A record with a file mode this release cannot read is not one it can
+    // apply: the file could not be told patched afterwards. Refused before
+    // anything is verified or written, whatever the files hold, so no
+    // mismatch policy (`--force` included) writes any of its files.
+    if let Some((file_name, mode)) = unreadable_mode_entry(files) {
+        let message = unreadable_mode_message(mode);
+        result.fail(
+            ApplyFailureCause::Coded(UNREADABLE_FILE_MODE),
+            format!("Cannot apply patch: {file_name} - {message}"),
+        );
+        result.files_verified.push(VerifyResult {
+            file: file_name.clone(),
+            status: VerifyStatus::UnreadableMode,
+            message: Some(message),
+            current_hash: None,
+            expected_hash: None,
+            target_hash: None,
+            permissions_only: false,
+        });
+        return result;
+    }
+
     // A copy conda built is patched only as the PyPI release the patch was
     // made from (see `conda_copy`): never a compiled build, and never by
     // overwriting a file that is not the release's. Refused before anything
@@ -1756,8 +2080,10 @@ async fn apply_package_patch_at(
     // writing another distribution's files into this one, so they act as
     // the default policy here (content an earlier Socket patch wrote still
     // gives way to its update). `--strict` stays as strict as it is.
+    let mut conda_copy = false;
     let policy = match crate::patch::conda_copy::conda_build(package_key, pkg_path).await {
         Some(build) => {
+            conda_copy = true;
             let refused =
                 crate::patch::conda_copy::refusal_for(&build, package_key, pkg_path, files);
             // A copy that already holds the patch (an earlier release
@@ -1786,6 +2112,16 @@ async fn apply_package_patch_at(
             }
         }
         None => policy,
+    };
+    // A conda copy's permission bits are conda's, not the PyPI release's
+    // the record was made from, and a compiled build is never written to:
+    // such a copy takes the record's content and no `mode`.
+    let content_only;
+    let files = if conda_copy {
+        content_only = without_modes(files);
+        &*content_only
+    } else {
+        files
     };
 
     // First, verify all files
@@ -1855,10 +2191,12 @@ async fn apply_package_patch_at(
                         .clone()
                         .unwrap_or_else(|| format!("{:?}", verify_result.status));
                     result.fail(
-                        if verify_result.status == VerifyStatus::NotFound {
-                            ApplyFailureCause::FileNotFound
-                        } else {
-                            ApplyFailureCause::HashMismatch
+                        match verify_result.status {
+                            VerifyStatus::NotFound => ApplyFailureCause::FileNotFound,
+                            VerifyStatus::UnreadableMode => {
+                                ApplyFailureCause::Coded(UNREADABLE_FILE_MODE)
+                            }
+                            _ => ApplyFailureCause::HashMismatch,
                         },
                         format!("Cannot apply patch: {} - {}", verify_result.file, msg),
                     );
@@ -2027,13 +2365,56 @@ async fn apply_package_patch_at(
         .filter(|v| v.status == VerifyStatus::Ready)
         .map(|v| v.file.as_str())
         .collect();
+    // Files holding the patched bytes already, `Ready` for their
+    // permission bits alone (see `verify_file_patch`), with the hash of
+    // the bytes they were verified to hold.
+    let permissions_only: HashMap<&str, Option<&str>> = result
+        .files_verified
+        .iter()
+        .filter(|v| v.status == VerifyStatus::Ready && v.permissions_only)
+        .map(|v| (v.file.as_str(), v.current_hash.as_deref()))
+        .collect();
     let mut write = PackageWrite::new();
-    let mut written: Vec<&String> = Vec::new();
+    let mut written: Vec<(&String, AppliedVia)> = Vec::new();
     for (file_name, file_info) in files_in_order(files) {
         if !ready.contains(file_name.as_str()) {
             continue;
         }
         let normalized = normalize_file_path(file_name);
+
+        // A file whose bytes are the patched ones is replaced with the
+        // bytes it holds, in the form it holds them (npm's LF-shebang bin
+        // included): the stage and rename change its permission bits
+        // alone, and no blob is needed for it.
+        if let Some(verified_hash) = permissions_only.get(file_name.as_str()) {
+            let staged = stage_held_bytes(
+                write,
+                pkg_path,
+                file_name,
+                file_info.mode.as_ref(),
+                *verified_hash,
+            )
+            .await;
+            write = match staged {
+                Ok((write, warning)) => {
+                    warnings.extend(warning);
+                    write
+                }
+                Err(HeldBytesError::Stage(e)) => {
+                    write_failed(&mut result, e);
+                    return result;
+                }
+                Err(HeldBytesError::Read(why)) => {
+                    result.fail(
+                        ApplyFailureCause::WriteFailed,
+                        format!("Cannot apply patch: {file_name} - {why}"),
+                    );
+                    return result;
+                }
+            };
+            written.push((file_name, AppliedVia::Permissions));
+            continue;
+        }
 
         // Resolve the patched bytes: the in-memory blob overlay first (the
         // vendor flows stage there, so vendoring writes no `.socket/blobs`
@@ -2093,6 +2474,7 @@ async fn apply_package_patch_at(
         let change = FileChange::Write {
             content: content.into_owned(),
             hash,
+            mode: file_info.mode.clone(),
         };
         write = match stage_change(write, pkg_path, file_name, change).await {
             Ok((write, warning)) => {
@@ -2104,7 +2486,7 @@ async fn apply_package_patch_at(
                 return result;
             }
         };
-        written.push(file_name);
+        written.push((file_name, AppliedVia::Blob));
     }
 
     let write = match commit_package(write).await {
@@ -2133,7 +2515,7 @@ async fn apply_package_patch_at(
         // nothing in the common already-synced case.
         let fixup_files: Vec<String> = written
             .iter()
-            .map(|file| (*file).clone())
+            .map(|(file, _)| (*file).clone())
             .chain(
                 result
                     .files_verified
@@ -2170,16 +2552,17 @@ async fn apply_package_patch_at(
         }
     }
 
-    for file_name in written {
+    for (file_name, via) in written {
         // A rewritten `.py` file can't be trusted to invalidate its
         // bytecode (#819): drop it so the next import compiles the new
-        // source.
-        let source = pkg_path.join(normalize_file_path(file_name));
-        warnings.extend(remove_stale_bytecode(&source, StaleBytecode::All).await);
+        // source. One replaced with the bytes it held (its permission
+        // bits alone changed) is still what its bytecode was compiled from.
+        if via == AppliedVia::Blob {
+            let source = pkg_path.join(normalize_file_path(file_name));
+            warnings.extend(remove_stale_bytecode(&source, StaleBytecode::All).await);
+        }
         result.files_patched.push(file_name.clone());
-        result
-            .applied_via
-            .insert(file_name.clone(), AppliedVia::Blob);
+        result.applied_via.insert(file_name.clone(), via);
     }
     warnings.extend(finish_package(write).await);
     // Files `--force` skipped are named beside the ones just written.
@@ -2271,6 +2654,10 @@ pub(crate) async fn read_blob_entry(blob_path: &Path) -> std::io::Result<Vec<u8>
     read_regular_to_bytes(blob_path).await
 }
 
+#[cfg(all(test, unix))]
+#[path = "apply_file_mode_tests.rs"]
+mod file_mode_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2290,6 +2677,7 @@ mod tests {
                     current_hash: None,
                     expected_hash: None,
                     target_hash: None,
+                    permissions_only: false,
                 })
                 .collect(),
             files_patched: Vec::new(),
@@ -2462,6 +2850,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: "aaa".to_string(),
             after_hash: "bbb".to_string(),
+            mode: None,
         };
 
         let result = verify_file_patch(dir.path(), "nonexistent.js", &file_info).await;
@@ -2482,6 +2871,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: before_hash.clone(),
             after_hash,
+            mode: None,
         };
 
         let result = verify_file_patch(dir.path(), "index.js", &file_info).await;
@@ -2502,6 +2892,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: "aaaa".to_string(),
             after_hash: after_hash.clone(),
+            mode: None,
         };
 
         let result = verify_file_patch(dir.path(), "index.js", &file_info).await;
@@ -2518,6 +2909,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: "aaaa".to_string(),
             after_hash: "bbbb".to_string(),
+            mode: None,
         };
 
         let result = verify_file_patch(dir.path(), "index.js", &file_info).await;
@@ -2541,6 +2933,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: before_hash.clone(),
             after_hash: "bbbb".to_string(),
+            mode: None,
         };
 
         let result = verify_file_patch(dir.path(), "package/lib/server.js", &file_info).await;
@@ -2969,6 +3362,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: after_hash.clone(),
+                mode: None,
             },
         );
 
@@ -3021,6 +3415,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: after_hash.clone(),
+                mode: None,
             },
         );
 
@@ -3068,6 +3463,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(original),
                 after_hash,
+                mode: None,
             },
         )]);
         (pkg_dir, blobs_dir, files)
@@ -3185,6 +3581,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: "bbbb".to_string(),
+                mode: None,
             },
         );
 
@@ -3239,6 +3636,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: after_hash.clone(),
+                mode: None,
             },
         );
 
@@ -3290,6 +3688,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -3323,6 +3722,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: "bbbb".to_string(),
+                mode: None,
             },
         );
 
@@ -3368,6 +3768,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash,
+                mode: None,
             },
         );
         let target = pkg_dir.path().join("index.js");
@@ -3424,6 +3825,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: after_hash.clone(),
+                mode: None,
             },
         );
 
@@ -3514,6 +3916,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: "bbbb".to_string(),
+                mode: None,
             },
         );
 
@@ -3572,6 +3975,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: compute_git_sha256_from_bytes(original.as_bytes()),
                     after_hash,
+                    mode: None,
                 },
             );
         }
@@ -3627,6 +4031,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: "a".repeat(64),
                     after_hash: "b".repeat(64),
+                    mode: None,
                 },
             );
         }
@@ -3688,6 +4093,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash,
+                mode: None,
             },
         );
         (root, pkg_dir, blobs_dir, files, original)
@@ -3820,6 +4226,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: installed_hash.clone(),
                     after_hash: "a".repeat(64),
+                    mode: None,
                 },
             );
             variant_a.insert(
@@ -3827,6 +4234,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(), // new file
                     after_hash: "b".repeat(64),
+                    mode: None,
                 },
             );
             // Variant B: a different distribution (mod.py bytes differ),
@@ -3837,6 +4245,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: other_hash.clone(),
                     after_hash: "c".repeat(64),
+                    mode: None,
                 },
             );
             variant_b.insert(
@@ -3844,6 +4253,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(), // new file
                     after_hash: "d".repeat(64),
+                    mode: None,
                 },
             );
 
@@ -3874,6 +4284,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: "a".repeat(64),
+                mode: None,
             },
         );
         let variants: Vec<(&str, &HashMap<String, PatchFileInfo>)> =
@@ -3905,6 +4316,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: compute_git_sha256_from_bytes(before),
                     after_hash: "a".repeat(64),
+                    mode: None,
                 },
             )])
         };
@@ -3976,6 +4388,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"original jar"),
                 after_hash: compute_git_sha256_from_bytes(b"patched jar"),
+                mode: None,
             },
         );
         files.insert(
@@ -3983,6 +4396,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"x"),
                 after_hash: compute_git_sha256_from_bytes(b"y"),
+                mode: None,
             },
         );
         let blobs = tempfile::tempdir().unwrap();
@@ -4054,6 +4468,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"original a"),
                 after_hash: compute_git_sha256_from_bytes(b"patched a"),
+                mode: None,
             },
         );
         files.insert(
@@ -4061,6 +4476,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"original b"),
                 after_hash: b_after,
+                mode: None,
             },
         );
 
@@ -4119,6 +4535,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: String::new(),
             after_hash: after_hash.clone(),
+            mode: None,
         };
 
         let result = verify_file_patch(dir.path(), "new.js", &file_info).await;
@@ -4149,6 +4566,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: after_hash.clone(),
+                mode: None,
             },
         );
 
@@ -4201,6 +4619,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -4325,6 +4744,7 @@ mod tests {
                     PatchFileInfo {
                         before_hash: String::new(),
                         after_hash: after_hash.clone(),
+                        mode: None,
                     },
                 );
                 let result = apply_package_patch(
@@ -4387,6 +4807,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash,
+                mode: None,
             },
         );
         files.insert(
@@ -4394,6 +4815,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: evil_hash,
+                mode: None,
             },
         );
 
@@ -4439,6 +4861,7 @@ mod tests {
         let existing = PatchFileInfo {
             before_hash: "aaaa".to_string(),
             after_hash: "bbbb".to_string(),
+            mode: None,
         };
         let result = verify_file_patch(dir.path(), "blocker/index.js", &existing).await;
         assert_eq!(result.status, VerifyStatus::NotFound);
@@ -4447,6 +4870,7 @@ mod tests {
         let new_file = PatchFileInfo {
             before_hash: String::new(),
             after_hash: "bbbb".to_string(),
+            mode: None,
         };
         let result = verify_file_patch(dir.path(), "blocker/index.js", &new_file).await;
         assert_eq!(result.status, VerifyStatus::Ready);
@@ -4482,6 +4906,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(original),
                 after_hash: "../outside".to_string(),
+                mode: None,
             },
         );
 
@@ -4541,6 +4966,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(original),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -4683,10 +5109,10 @@ mod tests {
         let mut write = PackageWrite::new();
         let hash = |bytes: &[u8]| compute_git_sha256_from_bytes(bytes);
         write
-            .stage_write(dir.path(), "bin.sh", b"new", &hash(b"new"))
+            .stage_write(dir.path(), "bin.sh", b"new", &hash(b"new"), None)
             .unwrap();
         write
-            .stage_write(dir.path(), "added.js", b"added", &hash(b"added"))
+            .stage_write(dir.path(), "added.js", b"added", &hash(b"added"), None)
             .unwrap();
         let mode_of = |op: &FileOp| {
             let stage = op.staged.as_ref().unwrap().stage();
@@ -4747,13 +5173,13 @@ mod tests {
         let mut write = PackageWrite::new();
         write.stage_delete(&pkg, "lib/gone.js").unwrap();
         write
-            .stage_write(&pkg, "a.js", b"new a", &hash(b"new a"))
+            .stage_write(&pkg, "a.js", b"new a", &hash(b"new a"), None)
             .unwrap();
         write
-            .stage_write(&pkg, "new/dir/added.js", b"added", &hash(b"added"))
+            .stage_write(&pkg, "new/dir/added.js", b"added", &hash(b"added"), None)
             .unwrap();
         write
-            .stage_write(&pkg, "b.js", b"new b", &hash(b"new b"))
+            .stage_write(&pkg, "b.js", b"new b", &hash(b"new b"), None)
             .unwrap();
         // The last rename has nothing to rename: its stage is gone.
         std::fs::remove_file(write.ops[3].staged.as_ref().unwrap().stage()).unwrap();
@@ -4812,6 +5238,7 @@ mod tests {
                 let info = PatchFileInfo {
                     before_hash: String::new(),
                     after_hash: String::new(),
+                    mode: None,
                 };
                 (key.to_string(), info)
             })
@@ -4979,6 +5406,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash,
+                mode: None,
             },
         );
         (root, roots, key, blobs, files, original, patched)
@@ -5080,6 +5508,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(&upstream),
                 after_hash,
+                mode: None,
             },
         );
         let sources = PatchSources::blobs_only(&blobs);
@@ -5140,6 +5569,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(&original),
                 after_hash,
+                mode: None,
             },
         );
         let result = apply_package_patch(
@@ -5351,6 +5781,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"x = 1\n"),
                 after_hash: compute_git_sha256_from_bytes(patched),
+                mode: None,
             },
         );
 
@@ -5422,6 +5853,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(CRLF_BIN_BEFORE),
                 after_hash: compute_git_sha256_from_bytes(CRLF_BIN_AFTER),
+                mode: None,
             },
         )])
     }

@@ -394,6 +394,7 @@ fn patch_record(uuid: &str, ghsa: &str) -> PatchRecord {
         PatchFileInfo {
             before_hash: "a".repeat(64),
             after_hash: "b".repeat(64),
+            mode: None,
         },
     );
     let mut vulns = HashMap::new();
@@ -1545,6 +1546,7 @@ async fn write_superseded_agent_fixture(
         PatchFileInfo {
             before_hash: before.clone(),
             after_hash: after,
+            mode: None,
         },
     );
     let mut manifest = socket_patch_core::manifest::schema::PatchManifest::new();

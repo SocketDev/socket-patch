@@ -1300,6 +1300,7 @@ left-pad@^1.3.0, left-pad@~1.3.0:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG_INDEX),
                 after_hash,
+                mode: None,
             },
         );
         let record = PatchRecord {
@@ -1510,6 +1511,7 @@ wow@^1.0.0:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(before),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -1548,6 +1550,7 @@ wow@^1.0.0:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(before),
                 after_hash,
+                mode: None,
             },
         );
     }
@@ -1735,6 +1738,7 @@ wow@^1.0.0:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(before),
                 after_hash,
+                mode: None,
             },
         );
         let (result, entry, warnings) = expect_done(fx.vendor(false).await);
@@ -1783,6 +1787,7 @@ wow@^1.0.0:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(before),
                 after_hash,
+                mode: None,
             },
         );
         let (r, e, _) = expect_done(flip_run(&fx, None).await);

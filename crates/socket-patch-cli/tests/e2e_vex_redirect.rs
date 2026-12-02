@@ -111,6 +111,7 @@ fn make_record(uuid: &str, after_hash: &str, vuln_id: &str, cves: &[&str]) -> Pa
         PatchFileInfo {
             before_hash: "a".repeat(64),
             after_hash: after_hash.to_string(),
+            mode: None,
         },
     );
     let mut vulns = HashMap::new();

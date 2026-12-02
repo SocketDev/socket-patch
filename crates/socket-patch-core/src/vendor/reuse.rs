@@ -366,6 +366,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "a".repeat(64),
                 after_hash: compute_git_sha256_from_bytes(PATCHED),
+                mode: None,
             },
         );
         PatchRecord {

@@ -27,7 +27,7 @@ use socket_patch_core::constants::SOCKET_DIR;
 use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest, write_manifest};
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
-use socket_patch_core::patch::apply::{verify_file_patch, PatchSources};
+use socket_patch_core::patch::apply::{verify_file_content, PatchSources};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::telemetry::{
     track_patch_vendor_failed, track_patch_vendored, TelemetryAuth, MODE_VENDORED,
@@ -3781,7 +3781,7 @@ impl<'a> CandidateGates<'a> {
                 }
                 if let Some((file, info)) = representative_file(&record.files) {
                     if !variant_matches_installed(Some(
-                        &verify_file_patch(dir, file, info).await.status,
+                        &verify_file_content(dir, file, info).await.status,
                     )) {
                         let sole_candidate = group.candidates.len() == 1;
                         let hosted_pinned = (self.hosted_pinned)(candidate);
@@ -6464,6 +6464,7 @@ mod plan_gate_tests {
                 PatchFileInfo {
                     before_hash: "1".repeat(64),
                     after_hash: "2".repeat(64),
+                    mode: None,
                 },
             )]),
             vulnerabilities: HashMap::new(),
@@ -6969,6 +6970,7 @@ mod variant_probe_tests {
                         PatchFileInfo {
                             before_hash: (*before).to_string(),
                             after_hash: (*after).to_string(),
+                            mode: None,
                         },
                     )
                 })

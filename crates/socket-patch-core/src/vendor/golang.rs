@@ -829,6 +829,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: git_sha(PRISTINE),
                 after_hash: after,
+                mode: None,
             },
         );
 
