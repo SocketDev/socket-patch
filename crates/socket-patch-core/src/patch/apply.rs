@@ -781,6 +781,11 @@ struct FileOp {
 /// to fit the stack of the thread it runs on (2 MiB for a test's). Here the
 /// temporary is in a frame that is gone before anything is polled: never
 /// inlined, or it would be the caller's again.
+///
+/// The CLI has the same helper for its command frames
+/// (`ecosystem_dispatch::boxed`), without the `Send` bound: this one keeps
+/// the engines' futures `Send`, as they were before they were boxed. Keep
+/// the two in step.
 #[inline(never)]
 pub(crate) fn boxed<'a, T, F, Fut>(
     make: F,
