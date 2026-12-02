@@ -344,6 +344,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: compute_git_sha256_from_bytes(b"upstream"),
                     after_hash: compute_git_sha256_from_bytes(patched),
+                    mode: None,
                 },
             )]
             .into(),

@@ -146,6 +146,37 @@ describe('PatchManifestSchema', () => {
     assert.ok(!result.success, 'setup.exclude must be a list')
   })
 
+  it('should keep a file mode as written, in any spelling', () => {
+    const record = (mode: unknown) => ({
+      uuid: '550e8400-e29b-41d4-a716-446655440000',
+      exportedAt: '2024-01-01T00:00:00Z',
+      files: {
+        // Content unchanged: the permissions are the fix.
+        'lib/a.rb': { beforeHash: 'abc123', afterHash: 'abc123', mode },
+      },
+      vulnerabilities: {},
+      description: 'Fix world-writable files',
+      license: 'MIT',
+      tier: 'free',
+    })
+    const result = PatchRecordSchema.safeParse(record('0644'))
+    assert.ok(result.success, 'A file entry with a mode should parse')
+    assert.equal(result.data.files['lib/a.rb']?.mode, '0644')
+    // A mode the CLI cannot read fails only its own patch there, never the
+    // manifest, so it must not fail the record here either.
+    for (const mode of ['644', '0o644', '0788', '00644', 'rw-r--r--', 420]) {
+      const other = PatchRecordSchema.safeParse(record(mode))
+      assert.ok(other.success, `mode ${mode} must not fail the record`)
+      assert.equal(other.data.files['lib/a.rb']?.mode, mode)
+    }
+    const plain = PatchRecordSchema.safeParse({
+      ...record('0644'),
+      files: { 'lib/a.rb': { beforeHash: 'abc123', afterHash: 'def456' } },
+    })
+    assert.ok(plain.success)
+    assert.ok(!('mode' in (plain.data.files['lib/a.rb'] ?? {})))
+  })
+
   it('should reject non-object input', () => {
     assert.ok(!PatchManifestSchema.safeParse(null).success)
     assert.ok(!PatchManifestSchema.safeParse('string').success)

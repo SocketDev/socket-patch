@@ -535,6 +535,9 @@ pub enum PatchAction {
 #[serde(rename_all = "camelCase")]
 pub enum AppliedVia {
     Blob,
+    /// The file held the patched bytes; the write bits its entry's `mode`
+    /// does not grant were cleared.
+    Permissions,
 }
 
 impl AppliedVia {
@@ -542,6 +545,7 @@ impl AppliedVia {
         use socket_patch_core::patch::apply::AppliedVia as Core;
         match via {
             Core::Blob => AppliedVia::Blob,
+            Core::Permissions => AppliedVia::Permissions,
         }
     }
 }

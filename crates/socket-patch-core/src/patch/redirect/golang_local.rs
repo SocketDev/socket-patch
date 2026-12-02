@@ -1097,6 +1097,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before,
                 after_hash: after.clone(),
+                mode: None,
             },
         );
 
@@ -2549,6 +2550,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "0".repeat(64),
                 after_hash: "1".repeat(64),
+                mode: None,
             },
         );
 
@@ -2888,6 +2890,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "b".into(),
                 after_hash: "a".into(),
+                mode: None,
             },
         );
         manifest.patches.insert(

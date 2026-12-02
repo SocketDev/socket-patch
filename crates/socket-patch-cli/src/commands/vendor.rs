@@ -6037,6 +6037,7 @@ mod plan_gate_tests {
                 PatchFileInfo {
                     before_hash: "1".repeat(64),
                     after_hash: "2".repeat(64),
+                    mode: None,
                 },
             )]),
             vulnerabilities: HashMap::new(),
@@ -6540,6 +6541,7 @@ mod variant_probe_tests {
                         PatchFileInfo {
                             before_hash: (*before).to_string(),
                             after_hash: (*after).to_string(),
+                            mode: None,
                         },
                     )
                 })

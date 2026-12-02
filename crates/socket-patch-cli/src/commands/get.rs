@@ -4104,6 +4104,7 @@ mod tests {
             socket_blob: None,
             blob_content: None,
             before_blob_content: None,
+            mode: None,
         }
     }
 

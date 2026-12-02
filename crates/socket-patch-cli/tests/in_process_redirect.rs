@@ -343,6 +343,7 @@ fn npm_record(uuid: &str, before: &str, after: &str, ghsa: &str) -> PatchRecord 
         PatchFileInfo {
             before_hash: before.to_string(),
             after_hash: after.to_string(),
+            mode: None,
         },
     );
     let mut vulns = HashMap::new();

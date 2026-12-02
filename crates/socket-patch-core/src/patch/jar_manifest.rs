@@ -424,6 +424,7 @@ pub(crate) mod fixture {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(BEFORE),
                 after_hash: compute_git_sha256_from_bytes(AFTER),
+                mode: None,
             },
         )])
     }
@@ -517,6 +518,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash,
                     after_hash,
+                    mode: None,
                 },
             )
         });
@@ -527,6 +529,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash,
                     after_hash,
+                    mode: None,
                 },
             )
         });
@@ -652,6 +655,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(manifest_of(upstream).as_bytes()),
                 after_hash: compute_git_sha256_from_bytes(blob.as_bytes()),
+                mode: None,
             },
         );
         assert_ne!(manifest_of(served), blob);

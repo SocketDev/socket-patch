@@ -1426,6 +1426,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(),
                     after_hash: "a".repeat(64),
+                    mode: None,
                 },
             )]
             .into_iter()

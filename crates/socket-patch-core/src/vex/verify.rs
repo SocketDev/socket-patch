@@ -364,6 +364,7 @@ fn status_verdict(status: VerifyStatus) -> Result<(), String> {
         VerifyStatus::Ready => Err("not_applied".to_string()),
         VerifyStatus::HashMismatch => Err("hash_mismatch".to_string()),
         VerifyStatus::NotFound => Err("file_not_found".to_string()),
+        VerifyStatus::UnreadableMode => Err(crate::patch::apply::UNREADABLE_FILE_MODE.to_string()),
     }
 }
 
@@ -412,12 +413,15 @@ async fn verify_member_copies(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InstalledRecordJudgment {
     /// [`verify_patch_record`] would return `Ok`: the record has files and
-    /// every one hashes to its `afterHash`.
+    /// every one hashes to its `afterHash`, without a write bit its entry's
+    /// `mode` does not grant.
     pub patched: bool,
-    /// At least one record file was actually read and hashed to something
-    /// other than its `afterHash` (`verify_file_patch`'s `Ready` or
-    /// `HashMismatch` WITH a `current_hash`). Missing, unreadable and
-    /// unsafe-path files are never evidence.
+    /// At least one record file was actually read and is not the patched
+    /// file: it hashed to something other than its `afterHash`, or holds
+    /// the patched bytes under a write bit its entry's `mode` does not
+    /// grant (`verify_file_patch`'s `Ready` or `HashMismatch` WITH a
+    /// `current_hash`). Missing, unreadable and unsafe-path files are never
+    /// evidence.
     pub stale_evidence: bool,
 }
 
@@ -435,13 +439,13 @@ pub async fn judge_installed_record(
     pkg_path: &Path,
     record: &PatchRecord,
 ) -> InstalledRecordJudgment {
-    let copies: Vec<(PathBuf, Vec<(String, String)>)> =
+    let copies: Vec<(PathBuf, Vec<JudgedFile>)> =
         crate::crawlers::gradle_cache::installed_copies(pkg_path, &record.files)
             .into_iter()
             .map(|(dir, files)| {
                 let files = files
                     .into_iter()
-                    .map(|(name, info)| (name, info.after_hash))
+                    .map(|(name, info)| (name, info.after_hash, info.mode))
                     .collect();
                 (dir, files)
             })
@@ -464,25 +468,51 @@ pub async fn judge_installed_record(
     .await
 }
 
-fn judge_installed_files(pkg_path: &Path, files: &[(String, String)]) -> InstalledRecordJudgment {
-    use crate::patch::apply::{is_safe_relative_subpath, normalize_file_path};
+/// A record file as [`judge_installed_files`] reads it: its key, its
+/// `afterHash` and its entry's `mode`.
+type JudgedFile = (String, String, Option<crate::manifest::schema::FileMode>);
+
+fn judge_installed_files(pkg_path: &Path, files: &[JudgedFile]) -> InstalledRecordJudgment {
+    use crate::patch::apply::{is_safe_relative_subpath, mode_excess, normalize_file_path};
     use crate::patch::file_hash::compute_file_git_sha256_sync;
 
+    // The patched bytes under a write bit the entry's mode does not grant
+    // are `verify_file_patch`'s `Ready`: the copy is not the patched one.
+    let excess_bits = |path: &Path, mode: &Option<crate::manifest::schema::FileMode>| {
+        mode.as_ref()
+            .zip(std::fs::metadata(path).ok())
+            .is_some_and(|(mode, meta)| mode_excess(&meta, mode) != 0)
+    };
     let mut all_patched = !files.is_empty();
-    for (file_name, after_hash) in files {
+    for (file_name, after_hash, mode) in files {
+        // A mode this release cannot read (`verify_file_patch`'s
+        // `UnreadableMode`): the file cannot be judged, so the copy is not
+        // the patched one, and nothing about it is evidence.
+        if mode.as_ref().is_some_and(|mode| !mode.is_readable()) {
+            all_patched = false;
+            continue;
+        }
         let normalized = normalize_file_path(file_name);
         // An unsafe key never resolves (verify_file_patch's NotFound).
         let hashed = is_safe_relative_subpath(normalized)
             .then(|| compute_file_git_sha256_sync(&pkg_path.join(normalized)).ok())
             .flatten();
         match hashed {
-            Some(hash) if &hash == after_hash => {}
+            Some(hash) if &hash == after_hash && !excess_bits(&pkg_path.join(normalized), mode) => {
+            }
+            Some(hash) if &hash == after_hash => {
+                return InstalledRecordJudgment {
+                    patched: false,
+                    stale_evidence: true,
+                }
+            }
             // npm's LF-shebang form of the patched bin (see `npm_bin`),
             // which `verify_file_patch` also accepts.
             Some(_)
                 if crate::patch::npm_bin::source_hash_sync(&pkg_path.join(normalized))
                     .as_deref()
-                    == Some(after_hash.as_str()) => {}
+                    == Some(after_hash.as_str())
+                    && !excess_bits(&pkg_path.join(normalized), mode) => {}
             Some(_) => {
                 return InstalledRecordJudgment {
                     patched: false,
@@ -924,6 +954,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: after_hash.to_string(),
+                mode: None,
             },
         );
         PatchRecord {
@@ -1144,6 +1175,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: hash_a,
+                mode: None,
             },
         );
         files.insert(
@@ -1151,6 +1183,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before_b,
                 after_hash: "deadbeef".to_string(),
+                mode: None,
             },
         );
 
@@ -1311,6 +1344,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: "deadbeef".to_string(),
+                mode: None,
             },
         );
         files.insert(
@@ -1318,6 +1352,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "cccc".to_string(),
                 after_hash: hash_b,
+                mode: None,
             },
         );
 
@@ -1369,6 +1404,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(), // new file
                 after_hash: hash,
+                mode: None,
             },
         );
 
@@ -1407,6 +1443,7 @@ mod tests {
                 before_hash: String::new(), // new file, not yet created
                 after_hash: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
                     .to_string(),
+                mode: None,
             },
         );
 
@@ -1451,6 +1488,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: hash.clone(),
                 after_hash: hash,
+                mode: None,
             },
         );
 
@@ -1499,6 +1537,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: hash_a,
+                mode: None,
             },
         );
         files.insert(
@@ -1506,6 +1545,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "bbbb".to_string(),
                 after_hash: hash_b,
+                mode: None,
             },
         );
 
@@ -1601,6 +1641,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: hash, // matches the out-of-tree file
+                mode: None,
             },
         );
 
@@ -1716,6 +1757,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "aaaa".to_string(),
                 after_hash: "deadbeef".to_string(),
+                mode: None,
             },
         );
         files.insert(
@@ -1723,6 +1765,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "bbbb".to_string(),
                 after_hash: "deadbeef".to_string(),
+                mode: None,
             },
         );
 
@@ -1982,6 +2025,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before,
                 after_hash: after,
+                mode: None,
             },
         );
         let rec = PatchRecord {
@@ -2052,6 +2096,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before,
                 after_hash: after,
+                mode: None,
             },
         );
         let rec = PatchRecord {
@@ -2746,6 +2791,7 @@ mod tests {
             crate::manifest::schema::PatchFileInfo {
                 before_hash: "b".repeat(64),
                 after_hash: compute_git_sha256_from_bytes(blob),
+                mode: None,
             },
         );
         let mut entry = vendor_entry(purl, &rel);
@@ -2852,11 +2898,23 @@ mod tests {
                 } else {
                     upstream.clone()
                 };
+                // An entry's mode is part of both verdicts: the patched
+                // bytes under a write bit it does not grant are stale.
+                let mode = rng
+                    .chance(40)
+                    .then(|| crate::manifest::schema::FileMode::parse("0644").unwrap());
+                #[cfg(unix)]
+                if rng.chance(40) && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+                        .unwrap();
+                }
                 files.insert(
                     name,
                     PatchFileInfo {
                         before_hash,
                         after_hash: patched.clone(),
+                        mode,
                     },
                 );
             }
@@ -2884,6 +2942,92 @@ mod tests {
             seen_patched > 10 && seen_stale > 10,
             "{seen_patched}/{seen_stale}"
         );
+    }
+
+    /// The patched bytes under a write bit the entry's `mode` does not
+    /// grant are not the patched file, for the attestation and for the
+    /// stale-install probes alike: a copy installed from the upstream
+    /// archive of a release whose fix is its permissions holds exactly
+    /// those bytes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn patched_bytes_under_excess_write_bits_are_not_applied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.js");
+        std::fs::write(&path, b"patched").unwrap();
+        let chmod = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let hash = compute_git_sha256_from_bytes(b"patched");
+        let mut record = record_with_one_file(&hash);
+        let entry = record.files.get_mut("index.js").unwrap();
+        // The content is the fix's and the release's alike.
+        entry.before_hash = hash.clone();
+        entry.mode = crate::manifest::schema::FileMode::parse("0644");
+
+        chmod(0o666);
+        assert_eq!(
+            verify_patch_record(dir.path(), &record).await,
+            Err("not_applied".to_string())
+        );
+        assert_eq!(
+            judge_installed_record(dir.path(), &record).await,
+            InstalledRecordJudgment {
+                patched: false,
+                stale_evidence: true,
+            }
+        );
+
+        chmod(0o644);
+        assert_eq!(verify_patch_record(dir.path(), &record).await, Ok(()));
+        assert_eq!(
+            judge_installed_record(dir.path(), &record).await,
+            InstalledRecordJudgment {
+                patched: true,
+                stale_evidence: false,
+            }
+        );
+
+        // Without a mode the bits are not part of the patch.
+        chmod(0o666);
+        record.files.get_mut("index.js").unwrap().mode = None;
+        assert_eq!(verify_patch_record(dir.path(), &record).await, Ok(()));
+        assert!(judge_installed_record(dir.path(), &record).await.patched);
+    }
+
+    /// A record with a file mode this release cannot read is never applied
+    /// and never stale evidence, whatever the file holds: it cannot be
+    /// judged. Its other records are judged as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_record_with_a_mode_that_cannot_be_read_is_never_applied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.js");
+        std::fs::write(&path, b"patched").unwrap();
+        let hash = compute_git_sha256_from_bytes(b"patched");
+        let mut record = record_with_one_file(&hash);
+        let entry = record.files.get_mut("index.js").unwrap();
+        entry.before_hash = hash.clone();
+        entry.mode = Some(serde_json::from_str(r#""u=rw,go=r""#).unwrap());
+
+        for mode in [0o666, 0o644, 0o600] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                verify_patch_record(dir.path(), &record).await,
+                Err("unreadable_file_mode".to_string()),
+                "{mode:o}"
+            );
+            assert_eq!(
+                judge_installed_record(dir.path(), &record).await,
+                InstalledRecordJudgment {
+                    patched: false,
+                    stale_evidence: false,
+                },
+                "{mode:o}"
+            );
+        }
     }
 
     // ── Maven / Gradle copy sets ────────────────────────────────────
@@ -2915,6 +3059,7 @@ mod tests {
                     PatchFileInfo {
                         before_hash: compute_git_sha256_from_bytes(before),
                         after_hash: compute_git_sha256_from_bytes(after),
+                        mode: None,
                     },
                 )
             })
@@ -3086,6 +3231,7 @@ mod tests {
         let file = |before: &str, after: &str| PatchFileInfo {
             before_hash: before.to_string(),
             after_hash: after.to_string(),
+            mode: None,
         };
         let record_of = |files: &[(&str, PatchFileInfo)]| {
             let mut record = record_with_one_file("unused");

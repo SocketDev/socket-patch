@@ -174,6 +174,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "a".repeat(64),
                 after_hash: "b".repeat(64),
+                mode: None,
             },
         );
         let mut vulns = HashMap::new();

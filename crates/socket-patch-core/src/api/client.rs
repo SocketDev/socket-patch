@@ -27,6 +27,25 @@ use crate::utils::redact::{redact_url, redact_urls_in};
 use crate::utils::socket_cli_config;
 use crate::utils::target::is_uuid_shaped;
 
+/// What this release reads in a patch record beyond the hashes of its
+/// files, as the value of the `capabilities` query parameter every patch
+/// request carries (a comma-separated list).
+///
+/// `file-modes`: a file entry may carry a `mode`, and may then leave the
+/// file's content as it is (see
+/// [`FileMode`](crate::manifest::schema::FileMode)). The service sends
+/// such entries only to a client that names the capability: a release
+/// without it would read an entry whose content is unchanged as already
+/// patched, whatever the file's permission bits are.
+pub const CAPABILITIES: &str = "file-modes";
+
+/// `url` (a path or a full URL, with or without a query) with the
+/// `capabilities` parameter added.
+fn with_capabilities(url: &str) -> String {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}capabilities={CAPABILITIES}")
+}
+
 // Each client advisory prints at most once per process: commands build
 // several clients (telemetry, discovery, download) in one run.
 static PROXY_NOTICE_SHOWN: AtomicBool = AtomicBool::new(false);
@@ -1022,10 +1041,10 @@ impl ApiClient {
     /// place the route picks the path for the JSON family
     /// (`get_json`/`post_json` prefix `api_url`).
     fn patches_path(&self, suffix: &str) -> String {
-        match &self.route {
+        with_capabilities(&match &self.route {
             ApiRoute::Org { slug } => format!("/v0/orgs/{slug}/patches/{suffix}"),
             ApiRoute::Proxy => format!("/patch/{suffix}"),
-        }
+        })
     }
 
     // ── Public API methods ────────────────────────────────────────────
@@ -1302,7 +1321,7 @@ impl ApiClient {
         &self,
         purls: &[String],
     ) -> Result<Option<BatchSearchResponse>, ApiError> {
-        let url = format!("{}/patch/batch", self.api_url);
+        let url = with_capabilities(&format!("{}/patch/batch", self.api_url));
         let body = BatchSearchBody::new(purls);
 
         // Held until this call returns, response body read.
@@ -1889,10 +1908,11 @@ impl ApiClient {
             Some(v) => v.trim_end_matches('/'),
             None => self.api_url.as_str(),
         };
-        match &self.route {
+        let (url, authenticated) = match &self.route {
             ApiRoute::Org { slug } => (format!("{base}/v0/orgs/{slug}/patches/package"), true),
             ApiRoute::Proxy => (format!("{base}/patch/package"), false),
-        }
+        };
+        (with_capabilities(&url), authenticated)
     }
 
     /// The retry hint for a vendor-service answer with this `status`:
@@ -3969,6 +3989,19 @@ mod tests {
         assert!(reason.contains("stored hash format"), "{reason}");
     }
 
+    /// The capabilities parameter joins a query the path already has.
+    #[test]
+    fn capabilities_are_added_to_a_path_with_or_without_a_query() {
+        assert_eq!(
+            with_capabilities("/patch/batch"),
+            "/patch/batch?capabilities=file-modes"
+        );
+        assert_eq!(
+            with_capabilities("/v0/orgs/acme/patches/view/u?include_blobs=false"),
+            "/v0/orgs/acme/patches/view/u?include_blobs=false&capabilities=file-modes"
+        );
+    }
+
     /// Every URL a run builds — patch view, batch search, blob, diff,
     /// vendor package reference and telemetry — follows the one route the
     /// client was built with: all org-scoped with the bearer, or all
@@ -3997,6 +4030,15 @@ mod tests {
                 client.vendor_package_url(None).0,
                 TelemetryAuth::for_client(client).url().to_string(),
             ];
+            // Every patch request names what this release reads in a
+            // record; a blob, a diff and telemetry are not patch records.
+            for (i, url) in urls.iter().enumerate() {
+                assert_eq!(
+                    url.ends_with("?capabilities=file-modes"),
+                    matches!(i, 0 | 1 | 4),
+                    "{case}: {url}"
+                );
+            }
             let auth = [
                 client.binary_url("blob", HASH).1,
                 client.binary_url("diff", UUID).1,
@@ -4755,7 +4797,10 @@ mod tests {
         .await;
         let (url, use_auth) = client.vendor_package_url(None);
         assert!(!use_auth, "no org → unauthenticated proxy request");
-        assert_eq!(url, "https://proxy.example.test/patch/package");
+        assert_eq!(
+            url,
+            "https://proxy.example.test/patch/package?capabilities=file-modes"
+        );
     }
 
     #[test]
@@ -4765,7 +4810,10 @@ mod tests {
         let client = proxy_client("https://custom.proxy.example");
         let (url, use_auth) = client.vendor_package_url(None);
         assert!(!use_auth);
-        assert_eq!(url, "https://custom.proxy.example/patch/package");
+        assert_eq!(
+            url,
+            "https://custom.proxy.example/patch/package?capabilities=file-modes"
+        );
     }
 
     #[test]
@@ -4777,7 +4825,10 @@ mod tests {
         });
         let (url, use_auth) = client.vendor_package_url(None);
         assert!(use_auth);
-        assert_eq!(url, "https://api.socket.dev/v0/orgs/my-org/patches/package");
+        assert_eq!(
+            url,
+            "https://api.socket.dev/v0/orgs/my-org/patches/package?capabilities=file-modes"
+        );
     }
 
     #[test]
@@ -4790,12 +4841,12 @@ mod tests {
         });
         assert_eq!(
             auth.vendor_package_url(Some("http://localhost:9099/")).0,
-            "http://localhost:9099/v0/orgs/my-org/patches/package"
+            "http://localhost:9099/v0/orgs/my-org/patches/package?capabilities=file-modes"
         );
         let no_org = proxy_client("https://patches-api.socket.dev");
         assert_eq!(
             no_org.vendor_package_url(Some("http://localhost:9099")).0,
-            "http://localhost:9099/patch/package"
+            "http://localhost:9099/patch/package?capabilities=file-modes"
         );
     }
 

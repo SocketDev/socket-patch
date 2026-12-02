@@ -303,6 +303,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: BEFORE_HASH_1.to_string(),
                 after_hash: AFTER_HASH_1.to_string(),
+                mode: None,
             },
         );
         files.insert(
@@ -310,6 +311,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: BEFORE_HASH_2.to_string(),
                 after_hash: AFTER_HASH_2.to_string(),
+                mode: None,
             },
         );
 
@@ -353,6 +355,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(),
                     after_hash: "created-file".into(),
+                    mode: None,
                 },
             );
             if policy == "created-only" {

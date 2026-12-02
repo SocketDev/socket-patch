@@ -284,6 +284,7 @@ fn record(uuid: &str, file: &str, before: &[u8], after: &[u8]) -> PatchRecord {
         PatchFileInfo {
             before_hash: compute_git_sha256_from_bytes(before),
             after_hash: compute_git_sha256_from_bytes(after),
+            mode: None,
         },
     );
     let mut vulnerabilities = HashMap::new();

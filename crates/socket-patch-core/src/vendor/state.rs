@@ -1877,6 +1877,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: "aa".repeat(32),
                     after_hash: "bb".repeat(32),
+                    mode: None,
                 },
             )]),
             vulnerabilities: HashMap::from([(

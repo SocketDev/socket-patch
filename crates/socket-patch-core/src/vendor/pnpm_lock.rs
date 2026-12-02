@@ -4945,6 +4945,7 @@ snapshots:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG_INDEX),
                 after_hash,
+                mode: None,
             },
         );
         let record = PatchRecord {
@@ -10557,6 +10558,7 @@ snapshots:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(installed_manifest),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -10590,6 +10592,7 @@ snapshots:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(before),
                 after_hash,
+                mode: None,
             },
         );
         let (result, entry, warnings) = expect_done(fx.vendor(false).await);

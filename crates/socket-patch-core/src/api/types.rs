@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::manifest::schema::FileMode;
+
 use crate::patch::redirect::{Integrity, RegistryOverride};
 
 /// Organization info returned by the `/v0/organizations` endpoint.
@@ -178,6 +180,13 @@ pub struct PatchFileResponse {
     pub socket_blob: Option<String>,
     pub blob_content: Option<String>,
     pub before_blob_content: Option<String>,
+    /// The file's permissions are part of the fix (see [`FileMode`]). Sent
+    /// only to a client that asked for it
+    /// ([`CAPABILITIES`](crate::api::client::CAPABILITIES)). A spelling
+    /// this release cannot read fails the whole view: the entry could not
+    /// be checked, so the patch is not one to record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<FileMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

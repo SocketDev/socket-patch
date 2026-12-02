@@ -498,6 +498,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "b".repeat(64),
                 after_hash: "a".repeat(64),
+                mode: None,
             },
         )])
     }
@@ -808,6 +809,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: "a".repeat(64),
+                mode: None,
             },
         )]);
         let build = conda_build(PURE, &site).await.unwrap();

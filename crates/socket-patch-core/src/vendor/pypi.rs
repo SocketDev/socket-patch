@@ -5018,6 +5018,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG),
                 after_hash: compute_git_sha256_from_bytes(PATCHED),
+                mode: None,
             },
         );
         let record = PatchRecord {

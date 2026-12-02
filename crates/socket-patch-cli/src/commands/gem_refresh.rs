@@ -1835,6 +1835,7 @@ mod tests {
                             hash(before)
                         },
                         after_hash: hash(after),
+                        mode: None,
                     };
                     (name.to_string(), info)
                 })
@@ -2249,6 +2250,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: git_sha(b"upstream\n"),
                     after_hash: git_sha(after.as_bytes()),
+                    mode: None,
                 },
             )]
             .into(),

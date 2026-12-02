@@ -6685,6 +6685,7 @@ mod tests {
         PatchFileInfo {
             before_hash: "b".repeat(64),
             after_hash: after.to_string(),
+            mode: None,
         }
     }
 
@@ -7802,6 +7803,7 @@ mod tests {
         let adds = PatchFileInfo {
             before_hash: String::new(),
             after_hash: "a".repeat(64),
+            mode: None,
         };
         // C build inputs the record replaces: taken when the copy holds
         // them (dead code there), skipped when it does not.
@@ -7986,6 +7988,7 @@ mod tests {
         let added = |after: &str| PatchFileInfo {
             before_hash: String::new(),
             after_hash: after.repeat(64),
+            mode: None,
         };
         let record: HashMap<String, PatchFileInfo> = [
             ("lib/a.rb".to_string(), info(&"1".repeat(64))),
@@ -8155,6 +8158,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: "5".repeat(64),
+                mode: None,
             },
         )]
         .into();
@@ -8164,6 +8168,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: compute_git_sha256_from_bytes(before),
                     after_hash: "8".repeat(64),
+                    mode: None,
                 },
             )]
             .into()
@@ -8196,6 +8201,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"int a;"),
                 after_hash: "2".repeat(64),
+                mode: None,
             },
         )]
         .into();
@@ -8261,6 +8267,7 @@ mod tests {
         let added = PatchFileInfo {
             before_hash: String::new(),
             after_hash: "5".repeat(64),
+            mode: None,
         };
         let apply = |purl: &'static str, record: HashMap<String, PatchFileInfo>, rebuild: bool| {
             let (copy, blobs, cwd) = (copy.clone(), blobs.clone(), tmp.path().to_path_buf());
@@ -8715,6 +8722,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: before_c,
                     after_hash: "c".repeat(64),
+                    mode: None,
                 },
             ),
             // In the source gem alone: the precompiled copy never had it.
@@ -8723,6 +8731,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: "b".repeat(64),
                     after_hash: "d".repeat(64),
+                    mode: None,
                 },
             ),
         ]
@@ -9481,6 +9490,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"int a;"),
                 after_hash: "c".repeat(64),
+                mode: None,
             },
         )]
         .into();
@@ -9679,6 +9689,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"int a = 1;\n"),
                 after_hash: compute_git_sha256_from_bytes(after.as_bytes()),
+                mode: None,
             },
         )]
         .into();
@@ -9707,6 +9718,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: "c".repeat(64),
+                mode: None,
             },
         )]
         .into();

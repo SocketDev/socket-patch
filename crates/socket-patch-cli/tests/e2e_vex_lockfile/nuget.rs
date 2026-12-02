@@ -295,6 +295,7 @@ fn record(uuid: &str, files: &[(&str, &[u8], &[u8])]) -> PatchRecord {
                 PatchFileInfo {
                     before_hash: compute_git_sha256_from_bytes(before),
                     after_hash: compute_git_sha256_from_bytes(after),
+                    mode: None,
                 },
             )
         })

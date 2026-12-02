@@ -569,6 +569,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: format!("before{}{:06}", "0".repeat(58), i),
                     after_hash: ah.to_string(),
+                    mode: None,
                 },
             );
         }

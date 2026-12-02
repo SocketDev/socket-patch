@@ -141,6 +141,7 @@ fn record(uuid: &str) -> PatchRecord {
                 PatchFileInfo {
                     before_hash: compute_git_sha256_from_bytes(before),
                     after_hash: compute_git_sha256_from_bytes(after),
+                    mode: None,
                 },
             )
         })

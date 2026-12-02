@@ -5028,6 +5028,7 @@ mod tests {
                 after_hash: socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes(
                     b"patched by A",
                 ),
+                mode: None,
             },
         )]);
         let target = CopyTarget::plain("pkg:npm/foo@1.0.0", tmp.path());
@@ -5281,6 +5282,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before_hash.to_string(),
                 after_hash: "after".to_string(),
+                mode: None,
             },
         );
         rec.files = files;
@@ -6482,6 +6484,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: index_before_hash.clone(),
                 after_hash: index_after_hash.clone(),
+                mode: None,
             },
         );
         rec.files.insert(
@@ -6489,6 +6492,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: lib_before_hash.clone(),
                 after_hash: lib_after_hash.clone(),
+                mode: None,
             },
         );
         let mut patches = HashMap::new();
@@ -6584,6 +6588,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: index_before_hash.clone(),
                 after_hash: index_after_hash,
+                mode: None,
             },
         );
         rec.files.insert(
@@ -6591,6 +6596,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(), // created-by-patch sentinel
                 after_hash: created_hash,
+                mode: None,
             },
         );
         let mut patches = HashMap::new();

@@ -302,6 +302,7 @@ pub(crate) fn files_with_both_hashes(patch: &PatchResponse) -> HashMap<String, P
                 PatchFileInfo {
                     before_hash: before.clone(),
                     after_hash: after.clone(),
+                    mode: file_info.mode.clone(),
                 },
             );
         }
