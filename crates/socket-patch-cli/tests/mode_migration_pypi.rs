@@ -1117,6 +1117,71 @@ async fn an_installed_copy_at_other_bytes_is_vendored_not_called_missing() {
     }
 }
 
+/// #2289, the other half: a release with two records (the wheel's and the
+/// sdist's) whose installed copy holds a file neither was made for.
+/// Nothing can say which record is the copy's, so nothing is vendored and
+/// the run fails as before. The report names the copy and the file for
+/// both records, and no longer says the package is not installed.
+#[tokio::test]
+async fn an_installed_copy_no_record_was_made_for_is_named_not_called_missing() {
+    let (_tmp, root) = project();
+    stage_requirements(&root);
+    let before = std::fs::read_to_string(root.join("requirements.txt")).unwrap();
+    let venv = root.join("../edited-venv");
+    venv_installed_from_patch_a(&venv);
+    let site = venv.join(if cfg!(windows) {
+        "Lib/site-packages"
+    } else {
+        "lib/python3.11/site-packages"
+    });
+    std::fs::write(site.join("six.py"), "# edited by hand\n").unwrap();
+    let extra = [("VIRTUAL_ENV", venv.to_str().unwrap())];
+
+    stage_manifest_with(&root, UUID_B, PATCHED_B);
+    let manifest_path = root.join(".socket/manifest.json");
+    let mut manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    let record = manifest["patches"][PURL].take();
+    let records = [
+        format!("{PURL}?artifact_id=py2-py3-none-any-whl"),
+        format!("{PURL}?artifact_id=tar-gz"),
+    ];
+    manifest["patches"] = json!({ &records[0]: record.clone(), &records[1]: record });
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+
+    let (code, env) = run_cli(&root, &["vendor"], &extra);
+    assert_eq!(code, 1, "{env:#}");
+    let events = env["events"].as_array().unwrap();
+    for purl in &records {
+        let event = events
+            .iter()
+            .find(|e| e["purl"] == purl.as_str())
+            .unwrap_or_else(|| panic!("no event for {purl}: {env:#}"));
+        let reason = event["reason"].as_str().unwrap_or_default();
+        assert_eq!(event["errorCode"], "package_not_installed", "{event:#}");
+        assert!(
+            reason.contains("is installed")
+                && reason.contains("six.py there has neither")
+                && reason.contains("site-packages")
+                && !reason.contains("no installed package"),
+            "{purl}: {reason}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("requirements.txt")).unwrap(),
+        before,
+        "nothing is wired"
+    );
+    assert!(!root.join(".socket/vendor").exists());
+
+    let (code, stdout, stderr) = run_raw(&root, &["vendor"], &extra);
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("is installed") && !stderr.contains("no installed package found"),
+        "{stderr}"
+    );
+}
+
 /// #1136: a Poetry project whose venv was installed from patch A's
 /// vendored wheel (`poetry install` after the first vendor) still moves to
 /// the superseding patch B: poetry.lock is rewired to B and A's artifact is

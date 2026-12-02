@@ -3592,9 +3592,9 @@ fn probe_miss(
 fn other_bytes_detail(cwd: &Path, dir: &Path, file: &str) -> String {
     let shown = dir.strip_prefix(cwd).unwrap_or(dir);
     format!(
-        "the copy in {} is installed, but {file} there holds neither the original nor the \
-         patched content of any patch recorded for this version, so none of them could be \
-         chosen for it and nothing was vendored",
+        "the copy in {} is installed, but none of the patches recorded for this version was \
+         made for what it holds: {file} there has neither the original nor the patched \
+         content. Nothing was vendored for it",
         shown.display()
     )
 }
@@ -4400,9 +4400,10 @@ pub(crate) async fn vendor_records_reusing(
     // Candidates the loop refuses as `vendor_variant_ambiguous`, joined to
     // `fetch_failed` once the loop is done.
     let mut ambiguous: Vec<String> = Vec::new();
-    // The records of a release with several whose installed copy is none
-    // of them: record purl → the copy's dir and the file probed there.
-    let mut other_bytes: HashMap<String, (std::path::PathBuf, String)> = HashMap::new();
+    // The releases with several records whose installed copy holds other
+    // bytes than the record probed for it: the copy's dir and the file
+    // probed there, by the release (its records' common base).
+    let mut other_bytes: HashMap<PurlKey, (std::path::PathBuf, String)> = HashMap::new();
 
     // Service downloads, fetched ahead of this serial loop (the wiring and
     // every write stay here, in order). The plan is EXACT — only the
@@ -4456,7 +4457,9 @@ pub(crate) async fn vendor_records_reusing(
             let (record, superseded) = match gates.judge(&state, &package, candidate).await {
                 CandidateVerdict::Skip => continue,
                 CandidateVerdict::OtherBytes { dir, file } => {
-                    other_bytes.insert(candidate.clone(), (dir, file));
+                    other_bytes
+                        .entry(PurlKey::new(candidate))
+                        .or_insert((dir, file));
                     continue;
                 }
                 CandidateVerdict::Ambiguous => {
@@ -5347,10 +5350,12 @@ pub(crate) async fn vendor_records_reusing(
                     }
                 }
             }
-            // A release with several records whose installed copy matches
-            // none of them: the copy is there, and nothing says which
-            // record is its own. Not a package that is not installed.
-            if let Some((dir, file)) = other_bytes.get(purl) {
+            // A release with several records, none of which was made for
+            // what its installed copy holds: the copy is there. Said of
+            // every record of the release, the ones the copy's own
+            // metadata set aside included; none is a package that is not
+            // installed.
+            if let Some((dir, file)) = other_bytes.get(&PurlKey::new(purl)) {
                 let detail = other_bytes_detail(&common.cwd, dir, file);
                 report_vendor_failure(common, purl, &detail);
                 env.record(
@@ -6783,7 +6788,7 @@ mod plan_gate_tests {
         let shown = Path::new("vendor/bundle/ruby/3.4.0/gems/rack-3.2.8");
         assert!(
             detail.starts_with(&format!("the copy in {} is installed", shown.display()))
-                && detail.contains("lib/rack.rb there holds neither")
+                && detail.contains("lib/rack.rb there has neither")
                 && !detail.contains("no installed package"),
             "{detail}"
         );
