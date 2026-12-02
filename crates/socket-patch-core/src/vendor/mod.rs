@@ -178,14 +178,9 @@ impl VendorWarning {
     /// URLs, GOPROXY / `.npmrc` / private-index registries) carry
     /// credentials.
     pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
-        let detail = detail.into();
-        let detail = match crate::utils::redact::redact_urls_in(&detail) {
-            std::borrow::Cow::Borrowed(_) => detail,
-            std::borrow::Cow::Owned(redacted) => redacted,
-        };
         Self {
             code,
-            detail,
+            detail: crate::utils::redact::redact_message(detail.into()),
             re_resolved: false,
         }
     }

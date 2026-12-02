@@ -495,6 +495,36 @@ mod equivalence_tests {
         }
     }
 
+    /// #2287: the lock records a private index with the credentials it was
+    /// locked with. The refusal names the index without them.
+    #[test]
+    fn a_refused_private_index_is_named_without_its_credentials() {
+        let lock = fixture("2.2.1").replacen(
+            "\n[metadata]",
+            "\n[package.source]\ntype = \"legacy\"\nurl = \"https://bot:S3CRET@pypi.corp.example/simple\"\nreference = \"corp\"\n\n[metadata]",
+            1,
+        );
+        let files = BTreeMap::from([("poetry.lock".to_string(), lock)]);
+        let deps = [dep("urllib3", "1.26.18", Some(SHA), 0)];
+        let got = crate::patch::redirect::rewrite_registry_redirect(&files, &deps);
+        assert!(got.files.is_empty(), "{:?}", got.warnings);
+        let reported = crate::hosted::render::rewrite_warnings_json(&got.warnings);
+        let details: Vec<&str> = reported
+            .iter()
+            .filter(|w| w["code"] == "redirect_poetry_lock_unsupported")
+            .filter_map(|w| w["detail"].as_str())
+            .collect();
+        assert_eq!(details.len(), 1, "{reported:?}");
+        assert!(
+            details[0].contains(
+                "an existing Poetry source (legacy https://<redacted>@pypi.corp.example/simple)"
+            ),
+            "{}",
+            details[0]
+        );
+        assert!(!format!("{reported:?}").contains("S3CRET"), "{reported:?}");
+    }
+
     /// A dozen patched packages in one lock cost one whole-lock render and
     /// re-parse, not one per package (#760).
     #[test]

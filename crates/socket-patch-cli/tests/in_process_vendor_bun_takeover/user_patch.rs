@@ -33,6 +33,18 @@ fn add_user_patch_keyed_by(root: &Path, url: &str) -> String {
     key
 }
 
+/// The grant token of the hosted URLs these projects pin (the path level
+/// before the patch uuid): a credential, so no message may carry it.
+const GRANT_TOKEN: &str = "55555555-5555-4555-8555-555555555555";
+
+/// `key` as a message names it: the package and the tarball's URL, with
+/// the grant token redacted (#2287). The name, the patch uuid and the
+/// file still say which `patchedDependencies` entry is meant.
+fn shown(key: &str) -> String {
+    assert!(key.contains(GRANT_TOKEN), "{key}");
+    key.replace(GRANT_TOKEN, "<redacted>")
+}
+
 /// The scan's `redirect_bun_patched_dependency_skipped` warning detail.
 fn skipped_detail(env: &Value) -> Option<String> {
     env["redirect"]["warnings"]
@@ -76,7 +88,8 @@ async fn bun_patch_keyed_by_hosted_url_survives_a_superseding_rerun() {
     );
     assert_eq!(lock, hosted_lock, "{env:#}");
     let detail = skipped_detail(&env).unwrap_or_else(|| panic!("no skip warning: {env:#}"));
-    assert!(detail.contains(&key), "{detail}");
+    assert!(detail.contains(&shown(&key)), "{detail}");
+    assert!(!detail.contains(GRANT_TOKEN), "{detail}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -98,8 +111,12 @@ async fn bun_patch_keyed_by_hosted_url_blocks_the_vendored_takeover() {
     let failed = find_event(&env, "failed", Some("vendor_lock_entry_unsupported"));
     assert_eq!(failed["purl"], PURL, "{env:#}");
     assert!(
-        failed.to_string().contains(&key),
+        failed.to_string().contains(&shown(&key)),
         "the refusal names the key: {env:#}"
+    );
+    assert!(
+        !failed.to_string().contains(GRANT_TOKEN),
+        "the refusal carries no grant token: {env:#}"
     );
     assert_eq!(
         read(root, "bun.lock"),
@@ -135,9 +152,35 @@ fn bun_rollback_warns_that_a_patch_keyed_by_the_hosted_url_stops_applying() {
     let detail = run_warning(&env, "redirect_bun_patched_dependency_dropped")
         .unwrap_or_else(|| panic!("no drop warning: {env:#}"));
     assert!(
-        detail.contains(&key) && detail.contains("bun patch"),
+        detail.contains(&shown(&key)) && detail.contains("bun patch"),
         "{detail}"
     );
+    assert!(!detail.contains(GRANT_TOKEN), "{detail}");
+
+    // The human runs print the same warning on stderr, as redacted as the
+    // envelope's copy.
+    for command in [&["rollback", "--yes"][..], &["remove", PURL, "--yes"]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_lockfile_only_hosted_project(root, HOSTED_URL);
+        seed_manifest_and_blob(root);
+        let key = add_user_patch_keyed_by(root, HOSTED_URL);
+        let mut args = command.to_vec();
+        args.extend(["--cwd", root.to_str().unwrap()]);
+        let (code, stdout, stderr) = super::run_cli_env(root, &args, &[]);
+        assert_eq!(code, 0, "{command:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "Warning: package.json `patchedDependencies` has `{}`",
+                shown(&key)
+            )),
+            "{command:?}: {stderr}"
+        );
+        assert!(
+            !stdout.contains(GRANT_TOKEN) && !stderr.contains(GRANT_TOKEN),
+            "{command:?} prints the grant token\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

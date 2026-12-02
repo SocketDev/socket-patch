@@ -583,11 +583,7 @@ pub async fn module_graph(dir: &Path, go_mod: &str, cache: Option<&Path>) -> Mod
         files: None,
     };
     ws.read_graph_from(cache).await;
-    let graph = ws.graph.unwrap_or_default();
-    ModuleGraph {
-        complete: graph.values().all(Option::is_some),
-        selected: selected_versions(&ws.members, &graph),
-    }
+    ws.module_graph().unwrap_or_default()
 }
 
 impl GoWorkspace {
@@ -697,6 +693,17 @@ impl GoWorkspace {
             Some(h) => Selection::Other(h),
             None => Selection::NotInGraph,
         }
+    }
+
+    /// What MVS selects over the graph [`GoWorkspace::read_graph`] read,
+    /// and whether every go.mod it needed was there; `None` before the
+    /// read.
+    pub fn module_graph(&self) -> Option<ModuleGraph> {
+        let graph = self.graph.as_ref()?;
+        Some(ModuleGraph {
+            complete: graph.values().all(Option::is_some),
+            selected: selected_versions(&self.members, graph),
+        })
     }
 
     /// Read the go.mod of every dependency go loads to build this

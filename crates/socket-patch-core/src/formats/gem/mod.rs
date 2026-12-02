@@ -511,9 +511,9 @@ impl GemfileLock<'_> {
     /// `pkg:gem/<name>@<version>` for each gem version with `name
     /// (version-<platform>)` specs in a `GEM` section and no ruby-platform
     /// `name (version)` beside them, sorted. [`Self::entries`] leaves them
-    /// out (no single `.gem` stands for such a gem). Hosted mode patches
-    /// one through its per-platform prebuilds, so its discovery asks for
-    /// them here.
+    /// out (no single `.gem` stands for such a gem). Hosted and vendored
+    /// mode patch one through its per-platform prebuilds, so lockfile
+    /// discovery asks for them here, in every mode.
     pub fn platform_only_purls(&self) -> Vec<String> {
         let specs = || {
             self.gem_sections()
@@ -1023,7 +1023,7 @@ mod tests {
         assert_eq!(GemBuild::of_leaf(purl, "nokogiri-1.18.10-2.0"), None);
         assert_eq!(GemBuild::of_leaf(purl, "nokogiri-1.18.9-java"), None);
         // The registry inventory lists only gems with a ruby-platform
-        // entry; hosted discovery asks for the platform-only ones apart.
+        // entry; lockfile discovery asks for the platform-only ones apart.
         assert_eq!(
             lock.platform_only_purls(),
             [

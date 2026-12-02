@@ -2221,12 +2221,10 @@ fn vendored_out_of_sync_detail(purl: &str, copies: &[&Path], notes: &str) -> Str
 /// with the others of its kind ([`flush_warnings`]): nothing prints while
 /// the run works, so its status line stays whole, and forty advisories of
 /// one kind are not forty lines. Under `--silent` only the envelope copy
-/// survives (warnings are not errors).
+/// survives (warnings are not errors). Built with [`RunWarning::new`], so
+/// a discovery note that quotes a lock entry carries no credential of it.
 fn note_warning(warnings: &mut Vec<RunWarning>, _common: &GlobalArgs, code: &str, detail: String) {
-    warnings.push(RunWarning {
-        code: code.to_string(),
-        detail,
-    });
+    warnings.push(RunWarning::new(code, detail));
 }
 
 /// How many advisories of one kind, and how many names, a human run
