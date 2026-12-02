@@ -1709,7 +1709,12 @@ the model is **not uniform** today:
   touch it (#709). Explicit env/config/standalone roots only count when `--cwd` holds a Bundler
   manifest/lockfile. When the default `vendor/bundle` root holds no store, the gem homes `gem env`
   reports are appended (default gems like json/uri only ever live there); which of the copies
-  found there are written is the "Copy classes" rule below. When the Bundler tier that
+  found there are written is the "Copy classes" rule below. The question is asked as
+  `gem env gemdir --norc` and `gem env gempath --norc`, which is Ruby's own `Gem.dir` and
+  `Gem.path` (`GEM_HOME` and `GEM_PATH` included): the gemrc keys `gemhome` and `gempath` move
+  only the `gem` command's directories, Ruby and Bundler never read them, so a directory only a
+  gemrc names is not one the project's (or, under `--global`, the machine's) gems are loaded
+  from, and it is not read (#2317). When the Bundler tier that
   decides the install path (the first of the app config, the environment and the global config that
   sets `path`, `path.system` or `disable_shared_gems`) sets a truthy `path.system` (Bundler's own
   coercion: anything but `false`/`f`/`no`/`n`/`0`/empty), bundler installs into and loads from the

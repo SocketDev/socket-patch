@@ -311,9 +311,10 @@ impl RubyCrawler {
         false
     }
 
-    /// The gem homes `gem env` itself reports, each mapped to its `gems/`
-    /// subdirectory: `gemdir` (the active `GEM_HOME`) first, then every
-    /// `gempath` (`GEM_PATH`) entry. Non-existent homes and duplicates are
+    /// The gem homes `gem env` reports with no gemrc applied
+    /// ([`Self::run_gem_env`]), each mapped to its `gems/` subdirectory:
+    /// `gemdir` (Ruby's `Gem.dir`, the active `GEM_HOME`) first, then
+    /// every `gempath` (`Gem.path`, `GEM_PATH`) entry. Non-existent homes and duplicates are
     /// dropped, so the result is the deduped set of installed-gem roots in
     /// RubyGems' own precedence order.
     ///
@@ -1059,11 +1060,21 @@ impl RubyCrawler {
         .await
     }
 
-    /// Run `gem env <key>` (on the blocking pool — it waits on a
+    /// Run `gem env <key> --norc` (on the blocking pool — it waits on a
     /// subprocess) and return the trimmed stdout.
+    ///
+    /// `--norc` makes the answer Ruby's own `Gem.dir` / `Gem.path`. The
+    /// `gem` command applies the gemrc keys `gemhome` and `gempath`
+    /// (`~/.gemrc`, the system gemrc, a `GEMRC` file) to its own
+    /// directories, and nothing else reads them: `require`, `bundle
+    /// install` and `bundle exec` load from the directories the
+    /// environment gives. Without the flag a gemrc that sets either key
+    /// names a directory the project loads nothing from and hides the
+    /// ones it does (#2317). `GEM_HOME` and `GEM_PATH` are the
+    /// environment's and count either way.
     async fn run_gem_env(key: &'static str, runner: ProbeRunner) -> Option<String> {
         run_blocking(move || {
-            let stdout = runner.run("gem", &["env", key]);
+            let stdout = runner.run("gem", &["env", key, "--norc"]);
             parse_gem_env_output(stdout.as_deref().unwrap_or(""))
         })
         .await
