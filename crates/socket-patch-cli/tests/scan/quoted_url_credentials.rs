@@ -3,14 +3,16 @@
 //! entry must not copy that credential to the terminal, a CI log or the
 //! `--json` document (#2287).
 //!
-//! Each case plants one token in a file-only project, runs the built
-//! binary against a wiremock patch API, and reads both streams back.
+//! Each case plants one token in a small project (the pip one has its
+//! own venv, the others hold files alone), runs the built binary against
+//! a wiremock patch API, and reads both streams back.
 
 use std::path::Path;
 
 use wiremock::MockServer;
 
 use crate::common;
+use crate::common::hermetic::{self, Extra};
 use crate::hosted_fixture::*;
 
 /// The planted credential. No message may carry it.
@@ -180,7 +182,16 @@ async fn run_quotes_without_the_token(
         "--api-token",
         "fake",
     ]);
-    let (code, stdout, stderr) = common::run_with_env(&root, &args, &[]);
+    // As `common::run` runs it, and without an activated virtualenv: the
+    // Python crawler reads one ahead of the project's own venv.
+    let mut cmd = common::hermetic_command(&common::binary());
+    cmd.args(&args).current_dir(&root);
+    common::jvm_env::isolate_cli(&mut cmd);
+    hermetic::scrub_extra(&mut cmd, &[Extra::Go, Extra::Venv]);
+    let out = cmd.output().expect("failed to execute socket-patch binary");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let run = format!("{} --mode {mode} (exit {code})", command.join(" "));
     let both = format!("{stdout}\n{stderr}");
     if both.contains(SECRET) {
