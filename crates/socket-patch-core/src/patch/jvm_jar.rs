@@ -1682,10 +1682,10 @@ mod tests {
         }
     }
 
-    /// A jar over both limits of the wheel reader the swap used to compare
-    /// through (10,000 entries, 64 MiB inflated) is swapped and rolled back
-    /// like any other. It used to be refused as "the patch service's jar is
-    /// unreadable".
+    /// A jar over both limits the wheel reader had when the swap compared
+    /// through it (10,000 entries, 64 MiB inflated) is swapped and rolled
+    /// back like any other. It used to be refused as "the patch service's
+    /// jar is unreadable".
     #[tokio::test]
     async fn a_jar_over_the_wheel_reader_limits_swaps_and_rolls_back() {
         use crate::patch::jar_members::testing::big_jar;
@@ -1693,7 +1693,6 @@ mod tests {
         const BYTES: u64 = 65 * 1024 * 1024;
         let original = big_jar(ENTRIES, BYTES, &[("META-INF/NOTICE.txt", b"pristine")]);
         let service = big_jar(ENTRIES, BYTES, &[("META-INF/NOTICE.txt", b"patched")]);
-        assert!(crate::vendor::verify::read_zip_bytes_to_map(&service).is_err());
         let (_server, cfg) = mock_service(&service, &service).await;
 
         let d = tempfile::tempdir().unwrap();

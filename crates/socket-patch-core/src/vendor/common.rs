@@ -261,7 +261,7 @@ pub(crate) fn write_zip_entries(entries: &[(String, Vec<u8>, u32)]) -> Result<Ve
     Ok(cursor.into_inner())
 }
 
-const MAX_ZIP_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_ARTIFACT_BYTES: u64 = crate::patch::archive_limits::MAX_ON_DISK_BYTES;
 
 pub(crate) async fn read_zip_artifact(archive_path: &Path) -> Option<Vec<u8>> {
     read_zip_artifact_capped(archive_path, MAX_ZIP_ARTIFACT_BYTES).await

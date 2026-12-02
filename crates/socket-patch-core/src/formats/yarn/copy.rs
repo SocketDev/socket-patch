@@ -321,8 +321,9 @@ fn package_version(manifest: &serde_json::Value) -> Option<String> {
 
 /// `name` of the `package.json` inside an npm tarball.
 fn tarball_manifest_name(bytes: &[u8]) -> Option<String> {
-    let map = crate::patch::package::read_archive_bytes_to_map_any_root(bytes).ok()?;
-    manifest_name(map.get("package.json")?)
+    let manifest =
+        crate::patch::package::read_archive_member_any_root(bytes, "package.json").ok()??;
+    manifest_name(&manifest)
 }
 
 #[cfg(test)]

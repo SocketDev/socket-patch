@@ -1,12 +1,13 @@
 //! Bounded, streaming reads of a JVM jar.
 //!
 //! The zip reader the vendored-artifact checks share
-//! (`vendor::verify::read_zip_to_map`) was sized for Python wheels: 10,000
-//! entries, 64 MiB inflated, every member held in memory. Released jars pass
-//! both (`hive-exec-3.1.3.jar`: 23,728 entries, 93 MiB;
-//! `poi-ooxml-full-5.2.5.jar`: 15,181 entries), so a patch for one could
-//! never be applied, and comparing two jars through it held every member of
-//! both at once.
+//! (`vendor::verify::read_zip_to_map`) holds every member in memory, and
+//! when jars were read through it, it stopped at 10,000 entries and 64 MiB
+//! inflated. Released jars pass both (`hive-exec-3.1.3.jar`: 23,728
+//! entries, 93 MiB; `poi-ooxml-full-5.2.5.jar`: 15,181 entries), so a patch
+//! for one could never be applied, and comparing two jars through it held
+//! every member of both at once. (Its limits are now those of
+//! [`crate::patch::archive_limits`]; it still holds what it inflates.)
 //!
 //! Here each member is inflated through a hasher and dropped, so one pass
 //! holds a digest per member, whatever the jar's size.
@@ -76,15 +77,15 @@ use sha2::{Digest, Sha256};
 use crate::hash::git_sha256::compute_git_sha256_from_std_reader;
 
 /// Entries one jar may hold (see the module docs).
-pub(crate) const MAX_ENTRIES: usize = 200_000;
+pub(crate) const MAX_ENTRIES: usize = super::archive_limits::MAX_ENTRIES;
 /// Bytes the central directory of one jar may take.
 pub(crate) const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
 /// Bytes one pass over one jar may inflate.
-pub(crate) const MAX_INFLATED_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_INFLATED_BYTES: u64 = super::archive_limits::MAX_INFLATED_BYTES;
 /// Inflated bytes allowed per archive byte, past [`RATIO_FLOOR_BYTES`].
-pub(crate) const MAX_INFLATE_RATIO: u64 = 100;
+pub(crate) const MAX_INFLATE_RATIO: u64 = super::archive_limits::MAX_INFLATE_RATIO;
 /// What any archive may inflate to, however small it is.
-pub(crate) const RATIO_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const RATIO_FLOOR_BYTES: u64 = super::archive_limits::RATIO_FLOOR_BYTES;
 
 /// Why a jar could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1120,8 +1121,6 @@ mod tests {
             OLD_BYTES + 1024 * 1024,
             &[("a/B.class", b"code")],
         );
-        // The reader this module replaces for jars refuses it.
-        assert!(crate::vendor::verify::read_zip_bytes_to_map(&bytes).is_err());
         let digests = Digests::of_bytes(&bytes).unwrap();
         assert_eq!(digests.len(), OLD_ENTRIES + 2);
         let expected: [u8; 32] = Sha256::digest(b"code").into();

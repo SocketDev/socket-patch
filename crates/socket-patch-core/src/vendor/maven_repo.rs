@@ -4855,8 +4855,8 @@ mod tests {
         assert!(detail.contains("patch service request failed"), "{detail}");
     }
 
-    /// A jar over the limits of the reader jars used to share with Python
-    /// wheels (10,000 entries, 64 MiB inflated) vendors, verifies (what
+    /// A jar over the limits the reader jars used to share with Python
+    /// wheels had then (10,000 entries, 64 MiB inflated) vendors, verifies (what
     /// `vex` and `vendor --check` ask), passes an online re-run's comparison
     /// with upstream, and is repaired.
     #[tokio::test]
@@ -4868,7 +4868,6 @@ mod tests {
         let (dir, blobs, installed, record) = reactor_fixture(true).await;
         let root = dir.path();
         let upstream = big_jar(10_001, 65 * 1024 * 1024, &[(JAR_FILE, PRISTINE)]);
-        assert!(crate::vendor::verify::read_zip_bytes_to_map(&upstream).is_err());
         tokio::fs::write(installed.join("commons-text-1.10.0.jar"), &upstream)
             .await
             .unwrap();
