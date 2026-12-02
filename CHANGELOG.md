@@ -50,8 +50,8 @@ precompiled platform builds. Known limitations of this release:
   work, and agent mode is not affected.
 - **Yarn Plug'n'Play is not supported.** A Yarn project installed with the
   Plug'n'Play linker is not scanned or patched in any mode
-  (`yarn_pnp_unsupported`; vendored mode refuses it). Use the node-modules or
-  pnpm linker (`nodeLinker: node-modules`) to patch a Yarn berry project, or
+  (`yarn_pnp_unsupported`; vendored mode refuses it). Set
+  `nodeLinker: node-modules` to patch a Yarn berry project, or use
   `yarn patch <pkg>` to keep Plug'n'Play.
 
 ### Added
@@ -1006,10 +1006,10 @@ precompiled platform builds. Known limitations of this release:
     took a limit for the end of the archive: `vendor --check`, `vex` and
     `repair` did not see an entry past 64 MiB, and a registry tarball that
     unpacks past its cap was extracted short and taken as complete (#2410).
-  - **Credentials in URLs quoted from project files are no longer
-    printed.** A token in a URL that a message quotes from a lockfile or a
-    setting went to the terminal, the CI log and `--json` output. It now
-    reads `<redacted>` in: vendored refusals (the `Cannot vendor` line, the
+  - **Credentials in URLs that these messages quote from project files
+    are redacted.** A token in a URL that a message quotes from a lockfile
+    or a setting went to the terminal, the CI log and `--json` output. It
+    now reads `<redacted>` in: vendored refusals (the `Cannot vendor` line, the
     `[would-refuse]` preview and the event's `error`), which quote a
     `Cargo.lock` source, a `yarn.lock` key or a registry; the `Cannot
     restore` refusals of `rollback`, `remove` and a vendored takeover (the

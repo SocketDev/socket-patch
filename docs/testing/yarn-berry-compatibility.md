@@ -9,7 +9,7 @@ vendored (`vendor` wires the root
 `package.json` `resolutions` plus the lock's `file:` entry). yarn 2 and 3
 (cacheKeys `7` / `8`) are refused by both modes. The node-modules and pnpm
 linkers are covered end to end. Plug'n'Play is not supported: no mode scans
-or patches it (use one of those linkers, or `yarn patch <pkg>`). It keeps
+or patches it (set `nodeLinker: node-modules`, or use `yarn patch <pkg>`). It keeps
 packages inside
 `.yarn/cache` zips, so `scan`, in every mode, reads no npm dependency of a
 project with a PnP loader and patches none (`yarn_pnp_unsupported`, exit 0),

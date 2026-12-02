@@ -60,7 +60,7 @@ new in v5.x, or was moved down to it (see the PDM note under the table), and can
 | Ecosystem / format | agent | vendored | hosted |
 |---|---|---|---|
 | npm: package-lock / npm-shrinkwrap, yarn classic, yarn berry (Plug'n'Play is the next row), pnpm lock v9, text `bun.lock`, vlt lock eras C–F | Supported | Supported | Supported |
-| npm: Yarn Plug'n'Play (use the node-modules or pnpm linker, or `yarn patch <pkg>`) | Not supported | Not supported | Not supported (a checkout with no PnP loader on disk is not refused: its lock is rewritten, see yarn berry in the [npm hosted-mode notes](#npm-hosted-mode-notes)) |
+| npm: Yarn Plug'n'Play (use `nodeLinker: node-modules`, or `yarn patch <pkg>`) | Not supported | Not supported | Not supported (a checkout with no PnP loader on disk is not refused: its lock is rewritten, see yarn berry in the [npm hosted-mode notes](#npm-hosted-mode-notes)) |
 | npm: binary `bun.lockb` | Supported (agent mode patches `node_modules`, not the lock) | Legacy | Legacy |
 | npm: pnpm 7/8 locks (lockfileVersion 5.4 / 6.0) | Supported | Legacy | Supported |
 | npm: older pnpm locks (pnpm 1–6, `shrinkwrap.yaml`) | Supported | Not supported | Supported (see [npm hosted-mode notes](#npm-hosted-mode-notes) for the version floors) |
@@ -626,11 +626,10 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   the restored registry entry into such an entry (or into an `npm:` alias entry
   of the package), as yarn writes two entries with one resolution, so
   `--immutable` installs keep passing; `vendor --revert` does the same for a
-  vendored package. The node-modules and pnpm linkers (`nodeLinker:
-  node-modules` or `pnpm` in `.yarnrc.yml`) are supported and e2e-covered.
-  Yarn Plug'n'Play is not supported in any mode: switch to one of those
-  linkers, or keep Plug'n'Play and patch with `yarn patch <pkg>`, as the
-  warning says. In a project that holds a PnP loader (`.pnp.cjs`,
+  vendored package. The node-modules linker (`nodeLinker: node-modules` in
+  `.yarnrc.yml`) is e2e-covered. Yarn Plug'n'Play is not supported in any
+  mode: switch to the node-modules linker, or keep Plug'n'Play and patch
+  with `yarn patch <pkg>`, as the warning says. In a project that holds a PnP loader (`.pnp.cjs`,
   `.pnp.js`, `.pnp.loader.mjs`) while `nodeLinker` is `pnp` or unset, `scan` in
   every mode reads no npm dependency, patches none, warns
   `yarn_pnp_unsupported` and exits 0; `apply` exits 1 with the same code; and
