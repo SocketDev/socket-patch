@@ -510,16 +510,18 @@ impl VendoredBackend<'_> {
                 entry
             };
             let health = check_vendored_artifact(&common.cwd, &entry, &record).await;
-            // An npm-family `<uuid>/.gitignore` and `.gitattributes` are not
-            // part of the artifact: a missing, edited or older one is
-            // simply rewritten, and git must still commit the artifact with
-            // them. A broken artifact gets both after its redownload.
+            // An npm-family or gem `<uuid>/.gitignore` and `.gitattributes`
+            // are not part of the artifact: a missing, edited or older one
+            // is simply rewritten, and git must still commit the artifact
+            // with them. A broken artifact gets both after its redownload.
             if !common.dry_run
                 && (health == ArtifactHealth::Healthy || health.is_workspace_copy_issue())
             {
-                if let Err(e) =
-                    vendor::redownload::restore_npm_uuid_metadata(&entry, &common.cwd).await
-                {
+                let metadata = async {
+                    vendor::redownload::restore_npm_uuid_metadata(&entry, &common.cwd).await?;
+                    vendor::redownload::restore_gem_uuid_metadata(&entry, &common.cwd).await
+                };
+                if let Err(e) = metadata.await {
                     fail(
                         env,
                         common.json,

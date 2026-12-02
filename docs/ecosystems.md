@@ -5708,15 +5708,19 @@ only in a fresh clone, where `vendor --check` and `vex` report `vendor_inventory
 
 Vendored mode therefore writes a `.gitignore` (`!*`) and a `.gitattributes` beside the gem,
 in `.socket/vendor/gem/<patch-uuid>/`, so that the project's rules and filters do not apply
-below it, and it empties each `.gitignore` the gem ships (`vendor_gem_gitignore_neutralized`
-names them; one the patch itself changes is kept). The vendor ledger records the copy as
-vendored. A rule that ignores `.socket/`, `.socket/vendor/` or the gem's directory as a whole
+below it, and it empties each `.gitignore` the gem ships whose rules match a file of the gem
+(`vendor_gem_gitignore_neutralized` names them). One that matches none of the gem's files,
+such as a template the gem copies into new projects, and one the patch itself changes are
+kept as they are. The vendor ledger records the copy as vendored. A rule that ignores `.socket/`, `.socket/vendor/` or the gem's directory as a whole
 cannot be overridden from inside it: the gem is refused with `vendor_artifact_gitignored`
 before anything is downloaded, and so is a gem with a file git would still leave out once
 the copy is written.
 
 A gem that an earlier release vendored has neither file. The next vendored run, or
-`repair`, writes them; commit them with the rest of `.socket/vendor/`.
+`repair`, writes them; commit them with the rest of `.socket/vendor/`. Such a copy also
+keeps the gem's own `.gitignore` as shipped. When that still hides a file, the run that
+writes the two files says so (`vendor_gem_copy_gitignored`); `git add -f` on the directory
+it names commits the whole copy.
 
 ## Ruby gems: gems vendored mode refuses
 

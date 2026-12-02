@@ -488,6 +488,27 @@ pub async fn restore_npm_uuid_metadata(entry: &VendorEntry, root: &Path) -> std:
     super::npm_dir::restore_uuid_metadata(&root.join(uuid_dir)).await
 }
 
+/// [`restore_npm_uuid_metadata`] for a gem entry (its own tree, platform
+/// trees or the archive kept for a Bazel hub): a copy that 5.1 or earlier
+/// vendored as the gem's own tree has neither file, and a project rule
+/// then drops files of it from the commit (#2348). `Ok(true)` when either
+/// was rewritten; a no-op for other ecosystems and for a vendor dir
+/// reached through a symlink.
+pub async fn restore_gem_uuid_metadata(entry: &VendorEntry, root: &Path) -> std::io::Result<bool> {
+    if entry.ecosystem != "gem"
+        || super::path::vendor_dir_symlink(root, "gem", Some(&entry.uuid)).is_some()
+    {
+        return Ok(false);
+    }
+    let Some(uuid_dir) = super::path::vendor_uuid_dir_rel("gem", &entry.uuid) else {
+        return Err(std::io::Error::other(format!(
+            "`{}` is not a canonical patch uuid",
+            entry.uuid
+        )));
+    };
+    super::gem::restore_uuid_metadata(&root.join(uuid_dir)).await
+}
+
 /// Would git commit an npm-family entry's artifact and its uuid-dir
 /// metadata? Asked after repair rewrote them, since a rule the
 /// `<uuid>/.gitignore` cannot override (`.socket/`) still drops them from

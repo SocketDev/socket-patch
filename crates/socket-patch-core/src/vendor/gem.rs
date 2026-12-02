@@ -842,16 +842,18 @@ async fn gem_prelude(
             ));
         }
     }
-    // ── a copy git would not commit ───────────────────────────────────────
+    // ── prebuilt trees git would not commit ──────────────────────────────
     // Short of the in-sync no-op, this run (or the wet run a dry run
-    // previews) writes the gem's files under the uuid dir. A rule that
+    // previews) writes prebuilt binaries under the uuid dir. A rule that
     // ignores the dir itself (`.socket/`) cannot be overridden from inside
-    // it, so the commit would drop the copy the lock names: refused here,
+    // it, so the commit would drop the trees the lock names: refused here,
     // dry run or not, before anything is downloaded. Rules that ignore
-    // single files are for [`keep_copy_committable`], once the files are
-    // known.
+    // single files are for [`keep_copy_committable`], once the trees are
+    // known. (A gem vendored as its own tree is asked the same in
+    // [`vendor_gem_builds`], once a gem committed as its archive for a
+    // Bazel hub, which has a check of its own, is out of the way.)
     let in_sync = lock_wired && copy_ok;
-    if !in_sync {
+    if !locked.platforms.is_empty() && !in_sync {
         if let Some((code, detail)) =
             super::npm_dir::ignored_root_refusal(project_root, &uuid_dir_rel).await
         {
@@ -1293,6 +1295,20 @@ pub async fn vendor_gem_builds<'a>(
         (copy_rel.as_str(), uuid_dir.as_path(), copy_dir.as_path());
     let (lock_wired, copy_ok) = (*lock_wired, *copy_ok);
 
+    // ── a copy git would not commit ───────────────────────────────────────
+    // The check `gem_prelude` makes for platform gems, for a gem vendored
+    // as its own tree (#2348): short of the in-sync no-op, a rule that
+    // ignores the uuid dir itself refuses the gem, dry run or not, before
+    // anything is downloaded.
+    if platforms.is_empty() && !(lock_wired && copy_ok) {
+        let uuid_dir_rel = copy_rel.rsplit_once('/').map_or(copy_rel, |(dir, _)| dir);
+        if let Some((code, detail)) =
+            super::npm_dir::ignored_root_refusal(project_root, uuid_dir_rel).await
+        {
+            return refused(code, detail);
+        }
+    }
+
     // ── idempotent hot path ──────────────────────────────────────────────
     // Copy (incl. the gemspec) already carries every afterHash and both files
     // already reference the uuid path → touch nothing. `entry` stays `None`:
@@ -1307,14 +1323,24 @@ pub async fn vendor_gem_builds<'a>(
             // the next commit.
             let mut warnings: Vec<VendorWarning> = Vec::new();
             if !dry_run {
-                if let Err(e) = restore_uuid_metadata(uuid_dir).await {
-                    warnings.push(VendorWarning::new(
+                match restore_uuid_metadata(uuid_dir).await {
+                    // The pair was missing: a copy of the gem's own tree
+                    // that an earlier release vendored may still hold a
+                    // `.gitignore` the gem ships, which the pair does not
+                    // override. Said once, with the run that writes it.
+                    Ok(true) if platforms.is_empty() => {
+                        if let Some(warning) = shipped_rules_warning(project_root, copy_rel).await {
+                            warnings.push(warning);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => warnings.push(VendorWarning::new(
                         super::npm_dir::GITIGNORE_UNCHECKED,
                         super::npm_dir::gitignore_unchecked_detail(
                             copy_rel,
                             &format!("cannot write the vendored dir's git metadata: {e}"),
                         ),
-                    ));
+                    )),
                 }
             }
             if *builds_kept {
@@ -1733,11 +1759,12 @@ async fn gem_service_archive(
 }
 
 /// [`gem_service_archive`], then atomically replace the copy with the
-/// unpacked gem and its stub gemspec. A `.gitignore` the gem ships is
-/// emptied in the copy ([`empty_shipped_gitignores`]), except one that
-/// `recorded` (the ledger inventory of the copy being restored, for
-/// `repair`) holds as shipped: a copy an earlier release vendored is
-/// restored as that release wrote it.
+/// unpacked gem and its stub gemspec. A `.gitignore` the gem ships whose
+/// rules hide a file of the copy is emptied in it
+/// ([`empty_shipped_gitignores`]). `recorded` is the ledger inventory of
+/// the copy being restored, for `repair`: each `.gitignore` it names is
+/// restored as it records it, so a copy an earlier release vendored comes
+/// back as that release wrote it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn gem_service_copy(
     service: Option<&VendorServiceConfig>,
@@ -1793,7 +1820,8 @@ pub(super) async fn gem_service_copy(
                  (patched files absent at their recorded paths)"
         )));
     }
-    let emptied = match empty_shipped_gitignores(&stage, &record.files, recorded).await {
+    let which = Shipped::Hiding { recorded };
+    let emptied = match empty_shipped_gitignores(&stage, &record.files, which).await {
         Ok(emptied) => emptied,
         Err(e) => {
             cleanup_failed_stage(&stage, uuid_dir, unwind_uuid_dir).await;
@@ -2087,7 +2115,7 @@ async fn stage_platform_builds(
                 format!("cannot extract the patched platform gem for {subject}: {e}"),
             ));
         }
-        match empty_shipped_gitignores(&tree, &patch.record.files, None).await {
+        match empty_shipped_gitignores(&tree, &patch.record.files, Shipped::Every).await {
             Ok(files) => emptied.extend(files.into_iter().map(|file| format!("{platform}/{file}"))),
             Err(e) => {
                 return Err(policy.hard(
@@ -2147,37 +2175,81 @@ async fn stage_platform_builds(
 /// from the patched gem in the ignore files named.
 const GITIGNORE_NEUTRALIZED: &str = "vendor_gem_gitignore_neutralized";
 
-/// Empty every `.gitignore` a patched gem ships inside `tree` (the gem's
-/// own tree, or one platform gem's). Git reads one at any depth, and for
-/// the files below it its rules win over the uuid dir's `!*`: a `*.so` or
-/// `*.lock` rule the gem's own repository used would leave a file of the
-/// copy out of the commit, with no rule of the project's to remove. The
-/// file stays, empty, so the tree keeps the gem's file list — the way the
-/// Composer backend neutralises the filters of a mirrored copy. Done while
-/// the tree is staged, so the ledger's inventory and `repair`'s restore
-/// see the same bytes.
+/// Which of the `.gitignore` files a patched gem ships
+/// [`empty_shipped_gitignores`] empties.
+#[derive(Clone, Copy)]
+enum Shipped<'a> {
+    /// Every one: the trees of a gem vendored as platform gems.
+    Every,
+    /// Those whose rules match a file of the tree (the gem's own tree).
+    /// A gem may ship a `.gitignore` as data (a template it copies into a
+    /// new project), and one that hides nothing is kept byte for byte.
+    /// `recorded`, an inventory of the tree when the ledger has one,
+    /// decides for the files it names: one it holds empty is emptied and
+    /// one it holds as shipped is kept, whatever the rules say.
+    Hiding {
+        recorded: Option<&'a std::collections::BTreeMap<String, String>>,
+    },
+}
+
+/// Whether a rule of the `.gitignore` at `path` matches one of `files`
+/// (paths relative to the directory that holds it), as git reads it: for
+/// the files below it, with a later rule and a negation having the last
+/// word. An unreadable file hides nothing.
+fn hides_a_file(path: &Path, files: &[&str]) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+    if builder.add(path).is_some() {
+        return false;
+    }
+    let Ok(rules) = builder.build() else {
+        return false;
+    };
+    files.iter().any(|file| {
+        rules
+            .matched_path_or_any_parents(Path::new(file), false)
+            .is_ignore()
+    })
+}
+
+/// Empty the `.gitignore` files a patched gem ships inside `tree` (the
+/// gem's own tree, or one platform gem's) that `which` names. Git reads
+/// one at any depth, and for the files below it its rules win over the
+/// uuid dir's `!*`: a `*.so` or `*.lock` rule the gem's own repository
+/// used would leave a file of the copy out of the commit, with no rule of
+/// the project's to remove. The file stays, empty, so the tree keeps the
+/// gem's file list — the way the Composer backend neutralises the filters
+/// of a mirrored copy. Done while the tree is staged, so the ledger's
+/// inventory and `repair`'s restore see the same bytes.
 ///
 /// A `.gitignore` the patch itself rewrites is left as the patch has it
 /// (its hash is the record's); what it ignores is then for
-/// [`keep_copy_committable`] to refuse. So is one whose bytes `recorded`
-/// (an inventory of the tree, when the ledger has one) names: the copy
-/// was vendored with it. Returns the paths emptied, relative to `tree`.
+/// [`keep_copy_committable`] to refuse. Returns the paths emptied,
+/// relative to `tree`.
 async fn empty_shipped_gitignores(
     tree: &Path,
     files: &HashMap<String, PatchFileInfo>,
-    recorded: Option<&std::collections::BTreeMap<String, String>>,
+    which: Shipped<'_>,
 ) -> std::io::Result<Vec<String>> {
     let root = tree.to_path_buf();
+    let patched: Vec<String> = files
+        .keys()
+        .map(|key| normalize_file_path(key).to_string())
+        .collect();
+    let (every, recorded) = match which {
+        Shipped::Every => (true, None),
+        Shipped::Hiding { recorded } => (false, recorded.cloned()),
+    };
     let shipped = tokio::task::spawn_blocking(move || {
-        let mut shipped: Vec<(PathBuf, String)> = Vec::new();
+        let mut ignores: Vec<(PathBuf, String)> = Vec::new();
+        let mut all: Vec<String> = Vec::new();
         // Links are not followed (and none is extracted): only the
         // regular files of the tree itself.
         for entry in walkdir::WalkDir::new(&root).sort_by_file_name() {
             let entry = entry?;
-            if entry.file_name() != ".gitignore"
-                || !entry.file_type().is_file()
-                || entry.metadata()?.len() == 0
-            {
+            if !entry.file_type().is_file() {
                 continue;
             }
             let rel = entry
@@ -2186,7 +2258,38 @@ async fn empty_shipped_gitignores(
                 .map_err(std::io::Error::other)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            shipped.push((entry.into_path(), rel));
+            if entry.file_name() == ".gitignore"
+                && entry.metadata()?.len() != 0
+                && !patched.contains(&rel)
+            {
+                ignores.push((entry.path().to_path_buf(), rel.clone()));
+            }
+            all.push(rel);
+        }
+        let empty_hash = crate::utils::digest::sha256_hex_of(b"");
+        let mut shipped: Vec<(PathBuf, String)> = Vec::new();
+        for (path, rel) in ignores {
+            let wanted = match recorded.as_ref().and_then(|inventory| inventory.get(&rel)) {
+                _ if every => true,
+                Some(hash) if *hash == empty_hash => true,
+                Some(hash)
+                    if *hash == crate::utils::digest::sha256_hex_of(&std::fs::read(&path)?) =>
+                {
+                    false
+                }
+                _ => {
+                    // The files at or below the directory of this one.
+                    let below = rel.strip_suffix(".gitignore").unwrap_or_default();
+                    let files: Vec<&str> = all
+                        .iter()
+                        .filter_map(|file| file.strip_prefix(below))
+                        .collect();
+                    hides_a_file(&path, &files)
+                }
+            };
+            if wanted {
+                shipped.push((path, rel));
+            }
         }
         Ok::<_, std::io::Error>(shipped)
     })
@@ -2194,15 +2297,6 @@ async fn empty_shipped_gitignores(
     .map_err(std::io::Error::other)??;
     let mut emptied = Vec::new();
     for (path, rel) in shipped {
-        if files.keys().any(|key| normalize_file_path(key) == rel) {
-            continue;
-        }
-        if let Some(hash) = recorded.and_then(|inventory| inventory.get(&rel)) {
-            let shipped = tokio::fs::read(&path).await?;
-            if *hash == crate::utils::digest::sha256_hex_of(&shipped) {
-                continue;
-            }
-        }
         atomic_write_bytes_preserving_mode(&path, b"").await?;
         emptied.push(rel);
     }
@@ -2338,6 +2432,35 @@ async fn keep_copy_committable(
             Ok(())
         }
     }
+}
+
+/// A copy of the gem's own tree that git would not commit whole.
+const COPY_GITIGNORED: &str = "vendor_gem_copy_gitignored";
+
+/// The advisory for a copy (`copy_rel`) of a gem's own tree that an
+/// earlier release vendored, when git would still leave a file of it out
+/// of the commit now that the uuid dir has its `.gitignore`: a
+/// `.gitignore` the gem ships, which that release kept as shipped, wins
+/// below it. The copy and its ledger inventory agree as they are, so
+/// nothing is rewritten; `git add -f` commits the files. `None` when git
+/// would commit every file, or cannot say.
+async fn shipped_rules_warning(project_root: &Path, copy_rel: &str) -> Option<VendorWarning> {
+    let inventory = super::verify::compute_dir_inventory(&project_root.join(copy_rel))
+        .await
+        .ok()?;
+    let paths: Vec<String> = inventory
+        .keys()
+        .map(|file| format!("{copy_rel}/{file}"))
+        .collect();
+    let rules = super::npm_dir::gitignored(project_root, &paths).await?;
+    Some(VendorWarning::new(
+        COPY_GITIGNORED,
+        format!(
+            "git would not commit every file of the vendored copy at {copy_rel} ({rules}): a \
+             `.gitignore` the gem ships still applies inside it, so a fresh clone would fail \
+             `vendor --check`. Run `git add -f {copy_rel}` and commit to keep the whole copy"
+        ),
+    ))
 }
 
 /// A dry run's check of a gem the lock pins as platform gems: the whole
@@ -12567,9 +12690,6 @@ mod tests {
         );
     }
 
-    /// A gem bundler locked as precompiled platform gems (see the module
-    /// docs): vendored from the patch service's prebuilds, one tree per
-    /// locked platform.
     /// A gem vendored as its own directory is committed whole (#2348): the
     /// files of the copy that an ignore rule matches are kept in the
     /// commit, or the gem is refused, as for a gem vendored as platform
@@ -12658,6 +12778,8 @@ mod tests {
             let out = std::process::Command::new(git)
                 .arg("-C")
                 .arg(root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
                 .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
                 .args(args)
@@ -12765,20 +12887,26 @@ mod tests {
 
         /// A `.gitignore` the gem ships (its repository's, listed by
         /// `git ls-files`) wins over the uuid dir's `!*` for the files
-        /// below it. Each is emptied in the copy, at any depth, and
-        /// reported once; one the patch rewrites keeps the patch's bytes.
-        /// The ledger's inventory is of the copy as vendored, a second run
-        /// is in sync, and `repair`'s restore reproduces the same tree.
+        /// below it. Each one whose rules match a file of the copy is
+        /// emptied in it, at any depth, and reported once. One that hides
+        /// nothing (a template the gem copies into new projects) and one
+        /// the patch rewrites keep their bytes. The ledger's inventory is
+        /// of the copy as vendored, a second run is in sync, and
+        /// `repair`'s restore reproduces the same tree.
         #[tokio::test]
         async fn a_gitignore_the_gem_ships_is_emptied_in_the_copy() {
             const NESTED: &str = "spec/.gitignore";
             const FIXTURE: &str = "spec/fixtures/big.json";
             const PATCHED_IGNORE: &str = "ext/.gitignore";
+            const TEMPLATE: &str = "lib/site_template/.gitignore";
+            const TEMPLATE_RULES: &[u8] = b"_site\n.sass-cache\nvendor\n";
             let (_tmp, root, mut record, _server, cfg) = project_serving(&[
                 (".gitignore", b"*.lock\n"),
                 ("Gemfile.lock", b"GEM\n"),
                 (NESTED, b"fixtures/\n"),
                 (FIXTURE, b"{}\n"),
+                (TEMPLATE, TEMPLATE_RULES),
+                ("lib/site_template/index.md", b"# site\n"),
                 (PATCHED_IGNORE, b"# the patch's own\n"),
             ])
             .await;
@@ -12802,14 +12930,18 @@ mod tests {
             for file in [".gitignore", NESTED] {
                 assert!(neutralized[0].detail.contains(file), "{neutralized:?}");
             }
-            assert!(
-                !neutralized[0].detail.contains(PATCHED_IGNORE),
-                "{neutralized:?}"
-            );
+            for file in [PATCHED_IGNORE, TEMPLATE] {
+                assert!(!neutralized[0].detail.contains(file), "{neutralized:?}");
+            }
             let emptied = |copy: &Path| {
                 for file in [".gitignore", NESTED] {
                     assert_eq!(std::fs::read(copy.join(file)).unwrap(), b"", "{file}");
                 }
+                assert_eq!(
+                    std::fs::read(copy.join(TEMPLATE)).unwrap(),
+                    TEMPLATE_RULES,
+                    "a `.gitignore` that hides no file of the copy is the gem's data"
+                );
                 assert_eq!(
                     std::fs::read(copy.join(PATCHED_IGNORE)).unwrap(),
                     b"# the patch's own\n"
@@ -12887,6 +13019,87 @@ mod tests {
             );
         }
 
+        /// The same copy in the checkout of a project that upgraded: the
+        /// in-sync run that writes the uuid dir's pair says, once, that a
+        /// `.gitignore` inside the copy still keeps a file out of the
+        /// commit, and names the command that commits it. The copy and its
+        /// ledger inventory agree as they are, so nothing in it changes.
+        #[tokio::test]
+        async fn a_shipped_gitignore_an_earlier_release_kept_is_reported_once() {
+            const SHIPPED: &[u8] = b"*.lock\n";
+            let (_tmp, root, record, _server, cfg) =
+                project_serving(&[(".gitignore", SHIPPED), ("Gemfile.lock", b"GEM\n")]).await;
+            if ts::git_project(&root, "").is_none() {
+                return; // no git, nothing to commit
+            }
+            vendor_and_persist(&root, &record, &cfg).await;
+            // As the earlier release left it: the gem's rules, no pair.
+            tokio::fs::write(copy(&root).join(".gitignore"), SHIPPED)
+                .await
+                .unwrap();
+            for (file, _) in metadata() {
+                std::fs::remove_file(uuid_dir(&root).join(file)).unwrap();
+            }
+
+            let (again, entry, warnings) = unwrap_done(vendor(&root, &record, &cfg, false).await);
+            assert!(again.success && entry.is_none(), "{:?}", again.error);
+            let [warning] = warnings.as_slice() else {
+                panic!("one advisory: {warnings:?}");
+            };
+            assert_eq!(warning.code, "vendor_gem_copy_gitignored");
+            let hidden = format!("{}/Gemfile.lock", copy_rel());
+            assert!(warning.detail.contains(&hidden), "{warning:?}");
+            assert!(
+                warning
+                    .detail
+                    .contains(&format!("git add -f {}", copy_rel())),
+                "{warning:?}"
+            );
+            assert_eq!(
+                tokio::fs::read(copy(&root).join(".gitignore"))
+                    .await
+                    .unwrap(),
+                SHIPPED
+            );
+            // The remedy is the one git takes: forced, the file is tracked
+            // and stays committed whatever the rule says.
+            git(&root, &["add", "-f", &copy_rel()]);
+            git(&root, &["commit", "-q", "-m", "vendor"]);
+            let tracked = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["ls-files", "--", &hidden])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&tracked.stdout).trim(), hidden);
+
+            let (_, _, warnings) = unwrap_done(vendor(&root, &record, &cfg, false).await);
+            assert!(warnings.is_empty(), "said once: {warnings:?}");
+        }
+
+        /// `repair` puts the pair back for a copy that is healthy, through
+        /// [`crate::vendor::redownload::restore_gem_uuid_metadata`]: `true`
+        /// when it wrote, `false` when the pair is as it should be, and
+        /// nothing for an entry of another ecosystem.
+        #[tokio::test]
+        async fn repair_writes_the_missing_metadata_of_a_healthy_copy() {
+            use crate::vendor::redownload::restore_gem_uuid_metadata;
+            let (_tmp, root, record, _server, cfg) = project_serving(&[]).await;
+            let (entry, _) = vendor_and_persist(&root, &record, &cfg).await;
+            assert!(!restore_gem_uuid_metadata(&entry, &root).await.unwrap());
+            for (file, _) in metadata() {
+                std::fs::remove_file(uuid_dir(&root).join(file)).unwrap();
+            }
+            let mut other = entry.clone();
+            other.ecosystem = "cargo".to_string();
+            assert!(!restore_gem_uuid_metadata(&other, &root).await.unwrap());
+            assert!(!uuid_dir(&root).join(".gitignore").exists());
+            assert!(restore_gem_uuid_metadata(&entry, &root).await.unwrap());
+            for (file, want) in metadata() {
+                assert_eq!(text(uuid_dir(&root).join(file)).await, want, "{file}");
+            }
+        }
+
         /// The uuid dir's `.gitignore` and `.gitattributes` are not part of
         /// the copy. An in-sync re-run puts back a pair that is missing (a
         /// copy an earlier release vendored has none), asking the service
@@ -12940,6 +13153,9 @@ mod tests {
         }
     }
 
+    /// A gem bundler locked as precompiled platform gems (see the module
+    /// docs): vendored from the patch service's prebuilds, one tree per
+    /// locked platform.
     mod platform_gems {
         use super::*;
         use crate::vendor::test_support as ts;
