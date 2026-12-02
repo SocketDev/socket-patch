@@ -299,6 +299,17 @@ pub fn redact_urls_in(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// [`redact_urls_in`] for a message its builder owns: the constructors of
+/// the message types (a vendor warning or refusal, a restore's refusal, a
+/// run warning) take their text through this, so a caller that quotes a
+/// lockfile or a registry URL cannot forget to.
+pub fn redact_message(text: String) -> String {
+    match redact_urls_in(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(redacted) => redacted,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
