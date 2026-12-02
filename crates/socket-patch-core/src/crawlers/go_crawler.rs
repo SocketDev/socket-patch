@@ -295,7 +295,8 @@ fn locate_module(
 ///   first build that needs it, and git often ignores it) may link a
 ///   version a dependency raised past every member's require. The
 ///   version the workspace's graph selects of each module the files name
-///   is added, and with no sum file every version it selects.
+///   is added, and every version it selects where the sum files do not
+///   list what the build links.
 /// - A module Socket replaced that only a dependency requires: go records
 ///   no zip line for a version a replace takes over (`go mod tidy` drops
 ///   the line, and a workspace sum file written anew never gets it), and
@@ -319,10 +320,12 @@ fn locate_module(
 /// - a member's go.mod cannot be read, or the member is outside the
 ///   repository root, where no project file is read;
 /// - a sum file is there but cannot be read;
-/// - a workspace has no sum file and a go.mod its module graph needs is
-///   not in the module cache;
-/// - a module has no `go.sum` and is one [`module_scope`] cannot speak
-///   for.
+/// - a workspace's sum files do not list what it links (it has no sum
+///   file, or a member has no `go.sum` and is one [`module_scope`] cannot
+///   speak for) and a go.mod its module graph needs is not in the module
+///   cache;
+/// - in module mode, the module has no `go.sum` and is one
+///   [`module_scope`] cannot speak for.
 async fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
     if go_workspace::modfile_setting(cwd).is_some() {
         return None;
@@ -344,39 +347,49 @@ async fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
     }
     let mut scope = Vec::new();
     let mut replaces = ws.replaces();
+    // Whether the sum files list what the build links. A member with no
+    // go.sum whose unpruned go.mod has requires is not listed by its own
+    // files: what its requires need in turn is named by the module graph.
+    let mut listed = true;
     for member in &ws.members {
         let go_mod = member.go_mod.as_deref()?;
         let go_sum = match &member.go_sum {
             Some(text) => SumFile::Text(text.clone()),
             None => read_sum(&member.dir.join("go.sum")).await,
         };
-        scope.extend(module_scope(Some(go_mod), go_sum)?);
+        if matches!(go_sum, SumFile::Unreadable) {
+            return None;
+        }
+        match module_scope(Some(go_mod), go_sum) {
+            Some(pairs) => scope.extend(pairs),
+            None => {
+                listed = false;
+                scope.extend(go_mod_edit::parse_required_versions(go_mod));
+            }
+        }
         replaces.extend(go_mod_edit::parse_replace_entries(go_mod));
     }
     let mut work_sum = ws.work_file.clone().into_os_string();
     work_sum.push(".sum");
-    let has_work_sum = match read_sum(Path::new(&work_sum)).await {
-        SumFile::Text(text) => {
-            scope.extend(zip_lines(&text));
-            true
-        }
-        SumFile::Absent => false,
+    match read_sum(Path::new(&work_sum)).await {
+        SumFile::Text(text) => scope.extend(zip_lines(&text)),
+        SumFile::Absent => listed = false,
         SumFile::Unreadable => return None,
-    };
+    }
     ws.read_graph().await;
     let graph = ws.module_graph()?;
-    if !has_work_sum && !graph.complete {
+    if !listed && !graph.complete {
         return None;
     }
-    // A sum file lists what the build links, so the graph only corrects
-    // the version of a module the files name; with none, the build list
+    // Sum files that list what the build links leave the graph only the
+    // version of a module they name to correct; otherwise the build list
     // is the bound.
     let named: HashSet<String> = scope.iter().map(|(module, _)| module.clone()).collect();
     scope.extend(
         graph
             .selected
             .into_iter()
-            .filter(|(module, _)| !has_work_sum || named.contains(module)),
+            .filter(|(module, _)| !listed || named.contains(module)),
     );
     let replaced = socket_replaced(replaces, &scope);
     scope.extend(
@@ -1761,12 +1774,28 @@ mod tests {
             std::fs::remove_dir(&work_sum).unwrap();
             assert_eq!(f.crawl().await, module);
 
-            // A member with no go.sum whose older go.mod has requires.
+            // A member with no go.sum whose older go.mod has requires:
+            // what they need in turn is named only by the module graph.
+            // With a go.mod of it out of the cache the walk is kept; with
+            // the graph whole, it bounds the build.
             write(
                 &root.join("lib/go.mod"),
                 "module example.com/lib\n\nrequire example.com/raised v1.2.0\n",
             );
             assert_eq!(f.crawl().await, walked);
+            write(
+                &work_sum,
+                &format!("example.com/other v1.0.0/go.mod {H1}\n"),
+            );
+            assert_eq!(f.crawl().await, walked);
+            write(
+                &f.cache
+                    .join("cache/download/example.com/raised/@v/v1.2.0.mod"),
+                "module example.com/raised\n",
+            );
+            assert_eq!(f.crawl().await, workspace);
+            std::fs::remove_file(&work_sum).unwrap();
+            assert_eq!(f.crawl().await, workspace);
         }
 
         /// A workspace is scoped as a module is, to the sum files go reads
