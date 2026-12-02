@@ -54,7 +54,17 @@ fn vex(f: &Fixture) -> (Vec<String>, String) {
     (attested, format!("{stdout}\n{stderr}"))
 }
 
-/// The control: the lock `vendor` wrote is verified and attested.
+/// `vendor --dry-run`: both output streams.
+fn dry_run(f: &Fixture) -> String {
+    let (code, stdout, stderr) = f.run(&["vendor", "--dry-run"], &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    format!("{stdout}\n{stderr}")
+}
+
+const NOTHING_TO_DO: &str = "All 2 packages are already vendored; nothing to do.";
+
+/// The control: the lock `vendor` wrote is verified and attested, and a
+/// dry run has nothing to do.
 #[test]
 fn nuget_lock_pinned_to_the_vendored_nupkg_is_verified() {
     let (f, ..) = vendored();
@@ -62,6 +72,8 @@ fn nuget_lock_pinned_to_the_vendored_nupkg_is_verified() {
     assert_eq!(code, 0, "{out}");
     let (attested, out) = vex(&f);
     assert_eq!(attested, [ALPHA, BETA], "{out}");
+    let out = dry_run(&f);
+    assert!(out.contains(NOTHING_TO_DO), "{out}");
 }
 
 /// What `dotnet restore --force-evaluate` leaves over a global packages
@@ -90,10 +102,25 @@ fn nuget_lock_pinned_to_other_bytes_is_not_verified() {
         "{vex_out}"
     );
 
-    // The remedy the failure names: a wet run pins the lock again.
+    // The remedy the failure names: a wet run pins the lock again. A dry
+    // run says so, and writes nothing.
     assert!(out.contains("re-run `socket-patch vendor`"), "{out}");
+    let out = dry_run(&f);
+    assert!(
+        out.contains("Would vendor 2 packages") && !out.contains("nothing to do"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join(LOCK)).unwrap(),
+        upstream
+    );
     let (code, stdout, stderr) = f.vendor(&[], &[]);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("a lock pinned Fx.Alpha@1.0.0 to other bytes")
+            && !stdout.contains("missing or stale"),
+        "the run says what was stale: {stdout}"
+    );
     assert_eq!(std::fs::read_to_string(f.root.join(LOCK)).unwrap(), pinned);
     let (code, out) = check(&f);
     assert_eq!(code, 0, "{out}");

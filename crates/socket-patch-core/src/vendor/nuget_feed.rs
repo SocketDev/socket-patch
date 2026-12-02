@@ -194,6 +194,9 @@ struct NugetPrelude {
     /// ...and the committed nupkg plus the lock pin are in sync (the hot
     /// path, which never asks the service).
     in_sync: bool,
+    /// Wired, the committed nupkg in sync, and a lock pins other bytes:
+    /// what the re-vendor's warning then says was stale.
+    pin_stale: bool,
 }
 
 async fn nuget_prelude(
@@ -387,7 +390,7 @@ async fn nuget_prelude(
             }
         }
     }
-    let in_sync = config_wired && {
+    let (in_sync, pin_stale) = if config_wired {
         // One guarded read of the committed nupkg serves both the member-hash
         // check and the lock's content-hash pin.
         let nupkg_bytes = read_zip_artifact(&nupkg_path).await;
@@ -415,7 +418,9 @@ async fn nuget_prelude(
             }
             _ => false,
         };
-        nupkg_ok && lock_ok
+        (nupkg_ok && lock_ok, nupkg_ok && !lock_ok)
+    } else {
+        (false, false)
     };
     Ok(NugetPrelude {
         name: name.to_string(),
@@ -436,6 +441,7 @@ async fn nuget_prelude(
         locks,
         config_wired,
         in_sync,
+        pin_stale,
     })
 }
 
@@ -637,6 +643,7 @@ pub async fn vendor_nuget(
         locks,
         config_wired,
         in_sync,
+        pin_stale,
     } = match nuget_prelude(purl, project_root, record).await {
         Ok(prelude) => prelude,
         Err(outcome) => return outcome,
@@ -765,13 +772,20 @@ pub async fn vendor_nuget(
                     }
                 }
             }
-            warnings.push(VendorWarning::new(
-                "vendor_artifact_rebuilt",
-                format!(
+            // What was stale: the nupkg, or only a lock's pin of it (what
+            // `dotnet restore --force-evaluate` leaves over a global
+            // packages folder that holds the upstream package).
+            let detail = match pin_stale {
+                true => format!(
+                    "a lock pinned {name}@{version} to other bytes than the committed vendored \
+                     nupkg's; rebuilt at {copy_rel} and pinned again (nuget.config untouched)"
+                ),
+                false => format!(
                     "the committed vendored nupkg for {name}@{version} was missing or stale; \
                      rebuilt at {copy_rel} (nuget.config untouched)"
                 ),
-            ));
+            };
+            warnings.push(VendorWarning::new("vendor_artifact_rebuilt", detail));
             // The rebuilt nupkg may differ byte-wise from the one the ledger
             // fingerprinted (a service ↔ local flip): hand back a refreshed
             // entry so the ledger sha256 and lock pin describe these bytes.

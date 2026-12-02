@@ -4967,10 +4967,20 @@ pub(crate) async fn vendor_records_reusing(
                     // A dry run previews an in-sync package as `verified`
                     // (the backends cannot tell without writing); the
                     // ledger recording this exact patch is the tell.
-                    let dry_previewed_in_sync = common.dry_run
-                        && event.action == PatchAction::Verified
-                        && lookup_entry(&state.entries, candidate)
-                            .is_some_and(|e| e.uuid == record.uuid);
+                    let recorded = lookup_entry(&state.entries, candidate)
+                        .filter(|e| common.dry_run && e.uuid == record.uuid);
+                    // One thing the ledger does not tell: a NuGet lock
+                    // that pins other bytes, which the wet run pins again.
+                    let pin_stale = match recorded {
+                        Some(e) if e.ecosystem == "nuget" => {
+                            vendor::nuget_feed::lock_pin_mismatch(e, &common.cwd)
+                                .await
+                                .is_some()
+                        }
+                        _ => false,
+                    };
+                    let dry_previewed_in_sync =
+                        event.action == PatchAction::Verified && recorded.is_some() && !pin_stale;
                     if dry_previewed_in_sync {
                         dry_in_sync += 1;
                     }
