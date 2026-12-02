@@ -421,11 +421,12 @@ target is not there or is a file, and with `ERROR_CANT_RESOLVE_FILENAME`
 when it leads to itself (measured on the same runner, by
 `test_links_that_lead_nowhere_fail_with_the_errors_read_as_such`). Those
 three are the links that lead nowhere on Windows. Every other failure
-keeps every entry: a drive or a network path that cannot be reached, a
-junction to a file, a link Windows may not follow. The identity of a file, which
-tells the store from another spelling of its path, is the serial number of
-its volume and its index there, read from a handle that is opened without
-access to what the file holds.
+keeps every entry: access that is denied, a network path that cannot be
+reached, a link Windows may not follow. Not measured: the code for a
+junction to a file, or to a drive letter that is not there. The identity
+of a file, which tells the store from another spelling of its path, is
+the serial number of its volume and its index there, read from a handle
+that is opened without access to what the file holds.
 
 A workspace with a `modulesDir` of more than one level is judged from the
 workspace's root. Measured with `modulesDir: sub/node_modules`: pnpm 10.12.1,

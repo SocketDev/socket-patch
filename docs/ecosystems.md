@@ -943,8 +943,8 @@ judged, as before:
   children or the target of a link cannot be read, or it holds more than
   500,000 directories and links. A link that leads nowhere is left out:
   its target is not there, it loops, or its path passes through a file.
-  On Windows a link to a drive or a network path that cannot be reached
-  is not such a link: what it leads to cannot be read;
+  On Windows a link to a network path that cannot be reached is not such
+  a link: what it leads to cannot be read;
 - when a link resolves to a directory outside the one that is read: what
   the `node_modules` of that directory links is not read. A `link:`
   dependency on another checkout is such a link, and so is a
