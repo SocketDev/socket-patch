@@ -28,7 +28,7 @@ pub(crate) struct Layout {
     shamefully_hoist: Option<bool>,
     public_hoist_pattern: Option<Vec<String>>,
     /// The virtual store, relative to `node_modules` (absolute on old
-    /// pnpm).
+    /// pnpm, and on Windows).
     pub(crate) virtual_store_dir: Option<String>,
 }
 

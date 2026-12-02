@@ -908,7 +908,6 @@ fn orphaned_pnpm_store_entry_sync(
 /// may have written one there, or the links cannot all be read or
 /// followed:
 ///
-/// - on Windows, where pnpm links directories with junctions;
 /// - when neither of the two directories holds the other (a
 ///   `node_modules` that is a link to another checkout's, a global
 ///   install), or the directory that holds the store's `node_modules`
@@ -962,9 +961,6 @@ fn live_pnpm_store_entries_sync(
     use crate::utils::relpath::normalize_lexically;
     use crate::utils::repo_root::{upward_readable, ReadScope};
 
-    if cfg!(windows) {
-        return None;
-    }
     let store = std::fs::canonicalize(store_path).ok()?;
     let nm = store.parent()?;
     let beside = nm.parent()?;
@@ -1060,7 +1056,8 @@ fn live_pnpm_store_entries_sync(
     // A directory outside `tree` behind it is not read. And wherever it
     // leads, it may still lie in the store by another spelling of the
     // store's path, so each directory above it is held against the store
-    // by identity, once (nothing is opened: a target may be a pipe).
+    // by identity, once (nothing is read or waited on: a target may be a
+    // pipe).
     let store_id = file_id(&store)?;
     let mut elsewhere: HashSet<&Path> = HashSet::new();
     // The directories above the files that links out of `tree` lead to.
@@ -1147,18 +1144,45 @@ fn live_pnpm_store_entries_sync(
 /// is not there, a level of its path is a file, or it loops. Nothing is
 /// loaded through such a link, so it is left out; any other failure (a
 /// directory that cannot be searched) leaves the answer unknown.
+///
+/// Windows is read by its own error codes, not by the kinds `std` folds
+/// them into: `NotFound` also holds a drive or a network path that cannot
+/// be reached, which says nothing of what is there.
 fn leads_nowhere(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind;
-    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
-        return true;
-    }
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        error.raw_os_error() == Some(libc::ELOOP)
+        use windows_sys::Win32::Foundation::{
+            ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND,
+        };
+        // No such name, no such directory on the way to it (a level that
+        // is a file reads the same), a directory link to a file, and a
+        // loop.
+        const NOWHERE: [u32; 4] = [
+            ERROR_FILE_NOT_FOUND,
+            ERROR_PATH_NOT_FOUND,
+            ERROR_DIRECTORY,
+            ERROR_CANT_RESOLVE_FILENAME,
+        ];
+        error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok())
+            .is_some_and(|code| NOWHERE.contains(&code))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(windows))]
     {
-        false
+        use std::io::ErrorKind;
+        if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            error.raw_os_error() == Some(libc::ELOOP)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 }
 
@@ -1190,17 +1214,49 @@ fn node_modules_above_sync<'a>(
     Some(false)
 }
 
-/// The device and inode of the file at `path`, which name one file however
-/// its path is spelled. Read with `stat`, so nothing is opened. `None`
-/// when it cannot be read, and on a platform without the pair.
-fn file_id(path: &Path) -> Option<(u64, u64)> {
+/// What names one file however its path is spelled: two paths lead to one
+/// file when their ids are equal.
+#[derive(PartialEq)]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+struct FileId {
+    /// The device and the inode.
+    #[cfg(unix)]
+    inode: (u64, u64),
+    /// A handle to the file. Windows names a file by the serial number
+    /// of its volume and its index there, which it reads from a handle
+    /// and keeps unchanged only for as long as one is open.
+    #[cfg(windows)]
+    handle: same_file::Handle,
+}
+
+/// The [`FileId`] of the file at `path`; `None` when it cannot be read,
+/// and on a platform that has none. Unix reads it with `stat`, so nothing
+/// is opened (a link may lead to a named pipe). Windows has no `stat`:
+/// the file is opened the way `std::fs::metadata` opens it there, with no
+/// access to what it holds, which reads nothing and waits on nothing.
+fn file_id(path: &Path) -> Option<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(path).ok()?;
-        Some((meta.dev(), meta.ino()))
+        Some(FileId {
+            inode: (meta.dev(), meta.ino()),
+        })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        // The flag is what lets a directory be opened.
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
+        let handle = same_file::Handle::from_file(file).ok()?;
+        Some(FileId { handle })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         None
@@ -1686,7 +1742,7 @@ impl LiveStoreEntries {
             }
         }
         // Nothing is read for a store that cannot be judged in any case.
-        let judged = !cfg!(windows) && self.scanned.is_some();
+        let judged = self.scanned.is_some();
         let split: HashSet<&Path> = entry_copies
             .into_iter()
             .filter(|(store, copies)| {
@@ -6933,16 +6989,56 @@ mod tests {
         {
             // Rebuilt from components so every separator is `\`: `mklink`
             // reads a `/` inside a path (`a@1/node_modules/b`) as a switch.
-            let link: PathBuf = link.components().collect();
-            let target: PathBuf = target.components().collect();
+            // It does not take the `\\?\` form of a canonical path either.
+            let link: PathBuf = unverbatim(link).components().collect();
+            let target: PathBuf = unverbatim(target).components().collect();
             let status = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(&link)
                 .arg(&target)
                 .status()
                 .unwrap();
-            assert!(status.success(), "mklink /J failed");
+            assert!(status.success(), "mklink /J {link:?} {target:?} failed");
         }
+    }
+
+    /// `path` without the `\\?\` that `canonicalize` puts before a drive
+    /// letter.
+    #[cfg(windows)]
+    fn unverbatim(path: &Path) -> PathBuf {
+        let text = path.to_str().unwrap();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+            _ => path.to_path_buf(),
+        }
+    }
+
+    /// Whether a link to a file can be made here. Windows has no junction
+    /// to a file, and a symbolic link takes a privilege there: Developer
+    /// Mode, or an elevated process, as on a CI runner.
+    fn can_link_files() -> bool {
+        #[cfg(windows)]
+        {
+            static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *CAN.get_or_init(|| {
+                let tmp = tempfile::tempdir().unwrap();
+                let file = tmp.path().join("file");
+                std::fs::write(&file, "").unwrap();
+                std::os::windows::fs::symlink_file(&file, tmp.path().join("link")).is_ok()
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
+    /// Take the link at `link` away, whatever it leads to: Windows removes
+    /// a link to a directory as a directory.
+    fn unlink(link: &Path) {
+        std::fs::remove_file(link)
+            .or_else(|_| std::fs::remove_dir(link))
+            .unwrap_or_else(|e| panic!("{link:?}: {e}"));
     }
 
     /// A small vlt tree on the host's own link kind (junctions on Windows):
@@ -8175,13 +8271,14 @@ mod tests {
 
     /// A link at `link` to `target`, relative where the platform allows
     /// (Bun writes its `node_modules` links relative); a junction to the
-    /// resolved target on Windows.
+    /// resolved target on Windows, or a symbolic link when that target is
+    /// a file (see [`can_link_files`]).
     fn rel_link(target: &str, link: &Path) {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
         #[cfg(windows)]
-        link_dir(
+        abs_link(
             &crate::utils::relpath::normalize_lexically_keeping_escapes(
                 &link.parent().unwrap().join(target),
             ),
@@ -8480,12 +8577,37 @@ mod tests {
     }
 
     /// A link at `link` to the absolute path `target`, in a directory made
-    /// for it. Returns `link`.
-    #[cfg(unix)]
+    /// for it: a symbolic link on Unix; on Windows a junction, or a
+    /// symbolic link when `target` is a file (see [`can_link_files`]).
+    /// Returns `link`.
     fn abs_link(target: &Path, link: &Path) -> PathBuf {
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        if target.is_file() {
+            // A link keeps its target as written, and Windows takes no
+            // `/` there.
+            let target: PathBuf = unverbatim(target).components().collect();
+            std::os::windows::fs::symlink_file(target, link).unwrap();
+        } else {
+            link_dir(target, link);
+        }
         link.to_path_buf()
+    }
+
+    /// A symbolic link at `link` to the file at the relative path `target`,
+    /// which need not be there (see [`can_link_files`]).
+    fn file_link(target: &str, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            // A link keeps its target as written, and Windows takes no
+            // `/` there.
+            let target: PathBuf = Path::new(target).components().collect();
+            std::os::windows::fs::symlink_file(target, link).unwrap();
+        }
     }
 
     /// What `vex`'s live-copy filter keeps of each list of `lists` (the
@@ -8504,13 +8626,23 @@ mod tests {
         (lists, live)
     }
 
+    /// An `assert_eq!` that goes on: a difference is added to `$failed`,
+    /// so that one run of a table names every case that went wrong.
+    macro_rules! expect_eq {
+        ($failed:ident, $left:expr, $right:expr, $($arg:tt)+) => {{
+            let (left, right) = (&$left, &$right);
+            if left != right {
+                $failed.push(format!("{}: {left:?} != {right:?}", format!($($arg)+)));
+            }
+        }};
+    }
+
     /// [`judge_lists`] for the copies of one package version.
     async fn live_copies(scanned: &Path, copies: &[&PathBuf]) -> Vec<PathBuf> {
         judge_lists(scanned, &[copies]).await.0.remove(0)
     }
 
     /// The trees `live` read the links of that lie below `base`, sorted.
-    #[cfg(unix)]
     fn swept_below(live: &LiveStoreEntries, base: &Path) -> Vec<PathBuf> {
         let base = std::fs::canonicalize(base).unwrap();
         let mut trees: Vec<PathBuf> = live
@@ -8553,7 +8685,6 @@ mod tests {
     /// `vex`, whatever it holds, and the entry the importer links stays
     /// one; the resolver still finds the leftover, so rollback restores
     /// it, and the scan still lists the package once.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_a_hosted_route_leaves_behind_is_not_a_live_copy() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -8594,7 +8725,6 @@ mod tests {
     /// every pnpm, so the in-place install links the importer to
     /// `minimist@file+.socket+vendor+npm+<uuid>+minimist-1.2.2.tgz` and
     /// leaves the upstream entry behind the same way.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_a_vendored_tarball_leaves_behind_is_not_a_live_copy() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -8619,7 +8749,6 @@ mod tests {
     /// `minimist@1.2.2` entry, so that copy is the one `vex` must judge,
     /// and an entry of the patch's registry that nothing links (a later
     /// rollback's leftover) is the one left out.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_the_importer_links_stays_a_live_copy() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -8645,7 +8774,6 @@ mod tests {
     /// 0.0.8 from `mkdirp`'s entry alone. The three upstream entries are
     /// left behind. Returns the root's store, and the routed and the
     /// leftover copy of each version in that order.
-    #[cfg(unix)]
     fn pnpm_workspace_route_leftovers(root: &Path) -> (PathBuf, [PathBuf; 3], [PathBuf; 3]) {
         let (nm, store) = pnpm_install(root, &["packages/a", "packages/b"]);
         let entry = |entry: &str, version: &str| pnpm_entry(&store, entry, "minimist", version);
@@ -8688,7 +8816,6 @@ mod tests {
 
     /// What the filter keeps of the leftover and the routed copy of each
     /// version of [`pnpm_workspace_route_leftovers`], one list a version.
-    #[cfg(unix)]
     async fn live_route_pairs(
         scanned: &Path,
         routed: &[PathBuf; 3],
@@ -8705,7 +8832,6 @@ mod tests {
     /// entry links stay live, and the three upstream entries nothing links
     /// are left out. It makes no difference which of the two lockfiles
     /// names a member.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_only_a_workspace_member_links_is_a_live_copy() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -8729,7 +8855,6 @@ mod tests {
     /// long as that entry is. Once nothing links `mkdirp`'s entry either,
     /// no copy of `minimist@0.0.8` is linked: an entry is left out only
     /// beside a linked one of its version, so both are judged as before.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_only_a_live_entry_links_is_a_live_copy() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -8742,7 +8867,7 @@ mod tests {
             vec![transitive.clone()]
         );
 
-        std::fs::remove_file(root.join("node_modules/mkdirp")).unwrap();
+        unlink(&root.join("node_modules/mkdirp"));
         assert_eq!(
             live_copies(&root, &[stale_transitive, transitive]).await,
             vec![stale_transitive.clone(), transitive.clone()]
@@ -8758,7 +8883,6 @@ mod tests {
     /// `minimist` link still points at the upstream entry, and node run
     /// from `packages/b` loads that copy. It stays live for as long as
     /// that link is there; without it, the upstream entry is left out.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_a_former_member_reaches_is_a_live_copy() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -8812,7 +8936,6 @@ mod tests {
     /// outside the store's entries, so both are left out: a link inside an
     /// entry nothing reaches keeps nothing. One link to the old dependent
     /// from outside brings both back.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entries_only_each_other_links_are_not_live_copies() {
         const OLD: &str = "needs-minimist@file+needs-minimist-1.0.0.tgz_minimist@1.2.2";
@@ -8858,7 +8981,6 @@ mod tests {
     /// store of [`pnpm_hosted_route_leftover`], whose leftover is left out
     /// as it stands, and the leftover is a live copy for as long as that
     /// link is there.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_any_link_reaches_is_a_live_copy() {
         // Adds the link; returns the path that takes it away again.
@@ -8916,58 +9038,12 @@ mod tests {
                     abs_link(&store.join("minimist@1.2.2"), &store.join("alias"))
                 }),
             ),
-            // Node loads a linked file from where it is: beside the
-            // `node_modules` of a member that left the workspace, which is
-            // not read, so every entry is kept while the link is there.
-            (
-                "a link to a file of a former member outside the project",
-                Box::new(|root: &Path| {
-                    let shared = root.parent().unwrap().join("shared");
-                    abs_link(&root.join(LEFTOVER), &shared.join("node_modules/minimist"));
-                    std::fs::write(shared.join("gen.js"), "").unwrap();
-                    abs_link(&shared.join("gen.js"), &root.join("scripts/gen.js"))
-                }),
-            ),
-            (
-                "a link to a file two directories below a former member's scoped link",
-                Box::new(|root: &Path| {
-                    let shared = root.parent().unwrap().join("shared");
-                    abs_link(&root.join(LEFTOVER), &shared.join("node_modules/@s/mini"));
-                    std::fs::create_dir_all(shared.join("lib/deep")).unwrap();
-                    std::fs::write(shared.join("lib/deep/gen.js"), "").unwrap();
-                    abs_link(
-                        &shared.join("lib/deep/gen.js"),
-                        &root.join("scripts/gen.js"),
-                    )
-                }),
-            ),
-            (
-                "a link to a file beside a node_modules that is a link into the entry",
-                Box::new(|root: &Path| {
-                    let shared = root.parent().unwrap().join("shared");
-                    abs_link(
-                        root.join(LEFTOVER).parent().unwrap(),
-                        &shared.join("node_modules"),
-                    );
-                    std::fs::write(shared.join("gen.js"), "").unwrap();
-                    abs_link(&shared.join("gen.js"), &root.join("scripts/gen.js"))
-                }),
-            ),
             (
                 "a link to the entry's node_modules",
                 Box::new(|root: &Path| {
                     abs_link(
                         root.join(LEFTOVER).parent().unwrap(),
                         &root.join("vendor/modules"),
-                    )
-                }),
-            ),
-            (
-                "a link to a file of the package",
-                Box::new(|root: &Path| {
-                    abs_link(
-                        &root.join(LEFTOVER).join("package.json"),
-                        &root.join("vendor/minimist.json"),
                     )
                 }),
             ),
@@ -8990,29 +9066,86 @@ mod tests {
                 }),
             ),
         ];
+        let mut cases = cases;
+        if can_link_files() {
+            let to_a_file: Vec<(&str, AddLink)> = vec![
+                // Node loads a linked file from where it is: beside the
+                // `node_modules` of a member that left the workspace, which is
+                // not read, so every entry is kept while the link is there.
+                (
+                    "a link to a file of a former member outside the project",
+                    Box::new(|root: &Path| {
+                        let shared = root.parent().unwrap().join("shared");
+                        abs_link(&root.join(LEFTOVER), &shared.join("node_modules/minimist"));
+                        std::fs::write(shared.join("gen.js"), "").unwrap();
+                        abs_link(&shared.join("gen.js"), &root.join("scripts/gen.js"))
+                    }),
+                ),
+                (
+                    "a link to a file two directories below a former member's scoped link",
+                    Box::new(|root: &Path| {
+                        let shared = root.parent().unwrap().join("shared");
+                        abs_link(&root.join(LEFTOVER), &shared.join("node_modules/@s/mini"));
+                        std::fs::create_dir_all(shared.join("lib/deep")).unwrap();
+                        std::fs::write(shared.join("lib/deep/gen.js"), "").unwrap();
+                        abs_link(
+                            &shared.join("lib/deep/gen.js"),
+                            &root.join("scripts/gen.js"),
+                        )
+                    }),
+                ),
+                (
+                    "a link to a file beside a node_modules that is a link into the entry",
+                    Box::new(|root: &Path| {
+                        let shared = root.parent().unwrap().join("shared");
+                        abs_link(
+                            root.join(LEFTOVER).parent().unwrap(),
+                            &shared.join("node_modules"),
+                        );
+                        std::fs::write(shared.join("gen.js"), "").unwrap();
+                        abs_link(&shared.join("gen.js"), &root.join("scripts/gen.js"))
+                    }),
+                ),
+                (
+                    "a link to a file of the package",
+                    Box::new(|root: &Path| {
+                        abs_link(
+                            &root.join(LEFTOVER).join("package.json"),
+                            &root.join("vendor/minimist.json"),
+                        )
+                    }),
+                ),
+            ];
+            cases.extend(to_a_file);
+        }
+        let mut failed = Vec::new();
         for (case, add_link) in cases {
             let (_tmp, _, root) = pnpm_project_dir();
             let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
             let copies = [&stale, &routed];
-            assert_eq!(
+            expect_eq!(
+                failed,
                 live_copies(&root, &copies).await,
                 vec![routed.clone()],
                 "{case}: before the link"
             );
             let link = add_link(&root);
-            assert_eq!(
+            expect_eq!(
+                failed,
                 live_copies(&root, &copies).await,
                 vec![stale.clone(), routed.clone()],
                 "{case}"
             );
             // The link kept it, not a store that could no longer be judged.
-            std::fs::remove_file(&link).unwrap();
-            assert_eq!(
+            unlink(&link);
+            expect_eq!(
+                failed,
                 live_copies(&root, &copies).await,
                 vec![routed.clone()],
                 "{case}: without the link"
             );
         }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// #2353: a link may spell an entry in another case than the store
@@ -9020,7 +9153,6 @@ mod tests {
     /// the entry is a live copy (`canonicalize` gives the listed spelling
     /// back on macOS; where it does not, the entry cannot be named and
     /// every entry is kept). Where case is kept, the link leads nowhere.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_a_link_in_another_case_reaches_is_a_live_copy() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -9042,7 +9174,6 @@ mod tests {
     /// does not stop the store from being judged. Each case changes one
     /// thing about the store of [`pnpm_hosted_route_leftover`], and the
     /// leftover is left out all the same.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_entry_no_link_reaches_from_outside_is_not_a_live_copy() {
         type Change = Box<dyn Fn(&Path)>;
@@ -9077,39 +9208,7 @@ mod tests {
                 Box::new(|root: &Path| {
                     let package = root.join(LEFTOVER);
                     rel_link(".", &package.join("self"));
-                    rel_link(
-                        "../minimist/package.json",
-                        &package.join("../.bin/minimist"),
-                    );
                     rel_link("../..", &package.join("node_modules/up"));
-                }),
-            ),
-            (
-                "a link whose target is not there",
-                Box::new(|root: &Path| {
-                    abs_link(&root.join(LEFTOVER).join("gone"), &root.join("vendor/x"));
-                    rel_link("nowhere", &root.join("dist/x"));
-                }),
-            ),
-            (
-                "a link that loops",
-                Box::new(|root: &Path| rel_link("loop", &root.join("vendor/loop"))),
-            ),
-            (
-                "a link through a file",
-                Box::new(|root: &Path| {
-                    std::fs::write(root.join("file"), "").unwrap();
-                    rel_link("../file/child", &root.join("vendor/x"));
-                }),
-            ),
-            // Opening a pipe nothing writes to never returns.
-            (
-                "a link to a named pipe",
-                Box::new(|root: &Path| {
-                    let pipe = root.join("run/pipe");
-                    std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
-                    mkfifo(&pipe);
-                    abs_link(&pipe, &root.join("tools/own"));
                 }),
             ),
             (
@@ -9175,27 +9274,52 @@ mod tests {
                 }),
             ),
         ];
+        let mut cases = cases;
+        if can_link_files() {
+            cases.push((
+                "a link inside the leftover entry to a file of it",
+                Box::new(|root: &Path| {
+                    rel_link(
+                        "../minimist/package.json",
+                        &root.join(LEFTOVER).join("../.bin/minimist"),
+                    );
+                }),
+            ));
+        }
+        // Opening a pipe nothing writes to never returns.
+        #[cfg(unix)]
+        cases.push((
+            "a link to a named pipe",
+            Box::new(|root: &Path| {
+                let pipe = root.join("run/pipe");
+                std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+                mkfifo(&pipe);
+                abs_link(&pipe, &root.join("tools/own"));
+            }),
+        ));
         // A link to a file outside the project, with no `node_modules` in
         // a directory above the file: a file named so, and a link named
         // so whose target is not there, are none. Only on a machine with
         // no `node_modules` above the temp dir itself.
-        let mut cases = cases;
         let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let home = crate::utils::repo_root::home();
         let above_temp =
             node_modules_above_sync(&temp.join("x/file"), home.as_deref(), &mut HashSet::new());
         if above_temp == Some(false) {
-            cases.push((
-                "a link to a file outside the project",
-                Box::new(|root: &Path| {
-                    let outside = root.ancestors().nth(2).unwrap().join("elsewhere");
-                    std::fs::create_dir_all(outside.join("deep")).unwrap();
-                    std::fs::write(outside.join("deep/file"), "").unwrap();
-                    abs_link(&outside.join("deep/file"), &root.join("tools/file"));
-                    std::fs::write(outside.join("node_modules"), "").unwrap();
-                    rel_link("nowhere", &outside.join("deep/node_modules"));
-                }),
-            ));
+            if can_link_files() {
+                cases.push((
+                    "a link to a file outside the project",
+                    Box::new(|root: &Path| {
+                        let outside = root.ancestors().nth(2).unwrap().join("elsewhere");
+                        std::fs::create_dir_all(outside.join("deep")).unwrap();
+                        std::fs::write(outside.join("deep/file"), "").unwrap();
+                        abs_link(&outside.join("deep/file"), &root.join("tools/file"));
+                        std::fs::write(outside.join("node_modules"), "").unwrap();
+                        rel_link("nowhere", &outside.join("deep/node_modules"));
+                    }),
+                ));
+            }
+            #[cfg(unix)]
             cases.push((
                 "a link to a named pipe outside the project",
                 Box::new(|root: &Path| {
@@ -9205,16 +9329,42 @@ mod tests {
                 }),
             ));
         }
+        // The links that lead nowhere, last: a platform that cannot make
+        // one ends the table there.
+        let nowhere: Vec<(&str, Change)> = vec![
+            (
+                "a link whose target is not there",
+                Box::new(|root: &Path| {
+                    abs_link(&root.join(LEFTOVER).join("gone"), &root.join("vendor/x"));
+                    rel_link("nowhere", &root.join("dist/x"));
+                }),
+            ),
+            (
+                "a link that loops",
+                Box::new(|root: &Path| rel_link("loop", &root.join("vendor/loop"))),
+            ),
+            (
+                "a link through a file",
+                Box::new(|root: &Path| {
+                    std::fs::write(root.join("file"), "").unwrap();
+                    rel_link("../file/child", &root.join("vendor/x"));
+                }),
+            ),
+        ];
+        cases.extend(nowhere);
+        let mut failed = Vec::new();
         for (case, change) in cases {
             let (_tmp, _, root) = pnpm_project_dir();
             let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
             change(&root);
-            assert_eq!(
+            expect_eq!(
+                failed,
                 live_copies(&root, &[&stale, &routed]).await,
                 vec![routed],
                 "{case}"
             );
         }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// A named pipe at `path`, which nothing writes to.
@@ -9231,7 +9381,6 @@ mod tests {
     /// of each directory above it, up to the home directory, which is
     /// not looked at, nor is anything above it. A file or a dangling link
     /// named `node_modules` is none.
-    #[cfg(unix)]
     #[test]
     fn test_node_modules_above_a_file_stops_at_the_home_directory() {
         let tmp = tempfile::tempdir().unwrap();
@@ -9281,7 +9430,6 @@ mod tests {
     /// version in one entry: each is kept though nothing links it, and
     /// the project is not read for them. Where one version does sit in
     /// two entries, the others are still kept as they are.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_is_judged_only_for_a_version_in_two_of_its_entries() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -9344,7 +9492,7 @@ mod tests {
             swept_below(&live, &root),
             vec![std::fs::canonicalize(&root).unwrap()]
         );
-        std::fs::remove_file(&hoisted).unwrap();
+        unlink(&hoisted);
         assert_eq!(
             live_copies(&root, &[&peers[0], &peers[1]]).await,
             vec![peers[0].clone()]
@@ -9369,7 +9517,6 @@ mod tests {
     /// hoist dir `.pnpm/node_modules`, so a package that is a real
     /// directory there loads without any link, and a hidden child of the
     /// store is not judged at all.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_copy_in_none_of_its_entries_is_always_a_live_copy() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -9397,7 +9544,6 @@ mod tests {
     /// the project reads everything below that directory, so a link in
     /// another checkout there counts. The same link is out of reach of a
     /// scan of the project alone.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_is_judged_by_the_links_below_the_outer_directory() {
         let (_tmp, base, root) = pnpm_project_dir();
@@ -9416,7 +9562,7 @@ mod tests {
         );
         let link = abs_link(&stale, &root.join("vendor/x"));
         assert_eq!(live_copies(&member, &copies).await, both);
-        std::fs::remove_file(link).unwrap();
+        unlink(&link);
 
         // A project run reads no project file above its git checkout. With
         // the member a checkout of its own, the project above it is not
@@ -9446,7 +9592,6 @@ mod tests {
     /// #2353: several pnpm stores below one scanned directory are judged
     /// from one read of its links, and a link in one project's
     /// `node_modules` keeps an entry of the other's store.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_stores_below_one_scanned_directory_share_one_sweep() {
         let (_tmp, base, root) = pnpm_project_dir();
@@ -9477,16 +9622,15 @@ mod tests {
     /// directory, with the real path it resolves to, and follows none: a
     /// link behind a link to a directory outside the tree is not read. A
     /// link whose target is not there is left out. One directory or link
-    /// more than the budget, and there is no answer.
-    #[cfg(unix)]
+    /// more than the budget, and there is no answer. The link to a file
+    /// is made where one can be (see [`can_link_files`]).
     #[test]
     fn test_links_below_lists_every_link_and_follows_none() {
         let tmp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(tmp.path()).unwrap();
         let (tree, outside) = (base.join("tree"), base.join("outside"));
         std::fs::create_dir_all(outside.join("deep")).unwrap();
-        std::fs::write(outside.join("file"), "").unwrap();
-        abs_link(&outside.join("file"), &outside.join("deep/unread"));
+        abs_link(&outside, &outside.join("deep/unread"));
         // Ten directories, the tree itself among them.
         for dir in [
             "vendor",
@@ -9500,7 +9644,6 @@ mod tests {
         let mut expected = vec![
             (tree.join(".hidden/up"), tree.clone()),
             (tree.join("chain"), outside.clone()),
-            (tree.join("dist/a/b/file"), tree.join("file")),
             (
                 tree.join("node_modules/pkg/node_modules/@s/x"),
                 tree.join("vendor"),
@@ -9509,7 +9652,10 @@ mod tests {
         ];
         abs_link(&tree, &tree.join(".hidden/up"));
         abs_link(&tree.join("vendor/dir"), &tree.join("chain"));
-        abs_link(&tree.join("file"), &tree.join("dist/a/b/file"));
+        if can_link_files() {
+            abs_link(&tree.join("file"), &tree.join("dist/a/b/file"));
+            expected.push((tree.join("dist/a/b/file"), tree.join("file")));
+        }
         abs_link(
             &tree.join("vendor"),
             &tree.join("node_modules/pkg/node_modules/@s/x"),
@@ -9526,9 +9672,10 @@ mod tests {
             Some(links)
         };
         expected.sort();
-        // Ten directories and the five links that resolve.
-        assert_eq!(found(15), Some(expected.clone()));
-        assert_eq!(found(14), None);
+        // Ten directories and the links that resolve.
+        let all = 10 + expected.len();
+        assert_eq!(found(all), Some(expected.clone()));
+        assert_eq!(found(all - 1), None);
         assert_eq!(
             links_below_sync(&tree).map(|links| links.len()),
             Some(expected.len())
@@ -9539,8 +9686,8 @@ mod tests {
     /// #2353: two copies of a package hold the same bytes when every file
     /// and link below them does, by path and content, whatever launchers
     /// sit in the `.bin` of each package's own `node_modules`. A copy that
-    /// cannot be read through is never the same as another.
-    #[cfg(unix)]
+    /// cannot be read through is never the same as another. The link is
+    /// made where one to a file can be (see [`can_link_files`]).
     #[test]
     fn test_same_package_bytes_compares_every_file_and_link() {
         let tmp = tempfile::tempdir().unwrap();
@@ -9550,7 +9697,9 @@ mod tests {
             std::fs::create_dir_all(dir.join("lib/node_modules/inner")).unwrap();
             std::fs::write(dir.join("lib/index.js"), "module.exports = 1\n").unwrap();
             std::fs::write(dir.join("lib/node_modules/inner/index.js"), "inner\n").unwrap();
-            std::os::unix::fs::symlink("lib/index.js", dir.join("main.js")).unwrap();
+            if can_link_files() {
+                file_link("lib/index.js", &dir.join("main.js"));
+            }
             std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
             std::fs::write(dir.join("node_modules/.bin/dep"), name).unwrap();
             std::fs::create_dir_all(dir.join("node_modules/bundled")).unwrap();
@@ -9564,7 +9713,7 @@ mod tests {
         assert!(!same_package_bytes_sync(std::iter::empty::<&Path>()));
 
         type Change = fn(&Path);
-        let changes: [(&str, Change); 8] = [
+        let mut changes: Vec<(&str, Change)> = vec![
             ("other bytes in a dependency the package bundles", |b| {
                 std::fs::write(b.join("node_modules/bundled/index.js"), "other\n").unwrap()
             }),
@@ -9580,18 +9729,21 @@ mod tests {
             ("a file under another name", |b| {
                 std::fs::rename(b.join("lib/index.js"), b.join("lib/main.js")).unwrap()
             }),
-            ("a link to another target", |b| {
+        ];
+        if can_link_files() {
+            changes.push(("a link to another target", |b| {
                 std::fs::remove_file(b.join("main.js")).unwrap();
-                std::os::unix::fs::symlink("lib/other.js", b.join("main.js")).unwrap();
-            }),
-            ("a file in place of a link", |b| {
+                file_link("lib/other.js", &b.join("main.js"));
+            }));
+            changes.push(("a file in place of a link", |b| {
                 std::fs::remove_file(b.join("main.js")).unwrap();
                 std::fs::write(b.join("main.js"), "lib/index.js").unwrap();
-            }),
-            ("a copy that is not there", |b| {
-                std::fs::remove_dir_all(b).unwrap()
-            }),
-        ];
+            }));
+        }
+        // Last: it leaves no copy to take away before the next one.
+        changes.push(("a copy that is not there", |b| {
+            std::fs::remove_dir_all(b).unwrap()
+        }));
         for (case, change) in changes {
             std::fs::remove_dir_all(&b).unwrap();
             let b = copy("b");
@@ -9648,11 +9800,8 @@ mod tests {
     /// nothing is left out. Each case changes one thing about the store of
     /// [`pnpm_hosted_route_leftover`], whose leftover is left out as it
     /// stands.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_that_cannot_be_judged_keeps_every_entry() {
-        use std::os::unix::fs::PermissionsExt;
-
         type Change = Box<dyn Fn(&Path)>;
         let record = |from: &'static str, to: &'static str| -> Change {
             Box::new(move |root: &Path| {
@@ -9814,34 +9963,37 @@ mod tests {
                 }),
             ),
             (
-                "a link to a file outside the project below an empty node_modules",
-                Box::new(|root: &Path| {
-                    let shared = beside(root);
-                    std::fs::create_dir_all(shared.join("node_modules")).unwrap();
-                    std::fs::create_dir_all(shared.join("lib/deep")).unwrap();
-                    std::fs::write(shared.join("lib/deep/gen.js"), "").unwrap();
-                    abs_link(
-                        &shared.join("lib/deep/gen.js"),
-                        &root.join("scripts/gen.js"),
-                    );
-                }),
-            ),
-            (
-                "a link into the store that names none of its entries",
-                Box::new(|root: &Path| {
-                    abs_link(
-                        &root.join("node_modules/.pnpm/lock.yaml"),
-                        &root.join("vendor/lock.yaml"),
-                    );
-                }),
-            ),
-            (
                 "no link into the store",
-                Box::new(|root: &Path| {
-                    std::fs::remove_file(root.join("node_modules/minimist")).unwrap()
-                }),
+                Box::new(|root: &Path| unlink(&root.join("node_modules/minimist"))),
             ),
         ];
+        if can_link_files() {
+            let to_a_file: Vec<(&str, Change)> = vec![
+                (
+                    "a link to a file outside the project below an empty node_modules",
+                    Box::new(|root: &Path| {
+                        let shared = beside(root);
+                        std::fs::create_dir_all(shared.join("node_modules")).unwrap();
+                        std::fs::create_dir_all(shared.join("lib/deep")).unwrap();
+                        std::fs::write(shared.join("lib/deep/gen.js"), "").unwrap();
+                        abs_link(
+                            &shared.join("lib/deep/gen.js"),
+                            &root.join("scripts/gen.js"),
+                        );
+                    }),
+                ),
+                (
+                    "a link into the store that names none of its entries",
+                    Box::new(|root: &Path| {
+                        abs_link(
+                            &root.join("node_modules/.pnpm/lock.yaml"),
+                            &root.join("vendor/lock.yaml"),
+                        );
+                    }),
+                ),
+            ];
+            cases.extend(to_a_file);
+        }
         // macOS reaches the data volume under `/System/Volumes/Data` as
         // well, and `canonicalize` keeps that spelling. Only where the
         // temp dir is on that volume.
@@ -9863,10 +10015,12 @@ mod tests {
                 ));
             }
         }
+        let mut failed = Vec::new();
         for (case, change) in cases {
             let (_tmp, _, root) = pnpm_project_dir();
             let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);
-            assert_eq!(
+            expect_eq!(
+                failed,
                 live_copies(&root, &[&stale, &routed]).await,
                 vec![routed.clone()],
                 "{case}: before the change"
@@ -9878,12 +10032,14 @@ mod tests {
                 .filter(|copy| copy.exists())
                 .map(|copy| (*copy).clone())
                 .collect();
-            assert_eq!(
+            expect_eq!(
+                failed,
                 live_copies(&root, &kept.iter().collect::<Vec<_>>()).await,
                 kept,
                 "{case}"
             );
         }
+        assert!(failed.is_empty(), "{failed:#?}");
 
         // A scanned directory that neither holds the project nor lies in
         // it, and a crawl that scans no project directory (`--global`).
@@ -9905,44 +10061,50 @@ mod tests {
         // all the same): one below the project, and one that the target
         // of a link lies behind. That target is a file outside the
         // project, which keeps every entry by itself on a machine with a
-        // `node_modules` above the temp dir.
-        let mut locked_dirs = vec![(
-            "an unreadable directory below the project",
-            "ws/app/dist/private",
-            None,
-        )];
-        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-        let home = crate::utils::repo_root::home();
-        let above_temp =
-            node_modules_above_sync(&temp.join("x/file"), home.as_deref(), &mut HashSet::new());
-        if above_temp == Some(false) {
-            locked_dirs.push((
-                "a link whose target lies behind an unreadable directory",
-                "locked",
-                Some(("locked/file", "ws/app/vendor/x")),
-            ));
-        }
-        for (case, locked, link) in locked_dirs {
-            let (_tmp, base, root) = pnpm_project_dir();
-            let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
-            let locked = base.join(locked);
-            std::fs::create_dir_all(&locked).unwrap();
-            std::fs::write(locked.join("file"), "").unwrap();
-            if let Some((target, link)) = link {
-                std::fs::write(base.join(target), "").unwrap();
-                abs_link(&base.join(target), &base.join(link));
+        // `node_modules` above the temp dir. Unix alone: Windows has no
+        // mode bits to take a directory away with.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut locked_dirs = vec![(
+                "an unreadable directory below the project",
+                "ws/app/dist/private",
+                None,
+            )];
+            let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let home = crate::utils::repo_root::home();
+            let above_temp =
+                node_modules_above_sync(&temp.join("x/file"), home.as_deref(), &mut HashSet::new());
+            if above_temp == Some(false) {
+                locked_dirs.push((
+                    "a link whose target lies behind an unreadable directory",
+                    "locked",
+                    Some(("locked/file", "ws/app/vendor/x")),
+                ));
             }
-            assert_eq!(
-                live_copies(&root, &[&stale, &routed]).await,
-                vec![routed.clone()],
-                "{case}: while it can be read"
-            );
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let unreadable = std::fs::read_dir(&locked).is_err();
-            let kept = live_copies(&root, &[&stale, &routed]).await;
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-            if unreadable {
-                assert_eq!(kept, vec![stale, routed], "{case}");
+            for (case, locked, link) in locked_dirs {
+                let (_tmp, base, root) = pnpm_project_dir();
+                let (_, stale, routed) = pnpm_hosted_route_leftover(&root);
+                let locked = base.join(locked);
+                std::fs::create_dir_all(&locked).unwrap();
+                std::fs::write(locked.join("file"), "").unwrap();
+                if let Some((target, link)) = link {
+                    std::fs::write(base.join(target), "").unwrap();
+                    abs_link(&base.join(target), &base.join(link));
+                }
+                assert_eq!(
+                    live_copies(&root, &[&stale, &routed]).await,
+                    vec![routed.clone()],
+                    "{case}: while it can be read"
+                );
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let unreadable = std::fs::read_dir(&locked).is_err();
+                let kept = live_copies(&root, &[&stale, &routed]).await;
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+                if unreadable {
+                    assert_eq!(kept, vec![stale, routed], "{case}");
+                }
             }
         }
     }
@@ -9956,7 +10118,6 @@ mod tests {
     /// beside it. The store is judged from there: the leftover is left
     /// out, and a link in a member's own modules dir keeps it. Without the
     /// setting the root is not known, and every entry is kept.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_under_a_nested_modules_dir_is_judged_from_the_root() {
         for (settings, text) in [
@@ -9989,7 +10150,7 @@ mod tests {
                 both,
                 "{settings}: linked"
             );
-            std::fs::remove_file(link).unwrap();
+            unlink(&link);
 
             // A member that is not on disk at the root either.
             std::fs::write(
@@ -10019,7 +10180,6 @@ mod tests {
     /// (measured with `sub/node_modules` on 9.15.9 and 10.11.1). The record
     /// in the modules dir names the store, so the store is judged; a
     /// record that names another one, or none, keeps every entry.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_beside_a_modules_dir_that_holds_its_record_is_judged() {
         let (_tmp, _, root) = pnpm_project_dir();
@@ -10055,7 +10215,7 @@ mod tests {
         assert_eq!(live_copies(&root, &copies).await, vec![routed.clone()]);
         let link = abs_link(&stale, &member_nm.join("old"));
         assert_eq!(live_copies(&root, &copies).await, both);
-        std::fs::remove_file(link).unwrap();
+        unlink(&link);
         record("../../elsewhere/.pnpm");
         assert_eq!(live_copies(&root, &copies).await, both);
     }
@@ -10067,7 +10227,6 @@ mod tests {
     /// leftover that only the worktree's member links stays a copy. From
     /// the main checkout, which the worktree is no part of, nothing links
     /// the leftover.
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_pnpm_store_of_another_checkout_keeps_every_entry() {
         let (_tmp, base, main) = pnpm_project_dir();
@@ -10091,17 +10250,171 @@ mod tests {
         );
     }
 
-    /// #2353: pnpm links directories with junctions on Windows, which the
-    /// sweep does not read, so nothing is left out there.
+    /// #2353: pnpm on Windows records the virtual store by its absolute
+    /// path, where every other platform gets the path from the modules
+    /// dir (`writeModulesManifest` of pnpm 9.15.9 and 11.27.0). A record
+    /// that names the store that way is the store's, however the path is
+    /// spelled (a temp dir is often spelled by a short name there), and
+    /// one that names another directory is not.
+    #[tokio::test]
+    async fn test_pnpm_store_its_record_names_by_an_absolute_path_is_judged() {
+        let (_tmp, base, root) = pnpm_project_dir();
+        let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);
+        let record = |store: &Path| {
+            let named = serde_json::to_string(store.to_str().unwrap()).unwrap();
+            let record = PNPM_ISOLATED_RECORD.replace(
+                r#""virtualStoreDir":".pnpm""#,
+                &format!(r#""virtualStoreDir":{named}"#),
+            );
+            assert_ne!(record, PNPM_ISOLATED_RECORD);
+            std::fs::write(nm.join(".modules.yaml"), record).unwrap();
+        };
+        let copies: [&PathBuf; 2] = [&stale, &routed];
+
+        record(&nm.join(".pnpm"));
+        assert_eq!(live_copies(&root, &copies).await, vec![routed.clone()]);
+        let elsewhere = base.join("elsewhere/.pnpm");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        record(&elsewhere);
+        assert_eq!(live_copies(&root, &copies).await, vec![stale, routed]);
+    }
+
+    /// #2353: pnpm links a directory on Windows with a symbolic link where
+    /// it may make one and with a junction where it may not (pnpm 11 and
+    /// 12 write relative symbolic links on a CI runner). The stores of the
+    /// other tests are linked with junctions there; this one is linked as
+    /// that runner's are, and its record names the store by its absolute
+    /// path. The leftover is left out, and a link to it keeps it. Needs
+    /// the privilege to make a symbolic link.
     #[cfg(windows)]
     #[tokio::test]
-    async fn test_pnpm_store_leftovers_are_kept_on_windows() {
+    async fn test_pnpm_store_linked_with_symbolic_links_is_judged_on_windows() {
+        use std::os::windows::fs::symlink_dir;
+
         let (_tmp, _, root) = pnpm_project_dir();
-        let (nm, stale, routed) = pnpm_hosted_route_leftover(&root);
+        let (nm, store) = pnpm_install(&root, &[]);
+        let named = serde_json::to_string(store.to_str().unwrap()).unwrap();
+        std::fs::write(
+            nm.join(".modules.yaml"),
+            PNPM_ISOLATED_RECORD.replace(
+                r#""virtualStoreDir":".pnpm""#,
+                &format!(r#""virtualStoreDir":{named}"#),
+            ),
+        )
+        .unwrap();
+        let stale = pnpm_entry(&store, "minimist@1.2.2", "minimist", "1.2.2");
+        let routed = pnpm_entry(&store, ROUTED_ENTRY, "minimist", "1.2.2");
+        let importer = nm.join("minimist");
+        let linked = format!(r".pnpm\{ROUTED_ENTRY}\node_modules\minimist");
+        if symlink_dir(linked, &importer).is_err() {
+            eprintln!("no privilege to make a symbolic link: nothing to judge");
+            return;
+        }
+        let copies: [&PathBuf; 3] = [&importer, &stale, &routed];
+
         assert_eq!(
-            live_copies(&root, &[&nm.join("minimist"), &stale, &routed]).await,
-            vec![nm.join("minimist"), stale, routed]
+            live_copies(&root, &copies).await,
+            vec![importer.clone(), routed.clone()]
         );
+        let stray = root.join("vendor").join("old");
+        std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+        symlink_dir(
+            r"..\node_modules\.pnpm\minimist@1.2.2\node_modules\minimist",
+            &stray,
+        )
+        .unwrap();
+        assert_eq!(
+            live_copies(&root, &copies).await,
+            vec![importer.clone(), stale.clone(), routed.clone()]
+        );
+        unlink(&stray);
+        assert_eq!(
+            live_copies(&root, &copies).await,
+            vec![importer.clone(), routed.clone()]
+        );
+    }
+
+    /// #2353: a link leads nowhere when its target is not there, when a
+    /// level of the path to it is a file, and when it loops. Each is made
+    /// here and resolved, and the error is the one named: the links are
+    /// symbolic links on Unix and junctions on Windows, where the codes
+    /// are `ERROR_FILE_NOT_FOUND`, `ERROR_PATH_NOT_FOUND` (twice) and
+    /// `ERROR_CANT_RESOLVE_FILENAME`.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn test_links_that_lead_nowhere_fail_with_the_errors_read_as_such() {
+        #[cfg(unix)]
+        let (missing, no_directory, through_a_file, looping) =
+            (libc::ENOENT, libc::ENOENT, libc::ENOTDIR, libc::ELOOP);
+        #[cfg(windows)]
+        let (missing, no_directory, through_a_file, looping) = (2, 3, 3, 1921);
+        let tmp = tempfile::tempdir().unwrap();
+        let base: PathBuf = tmp.path().components().collect();
+        std::fs::write(base.join("file"), "").unwrap();
+        let mut failed = Vec::new();
+        for (case, link, target, code) in [
+            ("a target that is not there", "missing", "nowhere", missing),
+            (
+                "a target in a directory that is not there",
+                "no-directory",
+                "gone/nowhere",
+                no_directory,
+            ),
+            (
+                "a path through a file",
+                "through-a-file",
+                "file/child",
+                through_a_file,
+            ),
+            ("a link to itself", "loop", "loop", looping),
+        ] {
+            let link = base.join(link);
+            rel_link(target, &link);
+            let error = std::fs::canonicalize(&link).unwrap_err();
+            expect_eq!(
+                failed,
+                error.raw_os_error(),
+                Some(code),
+                "{case}: {error:?}"
+            );
+            expect_eq!(failed, leads_nowhere(&error), true, "{case}: {error:?}");
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// #2353: no other failure says that a link leads nowhere. One that
+    /// cannot be told (a directory this user may not search, a drive or a
+    /// network path that cannot be reached, a link Windows may not follow)
+    /// leaves the answer unknown, and every entry is kept.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn test_leads_nowhere_is_no_other_failure() {
+        #[cfg(unix)]
+        let (nowhere, unknown) = (
+            vec![libc::ENOENT, libc::ENOTDIR, libc::ELOOP],
+            vec![libc::EACCES, libc::EIO, libc::ENAMETOOLONG, libc::ETIMEDOUT],
+        );
+        // By name: not found (file, path), a directory link to a file, a
+        // loop; then access denied, no such drive, a sharing violation, a
+        // network path and a share that cannot be reached, a name that is
+        // no name, a link the system may not follow, and a link of a kind
+        // that is switched off.
+        #[cfg(windows)]
+        let (nowhere, unknown) = (
+            vec![2, 3, 267, 1921],
+            vec![5, 15, 32, 53, 67, 123, 1920, 1463],
+        );
+        for code in nowhere {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(leads_nowhere(&error), "{error:?}");
+        }
+        for code in unknown {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(!leads_nowhere(&error), "{error:?}");
+        }
+        // Windows goes by the code alone, not by the kind `std` gives it.
+        let unnamed = std::io::Error::new(std::io::ErrorKind::NotFound, "no code");
+        assert_eq!(leads_nowhere(&unnamed), cfg!(not(windows)));
     }
 
     /// #599: Bun never prunes `.bun`. After an in-place `bun install` that
