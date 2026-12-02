@@ -101,8 +101,13 @@ pub struct SidecarAdvisory {
 /// a non-breaking change; renaming or removing one is breaking.
 ///
 /// Current set (one per real-world scenario we surface):
-/// * `PypiRecordStale` — we didn't rewrite `.dist-info/RECORD`;
-///   `pip check` may flag inconsistency.
+/// * `PypiRecordStale` — `.dist-info/RECORD` rows of patched files were
+///   left describing other bytes (no `RECORD`, a row that was not about
+///   the pre-patch file, a copy conda built, a failed write): tools that
+///   verify an install against it report those files as modified.
+/// * `PypiReinstallReverts` — a patched copy in a conda or pixi prefix
+///   whose `RECORD` is in line: a reinstall by pixi, conda or pip restores
+///   the upstream files, and with them the unpatched code.
 /// * `GemBundleInstallReverts` — `bundle install --redownload`
 ///   will overwrite patched gem files with the cached `.gem`.
 /// * `GoModVerifyFails` — `go mod verify` will report a hash
@@ -130,6 +135,7 @@ pub struct SidecarAdvisory {
 #[serde(rename_all = "snake_case")]
 pub enum SidecarAdvisoryCode {
     PypiRecordStale,
+    PypiReinstallReverts,
     GemBundleInstallReverts,
     GoModVerifyFails,
     NugetSignedPackageTampered,
@@ -192,14 +198,14 @@ mod tests {
             advisory: Some(SidecarAdvisory {
                 code: SidecarAdvisoryCode::PypiRecordStale,
                 severity: SidecarSeverity::Warning,
-                message: "PyPI: run `pip check`...".to_string(),
+                message: "PyPI: RECORD was not rewritten...".to_string(),
             }),
         };
         let v: serde_json::Value = serde_json::to_value(&r).unwrap();
         let adv = v.get("advisory").expect("advisory should be present");
         assert_eq!(adv["code"], "pypi_record_stale");
         assert_eq!(adv["severity"], "warning");
-        assert_eq!(adv["message"], "PyPI: run `pip check`...");
+        assert_eq!(adv["message"], "PyPI: RECORD was not rewritten...");
     }
 
     #[test]
@@ -218,6 +224,10 @@ mod tests {
     fn advisory_code_tags_are_snake_case() {
         let cases = [
             (SidecarAdvisoryCode::PypiRecordStale, "pypi_record_stale"),
+            (
+                SidecarAdvisoryCode::PypiReinstallReverts,
+                "pypi_reinstall_reverts",
+            ),
             (
                 SidecarAdvisoryCode::GemBundleInstallReverts,
                 "gem_bundle_install_reverts",

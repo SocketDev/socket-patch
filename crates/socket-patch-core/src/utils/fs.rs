@@ -945,6 +945,18 @@ pub(crate) fn stage_blocking(
     attrs: &StageAttrs,
     sync: StageSync,
 ) -> std::io::Result<Staged> {
+    stage_blocking_as(dest, ".socket-stage-", content, attrs, sync)
+}
+
+/// [`stage_blocking`] with the stage named `<prefix><file name>-<uuid>`:
+/// for a caller that must tell its stages from every other's by name.
+pub(crate) fn stage_blocking_as(
+    dest: &Path,
+    prefix: &str,
+    content: &[u8],
+    attrs: &StageAttrs,
+    sync: StageSync,
+) -> std::io::Result<Staged> {
     use std::io::Write as _;
     let perms = match &attrs.mode {
         StageMode::Default => None,
@@ -957,7 +969,7 @@ pub(crate) fn stage_blocking(
         #[cfg(not(unix))]
         StageMode::ReadOnly => None,
     };
-    let stage = stage_path(dest, ".socket-stage-");
+    let stage = stage_path(dest, prefix);
 
     // `create_new` failing leaves no stage to clean up; every step after it
     // does, so they share one error arm.

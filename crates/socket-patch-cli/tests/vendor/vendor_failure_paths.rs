@@ -1515,3 +1515,189 @@ fn vendor_revert_in_a_member_with_its_own_manifest_is_not_refused() {
     let (code, env) = vendor_cli(&member, &["--revert"]);
     assert_eq!(code, 0, "{env:#}");
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// archive limits
+// ─────────────────────────────────────────────────────────────────────
+
+const MIB: usize = 1024 * 1024;
+
+/// `len` bytes gzip cannot shrink. A fixture of zeros alone is a few
+/// kilobytes on disk, which past 64 MiB unpacked is a bomb by the ratio
+/// rule; an honest large package is large on disk too.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// `members` as an npm tarball, one 512-byte header and the padded content
+/// for each, in order.
+fn npm_tarball(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::default(),
+    ));
+    for (name, bytes) in members {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_cksum();
+        builder.append_data(&mut header, name, *bytes).unwrap();
+    }
+    builder.into_inner().unwrap().finish().unwrap()
+}
+
+/// Put `tgz` where the fixture's vendored tarball is, with the ledger's
+/// fingerprint and the lock's integrity following it: a tampered tarball
+/// whose whole-file checks all pass, so only its contents can give it away.
+fn replace_committed_tarball(fx: &NpmFixture, tgz: &[u8]) {
+    use sha2::{Digest as _, Sha256};
+    std::fs::write(fx.tgz_path(), tgz).unwrap();
+    let mut state: Value = serde_json::from_slice(&std::fs::read(fx.state_path()).unwrap())
+        .expect("state.json parses");
+    let artifact = &mut state["entries"][PURL]["artifact"];
+    artifact["sha256"] = json!(hex::encode(Sha256::digest(tgz)));
+    if !artifact["size"].is_null() {
+        artifact["size"] = json!(tgz.len());
+    }
+    std::fs::write(fx.state_path(), serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    let mut lock: Value = serde_json::from_slice(&fx.lock_bytes()).unwrap();
+    lock["packages"]["node_modules/left-pad"]["integrity"] = json!(sri_of(tgz));
+    std::fs::write(fx.lock_path(), serde_json::to_vec_pretty(&lock).unwrap()).unwrap();
+}
+
+/// #2197: a package of 73 MiB in files of 14 MiB each. The tarball reader
+/// stopped at 64 MiB unpacked and 16 MiB for one file, and `vendor` said
+/// the service's tarball "does not carry the patched files". It is vendored
+/// and checks clean.
+#[test]
+fn a_package_past_the_old_64_mib_limit_is_vendored_and_checked() {
+    let fx = npm_fixture();
+    let dist = fx.root().join("node_modules/left-pad/dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    for chunk in 1..=5 {
+        std::fs::write(dist.join(format!("chunk{chunk}.js")), vec![b' '; 14 * MIB]).unwrap();
+    }
+    // What makes the tarball as large on disk as an honest one.
+    std::fs::write(dist.join("assets.bin"), noise(MIB)).unwrap();
+
+    let (code, env) = vendor_cli(fx.root(), &[]);
+    assert_eq!(code, 0, "{env:#}");
+    assert_eq!(env["summary"]["applied"], 1, "{env:#}");
+    let on_disk = std::fs::metadata(fx.tgz_path()).unwrap().len();
+    assert!(on_disk > MIB as u64, "the tarball is committed: {on_disk}");
+    let (code, env) = vendor_cli(fx.root(), &["--check"]);
+    assert_eq!(code, 0, "{env:#}");
+}
+
+/// A tarball that unpacks to more than its own size allows is refused for
+/// that, by a message that names the limit and what the tarball unpacks to,
+/// not as one that "does not carry the patched files": 80 MiB of one byte
+/// make a tarball of some 80 KiB, which may unpack to 64 MiB.
+#[test]
+fn a_served_tarball_past_what_its_size_allows_is_refused_as_too_large() {
+    let fx = npm_fixture();
+    std::fs::write(
+        fx.root().join("node_modules/left-pad/pad.bin"),
+        vec![0u8; 80 * MIB],
+    )
+    .unwrap();
+
+    let (code, env) = vendor_cli(fx.root(), &[]);
+    assert_eq!(code, 1, "{env:#}");
+    let failed = find_event(&env, "failed", None);
+    let error = failed["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains(
+            "the patch service's tarball for left-pad@1.3.0 cannot be checked: it unpacks to \
+             at least 81 MiB, over 100 times its own size ("
+        ) && error.contains("KiB) and the 64 MiB every archive may use"),
+        "{env:#}"
+    );
+    assert!(!error.contains("does not carry"), "{env:#}");
+    assert!(!fx.tgz_path().exists(), "nothing is committed");
+    assert_eq!(fx.lock_bytes(), fx.original_lock, "the lock is untouched");
+}
+
+/// #2330: a committed tarball with a second `package/index.js`, holding
+/// the original file, exactly 64 MiB into its tar stream. Every installer
+/// extracts it over the patched file. The check stopped reading at 64 MiB
+/// and took the end of its input for the end of the archive, so it reported
+/// the tarball verified. It is `vendor_artifact_non_canonical` now, the
+/// same tarball without the second entry checks clean, and a tarball past
+/// a limit is too large, with the limit named, never one read up to it.
+#[test]
+fn check_sees_a_second_entry_where_the_old_limit_fell() {
+    let fx = npm_fixture();
+    let (code, env) = vendor_cli(fx.root(), &[]);
+    assert_eq!(code, 0, "{env:#}");
+
+    let manifest = br#"{"name":"left-pad","version":"1.3.0"}"#;
+    let filler = noise(MIB);
+    // Two blocks each for the manifest and the patched file, the filler's
+    // 2049, and a pad with its header up to the 64 MiB mark.
+    let pad = vec![0u8; 64 * MIB - 4 * 512 - (MIB + 512) - 512];
+    let mut members: Vec<(&str, &[u8])> = vec![
+        ("package/package.json", manifest),
+        ("package/index.js", PATCHED_INDEX),
+        ("package/assets.bin", &filler),
+        ("package/pad.bin", &pad),
+    ];
+
+    replace_committed_tarball(&fx, &npm_tarball(&members));
+    let (code, env) = vendor_cli(fx.root(), &["--check"]);
+    assert_eq!(code, 0, "a large tarball with one index.js: {env:#}");
+
+    members.push(("package/index.js", ORIG_INDEX));
+    let shadowed = npm_tarball(&members);
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(&shadowed[..]));
+    let second_entry = tar.entries().unwrap().last().unwrap().unwrap();
+    assert_eq!(
+        second_entry.raw_header_position(),
+        64 * MIB as u64,
+        "where the old limit fell"
+    );
+    replace_committed_tarball(&fx, &shadowed);
+    let (code, env) = vendor_cli(fx.root(), &["--check"]);
+    assert_eq!(code, 1, "{env:#}");
+    let failed = find_event(&env, "failed", Some("vendor_check_failed"));
+    assert!(
+        failed["reason"]
+            .as_str()
+            .is_some_and(|m| m.contains("(vendor_artifact_non_canonical)")),
+        "{env:#}"
+    );
+
+    // The second entry behind 80 MiB of padding in a tarball of some
+    // 80 KiB: past what a tarball that small may unpack to.
+    let zeros = vec![0u8; 80 * MIB];
+    replace_committed_tarball(
+        &fx,
+        &npm_tarball(&[
+            ("package/package.json", manifest),
+            ("package/index.js", PATCHED_INDEX),
+            ("package/pad.bin", &zeros),
+            ("package/index.js", ORIG_INDEX),
+        ]),
+    );
+    let (code, env) = vendor_cli(fx.root(), &["--check"]);
+    assert_eq!(code, 1, "{env:#}");
+    let failed = find_event(&env, "failed", Some("vendor_check_failed"));
+    let reason = failed["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains(
+            "is past the limits archives are read within: it unpacks to at least 81 MiB, over \
+             100 times its own size ("
+        ) && reason.contains("(vendor_artifact_too_large), so its contents were not checked"),
+        "{env:#}"
+    );
+}

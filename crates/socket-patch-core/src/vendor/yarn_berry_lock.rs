@@ -420,9 +420,10 @@ impl NpmLockBackend for YarnBerryBackend {
         // resolver's implicit `node-gyp` dependency (#737). A tarball
         // without a readable manifest keeps the registry's fields (yarn
         // cannot install it either way).
-        let tarball_manifest = crate::patch::package::read_archive_bytes_to_map(&tgz_bytes)
+        let tarball_manifest = crate::patch::package::read_archive_member(&tgz_bytes, PACKAGE_JSON)
             .ok()
-            .and_then(|members| serde_json::from_slice::<Value>(members.get(PACKAGE_JSON)?).ok())
+            .flatten()
+            .and_then(|manifest| serde_json::from_slice::<Value>(&manifest).ok())
             .filter(Value::is_object);
         // The exact entry yarn 4 emits for a resolutions-driven `file:`
         // tarball (the B3 fixture shape), fields in yarn's order (#697).

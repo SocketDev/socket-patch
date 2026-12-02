@@ -25,14 +25,14 @@ discovery and tarball endpoints are local test servers.
 | 8.0.0, 8.15.9 | 16.20.2 | 6.0, per-peer package resolutions |
 | 9.0.0, 9.15.9 | 24.11.1 | 9.0, packages/snapshots split |
 | 10.0.0, 10.33.0, 10.34.5 | 24.11.1 | 9.0 |
-| 11.0.0, 11.27.0, 12.0.0, 12.4.2 | 24.11.1 | 9.0, hosted URLs require lockfile trust or the registry route |
+| 11.0.0, 11.0.3, 11.27.0, 11.29.0, 12.0.0, 12.4.2, 12.25.1 | 24.11.1 | 9.0, hosted URLs require lockfile trust or the registry route |
 
 This samples each released major from 1 through 12 and important major
 boundaries; it is not an exhaustive test of every historical patch release or
 future release. Pre-lockfile releases cannot use hosted lockfile redirection.
 Vendored mode has a separate compatibility contract in `docs/ecosystems.md`.
 
-The 24 supported versions exercise scan and explicit-UUID hosted entry points, idempotency,
+The 27 supported versions exercise scan and explicit-UUID hosted entry points, idempotency,
 warm installs, verified VEX, a clean reinstall, a fresh frozen install with a
 dead registry and empty store, an ordinary install, byte-exact rollback,
 lock-only discovery, and rejection of tampered hosted tarballs. pnpm >=6 also
@@ -45,6 +45,21 @@ unchanged and no successful redirect recorded. Its installer removes the
 hosted URL even on a frozen install. For early shrinkwrapVersion 3 locks with
 no positive minor version, upgrade to a tested release (1.43.1 or newer) and
 regenerate the lock before redirecting, or use installed-file agent mode.
+
+The same matrix runs the vendored suite (`e2e_vendor_pnpm_build`) on each
+version. One of its cells puts the lock back as it was while the overrides
+stay, lets a plain `pnpm install` write the lock again, and expects `vex` to
+attest once more. pnpm 11.0.0 to 11.0.2 are the exception: they write the
+entry of a `file:` tarball without its `tarball` (measured: 11.0.2 drops it,
+11.0.3 keeps it, as do 9.0.0 to 10.34.9 and 12.0.0 on). A frozen install of
+that lock from an empty store then fails (`ERR_PNPM_TARBALL_INTEGRITY` online,
+no tarball offline), so the cell expects `vex` to omit the patch as
+`vendor_unwired` there, and the matrix pins 11.0.0 and 11.0.3 as the two sides
+of the boundary. The lock reader takes such an entry for the vendored one
+it is (by its key, with an integrity and no tarball), not for a `file:`
+directory of the user's: the patch is not attested, `scan --prune` keeps
+it, and running the scan again writes the entry back. Before that, a prune
+on a checkout with no installed tree reverted the patch.
 
 Captured locks under `crates/socket-patch-core/tests/fixtures/pnpm-hosted/`
 keep grammar coverage in ordinary offline tests. Additional tests cover
@@ -388,8 +403,21 @@ one. `pnpm prune` removes the entry at once (measured on 11.29.0 and
 12.25.1, on the registry route), and a clean `node_modules` has no such
 entry.
 
-Windows is judged the same way. Measured with pnpm 11 and 12 on a
-`windows-latest` CI runner, on the registry route, in the workspace of the
+A link that leads out of the scanned directory is followed. Measured in a
+Bazel 9.3.2 workspace that links about 1,200 packages with aspect_rules_js
+3.6.0: the `bazel-bin`, `bazel-out`, `bazel-testlogs` and `bazel-<name>`
+links lead into the output tree, which holds about 7,000 directories and
+6,700 links, and from there into the contents of the external repositories
+(about 9,200 directories). After a vendored scan and the `pnpm install`
+over the existing `node_modules`, `vex` reads all of it and attests without
+a warning; a link to the upstream entry in `bazel-bin`, in an external
+repository's contents, or in a `node_modules` above the output tree's
+workspace directory brings the warning back.
+
+Windows is judged the same way, but for a link that leads out of the
+scanned directory to a directory: it is not followed there, and keeps
+every entry. Measured with pnpm 11 and 12 on a `windows-latest` CI runner,
+on the registry route, in the workspace of the
 `*_in_place_install_is_judged_by_every_link` legs below:
 
 - The install leaves the same entries. `leaf@1.0.0` stays beside
@@ -427,8 +455,9 @@ Every other failure keeps every entry: access that is denied, a network
 path that cannot be reached, a link Windows may not follow. So does a
 link whose target names a drive or a share that is not there, whatever
 it fails with: a mapped drive is there for one session and not for
-another (`test_link_into_a_drive_that_is_not_there_does_not_lead_nowhere`
-prints the code). Not measured: the code for a junction to a file. The
+another (`test_link_into_a_drive_that_is_not_there_does_not_lead_nowhere`,
+where a junction into such a drive can be made). Not measured: the code
+for a junction to a file. The
 identity of a file, which tells the store from another spelling of its
 path, is the serial number of its volume and its index there, read from
 a handle that is opened without access to what the file holds. A
