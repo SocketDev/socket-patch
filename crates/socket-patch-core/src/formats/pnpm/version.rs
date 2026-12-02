@@ -265,8 +265,10 @@ pub fn pinned_override_sources(package_json: Option<&str>) -> Vec<(OverrideSourc
 /// (`node_modules/.modules.yaml`) and the one package.json's
 /// `packageManager` pins, the two the pnpm major is read from
 /// (`pinned_pnpm_major`), here at the precision the override maps need.
-/// A pin whose version reaches across a boundary (`pnpm@10`) carries
-/// `None`; one that names no version is left out.
+/// Only one exact version names a release: pnpm writes nothing else into
+/// its record, and it does not switch to a `packageManager` such as
+/// `pnpm@10` ("not a valid version"; it installs with the pnpm that
+/// runs).
 ///
 /// With the lock off nothing fails when an override is declared where a
 /// pnpm does not read it: it installs the registry release and exits 0.
@@ -279,13 +281,14 @@ pub fn pinned_override_sources(package_json: Option<&str>) -> Vec<(OverrideSourc
 pub(crate) fn governing_override_sources(
     package_json: Option<&str>,
     modules_yaml: Option<&str>,
-) -> Vec<(Option<OverrideSource>, String)> {
+) -> Vec<(OverrideSource, String)> {
     const GOVERNING: [&str; 2] = ["node_modules/.modules.yaml", "package.json packageManager"];
     pnpm_pins(package_json, modules_yaml)
         .into_iter()
         .filter(|(source, _)| GOVERNING.contains(source))
         .filter_map(|(source, spec)| {
-            let reads = OverrideSource::of(version_bounds(&spec)?);
+            let (lo, hi) = version_bounds(&spec)?;
+            let reads = OverrideSource::of((lo, hi)).filter(|_| lo == hi)?;
             Some((reads, format!("pnpm@{spec} ({source})")))
         })
         .collect()
@@ -697,6 +700,8 @@ mod tests {
     /// name what may install, not what does.
     #[test]
     fn the_governing_pnpm_releases_are_the_install_record_and_the_pin() {
+        use OverrideSource::{Manifest, ManifestElseWorkspace, Workspace};
+
         let pm = |spec: &str| format!("{{\"packageManager\":\"pnpm@{spec}\"}}");
         let sources = |package_json: Option<&str>, modules_yaml: Option<&str>| {
             governing_override_sources(package_json, modules_yaml)
@@ -705,16 +710,11 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for (spec, want) in [
-            ("8.15.9", Some(OverrideSource::Manifest)),
-            ("10.5.0", Some(OverrideSource::Manifest)),
-            ("10.5.1", Some(OverrideSource::ManifestElseWorkspace)),
-            (
-                "10.28.0+sha512.abc",
-                Some(OverrideSource::ManifestElseWorkspace),
-            ),
-            ("11.0.0", Some(OverrideSource::Workspace)),
-            // A version that reaches across 10.5.1 names no one reader.
-            ("10", None),
+            ("8.15.9", Manifest),
+            ("10.5.0", Manifest),
+            ("10.5.1", ManifestElseWorkspace),
+            ("10.28.0+sha512.abc", ManifestElseWorkspace),
+            ("11.0.0", Workspace),
         ] {
             assert_eq!(sources(Some(&pm(spec)), None), [want], "{spec}");
             assert_eq!(sources(None, Some(&pm(spec))), [want], "record {spec}");
@@ -724,21 +724,25 @@ mod tests {
             governing_override_sources(Some(&pm("10.4.1")), Some(&pm("10.28.0"))),
             [
                 (
-                    Some(OverrideSource::ManifestElseWorkspace),
+                    ManifestElseWorkspace,
                     "pnpm@10.28.0 (node_modules/.modules.yaml)".to_string()
                 ),
                 (
-                    Some(OverrideSource::Manifest),
+                    Manifest,
                     "pnpm@10.4.1 (package.json packageManager)".to_string()
                 ),
             ]
         );
-        // No version named, another tool's pin, a range of pnpm releases,
-        // or nothing.
-        assert_eq!(
-            sources(Some(&pm("10.28.0")), Some(&pm("next"))),
-            [Some(OverrideSource::ManifestElseWorkspace)]
-        );
+        // Not one exact version (pnpm does not switch to it), another
+        // tool's pin, a range of pnpm releases, or nothing.
+        for spec in ["10", "10.4", "^10.6.0", "~10.4.0", "next"] {
+            assert!(sources(Some(&pm(spec)), None).is_empty(), "{spec}");
+            assert_eq!(
+                sources(Some(&pm(spec)), Some(&pm("10.28.0"))),
+                [ManifestElseWorkspace],
+                "{spec} beside a record"
+            );
+        }
         assert!(sources(Some(r#"{"packageManager":"yarn@4.5.0"}"#), Some("{}")).is_empty());
         assert!(sources(Some(r#"{"engines":{"pnpm":"10.4.1"}}"#), None).is_empty());
         assert!(sources(None, None).is_empty());

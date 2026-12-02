@@ -3210,7 +3210,8 @@ fn vendored_pnpm_pin_with_the_lock_off_needs_the_override_its_release_reads() {
         manifest("10.28.0", own);
         not_read_because(
             "(pnpm@10.28.0 (package.json packageManager) reads package.json's overrides when it \
-             declares any, and pnpm-workspace.yaml `overrides` when it declares none)",
+             declares any (`pnpm.overrides` or `resolutions`), and pnpm-workspace.yaml \
+             `overrides` when it declares none)",
         );
     }
     // Declared where that pnpm reads it, it attests again.

@@ -959,24 +959,21 @@ async fn lockfile_disabled_in(
 ///
 /// The pnpm releases the project names come first
 /// ([`governing_override_sources`]): the one that installed it and the
-/// one `packageManager` switches the next install to. A version that
-/// reaches across 10.5.1 (`pnpm@10`) is both readers of pnpm 10.
+/// one `packageManager` switches the next install to.
 ///
 /// Then the settings file that turns the lock off, which follows the
 /// pnpm major ([`lockfile_disabled`]): the YAML file for pnpm 11 and
 /// newer, which read [`OverrideSource::Workspace`]; `.npmrc` for pnpm 10
 /// and older, either when no major is known. When no release named
-/// above is a pnpm 10 or older, the override has to be where every such
-/// pnpm reads it: package.json for pnpm 9 and older
-/// ([`OverrideSource::Manifest`]), and for an unknown one that and
-/// [`OverrideSource::ManifestElseWorkspace`].
+/// above is a pnpm 10 or older, the override has to be in package.json
+/// ([`OverrideSource::Manifest`]), where every such pnpm reads it: one
+/// from 10.5.1 on reads package.json's overrides in place of the
+/// workspace file's once it declares any.
 ///
 /// [`governing_override_sources`]: crate::formats::pnpm::governing_override_sources
 pub(crate) async fn lockfile_off_override_sources(
     view: &ProjectView<'_>,
 ) -> Vec<(OverrideSource, Option<String>)> {
-    use OverrideSource::{Manifest, ManifestElseWorkspace, Workspace};
-
     let workspace = view.read_text(PNPM_WORKSPACE).await.ok();
     let npmrc = view.read_text(".npmrc").await.ok();
     let yaml = lockfile_off(|key, _| pnpm_setting(workspace.as_deref(), None, key, key));
@@ -994,23 +991,14 @@ pub(crate) async fn lockfile_off_override_sources(
         texts.get(MODULES_YAML).map(String::as_str),
     );
     for (source, pin) in named {
-        match source {
-            Some(source) => add(source, Some(pin)),
-            None => {
-                add(Manifest, None);
-                add(ManifestElseWorkspace, None);
-            }
-        }
+        add(source, Some(pin));
     }
     if yaml.is_some() && major.is_none_or(|major| major >= 11) {
-        add(Workspace, None);
+        add(OverrideSource::Workspace, None);
     }
-    let pre_11 = |(source, _): &(OverrideSource, _)| *source != Workspace;
+    let pre_11 = |(source, _): &(OverrideSource, _)| *source != OverrideSource::Workspace;
     if rc.is_some() && major.is_none_or(|major| major <= 10) && !readers.iter().any(pre_11) {
-        readers.push((Manifest, None));
-        if major.is_none_or(|major| major >= 10) {
-            readers.push((ManifestElseWorkspace, None));
-        }
+        readers.push((OverrideSource::Manifest, None));
     }
     readers
 }

@@ -1633,8 +1633,8 @@ impl PnpmLockOff {
                 Some(match reader {
                     Manifest => format!("{pin} reads overrides from {PNPM_MANIFEST} alone"),
                     ManifestElseWorkspace => format!(
-                        "{pin} reads {PNPM_MANIFEST}'s overrides when it declares any, and \
-                         {block} when it declares none"
+                        "{pin} reads {PNPM_MANIFEST}'s overrides when it declares any \
+                         (`pnpm.overrides` or `resolutions`), and {block} when it declares none"
                     ),
                     Workspace => format!("{pin} reads overrides from {PNPM_WORKSPACE} alone"),
                     Unstated => return None,
@@ -5132,7 +5132,7 @@ mod tests {
         const TEXT_TABLE: &str = r#","pnpm":{"overrides":"x"}"#;
         // `(packageManager, package.json's own keys, the workspace file,
         // the install record, whether pnpm installs the artifact)`.
-        let rows: [(Option<&str>, &str, &str, Option<&str>, bool); 28] = [
+        let rows: [(Option<&str>, &str, &str, Option<&str>, bool); 30] = [
             // pnpm older than 10.5.1 reads package.json alone.
             (Some("9.15.9"), "", ws, None, false),
             (Some("10.4.1"), "", ws, None, false),
@@ -5165,9 +5165,12 @@ mod tests {
             (Some("11.29.0"), &table, bare, Some("10.28.0"), false),
             (Some("11.29.0"), &table, ws, Some("10.28.0"), true),
             // No release named: the override has to be where every pnpm 10
-            // and older reads it.
+            // and older reads it. pnpm does not switch to `pnpm@10` ("not a
+            // valid version"), so beside a record the record says.
             (Some("10"), "", ws, None, false),
             (Some("10"), &table, ws, None, true),
+            (Some("10"), "", ws, Some("10.28.0"), true),
+            (Some("10"), "", ws, Some("10.4.1"), false),
             (None, "", ws, None, false),
             (None, &table, bare, None, true),
         ];
@@ -5245,8 +5248,8 @@ mod tests {
             shadowed.contains(
                 "package.json `pnpm.overrides` does not route this package to it \
                  (pnpm@10.28.0 (package.json packageManager) reads package.json's overrides \
-                 when it declares any, and pnpm-workspace.yaml `overrides` when it declares \
-                 none)"
+                 when it declares any (`pnpm.overrides` or `resolutions`), and \
+                 pnpm-workspace.yaml `overrides` when it declares none)"
             ),
             "{shadowed}"
         );
