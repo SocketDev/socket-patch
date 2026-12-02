@@ -3180,15 +3180,17 @@ async fn gem_vendor_platform_gems_fresh_checkout_bundle_install_and_revert() {
     }
 }
 
-/// The platform-gem capstone for a project whose Gemfile declares
-/// `declared`: the platform gem itself, or `sockparent`, which makes the
-/// platform gem a transitive dependency.
-async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) {
-    let tmp = tempfile::tempdir().unwrap();
-    // Bundler spells the lock's `file://` remote with the real path.
-    let base = tmp.path().canonicalize().unwrap();
-
-    // 1. The fixture source and service artifacts.
+/// The project of the platform-gem tests under `base`: the fixture source
+/// and service artifacts ([`PLATFORM_GEMS_RB`]) in `fixture/`, and in
+/// `proj/` a Gemfile that declares `declared`, installed by the real
+/// bundler and locked for every platform of the fixture. Returns the two
+/// directories, the platforms (this machine's first) and the patched
+/// `lib/sockplat.rb`.
+fn platform_gem_project(
+    bundler: &bundler_e2e::Bundler,
+    base: &Path,
+    declared: &str,
+) -> (PathBuf, PathBuf, Vec<String>, String) {
     let marker = format!("module Sockplat\n  SOCKET_PATCH_VENDOR_E2E = \"{UUID}\"\nend\n");
     let patched = format!("{PLAT_PRISTINE}{marker}");
     let fixture = base.join("fixture");
@@ -3209,8 +3211,6 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
         .lines()
         .map(str::to_string)
         .collect();
-    let (own, foreign) = platforms.split_first().expect("platforms");
-    assert_eq!(foreign.len(), 2, "two foreign platforms: {platforms:?}");
 
     let proj = base.join("proj");
     std::fs::create_dir_all(&proj).unwrap();
@@ -3242,6 +3242,21 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
             String::from_utf8_lossy(&add.stderr)
         );
     }
+    (fixture, proj, platforms, patched)
+}
+
+/// The platform-gem capstone for a project whose Gemfile declares
+/// `declared`: the platform gem itself, or `sockparent`, which makes the
+/// platform gem a transitive dependency.
+async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    // Bundler spells the lock's `file://` remote with the real path.
+    let base = tmp.path().canonicalize().unwrap();
+
+    // 1. The fixture source and service artifacts.
+    let (fixture, proj, platforms, patched) = platform_gem_project(bundler, &base, declared);
+    let (own, foreign) = platforms.split_first().expect("platforms");
+    assert_eq!(foreign.len(), 2, "two foreign platforms: {platforms:?}");
     let lock_path = proj.join("Gemfile.lock");
     let gemfile_path = proj.join("Gemfile");
     let lock_before = std::fs::read(&lock_path).unwrap();
@@ -4104,4 +4119,222 @@ async fn platform_gems_capstone(bundler: &bundler_e2e::Bundler, declared: &str) 
         "revert must restore Gemfile.lock byte for byte"
     );
     assert!(!proj.join(".socket/vendor").exists());
+}
+
+/// #2435: a gem vendored as platform gems without the patch of the ruby
+/// gem (not offered to the run) is vendored through the patch of the first
+/// platform the lock names, whose uuid names its directory. When that
+/// platform leaves the lock (`bundle lock --remove-platform`), the next
+/// run goes on through the next platform's patch, and the gem must still
+/// be vendored ONCE: one directory and one ledger entry, a `vendor
+/// --check` that passes, a frozen install, and a `rollback` that gives
+/// back the Gemfile byte for byte and the lock bundler writes for that
+/// removal on the registry lock.
+///
+/// Run with the manifest a scan leaves (the patch of the platform that
+/// left is no longer selected) and with the one a `vendor` re-run reads
+/// (that patch is still recorded).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real bundler >= 2.3; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+async fn gem_vendor_platform_gems_stay_vendored_once_when_the_lead_platform_leaves_the_lock() {
+    let Some(bundler) = bundler_e2e::gate("e2e_vendor_gem_build", "platform lead", (2, 3), &|c| {
+        cache_env::isolate(c);
+    }) else {
+        return;
+    };
+    for narrowed in [true, false] {
+        let what = match narrowed {
+            true => "the scan's manifest",
+            false => "the full manifest",
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        // Bundler spells the lock's `file://` remote with the real path.
+        let base = tmp.path().canonicalize().unwrap();
+        let (fixture, proj, platforms, patched) = platform_gem_project(&bundler, &base, PLAT);
+        let own = platforms[0].clone();
+        let gemfile_path = proj.join("Gemfile");
+        let lock_path = proj.join("Gemfile.lock");
+        let gemfile_before = std::fs::read(&gemfile_path).unwrap();
+        let lock_before = std::fs::read(&lock_path).unwrap();
+
+        // The platform patches alone: the ruby gem's is not offered.
+        let stage = |platforms: &[String]| {
+            stage_patches_with_vuln(
+                &proj,
+                &fix_patches(UUID, platforms)[1..],
+                "lib/sockplat.rb",
+                PLAT_PRISTINE.as_bytes(),
+                patched.as_bytes(),
+            );
+        };
+        stage(&platforms);
+        let server = platform_patch_service(&fixture.join("service"), UUID, &platforms, &[]).await;
+        let uri = server.uri();
+        let cwd = proj.to_str().unwrap();
+        let vendor = || {
+            run_socket(
+                &proj,
+                &["vendor", "--json", "--cwd", cwd, "--patch-server-url", &uri],
+            )
+        };
+        // The ledger's entries, as `(purl, uuid)`, and the directories
+        // under `.socket/vendor/gem/`.
+        let vendored = || {
+            let state = std::fs::read_to_string(proj.join(".socket/vendor/state.json")).unwrap();
+            let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+            let entries: Vec<(String, String)> = state["entries"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(purl, entry)| (purl.clone(), entry["uuid"].as_str().unwrap().to_string()))
+                .collect();
+            let mut dirs: Vec<String> = std::fs::read_dir(proj.join(".socket/vendor/gem"))
+                .unwrap()
+                .map(|dir| dir.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            dirs.sort();
+            (entries, dirs)
+        };
+
+        let (code, stdout, stderr) = vendor();
+        assert_eq!(
+            code, 0,
+            "{what}: vendor failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        // The lead is the patch of the first platform the lock names
+        // (bundler sorts them).
+        let mut sorted = platforms.clone();
+        sorted.sort();
+        let patch_of = |platform: &str| {
+            (
+                format!("pkg:gem/{PLAT}@{PLAT_VERSION}?platform={platform}"),
+                build_uuid(UUID, platform),
+            )
+        };
+        let lead = patch_of(&sorted[0]);
+        assert_eq!(
+            vendored(),
+            (vec![lead.clone()], vec![lead.1.clone()]),
+            "{what}: vendored through the first locked platform's patch (test premise)"
+        );
+
+        // That platform leaves the lock. The same removal on the registry
+        // lock is what a rollback owes afterwards.
+        let dropped = sorted[0].as_str();
+        let remove_platform = |root: &Path| {
+            let out = bundle(root, &["lock", "--remove-platform", dropped], false);
+            assert!(
+                out.status.success(),
+                "{what}: `bundle lock --remove-platform {dropped}` failed in {}:\n{}",
+                root.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::fs::read_to_string(root.join("Gemfile.lock")).unwrap()
+        };
+        let registry = base.join("registry-removed");
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(registry.join("Gemfile"), &gemfile_before).unwrap();
+        std::fs::write(registry.join("Gemfile.lock"), &lock_before).unwrap();
+        common::fs_tree::copy_tree(&proj.join(".bundle"), &registry.join(".bundle"));
+        let lock_removed = remove_platform(&registry);
+        let wired_removed = remove_platform(&proj);
+        // A bundler before 2.5 keeps the platform's spec entries, so the
+        // lock still names the gem's first platform: nothing to test.
+        if wired_removed.contains(&format!("{PLAT} ({PLAT_VERSION}-{dropped})")) {
+            eprintln!("e2e_vendor_gem_build (platform lead): this bundler keeps the removed platform's lock entry; skipping");
+            return;
+        }
+        if narrowed {
+            stage(&sorted[1..]);
+        }
+
+        // The next run: the gem is vendored through the next platform's
+        // patch, and nothing of the first copy is left.
+        let (code, stdout, stderr) = vendor();
+        assert_eq!(
+            code, 0,
+            "{what}: the run after the removal failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let next = patch_of(&sorted[1]);
+        assert_eq!(
+            vendored(),
+            (vec![next.clone()], vec![next.1.clone()]),
+            "{what}: one ledger entry and one directory, the next platform's"
+        );
+        let copy_rel = format!(".socket/vendor/gem/{}/{PLAT}-{PLAT_VERSION}", next.1);
+        let gemfile = std::fs::read_to_string(&gemfile_path).unwrap();
+        assert!(
+            gemfile.contains(&format!("path: \"{copy_rel}\"")) && !gemfile.contains(&lead.1),
+            "{what}: the Gemfile names the one directory:\n{gemfile}"
+        );
+        let lock = std::fs::read_to_string(&lock_path).unwrap();
+        assert!(
+            lock.starts_with(&format!("PATH\n  remote: {copy_rel}\n")) && !lock.contains(&lead.1),
+            "{what}: the lock names the one directory:\n{lock}"
+        );
+        let mut trees: Vec<String> = std::fs::read_dir(proj.join(&copy_rel))
+            .unwrap()
+            .map(|dir| dir.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        trees.sort();
+        assert_eq!(
+            trees,
+            sorted[1..],
+            "{what}: one tree per platform still locked"
+        );
+
+        let (code, stdout, stderr) = run_socket(
+            &proj,
+            &[
+                "vendor",
+                "--check",
+                "--cwd",
+                cwd,
+                "--patch-server-url",
+                &uri,
+            ],
+        );
+        let audit = format!("{stdout}{stderr}");
+        assert!(
+            !audit.contains("wiring missing") && !audit.contains(&lead.1),
+            "{what}: vendor --check has no entry of the first copy to report:\n{audit}"
+        );
+        // The full manifest still records the patch of the platform that
+        // left, which the audit reports as not vendored whichever patch
+        // the gem is vendored through.
+        if narrowed {
+            assert_eq!(code, 0, "{what}: vendor --check must pass:\n{audit}");
+        }
+        // A frozen install needs this machine's platform in the lock.
+        if dropped != own {
+            let ci = bundle(&proj, &["install"], true);
+            assert!(
+                ci.status.success(),
+                "{what}: the vendored pair must install frozen.\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&ci.stdout),
+                String::from_utf8_lossy(&ci.stderr),
+            );
+        }
+
+        let (code, stdout, stderr) = run_socket(
+            &proj,
+            &["rollback", "--yes", "--json", "--offline", "--cwd", cwd],
+        );
+        assert_eq!(
+            code, 0,
+            "{what}: rollback failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            lock_removed,
+            "{what}: rollback must give back the registry lock without the removed platform"
+        );
+        assert_eq!(
+            std::fs::read(&gemfile_path).unwrap(),
+            gemfile_before,
+            "{what}: rollback must restore the Gemfile byte for byte"
+        );
+        assert!(!proj.join(".socket/vendor").exists(), "{what}");
+    }
 }

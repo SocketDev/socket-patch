@@ -3317,7 +3317,21 @@ async fn record_vendor_entry(
     // originals and wiring records from the entry it replaces — `--revert`
     // must still undo every surface any earlier vendoring touched. See
     // [`vendor::carry_forward_wiring`].
-    let prev = state.entries.get(&candidate).cloned();
+    //
+    // A gem has one entry, under the patch it was vendored through, and
+    // that patch can change purl: a gem vendored as platform gems through
+    // the patch of a platform that has since left the lock goes on through
+    // another platform's (#2435). The entry under the other purl is the
+    // one this entry replaces, exactly as an entry under this purl is: its
+    // originals carry forward, it leaves the ledger and its copy is swept.
+    let prev_key = match state.entries.contains_key(&candidate) {
+        true => Some(candidate.clone()),
+        false => replaced_gem_entry(&state.entries, &entry).cloned(),
+    };
+    let prev = prev_key
+        .as_ref()
+        .and_then(|key| state.entries.get(key))
+        .cloned();
     if let Some(prev) = &prev {
         vendor::carry_forward_wiring(prev, &mut entry);
     }
@@ -3326,7 +3340,11 @@ async fn record_vendor_entry(
     // what's already wired (under a group commit this lands in the run's
     // captured state, committed with the wiring it describes).
     let key = candidate.clone();
+    let replaced = prev_key.filter(|prev_key| *prev_key != candidate);
     if let Err(e) = save_state_shared(&common.cwd, state, move |s| {
+        if let Some(replaced) = &replaced {
+            s.entries.remove(replaced);
+        }
         s.entries.insert(key, entry);
     })
     .await
@@ -3341,6 +3359,26 @@ async fn record_vendor_entry(
         .filter(|p| p.uuid != new_uuid)
         .map(|prev| StaleArtifact { candidate, prev });
     (false, stale)
+}
+
+/// The key of the ledger entry of the gem `entry` vendors, when the ledger
+/// records that gem under another patch's purl: a project holds one copy
+/// of a gem, so that entry is the one `entry` replaces (the smallest such
+/// key, so the pick is deterministic).
+fn replaced_gem_entry<'s>(
+    ledger: &'s HashMap<String, VendorEntry>,
+    entry: &VendorEntry,
+) -> Option<&'s String> {
+    if entry.ecosystem != "gem" {
+        return None;
+    }
+    ledger
+        .iter()
+        .filter(|(_, prev)| {
+            prev.ecosystem == "gem" && PurlKey::same(&prev.base_purl, &entry.base_purl)
+        })
+        .map(|(key, _)| key)
+        .min()
 }
 
 /// Re-vendor under a newer patch uuid: the old uuid's dir is an orphan now —
@@ -3626,7 +3664,9 @@ impl GemUnits {
     /// The lead is the patch of the ruby gem where the run has it, else the
     /// patch of the first locked platform; a gem already vendored
     /// (`ledger`) keeps the lead it has while that patch is still one of
-    /// them, so its directory does not move.
+    /// them, so its directory does not move. Once it is not (its platform
+    /// left the lock), the gem is vendored through its new lead and the
+    /// entry of the old one is replaced ([`replaced_gem_entry`]).
     async fn of(
         cwd: &Path,
         variant_groups: &mut HashMap<String, Vec<String>>,
@@ -9086,6 +9126,35 @@ mod revert_dispatch_tests {
             error.contains("no vendor backend for ecosystem `frobnicate`"),
             "{error}"
         );
+    }
+
+    /// #2435: the entry a gem's new entry replaces is the ledger's entry
+    /// of the same gem release under another patch's purl, and nothing
+    /// else: not another gem, another version or another ecosystem.
+    #[test]
+    fn a_gem_entry_replaces_the_entry_of_the_same_gem_under_another_purl() {
+        let ledger: HashMap<String, VendorEntry> = [
+            ("gem", "pkg:gem/ffi@1.17.4?platform=aarch64-linux-gnu"),
+            ("gem", "pkg:gem/nokogiri@1.19.7?platform=ruby"),
+            ("pypi", "pkg:pypi/ffi@1.17.4"),
+        ]
+        .into_iter()
+        .map(|(eco, purl)| (purl.to_string(), entry_for(eco, purl)))
+        .collect();
+        let replaced = |eco: &str, purl: &str| {
+            replaced_gem_entry(&ledger, &entry_for(eco, purl)).map(String::as_str)
+        };
+        assert_eq!(
+            replaced("gem", "pkg:gem/ffi@1.17.4?platform=aarch64-linux-musl"),
+            Some("pkg:gem/ffi@1.17.4?platform=aarch64-linux-gnu")
+        );
+        assert_eq!(
+            replaced("gem", "pkg:gem/ffi@1.17.4?platform=ruby"),
+            Some("pkg:gem/ffi@1.17.4?platform=aarch64-linux-gnu")
+        );
+        assert_eq!(replaced("gem", "pkg:gem/ffi@1.17.5?platform=ruby"), None);
+        assert_eq!(replaced("gem", "pkg:gem/rack@3.1.16?platform=ruby"), None);
+        assert_eq!(replaced("pypi", "pkg:pypi/ffi@1.17.4?artifact_id=x"), None);
     }
 
     /// [`Discovery::vendor_entry_in_use`]'s fail-safe arm: with no file of
