@@ -1631,6 +1631,10 @@ impl JvmScope {
 /// temporary in that fn's poll frame first, and a debug build keeps the
 /// room for it. Here the temporary is in a frame that is gone before
 /// anything is polled: never inlined, or it would be the caller's again.
+///
+/// The core crate has the same helper for the patch engines
+/// (`patch::apply::boxed`), with a `Send` bound this one does not need;
+/// keep the two in step.
 #[inline(never)]
 pub(crate) fn boxed<'a, T, F, Fut>(
     make: F,

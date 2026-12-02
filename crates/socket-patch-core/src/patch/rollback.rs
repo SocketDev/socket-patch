@@ -394,8 +394,13 @@ pub async fn rollback_package_patch(
     blobs_path: &Path,
     dry_run: bool,
 ) -> RollbackResult {
+    // One copy's engine runs behind a pointer, as apply's does (see
+    // `apply::boxed`).
     crate::patch::store_copies::fan_out(scope, package_key, pkg_path, |path| async move {
-        rollback_package_patch_at(scope, package_key, &path, files, blobs_path, dry_run).await
+        crate::patch::apply::boxed(|| {
+            rollback_package_patch_at(scope, package_key, &path, files, blobs_path, dry_run)
+        })
+        .await
     })
     .await
 }
@@ -432,8 +437,10 @@ pub async fn rollback_store_copies_holding_patch(
         if !holds_this_patch(&copy, files).await {
             continue;
         }
-        let copy_result =
-            rollback_package_patch_at(scope, package_key, &copy, files, blobs_path, dry_run).await;
+        let copy_result = crate::patch::apply::boxed(|| {
+            rollback_package_patch_at(scope, package_key, &copy, files, blobs_path, dry_run)
+        })
+        .await;
         let result = folded.get_or_insert_with(|| RollbackResult {
             package_key: package_key.to_string(),
             package_path: pkg_path.display().to_string(),

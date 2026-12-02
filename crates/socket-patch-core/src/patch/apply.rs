@@ -984,6 +984,32 @@ struct FileOp {
     saved: Option<PathBuf>,
 }
 
+/// Box the future `make` returns, built in this (non-async) frame so that
+/// the caller's poll frame holds only the pointer.
+///
+/// A debug build keeps room in an `async fn`'s poll frame for every future
+/// it awaits inline, in every branch, and `Box::pin(big(..))` written there
+/// builds the future in that frame first. The patch engines sit deep in the
+/// call chain of `apply`, `rollback` and `remove`, and the whole chain has
+/// to fit the stack of the thread it runs on (2 MiB for a test's). Here the
+/// temporary is in a frame that is gone before anything is polled: never
+/// inlined, or it would be the caller's again.
+///
+/// The CLI has the same helper for its command frames
+/// (`ecosystem_dispatch::boxed`), without the `Send` bound: this one keeps
+/// the engines' futures `Send`, as they were before they were boxed. Keep
+/// the two in step.
+#[inline(never)]
+pub(crate) fn boxed<'a, T, F, Fut>(
+    make: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 /// The sibling name an original is kept under during a [`PackageWrite`].
 const SAVED_PREFIX: &str = ".socket-orig-";
 
@@ -1761,8 +1787,12 @@ pub async fn apply_package_patch(
     dry_run: bool,
     policy: MismatchPolicy,
 ) -> ApplyResult {
+    // One copy's engine runs behind a pointer: its future is the largest
+    // of the chain, and every caller up to the command would otherwise
+    // hold room for it in its own poll frame (see `boxed`).
     crate::patch::store_copies::fan_out(scope, package_key, pkg_path, |path| async move {
-        apply_package_patch_at(scope, package_key, &path, files, sources, dry_run, policy).await
+        boxed(|| apply_package_patch_at(scope, package_key, &path, files, sources, dry_run, policy))
+            .await
     })
     .await
 }
