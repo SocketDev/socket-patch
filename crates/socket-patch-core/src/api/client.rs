@@ -58,13 +58,17 @@ static MULTI_ORG_SHOWN: AtomicBool = AtomicBool::new(false);
 /// act on ("Connection refused", a DNS or TLS failure). Causes already
 /// spelled out by an outer message are skipped.
 pub(crate) fn network_error_detail(e: &reqwest::Error) -> String {
-    // reqwest's text names the request URL: a grant URL, or one with
-    // userinfo from `--api-url` / a proxy, is quoted redacted. The URL is
-    // taken from the error and redacted as one URL first: cut out of the
-    // text, it would end at a `)` that a secret query value holds.
+    // reqwest's text names the request URL, as `(<url>)`: a grant URL,
+    // or one with userinfo from `--api-url` / a proxy, is quoted redacted.
+    // The URL is taken from the error and redacted as one URL first: cut
+    // out of the text, it would end at a `)` that a secret query value
+    // holds.
     let shown = |text: String| {
         redact_message(match e.url() {
-            Some(url) => text.replace(url.as_str(), &redact_url(url.as_str())),
+            Some(url) => text.replace(
+                &format!("({url})"),
+                &format!("({})", redact_url(url.as_str())),
+            ),
             None => text,
         })
     };

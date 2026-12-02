@@ -2624,13 +2624,18 @@ async fn fetch_registry_bytes_unredacted(url: &str, cap: u64) -> Result<Vec<u8>,
     let client = super::registry_fetch::registry_client_builder(MAVEN_USER_AGENT)
         .build()
         .map_err(|e| format!("build http client: {e}"))?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("GET {url}: {e}"))?;
+    // Named as one URL, and reqwest's text through the helper that takes
+    // the URL from the error: cut out of a message, a URL ends at a `)`
+    // that a secret query value holds.
+    let shown = crate::utils::redact::redact_url(url);
+    let resp = client.get(url).send().await.map_err(|e| {
+        format!(
+            "GET {shown}: {}",
+            crate::api::client::network_error_detail(&e)
+        )
+    })?;
     if !resp.status().is_success() {
-        return Err(format!("GET {url}: HTTP {}", resp.status()));
+        return Err(format!("GET {shown}: HTTP {}", resp.status()));
     }
     // Enforce the cap on the declared Content-Length AND on the streamed
     // bytes (the shared reader every other registry download uses): a
@@ -2638,7 +2643,7 @@ async fn fetch_registry_bytes_unredacted(url: &str, cap: u64) -> Result<Vec<u8>,
     // buffered whole before the size check.
     crate::utils::http::read_capped(resp, cap, "Maven artifact")
         .await
-        .map_err(|e| format!("{url}: {e}"))
+        .map_err(|e| format!("{shown}: {e}"))
 }
 
 /// Write the jar + pom + their `.sha1` sidecars into the maven2 leaf dir,
