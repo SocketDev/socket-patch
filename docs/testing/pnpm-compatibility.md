@@ -388,13 +388,16 @@ one. `pnpm prune` removes the entry at once (measured on 11.29.0 and
 12.25.1, on the registry route), and a clean `node_modules` has no such
 entry.
 
-One such layout is a workspace with a `modulesDir` of more than one level.
-Measured with `modulesDir: sub/node_modules`: pnpm 10.12.1, 10.34.9, 11.29.0
-and 12.25.1 put the virtual store in `sub/node_modules/.pnpm` and each
-member's links in `<member>/sub/node_modules`; pnpm 9.15.9 and 10.11.1 put
-the links and the install record there too, but keep the virtual store in
-`node_modules/.pnpm`. Either way every entry is judged, so the upstream
-entry refuses the patch until it is gone.
+A workspace with a `modulesDir` of more than one level is judged from the
+workspace's root. Measured with `modulesDir: sub/node_modules`: pnpm 10.12.1,
+10.34.9, 11.29.0 and 12.25.1 put the virtual store in
+`sub/node_modules/.pnpm` and each member's links in
+`<member>/sub/node_modules`; pnpm 9.15.9 and 10.11.1 put the links and the
+install record there too, but keep the virtual store in `node_modules/.pnpm`.
+The lockfile in the store names the members from the root either way, and
+the root is found through the `modulesDir` setting of `pnpm-workspace.yaml`
+or `.npmrc`; the record of the older layout is read from the modules dir and
+has to name the store.
 
 The registry-route legs above and the vendored capstone
 (`e2e_vendor_pnpm_build`, on each pnpm of its matrix from 9 up) run that
@@ -407,8 +410,9 @@ hoisted and is also the peer dependency of a tarball package
 `*_in_place_install_under_a_nested_modules_dir`; not on Windows): `vex`
 attests both patches; a link to the upstream entry from `vendor/`, `dist/`,
 a hidden directory or a package's own `node_modules` refuses the patch
-until the link is gone; and under the nested `modulesDir` the patches stay
-refused. Where `vex` attests, a second reading of the links
+until the link is gone; and under the nested `modulesDir` both patches are
+attested as well, until a link in a member's own modules dir reaches the
+upstream entry. Where `vex` attests, a second reading of the links
 (`tests/common/pnpm_links.rs`, which shares no code with the CLI) checks
 that no path from outside the store's entries leads into an entry that
 holds the upstream bytes, and where a link was added it must find that

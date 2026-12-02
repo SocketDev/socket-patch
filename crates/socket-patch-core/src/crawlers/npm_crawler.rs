@@ -915,8 +915,10 @@ fn orphaned_pnpm_store_entry_sync(
 ///   lies above the git checkout the scan runs in, which a project run
 ///   does not read
 ///   ([`upward_readable`](crate::utils::repo_root::upward_readable));
-/// - when the store is not the one `node_modules/.modules.yaml` records,
-///   or the record is not of the isolated linker over a flat store (see
+/// - when no install record names the store (`.modules.yaml` beside it,
+///   or, where a `modulesDir` moved the links and the record but not the
+///   store, in that modules dir: pnpm before 10.12), or the record is not
+///   of the isolated linker over a flat store (see
 ///   [`Layout::is_isolated`](crate::formats::pnpm::modules_yaml::Layout::is_isolated):
 ///   `node-linker=hoisted` and `pnp`, whose loaders name store paths
 ///   without a link, `shamefully-hoist`, another layout version);
@@ -924,12 +926,13 @@ fn orphaned_pnpm_store_entry_sync(
 ///   `pnpm-lock.yaml` cannot be read or lays its importers out in a way
 ///   pnpm does not write;
 /// - when a workspace member one of the two lockfiles names is not a
-///   directory inside the directory that holds the store's
-///   `node_modules`. pnpm links each member's dependencies below the
-///   member, so a member outside has links the sweep does not read, and
-///   members that are not found there show that this directory is not
-///   the workspace's root (a `modulesDir` of more than one level puts the
-///   store below it);
+///   directory inside the workspace's root. pnpm links each member's
+///   dependencies below the member, so a member outside has links the
+///   sweep does not read. The root is the directory that holds the
+///   store's `node_modules`, or, under a `modulesDir` of more than one
+///   level, the nearest directory above it whose `modulesDir` setting
+///   names that `node_modules` (pnpm 10.12 and later put the store
+///   there); with members found at neither, the root is not known;
 /// - when a directory below `tree`, the type of one of its children or
 ///   the target of a link cannot be read, or `tree` holds more than
 ///   [`LINK_SWEEP_BUDGET`] directories and links;
@@ -964,8 +967,77 @@ fn live_pnpm_store_entries_sync(
     }
     let store = std::fs::canonicalize(store_path).ok()?;
     let nm = store.parent()?;
-    let project = nm.parent()?;
+    let beside = nm.parent()?;
     let scanned = std::fs::canonicalize(scanned).ok()?;
+    // The install record of this store: beside it, or, where a
+    // `modulesDir` moved the links and the record but not the store (pnpm
+    // before 10.12), in the modules dir of the directory beside it.
+    let is_record_of_store = |modules_dir: &Path| {
+        read_regular_to_string_sync(&modules_dir.join(PNPM_MODULES_YAML))
+            .ok()
+            .and_then(|record| Layout::parse(&record))
+            .filter(Layout::is_isolated)
+            .and_then(|layout| layout.virtual_store_dir)
+            .and_then(|dir| std::fs::canonicalize(modules_dir.join(dir)).ok())
+            .is_some_and(|recorded| recorded == store)
+    };
+    if !is_record_of_store(nm)
+        && !super::pnpm_layout::configured_modules_dirs(beside)
+            .iter()
+            .any(|dir| is_record_of_store(dir))
+    {
+        return None;
+    }
+    let current = read_regular_to_string_sync(&store.join("lock.yaml"))
+        .ok()
+        .filter(|text| is_pnpm_lock_text(text))?;
+    // The directory the lockfiles name their importers from: the one
+    // beside `node_modules`, or, under a `modulesDir` of more than one
+    // level, the nearest one above it whose `modulesDir` is that
+    // `node_modules` (pnpm 10.12 and later put the store there). It is
+    // read like any other file a project run looks up above the scanned
+    // directory: not past the checkout, and not at the home directory.
+    let home = crate::utils::repo_root::home();
+    let mut roots = vec![beside];
+    for above in beside.ancestors().skip(1) {
+        let related = above.starts_with(&scanned)
+            || (scanned.starts_with(above)
+                && upward_readable(ReadScope::Workspace, &scanned, above));
+        if !related || crate::utils::repo_root::at_or_above_home(above, home.as_deref()) {
+            break;
+        }
+        let installs_here = super::pnpm_layout::configured_modules_dirs(above)
+            .iter()
+            .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| dir == nm));
+        if installs_here {
+            roots.push(above);
+        }
+    }
+    // Every importer of both lockfiles is a directory inside the root.
+    let holds_every_importer = |root: &Path| -> Option<()> {
+        let wanted = match read_regular_to_string_sync(&root.join(PNPM_LOCK)) {
+            Ok(wanted) => Some(wanted),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
+        for lock in [Some(&current), wanted.as_ref()].into_iter().flatten() {
+            for member in lock_text_member_importers_exact(lock)? {
+                let member = Path::new(&member);
+                if member.is_absolute() {
+                    return None;
+                }
+                // A member that climbs out of `root` does not normalize.
+                let member = std::fs::canonicalize(root.join(normalize_lexically(member)?)).ok()?;
+                if !member.starts_with(root) || !std::fs::metadata(&member).ok()?.is_dir() {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    };
+    let project = roots
+        .into_iter()
+        .find(|root| holds_every_importer(root).is_some())?;
     let tree = if project.starts_with(&scanned) {
         scanned.as_path()
     } else if scanned.starts_with(project) {
@@ -978,32 +1050,6 @@ fn live_pnpm_store_entries_sync(
     } else {
         return None;
     };
-    let record = read_regular_to_string_sync(&nm.join(PNPM_MODULES_YAML)).ok()?;
-    let layout = Layout::parse(&record).filter(Layout::is_isolated)?;
-    if std::fs::canonicalize(nm.join(layout.virtual_store_dir?)).ok()? != store {
-        return None;
-    }
-    let current = read_regular_to_string_sync(&store.join("lock.yaml"))
-        .ok()
-        .filter(|text| is_pnpm_lock_text(text))?;
-    let wanted = match read_regular_to_string_sync(&project.join(PNPM_LOCK)) {
-        Ok(wanted) => Some(wanted),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
-    };
-    for lock in [Some(&current), wanted.as_ref()].into_iter().flatten() {
-        for member in lock_text_member_importers_exact(lock)? {
-            let member = Path::new(&member);
-            if member.is_absolute() {
-                return None;
-            }
-            // A member that climbs out of `project` does not normalize.
-            let member = std::fs::canonicalize(project.join(normalize_lexically(member)?)).ok()?;
-            if !member.starts_with(project) || !std::fs::metadata(&member).ok()?.is_dir() {
-                return None;
-            }
-        }
-    }
     let entries = pnpm_store_entry_names(list_dir_sync(&store))?;
     let links = sweeps
         .entry(tree.to_path_buf())
@@ -1017,7 +1063,6 @@ fn live_pnpm_store_entries_sync(
     // by identity, once (nothing is opened: a target may be a pipe).
     let store_id = file_id(&store)?;
     let mut elsewhere: HashSet<&Path> = HashSet::new();
-    let home = crate::utils::repo_root::home();
     // The directories above the files that links out of `tree` lead to.
     let mut above_files: HashSet<&Path> = HashSet::new();
     for link in links.iter() {
@@ -8400,11 +8445,17 @@ mod tests {
     /// `members` as importers. Returns `node_modules` and its store.
     fn pnpm_install(root: &Path, members: &[&str]) -> (PathBuf, PathBuf) {
         let nm = root.join("node_modules");
+        let store = pnpm_install_into(&nm, members);
+        (nm, store)
+    }
+
+    /// [`pnpm_install`] into the modules dir `nm`. Returns its store.
+    fn pnpm_install_into(nm: &Path, members: &[&str]) -> PathBuf {
         let store = nm.join(".pnpm");
         std::fs::create_dir_all(&store).unwrap();
         std::fs::write(nm.join(".modules.yaml"), PNPM_ISOLATED_RECORD).unwrap();
         std::fs::write(store.join("lock.yaml"), pnpm_lock_of(members)).unwrap();
-        (nm, store)
+        store
     }
 
     /// The package dir of `name@version` in the entry `entry` of `store`.
@@ -9894,6 +9945,119 @@ mod tests {
                 assert_eq!(kept, vec![stale, routed], "{case}");
             }
         }
+    }
+
+    /// #2353: under a `modulesDir` of more than one level, pnpm 10.12 and
+    /// later put the store in `<modulesDir>/.pnpm` and each member's links
+    /// in `<member>/<modulesDir>` (measured with `sub/node_modules` on
+    /// 10.12.1, 10.34.9, 11.29.0 and 12.25.1). The lockfile in the store
+    /// names the members from the workspace's root, which is the directory
+    /// whose `modulesDir` setting names that `node_modules`, not the one
+    /// beside it. The store is judged from there: the leftover is left
+    /// out, and a link in a member's own modules dir keeps it. Without the
+    /// setting the root is not known, and every entry is kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_store_under_a_nested_modules_dir_is_judged_from_the_root() {
+        for (settings, text) in [
+            (
+                "pnpm-workspace.yaml",
+                "packages:\n  - packages/*\nmodulesDir: sub/node_modules\n",
+            ),
+            (".npmrc", "modules-dir=sub/node_modules\n"),
+        ] {
+            let (_tmp, _, root) = pnpm_project_dir();
+            std::fs::write(root.join(settings), text).unwrap();
+            let nm = root.join("sub/node_modules");
+            let store = pnpm_install_into(&nm, &["packages/a"]);
+            let stale = pnpm_entry(&store, "minimist@1.2.2", "minimist", "1.2.2");
+            let routed = pnpm_entry(&store, ROUTED_ENTRY, "minimist", "1.2.2");
+            write_pkg(&root.join("packages/a"), "a", "1.0.0");
+            let member_nm = root.join("packages/a/sub/node_modules");
+            abs_link(&routed, &member_nm.join("minimist"));
+            let copies: [&PathBuf; 2] = [&stale, &routed];
+            let both = vec![stale.clone(), routed.clone()];
+
+            assert_eq!(
+                live_copies(&root, &copies).await,
+                vec![routed.clone()],
+                "{settings}"
+            );
+            let link = abs_link(&stale, &member_nm.join("old"));
+            assert_eq!(
+                live_copies(&root, &copies).await,
+                both,
+                "{settings}: linked"
+            );
+            std::fs::remove_file(link).unwrap();
+
+            // A member that is not on disk at the root either.
+            std::fs::write(
+                store.join("lock.yaml"),
+                pnpm_lock_of(&["packages/a", "packages/gone"]),
+            )
+            .unwrap();
+            assert_eq!(
+                live_copies(&root, &copies).await,
+                both,
+                "{settings}: a member gone"
+            );
+            std::fs::write(store.join("lock.yaml"), pnpm_lock_of(&["packages/a"])).unwrap();
+
+            // No setting names the modules dir: the root is not known.
+            std::fs::remove_file(root.join(settings)).unwrap();
+            assert_eq!(
+                live_copies(&root, &copies).await,
+                both,
+                "{settings}: no setting"
+            );
+        }
+    }
+
+    /// #2353: before pnpm 10.12 a `modulesDir` moves the links and the
+    /// install record, and the store stays in `node_modules/.pnpm`
+    /// (measured with `sub/node_modules` on 9.15.9 and 10.11.1). The record
+    /// in the modules dir names the store, so the store is judged; a
+    /// record that names another one, or none, keeps every entry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pnpm_store_beside_a_modules_dir_that_holds_its_record_is_judged() {
+        let (_tmp, _, root) = pnpm_project_dir();
+        std::fs::write(
+            root.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nmodulesDir: sub/node_modules\n",
+        )
+        .unwrap();
+        let store = pnpm_install_into(&root.join("node_modules"), &["packages/a"]);
+        std::fs::remove_file(root.join("node_modules/.modules.yaml")).unwrap();
+        let record = |store_dir: &str| {
+            let record = PNPM_ISOLATED_RECORD.replace(
+                r#""virtualStoreDir":".pnpm""#,
+                &format!(r#""virtualStoreDir":"{store_dir}""#),
+            );
+            assert_ne!(record, PNPM_ISOLATED_RECORD);
+            let modules_dir = root.join("sub/node_modules");
+            std::fs::create_dir_all(&modules_dir).unwrap();
+            std::fs::write(modules_dir.join(".modules.yaml"), record).unwrap();
+        };
+        let stale = pnpm_entry(&store, "minimist@1.2.2", "minimist", "1.2.2");
+        let routed = pnpm_entry(&store, ROUTED_ENTRY, "minimist", "1.2.2");
+        write_pkg(&root.join("packages/a"), "a", "1.0.0");
+        let member_nm = root.join("packages/a/sub/node_modules");
+        abs_link(&routed, &member_nm.join("minimist"));
+        abs_link(&routed, &root.join("sub/node_modules/minimist"));
+        let copies: [&PathBuf; 2] = [&stale, &routed];
+        let both = vec![stale.clone(), routed.clone()];
+
+        // No record anywhere yet.
+        assert_eq!(live_copies(&root, &copies).await, both);
+        record("../../node_modules/.pnpm");
+        assert_eq!(live_copies(&root, &copies).await, vec![routed.clone()]);
+        let link = abs_link(&stale, &member_nm.join("old"));
+        assert_eq!(live_copies(&root, &copies).await, both);
+        std::fs::remove_file(link).unwrap();
+        record("../../elsewhere/.pnpm");
+        assert_eq!(live_copies(&root, &copies).await, both);
     }
 
     /// #2353: a `node_modules` that is a link to another checkout's (a git
