@@ -278,6 +278,43 @@ async fn eject_vendors_hosted_pins_and_revert_returns_to_upstream() {
     assert!(!p.redirect_state().exists());
 }
 
+/// One of hosted mode's Maven repository filter files that cannot be read
+/// is no reason to refuse an eject, of an npm pin or of any other: a scan
+/// and a rollback leave such a file where it is, and so does the eject.
+/// (Root reads any file, so there is nothing to see as root.)
+#[cfg(unix)]
+#[tokio::test]
+async fn eject_is_not_refused_over_a_maven_filter_file_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let p = hosted_project(true).await;
+    mock_registry(&p).await;
+    mock_view(&p).await;
+    let filter = p
+        .root()
+        .join(".mvn/socket-patch/prefixes-socket-patch-77777777-7777-4777-8777-777777777777.txt");
+    std::fs::create_dir_all(filter.parent().unwrap()).unwrap();
+    std::fs::write(&filter, "## repository-prefixes/2.0\n").unwrap();
+    let mode = |mode: u32| {
+        std::fs::set_permissions(&filter, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+
+    mode(0o000);
+    let (code, env) = p.run_json(&["vendor"]);
+    mode(0o644);
+    assert_eq!(code, 0, "the eject is not refused: {env:#}");
+    assert_eq!(find_event(&env, "applied", None)["purl"], PURL, "{env:#}");
+    assert!(p.artifact().is_file(), "the npm pin is vendored");
+    assert_eq!(
+        std::fs::read_to_string(&filter).unwrap(),
+        "## repository-prefixes/2.0\n",
+        "the file is left as it is"
+    );
+}
+
 /// #1782: an eject that dies before its group commit (a SIGKILL, a Ctrl-C,
 /// a CI cancel) leaves the project hosted, exactly as found: the upstream
 /// restore is captured with the vendored wiring and lands only with the

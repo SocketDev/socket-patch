@@ -861,6 +861,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"unpatched"),
                 after_hash: compute_git_sha256_from_bytes(b"patched"),
+                mode: None,
             },
         );
         for source in [VendorSource::Service] {

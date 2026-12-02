@@ -2652,6 +2652,7 @@ async fn apply_and_rollback_reach_every_pnpm_peer_variant_copy() {
         PatchFileInfo {
             before_hash: before_hash.clone(),
             after_hash: after_hash.clone(),
+            mode: None,
         },
     );
 
@@ -2779,6 +2780,7 @@ async fn apply_heals_unpatched_pnpm_twin_when_primary_already_patched() {
         PatchFileInfo {
             before_hash,
             after_hash,
+            mode: None,
         },
     );
     let sources = PatchSources {
@@ -3731,6 +3733,7 @@ async fn index_js_patch(root: &Path) -> IndexJsPatch {
         PatchFileInfo {
             before_hash,
             after_hash,
+            mode: None,
         },
     )]);
     IndexJsPatch { files, blobs }

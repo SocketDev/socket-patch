@@ -208,6 +208,7 @@ fn statuses(
                 expected_hash: (status == VerifyStatus::HashMismatch)
                     .then(|| info.before_hash.clone()),
                 target_hash: Some(info.after_hash.clone()),
+                permissions_only: false,
             }
         })
         .collect()
@@ -261,6 +262,7 @@ pub fn jar_copies(pkg_path: &Path, jar_leaf: &str) -> Vec<PathBuf> {
         PatchFileInfo {
             before_hash: String::new(),
             after_hash: String::new(),
+            mode: None,
         },
     )]);
     gradle_cache::installed_copies(pkg_path, &probe)
@@ -505,6 +507,17 @@ pub async fn apply_jar_swap(
     copies: &[PathBuf],
     service: Option<&VendorServiceConfig>,
 ) -> Result<Vec<SwappedCopy>, SwapRefusal> {
+    // As for any record: one with a file mode this release cannot read is
+    // not applied in place.
+    if let Some((member, mode)) = crate::patch::apply::unreadable_mode_entry(swap.files) {
+        return Err(SwapRefusal::new(
+            crate::patch::apply::UNREADABLE_FILE_MODE,
+            format!(
+                "Cannot apply patch: {member} - {}",
+                crate::patch::apply::unreadable_mode_message(mode)
+            ),
+        ));
+    }
     let mut refusals = HashMap::new();
     let results = swap_copies(swap, copies, service, &mut refusals).await?;
     Ok(results
@@ -990,7 +1003,11 @@ fn rollback_verify(results: &[VerifyResult]) -> Vec<VerifyRollbackResult> {
             status: match v.status {
                 VerifyStatus::AlreadyPatched => VerifyRollbackStatus::Ready,
                 VerifyStatus::Ready => VerifyRollbackStatus::AlreadyOriginal,
-                VerifyStatus::HashMismatch => VerifyRollbackStatus::HashMismatch,
+                // A jar member has no permission bits, so `verify_members`
+                // never reports `UnreadableMode`.
+                VerifyStatus::HashMismatch | VerifyStatus::UnreadableMode => {
+                    VerifyRollbackStatus::HashMismatch
+                }
                 VerifyStatus::NotFound => VerifyRollbackStatus::NotFound,
             },
             message: v.message.clone(),
@@ -1209,6 +1226,7 @@ mod tests {
         PatchFileInfo {
             before_hash: compute_git_sha256_from_bytes(before),
             after_hash: compute_git_sha256_from_bytes(after),
+            mode: None,
         }
     }
 
@@ -1633,6 +1651,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: compute_git_sha256_from_bytes(b"helper"),
+                mode: None,
             },
         );
         let restore = JarRestore {
@@ -2091,6 +2110,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: zeros_hash.clone(),
                 after_hash: compute_git_sha256_from_bytes(b"patched"),
+                mode: None,
             },
         )]);
         let got = verify_member_bytes(&bytes, &ready);
@@ -2102,6 +2122,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"pristine"),
                 after_hash: zeros_hash.clone(),
+                mode: None,
             },
         )]);
         assert_eq!(

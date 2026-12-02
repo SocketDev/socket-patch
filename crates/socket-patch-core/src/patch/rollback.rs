@@ -895,9 +895,12 @@ async fn rollback_package_patch_at(
                 Err(msg) => Err(msg),
             };
             match formed {
+                // The file keeps the mode it has: a rollback restores
+                // content, and never gives back a write bit a patch cleared.
                 Ok((content, hash)) => FileChange::Write {
                     content: content.into_owned(),
                     hash,
+                    mode: None,
                 },
                 Err(msg) => {
                     crate::patch::apply::abort_package(write).await;
@@ -1061,6 +1064,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: "a".repeat(64),
                     after_hash: "b".repeat(64),
+                    mode: None,
                 },
             );
         }
@@ -1087,6 +1091,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: "aaa".to_string(),
             after_hash: "bbb".to_string(),
+            mode: None,
         };
 
         let result = verify_file_rollback(
@@ -1113,6 +1118,7 @@ mod tests {
             // A well-formed (64-hex) hash that no blob carries.
             before_hash: "0".repeat(64),
             after_hash: compute_git_sha256_from_bytes(content),
+            mode: None,
         };
 
         let result =
@@ -1144,6 +1150,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: before_hash.clone(),
             after_hash: after_hash.clone(),
+            mode: None,
         };
 
         let result =
@@ -1173,6 +1180,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: before_hash.clone(),
             after_hash: "bbbb".to_string(),
+            mode: None,
         };
 
         let result =
@@ -1201,6 +1209,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash,
             after_hash: "expected_after_hash".to_string(),
+            mode: None,
         };
 
         let result =
@@ -1388,6 +1397,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash,
+                mode: None,
             },
         );
 
@@ -1452,6 +1462,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before_hash.clone(),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -1499,6 +1510,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash,
+                mode: None,
             },
         );
 
@@ -1544,6 +1556,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: "bbbb".to_string(),
+                mode: None,
             },
         );
 
@@ -1577,6 +1590,7 @@ mod tests {
                 // A well-formed (64-hex) hash that no blob carries.
                 before_hash: "0".repeat(64),
                 after_hash: "bbbb".to_string(),
+                mode: None,
             },
         );
 
@@ -1615,6 +1629,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash,
             after_hash: "some_after_hash".to_string(),
+            mode: None,
         };
 
         let result =
@@ -1656,6 +1671,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: a_before,
                 after_hash: "a_after".to_string(),
+                mode: None,
             },
         );
         files.insert(
@@ -1663,6 +1679,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: b_before,
                 after_hash: b_after,
+                mode: None,
             },
         );
 
@@ -1701,6 +1718,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: "aaa".to_string(),
             after_hash: "bbb".to_string(),
+            mode: None,
         };
 
         for escape in ["package/../../escape.js", "../escape.js", "/etc/passwd"] {
@@ -1742,6 +1760,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: compute_git_sha256_from_bytes(sentinel_content),
+                mode: None,
             },
         );
 
@@ -1783,6 +1802,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -1817,6 +1837,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: compute_git_sha256_from_bytes(b"whatever"),
+                mode: None,
             },
         );
 
@@ -1864,6 +1885,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -1913,6 +1935,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(),
                     after_hash: compute_git_sha256_from_bytes(body.as_bytes()),
+                    mode: None,
                 },
             );
         }
@@ -2167,6 +2190,7 @@ mod tests {
             let file_info = PatchFileInfo {
                 before_hash: before_hash.clone(),
                 after_hash: compute_git_sha256_from_bytes(patched),
+                mode: None,
             };
             let result = verify_file_rollback(&pkg_dir, "index.js", &file_info, &blobs_dir).await;
             assert_ne!(
@@ -2211,6 +2235,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "../secret.txt".to_string(),
                 after_hash: compute_git_sha256_from_bytes(patched),
+                mode: None,
             },
         );
 
@@ -2264,6 +2289,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: compute_git_sha256_from_bytes(b"added by patch\n"),
+                mode: None,
             },
         );
 
@@ -2350,6 +2376,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before_hash.clone(),
                 after_hash,
+                mode: None,
             },
         );
         files.insert(
@@ -2357,6 +2384,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: compute_git_sha256_from_bytes(added),
+                mode: None,
             },
         );
 
@@ -2439,6 +2467,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: compute_git_sha256_from_bytes(original),
                     after_hash: compute_git_sha256_from_bytes(patched),
+                    mode: None,
                 },
             ),
             (
@@ -2446,6 +2475,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(),
                     after_hash: compute_git_sha256_from_bytes(added),
+                    mode: None,
                 },
             ),
         ]);
@@ -2510,6 +2540,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before_hash.clone(),
                 after_hash: compute_git_sha256_from_bytes(patched),
+                mode: None,
             },
         );
 
@@ -2628,6 +2659,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"original a"),
                 after_hash: compute_git_sha256_from_bytes(b"patched a"),
+                mode: None,
             },
         );
         files.insert(
@@ -2635,6 +2667,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: b_before,
                 after_hash: compute_git_sha256_from_bytes(b"patched b"),
+                mode: None,
             },
         );
 
@@ -2704,6 +2737,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash,
             after_hash: compute_git_sha256_from_bytes(patched),
+            mode: None,
         };
 
         let result = verify_file_rollback(&pkg_dir, "index.js", &file_info, &blobs_dir).await;
@@ -2746,6 +2780,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: "sub/secret.txt".to_string(),
             after_hash: compute_git_sha256_from_bytes(patched),
+            mode: None,
         };
 
         let verify = verify_file_rollback(&pkg_dir, "index.js", &file_info, &blobs_dir).await;
@@ -2868,6 +2903,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: compute_git_sha256_from_bytes(patched),
+                mode: None,
             },
         );
 
@@ -2926,6 +2962,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash,
             after_hash: compute_git_sha256_from_bytes(patched),
+            mode: None,
         };
 
         let result =
@@ -2957,6 +2994,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: String::new(),
             after_hash: compute_git_sha256_from_bytes(b"x"),
+            mode: None,
         };
 
         let result = verify_file_rollback(
@@ -3003,6 +3041,7 @@ mod tests {
         let file_info = PatchFileInfo {
             before_hash: "aaa".to_string(),
             after_hash: "bbb".to_string(),
+            mode: None,
         };
 
         let result =
@@ -3063,6 +3102,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before_hash.clone(),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -3128,6 +3168,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before_hash.clone(),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -3191,6 +3232,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: hash(b"added"),
+                mode: None,
             },
         );
         for name in ["b.js", "c.js"] {
@@ -3211,6 +3253,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: hash(original.as_bytes()),
                     after_hash: hash(patched.as_bytes()),
+                    mode: None,
                 },
             );
         }
@@ -3272,6 +3315,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -3356,6 +3400,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -3457,6 +3502,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash,
                     after_hash: compute_git_sha256_from_bytes(&patched),
+                    mode: None,
                 },
             );
             for dry_run in [true, false] {
@@ -3519,6 +3565,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: compute_git_sha256_from_bytes(&patched),
+                mode: None,
             },
         );
         for dry_run in [true, false] {
@@ -3572,6 +3619,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash,
+                mode: None,
             },
         );
 
@@ -3618,6 +3666,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: compute_git_sha256_from_bytes(after),
+                mode: None,
             },
         )]);
         let res = rollback_package_patch(
@@ -3682,6 +3731,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: compute_git_sha256_from_bytes(after),
+                mode: None,
             },
         )]);
         let res = rollback_package_patch(
@@ -3713,6 +3763,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before_hash.clone(),
                 after_hash: compute_git_sha256_from_bytes(after),
+                mode: None,
             },
         )]);
         for with_blob in [true, false] {
@@ -3779,6 +3830,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: compute_git_sha256_from_bytes(b"#!/usr/bin/env node\r\nnew();\r\n"),
+                mode: None,
             },
         )]);
         let res = rollback_package_patch(
@@ -3816,6 +3868,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: compute_git_sha256_from_bytes(after),
+                mode: None,
             },
         )]);
         let res = rollback_package_patch(
@@ -3853,6 +3906,7 @@ mod tests {
             PatchFileInfo {
                 before_hash,
                 after_hash: compute_git_sha256_from_bytes(after),
+                mode: None,
             },
         )]);
         let res = rollback_package_patch(

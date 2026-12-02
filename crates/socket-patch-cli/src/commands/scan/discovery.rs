@@ -462,6 +462,7 @@ pub(super) async fn preverify_vendor_baselines<W: std::io::Write>(
                             PatchFileInfo {
                                 before_hash: info.before_hash.clone().unwrap_or_default(),
                                 after_hash: info.after_hash.clone().unwrap_or_default(),
+                                mode: None,
                             },
                         )
                     })
@@ -2779,6 +2780,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: "b".repeat(64),
                     after_hash: "c".repeat(64),
+                    mode: None,
                 },
             )]),
             vulnerabilities: HashMap::new(),
@@ -2943,6 +2945,7 @@ mod tests {
                         PatchFileInfo {
                             before_hash: "0".repeat(64),
                             after_hash: "1".repeat(64),
+                            mode: None,
                         },
                     )]),
                     vulnerabilities: HashMap::new(),

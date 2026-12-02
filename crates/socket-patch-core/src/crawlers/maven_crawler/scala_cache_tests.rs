@@ -447,6 +447,7 @@ fn installed_copies_expands_an_ivy_artifact_dir() {
     let info = |h: &str| PatchFileInfo {
         before_hash: h.repeat(64),
         after_hash: h.repeat(64),
+        mode: None,
     };
     let files: HashMap<String, PatchFileInfo> = [
         ("package/lib-1.jar", "a"),

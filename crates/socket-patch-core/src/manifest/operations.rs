@@ -234,6 +234,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: BEFORE_HASH_1.to_string(),
                 after_hash: AFTER_HASH_1.to_string(),
+                mode: None,
             },
         );
         files_a.insert(
@@ -241,6 +242,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: BEFORE_HASH_2.to_string(),
                 after_hash: AFTER_HASH_2.to_string(),
+                mode: None,
             },
         );
 
@@ -263,6 +265,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: BEFORE_HASH_3.to_string(),
                 after_hash: AFTER_HASH_3.to_string(),
+                mode: None,
             },
         );
 
@@ -343,6 +346,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(), // new-file sentinel
                 after_hash: AFTER_HASH_1.to_string(),
+                mode: None,
             },
         );
 

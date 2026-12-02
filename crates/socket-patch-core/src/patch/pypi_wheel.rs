@@ -211,9 +211,11 @@ pub async fn anothers_record<'f>(
         // A file the record adds that is there with other content: the
         // verifier calls it writable, and the engine a mismatch.
         mark_new_file_collision(&mut verify, info);
+        // `UnreadableMode` is a file whose content matches: it does not
+        // tell this record from the installed wheel's.
         if !matches!(
             verify.status,
-            VerifyStatus::Ready | VerifyStatus::AlreadyPatched
+            VerifyStatus::Ready | VerifyStatus::AlreadyPatched | VerifyStatus::UnreadableMode
         ) {
             return Some((name, verify.status));
         }
@@ -257,6 +259,7 @@ mod tests {
         let info = PatchFileInfo {
             before_hash: compute_file_git_sha256(&file).await.unwrap(),
             after_hash: "a".repeat(64),
+            mode: None,
         };
         (path.to_string(), info)
     }
@@ -342,6 +345,7 @@ mod tests {
         let info = PatchFileInfo {
             before_hash: String::new(),
             after_hash: after.repeat(64),
+            mode: None,
         };
         (path.to_string(), info)
     }
@@ -351,6 +355,7 @@ mod tests {
         let info = PatchFileInfo {
             before_hash: "b".repeat(64),
             after_hash: "c".repeat(64),
+            mode: None,
         };
         (path.to_string(), info)
     }

@@ -153,6 +153,7 @@ fn record_for(after_hash: &str) -> PatchRecord {
         PatchFileInfo {
             before_hash: compute_git_sha256_from_bytes(ORIG_INDEX),
             after_hash: after_hash.to_string(),
+            mode: None,
         },
     );
     PatchRecord {

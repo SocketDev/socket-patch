@@ -8,8 +8,8 @@ use socket_patch_core::crawlers::{
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::{
-    apply_package_patch, gem_copy_holds_earlier_patch, verify_file_patch, ApplyFailureCause,
-    ApplyResult, MismatchPolicy, PatchSources, VerifyStatus,
+    apply_package_patch, gem_copy_holds_earlier_patch, verify_file_content, verify_file_patch,
+    ApplyFailureCause, ApplyResult, MismatchPolicy, PatchSources, VerifyStatus,
 };
 use socket_patch_core::patch::apply_lock::LockGuard;
 use socket_patch_core::patch::gem_ext;
@@ -961,8 +961,12 @@ async fn settle_compiled_conda_copies(
             for key in &keys {
                 let files = &tree.patches[key].files;
                 let mut holds_patch = !files.is_empty();
+                // The copy's content: nothing is written to a compiled
+                // build, so an entry's `mode` is not read.
                 for (file_name, file_info) in files {
-                    if verify_file_patch(&path, file_name, file_info).await.status
+                    if verify_file_content(&path, file_name, file_info)
+                        .await
+                        .status
                         != VerifyStatus::AlreadyPatched
                     {
                         holds_patch = false;
@@ -1004,6 +1008,10 @@ fn describe_check_failure(reason: &str) -> &'static str {
         "not_applied" => "patch not applied (an installed copy is still unpatched)",
         "hash_mismatch" => "an installed copy matches neither the original nor the patched bytes",
         "file_not_found" => "a patched file is missing from an installed copy",
+        "unreadable_file_mode" => {
+            "the patch record gives a file a mode this release of socket-patch cannot read \
+             (a newer release may read it)"
+        }
         "no_files" => "the patch record lists no files to verify",
         "native_extension_not_rebuilt" => {
             "the patched native-extension sources were not compiled into the extension \
@@ -1194,7 +1202,12 @@ fn all_files_already_patched(result: &ApplyResult) -> bool {
 pub(crate) fn variant_matches_installed(first_file_status: Option<&VerifyStatus>) -> bool {
     match first_file_status {
         None => true,
-        Some(status) => *status == VerifyStatus::Ready || *status == VerifyStatus::AlreadyPatched,
+        // `UnreadableMode` is a file whose content matches: the variant
+        // is the installed one, and applying it reports the mode.
+        Some(status) => matches!(
+            status,
+            VerifyStatus::Ready | VerifyStatus::AlreadyPatched | VerifyStatus::UnreadableMode
+        ),
     }
 }
 
@@ -3292,6 +3305,7 @@ fn print_verbose_verification(results: &[ApplyResult]) {
                 VerifyStatus::AlreadyPatched => "already patched",
                 VerifyStatus::HashMismatch => "hash mismatch",
                 VerifyStatus::NotFound => "not found",
+                VerifyStatus::UnreadableMode => "unreadable file mode",
             };
             println!("    {} [{}]", f.file, status_str);
             if let Some(ref msg) = f.message {
@@ -5111,7 +5125,11 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
             // build still loads the held jar, so a silent skip would leave
             // it unpatched behind a clean exit). An Ivy copy expands the
             // same way over its module's type dirs (`jars/`, `srcs/`, …).
-            let (targets, absent) = if gradle_cache::expands(copy) {
+            // A record with a file mode this release cannot read is handed
+            // over whole, so the engine refuses all of it: split by hash
+            // dir, the dirs without that entry would be written.
+            let whole = socket_patch_core::patch::apply::has_unreadable_mode(&patch.files);
+            let (targets, absent) = if gradle_cache::expands(copy) && !whole {
                 let detailed = gradle_cache::installed_copies_detailed(copy, &patch.files);
                 if detailed.targets.is_empty() {
                     continue;
@@ -5881,6 +5899,7 @@ mod tests {
                 current_hash: None,
                 expected_hash: None,
                 target_hash: None,
+                permissions_only: false,
             }],
             files_patched: vec!["package/index.js".to_string()],
             applied_via,
@@ -6160,6 +6179,7 @@ mod tests {
                 current_hash: None,
                 expected_hash: None,
                 target_hash: None,
+                permissions_only: false,
             })
             .collect();
         ApplyResult {
@@ -6257,6 +6277,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(),
                     after_hash: "1".repeat(64),
+                    mode: None,
                 },
             );
             // Content-modifying file whose beforeHash does NOT match the
@@ -6267,6 +6288,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: "2".repeat(64),
                     after_hash: "3".repeat(64),
+                    mode: None,
                 },
             );
 
@@ -6293,6 +6315,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: "1".repeat(64),
+                mode: None,
             },
         );
         assert!(representative_file(&files).is_none());
@@ -7128,6 +7151,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "1".repeat(64),
                 after_hash: "2".repeat(64),
+                mode: None,
             },
         );
         let result = tokio::time::timeout(

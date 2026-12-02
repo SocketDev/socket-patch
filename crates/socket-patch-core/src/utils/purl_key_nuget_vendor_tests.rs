@@ -97,6 +97,7 @@ async fn fixture(root: &Path) -> (std::path::PathBuf, std::path::PathBuf, PatchR
         PatchFileInfo {
             before_hash: compute_git_sha256_from_bytes(PRISTINE),
             after_hash: after,
+            mode: None,
         },
     )]);
     let record = PatchRecord {

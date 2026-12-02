@@ -2065,6 +2065,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: compute_git_sha256_from_bytes(&before),
                     after_hash,
+                    mode: None,
                 },
             );
             fx
@@ -2132,6 +2133,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG_INDEX),
                 after_hash,
+                mode: None,
             },
         );
         let record = PatchRecord {
@@ -2290,6 +2292,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(before),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -3336,6 +3339,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(before),
                 after_hash,
+                mode: None,
             },
         );
         let (result, entry, warnings) = expect_done(fx.vendor(false).await);

@@ -258,6 +258,7 @@ fn info(before: &[u8]) -> PatchFileInfo {
     PatchFileInfo {
         before_hash: sha1_hex(before),
         after_hash: "after".into(),
+        mode: None,
     }
 }
 

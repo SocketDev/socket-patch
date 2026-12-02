@@ -2455,6 +2455,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG),
                 after_hash: compute_git_sha256_from_bytes(PATCHED),
+                mode: None,
             },
         );
         PatchRecord {
@@ -3688,6 +3689,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: compute_git_sha256_from_bytes(patched_pkg),
+                mode: None,
             },
         );
         let sources = PatchSources::blobs_only(&fx.blobs);
@@ -3761,6 +3763,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: compute_git_sha256_from_bytes(patched_pkg),
+                mode: None,
             },
         );
         let sources = PatchSources::blobs_only(&fx.blobs);
@@ -3814,6 +3817,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: after_hash.clone(),
+                mode: None,
             },
         );
         let sources = PatchSources::blobs_only(&fx.blobs);

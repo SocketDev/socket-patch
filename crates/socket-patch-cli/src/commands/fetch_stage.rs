@@ -271,6 +271,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "b".repeat(64),
                 after_hash: HASH.to_string(),
+                mode: None,
             },
         );
         let mut manifest = PatchManifest::new();

@@ -36,6 +36,7 @@ async fn verify_new_file_rollback_ready_when_after_hash_matches() {
     let file_info = PatchFileInfo {
         before_hash: String::new(),
         after_hash: after.clone(),
+        mode: None,
     };
     let result = verify_file_rollback(pkg, "package/new_file.txt", &file_info, &blobs).await;
     assert_eq!(result.status, VerifyRollbackStatus::Ready);
@@ -67,6 +68,7 @@ async fn verify_new_file_rollback_already_original_when_missing() {
     let file_info = PatchFileInfo {
         before_hash: String::new(),
         after_hash: git_sha256(b"never written"),
+        mode: None,
     };
     let result = verify_file_rollback(pkg, "package/never_existed.txt", &file_info, &blobs).await;
     assert_eq!(result.status, VerifyRollbackStatus::AlreadyOriginal);
@@ -102,6 +104,7 @@ async fn verify_new_file_rollback_hash_mismatch_when_user_modified() {
     let file_info = PatchFileInfo {
         before_hash: String::new(),
         after_hash: after.clone(),
+        mode: None,
     };
     let result = verify_file_rollback(pkg, "package/user_modified.txt", &file_info, &blobs).await;
     assert_eq!(result.status, VerifyRollbackStatus::HashMismatch);
@@ -136,6 +139,7 @@ async fn verify_existing_file_rollback_not_found_when_missing() {
     let file_info = PatchFileInfo {
         before_hash: git_sha256(b"original"),
         after_hash: git_sha256(b"patched"),
+        mode: None,
     };
     let result = verify_file_rollback(pkg, "package/does_not_exist.txt", &file_info, &blobs).await;
     // Non-empty before_hash → pre-existing-file branch. A missing file here is
@@ -171,6 +175,7 @@ async fn verify_existing_file_rollback_missing_blob() {
         // before-blob, NOT from an after-hash mismatch. A regression that
         // checked after_hash before the blob would (wrongly) return Ready here.
         after_hash: current_hash.clone(),
+        mode: None,
     };
     let result = verify_file_rollback(pkg, "package/patched.txt", &file_info, &blobs).await;
     assert_eq!(result.status, VerifyRollbackStatus::MissingBlob);
@@ -206,6 +211,7 @@ async fn verify_new_file_rollback_unhashable_entry_fails_closed() {
     let file_info = PatchFileInfo {
         before_hash: String::new(),
         after_hash: git_sha256(b"content the patch added"),
+        mode: None,
     };
     let result = verify_file_rollback(pkg, "package/added.txt", &file_info, &blobs).await;
     // Same convention as the pre-existing-file branch and this branch's own
@@ -239,6 +245,7 @@ async fn verify_new_file_rollback_unhashable_entry_empty_after_hash_not_ready() 
     let file_info = PatchFileInfo {
         before_hash: String::new(),
         after_hash: String::new(),
+        mode: None,
     };
     let result = verify_file_rollback(pkg, "package/added.txt", &file_info, &blobs).await;
     assert_ne!(

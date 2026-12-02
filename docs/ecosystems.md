@@ -844,7 +844,128 @@ while after `pnpm remove` or an upgrade (pnpm 7–11 for up to 7 days, pnpm
 12 until `pnpm prune`). Scans skip such an entry when the current
 lockfile pnpm writes in the store (`node_modules/.pnpm/lock.yaml`) no
 longer lists its package, so a vendored scan does not fail on a package
-the install dropped. `rollback` still reaches it. A recorded virtual store outside the project is not
+the install dropped. `rollback` still reaches it.
+
+pnpm keeps an entry the same way when an install takes a package from
+another source under the same name and version. The `pnpm install` that a
+scan asks for, run over an existing `node_modules`, links the project to a
+new entry: `node_modules/.pnpm/<name>@socket-<id>+<version>` after a
+hosted scan that routes the release through the registry of its patch
+(pnpm 11.20 and later), `<name>@file+…` after a vendored scan (`file+…`
+on pnpm 8 and earlier). The upstream `<name>@<version>` entry stays in the
+store with nothing linking to it. `vex` and `apply --check` judge the
+copies the install loads, so they leave that entry out, as they leave out
+an unlinked entry of Bun's store, which Bun never prunes.
+
+For pnpm the rule is narrow:
+
+- It applies to a package version only when its copies sit in two or more
+  entries of one store and do not hold the same bytes in each, which is
+  what such an install leaves. A version that sits in one entry is judged
+  as before, whether or not anything links it (a removed package, an
+  upgraded-away version). So are copies that hold the same bytes, file
+  for file, as the peer variants of a package do: leaving one of them out
+  would change no verdict. The project is not read for either. Copies of
+  more than 64 MB or 50,000 files are not compared, and count as holding
+  other bytes.
+- For a version in two entries, every symbolic link below one directory
+  is read: the scanned directory, or the project that holds the store's
+  `node_modules` when the scan started inside it (a run from a workspace
+  member reads the whole project). No directory is skipped by name, so a
+  link in `vendor/`, `dist/`, a hidden directory, a package's own
+  `node_modules` or a directory that left the workspace counts. A link is
+  resolved, never followed. Nothing above that directory is read: pnpm
+  writes no link there into a store below it.
+- An entry is judged when a link that sits outside the store's entries
+  resolves into it (into its package, a file of it, or the entry itself),
+  or when a link inside a judged entry does. The store's hoist directory,
+  `node_modules/.pnpm/node_modules`, is outside the entries. The entries
+  left out are those that only other left-out entries link.
+- An entry is left out only beside a judged entry of the same version.
+  When none of a version's entries is linked, all of them are judged as
+  before.
+
+Entries that only link each other do occur. When the patched package is a
+peer dependency of another package, a hosted scan gives the dependent a new entry as well
+(`<dependent>_<name>@socket-<id>+<version>`), and the dependent's old
+entry keeps its link to the old `<name>@<version>` entry (measured on pnpm
+11.29.0 and 12.25.1). Nothing outside the two links either, so both are
+left out. A vendored scan keeps the dependent's entry and points its link
+at the new one.
+
+A copy in a judged entry is always hashed, whatever the entry is named: an
+unpatched one still omits the patch (`not_applied`) or warns
+(`vendored_tree_out_of_sync`). So is a copy that sits in the store but in
+none of its entries (a package that is a real directory of the hoist
+directory).
+
+Only links are read. A file that spells out the path of a store entry is
+not, and neither is `NODE_PATH`. pnpm writes such a path into the
+launchers of a package's commands (`node_modules/.bin`), and the install
+that changes the entry rewrites them: after it, no file outside the
+left-out entries names one of them (measured on pnpm 11.29.0 and 12.25.1,
+hosted and vendored, for a patched package that ships a command and has a
+dependent).
+
+Wherever a link into an entry may have gone unread, every entry is
+judged, as before:
+
+- on Windows, where pnpm links directories with junctions;
+- when the scanned directory neither holds the store's project nor lies
+  inside it: a `--global` run, or a `node_modules` that is a link to
+  another checkout's (a git worktree that shares an install);
+- when the project that holds the store lies above the git checkout the
+  run started in: a project run reads no project file outside its
+  checkout;
+- when the install record (`node_modules/.modules.yaml`) is missing or
+  unreadable, or records `node-linker=hoisted` or `pnp`, `shamefully-hoist`
+  (a `publicHoistPattern` of `*`), a store layout other than the one pnpm
+  6 to 12 write, or another virtual store (`virtualStoreDir`);
+- when the lockfile pnpm writes in the store
+  (`node_modules/.pnpm/lock.yaml`) is missing or unreadable,
+  `pnpm-lock.yaml` is unreadable, or either one does not list its
+  importers the way pnpm writes them (a merge conflict left in the file,
+  for one);
+- when an importer that either lockfile names is not a directory inside
+  the project that holds the store: one outside it (`../shared`, an
+  absolute path, a link that leads out), one that is not on disk (a
+  checkout of part of a workspace), or a file. pnpm links each importer's
+  dependencies below the importer, so such links would not be read. A
+  `modulesDir` of more than one level falls under this too: pnpm 10.12
+  and later put the store in `<modulesDir>/.pnpm` and each member's links
+  in `<member>/<modulesDir>`, so no member is below the directory that
+  holds the store;
+- when a directory below the one that is read, the type of one of its
+  children or the target of a link cannot be read, or it holds more than
+  500,000 directories and links. A link that leads nowhere is left out:
+  its target is not there, it loops, or its path passes through a file;
+- when a link resolves to a directory outside the one that is read: what
+  the `node_modules` of that directory links is not read. A `link:`
+  dependency on another checkout is such a link, and so is a
+  convenience link to a build tool's output elsewhere on the disk. A
+  link to a file outside counts the same way when a directory above the
+  file holds a `node_modules`: node loads the file from where it is,
+  with the packages it finds there, and a member that left the
+  workspace keeps the links pnpm wrote for it. The home directory and
+  what lies above it are not looked at for this, so a link to an
+  interpreter under the home directory (a virtualenv's `python`) and a
+  stray `~/node_modules` change nothing;
+- when a link resolves to the store itself, or into it by a path that
+  names none of its entries: the store's own path spelled another way (macOS reaches a
+  volume under `/System/Volumes/Data` as well, and a file system that
+  folds case need not give one spelling back), or a child of the store
+  that is not one of the entries it lists (a name in another case, on a
+  file system that folds case);
+- when no link resolves into any entry at all.
+
+In such a layout the leftover entry reads as an unpatched copy until it is
+gone. `pnpm prune` removes it (measured on pnpm 11.29.0 and 12.25.1), and
+an install into a clean `node_modules` never writes it.
+
+`rollback` and `remove` restore an unlinked entry too: a later install
+that resolves back to it links it as it is.
+
+A recorded virtual store outside the project is not
 listed: other projects on the machine load the same files, so patching it
 in place would patch them as well. For pnpm's global virtual store
 (`enableGlobalVirtualStore`, `<store>/v<N>/links` under the pnpm store
@@ -1692,6 +1813,93 @@ Honest limits of the Maven and NuGet flows — documented behavior, not bugs:
   Maven and carries the default form is enforced by Maven 3 only, so its checksum is not
   taken; the statement itself does not depend on it, since the suffixed version is the
   pin.
+* **The Socket repository is asked only for the patched version (hosted Maven 3.9.2+,
+  and Maven 4 in a project that declares it).**
+  Maven asks a `<repository>` a pom declares, before Maven Central, for every artifact
+  and parent pom its local repository does not hold yet. With each pin, hosted mode
+  therefore also writes a prefix file for
+  [Maven Resolver's remote repository filter](https://maven.apache.org/resolver/remote-repository-filtering.html),
+  `.mvn/socket-patch/prefixes-socket-patch-<uuid>.txt`, listing the one path that
+  repository serves (`/<group/path>/<artifact>/<version>-socket.<hex8>`), and two lines
+  in `.mvn/maven.config` that switch the `prefixes` filter on and point it at
+  `.mvn/socket-patch`. Maven then asks the Socket repository for the patched version's
+  jar and pom and for nothing else, from the project root, a module directory or with
+  `-f <project>/pom.xml` from outside the project. A repository with no file of its own
+  in that directory is not filtered. This needs **Maven 3.9.2 or later**. Before 3.9 the
+  two properties mean nothing, and 3.9.0 / 3.9.1 do not interpolate the directory, so
+  the file is never found: those builds run as before, unfiltered. Behind a mirror the
+  repository takes the mirror's id, so its file is not read and nothing is filtered.
+  - **The directory follows the project's Maven, like the checksums directory.** The
+    line names `.mvn/socket-patch` through `${maven.multiModuleProjectDirectory}`, which
+    no Maven 3 build fails on wherever it is started. Maven 4 does not read that
+    property, so a project that declares Maven 4 (a Maven Wrapper that pins it, or a
+    root pom of model 4.1.0) gets `${session.rootDirectory}` instead, the only form
+    Maven 4 reads; a Maven 4 build of a project that does not declare it runs
+    unfiltered. A line in the other spelling is respelled by the next hosted scan (and
+    by a `rollback` that leaves it), whatever the scan redirects: under
+    `${session.rootDirectory}` it stops Maven 3.9.2 to 3.9.8 from starting with `-f`
+    from outside the project. When that takes the filter away from a Maven 4 build of a
+    project that declares no Maven, `redirect_maven_repository_filter_maven3_only`
+    (`maven_repository_filter_maven3_only` on a rollback) says so. When the Maven
+    Wrapper pins a Maven older than 3.9.2, the files are written all the same and
+    `redirect_maven_repository_filter_unread` says that this Maven does not read them.
+  - **One directory per build.** The filter reads its files from one directory, so
+    once the two lines are committed every build of the project reads prefix files
+    from `.mvn/socket-patch/` only. The scan that adds the lines says so, once
+    (`redirect_maven_repository_filter_enabled`): a prefix file you keep anywhere else
+    (the local repository's default directory, say) is no longer read. Move it into
+    `.mvn/socket-patch/`, or name its directory on the build's command line
+    (`-Daether.remoteRepositoryFilter.prefixes.basedir=...`, which wins over
+    `maven.config`).
+  - **Left to whoever configured it.** When `.mvn/maven.config` already configures the
+    prefix filter another way, hosted mode writes neither the lines nor the file and
+    warns `redirect_maven_repository_filter_conflict` for each patch; the pin still
+    lands and the Socket repository stays unfiltered. The same holds where the two
+    lines are not there yet and `.mvn/jvm.config` names the filter, or the environment
+    of the machine that scans does (`MAVEN_OPTS`, `MAVEN_ARGS`, `JAVA_TOOL_OPTIONS`,
+    `JDK_JAVA_OPTIONS`). To filter it yourself, list the path the warning names in a
+    `prefixes-socket-patch-<uuid>.txt` file of your own directory. Only the scanning
+    machine's environment is known: a flag a CI job passes is not. Once the two lines
+    are committed they are the project's own: a later pin gets its file on any
+    machine, whatever that machine's environment says.
+  - **The directory line is hosted mode's.** If the line that names `.mvn/socket-patch`
+    is there and the switch beside it went missing (a hand edit, a merge), the next
+    pin that lands puts the switch back and writes its file. If you set the switch to
+    anything but `true`, the filter is off and stays off: nothing is written for it,
+    and `redirect_maven_repository_filter_conflict` says so. Remove that setting and
+    scan again to filter. `rollback` treats the two the same way: it takes the
+    directory line out and leaves a switch of your own.
+  - **Never in the way of a pin.** The filter is an extra. Where it cannot be written,
+    the pin lands without it and the scan says so
+    (`redirect_maven_repository_filter_skipped`): a `.mvn/maven.config` that is a
+    symbolic link or sits in a directory that does not take the write and does not hold
+    the two lines yet; a `.mvn/socket-patch` that cannot take a file (it cannot be
+    listed or written, or a file stands under its name); or a link, a directory or an
+    unreadable file under the name of a pin's filter file.
+  - **Written with the pin.** A file that did not list the pinned version would fail
+    the build, so it is written from the pin's own coordinates, in the same run. A file
+    that is there and lists the path is left as it is, whatever its line endings and
+    whatever comment you added. A pin an earlier release wrote gets no file on a
+    re-scan (a re-run stays edit-free, as for the Trusted Checksums): `rollback`, then
+    `scan`, writes it. A file that is there and no longer lists the pinned path is
+    rewritten by the next scan, pin in place or not: with the filter on, Maven 3.9.2
+    and later refuse the pinned version over such a file.
+  - **Never emptied.** When a scan takes a Socket repository out of the poms (a newer
+    patch replaced it, or its last pin went), that repository's file stays exactly as
+    it is: a scan writes files and removes none. No pom names its repository, so Maven
+    does not read it, and it is the right file if the wiring comes back by a pom-only
+    revert or a merge. `rollback` and `remove` delete it. With the last such repository
+    gone, the scan takes the two lines out of `.mvn/maven.config`, unless the directory
+    holds a file of your own, which is read through those lines.
+  - **Taken out with the pin.** `rollback` and `remove` delete the files of the pins
+    they restore, and any whose repository no pom declares any more. Once the directory
+    is empty they also take the two lines out of `.mvn/maven.config`, byte for byte
+    (the lines name a directory only hosted mode uses, so they are told from yours); a
+    file of your own in that directory keeps them. A config they cannot write (a
+    symbolic link, say) keeps the lines too, a filter file they cannot remove (it
+    cannot be read, or its directory does not take the write) stays with the lines,
+    and a directory they cannot list is left whole; the pins are restored all the
+    same, and `maven_repository_filter_left` says what to remove by hand.
 * **A Maven project's scan is scoped to its dependency graph.** The Maven local
   repository is shared by every project on the machine, so in project mode (no
   `--global` / `--global-prefix`) a Maven build's crawl (a `pom.xml`, no Gradle or
@@ -5458,6 +5666,37 @@ Once `vendor/bundle` holds the project's gems, `rollback` and `remove` look only
 `rollback` then keeps the patch recorded and warns that the shared copy is still patched, naming
 the command that restores it (`socket-patch rollback <purl> -g`). `apply --global` patches the
 gems in the shared gem homes whatever the project's Bundler settings are.
+
+## Ruby gems: vendored gems in a Docker build
+
+A vendored gem is a `path:` gem: its `gem` line in the `Gemfile` and its entry in
+`Gemfile.lock` name the directory `.socket/vendor/gem/<patch-uuid>/<gem>-<version>`, and
+Bundler installs it from there. So `.socket/vendor/` has to be in place wherever
+`bundle install` runs, beside the `Gemfile`.
+
+The usual Dockerfile gem layer copies only `Gemfile` and `Gemfile.lock` and installs before
+the rest of the project is copied (the Dockerfile `rails new` writes does this, to cache the
+gems). After vendoring, that step fails with ``The path `…/.socket/vendor/gem/<patch-uuid>/<gem>-<version>`
+does not exist``. Copy the vendored gems in the same step:
+
+```dockerfile
+COPY Gemfile Gemfile.lock ./
+COPY .socket/vendor ./.socket/vendor
+RUN bundle install
+```
+
+A vendored run says so in its next steps when the project root has a `Dockerfile` or
+`Containerfile` whose stage runs `bundle install` after copying the `Gemfile` or its lock
+(also as `Gemfile*`) and before copying the project (`COPY . .`), `.socket`, `.socket/vendor`
+or `.socket/vendor/gem`. A stage built on an earlier stage of the file (`FROM base AS build`)
+starts with what that stage copied. The check reads the instructions as written: it does not
+expand build arguments, read `.dockerignore`, check where a copy of `.socket` puts it, judge
+a `RUN` that has a bind mount or sets `BUNDLE_GEMFILE=`, or read
+a Dockerfile in another directory or under another name. A `.dockerignore` that excludes
+`.socket` breaks the build the same way, also when the whole project is copied first.
+
+Hosted mode needs only the two files in that step (the patched gems come from the patch
+registry), and agent mode changes neither file.
 
 ## Ruby gems: gems vendored mode refuses
 

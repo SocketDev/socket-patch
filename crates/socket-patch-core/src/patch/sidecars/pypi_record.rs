@@ -1941,6 +1941,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: git_hash(ORIGINAL),
                     after_hash: git_hash(PATCHED),
+                    mode: None,
                 },
             ),
             (
@@ -1948,6 +1949,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(),
                     after_hash: git_hash(added),
+                    mode: None,
                 },
             ),
         ]);
@@ -2061,6 +2063,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: git_hash(ORIGINAL),
                     after_hash: git_hash(after),
+                    mode: None,
                 },
             )])
         };
@@ -2146,6 +2149,7 @@ mod tests {
                     PatchFileInfo {
                         before_hash: before.map(git_hash).unwrap_or_default(),
                         after_hash: git_hash(after),
+                        mode: None,
                     },
                 );
             }
