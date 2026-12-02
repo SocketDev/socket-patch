@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-01, main `1b3f422`, release v5.1.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
+Last run: 2026-12-02, main `6280589`, release v5.1.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
 
-Compacted 2026-11-26 from a 110 KB file (runs 1-65 kept in branch history; per-run notes are in `entries/npm/`). Open npm bughunt issues: #2275, #2304, #2331, #2358, #2379. Every `#N` below is closed unless marked open.
+Compacted 2026-11-26 from a 110 KB file (runs 1-65 kept in branch history; per-run notes are in `entries/npm/`). Open npm bughunt issues: #2275, #2304, #2331, #2358, #2379 (also tracked: #2341 shared `vex` wording, #2423 non-bughunt). Every `#N` below is closed unless marked open.
 
 ## Coverage matrix
 
@@ -10,13 +10,13 @@ Linux unless noted. Every cell is a real npm install. Hosted and agent/vendored 
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Common-path cycle, npm 12.2.3 / Node 22 | pass 12.2.3 (2026-12-01, main `1b3f422`) | pass 12.2.3 (2026-12-01; `vendor --check`) | pass 12.2.3 (2026-12-01; rollback removes the `.npmrc` it created) |
-| Common-path cycle, npm 10.9.9 | pass 10.9.9 (2026-11-26) | pass 10.9.9 (2026-11-26) | pass 10.9.9 (2026-11-26) |
+| Common-path cycle, npm 12.2.3 / Node 22 | pass 12.2.3 (2026-12-02, main `6280589`) | pass 12.2.3 (2026-12-02; `vendor --check`) | pass 12.2.3 (2026-12-02; rollback removes the `.npmrc` it created) |
+| Common-path cycle, npm 10.9.9 | pass 10.9.9 (2026-12-02) | pass 10.9.9 (2026-12-02) | pass 10.9.9 (2026-12-02) |
 | `omit-lockfile-registry-resolved=true` + `npm install` (8.19.4 / 10.9.9 / 11.21.3 / 12.2.3) | n/a | **fail #2331** (open; `file:` resolved stripped, cold `npm ci` EINTEGRITY, no warning; v5.1.0 too) | warned (#1871, documented); remedy it names is #2331 |
-| Common-path cycle, npm 11.21.3 | pass 11.21.3 (2026-11-27) | pass 11.21.3 (2026-11-27) | pass 11.21.3 (2026-11-27) |
-| Common-path cycle, npm 7.24.2 (v2 lock) | pass 7.24.2 (2026-11-27) | pass 7.24.2 (2026-11-27) | pass 7.24.2 (2026-11-27; alias warns `redirect_npm_legacy_alias_client`) |
-| Common-path cycle, npm 8.19.4 (v2 lock) | pass 8.19.4 (2026-11-26) | pass 8.19.4 (2026-11-26) | pass 8.19.4 (2026-11-26) |
-| Common-path cycle, npm 6.14.18 (v1 lock) | pass (2026-11-27) | refused (documented) | pass (2026-11-27): cold-cache EINTEGRITY + `redirect_npm_legacy_client` (documented) |
+| Common-path cycle, npm 11.21.3 | pass 11.21.3 (2026-12-02) | pass 11.21.3 (2026-12-02) | pass 11.21.3 (2026-12-02) |
+| Common-path cycle, npm 7.24.2 (v2 lock) | pass 7.24.2 (2026-12-02) | pass 7.24.2 (2026-12-02) | pass 7.24.2 (2026-12-02; alias warns `redirect_npm_legacy_alias_client`, 11-27) |
+| Common-path cycle, npm 8.19.4 (v2 lock) | pass 8.19.4 (2026-12-02) | pass 8.19.4 (2026-12-02) | pass 8.19.4 (2026-12-02) |
+| Common-path cycle, npm 6.14.18 (v1 lock) | pass (2026-12-02) | refused (documented, 2026-12-02) | pass warm cache (2026-12-02); cold-cache EINTEGRITY + `redirect_npm_legacy_client` (documented, 11-27) |
 | Scoped + VEX products (#2243) | n/a | n/a | pass 12.2.3 (2026-11-26): scoped `@tootallnate/once` + alias `lp@npm:left-pad` products named by Socket purl (`@`, not `%40`); scanner match unverified |
 | Patch mirror (`SOCKET_PATCH_MIRROR_URL`, #2180) | n/a | n/a | pass 12.2.3 (2026-11-26): pins under the base, `npm ci` via mirror, `vex`, re-run no-op, re-pin from patch server, `rollback`; 403 → `redirect_mirror_unverified`, 404 → `redirect_mirror_unavailable` |
 | Workspaces, root scan, 2 members (npm 12.2.3) | pass (2026-11-26) | pass (2026-11-26) | pass (2026-11-26) |
@@ -47,18 +47,21 @@ Linux unless noted. Every cell is a real npm install. Hosted and agent/vendored 
 | Git dep (`github:` spec) beside a registry dep on an npm 10.9.9 v2-mirror lock | untested | pass (2026-12-01; git copy refused `vendor_lock_entry_not_rewritable`) | pass (2026-12-01; git copy warned) |
 | v4 `postinstall: socket-patch apply --silent --ecosystems npm` hook under v5 (no manifest, manifest, API unreachable); then switch to hosted + rollback, 12.2.3 | pass (2026-12-01) | untested | pass (2026-12-01) |
 | `node_modules` is a symlink to a cache dir, 12.2.3 | pass (2026-12-01) | n/a | pass (2026-12-01) |
+| Agent-mode file `mode` (#2433): content patch + permissions-only patch, umask 002, 12.2.3 | pass (2026-12-02; `vex` wording says "original content" for a mode-only drift, nit) | n/a | n/a |
+| Cleanup beside a relocated manifest (#2390): workspaces `packages/` + `blobs/` user files, `--manifest-path` root / `state/` | pass (2026-12-02) | pass (2026-12-02) | pass (2026-12-02) |
+| Aliased git dep (`lp: github:left-pad…`) beside registry `left-pad@1.3.0`, 12.2.3 | pass (both copies patched) | pass (git copy refused, `vex` exit 1) | scan pass; standalone `vex` says "No patches … run scan" exit 2 (#2341 open, yarn-classic issue, npm comment 2026-12-02) |
 | `report` (#2193) name / scoped / `%40` purl | pass (2026-11-27; alias name `lp` unmatched, same as `rollback`) | n/a | pass (2026-11-27) |
 | macOS / Windows | probes switched off (INSTRUCTIONS step 5); last pass 2026-10 | same | same |
 
 ## Backlog
 
-1. Re-check #2379, #2358, #2331, #2304 and #2275 when fixed (#2304, #2275 re-run 2026-12-01 on `1b3f422`: still open; #2275 partly changed by #2261).
-2. VEX products (#2243): prove or rule out a Grype / Trivy miss for `pkg:npm/@scope/name` vs `%40scope`. The sandbox policy denied running the Grype binary (2026-11-27). Try Trivy / Syft from npm or pip, or hand over.
-3. Remaining pre-11-11 cells: npm 12 `allowScripts` (needs a patched package with an install script), `hasShrinkwrap` nested, CRLF-shebang bins, `install-strategy=nested/shallow`.
-4. Patch mirror on npm: vendored eject over mirrored pins, `allow-remote=root` with a mirror host, `SOCKET_PATCH_MIRROR_AUTHORIZATION` with `.npmrc` `_auth`.
-5. Aliased git dep (`lp@github:...`) beside a registry pin; git dep in agent mode on npm 8 / 10.
-6. Hosted `npm shrinkwrap` / `--save-exact` on npm 11.21.3; v4 postinstall hook with vendored mode.
-7. Common-path cycles on npm 11 / 10 / 8 / 7 / 6 against the new main (last 2026-11-26/27 on `cfc870f`).
+1. Re-check #2379, #2358, #2331, #2304 and #2275 when fixed (#2304, #2275 re-run 2026-12-02 on `6280589`: still open).
+2. Patch mirror on npm: vendored eject over mirrored pins, `allow-remote=root` with a mirror host, `SOCKET_PATCH_MIRROR_AUTHORIZATION` with `.npmrc` `_auth`.
+3. VEX products (#2243): prove or rule out a Grype / Trivy miss for `pkg:npm/@scope/name` vs `%40scope` (the Grype binary was denied 2026-11-27; try Trivy / Syft).
+4. Remaining pre-11-11 cells: npm 12 `allowScripts` (needs a patched package with an install script), `hasShrinkwrap` nested, CRLF-shebang bins, `install-strategy=nested/shallow`.
+5. Hosted `npm shrinkwrap` / `--save-exact` on npm 11.21.3; v4 postinstall hook with vendored mode.
+6. Archive limits (#2410) on npm vendored: a large real package (>64 MiB unpacked) vendored and checked.
+7. Git dep in agent mode on npm 8 / 10; npm 6 hosted cold cache re-run on the new main.
 
 Mock tip: rebuild the mock from the wiremock fixtures in `crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs` (batch, view, blob, package, and the npm version document under `npmRegistryUrl`). The hosted mock must be passed as `--patch-server-url` as well as `--api-url`, or lockfile discovery (`vex`, `rollback`) doesn't recognize the pins ("No patches in this project").
 
