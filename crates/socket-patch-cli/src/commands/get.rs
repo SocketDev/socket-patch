@@ -1050,12 +1050,16 @@ async fn filter_to_installed_purls(
     // does not load this project's gems from) is not installed here, as in
     // `scan --mode agent` (#2313).
     if mode == super::scan::ScanMode::Agent {
-        let unloaded = crate::ecosystem_dispatch::gems_apply_never_writes(
-            found
-                .iter()
-                .map(|(purl, path)| (purl.clone(), path.clone())),
-            &common.crawler_options(),
-        )
+        let options = common.crawler_options();
+        // Boxed: the caller's frame holds a pointer, not the future.
+        let unloaded = crate::ecosystem_dispatch::boxed(|| {
+            crate::ecosystem_dispatch::gems_apply_never_writes(
+                found
+                    .iter()
+                    .map(|(purl, path)| (purl.clone(), path.clone())),
+                &options,
+            )
+        })
         .await;
         found.retain(|purl, _| !unloaded.contains(purl));
     }
@@ -1649,12 +1653,16 @@ pub async fn run(args: GetArgs) -> i32 {
             // applies nothing, and records by name as it does by purl or
             // advisory.
             if mode == super::scan::ScanMode::Agent && !args.save_only {
-                let unloaded = crate::ecosystem_dispatch::gems_apply_never_writes(
-                    all_packages
-                        .iter()
-                        .map(|pkg| (pkg.purl.clone(), pkg.path.clone())),
-                    &args.common.crawler_options(),
-                )
+                let options = args.common.crawler_options();
+                // Boxed: `run`'s frame holds a pointer, not the future.
+                let unloaded = crate::ecosystem_dispatch::boxed(|| {
+                    crate::ecosystem_dispatch::gems_apply_never_writes(
+                        all_packages
+                            .iter()
+                            .map(|pkg| (pkg.purl.clone(), pkg.path.clone())),
+                        &options,
+                    )
+                })
                 .await;
                 all_packages.retain(|pkg| !unloaded.contains(&pkg.purl));
             }

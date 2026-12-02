@@ -3482,12 +3482,17 @@ pub(crate) async fn rollback_patches_inner(
         common.silent || common.json,
     )
     .await;
-    drop_untouched_unloaded_gem_copies(
-        &mut all_packages_multi,
-        &scoped_manifest,
-        &crawler_options,
-        &socket_dir.join("blobs"),
-    )
+    // Boxed, so this frame, which stays on the stack for the whole
+    // rollback, holds a pointer and not the future (see `boxed`).
+    let blobs_dir = socket_dir.join("blobs");
+    crate::ecosystem_dispatch::boxed(|| {
+        drop_untouched_unloaded_gem_copies(
+            &mut all_packages_multi,
+            &scoped_manifest,
+            &crawler_options,
+            &blobs_dir,
+        )
+    })
     .await;
     // The shared-cache copies of the vendored Cargo crates restored above
     // (#336), including those a `cargo vendor` dir hides from the crawl.

@@ -36,8 +36,8 @@ use crate::commands::vex::{
     generate_vex_from_manifest_path, generate_vex_without_manifest, ManifestlessVex, VexEmbedArgs,
 };
 use crate::ecosystem_dispatch::{
-    distinct_install_dirs, distinct_npm_copies, find_all_packages_for_purls, partition_purls,
-    unsupported_ecosystem_report, unsupported_keys, JvmScope, UnsupportedKey,
+    boxed, distinct_install_dirs, distinct_npm_copies, find_all_packages_for_purls,
+    partition_purls, unsupported_ecosystem_report, unsupported_keys, JvmScope, UnsupportedKey,
 };
 use crate::json_envelope::{
     AppliedVia, Command, Envelope, EnvelopeError, PatchAction, PatchEvent, PatchEventFile,
@@ -3815,12 +3815,8 @@ async fn apply_patches_inner(
         let unresolved = unresolved_purls(&unmatched, &lockfile_only);
         // Another project's gems are a skip of their own: neither "not
         // installed" nor a reason to fail.
-        let other_project = Box::pin(other_project_gem_copies(
-            &args.common,
-            &unresolved,
-            &all_packages,
-        ))
-        .await;
+        let other_project =
+            boxed(|| other_project_gem_copies(&args.common, &unresolved, &all_packages)).await;
         unmatched.retain(|purl| !other_project.iter().any(|copy| copy.purl == *purl));
         let unresolved = unresolved_purls(&unmatched, &lockfile_only);
         // This diagnostic flips the exit code, so it is an error — and it
@@ -4610,12 +4606,8 @@ async fn apply_patches_inner(
     let unresolved = unresolved_purls(&unmatched, &lockfile_only);
     // Another project's gems are a skip of their own: neither "not
     // installed" nor a reason to fail.
-    caveats.other_project = Box::pin(other_project_gem_copies(
-        &args.common,
-        &unresolved,
-        &all_packages,
-    ))
-    .await;
+    caveats.other_project =
+        boxed(|| other_project_gem_copies(&args.common, &unresolved, &all_packages)).await;
     unmatched.retain(|purl| !caveats.other_project.iter().any(|copy| copy.purl == *purl));
     let unresolved = unresolved_purls(&unmatched, &lockfile_only);
 

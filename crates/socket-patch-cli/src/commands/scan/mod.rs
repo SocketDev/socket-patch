@@ -2601,12 +2601,16 @@ async fn scan_project(
     // the prune universe: the copies are on disk, and a record an earlier
     // release wrote for one must stay until `rollback` restores it.
     let unloaded_gems = if apply {
-        let unloaded = crate::ecosystem_dispatch::gems_apply_never_writes(
-            all_crawled
-                .iter()
-                .map(|pkg| (pkg.purl.clone(), pkg.path.clone())),
-            &crawler_options,
-        )
+        // Boxed, so this frame, which stays on the stack for the whole
+        // scan, holds a pointer and not the future (see `boxed`).
+        let unloaded = boxed(|| {
+            crate::ecosystem_dispatch::gems_apply_never_writes(
+                all_crawled
+                    .iter()
+                    .map(|pkg| (pkg.purl.clone(), pkg.path.clone())),
+                &crawler_options,
+            )
+        })
         .await;
         all_crawled.retain(|pkg| !unloaded.contains(&pkg.purl));
         unloaded

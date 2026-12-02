@@ -873,7 +873,9 @@ pub async fn find_all_packages_for_purls(
     )
     .await;
     retain_locked_cargo_copies(&mut found, options).await;
-    retain_bundler_loaded_gem_copies(&mut found, options).await;
+    // Boxed, so that this future, which its callers build in their own
+    // frames, does not grow by the gem probes.
+    boxed(|| retain_bundler_loaded_gem_copies(&mut found, options)).await;
     found
 }
 
@@ -982,7 +984,7 @@ pub(crate) async fn gems_apply_never_writes(
         .map(|(purl, path)| (purl, vec![path]))
         .collect();
     let crawled: Vec<String> = copies.keys().cloned().collect();
-    retain_bundler_loaded_gem_copies(&mut copies, options).await;
+    boxed(|| retain_bundler_loaded_gem_copies(&mut copies, options)).await;
     let ruled_out: Vec<String> = crawled
         .into_iter()
         .filter(|purl| !copies.contains_key(purl))
@@ -1478,7 +1480,7 @@ pub async fn find_manifest_package_copies_reusing(
     )
     .await;
     // Only the gem copies Bundler loads for the project, as for `apply`.
-    retain_bundler_loaded_gem_copies(&mut copies, &crawler_options).await;
+    boxed(|| retain_bundler_loaded_gem_copies(&mut copies, &crawler_options)).await;
     copies.retain(|_, paths| !paths.is_empty());
     // Verification also READS a `.bundle/config` bundle path the crawler
     // refused as a write root (it resolves outside the project): bundler
