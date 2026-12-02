@@ -188,11 +188,14 @@ every entry of a patch that fixes content only, are handled exactly as before.
   cannot read. It fails only the patch it belongs to. The manifest (or the
   API response) still loads, every other patch works as before, and the value
   is written back exactly as it was read. A file with such an entry cannot be
-  checked, so its patch is never reported as applied: `apply` fails it with
-  `errorCode: unreadable_file_mode` before writing any of its files, under
-  `--force` as well, and `apply --check` and `vex` report the same code.
-  `rollback`, `remove`, and hosted and vendored use of the patch do not read
-  the `mode` and work as for any other patch.
+  checked, so its patch is never reported as applied: `apply` fails it
+  (`errorCode: apply_failed`, `cause: unreadable_file_mode`) before writing
+  any of its files, under `--force` as well, and `apply --check` and `vex`
+  report `unreadable_file_mode` for it. `rollback` and `remove` do not read
+  the `mode` and work as for any other patch, and so does vendoring it (a
+  committed artifact is judged by its content). A hosted patch is pinned and
+  installed as usual, but its installed copy cannot be confirmed, so `vex`
+  does not attest it.
 - A release that predates `mode` ignores it and reads an entry with unchanged
   content as already patched. The patch service therefore sends such entries
   only to a client that names the `file-modes` capability (see
