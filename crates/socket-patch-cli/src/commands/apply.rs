@@ -2061,7 +2061,12 @@ pub(crate) async fn run_locked(
         NpmPkgManager::Npm | NpmPkgManager::YarnClassic | NpmPkgManager::Unknown => {}
     }
 
-    match apply_patches_inner(&args, manifest, &user_patched, client).await {
+    // Boxed: this frame stays under the whole apply (see `boxed`).
+    let outcome = crate::ecosystem_dispatch::boxed(|| {
+        apply_patches_inner(&args, manifest, &user_patched, client)
+    })
+    .await;
+    match outcome {
         Ok(ApplyOutcome {
             success,
             results,
@@ -4209,21 +4214,27 @@ async fn apply_patches_inner(
                     // fails the run (#2144). The JRuby build of a gem takes
                     // the files that are part of it, and builds nothing.
                     let result = if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
-                        let outcome = gem_ext::apply_gem_package_patch(
-                            args.common.read_scope(),
-                            variant_purl,
-                            pkg_path,
-                            &patch.files,
-                            &sources,
-                            args.common.dry_run,
-                            policy,
-                            &gem_ext::RubyEnv {
-                                cwd: args.common.cwd.clone(),
-                                rebuild: !args.common.no_gem_native_rebuild,
-                                offline: args.common.offline,
-                                progress: args.common.gem_build_progress(),
-                            },
-                        )
+                        let ruby_env = gem_ext::RubyEnv {
+                            cwd: args.common.cwd.clone(),
+                            rebuild: !args.common.no_gem_native_rebuild,
+                            offline: args.common.offline,
+                            progress: args.common.gem_build_progress(),
+                        };
+                        // Boxed: the gem future is the largest this loop
+                        // awaits, and this frame is under its whole
+                        // rebuild (see `boxed`).
+                        let outcome = crate::ecosystem_dispatch::boxed(|| {
+                            gem_ext::apply_gem_package_patch(
+                                args.common.read_scope(),
+                                variant_purl,
+                                pkg_path,
+                                &patch.files,
+                                &sources,
+                                args.common.dry_run,
+                                policy,
+                                &ruby_env,
+                            )
+                        })
                         .await;
                         // A best-effort fallback-home copy's refusal, or
                         // its incomplete patch, is its per-copy skip below,

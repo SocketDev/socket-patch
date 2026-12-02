@@ -3944,12 +3944,12 @@ async fn scan_project(
                 );
                 // The engine records into `env` and never prints: one JSON
                 // document per run, a hard engine error included.
-                apply_code = download_and_apply_patches_into(
-                    &selected,
-                    &params,
-                    &download_run(&args, &api_client),
-                    &mut env,
-                )
+                // Boxed: this frame is under the whole download and apply
+                // chain, the deepest of a scan (see `boxed`).
+                let run = download_run(&args, &api_client);
+                apply_code = crate::ecosystem_dispatch::boxed(|| {
+                    download_and_apply_patches_into(&selected, &params, &run, &mut env)
+                })
                 .await;
                 if env.error.is_some() {
                     env.extra.remove("rollout");
