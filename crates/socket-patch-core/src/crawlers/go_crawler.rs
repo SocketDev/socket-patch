@@ -287,14 +287,24 @@ fn locate_module(
 /// member's `go.sum` lists. So a module that provides a package to the
 /// build has a zip line in one of them or is required by a member.
 ///
-/// The exception is a module Socket replaced that only a dependency
-/// requires: go records no zip line for a version a replace takes over
-/// (`go mod tidy` drops the line, and a workspace sum file written anew
-/// never gets it), and an unpruned go.mod or an untidy workspace member
-/// does not require it. Each version a Socket replace names is added
-/// while the build selects it, or the files cannot say
-/// ([`go_build_list::project_selection`], the answer `apply` goes by), so
-/// a patch the build still links is never lost to the scope.
+/// Two states leave a module the build links out of those files, and the
+/// module graph ([`go_workspace::GoWorkspace::read_graph`], the go.mod
+/// files `apply` reads) answers for both:
+///
+/// - A workspace with no sum file (go has not written it yet, or git
+///   ignores it) may link a version a dependency raised past every
+///   member's require. The versions the graph selects are added.
+/// - A module Socket replaced that only a dependency requires: go records
+///   no zip line for a version a replace takes over (`go mod tidy` drops
+///   the line, and a workspace sum file written anew never gets it), and
+///   an unpruned go.mod or an untidy workspace member does not require
+///   it. Each version a Socket replace names is added while the build
+///   selects it, or the files cannot say (the answer `apply` goes by), so
+///   a patch the build still links is never lost to the scope.
+///
+/// `cwd` under a workspace that does not `use` its go.mod is scoped as
+/// the module it is: go refuses to build it there, and its own files are
+/// what `GOWORK=off` builds.
 ///
 /// `None`, and the crawl walks the whole cache, when those files are not
 /// the build's or cannot be read:
@@ -303,73 +313,99 @@ fn locate_module(
 ///   a workspace);
 /// - go refuses the workspace: an invalid `GOWORK`, or a work file it
 ///   cannot read or parse;
-/// - `cwd` holds a go.mod the workspace does not `use` (go refuses to
-///   build it there);
 /// - a member's go.mod cannot be read, or the member is outside the
 ///   repository root, where no project file is read;
 /// - a sum file is there but cannot be read;
+/// - a workspace has no sum file and a go.mod its module graph needs is
+///   not in the module cache;
 /// - a module has no `go.sum` and is one [`module_scope`] cannot speak
 ///   for.
 async fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
     if go_workspace::modfile_setting(cwd).is_some() {
         return None;
     }
-    let (mut scope, replaces) = match go_workspace::load(cwd).await {
+    let mut ws = match go_workspace::load(cwd).await {
         go_workspace::Loaded::Invalid(_) => return None,
-        go_workspace::Loaded::None => {
-            let go_mod = read_regular_to_string(&cwd.join("go.mod"))
-                .await
-                .ok()
-                .map(|text| go_mod_edit::normalize_for_read(&text));
-            let scope = module_scope(go_mod.as_deref(), read_sum(&cwd.join("go.sum")).await)?;
-            let replaces = go_mod
-                .as_deref()
-                .map(go_mod_edit::parse_replace_entries)
-                .unwrap_or_default();
-            (scope, replaces)
+        go_workspace::Loaded::Workspace(ws)
+            if ws.member_at(cwd).is_some()
+                || tokio::fs::metadata(cwd.join("go.mod")).await.is_err() =>
+        {
+            ws
         }
-        go_workspace::Loaded::Workspace(ws) => {
-            if ws.member_at(cwd).is_none() && tokio::fs::metadata(cwd.join("go.mod")).await.is_ok()
-            {
-                return None;
-            }
-            let mut scope = Vec::new();
-            let mut replaces = ws.replaces();
-            for member in &ws.members {
-                let go_mod = member.go_mod.as_deref()?;
-                let go_sum = match &member.go_sum {
-                    Some(text) => SumFile::Text(text.clone()),
-                    None => read_sum(&member.dir.join("go.sum")).await,
-                };
-                scope.extend(module_scope(Some(go_mod), go_sum)?);
-                replaces.extend(go_mod_edit::parse_replace_entries(go_mod));
-            }
-            let mut work_sum = ws.work_file.clone().into_os_string();
-            work_sum.push(".sum");
-            match read_sum(Path::new(&work_sum)).await {
-                SumFile::Text(text) => scope.extend(zip_lines(&text)),
-                SumFile::Absent => {}
-                SumFile::Unreadable => return None,
-            }
-            (scope, replaces)
+        go_workspace::Loaded::None | go_workspace::Loaded::Workspace(_) => {
+            return own_module_scope(cwd).await
         }
     };
-    let listed: HashSet<(String, String)> = scope.iter().cloned().collect();
-    for entry in replaces.into_iter().filter(|entry| entry.socket_owned()) {
-        let Some(version) = entry.version else {
-            continue;
+    let mut scope = Vec::new();
+    let mut replaces = ws.replaces();
+    for member in &ws.members {
+        let go_mod = member.go_mod.as_deref()?;
+        let go_sum = match &member.go_sum {
+            Some(text) => SumFile::Text(text.clone()),
+            None => read_sum(&member.dir.join("go.sum")).await,
         };
-        let pair = (entry.module, version);
-        if !listed.contains(&pair)
-            && matches!(
-                go_build_list::project_selection(cwd, &pair.0, &pair.1).await,
-                Some(Selection::Selected | Selection::Unknown)
-            )
-        {
-            scope.push(pair);
+        scope.extend(module_scope(Some(go_mod), go_sum)?);
+        replaces.extend(go_mod_edit::parse_replace_entries(go_mod));
+    }
+    let mut work_sum = ws.work_file.clone().into_os_string();
+    work_sum.push(".sum");
+    let work_sum = read_sum(Path::new(&work_sum)).await;
+    let replaced = socket_replaced(replaces, &scope);
+    if matches!(work_sum, SumFile::Absent) || !replaced.is_empty() {
+        ws.read_graph().await;
+    }
+    match work_sum {
+        SumFile::Text(text) => scope.extend(zip_lines(&text)),
+        SumFile::Absent => {
+            let graph = ws.module_graph().filter(|graph| graph.complete)?;
+            scope.extend(graph.selected);
+        }
+        SumFile::Unreadable => return None,
+    }
+    scope.extend(replaced.into_iter().filter(|(module, version)| {
+        matches!(
+            ws.selection(module, version),
+            Selection::Selected | Selection::Unknown
+        )
+    }));
+    Some(scope)
+}
+
+/// [`go_sum_scope`] of the module at `cwd` on its own.
+async fn own_module_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
+    let go_mod = read_regular_to_string(&cwd.join("go.mod"))
+        .await
+        .ok()
+        .map(|text| go_mod_edit::normalize_for_read(&text));
+    let mut scope = module_scope(go_mod.as_deref(), read_sum(&cwd.join("go.sum")).await)?;
+    let replaces = go_mod
+        .as_deref()
+        .map(go_mod_edit::parse_replace_entries)
+        .unwrap_or_default();
+    for (module, version) in socket_replaced(replaces, &scope) {
+        if matches!(
+            go_build_list::module_selection(cwd, &module, &version).await,
+            Some(Selection::Selected | Selection::Unknown)
+        ) {
+            scope.push((module, version));
         }
     }
     Some(scope)
+}
+
+/// Each `(module, version)` a Socket replace of `replaces` names that
+/// `scope` does not list, once.
+fn socket_replaced(
+    replaces: Vec<go_mod_edit::ReplaceEntry>,
+    scope: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut listed: HashSet<(String, String)> = scope.iter().cloned().collect();
+    replaces
+        .into_iter()
+        .filter(|entry| entry.socket_owned())
+        .filter_map(|entry| Some((entry.module, entry.version?)))
+        .filter(|pair| listed.insert(pair.clone()))
+        .collect()
 }
 
 /// A sum file as the scope reads it: its text, or why there is none.
@@ -1668,10 +1704,11 @@ mod tests {
             write(&work, "go 1.22\nuse (\n\t./project\n");
             assert_eq!(f.crawl().await, walked);
 
-            // cwd holds a go.mod the workspace does not `use`.
+            // cwd holds a go.mod the workspace does not `use`: go refuses
+            // to build it there, and its own files are what it is.
             write(&root.join("lib/go.mod"), "module example.com/lib\n");
             write(&work, "go 1.22\nuse ./lib\n");
-            assert_eq!(f.crawl().await, walked);
+            assert_eq!(f.crawl().await, module);
 
             // A member with no go.mod.
             write(&work, "go 1.22\nuse (\n\t./project\n\t./gone\n)\n");
@@ -1783,6 +1820,11 @@ mod tests {
                     &format!("go 1.22\n\nuse ./project\n\n{replace}"),
                 )
             };
+            // A sum file go wrote after the replace: no zip line of it.
+            write(
+                &root.join("go.work.sum"),
+                &format!("example.com/dep v1.0.0/go.mod {H1}\n"),
+            );
             let requires_dep =
                 "module github.com/gin-gonic/gin\n\ngo 1.20\n\nrequire example.com/dep v1.0.0\n";
 
@@ -1838,6 +1880,72 @@ mod tests {
                 );
                 assert_eq!(f.crawl().await, built, "go {go}");
             }
+        }
+
+        /// A workspace with no sum file yet (go writes it at the first
+        /// build that needs it, and git may ignore it) can link a version a
+        /// dependency raised past every member's require. The module graph
+        /// names it; where a go.mod the graph needs is not in the cache,
+        /// nothing bounds the build and the walk is kept.
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn a_workspace_without_a_sum_file_crawls_what_its_module_graph_selects() {
+            let f = Fixture::new();
+            let root = f.project.parent().unwrap();
+            const GIN: &str = "pkg:golang/github.com/gin-gonic/gin@v1.9.1";
+            let gin_mod = f
+                .cache
+                .join("cache/download/github.com/gin-gonic/gin/@v/v1.9.1.mod");
+            write(&root.join("go.work"), "go 1.22\n\nuse ./project\n");
+            write(
+                &f.project.join("go.mod"),
+                "module example.com/app\n\ngo 1.22\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.9.1\n\texample.com/dep v1.0.0\n)\n",
+            );
+            f.go_sum(
+                &[
+                    ("github.com/gin-gonic/gin", "v1.9.1"),
+                    ("example.com/dep", "v1.0.0"),
+                ],
+                &[],
+            );
+            f.stage("github.com/gin-gonic/gin", "v1.9.1")
+                .stage("example.com/dep", "v1.0.0")
+                .stage("example.com/dep", "v1.2.0")
+                .stage("example.com/unrelated", "v0.1.0");
+            write(
+                &f.cache.join("cache/download/example.com/dep/@v/v1.0.0.mod"),
+                "module example.com/dep\n\ngo 1.20\n",
+            );
+            write(
+                &f.cache.join("cache/download/example.com/dep/@v/v1.2.0.mod"),
+                "module example.com/dep\n\ngo 1.20\n",
+            );
+
+            // gin raises dep past the member's require.
+            write(
+                &gin_mod,
+                "module github.com/gin-gonic/gin\n\ngo 1.20\n\nrequire example.com/dep v1.2.0\n",
+            );
+            assert_eq!(
+                f.crawl().await,
+                sorted(&[
+                    "pkg:golang/example.com/dep@v1.0.0",
+                    "pkg:golang/example.com/dep@v1.2.0",
+                    GIN,
+                ])
+            );
+
+            // gin's go.mod is not in the cache.
+            std::fs::remove_file(&gin_mod).unwrap();
+            assert_eq!(
+                f.crawl().await,
+                sorted(&[
+                    "pkg:golang/example.com/dep@v1.0.0",
+                    "pkg:golang/example.com/dep@v1.2.0",
+                    "pkg:golang/example.com/unrelated@v0.1.0",
+                    GIN,
+                ])
+            );
         }
 
         /// go.sum is project content joined onto the cache root: traversal
