@@ -894,8 +894,10 @@ fn assert_in_place_install_verifies(
     before: (&[u8], &[u8]),
     bytes: (&[u8], &[u8]),
 ) {
-    // pnpm links directories with junctions on Windows, which vex does not
-    // read as links: it judges every entry there.
+    // Not run on Windows yet: this suite has no leg on the Windows CI
+    // runner, so the steps below were never tried there. The rule itself
+    // runs there (the unit tests of `crawlers::npm_crawler`, and the
+    // registry-route legs of `e2e_redirect_pnpm_build`).
     if cfg!(windows) {
         return;
     }
@@ -1026,9 +1028,7 @@ fn assert_in_place_install_verifies(
     // A link to the upstream entry is a way to load it, in whatever
     // directory it sits: the warning is back until the link is gone.
     let stray = warm.join("vendor/old");
-    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(stale.parent().unwrap(), &stray).unwrap();
+    common::pnpm_links::link_dir(stale.parent().unwrap(), &stray);
     assert!(
         reachable().contains(&upstream_entry),
         "{pm}: the independent reading must find the link: {:?}",
@@ -1039,7 +1039,7 @@ fn assert_in_place_install_verifies(
         stderr.contains(TREE_OUT_OF_SYNC),
         "{pm}: a link in vendor/ loads the upstream entry, so it must warn:\n{stderr}"
     );
-    std::fs::remove_file(&stray).unwrap();
+    common::pnpm_links::unlink(&stray);
     let stderr = vex_warnings("without the link to the upstream entry");
     assert!(
         !stderr.contains(TREE_OUT_OF_SYNC),

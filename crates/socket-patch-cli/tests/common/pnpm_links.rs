@@ -1,8 +1,9 @@
 //! An independent reading of which entries of a pnpm virtual store an
 //! install can load (#2353), for the real-pnpm suites to hold `vex`
 //! against. It shares no code with the crates under test: its own walk of
-//! the tree and its own reading of every link. Reached as
-//! `common::pnpm_links`, or on its own with
+//! the tree and its own reading of every link. [`link_dir`] and
+//! [`unlink`] add and remove a link for those suites to move the reading
+//! with. Reached as `common::pnpm_links`, or on its own with
 //! `#[path = "common/pnpm_links.rs"] mod pnpm_links;`.
 
 #![allow(dead_code)]
@@ -107,11 +108,49 @@ pub fn reachable_store_entries(tree: &Path, store: &Path) -> BTreeSet<String> {
     }
 }
 
+/// A link at `link` to the directory `target`, in a directory made for
+/// it: a symbolic link on Unix, a junction on Windows, which takes no
+/// privilege there.
+pub fn link_dir(target: &Path, link: &Path) {
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        // `mklink` reads a `/` in a path as a switch, and does not take
+        // the `\\?\` that `canonicalize` puts before a drive letter.
+        let spelled = |path: &Path| -> PathBuf {
+            let path: PathBuf = path.components().collect();
+            let text = path.to_str().unwrap();
+            match text.strip_prefix(r"\\?\") {
+                Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+                _ => PathBuf::from(text),
+            }
+        };
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(spelled(link))
+            .arg(spelled(target))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J {link:?}: {made:?}");
+    }
+}
+
+/// Take the link at `link` away, and nothing it leads to. Windows removes
+/// a link to a directory as a directory.
+pub fn unlink(link: &Path) {
+    std::fs::remove_file(link)
+        .or_else(|_| std::fs::remove_dir(link))
+        .unwrap_or_else(|e| panic!("{link:?}: {e}"));
+}
+
 /// The regular files below `tree` that spell out the directory of one of
-/// the entries `entries` of the virtual store `store` (`<entry>/`), read
-/// in every real directory but `.git` and those entries themselves. pnpm
-/// writes such a path into the launcher of a package's command
-/// (`node_modules/.bin`), where no link shows it.
+/// the entries `entries` of the virtual store `store` (`<entry>/`, and
+/// `<entry>\` as Windows writes a path), read in every real directory
+/// but `.git` and those entries themselves. pnpm writes such a path into
+/// the launcher of a package's command (`node_modules/.bin`), where no
+/// link shows it.
 pub fn files_naming_store_entries(
     tree: &Path,
     store: &Path,
@@ -121,7 +160,8 @@ pub fn files_naming_store_entries(
     let store = std::fs::canonicalize(store).unwrap();
     let needles: Vec<Vec<u8>> = entries
         .iter()
-        .map(|entry| format!("{entry}/").into_bytes())
+        .flat_map(|entry| [format!("{entry}/"), format!("{entry}\\")])
+        .map(String::into_bytes)
         .collect();
     let mut naming = Vec::new();
     let mut dirs = vec![tree.clone()];

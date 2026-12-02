@@ -891,11 +891,13 @@ For pnpm the rule is narrow:
 - For a version in two entries, every symbolic link below one directory
   is read: the scanned directory, or the project that holds the store's
   `node_modules` when the scan started inside it (a run from a workspace
-  member reads the whole project). No directory is skipped by name, so a
-  link in `vendor/`, `dist/`, a hidden directory, a package's own
-  `node_modules` or a directory that left the workspace counts. Nothing
-  above that directory is read for its own sake: pnpm writes no link
-  there into a store below it.
+  member reads the whole project). On Windows a junction is read as
+  well: pnpm links a directory with a symbolic link where it may make
+  one, and with a junction where it may not. No directory is skipped by
+  name, so a link in `vendor/`, `dist/`, a hidden directory, a package's
+  own `node_modules` or a directory that left the workspace counts.
+  Nothing above that directory is read for its own sake: pnpm writes no
+  link there into a store below it.
 - A link to a directory outside that directory is followed, since node
   loads what is behind it from where it really is. The directory is read
   the same way, and so is each `node_modules` in a directory above it (a
@@ -906,7 +908,8 @@ For pnpm the rule is narrow:
   read. A directory above the project is read only this way: when a
   link leads to it, or its `node_modules` sits above what a link leads
   to. Only links are read there, as in the project: a path out of such
-  a directory that a file spells out (`require('../util')`) is not.
+  a directory that a file spells out (`require('../util')`) is not. On
+  Windows such a link is not followed, and keeps every entry (below).
 - An entry is judged when a link that sits outside the store's entries
   resolves into it (into its package, a file of it, or the entry itself),
   or when a link inside a judged entry does. The store's hoist directory,
@@ -941,7 +944,6 @@ dependent).
 Wherever a link into an entry may have gone unread, every entry is
 judged, as before:
 
-- on Windows, where pnpm links directories with junctions;
 - when the scanned directory neither holds the store's project nor lies
   inside it: a `--global` run, or a `node_modules` that is a link to
   another checkout's (a git worktree that shares an install);
@@ -975,8 +977,12 @@ judged, as before:
   target of a link cannot be read, or all that is read comes to more
   than 500,000 directories and links. A link that leads nowhere is left
   out: its target is not there, it loops, or its path passes through a
-  file;
+  file. On Windows a link into a drive that is not there, or to a
+  network path that cannot be reached, is not such a link: the drive may
+  be there for another session, so what it leads to cannot be told;
 - when a link leads to the home directory or to a directory above it;
+- on Windows, when a link leads to a directory outside the one that is
+  read: what lies behind it is not read there;
 - when a link leads to a file outside what is read and a directory above
   that file holds a `node_modules`: what the file loads by paths of its
   own is not read. The home directory and what lies above it are not
