@@ -72,6 +72,10 @@ fn cargo_git(root: &Path) {
 }
 
 /// pip, with `six` installed from a private mirror by direct reference.
+/// The project has its own venv with `six` in it: a scan reads the
+/// installed packages, and without one it reads those of the Python on
+/// PATH, which holds `six` 1.16.0 on some machines (Ubuntu ships it) and
+/// not on others.
 fn requirements_direct_reference(root: &Path) {
     std::fs::write(
         root.join("requirements.txt"),
@@ -80,6 +84,20 @@ fn requirements_direct_reference(root: &Path) {
         ),
     )
     .unwrap();
+    // The layout the crawler looks for differs by platform.
+    let site_packages = if cfg!(windows) {
+        root.join(".venv").join("Lib").join("site-packages")
+    } else {
+        root.join(".venv/lib/python3.12/site-packages")
+    };
+    let dist_info = site_packages.join("six-1.16.0.dist-info");
+    std::fs::create_dir_all(&dist_info).unwrap();
+    std::fs::write(
+        dist_info.join("METADATA"),
+        "Metadata-Version: 2.1\nName: six\nVersion: 1.16.0\n",
+    )
+    .unwrap();
+    std::fs::write(site_packages.join("six.py"), "").unwrap();
 }
 
 const YARN: Case = Case {
