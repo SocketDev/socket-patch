@@ -181,15 +181,25 @@ const PLACEHOLDER: &str = "http://socket-fixture.invalid/maven2";
 /// The route prefixes of the stand-in, one per host it plays.
 const UPSTREAM: &str = "maven2";
 const PATCH_HOST: &str = "patch.socket.dev";
-/// The file of the block, and the files hosted mode writes in a checkout
-/// that Maven builds too: those of a Maven pin, and that one.
+/// The file of the block.
 const MODULE: &str = "MODULE.bazel";
-const PINNED: [&str; 4] = [
-    ".mvn/checksums/checksums.sha256",
-    ".mvn/maven.config",
-    MODULE,
-    "pom.xml",
-];
+/// The warning of the run that switches Maven's repository filter on, which
+/// the first Maven pin of a checkout does.
+const FILTER_ENABLED: &str = "redirect_maven_repository_filter_enabled";
+
+/// The files hosted mode writes for the patch `uuid` in a checkout that
+/// Maven builds too: those of a Maven pin (the pom, the Trusted Checksums
+/// and the repository filter file of the patch's own repository), and the
+/// file of the block.
+fn pinned_files(uuid: &str) -> [String; 5] {
+    [
+        ".mvn/checksums/checksums.sha256".to_string(),
+        ".mvn/maven.config".to_string(),
+        format!(".mvn/socket-patch/prefixes-socket-patch-{uuid}.txt"),
+        MODULE.to_string(),
+        "pom.xml".to_string(),
+    ]
+}
 /// What the command says after its reason when it writes no entry.
 const KEEPS: &str = "socket-patch wrote nothing to MODULE.bazel for it, so the Bazel build keeps \
                      the upstream jar";
@@ -692,16 +702,29 @@ impl Pinned {
         self.pinned(&get, &self.patch, before, files)
     }
 
+    /// [`Pinned::pins`] in a checkout that Maven builds too: the command
+    /// writes the files of a Maven pin and the block ([`pinned_files`]).
+    fn pins_the_pom_too(&self, before: &Tree) -> Tree {
+        let files = pinned_files(&self.patch.uuid);
+        self.pins(before, &files.each_ref().map(String::as_str))
+    }
+
     /// What a finished hosted command did for `patch`: it reports the
     /// patch applied, rewrote `files` and no other file of `before`, and
-    /// gave no warning. `MODULE.bazel` is the one of before with the block
-    /// after one blank line, and nothing has asked for the patched jar
-    /// yet. Gives the files of the checkout.
+    /// gave no warning but the one of a Maven pin that switches Maven's
+    /// repository filter on ([`FILTER_ENABLED`]). `MODULE.bazel` is the one
+    /// of before with the block after one blank line, and nothing has
+    /// asked for the patched jar yet. Gives the files of the checkout.
     fn pinned(&self, ran: &Ran, patch: &Granted, before: &Tree, files: &[&str]) -> Tree {
         let (test, said) = (&self.cell.test, &ran.dump);
         let purl = format!("pkg:maven/{GROUP}/{VICTIM}@{}", patch.version);
         let pinned = self.cell.pinned_by(ran, &purl, &patch.uuid, before, files);
-        assert_eq!(ran.envelope["warnings"], Value::Null, "{test}: {said}");
+        let warned: &[&str] = match files.contains(&"pom.xml") {
+            true => &[FILTER_ENABLED],
+            false => &[],
+        };
+        let warnings = &ran.envelope["warnings"];
+        assert_eq!(codes_in(warnings), warned, "{test}: {said}");
         let text = |tree: &Tree| String::from_utf8(tree[MODULE].clone()).expect("a text file");
         let with_block = format!("{}\n{}", text(before), block(patch));
         assert_eq!(text(&pinned), with_block, "{test}: {said}");
@@ -849,8 +872,8 @@ fn a_pom_patch_beside_a_pinned_hub() {
     flow.builds_upstream();
     let before = flow.names_its_bazel();
 
-    // The three files of a Maven pin, and the block for the hub.
-    let pinned = flow.pins(&before, &PINNED);
+    // The files of a Maven pin, and the block for the hub.
+    let pinned = flow.pins_the_pom_too(&before);
     flow.builds_patched(&pinned);
 
     let undo = flow.socket_patch(&["rollback", "--yes"]);
@@ -1522,7 +1545,7 @@ fn an_agent_patch_beside_a_pinned_hub() {
 
     // (d) What the documents say to run: the build is patched, and the
     // document says so.
-    let pinned = flow.pins(&patched, &PINNED);
+    let pinned = flow.pins_the_pom_too(&patched);
     flow.builds_patched(&pinned);
     let run = |cell: &Cell, args: &[&str]| flow.socket_patch_in(cell, &flow.standin, args);
     let hosted = Claim::new(PURL, &flow.patch.uuid, How::Hosted);
