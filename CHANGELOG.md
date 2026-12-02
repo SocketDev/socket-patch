@@ -48,9 +48,10 @@ precompiled platform builds. Known limitations of this release:
   a project patched earlier cannot be rolled back once PDM has rewritten its
   lock in that format. Locks written by PDM 2.8.1 to 2.29.7 work, and agent
   mode is not affected.
-- **Yarn Plug'n'Play is not supported.** A Yarn project on the Plug'n'Play
-  linker is not patched in any mode. Set `nodeLinker: node-modules` to patch
-  a Yarn berry project.
+- **Yarn Plug'n'Play is not supported.** A Yarn project installed with the
+  Plug'n'Play linker is not scanned or patched in any mode
+  (`yarn_pnp_unsupported`; vendored mode refuses it). Set
+  `nodeLinker: node-modules` to patch a Yarn berry project.
 
 ### Added
 

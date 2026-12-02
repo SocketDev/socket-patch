@@ -74,7 +74,8 @@ names several packages (`core` for `@angular/core` and `@babel/core`) is refused
 use the full name or a purl. Near names are only suggestions, and `--ecosystems`
 scopes both `get` searches and UUID selection. See the
 [v5 targeting changes](migrating-to-v5.md#package-targeting) for target forms,
-ambiguity rules, and no-match statuses. `get` defaults to hosted mode; `--save-only`
+ambiguity rules, and no-match statuses. `get` defaults to the project's existing
+mode, hosted for a project with no patches yet; `--save-only`
 and global targeting default to agent mode instead. Hosted and vendored `get` do
 not prompt. Agent-mode searches can offer an interactive choice.
 
