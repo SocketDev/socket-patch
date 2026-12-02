@@ -484,6 +484,7 @@ fn patch_record(uuid: &str) -> PatchRecord {
         PatchFileInfo {
             before_hash: compute_git_sha256_from_bytes(ORIGINAL_JS),
             after_hash: compute_git_sha256_from_bytes(PATCHED_JS),
+            mode: None,
         },
     );
     PatchRecord {

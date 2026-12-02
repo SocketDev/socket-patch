@@ -505,9 +505,10 @@ fn list_fills_its_rows_in_from_the_patch_service() {
     let requests = rt.block_on(mock.received_requests()).unwrap_or_default();
     assert_eq!(requests.len(), 2, "{requests:#?}");
     assert!(
-        requests
-            .iter()
-            .all(|r| r.url.query() == Some("include_blobs=false")),
+        requests.iter().all(|r| r
+            .url
+            .query_pairs()
+            .any(|(key, value)| key == "include_blobs" && value == "false")),
         "{requests:#?}"
     );
 }

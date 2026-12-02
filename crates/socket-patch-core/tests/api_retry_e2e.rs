@@ -21,6 +21,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const ORG: &str = "org";
 const SEED: u64 = 0x5eed_1234;
 
+/// The query every patch request carries: what the client reads in a patch
+/// record beyond its file hashes.
+const CAPABILITIES_QUERY: &str = "?capabilities=file-modes";
+
 /// A recording virtual clock: every retry wait lands in the returned log.
 fn virtual_clock(now_unix_secs: u64) -> (RetryHooks, Arc<Mutex<Vec<Duration>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
@@ -180,7 +184,8 @@ async fn a_429_then_200_matches_a_clean_run() {
     assert_eq!(rendered(&got), rendered(&want));
     assert_eq!(requests_to(&throttled, &route).await, 2);
 
-    let label = format!("GET {}{route}", throttled.uri());
+    // The jitter is keyed by the request as sent, its query included.
+    let label = format!("GET {}{route}{CAPABILITIES_QUERY}", throttled.uri());
     let expected = ApiRetryPolicy::default()
         .delay(1, None, jitter_sample(SEED, &label, 1))
         .expect("no Retry-After");
@@ -227,7 +232,7 @@ async fn retry_after_is_honored_and_floored() {
             .await
             .unwrap_or_else(|e| panic!("Retry-After {header:?}: {e}"));
         let want = want.unwrap_or_else(|| {
-            let label = format!("GET {}{route}", server.uri());
+            let label = format!("GET {}{route}{CAPABILITIES_QUERY}", server.uri());
             let floor = ApiRetryPolicy::default()
                 .delay(1, None, jitter_sample(SEED, &label, 1))
                 .expect("backoff");

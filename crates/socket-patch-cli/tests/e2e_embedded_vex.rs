@@ -70,6 +70,7 @@ fn make_record(
         PatchFileInfo {
             before_hash: before_hash.to_string(),
             after_hash: after_hash.to_string(),
+            mode: None,
         },
     );
     let mut vulns = HashMap::new();

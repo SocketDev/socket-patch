@@ -814,7 +814,7 @@ pub async fn vendor_pypi<'a>(
 /// another terminal — is not seen by the packages judged after the
 /// first ask for that site, where re-listing per package would have seen
 /// it. Only the `(canonicalized name, version)` SET is frozen: which files
-/// are stale is still read live, per package, through `verify_file_patch`.
+/// are stale is still read live, per package, through `verify_file_content`.
 #[derive(Default)]
 pub struct InstalledSiteListings(tokio::sync::Mutex<SiteListings>);
 
@@ -993,7 +993,7 @@ async fn stale_install_sites(
     listings: &InstalledSiteListings,
 ) -> Vec<std::path::PathBuf> {
     use crate::crawlers::python_crawler::PythonCrawler;
-    use crate::patch::apply::{verify_file_patch, VerifyStatus};
+    use crate::patch::apply::{verify_file_content, VerifyStatus};
     if record.files.is_empty() {
         return Vec::new();
     }
@@ -1023,7 +1023,7 @@ async fn stale_install_sites(
             continue;
         }
         for (file, info) in &record.files {
-            let result = verify_file_patch(site, file, info).await;
+            let result = verify_file_content(site, file, info).await;
             if matches!(
                 result.status,
                 VerifyStatus::Ready | VerifyStatus::HashMismatch
@@ -5029,6 +5029,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG),
                 after_hash: compute_git_sha256_from_bytes(PATCHED),
+                mode: None,
             },
         );
         let record = PatchRecord {

@@ -1091,6 +1091,7 @@ fn write_ledger_record(cwd: &Path, uuid: &str) {
         PatchFileInfo {
             before_hash: git(PRISTINE),
             after_hash: git(PATCHED),
+            mode: None,
         },
     );
     let mut vulnerabilities = HashMap::new();

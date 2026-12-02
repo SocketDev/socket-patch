@@ -34,6 +34,7 @@ fn already_patched_verify(file: &str) -> VerifyResult {
         current_hash: None,
         expected_hash: None,
         target_hash: None,
+        permissions_only: false,
     }
 }
 
@@ -1057,6 +1058,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "before".to_string(),
                 after_hash: compute_git_sha256_from_bytes(b"patched\n"),
+                mode: None,
             },
         )]);
         (jar, files, zip_bytes)
@@ -1090,6 +1092,7 @@ mod tests {
                     PatchFileInfo {
                         before_hash: "before".to_string(),
                         after_hash: compute_git_sha256_from_bytes(content),
+                        mode: None,
                     },
                 )
             })
@@ -1148,6 +1151,7 @@ mod tests {
                 // Python hashlib: sha256(b"blob 67108865\0" + 67108865 zero bytes).
                 after_hash: "453f670092f0481b99614c8a1a5846335799943dd26f5375274e08fa5f12744f"
                     .to_string(),
+                mode: None,
             },
         )]);
         assert!(zip_bytes_match_after_hashes(&bytes, &files));
@@ -1183,6 +1187,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "before".to_string(),
                 after_hash: compute_git_sha256_from_bytes(b"patched\n"),
+                mode: None,
             },
         )]);
         assert!(
@@ -1202,6 +1207,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "before".to_string(),
                 after_hash: compute_git_sha256_from_bytes(b"patched\n"),
+                mode: None,
             },
         )]);
         assert!(
@@ -1245,6 +1251,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "before".to_string(),
                 after_hash: "0".repeat(64),
+                mode: None,
             },
         )]);
         assert!(
@@ -1266,6 +1273,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "before".to_string(),
                 after_hash: compute_git_sha256_from_bytes(b"patched\n"),
+                mode: None,
             },
         )]);
         assert!(
@@ -1292,6 +1300,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "before".to_string(),
                 after_hash: compute_git_sha256_from_bytes(b"patched\n"),
+                mode: None,
             },
         )]);
         assert!(
@@ -1330,6 +1339,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "before".to_string(),
                 after_hash: "after".to_string(),
+                mode: None,
             },
         )]);
 

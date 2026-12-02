@@ -257,6 +257,11 @@ project with a peer-dependent package and a transitive leaf, both patched,
 each leg checks that `pnpm install --lockfile-only` leaves the scan's lock
 byte for byte; that a fresh checkout frozen-installs the patched bytes from an
 empty store with no flags, asking each patch's own registry for its package;
+that the `pnpm install` the scan asks for, run over a `node_modules` that
+holds the upstream packages, links the patched entries and keeps the upstream
+ones in the store, where `vex` attests both patches from the linked copies and
+refuses a linked copy that is put back on the upstream bytes (see "The install
+over an existing `node_modules`" below; not on Windows);
 that `pnpm add`, `pnpm update`, `pnpm dedupe` and `pnpm install
 --fix-lockfile` keep both packages routed and patched; and that after each
 cleanup (a
@@ -340,6 +345,77 @@ neither mode creates the file when every pnpm pin of the project (the
 `devEngines.packageManager`, `engines.pnpm`) names 9.0–10.4, which read neither
 setting from it. With no pin, or any pin that may be a later pnpm, the file is
 created as before.
+
+### The install over an existing `node_modules`
+
+On the registry route, and in vendored mode on every pnpm, the patched
+release has another lock key than the upstream one, so pnpm installs it as
+another entry of its virtual store. Measured with pnpm 12.25.1 and 11.29.0
+(both modes) and 10.34.9, 9.15.9 and 8.15.9 (vendored): `pnpm install` over a
+`node_modules` that holds the upstream package links the project (the
+importer, the hoist directory, each dependent's entry) to
+`node_modules/.pnpm/<name>@socket-<id>+<version>` or `<name>@file+…` (`file+…`
+on pnpm 8), and leaves `node_modules/.pnpm/<name>@<version>` in the store with the upstream
+bytes and nothing linking to it. pnpm 7–11 remove such an entry after 7 days,
+pnpm 12 on `pnpm prune`. With `trustLockfile` the lock key stays, and pnpm
+keeps the one entry.
+
+When the patched package is a peer dependency of another package, the
+registry route gives the dependent a new entry as well
+(`<dependent>_<name>@socket-<id>+<version>`), and the dependent's old entry
+keeps its link to the old `<name>@<version>` entry (pnpm 11.29.0 and
+12.25.1). Vendored mode keeps the dependent's entry and points its link at
+the new one (pnpm 8.15.9, 9.15.9, 10.34.9 and 12.25.1).
+
+pnpm writes the path of a store entry into `.bin` launchers: 12.25.1 into
+each one, 11.29.0 into those inside a dependent's own `node_modules` (the
+importer's and the hoist directory's go through the package link beside
+them, as on pnpm 8.15.9, 9.15.9 and 10.34.9). The install rewrites them.
+Measured with a patched package that ships a command and has a dependent
+(`json5@1.0.1`), in a single project and a workspace, hosted and vendored,
+on 11.29.0 and 12.25.1: after the install the only file that names the
+upstream entry's directory is the launcher inside that entry itself.
+
+`vex` and `apply --check` judge the copies the install links. For a package
+version that sits in two entries of one store with other bytes in each
+they read every link below the scanned directory, and leave out an entry that no path from outside
+the store's entries leads into (see "npm: which `node_modules` trees are
+crawled" in [ecosystems](../ecosystems.md) for the rule and for the layouts
+where every entry is still judged, Windows among them). There the upstream
+entry reads as an unpatched copy until it is gone: `vex` omits a hosted
+patch as `not_applied`, or warns `vendored_tree_out_of_sync` for a vendored
+one. `pnpm prune` removes the entry at once (measured on 11.29.0 and
+12.25.1, on the registry route), and a clean `node_modules` has no such
+entry.
+
+One such layout is a workspace with a `modulesDir` of more than one level.
+Measured with `modulesDir: sub/node_modules`: pnpm 10.12.1, 10.34.9, 11.29.0
+and 12.25.1 put the virtual store in `sub/node_modules/.pnpm` and each
+member's links in `<member>/sub/node_modules`; pnpm 9.15.9 and 10.11.1 put
+the links and the install record there too, but keep the virtual store in
+`node_modules/.pnpm`. Either way every entry is judged, so the upstream
+entry refuses the patch until it is gone.
+
+The registry-route legs above and the vendored capstone
+(`e2e_vendor_pnpm_build`, on each pnpm of its matrix from 9 up) run that
+install in a second checkout and end in `vex`, with the linked copy patched
+and then put back on the upstream bytes; the capstone also links the
+upstream entry from `vendor/`, which brings the warning back. Two more
+registry-route legs run the install in a workspace whose patched package is
+hoisted and is also the peer dependency of a tarball package
+(`*_in_place_install_is_judged_by_every_link`,
+`*_in_place_install_under_a_nested_modules_dir`; not on Windows): `vex`
+attests both patches; a link to the upstream entry from `vendor/`, `dist/`,
+a hidden directory or a package's own `node_modules` refuses the patch
+until the link is gone; and under the nested `modulesDir` the patches stay
+refused. Where `vex` attests, a second reading of the links
+(`tests/common/pnpm_links.rs`, which shares no code with the CLI) checks
+that no path from outside the store's entries leads into an entry that
+holds the upstream bytes, and where a link was added it must find that
+link. Hand-built stores of the same shapes cover the rule offline:
+`crawlers::npm_crawler` (`test_pnpm_store_*`, `test_links_below_*`),
+`e2e_vex_redirect`, `e2e_vex_vendor`, the `apply --check` suite and the
+`rollback` suite, which restores an unlinked entry.
 
 ## Run locally
 

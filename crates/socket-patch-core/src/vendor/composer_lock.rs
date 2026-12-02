@@ -1076,6 +1076,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before,
                 after_hash: after,
+                mode: None,
             },
         );
         let mut vulnerabilities = HashMap::new();
@@ -4312,6 +4313,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: hash.clone(),
                 after_hash: hash,
+                mode: None,
             },
         );
         let lock_before = tokio::fs::read(root.join(COMPOSER_LOCK)).await.unwrap();

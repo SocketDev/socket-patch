@@ -874,15 +874,21 @@ fn vendor_takeover_beside_a_pinned_pom_restores_the_pom_and_says_so() {
             .replace("abcdef12-0000-4000-8000-000000000001", GSON_UUID)
             .replace("abcdef12", &GSON_UUID[..8])
     };
+    // What hosted mode wrote for the pom: the pin, and under `.mvn` the
+    // Trusted Checksums and the repository filter file of the patch.
+    let filter = format!(".mvn/socket-patch/prefixes-socket-patch-{GSON_UUID}.txt");
     let pinned = [
         "pom.xml",
         ".mvn/maven.config",
         ".mvn/checksums/checksums.sha256",
+        filter.as_str(),
     ];
     for rel in pinned {
         let path = fx.proj().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, gson(&format!("expected/{rel}"))).unwrap();
+        // (The fixture names its filter file for its own patch.)
+        let of_the_fixture = rel.replace(GSON_UUID, "abcdef12-0000-4000-8000-000000000001");
+        std::fs::write(path, gson(&format!("expected/{of_the_fixture}"))).unwrap();
     }
     let (_rt, server) = mock_gson_api();
     let uri = server.uri();

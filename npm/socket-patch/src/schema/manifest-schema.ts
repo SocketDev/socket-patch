@@ -10,6 +10,14 @@ export const PatchRecordSchema = z.object({
     z.object({
       beforeHash: z.string(),
       afterHash: z.string(),
+      // Set when the file's permissions are part of the fix: `0` and three
+      // octal digits ("0644"). The patched file has no group-write or
+      // other-write bit the mode lacks, and such an entry may leave the
+      // content as it is (beforeHash equal to afterHash). Any other value
+      // is one the CLI cannot read: it is kept as written, and only the
+      // patch it belongs to is not applied in place. Mirrors `FileMode` in
+      // crates/socket-patch-core/src/manifest/schema.rs.
+      mode: z.unknown().optional(),
     }),
   ),
   vulnerabilities: z.record(

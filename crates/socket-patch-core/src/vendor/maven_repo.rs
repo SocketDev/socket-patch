@@ -2991,6 +2991,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(PRISTINE),
                 after_hash: after,
+                mode: None,
             },
         );
         let mut vulnerabilities = HashMap::new();
@@ -5758,6 +5759,7 @@ mod tests {
             crate::manifest::schema::PatchFileInfo {
                 before_hash: git(b"old"),
                 after_hash: git(b"fixed"),
+                mode: None,
             },
         )]);
         let flagged = jar(&[

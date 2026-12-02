@@ -36,7 +36,7 @@ use crate::commands::vex_sources::{
     self, Plan, RunApiClient, Sources, GO_WORKSPACE_OVERRIDE, RECORD_MISMATCH, RECORD_UNAVAILABLE,
     REDIRECT_UNWIRED, VENDOR_UNWIRED, WIRING_CONFLICT,
 };
-use crate::ecosystem_dispatch::{find_manifest_package_copies_reusing, JvmScope};
+use crate::ecosystem_dispatch::{find_manifest_package_copies_judged, JvmScope};
 use crate::json_envelope::{Command, Envelope, EnvelopeError, PatchAction, PatchEvent, RunWarning};
 use crate::ui::plural;
 
@@ -1006,8 +1006,8 @@ async fn generate_vex(
         if quiet {
             verifying.set("Finding installed packages");
         }
-        let copies =
-            find_manifest_package_copies_reusing(&purls, common, quiet, params.npm_prior.as_ref())
+        let (copies, mut live_stores) =
+            find_manifest_package_copies_judged(&purls, common, quiet, params.npm_prior.as_ref())
                 .await;
         verifying.set("Verifying installed patches");
         // The record check: every copy of each purl; for Maven, every copy
@@ -1026,6 +1026,7 @@ async fn generate_vex(
             &plan.hosted,
             &copies,
             params.npm_prior.as_ref(),
+            &mut live_stores,
         )
         .await;
         let vendor = VendorContext {
@@ -1033,6 +1034,7 @@ async fn generate_vex(
             entries: plan.vendor_entries.clone(),
             go_patches,
             hosted,
+            hosted_wired: plan.hosted.keys().cloned().collect(),
         };
         let mut outcome = socket_patch_core::vex::applied_patches_with_copies(
             manifest,
@@ -2848,6 +2850,10 @@ fn omission_phrase(reason: &str) -> &'static str {
         "not_applied" => "the patched files still hold the original content",
         "hash_mismatch" => "a patched file matches neither the original nor the patched content",
         "file_not_found" => "a patched file is missing",
+        "unreadable_file_mode" => {
+            "the patch record gives a file a mode this release of socket-patch cannot read, so \
+             the file cannot be checked; a newer release may read it"
+        }
         "no_files" => "the patch record lists no files",
         "vendor_hash_mismatch" => "the vendored artifact does not match the patch",
         "go_vendor_content_mismatch" => "the native Go vendor tree does not contain the patch; run go mod vendor (or go work vendor for a workspace)",
@@ -3936,6 +3942,7 @@ mod npm_prior_tests {
                 PatchFileInfo {
                     before_hash: "a".repeat(64),
                     after_hash: compute_git_sha256_from_bytes(patched),
+                    mode: None,
                 },
             )]),
             vulnerabilities: HashMap::from([(

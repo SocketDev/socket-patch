@@ -578,6 +578,7 @@ fn gradle_agent_349_scan_finds_gradle_cache() {
         PatchFileInfo {
             before_hash: "x".into(),
             after_hash: "y".into(),
+            mode: None,
         },
     )]);
     let copies = gradle_cache::installed_copies_detailed(&version_dir, &files);

@@ -2109,6 +2109,7 @@ __metadata:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG_INDEX),
                 after_hash,
+                mode: None,
             },
         );
         let record = PatchRecord {
@@ -3050,6 +3051,7 @@ __metadata:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(before),
                 after_hash,
+                mode: None,
             },
         );
 
@@ -3089,6 +3091,7 @@ __metadata:
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(before),
                 after_hash,
+                mode: None,
             },
         );
         let (result, entry, warnings) = expect_done(fx.vendor(false).await);
