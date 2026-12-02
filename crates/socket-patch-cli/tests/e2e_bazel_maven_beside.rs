@@ -685,12 +685,19 @@ fn a_hub_only_tree_says_why_the_hub_is_not_patched() {
     }
 }
 
-/// The files of a Maven pin, and the block's.
-const POM_FILES: [&str; 3] = [
+/// The files of a Maven pin, and the block's. The pin's repository filter
+/// file is named for the patch ([`UUID`]).
+const POM_FILES: [&str; 4] = [
     "proj/.mvn/checksums/checksums.sha256",
     "proj/.mvn/maven.config",
+    "proj/.mvn/socket-patch/prefixes-socket-patch-5e0a7c1d-7b4e-4c1a-9f0e-2a3b4c5d6e7f.txt",
     "proj/pom.xml",
 ];
+/// What the run that writes the first Maven pin of a checkout warns of: it
+/// switched Maven's repository filter on in `.mvn/maven.config`. It comes
+/// before what the run says of the hub, and a run that writes for the hub
+/// alone does not give it.
+const FILTER_ENABLED: &str = "redirect_maven_repository_filter_enabled";
 const MODULE: &str = "proj/MODULE.bazel";
 
 #[test]
@@ -720,7 +727,9 @@ fn a_pinned_hub_gets_its_block_and_the_undo_takes_it_out() {
             "{dry:?}"
         );
 
-        // The run: applied, no warning, the block after one blank line.
+        // The run: applied, no warning of the hub (a Maven pin says that
+        // it switched the repository filter on), the block after one blank
+        // line.
         let get = machine.step(COMMANDS[0]);
         let envelope = get.envelope();
         assert_eq!(get.code, Some(0), "{get:?}");
@@ -730,7 +739,11 @@ fn a_pinned_hub_gets_its_block_and_the_undo_takes_it_out() {
             json!(rewritten),
             "{get:?}"
         );
-        assert_eq!(envelope["warnings"], Value::Null, "{get:?}");
+        assert_eq!(
+            warning_codes(&envelope),
+            [FILTER_ENABLED][..usize::from(maven)],
+            "{get:?}"
+        );
         assert_eq!(get.wrote.keys().collect::<Vec<_>>(), files, "{get:?}");
         assert_eq!(
             String::from_utf8_lossy(&get.wrote[MODULE]),
@@ -855,7 +868,8 @@ fn a_hosted_run_removes_the_jar_vendored_mode_kept_for_the_hub() {
         vendored(&machine, true);
         let ran = machine.step(command);
         assert_eq!(ran.code, Some(0), "{ran:?}");
-        assert_eq!(ran.envelope()["warnings"], Value::Null, "{ran:?}");
+        // (Nothing of the hub: the run pins the Maven build beside it.)
+        assert_eq!(warning_codes(&ran.envelope()), [FILTER_ENABLED], "{ran:?}");
         let with_block = format!("{HUB}\n{BLOCK}");
         assert_eq!(
             String::from_utf8_lossy(&ran.wrote[MODULE]),
@@ -961,14 +975,14 @@ fn the_hub_gets_its_block_whatever_the_maven_pin_is() {
             vec![("pom.xml", root.to_string()), ("app/pom.xml", module)],
             &["app/pom.xml", "pom.xml"],
             None,
-            &[],
+            &[FILTER_ENABLED],
         ),
         (
             "a property",
             vec![("pom.xml", property)],
             &["pom.xml"],
             None,
-            &[],
+            &[FILTER_ENABLED],
         ),
         (
             "a mirror",
@@ -996,12 +1010,12 @@ fn the_hub_gets_its_block_whatever_the_maven_pin_is() {
             "{shape}: {get:?}"
         );
         assert_eq!(warning_codes(&envelope), warns, "{shape}: {get:?}");
-        // The block, the poms of the pin, and the checksum files of a
-        // Maven pin when there is one.
+        // The block, the poms of the pin, and the `.mvn` files of a Maven
+        // pin when there is one: its checksums and its repository filter.
         let pin: Vec<&str> = [&["MODULE.bazel"], pinned_poms].concat();
         let mut wrote: Vec<String> = pin.iter().map(|file| format!("proj/{file}")).collect();
-        let checksums = &POM_FILES[..2 * usize::from(!pinned_poms.is_empty())];
-        wrote.extend(checksums.iter().map(|file| file.to_string()));
+        let mvn = &POM_FILES[..3 * usize::from(!pinned_poms.is_empty())];
+        wrote.extend(mvn.iter().map(|file| file.to_string()));
         wrote.sort_unstable();
         assert_eq!(
             get.wrote.keys().collect::<Vec<_>>(),
@@ -1124,8 +1138,11 @@ fn a_decline_writes_nothing_for_the_hub_and_says_why() {
                 files,
                 "{code}: {ran:?}"
             );
-            assert_eq!(warning_codes(&envelope), [*code], "{ran:?}");
-            let detail = envelope["warnings"][0]["detail"]
+            // The Maven pin that lands says its own line first.
+            let codes = [FILTER_ENABLED, *code];
+            let of_the_hub = 1 - usize::from(maven);
+            assert_eq!(warning_codes(&envelope), codes[of_the_hub..], "{ran:?}");
+            let detail = envelope["warnings"][usize::from(maven)]["detail"]
                 .as_str()
                 .expect("its text");
             let said = detail.starts_with(PURL) && detail.contains(why) && detail.ends_with(KEEPS);
@@ -1233,13 +1250,17 @@ fn a_decline_names_the_entry_of_another_patch_that_remains() {
         assert_eq!(ran.code, Some(0), "{ran:?}");
         assert_eq!(event_for(&envelope, PURL)["action"], action, "{ran:?}");
         assert_eq!(ran.wrote.keys().collect::<Vec<_>>(), wrote, "{ran:?}");
-        assert_eq!(warning_codes(&envelope), ["maven_bazel_release"], "{ran:?}");
+        // The Maven pin that lands says its own line first.
+        let codes = [FILTER_ENABLED, "maven_bazel_release"];
+        let of_the_hub = 1 - usize::from(maven);
+        assert_eq!(warning_codes(&envelope), codes[of_the_hub..], "{ran:?}");
         let remains = format!(
             "{PURL}: {NO_RELEASE}. socket-patch wrote nothing to MODULE.bazel for it: the entry \
              of patch {other} remains there, and where the block is in effect the Bazel build \
              takes that patch's jar"
         );
-        assert_eq!(envelope["warnings"][0]["detail"], remains, "{ran:?}");
+        let said = &envelope["warnings"][usize::from(maven)]["detail"];
+        assert_eq!(*said, remains, "{ran:?}");
     }
 }
 
@@ -1647,7 +1668,7 @@ fn a_hosted_scan_takes_a_stale_entry_out_of_the_block() {
     // Beside a `pom.xml` that still selects the release: the pin of the
     // Maven build stays, and the entry alone goes.
     machine.make(&pinned(), true, false);
-    assert_eq!(machine.step(COMMANDS[0]).wrote.len(), 4);
+    assert_eq!(machine.step(COMMANDS[0]).wrote.len(), 1 + POM_FILES.len());
     std::fs::write(machine.root.join("proj/maven_install.json"), &moved).expect("the lock");
     let scan = machine.step(&SCAN);
     assert_eq!(scan.wrote.keys().collect::<Vec<_>>(), [MODULE], "{scan:?}");
@@ -1822,8 +1843,11 @@ fn a_hosted_scan_leaves_a_stale_entry_of_vendored_mode() {
             };
             let purls = event_triples(&said).into_iter().map(|(purl, ..)| purl);
             assert_eq!(purls.collect::<Vec<_>>(), pins, "{maven}: {scan:?}");
+            // (Nothing of the hub: beside it the scan pins the Maven build.)
             let codes = warning_codes(&said);
-            assert_eq!((scan.code, codes), (Some(0), vec![]), "{maven}: {scan:?}");
+            let pin = [FILTER_ENABLED][..usize::from(maven)].to_vec();
+            assert_eq!(scan.code, Some(0), "{maven}: {scan:?}");
+            assert_eq!(codes, pin, "{maven}: {scan:?}");
             assert_eq!(of_the_hub(&machine), held, "{maven}: {scan:?}");
         }
     }

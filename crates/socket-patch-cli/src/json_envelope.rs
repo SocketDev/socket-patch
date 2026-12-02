@@ -546,6 +546,9 @@ pub enum PatchAction {
 #[serde(rename_all = "camelCase")]
 pub enum AppliedVia {
     Blob,
+    /// The file held the patched bytes; the write bits its entry's `mode`
+    /// does not grant were cleared.
+    Permissions,
 }
 
 impl AppliedVia {
@@ -553,6 +556,7 @@ impl AppliedVia {
         use socket_patch_core::patch::apply::AppliedVia as Core;
         match via {
             Core::Blob => AppliedVia::Blob,
+            Core::Permissions => AppliedVia::Permissions,
         }
     }
 }
@@ -1426,6 +1430,7 @@ mod tests {
             Some("package_not_installed"),
             Some("vendored"),
             Some("gem_fallback_home_skipped"),
+            Some("gem_other_project_copy_skipped"),
             None,
         ] {
             assert!(!skip_leaves_patched(code), "{code:?}");

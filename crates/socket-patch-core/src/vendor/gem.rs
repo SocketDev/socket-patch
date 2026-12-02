@@ -4963,6 +4963,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before,
                 after_hash: after,
+                mode: None,
             },
         );
         let record = PatchRecord {
@@ -7070,6 +7071,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before,
                 after_hash: after,
+                mode: None,
             },
         );
         let record = PatchRecord {
@@ -7711,6 +7713,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: before,
                 after_hash: after,
+                mode: None,
             },
         );
         let record = PatchRecord {
@@ -12606,6 +12609,7 @@ mod tests {
                             PatchFileInfo {
                                 before_hash: compute_git_sha256_from_bytes(before),
                                 after_hash: compute_git_sha256_from_bytes(after),
+                                mode: None,
                             },
                         )
                     })

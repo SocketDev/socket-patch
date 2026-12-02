@@ -184,7 +184,7 @@ async fn received_paths(mock: &MockServer) -> Vec<String> {
         .await
         .expect("wiremock must record received requests")
         .iter()
-        .filter(|r| r.url.query() != Some("include_blobs=false"))
+        .filter(|r| !is_summary_request(r))
         .map(|r| r.url.path().to_string())
         .collect()
 }
@@ -197,11 +197,21 @@ async fn measured_uuids(mock: &MockServer) -> Vec<String> {
         .await
         .expect("wiremock must record received requests")
         .iter()
-        .filter(|r| r.url.query() == Some("include_blobs=false"))
+        .filter(|r| is_summary_request(r))
         .filter_map(|r| r.url.path().rsplit('/').next().map(str::to_string))
         .collect();
     uuids.sort();
     uuids
+}
+
+/// Whether `request` asks for a view without its file content: the
+/// `include_blobs=false` parameter, beside whatever else the query carries
+/// (every patch request also names the client's capabilities).
+fn is_summary_request(request: &wiremock::Request) -> bool {
+    request
+        .url
+        .query_pairs()
+        .any(|(key, value)| key == "include_blobs" && value == "false")
 }
 
 /// A single-file patch-view `files` map that survives the "patch has

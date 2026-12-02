@@ -74,6 +74,17 @@ pub async fn gem_platform_only_purls_in(view: &ProjectView<'_>) -> Vec<String> {
     }
 }
 
+/// Whether bundler loads a lock here and socket-patch read it. `false` for
+/// a project with no lock yet (a gem library that commits none) and for the
+/// layouts [`unsupported_gem_layout_in`] reports. Only a lock that was read
+/// can say that the project does not use a gem.
+pub async fn gem_lock_read_in(view: &ProjectView<'_>) -> bool {
+    match bundler_loaded_lock_in(view).await {
+        Some(lock) => view.read_text(lock).await.is_ok(),
+        None => false,
+    }
+}
+
 /// The builds the Bundler lock bundler loads names for each gem of `purls`
 /// ([`locked_gem_builds`](crate::formats::gem::locked_gem_builds)): element
 /// `i` answers `purls[i]`. Empty for every gem when bundler loads no lock

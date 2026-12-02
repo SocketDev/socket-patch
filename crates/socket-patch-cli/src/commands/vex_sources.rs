@@ -1634,6 +1634,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(),
                     after_hash: "a".repeat(64),
+                    mode: None,
                 },
             )]
             .into_iter()
@@ -2105,6 +2106,7 @@ mod tests {
                 after_hash: socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes(
                     after,
                 ),
+                mode: None,
             },
         )]
         .into_iter()

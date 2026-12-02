@@ -74,6 +74,7 @@ fn make_record(
         PatchFileInfo {
             before_hash: "a".repeat(64),
             after_hash: after_hash.to_string(),
+            mode: None,
         },
     );
     let mut vulns = HashMap::new();

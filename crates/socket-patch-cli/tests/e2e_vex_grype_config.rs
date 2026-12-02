@@ -25,6 +25,7 @@ fn write_manifest(cwd: &Path, purls: &[&str]) {
             PatchFileInfo {
                 before_hash: "a".repeat(64),
                 after_hash: "b".repeat(64),
+                mode: None,
             },
         );
         let mut vulnerabilities = HashMap::new();
