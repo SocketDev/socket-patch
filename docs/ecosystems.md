@@ -876,16 +876,14 @@ For pnpm the rule is narrow:
   `node_modules` or a directory that left the workspace counts. Nothing
   above that directory is read: pnpm writes no link there into a store
   below it.
-- A link that leads out of that directory is followed, since node loads
-  what is behind it from where it really is. A directory behind such a
-  link is read the same way, and so is each `node_modules` in a
-  directory above it, or above a file behind such a link. So a `link:`
-  dependency on another checkout, the `bazel-*` links into Bazel's
-  output tree, and a file of a member that left the workspace (which
-  keeps the links pnpm wrote for it) are all read. The home directory
-  and what lies above it are not looked at, so a link to an interpreter
-  under the home directory (a virtualenv's `python`) and a stray
-  `~/node_modules` change nothing.
+- A link to a directory outside that directory is followed, since node
+  loads what is behind it from where it really is. The directory is read
+  the same way, and so is each `node_modules` in a directory above it (a
+  member that left the workspace keeps the links pnpm wrote for it). So
+  a `link:` dependency on another checkout and the `bazel-*` links into
+  Bazel's output tree are read. A directory is read once, however many
+  links lead into it. The home directory and what lies above it are not
+  read.
 - An entry is judged when a link that sits outside the store's entries
   resolves into it (into its package, a file of it, or the entry itself),
   or when a link inside a judged entry does. The store's hoist directory,
@@ -954,6 +952,13 @@ judged, as before:
   than 500,000 directories and links. A link that leads nowhere is left
   out: its target is not there, it loops, or its path passes through a
   file;
+- when a link leads to the home directory or to a directory above it;
+- when a link leads to a file outside what is read and a directory above
+  that file holds a `node_modules`: what the file loads by paths of its
+  own is not read. The home directory and what lies above it are not
+  looked at for this, so a link to an interpreter under the home
+  directory (a virtualenv's `python`) and a stray `~/node_modules`
+  change nothing;
 - when a link resolves to the store itself, or into it by a path that
   names none of its entries: the store's own path spelled another way (macOS reaches a
   volume under `/System/Volumes/Data` as well, and a file system that

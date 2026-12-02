@@ -55,6 +55,7 @@ pub fn reachable_store_entries(tree: &Path, store: &Path) -> BTreeSet<String> {
     // Node loads what a link leads to from where it really is: every
     // directory a link leads to outside the trees read so far is read as
     // well, and so is the `node_modules` of each directory above it.
+    let stop = std::fs::canonicalize(std::env::temp_dir()).unwrap();
     let mut trees = vec![tree];
     let mut links = Vec::new();
     let mut next = 0;
@@ -66,11 +67,16 @@ pub fn reachable_store_entries(tree: &Path, store: &Path) -> BTreeSet<String> {
             if target.starts_with(&store) || read(target) {
                 continue;
             }
-            let mut open: Vec<PathBuf> = Vec::new();
-            if target.is_dir() {
-                open.push(target.clone());
+            // Only a directory is followed, and nothing at the temp dir
+            // or above it is read: the tests build below it.
+            if !target.is_dir() {
+                continue;
             }
+            let mut open: Vec<PathBuf> = vec![target.clone()];
             for above in target.ancestors().skip(1) {
+                if stop.starts_with(above) {
+                    break;
+                }
                 if let Ok(modules) = std::fs::canonicalize(above.join("node_modules")) {
                     if modules.is_dir() && !modules.starts_with(&store) {
                         open.push(modules);
