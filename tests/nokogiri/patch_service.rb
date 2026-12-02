@@ -287,6 +287,14 @@ class PatchService
   def respond(verb, path, body)
     api = "/v0/orgs/#{ORG}/patches"
     if verb == "POST" && path == "#{api}/batch"
+      # As the service does, answer for the gem only to a run that asks
+      # about it.
+      asked = begin
+        JSON.parse(body.to_s).fetch("components", []).map { |c| c["purl"].to_s.split("?").first }
+      rescue JSON::ParserError
+        []
+      end
+      return json("packages" => [], "canAccessPaidPatches" => false) unless asked.include?(base_purl)
       patches = all_gems.map do |g|
         { "uuid" => g.uuid, "purl" => patch_purl(g), "tier" => "free", "cveIds" => [],
           "ghsaIds" => [@ghsa], "severity" => "high", "title" => "nokogiri end-to-end test" }

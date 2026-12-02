@@ -4223,6 +4223,145 @@ async fn refused_platform_gem_is_counted_as_left_to_patch() {
     }
 }
 
+/// A checkout with nothing installed whose lock names the gem only as
+/// platform builds, beside a plain gem: a vendored run and an agent run
+/// ask the patch service about the gem, as a hosted run does (#2394).
+/// The fix has no patch for one locked platform, so the vendored run
+/// skips the gem by name and counts its advisory as left to patch
+/// where it used to end with "Nothing left to patch." The agent run,
+/// which patches installed copies only, counts the gem among the
+/// packages that are not installed and leaves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn platform_only_gem_is_looked_up_on_a_fresh_checkout() {
+    const LEFT: &str =
+        "\n1 vulnerability left to patch: 1 is in packages this run did not patch.\n";
+    let arm_sha = sha256_of(&real_gem_for(PATCHED_LIB, PLATFORM));
+    for mode in ["vendored", "agent"] {
+        let server = MockServer::start().await;
+        // The service answers for the gem only when the run asks about it.
+        Mock::given(method("POST"))
+            .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "packages": [],
+                "canAccessPaidPatches": false,
+            })))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
+            .and(body_string_contains(DEP))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "packages": [{
+                    "purl": PURL,
+                    "patches": [{
+                        "uuid": UUID, "purl": PURL, "tier": "free",
+                        "cveIds": [], "ghsaIds": [GHSA], "severity": "high",
+                        "title": "gem stale-install fixture"
+                    }]
+                }],
+                "canAccessPaidPatches": false,
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        mount_api_with(
+            &server,
+            None,
+            &sha256_of(&real_gem(PATCHED_LIB)),
+            &[(PLATFORM, arm_sha.clone())],
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let gemfile = format!(
+            "source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\ngem \
+             \"plain-probe-gem\", \"1.0.0\"\n"
+        );
+        let lock = platform_lock(&"1".repeat(64), &"2".repeat(64))
+            .replace("  specs:\n", "  specs:\n    plain-probe-gem (1.0.0)\n")
+            .replace(
+                "DEPENDENCIES\n",
+                "DEPENDENCIES\n  plain-probe-gem (= 1.0.0)\n",
+            );
+        assert!(
+            lock.contains("    plain-probe-gem (1.0.0)\n")
+                && !lock.contains(&format!("    {DEP} ({DEP_VERSION})\n")),
+            "the lock holds a plain gem, and {DEP} as platform builds only:\n{lock}"
+        );
+        std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+        std::fs::write(proj.join("Gemfile.lock"), &lock).unwrap();
+
+        let uri = server.uri();
+        let (code, stdout, stderr) = common::run_with_env(
+            &proj,
+            &[
+                "scan",
+                "--mode",
+                mode,
+                "--yes",
+                "--cwd",
+                proj.to_str().unwrap(),
+                "--api-url",
+                uri.as_str(),
+                "--patch-server-url",
+                uri.as_str(),
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+            ],
+            &[],
+        );
+        let asked = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().ends_with("/patches/batch"))
+            .any(|request| String::from_utf8_lossy(&request.body).contains(DEP));
+        assert!(
+            asked,
+            "{mode}: the lookup names the gem the lock holds as platform builds\n\
+             stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+            lock,
+            "{mode}: the lock is untouched"
+        );
+        assert!(
+            !proj.join(".socket").join("vendor").exists(),
+            "{mode}: nothing is vendored"
+        );
+        assert_eq!(code, 0, "{mode}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        if mode == "vendored" {
+            // One locked platform has no patch, so the gem is skipped.
+            assert!(
+                stderr.contains(&format!(
+                    "no patch of this fix is available for every platform gem of `{DEP}` that \
+                     Gemfile.lock locks (`{OTHER_PLATFORM}`: no patch on offer"
+                )),
+                "{mode}: the run names the gem it skips\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.ends_with(LEFT),
+                "{mode}: the skipped gem is left to patch\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        } else {
+            assert!(
+                stderr.contains(
+                    "Note: 2 packages from project lockfiles are not yet installed \
+                     (lockfile-only)."
+                ),
+                "{mode}: both locked gems count as not installed\n\
+                 stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+    }
+}
+
 /// Human output of the run that refreshes: one progress line per kind,
 /// no warning, and the committed archive in the files to commit.
 #[tokio::test(flavor = "multi_thread")]
