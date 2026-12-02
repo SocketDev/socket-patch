@@ -8,8 +8,8 @@ use socket_patch_core::crawlers::{
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::{
-    apply_package_patch, gem_copy_holds_earlier_patch, verify_file_patch, ApplyFailureCause,
-    ApplyResult, MismatchPolicy, PatchSources, VerifyStatus,
+    apply_package_patch, gem_copy_holds_earlier_patch, verify_file_content, verify_file_patch,
+    ApplyFailureCause, ApplyResult, MismatchPolicy, PatchSources, VerifyStatus,
 };
 use socket_patch_core::patch::apply_lock::LockGuard;
 use socket_patch_core::patch::gem_ext;
@@ -36,8 +36,8 @@ use crate::commands::vex::{
     generate_vex_from_manifest_path, generate_vex_without_manifest, ManifestlessVex, VexEmbedArgs,
 };
 use crate::ecosystem_dispatch::{
-    distinct_install_dirs, distinct_npm_copies, find_all_packages_for_purls, partition_purls,
-    unsupported_ecosystem_report, unsupported_keys, JvmScope, UnsupportedKey,
+    boxed, distinct_install_dirs, distinct_npm_copies, find_all_packages_for_purls,
+    partition_purls, unsupported_ecosystem_report, unsupported_keys, JvmScope, UnsupportedKey,
 };
 use crate::json_envelope::{
     AppliedVia, Command, Envelope, EnvelopeError, PatchAction, PatchEvent, PatchEventFile,
@@ -961,8 +961,12 @@ async fn settle_compiled_conda_copies(
             for key in &keys {
                 let files = &tree.patches[key].files;
                 let mut holds_patch = !files.is_empty();
+                // The copy's content: nothing is written to a compiled
+                // build, so an entry's `mode` is not read.
                 for (file_name, file_info) in files {
-                    if verify_file_patch(&path, file_name, file_info).await.status
+                    if verify_file_content(&path, file_name, file_info)
+                        .await
+                        .status
                         != VerifyStatus::AlreadyPatched
                     {
                         holds_patch = false;
@@ -1004,6 +1008,10 @@ fn describe_check_failure(reason: &str) -> &'static str {
         "not_applied" => "patch not applied (an installed copy is still unpatched)",
         "hash_mismatch" => "an installed copy matches neither the original nor the patched bytes",
         "file_not_found" => "a patched file is missing from an installed copy",
+        "unreadable_file_mode" => {
+            "the patch record gives a file a mode this release of socket-patch cannot read \
+             (a newer release may read it)"
+        }
         "no_files" => "the patch record lists no files to verify",
         "native_extension_not_rebuilt" => {
             "the patched native-extension sources were not compiled into the extension \
@@ -1194,7 +1202,12 @@ fn all_files_already_patched(result: &ApplyResult) -> bool {
 pub(crate) fn variant_matches_installed(first_file_status: Option<&VerifyStatus>) -> bool {
     match first_file_status {
         None => true,
-        Some(status) => *status == VerifyStatus::Ready || *status == VerifyStatus::AlreadyPatched,
+        // `UnreadableMode` is a file whose content matches: the variant
+        // is the installed one, and applying it reports the mode.
+        Some(status) => matches!(
+            status,
+            VerifyStatus::Ready | VerifyStatus::AlreadyPatched | VerifyStatus::UnreadableMode
+        ),
     }
 }
 
@@ -1836,6 +1849,7 @@ fn collect_apply_outcomes(
 ) -> (Vec<String>, Vec<PatchEvent>) {
     let mut applied = Vec::new();
     skipped.extend(caveats.not_in_build.iter().map(LeftCopy::event));
+    skipped.extend(caveats.other_project.iter().map(OtherProjectCopy::event));
     for result in results {
         let event = caveats.event_of(result, dry_run);
         match event.action {
@@ -2060,7 +2074,12 @@ pub(crate) async fn run_locked(
         NpmPkgManager::Npm | NpmPkgManager::YarnClassic | NpmPkgManager::Unknown => {}
     }
 
-    match apply_patches_inner(&args, manifest, &user_patched, client).await {
+    // Boxed: this frame stays under the whole apply (see `boxed`).
+    let outcome = crate::ecosystem_dispatch::boxed(|| {
+        apply_patches_inner(&args, manifest, &user_patched, client)
+    })
+    .await;
+    match outcome {
         Ok(ApplyOutcome {
             success,
             results,
@@ -2212,6 +2231,9 @@ pub(crate) async fn run_locked(
                 }
                 for skip in &fallback_skips {
                     eprintln!("Warning: {}", skip.detail());
+                }
+                for copy in &caveats.other_project {
+                    eprintln!("Warning: {}: {}", normalize_purl(&copy.purl), copy.detail);
                 }
                 // A gem build that holds none of a patch's files (the JRuby
                 // build of a gem patched in its C code): nothing to do, said
@@ -2447,8 +2469,13 @@ pub(crate) async fn run_locked(
                 for skip in &fallback_skips {
                     env.record(
                         PatchEvent::new(PatchAction::Skipped, skip.purl.clone())
-                            .with_reason("gem_fallback_home_skipped", skip.detail()),
+                            .with_reason(FALLBACK_HOME_SKIPPED, skip.detail()),
                     );
+                }
+                // Another project's gems: a code of their own, and never
+                // a failure either.
+                for copy in &caveats.other_project {
+                    env.record(copy.event());
                 }
                 // Run-level advisories (the gem config-root containment
                 // skip, the sources-unavailable reason): the envelope's
@@ -2980,7 +3007,8 @@ struct ApplyTally {
     vendored: usize,
     /// No copy had anything to patch: every one is a build of the package
     /// that holds none of the code the patch changes
-    /// ([`gem_ext::GemCaveat::NotInBuild`]). Nothing is left to do.
+    /// ([`gem_ext::GemCaveat::NotInBuild`]), or is another project's gem
+    /// ([`OtherProjectCopy`]). Nothing is left to do.
     not_applicable: usize,
     /// Some copy's patch is incomplete: its files are written (or the
     /// copy holds none of them), and the compiled code it runs is not the
@@ -3017,6 +3045,7 @@ fn tally_results(results: &[ApplyResult], caveats: &GemCaveats) -> ApplyTally {
         .not_in_build
         .iter()
         .map(|copy| copy.purl.as_str())
+        .chain(caveats.other_project.iter().map(|copy| copy.purl.as_str()))
         .filter(|purl| {
             !by_purl.contains_key(purl) && !vendored.contains(purl) && !not_in_effect.contains(purl)
         })
@@ -3254,6 +3283,7 @@ fn print_verbose_verification(results: &[ApplyResult]) {
                 VerifyStatus::AlreadyPatched => "already patched",
                 VerifyStatus::HashMismatch => "hash mismatch",
                 VerifyStatus::NotFound => "not found",
+                VerifyStatus::UnreadableMode => "unreadable file mode",
             };
             println!("    {} [{}]", f.file, status_str);
             if let Some(ref msg) = f.message {
@@ -3377,6 +3407,10 @@ struct GemCaveats {
     /// Installed copies whose files match no record of their release
     /// (gem or PyPI). Each has a failed result, keyed by the base purl.
     no_variant: Vec<NoVariantCopy>,
+    /// Gems installed only where Bundler does not load the project's gems
+    /// from, and not in the Bundler lock the project has: skipped. They
+    /// have no result and do not fail the run.
+    other_project: Vec<OtherProjectCopy>,
 }
 
 impl GemCaveats {
@@ -3430,6 +3464,118 @@ impl GemCaveats {
 /// in effect.
 fn format_patch_incomplete(purl: &str, what: &str) -> String {
     format!("Error: Patch of {purl} is incomplete: {what}")
+}
+
+/// `errorCode` of a best-effort gem copy in a `gem env` home that `apply`
+/// left unpatched ([`FallbackHomeSkip`]): the patch is in effect on the
+/// copy bundler loads. Keyed by the base purl.
+const FALLBACK_HOME_SKIPPED: &str = "gem_fallback_home_skipped";
+
+/// `errorCode` of a record for another project's gem
+/// ([`OtherProjectCopy`]): nothing was applied. Keyed by the manifest key.
+const OTHER_PROJECT_COPY_SKIPPED: &str = "gem_other_project_copy_skipped";
+
+/// One gem `apply` left as it was because its every copy sits in a
+/// `gem env` home Bundler does not load the project's gems from, and the
+/// Bundler lock the project has does not list it: another project's gem
+/// (#2313). A record
+/// for it is one an earlier release wrote when it patched such a copy, or
+/// one a `get` of its purl wrote. It is a `Skipped` event of the patch,
+/// not an apply result, and never fails the run.
+struct OtherProjectCopy {
+    /// The manifest key of the patch.
+    purl: String,
+    /// Which copy, why it was left, and the `rollback` that drops the
+    /// record: in words.
+    detail: String,
+}
+
+impl OtherProjectCopy {
+    fn event(&self) -> PatchEvent {
+        PatchEvent::new(PatchAction::Skipped, self.purl.clone())
+            .with_reason(OTHER_PROJECT_COPY_SKIPPED, self.detail.as_str())
+    }
+}
+
+/// The gems of `unresolved` (the manifest keys with no copy to patch and
+/// none in the lock inventory) that are another project's: a Bundler lock
+/// was read, it does not name them as platform builds either, and
+/// `rollback`'s resolver finds
+/// a copy of them where this run's (`all_packages`, the copies `apply`
+/// writes) found none, so each sits in a `gem env` home Bundler does not
+/// load the project's gems from. The detail holds for a copy an earlier
+/// release patched and for one nothing ever touched.
+async fn other_project_gem_copies(
+    common: &GlobalArgs,
+    unresolved: &[String],
+    all_packages: &HashMap<String, Vec<PathBuf>>,
+) -> Vec<OtherProjectCopy> {
+    if common.is_global() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<String> = unresolved
+        .iter()
+        .filter(|purl| {
+            Ecosystem::from_purl(purl) == Some(Ecosystem::Gem)
+                && !all_packages.contains_key(strip_purl_qualifiers(purl))
+        })
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // Only a Bundler lock that was read can say the project does not use
+    // a gem. With none (a gem library that commits no lock, a layout whose
+    // lock is not read) the gem may be the project's own, not installed in
+    // its path yet: it stays not installed.
+    let ctx = crate::commands::context::ProjectContext::new(common);
+    if !ctx.gem_lock_read().await {
+        return Vec::new();
+    }
+    // The lock names a gem it holds only as precompiled platform builds,
+    // though the lock inventory behind `unresolved` leaves it out: that
+    // gem is the project's, and stays not installed.
+    let platform_only: HashSet<PurlKey> = ctx
+        .gem_platform_only_purls()
+        .await
+        .iter()
+        .map(|purl| PurlKey::new(purl))
+        .collect();
+    candidates.retain(|purl| !platform_only.contains(&PurlKey::new(purl)));
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut found = crate::ecosystem_dispatch::find_all_packages_for_rollback(
+        &partition_purls(&candidates, None),
+        &common.crawler_options(),
+        true,
+    )
+    .await;
+    candidates
+        .into_iter()
+        .filter_map(|purl| {
+            let path = found.remove(&purl)?.into_iter().next()?;
+            let mut command = format!(
+                "socket-patch rollback {}",
+                crate::ui::shell_word(strip_purl_qualifiers(&purl))
+            );
+            if common.cwd != Path::new(".") {
+                command.push_str(&format!(
+                    " --cwd {}",
+                    crate::ui::shell_word(&common.cwd.to_string_lossy())
+                ));
+            }
+            let detail = format!(
+                "gem-env home copy at {} was not patched: Bundler does not load this \
+                 project's gems from that gem home, and the project's lock does not list \
+                 the gem, so it belongs to another project. Run `{command}` to remove the \
+                 patch from the manifest; it also restores the copy if an earlier release \
+                 patched it",
+                path.display()
+            );
+            Some(OtherProjectCopy { purl, detail })
+        })
+        .collect()
 }
 
 /// One gem-env fallback-home copy the fan-out skipped best-effort (a
@@ -3686,6 +3832,12 @@ async fn apply_patches_inner(
         unmatched.sort();
         let lockfile_only = Box::pin(lockfile_resolved(&args.common, &unmatched)).await;
         let unresolved = unresolved_purls(&unmatched, &lockfile_only);
+        // Another project's gems are a skip of their own: neither "not
+        // installed" nor a reason to fail.
+        let other_project =
+            boxed(|| other_project_gem_copies(&args.common, &unresolved, &all_packages)).await;
+        unmatched.retain(|purl| !other_project.iter().any(|copy| copy.purl == *purl));
+        let unresolved = unresolved_purls(&unmatched, &lockfile_only);
         // This diagnostic flips the exit code, so it is an error — and it
         // prints even under --silent ("errors only", never a mute exit 1);
         // `--json`
@@ -3705,7 +3857,10 @@ async fn apply_patches_inner(
             run_warnings,
             fallback_skips,
             unreported,
-            caveats: GemCaveats::default(),
+            caveats: GemCaveats {
+                other_project,
+                ..GemCaveats::default()
+            },
             targeted: target_manifest_purls.len(),
             show_summary: true,
             nuget: NugetNotes::default(),
@@ -3860,18 +4015,22 @@ async fn apply_patches_inner(
                 _ => std::slice::from_ref(pkg_path),
             };
 
-            // Copy CLASS decides FAILURE semantics (never write scope —
-            // patching a shared home's vulnerable copy is fine when it
-            // works): bundle-path store copies are PRIMARY and loud-fail;
-            // `gem env` fallback-home copies (rvm `@global`, system gem
-            // dirs — often root-owned, shared machine-wide) are
-            // BEST-EFFORT once a store copy applied — a mismatch or write
-            // failure there becomes a non-fatal per-copy Skipped warning,
-            // because the copy bundler actually loads is already patched.
-            // With NO store copy the fallback home IS the primary install
-            // (the historic pre-bundle-path layout, and every --global
-            // run) and keeps loud-fail parity. Store copies run first so
-            // best-effort is decidable when the fallback copies come up.
+            // Write scope is the resolver's: a `gem env` home copy that
+            // Bundler does not load for the project (under an explicit or
+            // deployment `path`, any gem but a default gem and Bundler)
+            // belongs to other projects and is not in `copy_paths`
+            // (#2313). Copy CLASS
+            // decides the FAILURE semantics of the copies that are:
+            // bundle-path store copies are PRIMARY and loud-fail;
+            // `gem env` home copies (rvm `@global`, system gem dirs —
+            // often root-owned, shared machine-wide) are BEST-EFFORT once
+            // a store copy applied — a mismatch or write failure there
+            // becomes a non-fatal per-copy Skipped warning, because the
+            // copy bundler actually loads is already patched. With NO store
+            // copy the home copy IS the primary install (Bundler using
+            // system gems, a default gem, and every --global run) and
+            // keeps loud-fail parity. Store copies run first so
+            // best-effort is decidable when the home copies come up.
             let (store_copies, home_copies): (Vec<&PathBuf>, Vec<&PathBuf>) = copy_paths
                 .iter()
                 .partition(|p| gem_store_dirs.iter().any(|s| p.starts_with(s)));
@@ -4069,21 +4228,27 @@ async fn apply_patches_inner(
                     // fails the run (#2144). The JRuby build of a gem takes
                     // the files that are part of it, and builds nothing.
                     let result = if Ecosystem::from_purl(purl) == Some(Ecosystem::Gem) {
-                        let outcome = gem_ext::apply_gem_package_patch(
-                            args.common.read_scope(),
-                            variant_purl,
-                            pkg_path,
-                            &patch.files,
-                            &sources,
-                            args.common.dry_run,
-                            policy,
-                            &gem_ext::RubyEnv {
-                                cwd: args.common.cwd.clone(),
-                                rebuild: !args.common.no_gem_native_rebuild,
-                                offline: args.common.offline,
-                                progress: args.common.gem_build_progress(),
-                            },
-                        )
+                        let ruby_env = gem_ext::RubyEnv {
+                            cwd: args.common.cwd.clone(),
+                            rebuild: !args.common.no_gem_native_rebuild,
+                            offline: args.common.offline,
+                            progress: args.common.gem_build_progress(),
+                        };
+                        // Boxed: the gem future is the largest this loop
+                        // awaits, and this frame is under its whole
+                        // rebuild (see `boxed`).
+                        let outcome = crate::ecosystem_dispatch::boxed(|| {
+                            gem_ext::apply_gem_package_patch(
+                                args.common.read_scope(),
+                                variant_purl,
+                                pkg_path,
+                                &patch.files,
+                                &sources,
+                                args.common.dry_run,
+                                policy,
+                                &ruby_env,
+                            )
+                        })
                         .await;
                         // A best-effort fallback-home copy's refusal, or
                         // its incomplete patch, is its per-copy skip below,
@@ -4463,6 +4628,12 @@ async fn apply_patches_inner(
     } else {
         Box::pin(lockfile_resolved(&args.common, &unmatched)).await
     };
+    let unresolved = unresolved_purls(&unmatched, &lockfile_only);
+    // Another project's gems are a skip of their own: neither "not
+    // installed" nor a reason to fail.
+    caveats.other_project =
+        boxed(|| other_project_gem_copies(&args.common, &unresolved, &all_packages)).await;
+    unmatched.retain(|purl| !caveats.other_project.iter().any(|copy| copy.purl == *purl));
     let unresolved = unresolved_purls(&unmatched, &lockfile_only);
 
     // Nothing matched and some purl has no lock evidence either: this
@@ -4932,7 +5103,11 @@ async fn apply_maven_base(m: &MavenBase<'_>) -> MavenApplied {
             // build still loads the held jar, so a silent skip would leave
             // it unpatched behind a clean exit). An Ivy copy expands the
             // same way over its module's type dirs (`jars/`, `srcs/`, …).
-            let (targets, absent) = if gradle_cache::expands(copy) {
+            // A record with a file mode this release cannot read is handed
+            // over whole, so the engine refuses all of it: split by hash
+            // dir, the dirs without that entry would be written.
+            let whole = socket_patch_core::patch::apply::has_unreadable_mode(&patch.files);
+            let (targets, absent) = if gradle_cache::expands(copy) && !whole {
                 let detailed = gradle_cache::installed_copies_detailed(copy, &patch.files);
                 if detailed.targets.is_empty() {
                     continue;
@@ -5702,6 +5877,7 @@ mod tests {
                 current_hash: None,
                 expected_hash: None,
                 target_hash: None,
+                permissions_only: false,
             }],
             files_patched: vec!["package/index.js".to_string()],
             applied_via,
@@ -5981,6 +6157,7 @@ mod tests {
                 current_hash: None,
                 expected_hash: None,
                 target_hash: None,
+                permissions_only: false,
             })
             .collect();
         ApplyResult {
@@ -6078,6 +6255,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: String::new(),
                     after_hash: "1".repeat(64),
+                    mode: None,
                 },
             );
             // Content-modifying file whose beforeHash does NOT match the
@@ -6088,6 +6266,7 @@ mod tests {
                 PatchFileInfo {
                     before_hash: "2".repeat(64),
                     after_hash: "3".repeat(64),
+                    mode: None,
                 },
             );
 
@@ -6114,6 +6293,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: String::new(),
                 after_hash: "1".repeat(64),
+                mode: None,
             },
         );
         assert!(representative_file(&files).is_none());
@@ -6949,6 +7129,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "1".repeat(64),
                 after_hash: "2".repeat(64),
+                mode: None,
             },
         );
         let result = tokio::time::timeout(

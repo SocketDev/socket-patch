@@ -982,6 +982,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "a".repeat(64),
                 after_hash: "b".repeat(64),
+                mode: None,
             },
         );
         PatchRecord {
@@ -1246,6 +1247,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG_INDEX),
                 after_hash,
+                mode: None,
             },
         );
         (tmp, record)
@@ -1484,6 +1486,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(ORIG_INDEX),
                 after_hash: compute_git_sha256_from_bytes(PATCHED_INDEX),
+                mode: None,
             },
         );
         record
@@ -1527,6 +1530,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: "c".repeat(64),
                 after_hash: "d".repeat(64),
+                mode: None,
             },
         );
         record

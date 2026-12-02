@@ -1145,6 +1145,7 @@ mod harvest_tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"original"),
                 after_hash: compute_git_sha256_from_bytes(after),
+                mode: None,
             },
         );
         (
@@ -1712,6 +1713,7 @@ mod harvest_tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"original"),
                 after_hash: compute_git_sha256_from_bytes(OTHER),
+                mode: None,
             },
         );
         let patches = HashMap::from([(k, r)]);
@@ -2035,6 +2037,7 @@ mod harvest_tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"original"),
                 after_hash: String::new(),
+                mode: None,
             },
         );
         r.files.insert(
@@ -2042,6 +2045,7 @@ mod harvest_tests {
             PatchFileInfo {
                 before_hash: compute_git_sha256_from_bytes(b"original"),
                 after_hash: compute_git_sha256_from_bytes(b"expected patched content"),
+                mode: None,
             },
         );
         let patches = HashMap::from([(k, r)]);

@@ -40,6 +40,7 @@ fn manifest_with_after_hashes(after: &[&str]) -> PatchManifest {
             PatchFileInfo {
                 before_hash: format!("{:0>64}", format!("be{i}")),
                 after_hash: (*h).to_string(),
+                mode: None,
             },
         );
     }

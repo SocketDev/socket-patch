@@ -29,7 +29,7 @@ export interface BatchSearchResponse { packages: { purl: string; patches: BatchP
 export interface PatchSearchResult { uuid: string; purl: string; publishedAt: string; description: string; license: string; tier: string; vulnerabilities: Record<string, { cves: string[]; summary: string; severity: string; description: string }> }
 export interface SearchResponse { patches: PatchSearchResult[]; canAccessPaidPatches: boolean }
 export interface PackageVendorResult { status: string; url: string | null; purl: string | null; artifacts: unknown[] | null; registryOverride: unknown | null; npmRegistryUrl?: string | null }   // exactly what the v0 API serializes (npmRegistryUrl: npm only, the patch's one-package registry address; omit or null when not served)
-export interface PatchResponse { uuid: string; purl: string; publishedAt: string; files: Record<string, { beforeHash?: string; afterHash?: string; socketBlob?: string }>; vulnerabilities: Record<string, unknown>; description: string; license: string; tier: string }
+export interface PatchResponse { uuid: string; purl: string; publishedAt: string; files: Record<string, { beforeHash?: string; afterHash?: string; socketBlob?: string; mode?: string }>; vulnerabilities: Record<string, unknown>; description: string; license: string; tier: string }
 
 export interface PatchProvider {
   searchPatchesBatch(request: { components: { purl: string }[] }): Promise<ProviderResult<BatchSearchResponse>>

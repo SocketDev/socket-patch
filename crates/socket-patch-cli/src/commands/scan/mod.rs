@@ -2590,6 +2590,34 @@ async fn scan_project(
             None => crawl.await,
         };
 
+    // Agent mode patches installed copies in place, and its apply step
+    // leaves alone a gem copy Bundler never loads for the project (another
+    // project's gem in a `gem env` home, under an explicit or deployment
+    // `path`). A gem with no other copy is not installed for this project
+    // (#2313): it leaves the crawl here, so one the lock lists is found
+    // again below as lockfile-only, like a gem with no copy at all, and
+    // any other is no candidate, like a gem installed nowhere. Nothing
+    // here says whose the gem is, so no lock is needed. The purls are kept for
+    // the prune universe: the copies are on disk, and a record an earlier
+    // release wrote for one must stay until `rollback` restores it.
+    let unloaded_gems = if apply {
+        // Boxed, so this frame, which stays on the stack for the whole
+        // scan, holds a pointer and not the future (see `boxed`).
+        let unloaded = boxed(|| {
+            crate::ecosystem_dispatch::gems_apply_never_writes(
+                all_crawled
+                    .iter()
+                    .map(|pkg| (pkg.purl.clone(), pkg.path.clone())),
+                &crawler_options,
+            )
+        })
+        .await;
+        all_crawled.retain(|pkg| !unloaded.contains(&pkg.purl));
+        unloaded
+    } else {
+        HashSet::new()
+    };
+
     // Lockfile supplement: dependencies the project's lockfile resolves
     // that have NO installed copy (fresh clone, partial install). They join
     // discovery and are flagged "not yet installed". Scoped to the crawled
@@ -2689,8 +2717,13 @@ async fn scan_project(
     // `--package` / PATH filters: prune must judge manifest entries against
     // the full installed set, or `scan --ecosystems npm --prune` would
     // delete every other ecosystem's entries. Lockfile-only purls are
-    // included so a wiped node_modules does not prune them.
-    let scanned_purls: HashSet<String> = all_crawled.iter().map(|p| p.purl.clone()).collect();
+    // included so a wiped node_modules does not prune them, and so are the
+    // gems an agent run left out of the crawl above.
+    let scanned_purls: HashSet<String> = all_crawled
+        .iter()
+        .map(|p| p.purl.clone())
+        .chain(unloaded_gems)
+        .collect();
 
     // Vendor-ledger purl keys, shared by the prune exemption (a vendored
     // package's normal state is absent from the crawl) and the
@@ -3911,12 +3944,12 @@ async fn scan_project(
                 );
                 // The engine records into `env` and never prints: one JSON
                 // document per run, a hard engine error included.
-                apply_code = download_and_apply_patches_into(
-                    &selected,
-                    &params,
-                    &download_run(&args, &api_client),
-                    &mut env,
-                )
+                // Boxed: this frame is under the whole download and apply
+                // chain, the deepest of a scan (see `boxed`).
+                let run = download_run(&args, &api_client);
+                apply_code = crate::ecosystem_dispatch::boxed(|| {
+                    download_and_apply_patches_into(&selected, &params, &run, &mut env)
+                })
                 .await;
                 if env.error.is_some() {
                     env.extra.remove("rollout");

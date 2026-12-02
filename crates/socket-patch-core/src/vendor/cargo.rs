@@ -2285,6 +2285,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: git_sha(PRISTINE),
                 after_hash: after,
+                mode: None,
             },
         );
 
@@ -6275,6 +6276,7 @@ mod tests {
             PatchFileInfo {
                 before_hash: git_sha(&before),
                 after_hash: git_sha(&after),
+                mode: None,
             },
         );
         let (result, entry, _) =

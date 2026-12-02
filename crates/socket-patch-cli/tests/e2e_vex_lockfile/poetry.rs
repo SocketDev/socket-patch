@@ -367,6 +367,7 @@ fn record(uuid: &str) -> PatchRecord {
         PatchFileInfo {
             before_hash: compute_git_sha256_from_bytes(PRISTINE),
             after_hash: compute_git_sha256_from_bytes(PATCHED),
+            mode: None,
         },
     );
     let mut vulnerabilities = HashMap::new();
