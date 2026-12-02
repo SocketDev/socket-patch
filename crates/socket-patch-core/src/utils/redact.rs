@@ -32,7 +32,8 @@
 //! A message can quote a URL inside another, or several joined into a
 //! list, so every `://` is read as the start of a URL of its own: its
 //! userinfo, the path behind it (for a grant token) and the query behind
-//! that (`…/fetch?url=https://user:token@host/x?sig=…`). In free text the
+//! that (`…/fetch?url=https://user:token@host/x?sig=…`), also when a `#`
+//! comes first. In free text the
 //! userinfo and an IPv6 host are found before the URL's end is, because
 //! both can hold a character that ends a quoted URL anywhere else: `'`
 //! and `)` are legal in a userinfo, and the messages wrap a URL in
@@ -147,7 +148,8 @@ fn is_secret_param(name: &str) -> bool {
 /// A registry URL also holds its token at a fixed place, right below the
 /// ecosystem (`patch-registry/<eco>/<token>/<uuid>/…`). What follows the
 /// uuid there is a package's own path, and a package can be named like a
-/// uuid, which makes the patch uuid the level before the last one.
+/// uuid. The first rule then takes the patch uuid for the token, so both
+/// levels are cut.
 fn grant_tokens_in(url: &str, path: Range<usize>, spans: &mut Vec<Range<usize>>) {
     let mut levels: Vec<Range<usize>> = Vec::new();
     let mut offset = path.start;
@@ -178,74 +180,98 @@ fn grant_tokens_in(url: &str, path: Range<usize>, spans: &mut Vec<Range<usize>>)
 }
 
 /// Byte ranges of the grant-token path levels of a Socket-served URL
-/// ([`grant_tokens_in`]): those of `url`'s own path, which runs to the
-/// first `?` or `#`, and those of the path behind each `://` in it, so
-/// that a URL nested in another, or joined to it, is read for its own
-/// token. Such a path ends at the next `?`, `#` or `&` (a nested URL can
-/// be a query value), or where the next URL begins: before its scheme,
-/// and before the `,` or `;` that joins it to this one.
+/// ([`grant_tokens_in`]). The path behind every `://` is read, so that a
+/// URL nested in another, or joined to it, is read for its own token:
+///
+/// * as a URL of its own, to the first `?` or `#`, whatever lies between
+///   (the reading of `url`'s own path; a `://` inside a path already
+///   read this way adds nothing to it);
+/// * as one of several, to where the next URL begins: before its scheme,
+///   and before the `,` or `;` that joins it to this one;
+/// * as a query value, to its first `&`.
 fn grant_token_spans(url: &str) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
-    let start = authority_span(url).end;
-    let len = url[start..].find(['?', '#']).unwrap_or(url.len() - start);
-    let own = start..start + len;
-    grant_tokens_in(url, own.clone(), &mut spans);
+    let path_end = |start: usize, limit: usize| {
+        start + url[start..limit].find(['?', '#']).unwrap_or(limit - start)
+    };
     let mut seps = url.match_indices("://").map(|(sep, _)| sep).peekable();
+    if seps.peek().is_none() {
+        let start = authority_span(url).end;
+        grant_tokens_in(url, start..path_end(start, url.len()), &mut spans);
+    }
+    let mut read_to = 0;
     while let Some(sep) = seps.next() {
+        let start = authority_at(url, sep + 3).end;
+        let mut whole = None;
+        if start >= read_to {
+            read_to = path_end(start, url.len());
+            grant_tokens_in(url, start..read_to, &mut spans);
+            whole = Some(start..read_to);
+        }
         let limit = seps.peek().map_or(url.len(), |&next| {
             let scheme = scheme_start(url, sep + 3, next);
             scheme - usize::from(scheme > sep + 3 && url[..scheme].ends_with([',', ';']))
         });
-        let start = authority_at(url, sep + 3).end.min(limit);
-        let len = url[start..limit]
-            .find(['?', '#', '&'])
-            .unwrap_or(limit - start);
-        let path = start..start + len;
-        if path != own {
-            grant_tokens_in(url, path, &mut spans);
+        let start = start.min(limit);
+        let path = start..path_end(start, limit);
+        if whole.as_ref() != Some(&path) {
+            grant_tokens_in(url, path.clone(), &mut spans);
+        }
+        if let Some(pair_end) = url[path.clone()].find('&') {
+            grant_tokens_in(url, path.start..path.start + pair_end, &mut spans);
         }
     }
     spans
 }
 
 /// Byte ranges of the secret values among the `name=value` pairs of
-/// `url`: those of its query, and those behind it.
+/// `url`: those of its query, which starts at the first `?` when no `#`
+/// precedes it, and those of each query behind that.
 ///
-/// The pairs start at the first `?` or `#` and are separated by `&` and
-/// `#`. What follows a `#` is read like a query because a URL nested in
-/// this one, or joined to it, has its query there, and a fragment can
-/// name a secret itself (`#access_token=…`). A `?` inside a pair starts
-/// the query of a nested URL (`?url=https://h/x?token=…`): the name after
-/// it is read too, and a secret value runs to the end of the pair either
-/// way.
+/// A `?` inside a pair starts the query of a URL nested in this one
+/// (`?url=https://h/x?token=…`): the name after it is read too, and a
+/// secret value runs to the end of the pair either way. A `#` ends a
+/// query. What follows it is a fragment, whose own pairs are not read
+/// (`#sha256=…`, a route), until a `?` in it starts the query of a URL
+/// nested in the fragment or joined to this one behind it.
 fn secret_query_spans(url: &str) -> Vec<Range<usize>> {
     let Some(q) = url.find(['?', '#']) else {
         return Vec::new();
     };
     let mut spans = Vec::new();
+    let mut in_query = url.as_bytes()[q] == b'?';
     let mut pos = q + 1;
-    for pair in url[q + 1..].split(['&', '#']) {
-        // Where the name that the next `=` ends starts: the pair's start,
-        // then right after the first `?` that follows each `=`.
-        let mut name = Some(0);
-        for (i, byte) in pair.bytes().enumerate() {
-            match byte {
-                b'?' => {
-                    name.get_or_insert(i + 1);
-                }
-                b'=' => {
-                    let secret = name
-                        .take()
-                        .is_some_and(|start| is_secret_param(&pair[start..i]));
-                    if secret && i + 1 < pair.len() {
-                        spans.push(pos + i + 1..pos + pair.len());
-                        break;
+    for part in url[q + 1..].split('#') {
+        for pair in part.split('&') {
+            // Where the name that the next `=` ends starts. In a query it
+            // is the pair's start; after the pair's first `=`, and in a
+            // fragment, it is right after the first `?`.
+            let mut name = in_query.then_some(0);
+            let mut restarts = !in_query;
+            for (i, byte) in pair.bytes().enumerate() {
+                match byte {
+                    b'?' => {
+                        in_query = true;
+                        if restarts {
+                            name.get_or_insert(i + 1);
+                        }
                     }
+                    b'=' => {
+                        restarts = true;
+                        let secret = name
+                            .take()
+                            .is_some_and(|start| is_secret_param(&pair[start..i]));
+                        if secret && i + 1 < pair.len() {
+                            spans.push(pos + i + 1..pos + pair.len());
+                            break;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            pos += pair.len() + 1;
         }
-        pos += pair.len() + 1;
+        in_query = false;
     }
     spans
 }
@@ -688,9 +714,10 @@ mod tests {
                 "{\"url\":\"https://h.example\",\"email\":\"bob@corp.example\"}",
                 "{\"url\":\"https://h.example\",\"email\":\"bob@corp.example\"}",
             ),
+            // Past the host a `)` ends the URL, whatever follows it.
             (
-                "(https://u:p@h.example/a)b@c",
-                "(https://<redacted>@h.example/a)b@c",
+                "(https://u:p@h.example/a)b@c?token=abc",
+                "(https://<redacted>@h.example/a)b@c?token=abc",
             ),
         ] {
             assert_eq!(redact_urls_in(text), redacted, "{text}");
@@ -775,8 +802,8 @@ mod tests {
         }
     }
 
-    /// A URL nested in another has a query and a path of its own, and a
-    /// fragment is read for secret names like a query.
+    /// A URL nested in another has a query and a path of its own, also
+    /// behind a `#`. A fragment's own pairs are not read.
     #[test]
     fn the_query_and_the_grant_token_of_a_nested_url_are_redacted() {
         for (url, redacted) in [
@@ -793,17 +820,46 @@ mod tests {
                 "https://h/app#/callback?access_token=<redacted>&state=1".to_string(),
             ),
             (
-                "https://h/a.whl#sha256=0abc;https://h/b.whl?token=abc".to_string(),
-                "https://h/a.whl#sha256=0abc;https://h/b.whl?token=<redacted>".to_string(),
+                "https://h/a.whl#sha256=0abc;https://h/b.whl?v=1&token=abc".to_string(),
+                "https://h/a.whl#sha256=0abc;https://h/b.whl?v=1&token=<redacted>".to_string(),
             ),
-            // The name of a pair is everything before its first `=`.
+            // A registry URL that is a query value ends at the next pair.
+            (
+                format!("https://proxy/fetch?url=https://h/patch-registry/npm/GSEC/{UUID}&w=2"),
+                format!("https://proxy/fetch?url=https://h/patch-registry/npm/<redacted>/{UUID}&w=2"),
+            ),
+            // A package can hold an `&` in its name, so the path is read past it too.
+            (
+                format!("https://proxy/fetch?url=https://h/patch/npm/a&b/1.0.0/GSEC/{UUID}/a.tgz"),
+                format!("https://proxy/fetch?url=https://h/patch/npm/a&b/1.0.0/<redacted>/{UUID}/a.tgz"),
+            ),
+            // Read as a URL of its own, its path runs on through another.
+            (
+                format!("https://proxy/fetch?url=https://h/patch/npm/a/https://mirror/1.0.0/GSEC/{UUID}/a.tgz"),
+                format!("https://proxy/fetch?url=https://h/patch/npm/a/https://mirror/1.0.0/<redacted>/{UUID}/a.tgz"),
+            ),
+            // The name of a query pair is everything before its first `=`,
+            // and a secret value runs to the end of the pair.
             (
                 "https://h/x?token?v=1".to_string(),
                 "https://h/x?token?v=<redacted>".to_string(),
             ),
             (
+                "https://h/x?token=a?b=c&v=1".to_string(),
+                "https://h/x?token=<redacted>&v=1".to_string(),
+            ),
+            // A fragment's own pairs and its route are not a query.
+            (
                 "https://h/x.whl#sha256=0abc&egg=six&subdirectory=src".to_string(),
                 "https://h/x.whl#sha256=0abc&egg=six&subdirectory=src".to_string(),
+            ),
+            (
+                "https://h/x?q=1#key=value&token=abc".to_string(),
+                "https://h/x?q=1#key=value&token=abc".to_string(),
+            ),
+            (
+                "https://h/app#/auth/callback?state=abc".to_string(),
+                "https://h/app#/auth/callback?state=abc".to_string(),
             ),
         ] {
             assert_eq!(redact_url(&url), redacted, "{url}");
@@ -812,9 +868,9 @@ mod tests {
     }
 
     /// A registry URL holds its token right below the ecosystem, whatever
-    /// the package's own path looks like, and each URL of a list has one.
+    /// path levels follow the uuid, and each URL of a list has one.
     #[test]
-    fn a_registry_token_is_redacted_whatever_follows_the_uuid() {
+    fn a_registry_token_is_redacted_by_its_place() {
         // A package named like a uuid: the patch uuid goes with the token,
         // being the level before the last uuid-shaped one.
         assert_eq!(
@@ -844,6 +900,16 @@ mod tests {
         );
         assert_eq!(redact_urls_in(&artifacts), redacted);
         assert_eq!(redact_url(&artifacts), redacted);
+        // A list element that ends at its uuid: the `;` that joins the
+        // next one is not part of the level.
+        assert_eq!(
+            redact_url(&format!(
+                "https://h/patch-registry/nuget/GSEC1/{UUID};https://h/patch-registry/nuget/GSEC2/{TOKEN}"
+            )),
+            format!(
+                "https://h/patch-registry/nuget/<redacted>/{UUID};https://h/patch-registry/nuget/<redacted>/{TOKEN}"
+            )
+        );
     }
 
     /// A comma-joined URL list (GOPROXY) is redacted element by element;
@@ -861,6 +927,12 @@ mod tests {
         assert_eq!(
             redact_urls_in("https://h/x?next=https://n/y&token=SECRET"),
             "https://h/x?next=https://n/y&token=<redacted>"
+        );
+        // A `,` before a scheme starts the next element; a `;` does not,
+        // so what follows it is still the secret value.
+        assert_eq!(
+            redact_urls_in("https://a/x?token=S,https://b/y and https://a/x?token=S;https://b/y"),
+            "https://a/x?token=<redacted>,https://b/y and https://a/x?token=<redacted>"
         );
     }
 
