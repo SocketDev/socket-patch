@@ -806,36 +806,55 @@ mod tests {
         let server = registry(&[("left-pad", "1.3.0", Some(LP_UPSTREAM))]).await;
         std::env::set_var("SOCKET_NPM_REGISTRY", server.uri());
         let host = server.uri().replace("http://", "");
-        let mirror = format!("http://ci-user:s3cret-token@{host}/private/");
-        let text = format!(
-            "{{\n  \"lockfileVersion\": 1,\n  \"options\": {{\"registries\":{{\"npm\":\"{mirror}\"}}}},\n  \"nodes\": {{\n    \"~npm~left-pad@1.3.0\": [0,\"left-pad\",\"sha512-AA==\",\"{}\"]\n  }},\n  \"edges\": {{}}\n}}\n",
-            hosted(LP_UUID, "left-pad-1.3.0.tgz")
-        );
-        let (outcome, _) = run(&text, &[pin("pkg:npm/left-pad@1.3.0", LP_UUID)], false).await;
+        let fallback_of = |mirror: String| {
+            let text = format!(
+                "{{\n  \"lockfileVersion\": 1,\n  \"options\": {{\"registries\":{{\"npm\":\"{mirror}\"}}}},\n  \"nodes\": {{\n    \"~npm~left-pad@1.3.0\": [0,\"left-pad\",\"sha512-AA==\",\"{}\"]\n  }},\n  \"edges\": {{}}\n}}\n",
+                hosted(LP_UUID, "left-pad-1.3.0.tgz")
+            );
+            async move {
+                let (outcome, _) =
+                    run(&text, &[pin("pkg:npm/left-pad@1.3.0", LP_UUID)], false).await;
+                assert!(refused(&outcome).is_empty(), "{:?}", refused(&outcome));
+                let fallback: Vec<String> = outcome
+                    .warnings
+                    .iter()
+                    .filter(|(code, _)| *code == "upstream_registry_fallback")
+                    .map(|(_, detail)| detail.clone())
+                    .collect();
+                assert_eq!(fallback.len(), 1, "{:?}", outcome.warnings);
+                fallback.into_iter().next().unwrap()
+            }
+        };
+        let userinfo = fallback_of(format!("http://ci-user:s3cret-token@{host}/private/")).await;
+        // A secret the URL carries in its query is no more printed than
+        // its userinfo, in the registry's name or in the cause.
+        let query = fallback_of(format!(
+            "http://ci-user:s3cret-token@{host}/private?token=q-s3cret"
+        ))
+        .await;
         std::env::remove_var("SOCKET_NPM_REGISTRY");
-        assert!(refused(&outcome).is_empty(), "{:?}", refused(&outcome));
-        let fallback: Vec<&String> = outcome
-            .warnings
-            .iter()
-            .filter(|(code, _)| *code == "upstream_registry_fallback")
-            .map(|(_, detail)| detail)
-            .collect();
-        assert_eq!(fallback.len(), 1, "{:?}", outcome.warnings);
-        assert!(
-            fallback[0].contains(&format!("http://{host}/private")),
-            "{}",
-            fallback[0]
-        );
-        for secret in ["s3cret-token", "ci-user"] {
-            assert!(!fallback[0].contains(secret), "{}", fallback[0]);
+        for fallback in [&userinfo, &query] {
+            assert!(
+                fallback.contains(&format!("http://{host}/private")),
+                "{fallback}"
+            );
+            for secret in ["s3cret-token", "ci-user", "q-s3cret"] {
+                assert!(!fallback.contains(secret), "{fallback}");
+            }
         }
         // The cause spells the registry the way the sentence around it does.
         assert!(
-            fallback[0].contains(&format!(
+            userinfo.contains(&format!(
                 "could not be read (GET http://{host}/private/left-pad/1.3.0: HTTP 404"
             )),
-            "{}",
-            fallback[0]
+            "{userinfo}"
+        );
+        assert!(
+            query.contains(&format!(
+                "the project's registry http://{host}/private?token=<redacted> could not be \
+                 read (GET http://{host}/private?token=<redacted>: HTTP 404"
+            )),
+            "{query}"
         );
     }
 

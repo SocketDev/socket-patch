@@ -169,7 +169,10 @@ fn secret_query_spans(url: &str) -> Vec<Range<usize>> {
     spans
 }
 
-/// `url` with each span replaced by `with` (spans must not overlap).
+/// `url` with each span replaced by `with`. A span that starts inside an
+/// earlier one is covered by it already and is skipped: in text that is
+/// not a well-formed URL (`x?auth=https://u:p@h`, where the `?` precedes
+/// the `://`) the userinfo lies inside a secret query value.
 fn replace_spans<'a>(url: &'a str, mut spans: Vec<Range<usize>>, with: &str) -> Cow<'a, str> {
     if spans.is_empty() {
         return Cow::Borrowed(url);
@@ -178,6 +181,9 @@ fn replace_spans<'a>(url: &'a str, mut spans: Vec<Range<usize>>, with: &str) -> 
     let mut out = String::with_capacity(url.len());
     let mut at = 0;
     for span in spans {
+        if span.start < at {
+            continue;
+        }
         out.push_str(&url[at..span.start]);
         out.push_str(with);
         at = span.end;
@@ -465,6 +471,25 @@ mod tests {
             ("no credential é://h/x here", "no credential é://h/x here"),
         ] {
             assert_eq!(redact_urls_in(text), redacted, "{text}");
+        }
+    }
+
+    /// A value that is shown as one URL is whatever a project file holds
+    /// (a registry setting, a wrapper's `distributionUrl`), not always a
+    /// URL. With a `?` before the `://`, the userinfo lies inside a secret
+    /// query value: the value is redacted once, whole.
+    #[test]
+    fn a_credential_inside_a_secret_query_value_is_redacted_once() {
+        for (url, redacted) in [
+            ("x?auth=https://u:p@h", "x?auth=<redacted>"),
+            (
+                "host/login?password=https://u@h/x&page=2",
+                "host/login?password=<redacted>&page=2",
+            ),
+            ("?token=://x@y", "?token=<redacted>"),
+            ("?,key=://T@", "?,key=<redacted>"),
+        ] {
+            assert_eq!(redact_url(url), redacted, "{url}");
         }
     }
 
