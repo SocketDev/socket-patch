@@ -584,6 +584,14 @@ class NokogiriE2E
     end + tail(stderr)
     rewritten = File.read(lock_path)
     check(rewritten != lock, "it rewires the lock", tail(stdout) + tail(stderr))
+    # Each platform gem has a patch of its own: the run reports every
+    # locked platform under that patch.
+    reported = events(stdout).select { |e| %w[applied verified].include?(e["action"]) }
+                             .map { |e| [e["purl"].to_s[/[?&]platform=([^&]+)/, 1], e["uuid"]] }
+    unreported = platforms.reject { |p| reported.include?([p, service.uuid_of(p)]) }
+    check(unreported.empty?, "it reports each platform gem under that platform's own patch",
+          "not reported: #{unreported.inspect}
+#{reported.inspect}")
     if mode == "hosted"
       section = rewritten[/^GEM\n  remote: #{Regexp.escape(service.index_url)}\n  specs:\n((?:    .*\n)+)/, 1].to_s
       missing = platforms.reject { |p| section.include?("    nokogiri (#{@version}-#{p})\n") }
@@ -598,7 +606,13 @@ class NokogiriE2E
       vendored = Dir.glob(File.join(@proj, ".socket", "vendor", "gem", "**", "*.gemspec"))
       check(vendored.size >= platforms.size, "a patched gem is vendored for each of #{platforms.size} platforms",
             vendored.inspect)
-      check(rewritten =~ /^PATH\n  remote: \.socket\/vendor\/gem\//, "the lock takes nokogiri from the vendored path", rewritten)
+      check(rewritten =~ /^PATH\n  remote: \.socket\/vendor\/gem\/#{Regexp.escape(service.uuid)}\//,
+            "the lock takes nokogiri from the vendored path of the fix's source patch", rewritten)
+      ledger = JSON.parse(File.read(File.join(@proj, ".socket", "vendor", "state.json")))
+      built = ledger.fetch("entries", {}).values.flat_map { |entry| entry.fetch("gemBuilds", []) }
+                    .map { |b| [b["platform"], b["uuid"]] }
+      check(built.sort == platforms.map { |p| [p, service.uuid_of(p)] }.sort,
+            "the ledger records each platform's tree with its own patch", built.inspect)
       # From here on nothing may need the patch service.
       service.take_down
       service.forget_requests
@@ -619,6 +633,22 @@ class NokogiriE2E
         check(asked.empty?, "without asking the patch service for anything", asked.inspect)
       end
     end
+    if mode == "hosted"
+      in_project(checkout) do
+        # Any member's registry serves the complete fix.
+        %w[Gemfile Gemfile.lock].each do |leaf|
+          path = File.join(@proj, leaf)
+          File.write(path, File.read(path).gsub(service.uuid, service.uuid_of(platforms.first)))
+        end
+        code, stdout, stderr, = sp_service("vendor", "--json")
+        check(code.zero?, "a hosted platform member can be vendored", tail(stdout + stderr))
+        code, out = bundle_install("BUNDLE_FROZEN" => "true")
+        check(code.zero?, "the ejected checkout installs frozen", tail(out))
+        now = probe
+        check(now["loaded_from"].to_s.include?("/.socket/vendor/") && now[RB_CONST] == 1,
+              "Ruby loads the patched gem from the ejected tree", now["loaded_from"].inspect)
+      end
+    end
     FileUtils.rm_rf(checkout)
 
     # The project itself, after one more `bundle install`.
@@ -634,6 +664,14 @@ class NokogiriE2E
     end
     check(code.zero? && statuses == ["not_affected"], "`vex` attests the patch",
           "exit #{code} #{statuses.inspect}\n#{tail(stdout)}#{tail(stderr)}")
+
+    document = File.read(File.join(@proj, "vex.json"))
+    platforms.each do |platform|
+      check(document.include?(service.uuid_of(platform)), "VEX names the patch for #{platform}", document)
+    end
+    unless lock =~ /^    nokogiri \(#{Regexp.escape(@version)}\)$/
+      check(!document.include?(service.uuid), "VEX omits the unlocked Ruby source patch", document)
+    end
 
     code, stdout, stderr, = sp_service("rollback")
     check(code.zero?, "`rollback` succeeds", "exit #{code}\n#{tail(stdout)}#{tail(stderr)}")

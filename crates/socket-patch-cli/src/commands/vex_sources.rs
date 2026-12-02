@@ -81,6 +81,7 @@ use socket_patch_core::api::client::{
     build_proxy_fallback_client, get_api_client_with_overrides, hold_back_debug,
     is_fallback_candidate, ApiClient,
 };
+use socket_patch_core::crawlers::Ecosystem;
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
 use socket_patch_core::patch::redirect::RedirectState;
 use socket_patch_core::utils::concurrent::{api_concurrency, ordered_concurrent};
@@ -144,6 +145,16 @@ pub(crate) struct Sources {
     /// v5 hosted mode keeps no ledger, so [`plan`] fetches their records
     /// and files them as hosted records. Empty everywhere else.
     pub hosted_uuids: Vec<String>,
+    /// Embedded hosted `scan --vex` only: patch uuid → the uuid the
+    /// Bundler lock names, for each patch that run pinned a platform build
+    /// of a gem to. Each platform gem of a fix has a patch of its own, and
+    /// the lock names the registry of one patch (the fix's source) for all
+    /// of them, so lockfile discovery yields that one uuid. [`plan`] reads
+    /// its reference as the wiring of every patch mapped to it here: each
+    /// build is then attested by the patch that patched it. Empty
+    /// everywhere else: a standalone `vex` attests the pin by the patch
+    /// the lock names.
+    pub hosted_gem_fixes: HashMap<String, String>,
 }
 
 impl Sources {
@@ -189,6 +200,15 @@ pub(crate) struct Plan {
     /// fetch failures): `vex` emits each as a `warnings[]` entry, so the
     /// `--json` envelope carries the detail its skip codes cannot.
     pub notes: Vec<PlanNote>,
+    /// Vendored view purls whose committed jar could not be checked for
+    /// unpatched versioned copies at all (it does not open as a jar, or the
+    /// check did not finish), with the clause that says so. A jar that is
+    /// not checked is not attested, but the purl is not gated here:
+    /// verification refuses a jar it cannot open under its own reason
+    /// (`vendor_artifact_unreadable`, `vendor_artifact_too_large`), and
+    /// that reason stands. `vex` omits whichever of these still comes out
+    /// applied, which is every one of them in a run that does not verify.
+    pub unchecked_jars: BTreeMap<String, String>,
 }
 
 /// One [`Plan`] advisory: a stable `warnings[]` code and its detail.
@@ -555,8 +575,9 @@ pub(crate) async fn plan(
         manifest,
         vendor,
         mut redirect,
-        discovery,
+        mut discovery,
         hosted_uuids,
+        hosted_gem_fixes,
     } = sources;
     let mut notes = Vec::new();
     // The in-run hosted pins' records, filed under the API's purl like a
@@ -587,6 +608,12 @@ pub(crate) async fn plan(
 
     let mut gated: Vec<FailedPatch> = Vec::new();
     let mut cands = build_candidates(&manifest, &vendor, redirect.as_ref());
+    // A gem vendored as platform gems is one ledger entry and one wired
+    // directory, and each of its trees is the platform gem of a patch of
+    // its own: each is attested by that patch, through the directory's one
+    // lockfile reference.
+    let mut gem_fixes = hosted_gem_fixes;
+    expand_vendored_gem_builds(&mut cands, &mut gem_fixes);
     let conflicts = wiring_conflicts(&discovery);
     if !conflicts.is_empty() {
         // Gate every candidate for a conflicting package BEFORE anything can
@@ -627,7 +654,39 @@ pub(crate) async fn plan(
             });
         }
     }
-    let superseded = attach_discovered(&mut cands, &discovery, &vendor, &conflicts);
+    // Discovery uses the registry UUID for management and conflict checks.
+    // For VEX each installed build needs the UUID of its own patch.
+    let mut unresolved = BTreeSet::new();
+    let mut resolved_refs = Vec::new();
+    for reference in std::mem::take(&mut discovery.refs) {
+        let embedded = gem_fixes.values().any(|uuid| uuid == &reference.uuid);
+        if reference.mode != WiringMode::Hosted
+            || Ecosystem::from_purl(&reference.purl) != Some(Ecosystem::Gem)
+            || embedded
+            || conflicts.contains_key(&reference.purl)
+        {
+            resolved_refs.push(reference);
+            continue;
+        }
+        match resolve_hosted_gem(common, api_client, root, &reference).await {
+            Ok(Some(refs)) => resolved_refs.extend(refs),
+            Ok(None) => resolved_refs.push(reference),
+            Err(reason) => {
+                notes.push(PlanNote {
+                    code: RECORD_UNAVAILABLE,
+                    detail: format!("{}: {reason}", reference.purl),
+                });
+                unresolved.insert(reference.purl);
+            }
+        }
+    }
+    discovery.refs = resolved_refs;
+    for purl in unresolved {
+        discovery.refs.retain(|r| !PurlKey::same(&r.purl, &purl));
+        cands.retain(|c| !PurlKey::same(&c.key, &purl));
+        gated.push(failed(&purl, RECORD_UNAVAILABLE));
+    }
+    let superseded = attach_discovered(&mut cands, &discovery, &vendor, &conflicts, &gem_fixes);
     // Wired, but a build bypasses the pin (`Unattested`: a Gradle lock
     // above the hosted base resolves the newer upstream release, a pnpm
     // bundled copy, a deno.lock copy, an npm shrinkwrap with no
@@ -882,6 +941,7 @@ pub(crate) async fn plan(
         hosted: BTreeMap::new(),
         gated,
         notes,
+        unchecked_jars: BTreeMap::new(),
     };
     // Keys two candidates resolved to (see the collision branch below).
     let mut collided: HashSet<String> = HashSet::new();
@@ -908,6 +968,7 @@ pub(crate) async fn plan(
                 plan.redirected.retain(|k| *k != cand.key);
                 plan.lockfile_basis.remove(&cand.key);
                 plan.hosted.remove(&cand.key);
+                plan.unchecked_jars.remove(&cand.key);
             }
             collided.insert(cand.key.clone());
             plan.gated.push(failed(&cand.key, RECORD_MISMATCH));
@@ -916,6 +977,35 @@ pub(crate) async fn plan(
         match basis {
             Basis::Installed => {}
             Basis::Vendored(entry) => {
+                // The committed jar may hold a class the patch changes again
+                // per Java release, without the patch (#2199): a runtime of
+                // that release loads that copy, whatever the wiring says. A
+                // gate like the liveness ones, for every JVM layout alike:
+                // `--no-verify` does not bypass it.
+                use socket_patch_core::vendor::{vendored_jar_versioned_copies, VendoredJarCopies};
+                match vendored_jar_versioned_copies(root, &entry, &record).await {
+                    Some(VendoredJarCopies::Found(what)) => {
+                        const CODE: &str = socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
+                        plan.gated.push(failed(&cand.key, CODE));
+                        plan.notes.push(PlanNote {
+                            code: CODE,
+                            detail: format!("{}: {what}.", cand.key),
+                        });
+                        // The key is taken, though it never reaches the view:
+                        // a later candidate that resolves to it collides with
+                        // this one (above) instead of attesting beside its
+                        // skip.
+                        collided.insert(cand.key.clone());
+                        continue;
+                    }
+                    // Not checked, so not to be attested; but verification
+                    // refuses such a jar in its own words, so the purl goes
+                    // on and `vex` settles it (see `Plan::unchecked_jars`).
+                    Some(VendoredJarCopies::Unchecked(what)) => {
+                        plan.unchecked_jars.insert(cand.key.clone(), what);
+                    }
+                    None => {}
+                }
                 let found = cand.discovered.iter();
                 let found = found.filter(|r| r.mode == WiringMode::Vendored);
                 let pins = found.map(|r| r.source_file.to_string_lossy().replace('\\', "/"));
@@ -998,6 +1088,66 @@ fn build_candidates(
     .collect()
 }
 
+/// Replace the candidate of each gem vendored as platform gems
+/// ([`VendorEntry::gem_builds`]) with one candidate per platform gem: its
+/// own patch purl (`…?platform=<platform>`), patch uuid and record, all
+/// verified against the one vendored directory. `gem_fixes` gains each of
+/// those uuids, mapped to the uuid the directory (and its lockfile
+/// reference) is named after. A build the ledger holds no record for
+/// stays with the entry's own candidate, which is then kept.
+fn expand_vendored_gem_builds(cands: &mut Vec<Cand>, gem_fixes: &mut HashMap<String, String>) {
+    let mut expanded: Vec<Cand> = Vec::new();
+    let mut i = 0;
+    while i < cands.len() {
+        // The entry's own candidate (the patch the directory is named
+        // after), not a platform gem's that was given the entry below.
+        let own_uuid = cands[i].uuid.as_str();
+        let unit = cands[i]
+            .vendor_entry
+            .as_ref()
+            .filter(|entry| entry.ecosystem == "gem" && !entry.gem_builds.is_empty())
+            .filter(|entry| entry.uuid == own_uuid)
+            .filter(|entry| entry.gem_builds.iter().all(|built| built.record.is_some()))
+            .cloned();
+        let Some(entry) = unit else {
+            i += 1;
+            continue;
+        };
+        let lead = cands.remove(i);
+        let base = strip_purl_qualifiers(&entry.base_purl);
+        for built in &entry.gem_builds {
+            let key = format!("{base}?platform={}", built.platform);
+            gem_fixes.insert(built.uuid.clone(), entry.uuid.clone());
+            // A manifest record of the same platform gem keeps its key.
+            let own = cands
+                .iter_mut()
+                .chain(expanded.iter_mut())
+                .find(|c| PurlKey::qualified(&c.key) == PurlKey::qualified(&key));
+            match own {
+                Some(cand) => {
+                    if cand.uuid != built.uuid {
+                        cand.uuid = built.uuid.clone();
+                        cand.record = built.record.clone();
+                    }
+                    cand.vendor_entry = Some(entry.clone());
+                }
+                None => expanded.push(Cand {
+                    key,
+                    uuid: built.uuid.clone(),
+                    record: built.record.clone(),
+                    alts: Vec::new(),
+                    manifest_owned: lead.manifest_owned,
+                    redirected: false,
+                    vendor_entry: Some(entry.clone()),
+                    discovered: Vec::new(),
+                    lockfile_only: false,
+                }),
+            }
+        }
+    }
+    cands.extend(expanded);
+}
+
 /// Packages the discovered references wire to MORE than one patch uuid
 /// (any mix of modes and files), mapped to a human description of the
 /// disagreeing wiring (`<uuid> (<file>), …`) for the note.
@@ -1058,6 +1208,7 @@ fn attach_discovered(
     discovery: &Discovery,
     vendor: &VendorState,
     conflicts: &BTreeMap<String, String>,
+    gem_fixes: &HashMap<String, String>,
 ) -> Vec<(String, String, String)> {
     let mut groups: BTreeMap<&str, Vec<&PatchedRef>> = BTreeMap::new();
     for r in &discovery.refs {
@@ -1072,13 +1223,31 @@ fn attach_discovered(
         let idxs: Vec<usize> = (0..cands.len())
             .filter(|&i| PurlKey::same(&cands[i].key, pkg))
             .collect();
-        // Pass 1: the candidate already attests the wired uuid.
+        // Pass 1: the candidate already attests the wired uuid. A gem the
+        // lock names as platform builds is wired by one patch for every
+        // build (hosted: the registry of its fix's source patch; vendored:
+        // the directory named after it), each of which has a patch of its
+        // own (`gem_fixes`: `Sources::hosted_gem_fixes` and the vendor
+        // ledger's `gemBuilds`): the reference is the wiring of each of
+        // those patches.
         let mut unmatched: Vec<&PatchedRef> = Vec::new();
         for r in &refs {
             let mut matched = false;
             for &i in &idxs {
                 if cands[i].uuid == r.uuid {
                     cands[i].discovered.push((*r).clone());
+                    matched = true;
+                } else if gem_fixes.get(&cands[i].uuid) == Some(&r.uuid) {
+                    // A hosted reference stands for the build's own patch;
+                    // a vendored one keeps naming the directory it wires.
+                    let uuid = match r.mode {
+                        WiringMode::Hosted => cands[i].uuid.clone(),
+                        _ => r.uuid.clone(),
+                    };
+                    cands[i].discovered.push(PatchedRef {
+                        uuid,
+                        ..(*r).clone()
+                    });
                     matched = true;
                 }
             }
@@ -1271,6 +1440,45 @@ fn local_record_by_uuid(
     vendor_hits
         .first()
         .map(|(k, r)| ((*k).clone(), (*r).clone()))
+}
+
+async fn resolve_hosted_gem(
+    common: &GlobalArgs,
+    api_client: &RunApiClient,
+    root: &std::path::Path,
+    r: &PatchedRef,
+) -> Result<Option<Vec<PatchedRef>>, String> {
+    use socket_patch_core::hosted::gem_fixes::{hosted_build_records, hosted_platform_builds};
+    use socket_patch_core::vendor::lock_inventory::LockIntegrity;
+    let remote = r.url.as_deref().ok_or("missing hosted gem registry")?;
+    let text = tokio::fs::read_to_string(root.join(&r.source_file))
+        .await
+        .map_err(|_| "cannot read the discovered Bundler lock")?;
+    let builds = hosted_platform_builds(&text, &r.purl, remote)?;
+    if builds.is_empty() {
+        return Ok(None);
+    }
+    if common.offline {
+        return Err("platform patch records require an online registry lookup".into());
+    }
+    let client = api_client
+        .get_or_init(|| async {
+            get_api_client_with_overrides(common.api_client_overrides())
+                .await
+                .0
+        })
+        .await;
+    let records = hosted_build_records(client, &r.purl, &r.uuid, remote, &builds).await?;
+    Ok(Some(
+        records
+            .into_iter()
+            .map(|(uuid, pin)| PatchedRef {
+                uuid,
+                locked_integrity: pin.map(LockIntegrity::Sha256Hex),
+                ..r.clone()
+            })
+            .collect(),
+    ))
 }
 
 /// Fetch the patch view for each of `uuids` (online only; empty under
@@ -1712,6 +1920,7 @@ mod tests {
             redirect: Some(redirect),
             discovery: discovery(vec![hosted_ref("pkg:npm/x@1.0.0", U2, true)]),
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let plan = plan(&common(tmp.path()), sources, &[], &RunApiClient::new()).await;
         assert_eq!(plan.view.patches["pkg:npm/x@1.0.0"].uuid, U2);
@@ -1768,6 +1977,7 @@ mod tests {
                 redirect: Some(redirect),
                 discovery: discovery(refs),
                 hosted_uuids: Vec::new(),
+                hosted_gem_fixes: HashMap::new(),
             };
             let plan = plan(&common(tmp.path()), sources, &[], &RunApiClient::new()).await;
             assert_eq!(plan.redirected, vec![key.to_string()], "{what}");
@@ -1792,6 +2002,7 @@ mod tests {
             redirect: None,
             discovery: discovery(vec![hosted_ref("pkg:npm/x@1.0.0", U2, true)]),
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let plan = plan(&common(tmp.path()), sources, &[], &RunApiClient::new()).await;
         assert!(
@@ -1828,6 +2039,7 @@ mod tests {
             redirect: Some(redirect),
             discovery: discovery(vec![hosted_ref("pkg:npm/x@1.0.0", U1, true)]),
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let plan = plan(&common(tmp.path()), sources, &[], &RunApiClient::new()).await;
         assert!(plan
@@ -1839,6 +2051,101 @@ mod tests {
             .gated
             .contains(&failed("pkg:npm/other@2.0.0", REDIRECT_UNWIRED)));
         assert!(plan.view.patches.is_empty());
+    }
+
+    /// A vendored jar gated for an unpatched versioned copy still counts
+    /// as a candidate of its purl: a second candidate that resolves to the
+    /// same key (a lockfile-only one, renamed to the key its record is
+    /// filed under) collides with it and is omitted too, as it would be
+    /// had the first one reached the view. The purl never carries a
+    /// statement beside its skip.
+    ///
+    /// Two candidates meet on one key only where two spellings of one
+    /// release are not one string: discovery canonicalizes a reference's
+    /// purl, so two patches wired to one Maven release are a wiring
+    /// conflict long before this, and only NuGet's and Composer's version
+    /// spellings (`13.0.3` and `13.0.3.0`) get past it. The gate reads any
+    /// vendored artifact that is a jar, so the fixture is a NuGet purl
+    /// whose artifact is one: not a package anything vendors, and the one
+    /// way to put the two together.
+    #[tokio::test]
+    async fn a_gated_vendored_jar_still_collides_with_a_second_candidate() {
+        use socket_patch_core::vex::MULTI_RELEASE_UNPATCHED_COPY;
+        use std::io::Write as _;
+        const KEY: &str = "pkg:nuget/lib@13.0.3";
+        let tmp = tempfile::tempdir().unwrap();
+        // The vendored jar: the patched class, and an unlisted, unpatched
+        // copy of it for Java 9, in a multi-release jar.
+        let artifact = format!(".socket/vendor/nuget/{U1}/lib-13.0.3.jar");
+        let after = b"class B, fixed";
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in [
+            (
+                "META-INF/MANIFEST.MF",
+                &b"Manifest-Version: 1.0\r\nMulti-Release: true\r\n\r\n"[..],
+            ),
+            ("a/B.class", &after[..]),
+            ("META-INF/versions/9/a/B.class", &b"class B, vulnerable"[..]),
+        ] {
+            zw.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        let jar = tmp.path().join(&artifact);
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::write(&jar, zw.finish().unwrap().into_inner()).unwrap();
+
+        // The manifest records U1 under the key; the hosted ledger files
+        // U2 under the same key.
+        let mut vendored = record(U1);
+        vendored.files = [(
+            "a/B.class".to_string(),
+            PatchFileInfo {
+                before_hash: String::new(),
+                after_hash: socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes(
+                    after,
+                ),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let mut manifest = PatchManifest::new();
+        manifest.patches.insert(KEY.into(), vendored);
+        let mut redirect = RedirectState::new();
+        redirect.records.insert(KEY.into(), record(U2));
+        // One file wires U1 to the vendored jar. A lock wires U2 to the
+        // other spelling of the release: a candidate of its own, whose
+        // record is the ledger's, filed under the key.
+        let vref = vendor_ref(&artifact).unwrap();
+        let sources = Sources {
+            manifest,
+            vendor: VendorState::new(),
+            redirect: Some(redirect),
+            discovery: discovery(vec![
+                PatchedRef::vendored(KEY.into(), &vref, "nuget.config", None),
+                hosted_ref("pkg:nuget/lib@13.0.3.0", U2, true),
+            ]),
+            hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
+        };
+        let plan = plan(&common(tmp.path()), sources, &[], &RunApiClient::new()).await;
+        assert!(
+            plan.gated
+                .contains(&failed(KEY, MULTI_RELEASE_UNPATCHED_COPY)),
+            "{:?}",
+            plan.gated
+        );
+        assert!(
+            plan.view.patches.is_empty(),
+            "a statement beside the skip: {:?}",
+            plan.view.patches.keys().collect::<Vec<_>>()
+        );
+        assert!(plan.redirected.is_empty() && plan.hosted.is_empty());
+        assert!(
+            plan.gated.contains(&failed(KEY, RECORD_MISMATCH)),
+            "{:?}",
+            plan.gated
+        );
     }
 
     /// Two lockfiles wiring one package to different patches: every
@@ -1871,6 +2178,7 @@ mod tests {
                 hosted_ref("pkg:npm/y@1.0.0", U2, true),
             ]),
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let plan = plan(&common(tmp.path()), sources, &[], &RunApiClient::new()).await;
         assert_eq!(plan.gated, vec![failed("pkg:npm/x@1.0.0", WIRING_CONFLICT)]);
@@ -1920,6 +2228,7 @@ mod tests {
             redirect: Some(redirect.clone()),
             discovery: Discovery::default(),
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let live = plan(
             &common(tmp.path()),
@@ -2038,6 +2347,7 @@ mod tests {
             redirect: Some(redirect.clone()),
             discovery,
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
 
         // Control — nothing recognized: the hosted ledger's own recorded
@@ -2125,6 +2435,7 @@ mod tests {
             redirect: Some(redirect),
             discovery: discovery(vec![hosted_ref("pkg:npm/x@1.0.0", U1, true)]),
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let plan = plan(&common(tmp.path()), sources, &[], &RunApiClient::new()).await;
         let wiring = &plan.hosted["pkg:npm/x@1.0.0"];
@@ -2157,6 +2468,7 @@ mod tests {
             redirect: Some(redirect.clone()),
             discovery,
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let gated = plan(
             &common(tmp.path()),
@@ -2258,6 +2570,7 @@ mod tests {
             redirect: Some(redirect.clone()),
             discovery,
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let mut both = discovery(vec![
             go_ref(PURL, U1, "go.work"),
@@ -2310,6 +2623,7 @@ mod tests {
             redirect: Some(redirect),
             discovery: found,
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let plan = plan(&common(tmp.path()), sources, &[], &RunApiClient::new()).await;
         assert_eq!(plan.hosted[PURL].uuid, U1);
@@ -2349,6 +2663,7 @@ mod tests {
                 redirect: Some(redirect),
                 discovery: found,
                 hosted_uuids: Vec::new(),
+                hosted_gem_fixes: HashMap::new(),
             },
             &[],
             &RunApiClient::new(),
@@ -2405,6 +2720,7 @@ mod tests {
                 redirect: None,
                 discovery: found,
                 hosted_uuids: Vec::new(),
+                hosted_gem_fixes: HashMap::new(),
             },
             &[],
             &RunApiClient::new(),
@@ -2455,6 +2771,7 @@ mod tests {
                 redirect: None,
                 discovery: found,
                 hosted_uuids: Vec::new(),
+                hosted_gem_fixes: HashMap::new(),
             },
             &[],
             &RunApiClient::new(),
@@ -2491,6 +2808,7 @@ mod tests {
             redirect: Some(redirect),
             discovery: Discovery::default(),
             hosted_uuids: Vec::new(),
+            hosted_gem_fixes: HashMap::new(),
         };
         let plan = plan(
             &common(tmp.path()),
@@ -2568,6 +2886,7 @@ mod tests {
                     // not a discovery input: the ledger fallback decides.
                     discovery: Discovery::default(),
                     hosted_uuids: Vec::new(),
+                    hosted_gem_fixes: HashMap::new(),
                 };
                 let plan = plan(&common(root), sources, &[], &RunApiClient::new()).await;
                 if gemfile_wired {

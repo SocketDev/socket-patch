@@ -134,9 +134,10 @@ use socket_patch_core::vendor::refusals::refusal_is_benign;
 ///
 /// One unserved refusal is a skip with nothing to keep as well:
 /// [`vendor::VENDOR_PREBUILT_PLATFORM_PENDING`], a gem locked as platform
-/// gems whose prebuild for one of the locked platforms the service does
-/// not list. A prebuild is listed only once built, so the run cannot tell
-/// "not yet" from "never", and the project is exactly as it was.
+/// gems with no usable patch of the fix for one of the locked platforms.
+/// A platform's patch is listed only once it is published and built, so
+/// the run cannot tell "not yet" from "never", and the project is exactly
+/// as it was.
 ///
 /// [`Discovery::vendor_entry_live`]: socket_patch_core::vex::discover::Discovery::vendor_entry_live
 async fn keep_older_vendored_patch(
@@ -368,6 +369,7 @@ async fn takeover_dry_refusal(
     service: Option<&VendorServiceConfig>,
     pipenv_version: &tokio::sync::OnceCell<Option<u32>>,
     installed_sites: &vendor::pypi::InstalledSiteListings,
+    gem_builds: &[vendor::gem::GemBuildPatch<'_>],
 ) -> Option<(&'static str, String)> {
     if !restored_text_previewable(restore) {
         return None;
@@ -401,6 +403,7 @@ async fn takeover_dry_refusal(
         service,
         pipenv_version,
         installed_sites,
+        gem_builds,
     ))
     .await;
     drop(probe);
@@ -453,6 +456,9 @@ pub(crate) async fn dispatch_vendor_one(
     service: Option<&VendorServiceConfig>,
     pipenv_version: &tokio::sync::OnceCell<Option<u32>>,
     installed_sites: &vendor::pypi::InstalledSiteListings,
+    // gem: the patches of the platform gems of `purl`'s gem (see
+    // `GemUnits`); empty for every other purl.
+    gem_builds: &[vendor::gem::GemBuildPatch<'_>],
 ) -> Option<VendorOutcome> {
     let eco = ecosystem_dir_for_purl(purl)?;
     // Before any backend write: a linked vendor dir is never ours, and the
@@ -516,7 +522,21 @@ pub(crate) async fn dispatch_vendor_one(
             )
             .await
         }
-        "gem" => vend!(vendor::gem::vendor_gem, pkg_path),
+        "gem" => {
+            vendor::gem::vendor_gem_builds(
+                purl,
+                pkg_path,
+                project_root,
+                record,
+                gem_builds,
+                sources,
+                vendored_at,
+                dry_run,
+                force,
+                service,
+            )
+            .await
+        }
         "cargo" => vend!(vendor::cargo::vendor_cargo_crate, pkg_path),
         "golang" => vend!(vendor::golang::vendor_go_module, pkg_path),
         "composer" => vend!(vendor::composer_lock::vendor_composer, pkg_path),
@@ -866,6 +886,37 @@ pub(crate) fn format_state_unreadable(err: &str) -> String {
     }
 }
 
+/// `details` key of the events of a gem vendored as platform gems: the
+/// uuid of the patch the gem was vendored through (the one its directory
+/// and ledger entry are named after). Such a gem is ONE vendored package
+/// with one event per platform gem, each under that gem's own patch and
+/// each counted in `summary`, as hosted mode counts them; the key ties
+/// those events together, so a count of packages takes them once.
+const GEM_FIX_DETAIL: &str = "gemFix";
+
+/// How many of the events `counted` picks stand for a gem that an earlier
+/// one of them already stands for ([`GEM_FIX_DETAIL`]): what a count of
+/// events is over a count of packages.
+fn gem_fix_repeats(env: &Envelope, counted: impl Fn(&PatchEvent) -> bool) -> u32 {
+    let mut gems: HashSet<&str> = HashSet::new();
+    env.events
+        .iter()
+        .filter(|event| counted(event))
+        .filter_map(|event| event.details.as_ref()?.get(GEM_FIX_DETAIL)?.as_str())
+        .filter(|fix| !gems.insert(fix))
+        .count() as u32
+}
+
+/// How many packages `env` reports as vendored: its `applied` events, a
+/// gem vendored as platform gems once.
+fn vendored_packages(env: &Envelope) -> u32 {
+    env.summary
+        .applied
+        .saturating_sub(gem_fix_repeats(env, |event| {
+            event.action == PatchAction::Applied
+        }))
+}
+
 /// Per-outcome counts behind the human vendor summary line.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct VendorTally {
@@ -885,20 +936,23 @@ impl VendorTally {
     /// dry-run previews whose ledger entry already records the patch (the
     /// backends preview those as `verified`, like a fresh vendor).
     fn from_envelope(env: &Envelope, dry_run: bool, dry_in_sync: u32) -> Self {
+        // Packages, not events: a gem vendored as platform gems has one
+        // event per platform gem and is one package.
+        let repeats = |action: PatchAction| gem_fix_repeats(env, |e| e.action == action);
         let code_count = |code: &str| {
-            env.events
-                .iter()
-                .filter(|e| {
-                    e.action == PatchAction::Skipped && e.error_code.as_deref() == Some(code)
-                })
-                .count() as u32
+            let coded = |e: &PatchEvent| {
+                e.action == PatchAction::Skipped && e.error_code.as_deref() == Some(code)
+            };
+            let events = env.events.iter().filter(|e| coded(e)).count() as u32;
+            events.saturating_sub(gem_fix_repeats(env, coded))
         };
         let already_wet = code_count("already_vendored");
         let not_installed = code_count("package_not_installed");
         let vendored = if dry_run {
-            (env.summary.applied + env.summary.verified).saturating_sub(dry_in_sync)
+            (vendored_packages(env) + env.summary.verified)
+                .saturating_sub(repeats(PatchAction::Verified) + dry_in_sync)
         } else {
-            env.summary.applied
+            vendored_packages(env)
         };
         VendorTally {
             vendored,
@@ -907,8 +961,11 @@ impl VendorTally {
             skipped: env
                 .summary
                 .skipped
-                .saturating_sub(already_wet + not_installed),
-            failed: env.summary.failed,
+                .saturating_sub(repeats(PatchAction::Skipped) + already_wet + not_installed),
+            failed: env
+                .summary
+                .failed
+                .saturating_sub(repeats(PatchAction::Failed)),
         }
     }
 }
@@ -1616,13 +1673,36 @@ async fn run_check(args: &VendorArgs) -> i32 {
         if !args.common.json && (!args.common.silent || event.action == PatchAction::Failed) {
             println!("{}: {}", key, event.reason.as_deref().unwrap_or("verified"));
         }
-        env.record(event);
+        // A gem vendored as platform gems: the verdict of its directory,
+        // once per platform gem and under that gem's own patch.
+        if entry.ecosystem == "gem" && !entry.gem_builds.is_empty() {
+            let base = strip_purl_qualifiers(&entry.base_purl);
+            for built in &entry.gem_builds {
+                let mut event = event.clone();
+                event.purl = Some(format!("{base}?platform={}", built.platform));
+                event.uuid = Some(built.uuid.clone());
+                event.details = Some(serde_json::json!({ GEM_FIX_DETAIL: entry.uuid }));
+                env.record(event);
+            }
+        } else {
+            env.record(event);
+        }
     }
+    // A gem vendored as platform gems is one ledger entry, the patch its
+    // platform gems were built from, which records the patch of each
+    // platform's tree: the manifest records of those patches are vendored
+    // through that entry, and were checked with it above.
+    let built_through: HashSet<&str> = state
+        .entries
+        .values()
+        .flat_map(|entry| entry.gem_builds.iter().map(|built| built.uuid.as_str()))
+        .collect();
     let mut unledgered_uuids: HashSet<&str> = HashSet::new();
     for (key, record) in manifest
         .patches
         .iter()
         .filter(|(k, _)| !state.entries.contains_key(*k))
+        .filter(|(_, record)| !built_through.contains(record.uuid.as_str()))
     {
         unledgered_uuids.insert(record.uuid.as_str());
         if !args.common.json {
@@ -2254,6 +2334,7 @@ async fn run_eject(
 
     // One view per distinct uuid, fetched concurrently and consumed in pin
     // order; only their records are needed to verify the artifacts.
+    let mut gem_anchors = HashMap::new();
     let mut records: HashMap<String, PatchRecord> = HashMap::new();
     let mut fetch_failures: Vec<(String, String)> = Vec::new();
     let mut views = std::pin::pin!(ordered_concurrent(
@@ -2273,9 +2354,21 @@ async fn run_eject(
         };
         match view {
             Ok(Some(patch)) => {
-                let (_, record) =
+                let (purl, record) =
                     socket_patch_core::manifest::records::record_from_patch_response(&patch);
-                records.insert(pin.purl.clone(), record);
+                if Ecosystem::from_purl(&pin.purl) == Some(Ecosystem::Gem) {
+                    if !PurlKey::same(&purl, &pin.purl) || record.uuid != pin.uuid {
+                        fetch_failures.push((
+                            pin.purl.clone(),
+                            "gem patch record differs from its hosted pin".into(),
+                        ));
+                        continue;
+                    }
+                    gem_anchors.insert(pin.purl.as_str(), purl.clone());
+                    records.insert(purl, record);
+                } else {
+                    records.insert(pin.purl.clone(), record);
+                }
             }
             Ok(None) => fetch_failures.push((
                 pin.purl.clone(),
@@ -2287,6 +2380,77 @@ async fn run_eject(
             )),
         }
     }
+
+    // A gem the lock names as platform gems is pinned through the registry
+    // of its fix's source patch, the one uuid the lock holds, while each
+    // platform gem has a patch of its own: the eject vendors those with it.
+    // A platform patch that cannot be read is left out, and the plan below
+    // then keeps the gem hosted, naming the platform.
+    // The lock is read once for all of them, and the lookups run together.
+    let gem_pins: Vec<&HostedPin> = pins
+        .iter()
+        .filter(|pin| {
+            Ecosystem::from_purl(&pin.purl) == Some(Ecosystem::Gem)
+                && gem_anchors.contains_key(pin.purl.as_str())
+        })
+        .collect();
+    let gem_lock = {
+        use socket_patch_core::hosted::gem_fixes::GemLock;
+        let view = socket_patch_core::vendor::lock_inventory::ProjectView::Disk(&common.cwd);
+        GemLock::read(&view, gem_pins.iter().map(|pin| pin.purl.as_str())).await
+    };
+    let at_once = socket_patch_core::utils::concurrent::api_concurrency_for(
+        client.uses_public_proxy(),
+        gem_pins.len(),
+    );
+    let mut siblings: Vec<socket_patch_core::api::types::PatchSearchResult> = Vec::new();
+    {
+        let mut found = std::pin::pin!(ordered_concurrent(gem_pins.iter(), at_once, |pin| {
+            let (client, gem_lock, gem_anchors) = (&client, &gem_lock, &gem_anchors);
+            async move {
+                socket_patch_core::hosted::gem_fixes::fix_siblings_in(
+                    gem_lock,
+                    client,
+                    use_public_proxy,
+                    &gem_anchors[pin.purl.as_str()],
+                    &pin.uuid,
+                )
+                .await
+            }
+        }));
+        while let Some(of_pin) = found.next().await {
+            siblings.extend(of_pin);
+        }
+    }
+    {
+        let at_once = socket_patch_core::utils::concurrent::api_concurrency_for(
+            client.uses_public_proxy(),
+            siblings.len(),
+        );
+        let mut views = std::pin::pin!(ordered_concurrent(siblings.iter(), at_once, |sibling| {
+            let client = &client;
+            async move { client.fetch_patch(&sibling.uuid).await }
+        }));
+        while let Some(view) = views.next().await {
+            if let Ok(Some(patch)) = view {
+                let (purl, record) =
+                    socket_patch_core::manifest::records::record_from_patch_response(&patch);
+                records.entry(purl).or_insert(record);
+            }
+        }
+    }
+    let mut eject_groups: HashMap<String, Vec<String>> = HashMap::new();
+    for purl in records
+        .keys()
+        .filter(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
+    {
+        eject_groups
+            .entry(strip_purl_qualifiers(purl).to_string())
+            .or_default()
+            .push(purl.clone());
+    }
+    // A hosted gem has no vendored copy to stay with.
+    let gem_units = GemUnits::with_lock(&gem_lock, &mut eject_groups, &records, &HashMap::new());
 
     // All or nothing: a record the API cannot serve refuses the whole eject
     // before anything is touched, so every package stays hosted.
@@ -2369,18 +2533,26 @@ async fn run_eject(
         if restore_refused.contains(&pin.purl) {
             continue;
         }
+        let lead = eject_groups
+            .get(&pin.purl)
+            .and_then(|purls| purls.iter().find(|purl| gem_units.leads(purl)))
+            .or_else(|| gem_anchors.get(pin.purl.as_str()))
+            .unwrap_or(&pin.purl);
         if let Some((code, detail)) = takeover_dry_refusal(
             &plan,
-            &pin.purl,
+            lead,
             PackageSource::Installed(&uninstalled),
             &common.cwd,
-            &records[&pin.purl],
+            &records[lead],
             &sources,
             &vendored_at,
             args.force,
             Some(&service),
             &pipenv_version,
             &installed_sites,
+            // The patches of the platform gems of a gem locked as
+            // platform gems, read above.
+            &gem_units.patches(lead, &records),
         )
         .await
         {
@@ -2908,7 +3080,14 @@ pub(crate) async fn track_outcomes_for_vendor(
         )
         .await;
     } else {
-        track_patch_vendored(command, env.summary.applied, dry_run, &patches, telemetry).await;
+        track_patch_vendored(
+            command,
+            vendored_packages(env),
+            dry_run,
+            &patches,
+            telemetry,
+        )
+        .await;
     }
 }
 
@@ -3402,6 +3581,156 @@ struct CandidateGates<'a> {
     refusals: &'a VendorRefusals,
     /// Whether the lockfiles still pin the purl hosted.
     hosted_pinned: &'a dyn Fn(&str) -> bool,
+    /// The gems vendored as platform gems: what is vendored for one is the
+    /// lock's to say, never the installed copy's.
+    gem_units: &'a GemUnits,
+}
+
+/// The gems of a vendor run that the project's Bundler lock pins as
+/// precompiled platform gems, each as one unit. Each platform gem of a fix
+/// has a patch of its own (`pkg:gem/<name>@<version>?platform=<platform>`),
+/// built from the patch of the ruby gem; the gem is vendored through that
+/// patch (the unit's lead, whose uuid names the vendored dir), with one
+/// tree per locked platform from that platform's patch.
+#[derive(Debug, Default)]
+struct GemUnits {
+    /// Lead purl → `(platform, patch purl)` of each platform gem the lock
+    /// names that this run has a patch for, in lock order.
+    builds: HashMap<String, Vec<(String, String)>>,
+}
+
+impl GemUnits {
+    /// Group the gem `records` of each gem the lock at `cwd` pins as
+    /// platform gems, and take the other patches of the gem out of
+    /// `variant_groups` (the candidates the vendor loop judges): the patch
+    /// of a locked platform is vendored with its unit's lead, and the patch
+    /// of a platform the lock does not name has nothing here to vendor.
+    /// The lead is the patch of the ruby gem where the run has it, else the
+    /// patch of the first locked platform; a gem already vendored
+    /// (`ledger`) keeps the lead it has while that patch is still one of
+    /// them, so its directory does not move.
+    async fn of(
+        cwd: &Path,
+        variant_groups: &mut HashMap<String, Vec<String>>,
+        records: &HashMap<String, PatchRecord>,
+        ledger: &HashMap<String, vendor::VendorEntry>,
+    ) -> GemUnits {
+        use socket_patch_core::hosted::gem_fixes::GemLock;
+        let gems: Vec<&String> = variant_groups
+            .keys()
+            .filter(|base| Ecosystem::from_purl(base) == Some(Ecosystem::Gem))
+            .collect();
+        if gems.is_empty() {
+            return GemUnits::default();
+        }
+        let view = socket_patch_core::vendor::lock_inventory::ProjectView::Disk(cwd);
+        let lock = GemLock::read(&view, gems.iter().map(|base| base.as_str())).await;
+        GemUnits::with_lock(&lock, variant_groups, records, ledger)
+    }
+
+    /// [`Self::of`] against a lock already read for the gems of
+    /// `variant_groups`.
+    fn with_lock(
+        lock: &socket_patch_core::hosted::gem_fixes::GemLock,
+        variant_groups: &mut HashMap<String, Vec<String>>,
+        records: &HashMap<String, PatchRecord>,
+        ledger: &HashMap<String, vendor::VendorEntry>,
+    ) -> GemUnits {
+        use socket_patch_core::hosted::gem_fixes::GemLock;
+        let mut units = GemUnits::default();
+        for (base, candidates) in variant_groups.iter_mut() {
+            let platforms = lock.platforms_of(base);
+            if platforms.is_empty() {
+                continue;
+            }
+            let of_platform = |purl: &String| GemLock::platform_of(purl);
+            let builds: Vec<(String, String)> = platforms
+                .iter()
+                .filter_map(|platform| {
+                    let mut patches: Vec<&String> = candidates
+                        .iter()
+                        .filter(|purl| of_platform(purl).as_deref() == Some(platform.as_str()))
+                        .filter(|purl| records.contains_key(*purl))
+                        .collect();
+                    patches.sort();
+                    Some((platform.clone(), (*patches.first()?).clone()))
+                })
+                .collect();
+            // The patch the gem is vendored through, whose uuid names its
+            // directory. Any patch of the fix would do (each tree comes
+            // from its own platform's patch), so the choice only decides
+            // where the directory is. In order: the patch the ledger says
+            // the gem is vendored through, while it is still one of these
+            // (a copy that works is not moved); the patch of the ruby gem,
+            // which stays the same whichever platforms the lock names; and
+            // where that one is not available, the patch of the first
+            // platform the lock names.
+            let eligible = |purl: &&String| {
+                (of_platform(purl).is_none() && records.contains_key(*purl))
+                    || builds.iter().any(|(_, patch)| patch == *purl)
+            };
+            let vendored_through = ledger
+                .values()
+                .find(|entry| entry.ecosystem == "gem" && PurlKey::same(&entry.base_purl, base))
+                .map(|entry| entry.uuid.as_str());
+            let in_use = candidates
+                .iter()
+                .filter(eligible)
+                .find(|purl| vendored_through.is_some_and(|uuid| records[*purl].uuid == uuid));
+            let mut sources: Vec<&String> = candidates
+                .iter()
+                .filter(|purl| of_platform(purl).is_none() && records.contains_key(*purl))
+                .collect();
+            sources.sort();
+            let first_build = builds.first().map(|(_, patch)| patch);
+            let Some(lead) = in_use.or(sources.first().copied()).or(first_build).cloned() else {
+                continue;
+            };
+            // The other patches of the gem are vendored with the lead, or
+            // have nothing here to vendor: none is a candidate of its own.
+            match of_platform(&lead) {
+                Some(_) => candidates.retain(|purl| *purl == lead),
+                None => candidates.retain(|purl| of_platform(purl).is_none()),
+            }
+            units.builds.insert(lead, builds);
+        }
+        units
+    }
+
+    /// Whether `purl` is the lead of a gem vendored as platform gems.
+    fn leads(&self, purl: &str) -> bool {
+        self.builds.contains_key(purl)
+    }
+
+    /// The patches of the platform gems of the unit `lead` leads (none for
+    /// any other purl), for the backend.
+    fn patches<'r>(
+        &'r self,
+        lead: &str,
+        records: &'r HashMap<String, PatchRecord>,
+    ) -> Vec<vendor::gem::GemBuildPatch<'r>> {
+        self.builds
+            .get(lead)
+            .into_iter()
+            .flatten()
+            .filter_map(|(platform, purl)| {
+                Some(vendor::gem::GemBuildPatch {
+                    platform: platform.as_str(),
+                    record: records.get(purl)?,
+                })
+            })
+            .collect()
+    }
+
+    /// `(patch purl, patch uuid)` of those platform patches.
+    fn members(&self, lead: &str, records: &HashMap<String, PatchRecord>) -> Vec<(String, String)> {
+        self.builds
+            .get(lead)
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, purl)| Some((purl.clone(), records.get(purl)?.uuid.clone())))
+            .collect()
+    }
 }
 
 impl<'a> CandidateGates<'a> {
@@ -3425,8 +3754,11 @@ impl<'a> CandidateGates<'a> {
         // dir, so it only works when those files are EXTRACTED on disk.
         // Maven's patch targets live INSIDE the un-extracted jar and its
         // vendor takes the single main jar regardless, so it is skipped.
+        // Nor for a gem vendored as platform gems: the lock names the
+        // platforms, and the installed copy is one of them at most.
         let probe_applicable = group.is_variant_eco
-            && !matches!(Ecosystem::from_purl(candidate), Some(Ecosystem::Maven));
+            && !matches!(Ecosystem::from_purl(candidate), Some(Ecosystem::Maven))
+            && !self.gem_units.leads(candidate);
         // A deferred source was deferred because the ledger covers the
         // purl at this record's uuid: the variant the ledger vendored is
         // the installed one's by construction, so it answers the probe
@@ -3847,6 +4179,13 @@ pub(crate) async fn vendor_records_reusing(
         }
     }
 
+    // A gem the Bundler lock pins as platform gems: each platform gem has a
+    // patch of its own, and the gem is vendored once, through the patch of
+    // its ruby gem, with the tree of each locked platform built from that
+    // platform's patch (see `GemUnits`). The platform patches are not
+    // candidates of their own.
+    let gem_units = GemUnits::of(&common.cwd, &mut variant_groups, records, &state.entries).await;
+
     let mut matched: HashSet<String> = HashSet::new();
 
     // The lockfiles' hosted pins, for cross-mode takeovers: vendoring a purl
@@ -3941,6 +4280,7 @@ pub(crate) async fn vendor_records_reusing(
         refused: &fetch_failed,
         refusals: &refusals,
         hosted_pinned: &hosted_pinned,
+        gem_units: &gem_units,
     };
     // Candidates the loop refuses as `vendor_variant_ambiguous`, joined to
     // `fetch_failed` once the loop is done.
@@ -4043,6 +4383,12 @@ pub(crate) async fn vendor_records_reusing(
             } else {
                 pkg_source
             };
+            // A gem vendored as platform gems: the patch of each platform
+            // gem the lock names, vendored with this candidate.
+            let gem_builds = gem_units.patches(candidate, records);
+            for (member, _) in gem_units.members(candidate, records) {
+                matched.insert(member);
+            }
 
             // Cross-mode takeover: vendoring over a LIVE hosted pin must
             // first restore the upstream registry entry (v5 keeps no hosted
@@ -4243,6 +4589,7 @@ pub(crate) async fn vendor_records_reusing(
                         service,
                         &pipenv_version,
                         &installed_sites,
+                        &gem_builds,
                     )
                     .await
                     {
@@ -4410,6 +4757,7 @@ pub(crate) async fn vendor_records_reusing(
                 index + 1,
                 total,
             ));
+            // Where this candidate's own outcome lands among the events.
             let outcome = dispatch_vendor_one(
                 candidate,
                 candidate_source,
@@ -4422,6 +4770,7 @@ pub(crate) async fn vendor_records_reusing(
                 service,
                 &pipenv_version,
                 &installed_sites,
+                &gem_builds,
             )
             .await;
             status.finish();
@@ -4444,6 +4793,10 @@ pub(crate) async fn vendor_records_reusing(
 
             let outcome =
                 keep_older_vendored_patch(outcome, &state, candidate, &record.uuid, common).await;
+            // Where the candidate's outcome event goes: each arm below
+            // records it first. Advisories about the candidate may sit
+            // before it (a takeover's restore is said above) and after it.
+            let outcome_event_at = env.events.len();
             match outcome {
                 None => {
                     env.record(
@@ -4605,6 +4958,39 @@ pub(crate) async fn vendor_records_reusing(
                     }
                 }
             }
+            // A gem vendored as platform gems is reported per platform
+            // gem, as hosted mode reports it: the outcome of the candidate
+            // it was vendored through becomes one event per platform gem,
+            // each under that gem's own patch and each counted. The
+            // candidate itself (the patch the directory is named after)
+            // keeps the event only when no platform gem has a patch here.
+            let members = gem_units.members(candidate, records);
+            let lead_at = env
+                .events
+                .get(outcome_event_at)
+                .filter(|event| event.purl.as_deref() == Some(candidate.as_str()))
+                .map(|_| outcome_event_at);
+            if let (Some(at), false) = (lead_at, members.is_empty()) {
+                let outcome = env.events[at].clone();
+                for (nth, (member, uuid)) in members.into_iter().enumerate() {
+                    let mut event = outcome.clone();
+                    event.purl = Some(member);
+                    event.uuid = Some(uuid);
+                    // The patch the gem was vendored through ties the
+                    // events of one gem together.
+                    let mut details = event
+                        .details
+                        .take()
+                        .filter(serde_json::Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    details[GEM_FIX_DETAIL] = serde_json::json!(record.uuid);
+                    event.details = Some(details);
+                    match nth {
+                        0 => env.events[at] = event,
+                        _ => env.record_at(at + nth, event),
+                    }
+                }
+            }
             // The reverted hosted pin is gone either way: a vendored purl
             // is healed against its new wiring, a failed one against the
             // restored registry pin.
@@ -4654,11 +5040,14 @@ pub(crate) async fn vendor_records_reusing(
     let group = match group {
         Some(group) if eject_group => {
             let ledger = load_state(&common.cwd).await.ok();
+            // The patch of a platform gem is vendored as a tree of its
+            // fix's entry.
             let complete = !has_errors
                 && records.keys().all(|purl| {
-                    ledger
-                        .as_ref()
-                        .is_some_and(|l| lookup_entry(&l.entries, purl).is_some())
+                    ledger.as_ref().is_some_and(|l| {
+                        lookup_entry(&l.entries, purl).is_some()
+                            || vendor::lookup_gem_build(&l.entries, purl).is_some()
+                    })
                 });
             if complete {
                 Some(group)
@@ -6055,6 +6444,7 @@ mod dispatch_tests {
             Some(&service),
             &tokio::sync::OnceCell::new(),
             &Default::default(),
+            &[],
         )
         .await;
         // The backend itself may refuse (nothing is installed in the
@@ -6193,6 +6583,7 @@ mod plan_gate_tests {
         refused: &'a HashSet<String>,
     ) -> CandidateGates<'a> {
         static NONE: VendorRefusals = VendorRefusals::new();
+        static NO_GEM_UNITS: std::sync::OnceLock<GemUnits> = std::sync::OnceLock::new();
         CandidateGates {
             cwd: root,
             force: false,
@@ -6200,6 +6591,7 @@ mod plan_gate_tests {
             refused,
             refusals: &NONE,
             hosted_pinned: &|_| false,
+            gem_units: NO_GEM_UNITS.get_or_init(GemUnits::default),
         }
     }
 
@@ -9018,6 +9410,76 @@ mod ui_format_tests {
         assert_eq!(
             format_vendor_summary(true, &VendorTally::from_envelope(&dry, true, 3)),
             "All 3 packages are already vendored; nothing to do."
+        );
+    }
+
+    /// A gem vendored as platform gems has one counted event per platform
+    /// gem, each under that gem's own patch, as in hosted mode. It is one
+    /// package all the same: the human tally takes the events of one gem
+    /// once, whatever their outcome.
+    #[test]
+    fn tally_counts_a_gem_vendored_as_platform_gems_once() {
+        let builds = |env: &mut Envelope, event: &PatchEvent| {
+            for (platform, uuid) in [("arm64-darwin", "darwin"), ("x86_64-linux-gnu", "linux")] {
+                let mut event = event.clone();
+                event.purl = Some(format!("pkg:gem/nokogiri@1.18.10?platform={platform}"));
+                event.uuid = Some(uuid.to_string());
+                event.details = Some(serde_json::json!({ GEM_FIX_DETAIL: "source" }));
+                env.record(event);
+            }
+        };
+        let event = |action| PatchEvent::new(action, "pkg:gem/nokogiri@1.18.10?platform=ruby");
+        let cases = [
+            (
+                event(PatchAction::Skipped).with_reason("already_vendored", "in sync"),
+                tally(0, 1, 0, 0, 0),
+                "1 package is already vendored; nothing to do.",
+            ),
+            (
+                event(PatchAction::Applied),
+                tally(1, 0, 0, 0, 0),
+                "Vendored 1 package.",
+            ),
+            (
+                event(PatchAction::Skipped).with_reason("vendor_prebuilt_platform_pending", "x"),
+                tally(0, 0, 0, 1, 0),
+                "Vendored 0 packages; 1 skipped.",
+            ),
+            (
+                event(PatchAction::Failed).with_error("x", "y"),
+                tally(0, 0, 0, 0, 1),
+                "Vendored 0 packages; 1 failed.",
+            ),
+        ];
+        for (outcome, expected, line) in cases {
+            let mut alone = Envelope::new(Command::Vendor);
+            builds(&mut alone, &outcome);
+            let counted = VendorTally::from_envelope(&alone, false, 0);
+            assert_eq!(counted, expected, "{line}");
+            assert_eq!(format_vendor_summary(false, &counted), line);
+            // Each platform gem's event is counted in the summary.
+            let events = alone.summary.applied + alone.summary.skipped + alone.summary.failed;
+            assert_eq!(events, 2, "{line}");
+            // Another package beside the gem is counted by itself.
+            alone.record(PatchEvent::new(PatchAction::Applied, "pkg:gem/rack@3.1.8"));
+            let mut with_rack = expected;
+            with_rack.vendored += 1;
+            assert_eq!(
+                VendorTally::from_envelope(&alone, false, 0),
+                with_rack,
+                "{line}"
+            );
+        }
+        // A dry run previews each platform gem as `verified`.
+        let mut dry = Envelope::new(Command::Vendor);
+        builds(&mut dry, &event(PatchAction::Verified));
+        assert_eq!(
+            VendorTally::from_envelope(&dry, true, 0),
+            tally(1, 0, 0, 0, 0)
+        );
+        assert_eq!(
+            VendorTally::from_envelope(&dry, true, 1),
+            tally(0, 1, 0, 0, 0)
         );
     }
 

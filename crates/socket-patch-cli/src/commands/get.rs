@@ -1044,7 +1044,25 @@ async fn filter_to_installed_purls(
             .collect()
     };
     let partitioned = partition_purls(&bases, None);
-    let found = find_packages_for_rollback(&partitioned, &common.crawler_options(), true).await;
+    let mut found = find_packages_for_rollback(&partitioned, &common.crawler_options(), true).await;
+    // Agent mode patches installed copies in place: a gem `apply` has no
+    // copy to write for (another project's, in a `gem env` home Bundler
+    // does not load this project's gems from) is not installed here, as in
+    // `scan --mode agent` (#2313).
+    if mode == super::scan::ScanMode::Agent {
+        let options = common.crawler_options();
+        // Boxed: the caller's frame holds a pointer, not the future.
+        let unloaded = crate::ecosystem_dispatch::boxed(|| {
+            crate::ecosystem_dispatch::gems_apply_never_writes(
+                found
+                    .iter()
+                    .map(|(purl, path)| (purl.clone(), path.clone())),
+                &options,
+            )
+        })
+        .await;
+        found.retain(|purl, _| !unloaded.contains(purl));
+    }
     let mut present: HashSet<PurlKey> = found.keys().map(|k| PurlKey::new(k)).collect();
 
     let ctx = super::context::ProjectContext::new(common);
@@ -1474,7 +1492,23 @@ pub async fn run(args: GetArgs) -> i32 {
                     &telemetry,
                 )
                 .await;
-                let selected = vec![search_result_from_response(&patch)];
+                // Hosted and vendored mode change what Bundler installs: a
+                // gem the lock names as platform builds moves on every
+                // platform or on none.
+                let selected = if mode == super::scan::ScanMode::Agent {
+                    vec![search_result_from_response(&patch)]
+                } else {
+                    status.set("Reading the project's locked gems...");
+                    let selected = with_gem_fix_builds(
+                        &args.common.cwd,
+                        &api_client,
+                        use_public_proxy,
+                        &patch,
+                    )
+                    .await;
+                    status.finish();
+                    selected
+                };
                 let user_patch_warnings =
                     match super::user_patches::check(&args.common, [&patch.purl]).await {
                         Ok(warnings) => {
@@ -1611,8 +1645,27 @@ pub async fn run(args: GetArgs) -> i32 {
             // no environment of its own is otherwise crawled only for the
             // packages it declares.
             let only = args.common.ecosystems.as_deref().filter(|l| !l.is_empty());
-            let (all_packages, _, _) =
+            let (mut all_packages, _, _) =
                 crawl_ecosystems_for_name(&args.common.crawler_options(), only).await;
+            // Agent mode patches installed copies in place: a gem `apply`
+            // has no copy to write for is not installed for this project,
+            // so its name resolves to nothing (#2313). `--save-only`
+            // applies nothing, and records by name as it does by purl or
+            // advisory.
+            if mode == super::scan::ScanMode::Agent && !args.save_only {
+                let options = args.common.crawler_options();
+                // Boxed: `run`'s frame holds a pointer, not the future.
+                let unloaded = crate::ecosystem_dispatch::boxed(|| {
+                    crate::ecosystem_dispatch::gems_apply_never_writes(
+                        all_packages
+                            .iter()
+                            .map(|pkg| (pkg.purl.clone(), pkg.path.clone())),
+                        &options,
+                    )
+                })
+                .await;
+                all_packages.retain(|pkg| !unloaded.contains(&pkg.purl));
+            }
 
             if all_packages.is_empty() {
                 status.finish();
@@ -1899,6 +1952,33 @@ pub async fn run(args: GetArgs) -> i32 {
         Err(code) => return code,
     };
 
+    // Hosted and vendored mode change what Bundler installs: a gem the lock
+    // names as platform builds takes one fix for every locked build.
+    // Settled before anything is said of the selection, so that what is
+    // printed as chosen, and what is reported as waiting for a merged
+    // patch, is the selection the run uses.
+    let selected = if mode == super::scan::ScanMode::Agent {
+        selected
+    } else {
+        let (settled, unsettled) = socket_patch_core::hosted::gem_fixes::settle(
+            &socket_patch_core::vendor::lock_inventory::ProjectView::Disk(&args.common.cwd),
+            &api_client,
+            &accessible,
+            selected,
+        )
+        .await;
+        if let Some(detail) = unsettled {
+            if !quiet {
+                eprintln!("Warning: {detail}");
+            }
+            narrow_warnings.push((
+                socket_patch_core::hosted::gem_fixes::GEM_FIX_UNSETTLED.to_string(),
+                detail,
+            ));
+        }
+        settled
+    };
+
     // The candidates can hold several patches per package and the pick
     // was made without the user (paid auto-pick, `--yes`, non-TTY): say
     // which will be installed. A menu pick is not echoed back, and paid
@@ -1936,7 +2016,26 @@ pub async fn run(args: GetArgs) -> i32 {
     // engines. Hosted runs and agent previews need the same narrowing here.
     let agent_preview = args.common.dry_run && mode == super::scan::ScanMode::Agent;
     let selected = if agent_preview || mode == super::scan::ScanMode::Hosted {
-        let (selected, variant_warnings, _) = filter_to_installed_releases(
+        // A hosted run pins what the project's Bundler lock names, on
+        // every platform it names: the patches of a gem the lock names go
+        // by its builds (each platform gem has a patch of its own), not by
+        // the one copy installed on this machine.
+        let (locked_gems, selected) = if mode == super::scan::ScanMode::Hosted {
+            let view =
+                socket_patch_core::vendor::lock_inventory::ProjectView::Disk(&args.common.cwd);
+            let lock = socket_patch_core::hosted::gem_fixes::GemLock::read(
+                &view,
+                selected.iter().map(|patch| patch.purl.as_str()),
+            )
+            .await;
+            let (gems, rest): (Vec<_>, Vec<_>) = selected
+                .into_iter()
+                .partition(|patch| lock.names_gem(&patch.purl));
+            (lock.narrow_selected(gems), rest)
+        } else {
+            (Vec::new(), selected)
+        };
+        let (mut selected, variant_warnings, _) = filter_to_installed_releases(
             &selected,
             args.all_releases,
             &args.common.crawler_options(),
@@ -1949,6 +2048,10 @@ pub async fn run(args: GetArgs) -> i32 {
                 .into_iter()
                 .map(|w| (RELEASE_NARROWING.to_string(), w)),
         );
+        if !locked_gems.is_empty() {
+            selected.extend(locked_gems);
+            crate::commands::agent_download::sort_by_purl(&mut selected);
+        }
         selected
     } else {
         selected
@@ -2489,6 +2592,33 @@ fn get_download_params(args: &GetArgs, save_only: bool, persist_blobs: bool) -> 
         patch_server_url: args.common.patch_server_url.clone(),
         patch_mirror_url: args.common.patch_mirror_url.clone(),
     }
+}
+
+/// What `get <uuid>` selects for `patch` in hosted and vendored mode: the
+/// patch itself and, for a gem the project's Bundler lock names as platform
+/// builds, the other patches of its fix that the lock has a build for
+/// ([`socket_patch_core::hosted::gem_fixes::fix_siblings`]). Asking for one
+/// patch of such a gem is asking for its fix: a run that changes what
+/// Bundler installs moves every locked build or none.
+async fn with_gem_fix_builds(
+    cwd: &Path,
+    api_client: &ApiClient,
+    use_public_proxy: bool,
+    patch: &PatchResponse,
+) -> Vec<PatchSearchResult> {
+    let mut selected = vec![search_result_from_response(patch)];
+    selected.extend(
+        socket_patch_core::hosted::gem_fixes::fix_siblings(
+            &socket_patch_core::vendor::lock_inventory::ProjectView::Disk(cwd),
+            api_client,
+            use_public_proxy,
+            &patch.purl,
+            &patch.uuid,
+        )
+        .await,
+    );
+    crate::commands::agent_download::sort_by_purl(&mut selected);
+    selected
 }
 
 /// `get … --mode hosted`: hand the selected (purl, uuid) pairs to scan's

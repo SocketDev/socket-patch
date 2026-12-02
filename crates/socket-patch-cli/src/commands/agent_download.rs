@@ -652,13 +652,7 @@ pub(crate) async fn filter_to_installed_releases(
     (kept, warnings, views)
 }
 
-/// Order a patch selection the way every other collection in the JSON
-/// envelope is ordered: by purl, uuid breaking a tie (a release-variant
-/// base can keep several qualified purls, and `--all-releases` can keep
-/// several patches for one purl).
-pub(crate) fn sort_by_purl(patches: &mut [PatchSearchResult]) {
-    patches.sort_by(|a, b| a.purl.cmp(&b.purl).then_with(|| a.uuid.cmp(&b.uuid)));
-}
+pub(crate) use socket_patch_core::api::ranking::sort_by_purl;
 
 /// Which state store the shared fetch loop classifies each selected patch
 /// against — the one non-presentational difference between the vendored
@@ -930,6 +924,7 @@ async fn rollback_pass(
             super::rollback::InnerSelection::Scope {
                 purls: &purls,
                 announce_empty: false,
+                replacing: true,
             },
             &super::rollback::superseded_by_hosted(&todo, &context.hosted_pins),
             &context.api_client,
@@ -1342,9 +1337,7 @@ pub(crate) fn detached_ledger_record<'a>(
     let RecordStore::Ledger(entries) = store else {
         return None;
     };
-    lookup_entry(entries, purl)
-        .filter(|e| e.detached && e.uuid == uuid)
-        .and_then(|e| e.record.as_ref())
+    socket_patch_core::vendor::detached_record_at(entries, purl, uuid)
 }
 
 /// The fetch loop both download engines share: installed-release
@@ -1371,14 +1364,39 @@ pub(crate) async fn fetch_selected_patches(
     // once selection (and get's confirm prompt) is done.
     let mut status = crate::ui::StatusLine::stderr(params.json, params.silent);
     status.set("Preparing download");
-    let (selected, warnings, views) = filter_to_installed_releases(
-        selected,
+    // Vendored mode commits what the project's Bundler lock names, on
+    // every platform it names: the patches of a gem the lock names go by
+    // its builds (each platform gem has a patch of its own), not by the
+    // one copy installed on this machine.
+    let (locked_gems, selected): (Vec<PatchSearchResult>, Vec<PatchSearchResult>) =
+        if matches!(store, RecordStore::Ledger(_)) {
+            let cwd = params.crawler_options().cwd;
+            let view = socket_patch_core::vendor::lock_inventory::ProjectView::Disk(&cwd);
+            let lock = socket_patch_core::hosted::gem_fixes::GemLock::read(
+                &view,
+                selected.iter().map(|patch| patch.purl.as_str()),
+            )
+            .await;
+            let (gems, rest): (Vec<_>, Vec<_>) = selected
+                .iter()
+                .cloned()
+                .partition(|patch| lock.names_gem(&patch.purl));
+            (lock.narrow_selected(gems), rest)
+        } else {
+            (Vec::new(), selected.to_vec())
+        };
+    let (mut selected, warnings, views) = filter_to_installed_releases(
+        &selected,
         params.all_releases,
         &params.crawler_options(),
         quiet,
         api_client,
     )
     .await;
+    if !locked_gems.is_empty() {
+        selected.extend(locked_gems);
+        sort_by_purl(&mut selected);
+    }
     // Agent mode writes into the installed copies. A patch no copy can
     // take, because conda built each of them as something other than the
     // pure-Python PyPI release, is left out here instead of being recorded
@@ -1545,12 +1563,14 @@ pub(crate) async fn fetch_selected_patches(
             RecordStore::Manifest(manifest) => {
                 decide_patch_action(manifest, &patch.purl, &patch.uuid)
             }
-            RecordStore::Ledger(entries) => match lookup_entry(entries, &patch.purl) {
-                Some(entry) if entry.uuid != patch.uuid => PatchAction::Updated {
-                    old_uuid: entry.uuid.clone(),
-                },
-                _ => PatchAction::Added,
-            },
+            RecordStore::Ledger(entries) => {
+                match socket_patch_core::vendor::vendored_uuid(entries, &patch.purl) {
+                    Some(old) if old != patch.uuid => PatchAction::Updated {
+                        old_uuid: old.to_string(),
+                    },
+                    _ => PatchAction::Added,
+                }
+            }
         };
         if action == PatchAction::Skipped {
             // No line of its own: the caller has listed the patch, and the
@@ -2566,16 +2586,21 @@ pub async fn download_and_apply_patches_into(
         // Past the network, about to write to installed packages: a
         // hot-patch pass is no longer dropped at its time limit.
         crate::hot_patch::mark_apply_started();
+        // Boxed: this frame stays under the whole nested apply (see
+        // `boxed`).
+        let command = telemetry_command(env);
         apply_report = Some(
-            run_nested_apply(
-                telemetry_command(env),
-                nested_apply_args_from_params(params, run, &manifest_path),
-                params.json,
-                !params.user_patch_skips_reported,
-                &recorded,
-                run.api_client,
-                lock,
-            )
+            crate::ecosystem_dispatch::boxed(|| {
+                run_nested_apply(
+                    command,
+                    nested_apply_args_from_params(params, run, &manifest_path),
+                    params.json,
+                    !params.user_patch_skips_reported,
+                    &recorded,
+                    run.api_client,
+                    lock,
+                )
+            })
             .await,
         );
     }
