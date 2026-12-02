@@ -2340,6 +2340,65 @@ fn lock_pinned(text: &str, id: &str, version_norm: &str, expected_hash: &str) ->
     matched
 }
 
+/// Why the project's locks do not restore `entry`'s committed nupkg although
+/// `nuget.config` routes the id to its feed: a lock that a project under the
+/// root restores into locks the id at the patched version under a
+/// `contentHash` that is not the nupkg's. A vendored package keeps its id
+/// and version, so that hash is all that tells it from the upstream package
+/// in NuGet's global packages folder, which NuGet restores from before it
+/// asks any source. Vendoring pins it ([`edit_lock`]); `dotnet restore
+/// --force-evaluate` over a folder that holds the upstream package (NuGet's
+/// remedy for the NU1403 the pin raises there) writes the upstream hash
+/// back. Every later restore, `--locked-mode` included, then takes the
+/// upstream package and would fail on the vendored one, so `vendor --check`
+/// reports it and `vex` does not attest the patch.
+///
+/// The writer's rule ([`nuget_prelude`]'s `lock_ok`), read the same way:
+/// `None` when every such entry pins the nupkg, when no lock locks the id
+/// at that version or the entry carries no hash (the absence [`edit_lock`]
+/// tolerates), and when the locks or the nupkg cannot be read (their own
+/// checks say so).
+pub async fn lock_pin_mismatch(entry: &VendorEntry, project_root: &Path) -> Option<String> {
+    let (id, version) = parse_nuget_purl(&entry.base_purl)?;
+    let version_norm = normalize_nuget_version(&version);
+    let artifact = entry.artifact.path.trim_start_matches("./");
+    let root = project_root.to_path_buf();
+    let governed = run_blocking(move || super::nuget_config::governed_locks_on_disk(&root))
+        .await
+        .ok()?;
+    let mut expected: Option<String> = None;
+    for rel in governed.locks {
+        let Ok(text) = read_regular_to_string(&project_root.join(&rel)).await else {
+            continue;
+        };
+        let Ok(doc) = lock_value(&text) else {
+            continue;
+        };
+        let pins: Vec<&str> = locked_at(&doc, &id, &version_norm)
+            .filter_map(|locked| locked.content_hash)
+            .collect();
+        if pins.is_empty() {
+            continue;
+        }
+        // Read once, and only for a project that locks the package.
+        if expected.is_none() {
+            let bytes = read_zip_artifact(&project_root.join(artifact)).await?;
+            expected = Some(sha512_base64_of(&bytes));
+        }
+        if pins.iter().any(|pin| Some(*pin) != expected.as_deref()) {
+            return Some(format!(
+                "{rel} pins {id} {version_norm} to a contentHash that is not the sha512 of \
+                 {artifact}, so `dotnet restore` does not restore the vendored package (it takes \
+                 a copy with the pinned hash from NuGet's global packages folder, or fails \
+                 NU1403); re-run `socket-patch vendor` (or `socket-patch scan --mode vendored`) \
+                 to pin the lock again, then delete the directory of the package that its \
+                 warning names"
+            ));
+        }
+    }
+    None
+}
+
 /// Restore a `nuget_lock_entry` record's original `contentHash`. `Ok(true)` =
 /// restored (or would be on dry run) / already restored; `Ok(false)` = drifted
 /// (neither our value nor the original is present); `Err` = I/O failure.
@@ -5735,6 +5794,130 @@ mod tests {
         // Same id at a DIFFERENT resolved version: no match, not pinned.
         let lock = lock_json("H==");
         assert!(!lock_pinned(&lock, "Newtonsoft.Json", "12.0.0", "H=="));
+    }
+
+    // ── lock_pin_mismatch: the verifiers' reading of the pin ───────────────
+
+    /// A project with the vendored nupkg committed. Returns its root and
+    /// the nupkg's `contentHash`.
+    async fn pinned_project() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let nupkg = make_nupkg(PATCHED);
+        let path = dir.path().join(copy_rel());
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, &nupkg).await.unwrap();
+        tokio::fs::write(dir.path().join("app.csproj"), "<Project />")
+            .await
+            .unwrap();
+        (dir, sha512_base64_of(&nupkg))
+    }
+
+    async fn pin_mismatch(root: &Path) -> Option<String> {
+        lock_pin_mismatch(&entry_with_wiring(UUID, Vec::new()), root).await
+    }
+
+    #[tokio::test]
+    async fn lock_pin_mismatch_follows_the_writers_rule() {
+        let (dir, ours) = pinned_project().await;
+        let root = dir.path();
+        let lock = root.join(PACKAGES_LOCK);
+        let upstream = sha512_base64_of(&make_nupkg(PRISTINE));
+
+        // No lock: nothing pins the package (the writer's `locks.is_empty()`).
+        assert_eq!(pin_mismatch(root).await, None);
+
+        // Pinned at the vendored nupkg, in every framework.
+        tokio::fs::write(&lock, lock_json(&ours)).await.unwrap();
+        assert_eq!(pin_mismatch(root).await, None);
+
+        // What `dotnet restore --force-evaluate` writes over a global
+        // packages folder that holds the upstream package.
+        tokio::fs::write(&lock, lock_json(&upstream)).await.unwrap();
+        let detail = pin_mismatch(root).await.expect("the upstream pin");
+        assert!(
+            detail.starts_with("packages.lock.json pins Newtonsoft.Json 13.0.3 to a contentHash"),
+            "{detail}"
+        );
+        assert!(detail.contains(&copy_rel()), "{detail}");
+        assert!(detail.contains("socket-patch vendor"), "{detail}");
+
+        // One framework repinned by hand, the other left: still not ours.
+        let mixed = lock_json(&ours).replacen(&ours, &upstream, 1);
+        tokio::fs::write(&lock, &mixed).await.unwrap();
+        assert!(pin_mismatch(root).await.is_some());
+
+        // The id in another case and the version in another spelling are
+        // the same package to NuGet, and to the writer.
+        let respelled = lock_json(&upstream)
+            .replace("\"Newtonsoft.Json\"", "\"NEWTONSOFT.JSON\"")
+            .replace("\"resolved\": \"13.0.3\"", "\"resolved\": \"13.0.3.0\"");
+        tokio::fs::write(&lock, &respelled).await.unwrap();
+        assert!(pin_mismatch(root).await.is_some());
+    }
+
+    /// What the writer tolerates is no mismatch: nothing there says which
+    /// bytes a restore takes, and the other checks have their own verdicts.
+    #[tokio::test]
+    async fn lock_pin_mismatch_is_silent_where_nothing_is_pinned() {
+        let (dir, _) = pinned_project().await;
+        let root = dir.path();
+        let lock = root.join(PACKAGES_LOCK);
+        let upstream = sha512_base64_of(&make_nupkg(PRISTINE));
+
+        // Locked at another version: not this package's pin.
+        let other =
+            lock_json(&upstream).replace("\"resolved\": \"13.0.3\"", "\"resolved\": \"12.0.1\"");
+        tokio::fs::write(&lock, &other).await.unwrap();
+        assert_eq!(pin_mismatch(root).await, None);
+
+        // An entry with no contentHash (`edit_lock` has nothing to pin).
+        let hashless = serde_json::to_string(&json!({
+            "version": 1,
+            "dependencies": { "net8.0": { "Newtonsoft.Json": { "resolved": "13.0.3" } } }
+        }))
+        .unwrap();
+        tokio::fs::write(&lock, &hashless).await.unwrap();
+        assert_eq!(pin_mismatch(root).await, None);
+
+        // A lock that is not JSON.
+        tokio::fs::write(&lock, "<<<<<<< HEAD\n").await.unwrap();
+        assert_eq!(pin_mismatch(root).await, None);
+
+        // The nupkg gone: the artifact check reports that.
+        tokio::fs::write(&lock, lock_json(&upstream)).await.unwrap();
+        tokio::fs::remove_file(root.join(copy_rel())).await.unwrap();
+        assert_eq!(pin_mismatch(root).await, None);
+    }
+
+    /// Every lock a project under the root restores into is read, as every
+    /// one is pinned: the root config routes all of them.
+    #[tokio::test]
+    async fn lock_pin_mismatch_reads_every_governed_lock() {
+        let (dir, ours) = pinned_project().await;
+        let root = dir.path();
+        let upstream = sha512_base64_of(&make_nupkg(PRISTINE));
+        tokio::fs::write(root.join(PACKAGES_LOCK), lock_json(&ours))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(root.join("lib")).await.unwrap();
+        tokio::fs::write(root.join("lib/lib.csproj"), "<Project />")
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("lib").join(PACKAGES_LOCK), lock_json(&ours))
+            .await
+            .unwrap();
+        assert_eq!(pin_mismatch(root).await, None);
+
+        tokio::fs::write(root.join("lib").join(PACKAGES_LOCK), lock_json(&upstream))
+            .await
+            .unwrap();
+        let detail = pin_mismatch(root).await.expect("the member's lock");
+        assert!(
+            detail.starts_with("lib/packages.lock.json pins"),
+            "{detail}"
+        );
     }
 
     // ── revert_lock_record pure edges ──────────────────────────────────────

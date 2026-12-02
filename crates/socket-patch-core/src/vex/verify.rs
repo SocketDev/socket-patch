@@ -218,11 +218,20 @@ pub async fn applied_patches_with_copies(
             vendor.and_then(|ctx| lookup_entry(&ctx.entries, purl).map(|e| (ctx, e)));
         let result = if let Some((ctx, entry)) = vendor_entry {
             match verify_vendored_patch_record(&ctx.project_root, entry, record).await {
-                // The artifact holds the patch; the Bun lock must also be
-                // pinned to these very bytes for an install to deliver it.
-                Ok(()) if entry.flavor.as_deref() == Some("bun") => {
-                    match crate::vendor::bun_lock::lock_pin_mismatch(entry, &ctx.project_root).await
-                    {
+                // The artifact holds the patch; a lock that pins its
+                // content must also pin these very bytes for an install to
+                // deliver it: Bun's lock, and NuGet's, whose pin is all that
+                // tells the vendored package from the upstream one of the
+                // same id and version in the global packages folder.
+                Ok(()) => {
+                    let mismatch = if entry.flavor.as_deref() == Some("bun") {
+                        crate::vendor::bun_lock::lock_pin_mismatch(entry, &ctx.project_root).await
+                    } else if entry.ecosystem == "nuget" {
+                        crate::vendor::nuget_feed::lock_pin_mismatch(entry, &ctx.project_root).await
+                    } else {
+                        None
+                    };
+                    match mismatch {
                         Some(_) => Err("vendor_lock_pin_mismatch".to_string()),
                         None => Ok(()),
                     }
