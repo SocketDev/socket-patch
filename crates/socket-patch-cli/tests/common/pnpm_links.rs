@@ -45,13 +45,49 @@ fn links_below(tree: &Path) -> Vec<(PathBuf, PathBuf)> {
 }
 
 /// The entries of the virtual store `store` that a path which starts
-/// below `tree` and outside the store's entries leads into: each entry
-/// that a link outside the entries resolves into, each entry that a link
-/// inside one of those resolves into, and so on.
+/// below `tree`, or below what a link leads to outside it, and outside
+/// the store's entries leads into: each entry that a link outside the
+/// entries resolves into, each entry that a link inside one of those
+/// resolves into, and so on.
 pub fn reachable_store_entries(tree: &Path, store: &Path) -> BTreeSet<String> {
     let tree = std::fs::canonicalize(tree).unwrap();
     let store = std::fs::canonicalize(store).unwrap();
-    let links = links_below(&tree);
+    // Node loads what a link leads to from where it really is: every
+    // directory a link leads to outside the trees read so far is read as
+    // well, and so is the `node_modules` of each directory above it. A
+    // `node_modules` that is a link is one more link, and what it leads
+    // to is read the same way. Nothing at the temp dir or above it is
+    // read: the tests build below it.
+    let stop = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let mut trees = vec![tree];
+    let mut links = Vec::new();
+    let mut next = 0;
+    while next < trees.len() {
+        let found = links_below(&trees[next]);
+        next += 1;
+        let mut targets: Vec<PathBuf> = found.iter().map(|(_, to)| to.clone()).collect();
+        links.extend(found);
+        while let Some(target) = targets.pop() {
+            let read = trees.iter().any(|tree| target.starts_with(tree));
+            if read || target.starts_with(&store) || !target.is_dir() || stop.starts_with(&target) {
+                continue;
+            }
+            for above in target.ancestors().skip(1) {
+                if stop.starts_with(above) {
+                    break;
+                }
+                let modules = above.join("node_modules");
+                let Ok(real) = std::fs::canonicalize(&modules) else {
+                    continue;
+                };
+                if real != modules {
+                    links.push((modules, real.clone()));
+                }
+                targets.push(real);
+            }
+            trees.push(target);
+        }
+    }
     let mut reachable = BTreeSet::new();
     loop {
         let before = reachable.len();

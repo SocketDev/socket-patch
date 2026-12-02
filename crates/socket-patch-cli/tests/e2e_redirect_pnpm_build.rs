@@ -3655,7 +3655,16 @@ fn write_route_workspace(proj: &Path, registry: &MockServer, modules_dir: Option
 /// it attests with their status, and its stderr.
 #[cfg(unix)]
 fn route_vex(dir: &Path, server: &MockServer) -> (i32, Vec<(String, String)>, String) {
-    let (code, stdout, stderr) = run_socket(
+    route_vex_env(dir, server, &[])
+}
+
+/// [`route_vex`] with extra env.
+fn route_vex_env(
+    dir: &Path,
+    server: &MockServer,
+    env: &[(String, String)],
+) -> (i32, Vec<(String, String)>, String) {
+    let (code, stdout, stderr) = run_socket_env(
         dir,
         &[
             "vex",
@@ -3670,6 +3679,7 @@ fn route_vex(dir: &Path, server: &MockServer) -> (i32, Vec<(String, String)>, St
             "--patch-server-url",
             &server.uri(),
         ],
+        env,
     );
     let statements = serde_json::from_str::<serde_json::Value>(&stdout)
         .ok()
@@ -3910,6 +3920,78 @@ async fn registry_route_in_place_install_is_judged_by_every_link(pm: &str, tag: 
     assert!(
         attested.contains(&not_affected(leaf)),
         "{tag}: without the links leaf is attested again: {attested:?}\n{stderr}"
+    );
+
+    // A link that leads out of the project is followed. A directory
+    // beside the project that links nothing of the store changes nothing;
+    // one whose `node_modules` links the upstream leaf, as a member that
+    // left the workspace keeps doing, refuses the patch. The test's own
+    // directory stands in for the home directory, so no `node_modules`
+    // that the machine keeps above it is read.
+    let home = [("HOME".to_string(), tmp.path().to_str().unwrap().to_string())];
+    let outside = tmp.path().join("shared");
+    std::fs::create_dir_all(outside.join("lib")).unwrap();
+    std::fs::create_dir_all(proj.join("tools")).unwrap();
+    std::os::unix::fs::symlink(outside.join("lib"), proj.join("tools/lib")).unwrap();
+    let (code, attested, stderr) = route_vex_env(&proj, &server, &home);
+    assert_eq!(
+        code, 0,
+        "{tag}: vex with a link out of the project:\n{stderr}"
+    );
+    assert!(
+        attested.contains(&not_affected(leaf)) && attested.contains(&not_affected(peer_user)),
+        "{tag}: a link to a directory that links nothing must change nothing: \
+         {attested:?}\n{stderr}"
+    );
+    std::fs::create_dir_all(outside.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(&old_leaf, outside.join("node_modules/leaf")).unwrap();
+    let reachable = pnpm_links::reachable_store_entries(&proj, &store);
+    assert!(
+        reachable.contains("leaf@1.0.0"),
+        "{tag}: the independent reading must follow the link out of the project: {reachable:?}"
+    );
+    let (code, attested, stderr) = route_vex_env(&proj, &server, &home);
+    assert_eq!(code, 0, "{tag}: vex with a stale member outside:\n{stderr}");
+    assert!(
+        !attested.contains(&not_affected(leaf))
+            && attested.contains(&not_affected(peer_user))
+            && stderr.contains("not_applied"),
+        "{tag}: a directory outside that links the upstream leaf must refuse its patch: \
+         {attested:?}\n{stderr}"
+    );
+    std::fs::remove_file(outside.join("node_modules/leaf")).unwrap();
+    let (code, attested, stderr) = route_vex_env(&proj, &server, &home);
+    assert_eq!(code, 0, "{tag}: vex once the stale link is gone:\n{stderr}");
+    assert!(
+        attested.contains(&not_affected(leaf)),
+        "{tag}: without the stale link leaf is attested again: {attested:?}\n{stderr}"
+    );
+
+    // A `node_modules` there that is a link itself is one more link: into
+    // the upstream entry's `node_modules`, it loads the upstream leaf.
+    std::fs::remove_dir(outside.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(old_leaf.parent().unwrap(), outside.join("node_modules")).unwrap();
+    let reachable = pnpm_links::reachable_store_entries(&proj, &store);
+    assert!(
+        reachable.contains("leaf@1.0.0"),
+        "{tag}: the independent reading must read a linked node_modules: {reachable:?}"
+    );
+    let (code, attested, stderr) = route_vex_env(&proj, &server, &home);
+    assert_eq!(
+        code, 0,
+        "{tag}: vex with a linked node_modules outside:\n{stderr}"
+    );
+    assert!(
+        !attested.contains(&not_affected(leaf)) && stderr.contains("not_applied"),
+        "{tag}: a node_modules outside that is a link into the upstream entry must refuse \
+         the patch: {attested:?}\n{stderr}"
+    );
+    std::fs::remove_file(outside.join("node_modules")).unwrap();
+    let (code, attested, stderr) = route_vex_env(&proj, &server, &home);
+    assert_eq!(code, 0, "{tag}: vex once that link is gone:\n{stderr}");
+    assert!(
+        attested.contains(&not_affected(leaf)),
+        "{tag}: without that link leaf is attested again: {attested:?}\n{stderr}"
     );
 }
 
