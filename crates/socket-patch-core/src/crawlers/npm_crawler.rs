@@ -9732,7 +9732,10 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "").unwrap();
         abs_link(&file, &root.join("scripts/gen.js"));
-        // The home directory as the real path of a link spells it.
+        // The home directory as the temp dir spells it, and as the real
+        // path of a link does: macOS reaches the temp dir through a link,
+        // and Windows may name it by a short name, without `\\?\`.
+        let spelled_home = home;
         let base = std::fs::canonicalize(&base).unwrap();
         let home = base.join("home");
         let judged = |home: &Path| {
@@ -9752,6 +9755,10 @@ mod tests {
         std::fs::create_dir_all(home.join("node_modules")).unwrap();
         std::fs::create_dir_all(base.join("node_modules")).unwrap();
         assert!(judged(&home), "not in the home directory");
+        assert!(
+            judged(&spelled_home),
+            "the home directory by another spelling of its path"
+        );
         assert!(
             !judged(&base.join("elsewhere")),
             "with the home directory elsewhere"
