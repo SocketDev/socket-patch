@@ -119,3 +119,4 @@ One line per ruled-out finding. Moved here from state/pnpm.md when it was compac
 - Agent `scan --offline` exits with status `error` and zero counts: offline scan has no API to consult; use `apply --offline` with a staged manifest (run 53).
 - A test patch that prepends a marker above a bin's `#!` line breaks the bin (`SyntaxError`): a test-fixture artifact; stage markers after the shebang (run 53).
 - pnpm 10.34.9 doesn't write `dependenciesMeta` (injected) to pnpm-lock.yaml, so any fresh `--frozen-lockfile` install of an injected workspace dep fails `ERR_PNPM_OUTDATED_LOCKFILE`, with or without socket-patch (control 2026-11-30); 11.29 / 12.23 are fine.
+- `pnpm_vendor_keeps_approved_build_scripts_running` fails its pnpm 10 `onlyBuiltDependencies` leg when `SOCKET_PATCH_PNPM_E2E_BIN` forces every leg onto pnpm 12, which does not read that setting. Harness artifact (2026-12-02).
