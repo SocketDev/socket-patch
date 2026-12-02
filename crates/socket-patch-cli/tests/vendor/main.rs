@@ -27,6 +27,8 @@ mod vendor_render;
 mod vendor_rerun_no_network_e2e;
 mod vendor_silent_errors;
 
+// It loads `prebuilt_common` for itself.
+#[allow(clippy::duplicate_mod)]
 #[path = "../vendor_ecosystem_fixtures/mod.rs"]
 mod fx;
 #[path = "../prebuilt_common/mod.rs"]

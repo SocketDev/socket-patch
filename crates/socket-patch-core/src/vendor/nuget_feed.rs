@@ -194,8 +194,9 @@ struct NugetPrelude {
     /// ...and the committed nupkg plus the lock pin are in sync (the hot
     /// path, which never asks the service).
     in_sync: bool,
-    /// Wired, the committed nupkg in sync, and a lock pins other bytes:
-    /// what the re-vendor's warning then says was stale.
+    /// Wired, the committed nupkg in sync, and a lock pins other bytes
+    /// ([`pins_other_bytes`]): what the re-vendor's warning then says was
+    /// stale.
     pin_stale: bool,
 }
 
@@ -392,33 +393,34 @@ async fn nuget_prelude(
     }
     let (in_sync, pin_stale) = if config_wired {
         // One guarded read of the committed nupkg serves both the member-hash
-        // check and the lock's content-hash pin.
-        let nupkg_bytes = read_zip_artifact(&nupkg_path).await;
-        let nupkg_ok = nupkg_bytes
-            .as_deref()
-            .is_some_and(|bytes| zip_bytes_match_after_hashes(bytes, &record.files));
-        // Only worth computing when the artifact itself is in sync (a stale
-        // nupkg rebuilds regardless of what the lock pins).
-        let lock_ok = match &nupkg_bytes {
-            _ if locks.is_empty() => true,
-            Some(bytes) if nupkg_ok => {
-                let expected = sha512_base64_of(bytes);
+        // check and the lock's content-hash pin, which is only worth
+        // computing when the artifact itself is in sync (a stale nupkg
+        // rebuilds regardless of what the lock pins).
+        let expected = read_zip_artifact(&nupkg_path)
+            .await
+            .filter(|bytes| zip_bytes_match_after_hashes(bytes, &record.files))
+            .map(|bytes| sha512_base64_of(&bytes));
+        match &expected {
+            None => (false, false),
+            Some(expected) => {
                 // Pinned at our bytes, or no matching resolved entry at
                 // all — the same absence `edit_lock` tolerates with a
                 // warning on the first run. Treating absence as stale
                 // would misreport "missing or stale; rebuilt" on every
                 // rerun with nothing to actually pin.
-                locks.iter().all(|lock| {
-                    lock_pinned(&lock.text, name, &version_norm, &expected)
+                let lock_ok = locks.iter().all(|lock| {
+                    lock_pinned(&lock.text, name, &version_norm, expected)
                         || matches!(
-                            edit_lock(&lock.text, name, &version_norm, &expected),
+                            edit_lock(&lock.text, name, &version_norm, expected),
                             Ok(None)
                         )
-                })
+                });
+                let pin_stale = locks
+                    .iter()
+                    .any(|lock| pins_other_bytes(&lock.text, name, &version_norm, expected));
+                (lock_ok, pin_stale)
             }
-            _ => false,
-        };
-        (nupkg_ok && lock_ok, nupkg_ok && !lock_ok)
+        }
     } else {
         (false, false)
     };
@@ -2373,15 +2375,20 @@ fn lock_pinned(text: &str, id: &str, version_norm: &str, expected_hash: &str) ->
 /// upstream package and would fail on the vendored one, so `vendor --check`
 /// reports it and `vex` does not attest the patch.
 ///
-/// The writer's rule ([`nuget_prelude`]'s `lock_ok`), read the same way:
-/// `None` when every such entry pins the nupkg, when no lock locks the id
-/// at that version or the entry carries no hash (the absence [`edit_lock`]
-/// tolerates), and when the locks or the nupkg cannot be read (their own
-/// checks say so).
+/// The writer's rule, through the predicate its own re-run goes by
+/// ([`pins_other_bytes`]): `None` when every such entry pins the nupkg,
+/// when no lock locks the id at that version or the entry carries no hash
+/// (the absence [`edit_lock`] tolerates), and when the locks or the nupkg
+/// cannot be read (their own checks say so).
 pub async fn lock_pin_mismatch(entry: &VendorEntry, project_root: &Path) -> Option<String> {
     let (id, version) = parse_nuget_purl(&entry.base_purl)?;
     let version_norm = normalize_nuget_version(&version);
-    let artifact = entry.artifact.path.trim_start_matches("./");
+    // The callers have checked the artifact; a path that is not one below
+    // the root is not read here either.
+    let artifact = entry.artifact.path.as_str();
+    if !is_safe_multi_segment(artifact) {
+        return None;
+    }
     let root = project_root.to_path_buf();
     let governed = run_blocking(move || super::nuget_config::governed_locks_on_disk(&root))
         .await
@@ -2391,32 +2398,45 @@ pub async fn lock_pin_mismatch(entry: &VendorEntry, project_root: &Path) -> Opti
         let Ok(text) = read_regular_to_string(&project_root.join(&rel)).await else {
             continue;
         };
-        let Ok(doc) = lock_value(&text) else {
-            continue;
-        };
-        let pins: Vec<&str> = locked_at(&doc, &id, &version_norm)
-            .filter_map(|locked| locked.content_hash)
-            .collect();
-        if pins.is_empty() {
+        if !pins_any_bytes(&text, &id, &version_norm) {
             continue;
         }
-        // Read once, and only for a project that locks the package.
+        // Read once, and only for a project that pins the package.
         if expected.is_none() {
             let bytes = read_zip_artifact(&project_root.join(artifact)).await?;
             expected = Some(sha512_base64_of(&bytes));
         }
-        if pins.iter().any(|pin| Some(*pin) != expected.as_deref()) {
+        if pins_other_bytes(&text, &id, &version_norm, expected.as_deref()?) {
             return Some(format!(
                 "{rel} pins {id} {version_norm} to a contentHash that is not the sha512 of \
                  {artifact}, so `dotnet restore` does not restore the vendored package (it takes \
                  a copy with the pinned hash from NuGet's global packages folder, or fails \
-                 NU1403); re-run `socket-patch vendor` (or `socket-patch scan --mode vendored`) \
-                 to pin the lock again, then delete the directory of the package that its \
-                 warning names"
+                 NU1403); re-run `socket-patch scan --mode vendored` (or `socket-patch vendor`, \
+                 where the project has a .socket/manifest.json) to pin the lock again, then \
+                 delete the directory in the global packages folder that the run's warning names"
             ));
         }
     }
     None
+}
+
+/// The `contentHash` of every entry of the lock `doc` that locks `id` at
+/// `version_norm` and carries one.
+fn pins<'a>(doc: &'a Value, id: &'a str, version_norm: &'a str) -> impl Iterator<Item = &'a str> {
+    locked_at(doc, id, version_norm).filter_map(|locked| locked.content_hash)
+}
+
+/// Whether the lock `text` pins `id` at `version_norm` at all.
+fn pins_any_bytes(text: &str, id: &str, version_norm: &str) -> bool {
+    lock_value(text).is_ok_and(|doc| pins(&doc, id, version_norm).next().is_some())
+}
+
+/// Whether the lock `text` pins `id` at `version_norm` to a `contentHash`
+/// other than `expected`: the one state in which NuGet restores other bytes
+/// than the vendored nupkg's and accepts them. An entry with no hash pins
+/// nothing, and neither does a lock that is not JSON.
+fn pins_other_bytes(text: &str, id: &str, version_norm: &str, expected: &str) -> bool {
+    lock_value(text).is_ok_and(|doc| pins(&doc, id, version_norm).any(|pin| pin != expected))
 }
 
 /// Restore a `nuget_lock_entry` record's original `contentHash`. `Ok(true)` =
@@ -5921,7 +5941,11 @@ mod tests {
             "{detail}"
         );
         assert!(detail.contains(&copy_rel()), "{detail}");
-        assert!(detail.contains("socket-patch vendor"), "{detail}");
+        // The remedy that works with and without a manifest comes first.
+        assert!(
+            detail.contains("re-run `socket-patch scan --mode vendored` (or `socket-patch vendor`"),
+            "{detail}"
+        );
 
         // One framework repinned by hand, the other left: still not ours.
         let mixed = lock_json(&ours).replacen(&ours, &upstream, 1);
@@ -5960,6 +5984,25 @@ mod tests {
         .unwrap();
         tokio::fs::write(&lock, &hashless).await.unwrap();
         assert_eq!(pin_mismatch(root).await, None);
+
+        // The same beside an entry pinned at the nupkg.
+        let ours = sha512_base64_of(&make_nupkg(PATCHED));
+        let beside = serde_json::to_string(&json!({
+            "version": 1,
+            "dependencies": {
+                "net6.0": { "Newtonsoft.Json": { "resolved": "13.0.3" } },
+                "net8.0": { "Newtonsoft.Json": { "resolved": "13.0.3", "contentHash": ours } }
+            }
+        }))
+        .unwrap();
+        tokio::fs::write(&lock, &beside).await.unwrap();
+        assert_eq!(pin_mismatch(root).await, None);
+
+        // An artifact path that leaves the root is not read.
+        tokio::fs::write(&lock, lock_json(&upstream)).await.unwrap();
+        let mut outside = entry_with_wiring(UUID, Vec::new());
+        outside.artifact.path = format!("../{}", copy_rel());
+        assert_eq!(lock_pin_mismatch(&outside, root).await, None);
 
         // A lock that is not JSON.
         tokio::fs::write(&lock, "<<<<<<< HEAD\n").await.unwrap();

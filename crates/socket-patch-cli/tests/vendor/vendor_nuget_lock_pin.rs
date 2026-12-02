@@ -106,7 +106,10 @@ fn nuget_lock_pinned_to_other_bytes_is_not_verified() {
 
     // The remedy the failure names: a wet run pins the lock again. A dry
     // run says so, and writes nothing.
-    assert!(out.contains("re-run `socket-patch vendor`"), "{out}");
+    assert!(
+        out.contains("re-run `socket-patch scan --mode vendored` (or `socket-patch vendor`"),
+        "{out}"
+    );
     let out = dry_run(&f);
     assert!(
         out.contains("Would vendor 2 packages") && !out.contains("nothing to do"),
@@ -168,4 +171,39 @@ fn nuget_lock_pin_is_judged_per_package() {
     );
     let (attested, out) = vex(&f);
     assert_eq!(attested, [BETA], "{out}");
+}
+
+/// The pin is judged on a package that is wired. With the config put back
+/// as well as the lock, nothing routes the package to the vendored feed:
+/// the check names the wiring that is gone, as `vex` does, and a dry run
+/// would vendor both again.
+#[test]
+fn nuget_package_with_no_wiring_left_is_reported_as_unwired() {
+    let f = Fixture::new("nuget");
+    let config = std::fs::read_to_string(f.root.join("nuget.config")).unwrap();
+    let lock = std::fs::read_to_string(f.root.join(LOCK)).unwrap();
+    let (code, stdout, stderr) = f.vendor(&[], &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    std::fs::write(f.root.join("nuget.config"), &config).unwrap();
+    std::fs::write(f.root.join(LOCK), &lock).unwrap();
+
+    let (code, out) = check(&f);
+    assert_eq!(code, 1, "{out}");
+    for purl in [ALPHA, BETA] {
+        assert!(
+            out.contains(&format!("{purl}: wiring missing")),
+            "the failure is the liveness rule's: {out}"
+        );
+    }
+    assert!(!out.contains("contentHash"), "{out}");
+    let (attested, out) = vex(&f);
+    assert!(
+        attested.is_empty() && out.contains("(vendor_unwired)"),
+        "{out}"
+    );
+    let out = dry_run(&f);
+    assert!(
+        out.contains("Would vendor 2 packages") && !out.contains("nothing to do"),
+        "{out}"
+    );
 }
