@@ -316,8 +316,21 @@ impl UpstreamClient {
 
     /// [`Self::get_json`] sending `authorization` (a private registry's
     /// credentials) as the `Authorization` header. reqwest drops the header
-    /// on a redirect to another host.
+    /// on a redirect to another host. Every error quotes the URL redacted,
+    /// as [`crate::vendor::registry_fetch::download`]'s do: a mirror variable (`SOCKET_NPM_REGISTRY`,
+    /// `SOCKET_PYPI_JSON_API`, `SOCKET_PACKAGIST_URL`) or a project's
+    /// registry can carry credentials in it.
     async fn get_json_authorized(
+        &self,
+        url: &str,
+        authorization: Option<&str>,
+    ) -> Result<Value, String> {
+        self.get_json_unredacted(url, authorization)
+            .await
+            .map_err(crate::utils::redact::redact_message)
+    }
+
+    async fn get_json_unredacted(
         &self,
         url: &str,
         authorization: Option<&str>,
@@ -942,6 +955,46 @@ pub(crate) mod peak_server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2287: a JSON lookup's error names the URL it asked without the
+    /// credentials a mirror variable or a project's registry put in it:
+    /// an HTTP error status, a body that is not JSON, and a transport
+    /// failure (reqwest's own text).
+    #[tokio::test]
+    async fn a_failed_json_lookup_never_quotes_a_credential() {
+        use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(matchers::path("/left-pad/1.3.0"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(matchers::path("/left-pad/1.3.1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&server)
+            .await;
+        let served = server.uri().replace("http://", "http://bot:S3CRET@");
+        // A port nothing listens on: the connect fails.
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://bot:S3CRET@{}", listener.local_addr().unwrap())
+        };
+        let client = UpstreamClient::new(false);
+        for (base, version, says) in [
+            (&served, "1.3.0", "HTTP 404"),
+            (&served, "1.3.1", "is not JSON"),
+            (&dead, "1.3.0", "GET http://<redacted>@127.0.0.1"),
+        ] {
+            let err = client
+                .npm_dist_on(base, "left-pad", version)
+                .await
+                .unwrap_err();
+            assert!(!err.contains("S3CRET"), "{err}");
+            assert!(
+                err.contains("http://<redacted>@127.0.0.1") && err.contains(says),
+                "the error still says where the request went: {err}"
+            );
+        }
+    }
 
     /// #1220: a client built with a cap of 1 (what a tight
     /// `RLIMIT_NOFILE` gives) sends its lookups strictly one at a time,
