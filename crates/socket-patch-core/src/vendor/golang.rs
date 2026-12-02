@@ -688,10 +688,19 @@ pub async fn revert_go_vendor_opts(
 
     let mut out = RevertOutcome::ok();
 
-    // Only a directive that points into this entry's uuid dir: a go-patches
-    // or user-authored one for the same module, and the directive of another
-    // vendored record of it, are never touched here.
-    if let Err(e) = go_mod_edit::drop_replace_entry(project_root, module, &base_rel, dry_run).await
+    // Only this entry's directive: the vendor-owned one for its version,
+    // and one that points into its uuid dir. A go-patches or user-authored
+    // directive for the same module, and the directive of a vendored record
+    // of another version of it, are never touched here.
+    if let Err(e) = go_mod_edit::drop_record_replace(
+        project_root,
+        module,
+        version,
+        ReplaceOwner::Vendor,
+        &base_rel,
+        dry_run,
+    )
+    .await
     {
         return RevertOutcome::failed(format!("failed to update go.mod: {e}"));
     }

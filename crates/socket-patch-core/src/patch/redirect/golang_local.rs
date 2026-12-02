@@ -488,9 +488,9 @@ pub async fn apply_go_redirect<'a>(
     result
 }
 
-/// Undo the redirect of a golang PURL: drop the managed `replace` directive
-/// that points at its patched copy under `base_rel`, and remove the copy.
-/// `owner` is the backend `base_rel` belongs to.
+/// Undo the redirect of a golang PURL: drop `owner`'s managed `replace`
+/// directive for its version, and any that points at its patched copy
+/// under `base_rel`, and remove the copy.
 pub async fn remove_go_redirect(
     purl: &str,
     project_root: &Path,
@@ -516,19 +516,16 @@ pub async fn remove_go_redirect(
         ));
     }
 
-    // Only the directive that points at this record's copy is its own. A
-    // module has one socket-owned `replace`, so beside a second record of
-    // the module (the version a bump moved to) the directive is that
-    // record's, and dropping it would unpatch the version in use.
+    // Only the directive of this record: `owner`'s for this version, and
+    // one that points at this record's copy. A module has one socket-owned
+    // `replace`, so beside a second record of the module (the version a
+    // bump moved to) the directive is that record's, and dropping it would
+    // unpatch the version in use.
     let target = replace_target_path(base_rel, module, version);
-    let dropped: Vec<_> = read_replace_entries(project_root)
-        .await
-        .into_iter()
-        .filter(|e| e.module == module && e.owner == Some(owner) && e.targets(&target))
-        .collect();
-    go_mod_edit::drop_replace_entry(project_root, module, &target, dry_run)
-        .await
-        .map_err(std::io::Error::other)?;
+    let dropped =
+        go_mod_edit::drop_record_replace(project_root, module, version, owner, &target, dry_run)
+            .await
+            .map_err(std::io::Error::other)?;
 
     if !dry_run {
         crate::vendor::go_sum_backup::forget(project_root, &dropped).await;
@@ -2164,6 +2161,36 @@ mod tests {
                 .await
                 .unwrap(),
             sums
+        );
+    }
+
+    /// A directive keyed at the record's version is the record's wherever
+    /// a drift left it pointing (the wrong-path drift `apply --check`
+    /// names): the undo drops it, or the version would stay redirected
+    /// with no record behind it.
+    #[tokio::test]
+    async fn test_remove_drops_its_versions_directive_at_another_copy() {
+        let (dir, _blobs, _pristine, _files, _after) = fixture().await;
+        let root = dir.path();
+        let go_mod = tokio::fs::read_to_string(root.join("go.mod"))
+            .await
+            .unwrap();
+        let drifted = format!(
+            "{go_mod}\nreplace github.com/foo/bar v1.4.2 => \
+             ./.socket/go-patches/github.com/foo/bar@v1.3.0\n"
+        );
+        tokio::fs::write(root.join("go.mod"), drifted)
+            .await
+            .unwrap();
+
+        remove_go_redirect(PURL, root, GO_PATCHES_DIR, ReplaceOwner::GoPatches, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("go.mod"))
+                .await
+                .unwrap(),
+            go_mod
         );
     }
 

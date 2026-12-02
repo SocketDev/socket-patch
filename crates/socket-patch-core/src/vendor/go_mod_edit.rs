@@ -25,10 +25,12 @@
 //! At most one socket-owned `replace` exists per module: `ensure_replace_entry`
 //! rewrites an existing socket-owned line of EITHER owner in place (this
 //! cross-owner upsert is how `vendor` takes over an `apply` redirect), while
-//! `drop_replace_entry` removes only the directive that points into the
-//! directory its caller is removing (so `apply`'s reconcile can never prune
-//! a vendored module and vice versa, and the undo of one record never takes
-//! the directive of another record of the module).
+//! `drop_record_replace` removes only the directive of the record being
+//! undone (its owner's, at its version) and `drop_replace_entry` only one
+//! that points into the directory its caller is removing (so `apply`'s
+//! reconcile can never prune a vendored module and vice versa, and the undo
+//! of one record never takes the directive of another record of the
+//! module).
 //! Policy about *when* an owner may take over lives in the callers.
 //!
 //! ## Why `replace` (validated empirically)
@@ -173,14 +175,30 @@ enum Taken<'a> {
     /// Those whose target lies in this project-relative directory: the
     /// ones left dangling once the directory is removed.
     Into(&'a str),
+    /// Those of one patch record: the ones `owner` holds for `version` of
+    /// the module, wherever they point, and any into `dir`.
+    Record {
+        owner: ReplaceOwner,
+        version: &'a str,
+        dir: &'a str,
+    },
 }
 
 impl Taken<'_> {
     fn takes(self, module: &str, entry: &ReplaceEntry) -> bool {
+        let into = |dir| entry.socket_owned() && entry.targets(dir);
         entry.module == module
             && match self {
                 Taken::Owned(owner) => entry.owner == Some(owner),
-                Taken::Into(dir) => entry.socket_owned() && entry.targets(dir),
+                Taken::Into(dir) => into(dir),
+                Taken::Record {
+                    owner,
+                    version,
+                    dir,
+                } => {
+                    (entry.owner == Some(owner) && entry.version.as_deref() == Some(version))
+                        || into(dir)
+                }
             }
     }
 }
@@ -305,33 +323,62 @@ pub async fn superseded_replace(
     out
 }
 
+/// Remove the `replace` directive(s) of one patch record of `module` from
+/// `go.mod` and the `go.work` at the project root (pruning an emptied
+/// `replace ( … )` block): those `owner` holds for `version`, and any
+/// socket-owned one that points into `dir`, the project-relative directory
+/// the undo is about to remove (the record's copy, or a vendored patch's
+/// uuid dir).
+///
+/// Go keys a `replace` by module and version, as a patch record is, but a
+/// module has at most one socket-owned `replace`. When the manifest holds a
+/// second record of the module (the version a bump moved off), the
+/// directive is keyed at the other version and points at the other copy:
+/// it is the other record's and stays. A user-authored entry, the other
+/// owner's entry for the version, or an absent entry is a no-op. Returns
+/// the directives it took (would take, on a dry run).
+pub async fn drop_record_replace(
+    project_root: &Path,
+    module: &str,
+    version: &str,
+    owner: ReplaceOwner,
+    dir: &str,
+    dry_run: bool,
+) -> Result<Vec<ReplaceEntry>, String> {
+    let taken = Taken::Record {
+        owner,
+        version,
+        dir,
+    };
+    drop_taken(project_root, module, taken, dry_run)
+        .await
+        .map(|(entries, _)| entries)
+}
+
 /// Remove the socket-owned `replace` directive(s) of `module` whose target
-/// lies in `dir` (pruning an emptied `replace ( … )` block) from `go.mod`
-/// and the `go.work` at the project root. `dir` is the project-relative
-/// directory an undo is about to remove: the copy of one patch record
-/// (`<go-patches>/<module>@<version>`) or a vendored patch's uuid dir. At
-/// most one socket-owned `replace` exists per module, so when the manifest
-/// holds a second record of the module (the version a bump moved off) the
-/// directive is the other record's and points at the other copy: it stays.
-/// A user-authored entry, a directive that points elsewhere, or an absent
-/// entry is a no-op. Returns whether a file changed.
+/// lies in `dir`, the project-relative directory its caller is removing,
+/// from `go.mod` and the `go.work` at the project root: the ones that would
+/// dangle. A user-authored entry, a directive that points elsewhere, or an
+/// absent entry is a no-op. Returns whether a file changed.
 pub async fn drop_replace_entry(
     project_root: &Path,
     module: &str,
     dir: &str,
     dry_run: bool,
 ) -> Result<bool, String> {
-    drop_taken(project_root, module, Taken::Into(dir), dry_run).await
+    drop_taken(project_root, module, Taken::Into(dir), dry_run)
+        .await
+        .map(|(_, changed)| changed)
 }
 
 /// Restore the saved go.sum lines of the directives `taken` selects, then
-/// remove those directives. Returns whether a file changed.
+/// remove those directives. Returns them, and whether a file changed.
 async fn drop_taken(
     project_root: &Path,
     module: &str,
     taken: Taken<'_>,
     dry_run: bool,
-) -> Result<bool, String> {
+) -> Result<(Vec<ReplaceEntry>, bool), String> {
     let entries: Vec<_> = read_replace_entries(project_root)
         .await
         .into_iter()
@@ -350,7 +397,7 @@ async fn drop_taken(
     if let (Some(sums), false) = (sums, dry_run) {
         super::go_sum_backup::write(project_root, &sums).await?;
     }
-    Ok(changed)
+    Ok((entries, changed))
 }
 
 /// Remove the directives of `module` that `taken` selects from the root
@@ -2049,6 +2096,58 @@ replace (
         assert!(!drop_replace_entry(root, "example.com/m", "./", false)
             .await
             .unwrap());
+    }
+
+    /// The undo of a record takes its owner's directive for its version,
+    /// wherever a drift left it pointing, and a directive into the copy it
+    /// removes; not another version's directive at another copy, and not
+    /// the other owner's directive for the version.
+    #[tokio::test]
+    async fn test_drop_record_replace_takes_the_records_directives() {
+        let kept = [
+            "replace example.com/m v1.1.0 => ./.socket/go-patches/example.com/m@v1.1.0",
+            "replace example.com/m v1.0.0 => ./.socket/vendor/golang/11111111-2222-4333-8444-555555555555/example.com/m@v1.0.0",
+            "replace example.com/m v1.0.0 => ../fork",
+        ];
+        let taken = [
+            // Keyed at the record's version, pointing at another copy.
+            "replace example.com/m v1.0.0 => ./.socket/go-patches/example.com/m@v0.9.0",
+            // Keyed at no version, pointing at the record's copy.
+            "replace example.com/m => ./.socket/go-patches/example.com/m@v1.0.0",
+        ];
+        let head = "module example.com/app\n\ngo 1.21\n";
+        let body = |lines: &[&str]| format!("{head}\n{}\n", lines.join("\n"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let all: Vec<&str> = kept.iter().chain(&taken).copied().collect();
+        std::fs::write(root.join("go.mod"), body(&all)).unwrap();
+
+        for dry_run in [true, false] {
+            let dropped = drop_record_replace(
+                root,
+                "example.com/m",
+                "v1.0.0",
+                ReplaceOwner::GoPatches,
+                M_COPY,
+                dry_run,
+            )
+            .await
+            .unwrap();
+            let paths: Vec<_> = dropped.iter().filter_map(|e| e.path.as_deref()).collect();
+            assert_eq!(
+                paths,
+                [
+                    "./.socket/go-patches/example.com/m@v0.9.0",
+                    "./.socket/go-patches/example.com/m@v1.0.0"
+                ]
+            );
+            let left = if dry_run { &all[..] } else { &kept[..] };
+            assert_eq!(
+                std::fs::read_to_string(root.join("go.mod")).unwrap(),
+                body(left),
+                "dry_run={dry_run}"
+            );
+        }
     }
 
     /// #393 / #458 / #531: a replace the go.work in effect would override,
