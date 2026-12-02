@@ -1176,21 +1176,20 @@ fn live_pnpm_store_entries_sync(
 ///
 /// Windows is read by its own error codes, not by the kinds `std` folds
 /// them into: `NotFound` also holds a drive or a network path that cannot
-/// be reached, which says nothing of what is there.
+/// be reached, which says nothing of what is there. The codes are the
+/// ones a junction of each kind fails with (measured on Windows Server
+/// 2025: see `test_links_that_lead_nowhere_fail_with_the_errors_read_as_such`).
 fn leads_nowhere(error: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{
-            ERROR_CANT_RESOLVE_FILENAME, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND,
-            ERROR_PATH_NOT_FOUND,
+            ERROR_CANT_RESOLVE_FILENAME, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
         };
         // No such name, no such directory on the way to it (a level that
-        // is a file reads the same), a directory link to a file, and a
-        // loop.
-        const NOWHERE: [u32; 4] = [
+        // is a file reads the same), and a loop.
+        const NOWHERE: [u32; 3] = [
             ERROR_FILE_NOT_FOUND,
             ERROR_PATH_NOT_FOUND,
-            ERROR_DIRECTORY,
             ERROR_CANT_RESOLVE_FILENAME,
         ];
         error
@@ -10388,13 +10387,22 @@ mod tests {
     /// 12 write relative symbolic links on a CI runner). The stores of the
     /// other tests are linked with junctions there; this one is linked as
     /// that runner's are, and its record names the store by its absolute
-    /// path. The leftover is left out, and a link to it keeps it. Needs
-    /// the privilege to make a symbolic link.
+    /// path. The leftover is left out, and a link to it keeps it.
+    ///
+    /// Needs the privilege to make a symbolic link, as every case that
+    /// links a file does (see [`can_link_files`]). A GitHub runner has
+    /// it: a run there that cannot make one fails here, where it would
+    /// otherwise pass with those cases left out.
     #[cfg(windows)]
     #[tokio::test]
     async fn test_pnpm_store_linked_with_symbolic_links_is_judged_on_windows() {
         use std::os::windows::fs::symlink_dir;
 
+        let on_a_runner = std::env::var_os("GITHUB_ACTIONS").is_some();
+        assert!(
+            !on_a_runner || can_link_files(),
+            "this runner cannot link a file: the cases that link one do not run"
+        );
         let (_tmp, _, root) = pnpm_project_dir();
         let (nm, store) = pnpm_install(&root, &[]);
         let named = serde_json::to_string(store.to_str().unwrap()).unwrap();
@@ -10410,7 +10418,8 @@ mod tests {
         let routed = pnpm_entry(&store, ROUTED_ENTRY, "minimist", "1.2.2");
         let importer = nm.join("minimist");
         let linked = format!(r".pnpm\{ROUTED_ENTRY}\node_modules\minimist");
-        if symlink_dir(linked, &importer).is_err() {
+        if let Err(e) = symlink_dir(linked, &importer) {
+            assert!(!on_a_runner, "this runner cannot link a directory: {e}");
             eprintln!("no privilege to make a symbolic link: nothing to judge");
             return;
         }
@@ -10498,15 +10507,15 @@ mod tests {
             vec![libc::ENOENT, libc::ENOTDIR, libc::ELOOP],
             vec![libc::EACCES, libc::EIO, libc::ENAMETOOLONG, libc::ETIMEDOUT],
         );
-        // By name: not found (file, path), a directory link to a file, a
-        // loop; then access denied, no such drive, a sharing violation, a
-        // network path and a share that cannot be reached, a name that is
-        // no name, a link the system may not follow, and a link of a kind
-        // that is switched off.
+        // By name: not found (file, path) and a loop; then access denied,
+        // no such drive, a sharing violation, a network path and a share
+        // that cannot be reached, a name that is no name, a name that is
+        // no directory, a link the system may not follow, and a link of a
+        // kind that is switched off.
         #[cfg(windows)]
         let (nowhere, unknown) = (
-            vec![2, 3, 267, 1921],
-            vec![5, 15, 32, 53, 67, 123, 1920, 1463],
+            vec![2, 3, 1921],
+            vec![5, 15, 32, 53, 67, 123, 267, 1920, 1463],
         );
         for code in nowhere {
             let error = std::io::Error::from_raw_os_error(code);
