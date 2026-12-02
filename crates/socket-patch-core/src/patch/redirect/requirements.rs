@@ -878,6 +878,26 @@ mod tests {
             assert!(result.warnings[0].detail.contains(location));
             assert!(result.confirmed_requirements_uuids.is_empty());
         }
+        // #2287: a private mirror's reference carries its credentials. The
+        // warning a run reports names the file without them.
+        let result = rewrite_registry_redirect(
+            &input("requests @ https://bot:S3CRET@mirror.internal/requests-2.28.1-py3-none-any.whl?token=QS3CRET\n"),
+            &[patch()],
+        );
+        let reported = crate::hosted::render::rewrite_warnings_json(&result.warnings);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert_eq!(
+            reported[0]["code"],
+            "redirect_requirements_direct_reference"
+        );
+        let detail = reported[0]["detail"].as_str().unwrap();
+        assert!(!detail.contains("S3CRET"), "{detail}");
+        assert!(
+            detail.contains(
+                "https://<redacted>@mirror.internal/requests-2.28.1-py3-none-any.whl?token=<redacted>"
+            ),
+            "{detail}"
+        );
         // A user reference to another release is not this patch's entry.
         let result = rewrite_registry_redirect(
             &input("requests @ https://mirror.internal/requests-2.32.0-py3-none-any.whl\n"),

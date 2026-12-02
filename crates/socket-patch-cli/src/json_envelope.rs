@@ -762,10 +762,15 @@ pub struct RunWarning {
 }
 
 impl RunWarning {
+    /// Every URL quoted in `detail` is redacted
+    /// ([`socket_patch_core::utils::redact::redact_urls_in`]): a run
+    /// warning is printed on stderr and stored with the `--json` document,
+    /// and one that quotes a lock entry (a key, a `resolved`, a private
+    /// index) would carry the credentials that entry holds.
     pub fn new(code: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             code: code.into(),
-            detail: detail.into(),
+            detail: socket_patch_core::utils::redact::redact_message(detail.into()),
         }
     }
 }
@@ -788,6 +793,37 @@ pub(crate) fn skip_leaves_patched(error_code: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use socket_patch_core::patch::sidecars::{SidecarFile, SidecarFileAction};
+
+    /// #2287: a run warning quotes lock text (a yarn lock key, a Poetry
+    /// source, a requirements reference). Its URLs are redacted where the
+    /// warning is built, for stderr and the `--json` document alike.
+    #[test]
+    fn a_run_warning_never_quotes_a_credential() {
+        let mut env = Envelope::new(Command::Scan);
+        env.warn(
+            "redirect_poetry_lock_unsupported",
+            "poetry.lock: refusing to replace an existing Poetry source \
+             (legacy https://bot:S3CRET@pypi.corp.example/simple) for six",
+        );
+        env.warn(
+            "redirect_requirements_direct_reference",
+            "requirements.txt installs six@1.16.0 from the direct reference \
+             https://pypi.corp.example/six-1.16.0-py2.py3-none-any.whl?token=S3CRET; \
+             refusing to overwrite a user-authored source (not rewritten)",
+        );
+        let details: Vec<&str> = env.warnings.iter().map(|w| w.detail.as_str()).collect();
+        assert_eq!(
+            details,
+            [
+                "poetry.lock: refusing to replace an existing Poetry source \
+                 (legacy https://<redacted>@pypi.corp.example/simple) for six",
+                "requirements.txt installs six@1.16.0 from the direct reference \
+                 https://pypi.corp.example/six-1.16.0-py2.py3-none-any.whl?token=<redacted>; \
+                 refusing to overwrite a user-authored source (not rewritten)",
+            ]
+        );
+        assert!(!env.to_pretty_json().contains("S3CRET"));
+    }
 
     const ACTIONS: [(PatchAction, &str); 10] = [
         (PatchAction::Discovered, "discovered"),
@@ -1183,10 +1219,11 @@ mod tests {
             v["vex"]
         );
 
-        env.vex.as_mut().unwrap().warnings.push(RunWarning {
-            code: "product_not_iri".into(),
-            detail: "product is not an IRI".into(),
-        });
+        env.vex
+            .as_mut()
+            .unwrap()
+            .warnings
+            .push(RunWarning::new("product_not_iri", "product is not an IRI"));
         let v = env.to_value();
         assert_eq!(v["vex"]["warnings"][0]["code"], "product_not_iri");
         assert_eq!(v["vex"]["warnings"][0]["detail"], "product is not an IRI");
