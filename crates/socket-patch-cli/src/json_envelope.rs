@@ -764,9 +764,11 @@ pub struct RunWarning {
 impl RunWarning {
     /// Every URL quoted in `detail` is redacted
     /// ([`socket_patch_core::utils::redact::redact_urls_in`]): a run
-    /// warning is printed on stderr and stored with the `--json` document,
-    /// and one that quotes a lock entry (a key, a `resolved`, a private
-    /// index) would carry the credentials that entry holds.
+    /// warning is stored with the `--json` document, and the hosted scan
+    /// and `vex` print their stderr lines from the same values. One that
+    /// quotes a lock entry (a key, a `resolved`, a private index) would
+    /// carry the credentials that entry holds. A warning built as a
+    /// struct literal, or printed before it is built, does not pass here.
     pub fn new(code: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             code: code.into(),
@@ -796,7 +798,7 @@ mod tests {
 
     /// #2287: a run warning quotes lock text (a yarn lock key, a Poetry
     /// source, a requirements reference). Its URLs are redacted where the
-    /// warning is built, for stderr and the `--json` document alike.
+    /// warning is built.
     #[test]
     fn a_run_warning_never_quotes_a_credential() {
         let mut env = Envelope::new(Command::Scan);

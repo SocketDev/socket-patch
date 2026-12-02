@@ -9,6 +9,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod quoted_url_credentials;
 mod vex_failure_paths;
 mod vex_fixture;
 mod vex_go_patches;
