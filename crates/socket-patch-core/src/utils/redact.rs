@@ -169,10 +169,10 @@ fn secret_query_spans(url: &str) -> Vec<Range<usize>> {
     spans
 }
 
-/// `url` with each span replaced by `with`. A span that starts inside an
-/// earlier one is covered by it already and is skipped: in text that is
-/// not a well-formed URL (`x?auth=https://u:p@h`, where the `?` precedes
-/// the `://`) the userinfo lies inside a secret query value.
+/// `url` with each span replaced by `with`. Spans that overlap are cut
+/// as one: in text that is not a well-formed URL (`x?auth=https://u:p@h`,
+/// where the `?` precedes the `://`) the userinfo or the grant token can
+/// lie inside a secret query value, or run across the end of one.
 fn replace_spans<'a>(url: &'a str, mut spans: Vec<Range<usize>>, with: &str) -> Cow<'a, str> {
     if spans.is_empty() {
         return Cow::Borrowed(url);
@@ -182,6 +182,7 @@ fn replace_spans<'a>(url: &'a str, mut spans: Vec<Range<usize>>, with: &str) -> 
     let mut at = 0;
     for span in spans {
         if span.start < at {
+            at = at.max(span.end);
             continue;
         }
         out.push_str(&url[at..span.start]);
@@ -476,10 +477,11 @@ mod tests {
 
     /// A value that is shown as one URL is whatever a project file holds
     /// (a registry setting, a wrapper's `distributionUrl`), not always a
-    /// URL. With a `?` before the `://`, the userinfo lies inside a secret
-    /// query value: the value is redacted once, whole.
+    /// URL. With a `?` before the `://`, the userinfo or the grant token
+    /// lies inside a secret query value, or runs across its end: what
+    /// overlaps is redacted once, whole.
     #[test]
-    fn a_credential_inside_a_secret_query_value_is_redacted_once() {
+    fn credentials_that_overlap_are_redacted_as_one() {
         for (url, redacted) in [
             ("x?auth=https://u:p@h", "x?auth=<redacted>"),
             (
@@ -488,6 +490,18 @@ mod tests {
             ),
             ("?token=://x@y", "?token=<redacted>"),
             ("?,key=://T@", "?,key=<redacted>"),
+            // The userinfo runs past the end of the query value.
+            ("x?auth=https://user:PASS&WORD@h/p", "x?auth=<redacted>@h/p"),
+            // The query value starts inside the userinfo.
+            (
+                "x?next=https://user&token=abc@DEF/p",
+                "x?next=https://<redacted>",
+            ),
+            // The grant token runs past the end of the query value.
+            (
+                "x?auth=https://h/patch/npm/TOK&EN/7c8d9e0f-1a2b-4a1b-8c2d-3e4f5a6b7c8d/f.tgz",
+                "x?auth=<redacted>/7c8d9e0f-1a2b-4a1b-8c2d-3e4f5a6b7c8d/f.tgz",
+            ),
         ] {
             assert_eq!(redact_url(url), redacted, "{url}");
         }

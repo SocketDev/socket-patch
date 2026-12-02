@@ -812,17 +812,9 @@ mod tests {
                 hosted(LP_UUID, "left-pad-1.3.0.tgz")
             );
             async move {
-                let (outcome, _) =
-                    run(&text, &[pin("pkg:npm/left-pad@1.3.0", LP_UUID)], false).await;
-                assert!(refused(&outcome).is_empty(), "{:?}", refused(&outcome));
-                let fallback: Vec<String> = outcome
-                    .warnings
-                    .iter()
-                    .filter(|(code, _)| *code == "upstream_registry_fallback")
-                    .map(|(_, detail)| detail.clone())
-                    .collect();
-                assert_eq!(fallback.len(), 1, "{:?}", outcome.warnings);
-                fallback.into_iter().next().unwrap()
+                run(&text, &[pin("pkg:npm/left-pad@1.3.0", LP_UUID)], false)
+                    .await
+                    .0
             }
         };
         let userinfo = fallback_of(format!("http://ci-user:s3cret-token@{host}/private/")).await;
@@ -832,7 +824,21 @@ mod tests {
             "http://ci-user:s3cret-token@{host}/private?token=q-s3cret"
         ))
         .await;
+        // Nothing is asserted before the variable is gone: a failure would
+        // leave it set for the tests that run after this one.
         std::env::remove_var("SOCKET_NPM_REGISTRY");
+        let fallback_in = |outcome: &RestoreOutcome| {
+            assert!(refused(outcome).is_empty(), "{:?}", refused(outcome));
+            let fallback: Vec<String> = outcome
+                .warnings
+                .iter()
+                .filter(|(code, _)| *code == "upstream_registry_fallback")
+                .map(|(_, detail)| detail.clone())
+                .collect();
+            assert_eq!(fallback.len(), 1, "{:?}", outcome.warnings);
+            fallback.into_iter().next().unwrap()
+        };
+        let (userinfo, query) = (fallback_in(&userinfo), fallback_in(&query));
         for fallback in [&userinfo, &query] {
             assert!(
                 fallback.contains(&format!("http://{host}/private")),

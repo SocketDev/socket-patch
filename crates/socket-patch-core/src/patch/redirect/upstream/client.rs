@@ -316,8 +316,9 @@ impl UpstreamClient {
 
     /// [`Self::get_json`] sending `authorization` (a private registry's
     /// credentials) as the `Authorization` header. reqwest drops the header
-    /// on a redirect to another host. Every error quotes the URL redacted,
-    /// as [`crate::vendor::registry_fetch::download`]'s do: a mirror variable (`SOCKET_NPM_REGISTRY`,
+    /// on a redirect to another host. Every error quotes the URL redacted
+    /// ([`crate::utils::redact::redact_url`], as one URL: it is known whole
+    /// here): a mirror variable (`SOCKET_NPM_REGISTRY`,
     /// `SOCKET_PYPI_JSON_API`, `SOCKET_PACKAGIST_URL`) or a project's
     /// registry can carry credentials in it.
     async fn get_json_authorized(
@@ -325,22 +326,13 @@ impl UpstreamClient {
         url: &str,
         authorization: Option<&str>,
     ) -> Result<Value, String> {
-        self.get_json_unredacted(url, authorization)
-            .await
-            .map_err(crate::utils::redact::redact_message)
-    }
-
-    async fn get_json_unredacted(
-        &self,
-        url: &str,
-        authorization: Option<&str>,
-    ) -> Result<Value, String> {
+        let shown = crate::utils::redact::redact_url(url);
         let _permit = self.permit().await;
         let mut request = self.http.get(url).header("accept", "application/json");
         if let Some(authorization) = authorization {
             let mut value =
                 reqwest::header::HeaderValue::from_str(authorization).map_err(|_| {
-                    format!("GET {url}: the configured credentials are not a valid header")
+                    format!("GET {shown}: the configured credentials are not a valid header")
                 })?;
             value.set_sensitive(true);
             request = request.header(reqwest::header::AUTHORIZATION, value);
@@ -348,16 +340,16 @@ impl UpstreamClient {
         let resp = request
             .send()
             .await
-            .map_err(|e| format!("GET {url}: {}", network_error_detail(&e)))?;
+            .map_err(|e| format!("GET {shown}: {}", network_error_detail(&e)))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(format!("GET {url}: HTTP {status}"));
+            return Err(format!("GET {shown}: HTTP {status}"));
         }
         let text = resp
             .text()
             .await
-            .map_err(|e| format!("reading {url}: {}", network_error_detail(&e)))?;
-        serde_json::from_str(&text).map_err(|e| format!("{url} is not JSON: {e}"))
+            .map_err(|e| format!("reading {shown}: {}", network_error_detail(&e)))?;
+        serde_json::from_str(&text).map_err(|e| format!("{shown} is not JSON: {e}"))
     }
 
     async fn get_text(&self, url: &str) -> Result<String, String> {
@@ -972,7 +964,9 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
             .mount(&server)
             .await;
-        let served = server.uri().replace("http://", "http://bot:S3CRET@");
+        // The password holds characters that end a URL quoted in text: the
+        // URL is redacted as the one URL it is, so they change nothing.
+        let served = server.uri().replace("http://", "http://bot:S3)CR'ET@");
         // A server that holds its port for the whole test and hangs up on
         // every connection: the request fails in transport.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -988,8 +982,12 @@ mod tests {
                 .npm_dist_on(base, "left-pad", version)
                 .await
                 .unwrap_err();
-            assert!(!err.contains("S3CRET"), "{err}");
-            let asked = base.replace("bot:S3CRET", "<redacted>");
+            for part in ["S3", "CR", "ET@"] {
+                assert!(!err.contains(part), "{part} in {err}");
+            }
+            let asked = base
+                .replace("bot:S3)CR'ET", "<redacted>")
+                .replace("bot:S3CRET", "<redacted>");
             assert!(
                 err.contains(&format!("{asked}/left-pad/{version}{says}")),
                 "the error still says where the request went, and why it failed: {err}"
