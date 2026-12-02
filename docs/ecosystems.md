@@ -958,6 +958,10 @@ judged, as before:
   file system that folds case);
 - when no link resolves into any entry at all.
 
+In such a layout the leftover entry reads as an unpatched copy until it is
+gone. `pnpm prune` removes it (measured on pnpm 11.29.0 and 12.25.1), and
+an install into a clean `node_modules` never writes it.
+
 `rollback` and `remove` restore an unlinked entry too: a later install
 that resolves back to it links it as it is.
 

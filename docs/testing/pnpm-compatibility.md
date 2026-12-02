@@ -384,7 +384,9 @@ crawled" in [ecosystems](../ecosystems.md) for the rule and for the layouts
 where every entry is still judged, Windows among them). There the upstream
 entry reads as an unpatched copy until it is gone: `vex` omits a hosted
 patch as `not_applied`, or warns `vendored_tree_out_of_sync` for a vendored
-one. A clean `node_modules` has no such entry.
+one. `pnpm prune` removes the entry at once (measured on 11.29.0 and
+12.25.1, on the registry route), and a clean `node_modules` has no such
+entry.
 
 One such layout is a workspace with a `modulesDir` of more than one level.
 Measured with `modulesDir: sub/node_modules`: pnpm 10.12.1, 10.34.9, 11.29.0
