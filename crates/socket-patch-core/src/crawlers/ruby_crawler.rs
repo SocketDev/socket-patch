@@ -1072,10 +1072,18 @@ impl RubyCrawler {
     /// names a directory the project loads nothing from and hides the
     /// ones it does (#2317). `GEM_HOME` and `GEM_PATH` are the
     /// environment's and count either way.
+    ///
+    /// A `gem` that gives no answer with the flag (one too old to know
+    /// it, or a wrapper that refuses it) is asked again without it, the
+    /// question every release before this one asked: its answer is right
+    /// wherever no gemrc sets those keys, and no answer at all would
+    /// report every gem of a system-gems project as not installed.
     async fn run_gem_env(key: &'static str, runner: ProbeRunner) -> Option<String> {
         run_blocking(move || {
-            let stdout = runner.run("gem", &["env", key, "--norc"]);
-            parse_gem_env_output(stdout.as_deref().unwrap_or(""))
+            let ask = |args: &[&str]| {
+                parse_gem_env_output(runner.run("gem", args).as_deref().unwrap_or(""))
+            };
+            ask(&["env", key, "--norc"]).or_else(|| ask(&["env", key]))
         })
         .await
     }

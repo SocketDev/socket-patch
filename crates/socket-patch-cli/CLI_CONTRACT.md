@@ -1714,7 +1714,8 @@ the model is **not uniform** today:
   `Gem.path` (`GEM_HOME` and `GEM_PATH` included): the gemrc keys `gemhome` and `gempath` move
   only the `gem` command's directories, Ruby and Bundler never read them, so a directory only a
   gemrc names is not one the project's (or, under `--global`, the machine's) gems are loaded
-  from, and it is not read (#2317). When the Bundler tier that
+  from, and it is not read (#2317). A `gem` that gives no answer with `--norc` is asked the same
+  question without it. When the Bundler tier that
   decides the install path (the first of the app config, the environment and the global config that
   sets `path`, `path.system` or `disable_shared_gems`) sets a truthy `path.system` (Bundler's own
   coercion: anything but `false`/`f`/`no`/`n`/`0`/empty), bundler installs into and loads from the

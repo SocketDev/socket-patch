@@ -1490,3 +1490,46 @@ async fn get_gem_paths_reads_rubys_gem_dirs_not_the_gemrcs() {
     loaded.sort();
     assert_eq!(found, loaded, "only the copies Ruby loads are found");
 }
+
+/// A `gem` that does not take `--norc` (it exits non-zero, as on an
+/// option it does not know) still answers the plain question, and that
+/// answer is used: the project's gems are found as they were before the
+/// flag was passed (#2317).
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn get_gem_paths_asks_a_gem_without_norc_the_plain_question() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("Gemfile"), "source 'https://rubygems.org'\n").unwrap();
+    let home = tmp.path().join("home");
+    stage_gem(&home.join("gems"), "colorize", "1.1.0").await;
+
+    let bin = tempfile::tempdir().unwrap();
+    let gem = bin.path().join("gem");
+    std::fs::write(
+        &gem,
+        format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+             if [ \"$arg\" = --norc ]; then echo 'invalid option: --norc' >&2; exit 1; fi\n\
+             done\n\
+             if [ \"$1\" = env ] && [ \"$2\" = gemdir ]; then printf '%s\\n' \"{}\"; exit 0; fi\n\
+             exit 1\n",
+            home.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gem, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let paths = with_path(bin.path(), || async {
+        RubyCrawler
+            .get_gem_paths_with_env(&options_at(&project), None, None, None, None)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(paths, vec![home.join("gems")]);
+}
