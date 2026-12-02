@@ -19,7 +19,7 @@ below is about what a package manager installs and builds.
 | Ecosystem | agent (`--mode agent`) | vendored (`--mode vendored`) | hosted (`--mode hosted`) |
 |-----------|------------------------|------------------------------|--------------------------|
 | npm (`npm`) — pnpm / yarn / berry / bun / vlt | ✅ any install layout, vlt's `node_modules/.vlt` store included (every store copy, copy-on-write) | ✅ seven lockfile flavors: package-lock, yarn classic, yarn berry (node-modules linker; PnP refused), pnpm v9, pnpm legacy v5.4/v6.0 (`pnpm 7/8` — frozen installs are path-bound because those majors absolutize `file:` override specifiers; moved checkouts run one `pnpm install --offline --no-frozen-lockfile`, surfaced as `vendor_pnpm_legacy_absolute_specifier`), bun text `bun.lock` lockfileVersion 0/1/2/3 and native binary `bun.lockb` revisions 1/2/3 (binary locks stay binary; text workspace vendoring requires lockfileVersion 2 — see [Bun compatibility](testing/bun-compatibility.md)), vlt `vlt-lock.json` lockfileVersion 0/1 (patched package directories for direct dependencies of the root or a workspace member; transitive targets refused — see [vlt notes](#npm-vlt-notes)). Rush monorepos on pnpm 9 and newer are wired through `pnpm-config.json` and each directly-depending project's `package.json` — see [Rush notes](#npm-rush-monorepos) | ✅ package-lock / npm-shrinkwrap, pnpm-lock.yaml and legacy shrinkwrap.yaml (pnpm majors 1–12; block and flow resolutions), yarn classic, yarn berry, bun, vlt (`vlt-lock.json` without `lockfileVersion`, 0 or 1) — pnpm, berry, bun and vlt carry constraints, see [npm hosted-mode notes](#npm-hosted-mode-notes) and [vlt notes](#npm-vlt-notes) |
-| PyPI (`pypi`) — uv / poetry / pdm / pipenv / pip | ✅ in place | ✅ uv project/script locks, PEP 751 `pylock.toml` / `pylock.<name>.toml`, poetry, pdm, pipenv (Pipenv 2018 or later — every `Pipfile.lock` category is rewired, lock-only checkouts included; Pipenv 2023+ does not hash-check local wheels — `vendor_integrity_unverified`; Pipenv 2023.7.9+ exports the vendored wheel without a hash, so `pipenv requirements --hash` output fails pip's hash-checking mode — `pypi_pipenv_hash_export_unsupported`; a venv still holding the upstream release is reported as `pypi_pipenv_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)), and requirements.txt. Native uv vendoring requires uv ≥ 0.2.35 (the `[[package]]` lock grammar); hosted mode covers native `uv.lock` from uv 0.1.45 (the first release whose `uv lock` writes one) and requirements from uv 0.0.5; see [uv compatibility](testing/uv-compatibility.md). Declined where a rules_python hub of a Bazel workspace reads the file, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ requirements.txt including hash continuations, uv project/script locks, and PEP 751 locks. Version/source ambiguity is refused; see [uv compatibility](testing/uv-compatibility.md). Poetry 1.x and 2.x locks are supported; Poetry 0.x ignores URL sources and is refused. See [Poetry compatibility](testing/poetry-compatibility.md). Pipenv `Pipfile.lock` (pipfile-spec 6 — Pipenv 7 and later; `path` references for 7–11, `file` from 2018; lock-only checkouts and Pipenv's out-of-tree venv are discovered; a warm venv that Pipenv will not reinstall over warns `redirect_pypi_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)). `pdm.lock` is supported for the lock formats PDM 0.12–1.4 and 2.8.1+ write (`lock_version` 2 / 4.3–4.5.1); the identity-losing 3.1 / 4.0–4.2 formats (PDM 1.8–2.7) are refused. PDM 2.8.0 writes an indistinguishable `4.3` lock but shares that identity-loss bug, so a rewritten 2.8.0 lock crashes `pdm sync` — upgrade to ≥ 2.8.1. See [PDM compatibility](testing/pdm-compatibility.md). |
+| PyPI (`pypi`) — uv / poetry / pdm / pipenv / pip | ✅ in place + `.dist-info/RECORD` rows rewritten (see [PyPI: `RECORD` after an agent-mode patch](#pypi-record-after-an-agent-mode-patch)) | ✅ uv project/script locks, PEP 751 `pylock.toml` / `pylock.<name>.toml`, poetry, pdm, pipenv (Pipenv 2018 or later — every `Pipfile.lock` category is rewired, lock-only checkouts included; Pipenv 2023+ does not hash-check local wheels — `vendor_integrity_unverified`; Pipenv 2023.7.9+ exports the vendored wheel without a hash, so `pipenv requirements --hash` output fails pip's hash-checking mode — `pypi_pipenv_hash_export_unsupported`; a venv still holding the upstream release is reported as `pypi_pipenv_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)), and requirements.txt. Native uv vendoring requires uv ≥ 0.2.35 (the `[[package]]` lock grammar); hosted mode covers native `uv.lock` from uv 0.1.45 (the first release whose `uv lock` writes one) and requirements from uv 0.0.5; see [uv compatibility](testing/uv-compatibility.md). Declined where a rules_python hub of a Bazel workspace reads the file, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ requirements.txt including hash continuations, uv project/script locks, and PEP 751 locks. Version/source ambiguity is refused; see [uv compatibility](testing/uv-compatibility.md). Poetry 1.x and 2.x locks are supported; Poetry 0.x ignores URL sources and is refused. See [Poetry compatibility](testing/poetry-compatibility.md). Pipenv `Pipfile.lock` (pipfile-spec 6 — Pipenv 7 and later; `path` references for 7–11, `file` from 2018; lock-only checkouts and Pipenv's out-of-tree venv are discovered; a warm venv that Pipenv will not reinstall over warns `redirect_pypi_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)). `pdm.lock` is supported for the lock formats PDM 0.12–1.4 and 2.8.1+ write (`lock_version` 2 / 4.3–4.5.1); the identity-losing 3.1 / 4.0–4.2 formats (PDM 1.8–2.7) are refused. PDM 2.8.0 writes an indistinguishable `4.3` lock but shares that identity-loss bug, so a rewritten 2.8.0 lock crashes `pdm sync` — upgrade to ≥ 2.8.1. See [PDM compatibility](testing/pdm-compatibility.md). |
 | pixi (`pypi`) — the Python packages of a pixi project, from conda channels or PyPI | ✅ in place, in every environment under `.pixi/envs`: PyPI wheels and pure-Python conda packages (compiled conda packages are not supported yet and are skipped) — see [PyPI: pixi projects](#pypi-pixi-projects) | ❌ refused (`pypi_no_requirements` / `pypi_pyproject_only`, which name agent mode) | ❌ nothing rewritten (`redirect_pypi_pixi_project` names agent mode) |
 | Cargo (`cargo`) | ✅ in-place + `.cargo-checksum.json` rewrite (shared registry-cache caveat — see [Cargo: shared registry cache](#cargo-shared-registry-cache)) | ✅ `[patch.crates-io]` path entry in the root `Cargo.toml` (v5; per-version Socket keys; pre-v5 `.cargo/config*` wiring migrates on re-run) | ✅ per-patch sparse registry (`[registries.socket-patch-<uuid>]` + Cargo.lock source/checksum); needs cargo 1.68+ (sparse registries) — a project whose `rust-version` or `rust-toolchain[.toml]` declares an older cargo is refused (`redirect_cargo_old_cargo`), use `--mode vendored`; direct dependencies only — a crate another dependency also pulls in is refused, use `--mode vendored`; a crate the user overrides with `[patch]` (path, git or another registry) is refused too, the override is left alone; a `cargo vendor` or `cargo local-registry` project (crates.io replaced by an on-disk source in the project's, a parent directory's or `$CARGO_HOME`'s `.cargo/config*`) is refused, use agent mode; with no `Cargo.lock` the graph is unknown, so only a project whose sole dependency is the patched crate is redirected; in a Bazel workspace a crate is not pinned while a rules_rust hub reads the project's Cargo files without its cargo config (`redirect_cargo_bazel_config_unread`), see [Bazel workspaces: Cargo](#bazel-workspaces-cargo) |
 | RubyGems (`gem`) | ✅ in place | ✅ Gemfile + Gemfile.lock path pair (a CRLF `Gemfile.lock`, as a `core.autocrlf` checkout leaves it, is edited and reverted in its own line ending, and a lock mixing CRLF and LF fails closed; a gem locked as precompiled platform gems is vendored from the patched platform gems of its fix, one patch per platform, see [Ruby gems: native extensions](#ruby-gems-native-extensions); `Gemfile` spelling only — a `gems.rb` twin, which bundler ≥ 2 loads instead, or a `BUNDLE_GEMFILE`-configured manifest makes vendoring refuse with `gemfile_not_loaded` before any write); declined where a rules_ruby hub of a Bazel workspace reads the pair, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ a `source:` option on the gem's own declaration, the lock converged to match (see [Ruby gems: hosted mode](#ruby-gems-hosted-mode)) — edits `gems.rb` + `gems.locked` or `Gemfile` + `Gemfile.lock`, whichever the project holds (a `Gemfile` + `gems.rb` twin is refused with `redirect_gem_twin_manifest_ambiguous`: bundler 1.x loads the `Gemfile`, bundler ≥ 2 loads `gems.rb`, and nothing in the project says which bundler installs it; bundler 4's `BUNDLE_LOCKFILE` (environment, app config or global config) naming any other lock is refused with `redirect_gem_bundle_lockfile_unsupported`, as is vendoring with `gemfile_not_loaded`; spellings that diverge beyond Socket's own edits fail closed with `redirect_gem_gemfile_spellings_diverge`; `BUNDLE_GEMFILE` from `.bundle/config` (which outranks the environment, as in bundler), the environment, or the global `~/.bundle/config` / `$BUNDLE_USER_CONFIG` (lowest, as in bundler) is followed when it names the project's `Gemfile` / `gems.rb`, and any other configured manifest is refused with `redirect_gem_bundle_gemfile_unsupported`); a Bundler all-source, exact-source or hostname mirror in app config or the scan environment can capture the patch registry, so the redirect is refused with `redirect_gem_mirror_overrides_source` without printing mirror URLs (scope mirrors to `mirror.https://rubygems.org`; user-global config and mirrors set only in a later install environment are not inspected); the `CHECKSUMS` pin needs bundler ≥ 2.6 (an older lock is still pinned by source and installs frozen; the run says once, with `redirect_gem_no_checksums_section`, that it cannot record the checksums); a stale pre-redirect materialization that `bundle install` would reuse instead of refetching is replaced with the verified patched gem when it is the project's own, else flagged `redirect_gem_stale_install` with the remedy (see "Ruby gems: gems already installed" below and CLI_CONTRACT.md's "Gem stale-install guard"). In a Bazel workspace whose rules_ruby call holds the gem to another sha256 in `gem_checksums`, or has a `gem_checksums` that is not written out in the call, nothing is written for it (`redirect_bazel_gem_checksums_pinned`); see [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems) |
@@ -1386,6 +1386,79 @@ environment. Copies outside the interpreter are looked for only when the
 project installs into a shared one. A `--prune` that is skipped because
 the scan found nothing reports the same warning, and drops no record.
 
+## PyPI: `RECORD` after an agent-mode patch
+
+Every installed distribution has a `<name>-<version>.dist-info/RECORD`: one row per
+file the installer wrote, with the file's sha256 and size. `pip uninstall` and
+`uv pip uninstall` delete the files it lists, and tools that verify an environment
+compare it with the files on disk. Agent mode patches files in place, so `apply`
+also brings the rows of those files in line, and `rollback` puts them back:
+
+```text
+# before                                            # after `socket-patch apply`
+six.py,sha256=TOOfQi7n…BBrM,34549                   six.py,sha256=njH3cchi…b9g,34586
+                                                    six_added_by_patch.py,sha256=eVifJquF…qv8,41
+```
+
+- The row of a replaced file gets the new hash and size. Nothing else in the file
+  changes: not the other rows, not their order, not the line endings (pip writes
+  CRLF, uv LF).
+- A file the patch adds gets a row at the end. Without one, uninstalling or
+  upgrading the package would leave that file behind in site-packages, where it
+  could be imported next to a version it was not written for. A file the patch
+  adds that is already there with the patch's content is taken for the patch's
+  own: it gets its row, and `rollback` deletes it. If another package also
+  installs that very file with the same content, both `RECORD`s list it
+  afterwards, and uninstalling or upgrading the patched package (or rolling the
+  patch back) removes it for the other package too. Reinstall that package to
+  get the file back.
+- `rollback` (and `remove`) restores the rows with the files, and takes the added
+  row out again. After apply then rollback the `RECORD` is byte for byte what the
+  installer wrote.
+- A row is only rewritten when it describes the file as it was just before the
+  patch. A row somebody else changed, a row with no hash or with another hash
+  algorithm, and a replaced file that has no row are left as they are, and `apply` warns
+  (`pypi_record_stale` in `--json`) that the `RECORD` does not describe the patched
+  files. The same warning covers an install with no `RECORD` to rewrite
+  (`.egg-info`, distro packages), a `RECORD` that is a symbolic link, and one that
+  cannot be written. None of these fails the patch.
+- A copy conda built is recorded in the environment's `conda-meta`, which
+  socket-patch does not rewrite, so its `RECORD` is left alone too and the warning
+  names conda's (or pixi's) reinstall. A wheel pip or uv installed into a conda or
+  pixi environment is rewritten like any other, and `apply` then prints a note
+  (`pypi_reinstall_reverts` in `--json`) that `pixi reinstall`, or a reinstall with
+  conda or pip, restores the upstream files. In a plain virtualenv a `RECORD`
+  brought in line prints nothing.
+- The `RECORD` warning is printed once for a run and names the packages it is
+  about: the package, or `4 packages (…, …, … and 1 more)` for several. The
+  reinstall note is printed once and names none. `--json` has one `sidecars[]`
+  record per package.
+- A run that is killed partway is finished by the next one, as far as `RECORD`
+  can be. `rollback` run again restores the remaining files and puts back the
+  rows of all of them: the machine that applied the patch holds the patched
+  files' bytes to check the rows against (where they are gone, it warns that a
+  row does not describe its file). `apply` run again patches the remaining
+  files, brings their rows in line, and lists a file the patch adds whichever run
+  created it. The row of a file the killed run had already *replaced* is
+  different: it can only be told from a row somebody else wrote by the file's
+  original bytes, which `apply` does not download. Unless they are stored (an
+  earlier rollback fetched them), that row stays as it was and `apply` warns on
+  every run, naming the remedy: `socket-patch rollback --preserve-state` followed
+  by `socket-patch apply`. A run that finds nothing left to write still checks
+  `RECORD`, and repairs or reports it the same way.
+- An environment patched by a release from before this rewrite has a `RECORD` that
+  still describes the unpatched files. `apply` there warns on every run, because it
+  cannot tell those rows from rows somebody else wrote: it keeps no copy of the
+  files as they were. `socket-patch rollback --preserve-state` followed by
+  `socket-patch apply` (or a reinstall of the package followed by `apply`) brings
+  `RECORD` in line. Without `--preserve-state` the rollback also drops the patch
+  from the manifest, and `apply` would have nothing to apply.
+
+Reinstalling the package (`pip install --force-reinstall`, `uv pip install
+--reinstall`, `uv sync --reinstall`) still restores the upstream files, as before:
+run `socket-patch apply` after it, or use hosted or vendored mode, where the lock
+itself points at the patched wheel.
+
 ## PyPI: pixi projects
 
 [pixi](https://pixi.sh) installs a project's packages into conda environments of its
@@ -1435,7 +1508,9 @@ pixi install && socket-patch apply
   The environment's copies are still patched: `pixi run` imports them.
 - **A conda build is patched only as the PyPI release it repackages.** A patch is
   made from a PyPI release and records the hash of each file it replaces there. A
-  copy conda built (its `INSTALLER` says `conda`, or it has none) takes that patch
+  copy conda built (its `INSTALLER` says `conda`, or it has none; when a release
+  has both a `.dist-info` and an `.egg-info`, either one saying so is enough)
+  takes that patch
   only when all of this holds, and no flag changes it, `--force` and
   `--allow-patch-conflicts` included:
   - the copy holds no compiled code: its `WHEEL` says `Root-Is-Purelib: true`, or,

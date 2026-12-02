@@ -3,8 +3,9 @@
 //!
 //! Patching a file inside a package directory leaves the ecosystem's
 //! own checksum metadata pointing at the pre-patch hash. The next
-//! `cargo build`, `pip check`, or `nuget restore` then either fails
-//! ("checksum changed") or flags the install as tampered. This
+//! `cargo build` or `nuget restore` then either fails ("checksum
+//! changed") or flags the install as tampered, and a tool that compares
+//! a Python install with its `RECORD` reports the files as modified. This
 //! module owns the post-apply rewrites that keep those sidecars
 //! consistent with what we just wrote to disk.
 //!
@@ -20,8 +21,15 @@
 //!   assembly that was strong-name or Authenticode signed gets an Info
 //!   advisory on a record of its own ([`nuget_signing`]), which the
 //!   agent-mode apply adds around its write.
-//! - **PyPI / gem / Go**: advisory only — emit a structured
-//!   advisory so downstream tooling consequences are programmatic.
+//! - **PyPI** ([`pypi_record`]): rewrite the `.dist-info/RECORD` rows of
+//!   the patched files (and put them back on rollback), so an uninstall
+//!   and an integrity check see the files as they are. Only rows that
+//!   described the pre-patch bytes; anything else keeps the advisory. The
+//!   patch engine stages the new `RECORD` in the package's own write, so
+//!   this is the one sidecar that does not go through [`dispatch_fixup`]
+//!   there.
+//! - **gem / Go**: advisory only — emit a structured advisory so
+//!   downstream tooling consequences are programmatic.
 //! - **Maven** ([`maven`]): a `~/.m2` artifact's `.sha1` / `.md5`
 //!   checksum files are rewritten to the patched bytes — only when
 //!   present AND matching the pre-patch bytes, and put back exactly on
@@ -45,6 +53,7 @@ pub mod coursier;
 pub mod maven;
 pub(crate) mod nuget;
 pub mod nuget_signing;
+pub mod pypi_record;
 mod types;
 
 pub use types::{
@@ -79,7 +88,7 @@ pub enum SidecarError {
     Malformed { path: String, detail: String },
 }
 
-/// Helper for advisory-only ecosystems (PyPI / gem / Go) — builds a
+/// Helper for advisory-only ecosystems (gem / Go) — builds a
 /// payload with no touched files and a single structured advisory.
 fn advisory_only_payload(
     code: SidecarAdvisoryCode,
@@ -96,34 +105,55 @@ fn advisory_only_payload(
     }
 }
 
-/// What to tell the operator after an in-place patch of a Python package:
-/// its install records still describe the unpatched files, and a reinstall
-/// by whatever installed it reverts the patch. pixi reinstalls everything
+/// What to tell the operator after an in-place patch of a Python package
+/// whose install records still describe the unpatched files (see
+/// [`pypi_record`] for when they do): a reinstall by whatever installed it
+/// reverts the patch. pixi reinstalls everything
 /// in its environments, conda packages and PyPI wheels alike, and usually
-/// ships no `pip` to check with. A conda environment may hold packages pip
-/// installed beside conda's, so both reinstalls are named.
-fn pypi_advisory_message(pkg_path: &Path) -> &'static str {
+/// ships no `pip` to reinstall with. A conda environment may hold packages
+/// pip installed beside conda's, so both reinstalls are named.
+///
+/// No command is named for checking `RECORD`: `pip check` and
+/// `uv pip check` compare requirements and never read its hashes, so they
+/// report nothing broken over a `RECORD` that is.
+pub(super) fn pypi_advisory_message(pkg_path: &Path) -> &'static str {
     use crate::crawlers::pixi_env::{conda_prefix_of, is_pixi_prefix};
     match conda_prefix_of(pkg_path) {
-        Some(prefix) if is_pixi_prefix(prefix) => {
-            "PyPI: pixi installed these packages, and its records of them (conda-meta, \
-             .dist-info/RECORD) still describe the unpatched files. `pixi reinstall`, or \
-             an environment pixi rebuilds, will revert these patches; run `socket-patch \
-             apply` after it."
-        }
-        Some(_) => {
-            "PyPI: these packages are in a conda environment, whose records of them \
-             (conda-meta, .dist-info/RECORD) still describe the unpatched files. \
-             Reinstalling one (`conda install --force-reinstall`, or `pip install \
-             --force-reinstall` for a package pip installed there), or recreating the \
-             environment, will revert these patches."
-        }
-        None => {
-            "PyPI: run `pip check` (or `uv pip check`) to verify \
-             .dist-info/RECORD consistency. `pip install --force-reinstall` \
-             or `uv pip install --reinstall` will revert these patches."
-        }
+        Some(prefix) if is_pixi_prefix(prefix) => PYPI_STALE_IN_PIXI,
+        Some(_) => PYPI_STALE_IN_CONDA,
+        None => PYPI_STALE_ELSEWHERE,
     }
+}
+
+const PYPI_STALE_IN_PIXI: &str =
+    "PyPI: pixi installed these packages, and its records of them (conda-meta, \
+     .dist-info/RECORD) still describe the unpatched files. `pixi reinstall`, or an \
+     environment pixi rebuilds, will revert these patches; run `socket-patch apply` after it.";
+const PYPI_STALE_IN_CONDA: &str =
+    "PyPI: these packages are in a conda environment, whose records of them (conda-meta, \
+     .dist-info/RECORD) still describe the unpatched files. Reinstalling one (`conda install \
+     --force-reinstall`, or `pip install --force-reinstall` for a package pip installed \
+     there), or recreating the environment, will revert these patches.";
+const PYPI_STALE_ELSEWHERE: &str =
+    "PyPI: `pip install --force-reinstall` or `uv pip install --reinstall` will revert these \
+     patches.";
+
+/// What to tell the operator after an in-place patch of a Python package
+/// in a pixi or conda prefix whose `RECORD` was brought in line: what
+/// [`pypi_advisory_message`] says there about a reinstall, without the
+/// part about the records. `None` for any other copy: a virtualenv gets
+/// no note once its `RECORD` describes the patched files.
+pub(super) fn pypi_reinstall_note(pkg_path: &Path) -> Option<&'static str> {
+    use crate::crawlers::pixi_env::{conda_prefix_of, is_pixi_prefix};
+    let prefix = conda_prefix_of(pkg_path)?;
+    Some(if is_pixi_prefix(prefix) {
+        "PyPI: pixi installed these packages. `pixi reinstall`, or an environment pixi \
+         rebuilds, will revert these patches; run `socket-patch apply` after it."
+    } else {
+        "PyPI: these packages are in a conda environment. Reinstalling one (`conda install \
+         --force-reinstall`, or `pip install --force-reinstall` for a package pip installed \
+         there), or recreating the environment, will revert these patches."
+    })
 }
 
 /// Uniform `Error`-severity record for a fixup/resync that raised.
@@ -191,11 +221,17 @@ pub async fn dispatch_fixup_with(
     let payload: Option<SidecarPayload> = match ecosystem {
         Ecosystem::Cargo => cargo::fixup(pkg_path, patched).await?,
         Ecosystem::Nuget => nuget::fixup(pkg_path).await?,
-        Ecosystem::Pypi => Some(advisory_only_payload(
-            SidecarAdvisoryCode::PypiRecordStale,
-            SidecarSeverity::Warning,
-            pypi_advisory_message(pkg_path),
-        )),
+        // A caller outside the patch engine, which took no snapshot of
+        // the files before it wrote them: rows are confirmed, none is
+        // rewritten (see `pypi_record::fixup`). Never an error. Behind a
+        // pointer, so that this dispatch and what awaits it stay the size
+        // they had without the arm (see `apply::boxed`).
+        Ecosystem::Pypi => {
+            return Ok(crate::patch::apply::boxed(|| {
+                pypi_record::fixup(package_key, pkg_path, patched)
+            })
+            .await)
+        }
         Ecosystem::Gem => Some(advisory_only_payload(
             SidecarAdvisoryCode::GemBundleInstallReverts,
             SidecarSeverity::Warning,
@@ -238,6 +274,8 @@ pub async fn dispatch_fixup_with(
 /// Reports only what it had to change: `None` when the sidecars already
 /// agree with the files (one read each), and for ecosystems whose
 /// "sidecar" is an advisory about a write that did not happen this run. A
+/// PyPI `RECORD` has its own re-check, which reads the stored blobs of the
+/// patch ([`pypi_record::recheck`]); the patch engine calls it instead. A
 /// failure is the uniform `sidecar_fixup_failed` record, `failed` naming
 /// the direction.
 pub(crate) async fn recheck(
@@ -290,11 +328,12 @@ fn merge_payloads(a: Option<SidecarPayload>, b: Option<SidecarPayload>) -> Optio
 /// patched bytes; once rollback restores the original bytes those
 /// sidecars are stale in the other direction (e.g. `.cargo-checksum.json`
 /// carrying patched hashes over original sources wedges `cargo build`).
-/// Cargo is the only ecosystem with reversible sidecar state today:
-/// NuGet's `.nupkg.metadata` was *deleted* by apply and its
+/// Cargo is the only ecosystem with reversible sidecar state that goes
+/// through here: NuGet's `.nupkg.metadata` was *deleted* by apply and its
 /// `contentHash` cannot be recomputed without the original `.nupkg`,
-/// and the PyPI / gem / Go advisories are apply-oriented — a completed
-/// rollback needs none. `rolled_back` lists the patch-file keys now at
+/// the gem / Go advisories are apply-oriented — a completed
+/// rollback needs none — and a PyPI `RECORD` is put back in the
+/// rollback's own write ([`pypi_record::Plan`]). `rolled_back` lists the patch-file keys now at
 /// their original state: the ones restored this run plus any verified
 /// `AlreadyOriginal` (restored by an earlier partial rollback that
 /// never reached this boundary). Same return contract as
@@ -405,7 +444,15 @@ mod tests {
         let advisory = record.advisory.expect("pypi must carry an advisory");
         assert_eq!(advisory.code, SidecarAdvisoryCode::PypiRecordStale);
         assert_eq!(advisory.severity, SidecarSeverity::Warning);
-        assert!(advisory.message.contains("pip"));
+        // What undoes the patch, then why `RECORD` was left. No tool is
+        // named for checking `RECORD`: `pip check` and `uv pip check`
+        // compare requirements, not file hashes.
+        assert_eq!(
+            advisory.message,
+            "PyPI: `pip install --force-reinstall` or `uv pip install --reinstall` will revert \
+             these patches. RECORD was not rewritten: the distribution has no \
+             .dist-info/RECORD."
+        );
     }
 
     /// A package in a conda prefix was installed by pixi or conda, which
@@ -435,32 +482,33 @@ mod tests {
         std::fs::write(pixi.join("conda-meta").join("pixi"), "{}").unwrap();
         let advisory = message_in(&pixi).await;
         assert_eq!(advisory.code, SidecarAdvisoryCode::PypiRecordStale);
-        assert!(
-            advisory.message.contains("`pixi reinstall`")
-                && advisory.message.contains("`socket-patch apply`")
-                && !advisory.message.contains("pip check"),
-            "{}",
-            advisory.message
+        assert_eq!(
+            advisory.message,
+            "PyPI: pixi installed these packages, and its records of them (conda-meta, \
+             .dist-info/RECORD) still describe the unpatched files. `pixi reinstall`, or an \
+             environment pixi rebuilds, will revert these patches; run `socket-patch apply` \
+             after it."
         );
 
         let conda = d.path().join("miniconda3").join("envs").join("science");
         std::fs::create_dir_all(conda.join("conda-meta")).unwrap();
         let advisory = message_in(&conda).await;
-        assert!(
-            advisory
-                .message
-                .contains("`conda install --force-reinstall`")
-                && advisory.message.contains("`pip install --force-reinstall`")
-                && !advisory.message.contains("pixi")
-                && !advisory.message.contains("pip check"),
-            "{}",
-            advisory.message
+        assert_eq!(
+            advisory.message,
+            "PyPI: these packages are in a conda environment, whose records of them \
+             (conda-meta, .dist-info/RECORD) still describe the unpatched files. Reinstalling \
+             one (`conda install --force-reinstall`, or `pip install --force-reinstall` for a \
+             package pip installed there), or recreating the environment, will revert these \
+             patches."
         );
 
         let venv = d.path().join(".venv");
         let advisory = message_in(&venv).await;
         assert!(
-            advisory.message.contains("pip check"),
+            advisory.message.starts_with(
+                "PyPI: `pip install --force-reinstall` or `uv pip install --reinstall` will \
+                 revert these patches. "
+            ),
             "{}",
             advisory.message
         );
@@ -702,8 +750,9 @@ mod tests {
         assert!(post["files"].get("added.rs").is_none());
     }
 
-    /// Rollback dispatcher: advisory-only ecosystems have nothing to
-    /// resync — no record, no spurious apply-oriented advisory.
+    /// Rollback dispatcher: a PyPI `RECORD` is put back by the engine's
+    /// own write, not here — no record, no spurious apply-oriented
+    /// advisory.
     #[tokio::test]
     async fn pypi_rollback_dispatch_returns_none() {
         let d = tempfile::tempdir().unwrap();
