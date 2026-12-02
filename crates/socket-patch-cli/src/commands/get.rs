@@ -1088,8 +1088,9 @@ async fn filter_to_installed_purls(
         pnp_diags.retain(|diag| maven || diag.code != hub);
         if mode != super::scan::ScanMode::Agent {
             present.extend(supplement.entries.iter().map(|e| PurlKey::new(&e.purl)));
-            // A hosted run's supplement also names the gems the lock
-            // resolves only as precompiled platform builds.
+            // The supplement also names the gems the lock resolves only
+            // as precompiled platform builds, and a hosted run's the jars
+            // of a Bazel workspace's hubs.
             present.extend(supplement.purls.iter().cloned());
             let vendored =
                 super::scan::project_vendored_supplement(&ctx, &[], &ctx.loaded().await.vendor)

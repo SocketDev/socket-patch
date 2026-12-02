@@ -825,10 +825,15 @@ pub(crate) struct FormatResult {
 }
 
 impl FormatResult {
+    /// Refuse the pin `uuid` for `why`, unless it is refused already.
+    /// Every URL quoted in `why` is redacted: it is the `Cannot restore …`
+    /// line and the `error` of a `--json` event, and what it quotes (a
+    /// `nuget.config` source, a lock's registry, the URL of a failed
+    /// request to a mirror) can carry credentials.
     pub(crate) fn refuse(&mut self, uuid: &str, why: impl Into<String>) {
         self.refused
             .entry(uuid.to_string())
-            .or_insert_with(|| why.into());
+            .or_insert_with(|| crate::utils::redact::redact_message(why.into()));
     }
 
     fn merge(&mut self, other: FormatResult) {
@@ -1257,6 +1262,33 @@ mod route_sweep_tests;
 #[cfg(test)]
 mod tests {
     use super::checkout_remedy;
+
+    /// #2287: a restore's refusal quotes what the project's files and the
+    /// mirror variables name (a `nuget.config` source, a lock's registry,
+    /// the URL of a failed request). It is the `Cannot restore …` line
+    /// and the `error` of a `--json` event.
+    #[test]
+    fn a_refusal_never_quotes_a_credential() {
+        let mut result = super::FormatResult::default();
+        result.refuse(
+            "u1",
+            "p resolves from nuget.org (https://api.nuget.org/v3/index.json), corp \
+             (https://bot:S3CRET@repo.corp.example/nuget/v3/index.json) under nuget.config",
+        );
+        result.refuse(
+            "u2",
+            "pylock.toml: the lock's registry https://repo.corp.example/simple?token=S3CRET is not PyPI",
+        );
+        assert_eq!(
+            result.refused["u1"],
+            "p resolves from nuget.org (https://api.nuget.org/v3/index.json), corp \
+             (https://<redacted>@repo.corp.example/nuget/v3/index.json) under nuget.config"
+        );
+        assert_eq!(
+            result.refused["u2"],
+            "pylock.toml: the lock's registry https://repo.corp.example/simple?token=<redacted> is not PyPI"
+        );
+    }
 
     #[test]
     fn bun_lock_remedies_name_the_forced_reinstall() {
