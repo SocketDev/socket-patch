@@ -52,4 +52,3 @@ Full list: `known-non-bugs/pnpm.md` (search it with `git grep`). Most likely to 
 - Agent `apply` skips a package pnpm `patchedDependencies` already patches (`user_patch_conflict`, remedy `--allow-patch-conflicts`).
 - Vendored refuses `npm:` aliases, scoped and unscoped (#957, covered by `e2e_vendor_pnpm_build`).
 - pnpm 10.34.9 omits `dependenciesMeta` from the lock, so injected-dep frozen installs fail with or without socket-patch (upstream).
-- `e2e_vendor_pnpm_build` legs pinned to pnpm 10 (`onlyBuiltDependencies`) fail when `SOCKET_PATCH_PNPM_E2E_BIN` forces a pnpm 12 binary (harness, not product).
