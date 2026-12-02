@@ -133,6 +133,15 @@ pub struct PatchFileInfo {
     pub mode: Option<FileMode>,
 }
 
+impl PatchFileInfo {
+    /// Whether the entry fixes the file's permissions and nothing else: it
+    /// has a `mode` and leaves the content as it is. Such an entry changes
+    /// no byte, so it is no build input and no stale-bytecode source.
+    pub fn is_permissions_only(&self) -> bool {
+        self.mode.is_some() && !self.after_hash.is_empty() && self.before_hash == self.after_hash
+    }
+}
+
 /// The manifest's hash case policy: a loaded hash is lowercase hex.
 fn deserialize_hash<'de, D>(deserializer: D) -> Result<String, D::Error>
 where

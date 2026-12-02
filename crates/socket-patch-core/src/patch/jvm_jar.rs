@@ -507,6 +507,17 @@ pub async fn apply_jar_swap(
     copies: &[PathBuf],
     service: Option<&VendorServiceConfig>,
 ) -> Result<Vec<SwappedCopy>, SwapRefusal> {
+    // As for any record: one with a file mode this release cannot read is
+    // not applied in place.
+    if let Some((member, mode)) = crate::patch::apply::unreadable_mode_entry(swap.files) {
+        return Err(SwapRefusal::new(
+            crate::patch::apply::UNREADABLE_FILE_MODE,
+            format!(
+                "Cannot apply patch: {member} - {}",
+                crate::patch::apply::unreadable_mode_message(mode)
+            ),
+        ));
+    }
     let mut refusals = HashMap::new();
     let results = swap_copies(swap, copies, service, &mut refusals).await?;
     Ok(results

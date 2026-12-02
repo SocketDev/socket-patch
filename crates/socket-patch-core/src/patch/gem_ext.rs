@@ -1094,8 +1094,12 @@ fn classify(facts: &SpecFacts, files: &HashMap<String, PatchFileInfo>) -> Native
                 .any(|entry| RAKE_SCRIPTS.contains(&leaf_of(entry))));
     let precompiled = facts.platform.clone().filter(|_| !decl.declared);
     let native = decl.declared || precompiled.is_some();
+    // An entry that fixes a file's permissions alone changes no byte the
+    // build reads: it is applied like any plain file.
     let mut inputs: Vec<String> = files
-        .keys()
+        .iter()
+        .filter(|(_, info)| !info.is_permissions_only())
+        .map(|(key, _)| key)
         .filter(|key| {
             let path = normalize_file_path(key);
             if !native {
@@ -5856,6 +5860,20 @@ pub async fn apply_gem_package_patch(
     policy: MismatchPolicy,
     env: &RubyEnv,
 ) -> GemApplied {
+    // A record with a file mode this release cannot read is refused by the
+    // engine before anything is written: no build is started for it.
+    if crate::patch::apply::unreadable_mode_entry(files).is_some() {
+        return plain_apply(
+            read_scope,
+            package_key,
+            pkg_path,
+            files,
+            sources,
+            dry_run,
+            policy,
+        )
+        .await;
+    }
     let gem = InstalledGem::at(pkg_path).await;
     // The JVM build of a gem has no extension to rebuild: the record is
     // applied as far as it concerns that build.
@@ -6805,6 +6823,39 @@ mod tests {
             vec!["ext/foo/src/lib.rs", "package/ext/foo/x.c"]
         );
         assert!(scope.builds_extensions);
+    }
+
+    /// An entry that fixes a file's permissions alone changes no byte the
+    /// build reads, so it is no build input, wherever the file is. The
+    /// same file with a content change, or with unchanged content and no
+    /// mode (the record shape that existed before modes), still is one.
+    #[test]
+    fn classify_leaves_out_permissions_only_entries() {
+        use crate::manifest::schema::FileMode;
+        let decl = built_gem(&["ext/foo/extconf.rb"]);
+        let entry = |before: &str, after: &str, mode: Option<&str>| PatchFileInfo {
+            before_hash: before.repeat(64),
+            after_hash: after.repeat(64),
+            mode: mode.map(|m| FileMode::parse(m).unwrap()),
+        };
+        let all: HashMap<String, PatchFileInfo> = HashMap::from([
+            ("ext/foo/foo.c".to_string(), entry("a", "a", Some("0644"))),
+            (
+                "ext/foo/extconf.rb".to_string(),
+                entry("a", "a", Some("0755")),
+            ),
+            ("lib/foo.rb".to_string(), entry("a", "a", Some("0644"))),
+        ]);
+        let scope = classify(&decl, &all);
+        assert!(scope.inputs.is_empty(), "{:?}", scope.inputs);
+
+        let mut changed = all.clone();
+        changed.insert("ext/foo/foo.c".to_string(), entry("a", "b", Some("0644")));
+        assert_eq!(classify(&decl, &changed).inputs, vec!["ext/foo/foo.c"]);
+
+        let mut legacy = all;
+        legacy.insert("ext/foo/foo.c".to_string(), entry("a", "a", None));
+        assert_eq!(classify(&decl, &legacy).inputs, vec!["ext/foo/foo.c"]);
     }
 
     #[test]

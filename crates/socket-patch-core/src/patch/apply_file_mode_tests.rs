@@ -525,10 +525,12 @@ async fn a_content_only_check_never_reads_the_mode_or_the_bits() {
 }
 
 /// Inside a group commit a captured write is given its file's mode when
-/// the commit replaces it, and a write that changes no byte is dropped:
-/// the bits are cleared when the change is staged.
+/// the commit replaces it, and a write that changes no byte is dropped, so
+/// the bits cannot be cleared there, and nothing is written for real
+/// while one is open. Staging such a change is refused and the file is
+/// left as it was; a change with no bit to clear is captured as before.
 #[test]
-fn a_captured_write_clears_the_bits_when_it_is_staged() {
+fn a_captured_write_that_must_clear_bits_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let root_path = root.path().canonicalize().unwrap();
     let pkg = root_path.join("pkg");
@@ -536,11 +538,12 @@ fn a_captured_write_clears_the_bits_when_it_is_staged() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, CODE).unwrap();
     chmod(&path, 0o666);
+    let inode = std::fs::metadata(&path).unwrap().ino();
 
     let commit = crate::utils::group_commit::GroupCommit::begin(&root_path);
     assert!(crate::utils::group_commit::is_capturing(&path));
     let mut write = PackageWrite::new();
-    write
+    let refused = write
         .stage_write(
             &pkg,
             FILE,
@@ -548,9 +551,114 @@ fn a_captured_write_clears_the_bits_when_it_is_staged() {
             &hash(CODE),
             FileMode::parse("0644").as_ref(),
         )
-        .unwrap();
-    assert_eq!(mode_of(&path), 0o644);
-    assert_eq!(std::fs::read(&path).unwrap(), CODE);
+        .unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(mode_of(&path), 0o666);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+
+    // No bit to clear (the mode grants them, or there is no mode): the
+    // write is captured, and the file on disk is untouched.
+    for mode in [FileMode::parse("0666"), None] {
+        write
+            .stage_write(&pkg, FILE, b"patched\n", &hash(b"patched\n"), mode.as_ref())
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), CODE);
+        assert_eq!(mode_of(&path), 0o666);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    }
     drop(write);
     drop(commit);
+}
+
+/// A file that holds neither side of its entry is written under a
+/// tolerant policy, and a missing one is skipped under `--force`. Neither
+/// happens for a record with a mode this release cannot read: it is
+/// refused before any file is verified, so nothing is written and nothing
+/// is reported as applied.
+#[tokio::test]
+async fn no_policy_writes_a_file_of_a_record_with_a_mode_that_cannot_be_read() {
+    const OTHER: &str = "lib/b.rb";
+    let patched: &[u8] = b"patched\n";
+    let edited: &[u8] = b"edited by hand\n";
+    for policy in [
+        MismatchPolicy::Strict,
+        MismatchPolicy::SocketContent,
+        MismatchPolicy::Warn,
+        MismatchPolicy::Force,
+    ] {
+        // `lib/a.rb` matches neither hash; `lib/b.rb` is missing.
+        let (pkg, blobs) = package(edited, 0o666);
+        let path = pkg.path().join(FILE);
+        std::fs::write(blobs.path().join(hash(patched)), patched).unwrap();
+        let files = HashMap::from([
+            (
+                FILE.to_string(),
+                unreadable_entry(CODE, patched, r#""644""#),
+            ),
+            (OTHER.to_string(), entry(CODE, patched, Some("0644"))),
+        ]);
+        let result = apply_package_patch(
+            ReadScope::Workspace,
+            PURL,
+            pkg.path(),
+            &files,
+            &PatchSources::blobs_only(blobs.path()),
+            false,
+            policy,
+        )
+        .await;
+        assert!(!result.success, "{policy:?}");
+        assert_eq!(
+            result.failure_cause(),
+            Some(ApplyFailureCause::Coded(UNREADABLE_FILE_MODE)),
+            "{policy:?}"
+        );
+        assert!(result.files_patched.is_empty(), "{policy:?}");
+        assert_eq!(result.files_verified.len(), 1, "{policy:?}");
+        assert_eq!(result.files_verified[0].file, FILE);
+        assert_eq!(
+            result.files_verified[0].status,
+            VerifyStatus::UnreadableMode
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), edited, "{policy:?}");
+        assert_eq!(mode_of(&path), 0o666, "{policy:?}");
+        assert!(!pkg.path().join(OTHER).exists(), "{policy:?}");
+    }
+
+    // The same record with a mode this release reads is written under the
+    // tolerant policies, as any record is.
+    let (pkg, blobs) = package(edited, 0o666);
+    std::fs::write(blobs.path().join(hash(patched)), patched).unwrap();
+    let files = one(entry(CODE, patched, Some("0644")));
+    let result = apply_package_patch(
+        ReadScope::Workspace,
+        PURL,
+        pkg.path(),
+        &files,
+        &PatchSources::blobs_only(blobs.path()),
+        false,
+        MismatchPolicy::Warn,
+    )
+    .await;
+    assert!(result.success, "{:?}", result.error);
+    assert_eq!(std::fs::read(pkg.path().join(FILE)).unwrap(), patched);
+    assert_eq!(mode_of(&pkg.path().join(FILE)), 0o644);
+}
+
+/// An entry that fixes a file's permissions alone is told from every
+/// other entry by its mode and its equal hashes.
+#[test]
+fn a_permissions_only_entry_has_a_mode_and_unchanged_content() {
+    assert!(entry(CODE, CODE, Some("0644")).is_permissions_only());
+    assert!(unreadable_entry(CODE, CODE, r#""644""#).is_permissions_only());
+    // Unchanged content without a mode is the record shape that existed
+    // before modes: it is not one.
+    assert!(!entry(CODE, CODE, None).is_permissions_only());
+    assert!(!entry(CODE, b"patched\n", Some("0644")).is_permissions_only());
+    let added = PatchFileInfo {
+        before_hash: String::new(),
+        after_hash: String::new(),
+        mode: FileMode::parse("0644"),
+    };
+    assert!(!added.is_permissions_only());
 }

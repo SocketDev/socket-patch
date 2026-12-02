@@ -1544,13 +1544,13 @@ async fn upstream_installs(
 /// installed gem `dir`: it hashes to its `beforeHash`, or the patch adds
 /// it and it is not there. A record that lists no file proves nothing.
 async fn is_unpatched(dir: &Path, record: &PatchRecord) -> bool {
-    use socket_patch_core::patch::apply::{verify_file_patch, VerifyStatus};
+    use socket_patch_core::patch::apply::{verify_file_content, VerifyStatus};
 
     if record.files.is_empty() {
         return false;
     }
     for (name, info) in &record.files {
-        let verified = verify_file_patch(dir, name, info).await;
+        let verified = verify_file_content(dir, name, info).await;
         // `Ready` also covers a file the patch adds that is there with
         // other content (apply overwrites it): only its absence proves
         // the copy never got it.

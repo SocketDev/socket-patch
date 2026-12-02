@@ -8,8 +8,8 @@ use socket_patch_core::crawlers::{
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::{
-    apply_package_patch, gem_copy_holds_earlier_patch, verify_file_patch, ApplyFailureCause,
-    ApplyResult, MismatchPolicy, PatchSources, VerifyStatus,
+    apply_package_patch, gem_copy_holds_earlier_patch, verify_file_content, verify_file_patch,
+    ApplyFailureCause, ApplyResult, MismatchPolicy, PatchSources, VerifyStatus,
 };
 use socket_patch_core::patch::apply_lock::LockGuard;
 use socket_patch_core::patch::gem_ext;
@@ -961,8 +961,12 @@ async fn settle_compiled_conda_copies(
             for key in &keys {
                 let files = &tree.patches[key].files;
                 let mut holds_patch = !files.is_empty();
+                // The copy's content: nothing is written to a compiled
+                // build, so an entry's `mode` is not read.
                 for (file_name, file_info) in files {
-                    if verify_file_patch(&path, file_name, file_info).await.status
+                    if verify_file_content(&path, file_name, file_info)
+                        .await
+                        .status
                         != VerifyStatus::AlreadyPatched
                     {
                         holds_patch = false;

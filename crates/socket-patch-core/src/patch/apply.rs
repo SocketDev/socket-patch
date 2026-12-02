@@ -351,6 +351,21 @@ pub(crate) fn mode_excess(meta: &std::fs::Metadata, mode: &FileMode) -> u32 {
 /// cannot read ([`VerifyStatus::UnreadableMode`]).
 pub const UNREADABLE_FILE_MODE: &str = "unreadable_file_mode";
 
+/// The entry of `files` whose `mode` this release cannot read
+/// ([`FileMode::is_readable`]), the first by file name when there are
+/// several. A record with one is never written in place.
+pub(crate) fn unreadable_mode_entry(
+    files: &HashMap<String, PatchFileInfo>,
+) -> Option<(&String, &FileMode)> {
+    files
+        .iter()
+        .filter_map(|(name, info)| {
+            let mode = info.mode.as_ref().filter(|mode| !mode.is_readable())?;
+            Some((name, mode))
+        })
+        .min_by(|(a, _), (b, _)| a.cmp(b))
+}
+
 /// What [`verify_file_patch`] says of a file whose entry has a `mode` this
 /// release cannot read.
 pub(crate) fn unreadable_mode_message(mode: &FileMode) -> String {
@@ -1143,19 +1158,23 @@ impl PackageWrite {
             .zip(mode)
             .and_then(|(meta, mode)| without_excess_write_bits(meta, mode));
         if let Some(perms) = &tightened {
-            attrs.mode = StageMode::Of(perms.clone());
             // A captured write (below) is given the mode its file has when
             // the group commit replaces it, and one that changes no byte is
-            // never written: the bits are cleared here, under the bytes the
-            // file holds now.
+            // never written, so a group commit cannot clear the bits; and
+            // nothing is written for real while one is open. No in-place
+            // apply runs inside one: refuse, rather than report bits
+            // cleared that were not.
             if crate::utils::group_commit::is_capturing(&dest) {
-                let held = std::fs::read(&dest)?;
-                let staged = stage_blocking(&dest, &held, &attrs, StageSync::Now)?;
-                if let Err(e) = staged.commit() {
-                    staged.discard();
-                    return Err(e);
-                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "{}: its permission bits cannot be cleared while the run's writes \
+                         are grouped",
+                        dest.display()
+                    ),
+                ));
             }
+            attrs.mode = StageMode::Of(perms.clone());
         }
         // Inside an open group commit a commit point under its root is
         // captured instead of written (see `utils::group_commit`).
@@ -1876,8 +1895,10 @@ async fn every_file_already_patched(
     if files.is_empty() {
         return false;
     }
+    // A question about the copy's content: nothing is written to such a
+    // build to clear a write bit, so an entry's `mode` is not read.
     for (file_name, file_info) in files {
-        if verify_file_patch(pkg_path, file_name, file_info)
+        if verify_file_content(pkg_path, file_name, file_info)
             .await
             .status
             != VerifyStatus::AlreadyPatched
@@ -1922,6 +1943,28 @@ async fn apply_package_patch_at(
     .await
     {
         result.fail(ApplyFailureCause::SharedStore, store.refusal("patch"));
+        return result;
+    }
+
+    // A record with a file mode this release cannot read is not one it can
+    // apply: the file could not be told patched afterwards. Refused before
+    // anything is verified or written, whatever the files hold, so no
+    // mismatch policy (`--force` included) writes any of its files.
+    if let Some((file_name, mode)) = unreadable_mode_entry(files) {
+        let message = unreadable_mode_message(mode);
+        result.fail(
+            ApplyFailureCause::Coded(UNREADABLE_FILE_MODE),
+            format!("Cannot apply patch: {file_name} - {message}"),
+        );
+        result.files_verified.push(VerifyResult {
+            file: file_name.clone(),
+            status: VerifyStatus::UnreadableMode,
+            message: Some(message),
+            current_hash: None,
+            expected_hash: None,
+            target_hash: None,
+            permissions_only: false,
+        });
         return result;
     }
 

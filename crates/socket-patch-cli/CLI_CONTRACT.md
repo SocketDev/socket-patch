@@ -173,13 +173,23 @@ every entry of a patch that fixes content only, are handled exactly as before.
   excess bits, through the same stage and rename as a content change: a file
   that is hard-linked into a store keeps its other links untouched. A file
   that already holds the patched bytes is replaced with the bytes it holds; it
-  is reported in `files` with `appliedVia: "permissions"`, and needs no blob.
-- Every command that asks whether an installed copy is patched uses the same
-  rule (`apply --check`, `vex`, the hosted stale-install check): a file with
-  the patched bytes and an excess write bit is not applied yet. A committed
-  vendored artifact is judged by its content alone, as before: this tool
-  wrote its files with the modes the patched archive gives them, and the bits
-  git checks out afterwards follow the umask.
+  is reported in `files` with `appliedVia: "permissions"`, and that write
+  reads no blob. (The record's blobs are still expected like any other
+  record's: an `--offline` run without them stops before it applies.)
+- The mode is read only for a copy that is patched where it is installed
+  (agent mode). `apply --check` and `vex` judge such a copy by the same rule
+  as `apply`: a file with the patched bytes and an excess write bit is not
+  applied yet. An entry that fixes a file's permissions alone is no build
+  input of a native gem, so it never starts a rebuild.
+- Hosted and vendored copies are judged by their content alone, exactly as
+  before, whatever `mode` their entries have: a committed vendored artifact,
+  its installed copies, a hosted install and the stale-install checks. Their
+  files come from the patched archive, which gives every file `0644` or
+  `0755`, and the bits an installer or a git checkout leaves on them follow
+  the umask. One consequence: an install made from the upstream release
+  before a permissions-only patch was pinned holds the patched content, so
+  the hosted stale-install check does not see it. Reinstall it (for a gem,
+  `bundle pristine <gem>`).
 - `rollback` and `remove` restore content only. They never give back a write
   bit a patch cleared, so a rolled-back file keeps the tightened mode, and an
   entry whose content the patch did not change has nothing to restore.
@@ -191,11 +201,9 @@ every entry of a patch that fixes content only, are handled exactly as before.
   checked, so its patch is never reported as applied: `apply` fails it
   (`errorCode: apply_failed`, `cause: unreadable_file_mode`) before writing
   any of its files, under `--force` as well, and `apply --check` and `vex`
-  report `unreadable_file_mode` for it. `rollback` and `remove` do not read
-  the `mode` and work as for any other patch, and so does vendoring it (a
-  committed artifact is judged by its content). A hosted patch is pinned and
-  installed as usual, but its installed copy cannot be confirmed, so `vex`
-  does not attest it.
+  report `unreadable_file_mode` for it. `rollback`, `remove`, and hosted and
+  vendored use of the patch do not read the `mode` and work as for any other
+  patch.
 - A release that predates `mode` ignores it and reads an entry with unchanged
   content as already patched. The patch service therefore sends such entries
   only to a client that names the `file-modes` capability (see
