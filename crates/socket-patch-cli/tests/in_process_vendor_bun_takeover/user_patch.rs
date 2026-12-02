@@ -156,6 +156,31 @@ fn bun_rollback_warns_that_a_patch_keyed_by_the_hosted_url_stops_applying() {
         "{detail}"
     );
     assert!(!detail.contains(GRANT_TOKEN), "{detail}");
+
+    // The human runs print the same warning on stderr, as redacted as the
+    // envelope's copy.
+    for command in [&["rollback", "--yes"][..], &["remove", PURL, "--yes"]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write_lockfile_only_hosted_project(root, HOSTED_URL);
+        seed_manifest_and_blob(root);
+        let key = add_user_patch_keyed_by(root, HOSTED_URL);
+        let mut args = command.to_vec();
+        args.extend(["--cwd", root.to_str().unwrap()]);
+        let (code, stdout, stderr) = super::run_cli_env(root, &args, &[]);
+        assert_eq!(code, 0, "{command:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "Warning: package.json `patchedDependencies` has `{}`",
+                shown(&key)
+            )),
+            "{command:?}: {stderr}"
+        );
+        assert!(
+            !stdout.contains(GRANT_TOKEN) && !stderr.contains(GRANT_TOKEN),
+            "{command:?} prints the grant token\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
