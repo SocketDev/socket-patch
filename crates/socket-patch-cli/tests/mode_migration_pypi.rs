@@ -1054,6 +1054,69 @@ async fn pipenv_revendors_to_a_superseding_patch() {
     }
 }
 
+/// #2289: a project patched in agent mode whose venv holds patch A's
+/// bytes (or a file somebody edited), while the manifest names the
+/// superseding patch B and nothing is vendored or hosted yet. The copy is
+/// installed, and vendoring takes no file of it: `vendor` wires the
+/// project to B's wheel, as it does on a checkout with no venv, and leaves
+/// the venv alone. Before the fix it reported `package_not_installed`
+/// ("no installed package found on disk") and exited 1.
+#[tokio::test]
+async fn an_installed_copy_at_other_bytes_is_vendored_not_called_missing() {
+    let lanes: [(&str, StageFn); 4] = [
+        ("requirements", stage_requirements),
+        ("uv", stage_uv),
+        ("poetry", stage_poetry),
+        ("pipenv", stage_pipenv),
+    ];
+    for (lane, stage) in lanes {
+        for edited in [false, true] {
+            let lane = format!("{lane}, edited: {edited}");
+            let (_tmp, root) = project();
+            let files = stage(&root);
+            let venv = root.join("../agent-venv");
+            venv_installed_from_patch_a(&venv);
+            let six = venv
+                .join(if cfg!(windows) {
+                    "Lib/site-packages"
+                } else {
+                    "lib/python3.11/site-packages"
+                })
+                .join("six.py");
+            if edited {
+                std::fs::write(&six, "# edited by hand\n").unwrap();
+            }
+            let held = std::fs::read(&six).unwrap();
+            let extra = [("VIRTUAL_ENV", venv.to_str().unwrap())];
+            stage_manifest_with(&root, UUID_B, PATCHED_B);
+
+            let (code, env) = run_cli(&root, &["vendor"], &extra);
+            assert!(
+                !env.to_string().contains("package_not_installed"),
+                "{lane}: the installed copy is not reported missing: {env:#}"
+            );
+            assert_eq!(code, 0, "{lane}: vendor B: {env:#}");
+            let wired: String = files
+                .iter()
+                .map(|f| std::fs::read_to_string(root.join(f)).unwrap())
+                .collect();
+            assert!(
+                wired.contains(&format!(".socket/vendor/pypi/{UUID_B}/")),
+                "{lane}: wired to B's wheel:\n{wired}"
+            );
+            assert_eq!(std::fs::read(&six).unwrap(), held, "{lane}: the venv");
+
+            let (code, env) = run_cli(&root, &["vendor"], &extra);
+            assert_eq!(code, 0, "{lane}: the re-run: {env:#}");
+            let again: String = files
+                .iter()
+                .map(|f| std::fs::read_to_string(root.join(f)).unwrap())
+                .collect();
+            assert_eq!(again, wired, "{lane}: the re-run changes nothing");
+        }
+    }
+}
+
 /// #1136: a Poetry project whose venv was installed from patch A's
 /// vendored wheel (`poetry install` after the first vendor) still moves to
 /// the superseding patch B: poetry.lock is rewired to B and A's artifact is
