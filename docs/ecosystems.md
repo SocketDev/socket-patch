@@ -5801,6 +5801,22 @@ keeps the gem's own `.gitignore` as shipped. When that still hides a file, the r
 writes the two files says so (`vendor_gem_copy_gitignored`); `git add -f` on the directory
 it names commits the whole copy.
 
+A `.gitattributes` the gem ships inside itself works the same way: for the files below it,
+its rules win over the one written beside the gem. `solargraph` ships `*.rb text eol=lf`
+together with `.rb` files that have CRLF line endings, so git would commit those files with
+LF and every clone would hold other bytes than the vendor ledger records. Vendored mode
+empties each such file whose rules turn a conversion on for a file of the gem
+(`vendor_gem_gitattributes_neutralized` names them): `text` in any form but `-text`, a
+`filter` or a `working-tree-encoding` with a value, and `ident`. One that converts nothing
+(`merge=ours`, `eol` without `text`, a pattern that matches no file of the gem) and one the
+patch itself changes are kept as they are.
+
+A gem that 5.2.0 or earlier vendored keeps such a `.gitattributes` as shipped, and `repair`
+restores it that way. Each vendored run over the copy says so
+(`vendor_gem_copy_gitattributes`). To fix it, delete the directory the warning names, run
+`socket-patch scan --mode vendored` again and commit the result: the copy is vendored afresh
+with the file emptied.
+
 ## Ruby gems: gems vendored mode refuses
 
 Vendored mode rewrites one top-level `gem` line to a `path:` source, and Bundler builds nothing
