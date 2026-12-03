@@ -265,3 +265,7 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - "failed integrity verification (sha512 integrity mismatch: lockfile records …)" when a vendored scan moves a gem to a newer fix served by two stand-in instances for one gem: the stand-in answers `/artifacts/<uuid>/<file>` by file name, so the older instance served its bytes for the newer uuid. Route artifacts by uuid. (12-03)
 - A hosted re-scan against a patch server on another host or port than the one the Gemfile pins ("already pins it through a host this run was not given"): by design; keep the mock's port when it restarts. (12-03)
 - `socket-patch.vendor.json` changes (`vendoredAt`) after a rollback followed by a new vendored scan: a new vendoring, not a re-run. (12-03)
+- `.socket-stage-Gemfile-<uuid>` / `.socket-stage-Gemfile.lock-<uuid>` files left in the project root by an interrupted hosted scan: covered by #2337 (12-03).
+- "1 package has a newer patch available" on every agent re-scan of a patched platform gem (`updates[]` names another build's patch of the same fix): covered by #2370 (12-03).
+- After a hosted scan was interrupted (#2484), a plain `bundle install` followed by `rollback` returns a lock with the gem's `ruby` build and `mini_portile2` added: Bundler's own resolve from the patch registry wrote them, not socket-patch (12-03).
+- A vendored tree that looks uncommitted after `git add -A 2>&1 | head`: the closed pipe kills `git add`. Redirect its output to a file (12-03).
