@@ -1,9 +1,13 @@
 # PDM compatibility and production backtests
 
 `socket-patch` supports hosted and vendored Python patches in the `pdm.lock`
-generations PDM has written since the lock gained per-file hashes, plus agent
+generations PDM has written since the lock gained per-file hashes, up to
+PDM 2.29.7, plus agent
 mode (in-place patching of the project's environment) on every release that
-records a supported lock. The tests use real PDM releases bootstrapped with uv,
+records a supported lock. The `4.6.0` lock that PDM 2.29.8 and later write is
+refused by both modes, which are Experimental for PDM from socket-patch 5.2.0
+(see the [v5 support tiers](../ecosystems.md#v5-support-tiers)).
+The tests use real PDM releases bootstrapped with uv,
 real PyPI artifacts, and the public Socket patch service. Successful rewriting
 alone is not an installation result: the backtest reinstalls from the rewritten
 lock and compares the installed bytes with the published patch.

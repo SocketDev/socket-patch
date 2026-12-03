@@ -124,6 +124,7 @@ Every event has these fields:
 | `context.version` | The Socket Patch version |
 | `context.platform`, `context.arch` | Operating system and CPU architecture (for example `linux`, `x86_64`) |
 | `context.command` | The subcommand (`scan`, `apply`, …) |
+| `context.ci` | `true` when the run is in CI: `CI` is set to anything but empty, `0` or `false`, or `GITHUB_ACTIONS` is set. It does not say which provider, repository or job |
 | `context.channel` | How this copy of Socket Patch was installed: `npm`, `cargo`, `homebrew`, `pypi` or `launcher_cache` when the binary sits where that tool puts it, and `standalone` for anywhere else (the install script, a downloaded binary, a container image). It names the channel only, never the path, and is left out when the binary cannot read its own location |
 | `metadata` | The per-event fields in the table below, and nothing else |
 | `error.type`, `error.message` | Failure events only. URLs in the message are redacted (credentials, grant tokens, signed query values), your home directory is replaced by `~`, and a message longer than 1,000 characters is cut. The message can still quote a package name or a path in the project |
@@ -157,9 +158,10 @@ patch fails to apply, or is rolled back, far more often than the others:
 
 | Field | Value |
 | --- | --- |
-| `patches` | Up to 50 entries, failed ones first. Each is `{uuid, ecosystem, mode, outcome}`: the patch UUID, the ecosystem name (`npm`, `pypi`, …), the mode it was patched in (`agent`, `hosted`, `vendored`), and what the run did (`applied`, `downloaded`, `rolled_back`, `removed`, `verified` on a dry run, `skipped`, `failed`). A `skipped` or `failed` entry adds `code`, the reason code `--json` reports (for example `already_patched`) |
+| `patches` | Up to 50 entries, failed ones first. Each is `{uuid, ecosystem, mode, outcome}`: the patch UUID, the ecosystem name (`npm`, `pypi`, …), the mode it was patched in (`agent`, `hosted`, `vendored`), and what the run did (`applied`, `downloaded`, `rolled_back`, `removed`, `rebuilt`, `verified` on a dry run, `skipped`, `failed`). A `skipped` or `failed` entry adds `code`, the reason code `--json` reports (for example `already_patched`) |
 | `patches_truncated` | `true` when the run acted on more than 50 patches |
 | `outcomes` | How many patches ended each way, over the whole run |
+| `failure_codes` | How many failed patches had each `code`, over the whole run; left out when none failed |
 | `ecosystems`, `modes` | The distinct ecosystems and modes of those patches |
 
 A patch UUID is Socket's identifier for one patch, and each patch is for one
