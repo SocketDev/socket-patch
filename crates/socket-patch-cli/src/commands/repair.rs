@@ -519,6 +519,24 @@ fn format_cleanup_summary(results: &[(ArtifactNoun, CleanupResult)], dry_run: bo
     format_all_in_use(&checked, total)
 }
 
+/// Did the vendored leg of a wet run restore files under `.socket/vendor/`
+/// (`events` are its own)? A vendored artifact downloaded again (a
+/// `rebuilt` event with `details.redownloaded`, which a dry run never
+/// records), or the `.gitignore` / `.gitattributes` beside one (the
+/// `vendor_git_metadata_written` advisory). Either leaves files to commit.
+/// The other `rebuilt` events (a stray file swept from a JVM tree, a Bun
+/// workspace member's copy) are no such restore.
+fn restored_vendor_files(events: &[PatchEvent]) -> bool {
+    events.iter().any(|e| {
+        let redownloaded = || {
+            let details = e.details.as_ref();
+            details.is_some_and(|d| d["redownloaded"] == serde_json::json!(true))
+        };
+        (e.action == PatchAction::Rebuilt && redownloaded())
+            || e.error_code.as_deref() == Some(socket_patch_core::vendor::GIT_METADATA_WRITTEN)
+    })
+}
+
 /// The closing line of a human repair run. `offline_unrestored` counts the
 /// missing or corrupt blobs `--offline` left as they were. `other_failure`
 /// is a failure recorded elsewhere in the run (a vendored artifact that
@@ -892,6 +910,14 @@ async fn repair_inner(
                 println!();
             }
             println!("{line}");
+        }
+        // Files restored under `.socket/vendor/` are in this checkout
+        // alone until they are committed: a fresh clone still fails
+        // `vendor --check` (#2471).
+        if restored_vendor_files(&env.events[vendored_since..]) {
+            for line in crate::ui::next_steps_restored() {
+                println!("{line}");
+            }
         }
     }
 
@@ -1506,6 +1532,29 @@ mod tests {
              Would remove 1 unused package archive (2 B freed)\n\
              Unused package archives:\n  - 4444.tar.gz"
         );
+    }
+
+    /// #2471: the commit step follows a run whose vendored leg restored
+    /// files, and no other.
+    #[test]
+    fn restored_vendor_files_reads_rebuilds_and_written_metadata() {
+        let purl = "pkg:gem/rack@3.2.9";
+        let rebuilt = PatchEvent::new(PatchAction::Rebuilt, purl)
+            .with_details(serde_json::json!({"path": "p", "redownloaded": true}));
+        // A stray file swept from a JVM tree: nothing restored.
+        let swept = PatchEvent::new(PatchAction::Rebuilt, purl)
+            .with_details(serde_json::json!({"unindexedRemoved": ["x"]}));
+        let written = PatchEvent::new(PatchAction::Skipped, purl).with_reason(
+            socket_patch_core::vendor::GIT_METADATA_WRITTEN,
+            "restored the pair",
+        );
+        let preview = PatchEvent::new(PatchAction::Verified, purl);
+        let other =
+            PatchEvent::new(PatchAction::Skipped, purl).with_reason("cargo_version_tagged", "x");
+        assert!(restored_vendor_files(std::slice::from_ref(&rebuilt)));
+        assert!(restored_vendor_files(&[other.clone(), written]));
+        assert!(!restored_vendor_files(&[preview, other, swept]));
+        assert!(!restored_vendor_files(&[]));
     }
 
     #[test]

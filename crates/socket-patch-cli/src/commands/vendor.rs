@@ -840,7 +840,8 @@ fn advisory_tier(code: &str) -> AdvisoryTier {
         | "vendor_would_revert_redirect"
         | "vendor_takeover_reverted_redirect"
         | "cargo_wiring_migrated"
-        | "cargo_version_tagged" => AdvisoryTier::Note,
+        | "cargo_version_tagged"
+        | vendor::GIT_METADATA_WRITTEN => AdvisoryTier::Note,
         _ => AdvisoryTier::Warning,
     }
 }
@@ -928,6 +929,26 @@ fn vendored_packages(env: &Envelope) -> u32 {
         }))
 }
 
+/// The packages whose files under `.socket/vendor/` a wet run restored
+/// without vendoring them anew: a copy the run downloaded again (the
+/// `rebuilt` event), or the uuid dir's `.gitignore` / `.gitattributes`
+/// (the `vendor_git_metadata_written` advisory). Both leave files to
+/// commit behind a package the run reports as already vendored (#2471).
+/// The events of one package carry one purl, so each counts once.
+fn restored_packages(env: &Envelope) -> u32 {
+    let restored = |e: &&PatchEvent| {
+        e.action == PatchAction::Rebuilt
+            || e.error_code.as_deref() == Some(vendor::GIT_METADATA_WRITTEN)
+    };
+    let purls: HashSet<&str> = env
+        .events
+        .iter()
+        .filter(restored)
+        .filter_map(|e| e.purl.as_deref())
+        .collect();
+    purls.len() as u32
+}
+
 /// Per-outcome counts behind the human vendor summary line.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct VendorTally {
@@ -940,6 +961,11 @@ struct VendorTally {
     /// Every other skip.
     skipped: u32,
     failed: u32,
+    /// Packages whose files under `.socket/vendor/` this run restored
+    /// without vendoring them anew ([`restored_packages`]). They are
+    /// counted by their outcome as well (as a rule, already vendored), and
+    /// the summary must not call the run a no-op.
+    restored: u32,
 }
 
 impl VendorTally {
@@ -977,6 +1003,7 @@ impl VendorTally {
                 .summary
                 .failed
                 .saturating_sub(repeats(PatchAction::Failed)),
+            restored: restored_packages(env),
         }
     }
 }
@@ -991,7 +1018,15 @@ fn format_vendor_summary(dry_run: bool, t: &VendorTally) -> String {
         } else {
             format!("All {} packages are", t.already)
         };
-        return format!("{all} already vendored; nothing to do.");
+        // A run that restored files of a vendored copy did something,
+        // and left files to commit.
+        return match t.restored {
+            0 => format!("{all} already vendored; nothing to do."),
+            _ if t.already == 1 => {
+                format!("{all} already vendored; restored its files under .socket/vendor/.")
+            }
+            n => format!("{all} already vendored; restored files of {n} under .socket/vendor/."),
+        };
     }
     let verb = if dry_run { "Would vendor" } else { "Vendored" };
     let mut line = format!(
@@ -1007,6 +1042,13 @@ fn format_vendor_summary(dry_run: bool, t: &VendorTally) -> String {
         if n > 0 {
             line.push_str(&format!("; {n} {what}"));
         }
+    }
+    // A clause of its own: the package may be one the run then failed.
+    if t.restored > 0 {
+        line.push_str(&format!(
+            "; restored files of {} under .socket/vendor/",
+            t.restored
+        ));
     }
     line.push('.');
     line
@@ -4814,6 +4856,16 @@ pub(crate) async fn vendor_records_reusing(
                             for warning in &warnings {
                                 record_warning(env, candidate, warning, common);
                             }
+                            // Said as `repair` says it: the package is
+                            // reported as already vendored below, and the
+                            // files this put back are to be committed (#2471).
+                            if !common.json && !common.silent {
+                                println!(
+                                    "Redownloaded {} ({})",
+                                    normalize_purl(candidate),
+                                    entry.artifact.path
+                                );
+                            }
                             env.record(PatchEvent::new(PatchAction::Rebuilt, candidate.clone()).with_details(serde_json::json!({"redownloaded": true, "path": entry.artifact.path})));
                         }
                         Err(detail) => {
@@ -5406,6 +5458,16 @@ fn print_vendor_closing(
             .filter_map(|e| e.purl.as_deref())
             .collect();
         for line in lines(&vendored) {
+            println!("{line}");
+        }
+    }
+    // Nothing was vendored anew, but files of a vendored copy were
+    // restored: the lockfiles and the installed packages are as they were,
+    // and the restored files still have to be committed (#2471). A run
+    // that vendored something names `.socket/vendor/` in its own commit
+    // step below.
+    if env.summary.applied == 0 && tally.restored > 0 && !common.dry_run && next_steps {
+        for line in crate::ui::next_steps_restored() {
             println!("{line}");
         }
     }
@@ -9557,7 +9619,104 @@ mod ui_format_tests {
             not_installed,
             skipped,
             failed,
+            restored: 0,
         }
+    }
+
+    /// #2471: a run that restored files of a copy that was already vendored
+    /// (its uuid dir's git metadata, or the copy downloaded again) is not
+    /// a no-op: the summary says what it restored, in every shape of the
+    /// line.
+    #[test]
+    fn vendor_summary_names_restored_files_instead_of_nothing_to_do() {
+        let restored = |already, restored| VendorTally {
+            restored,
+            ..tally(0, already, 0, 0, 0)
+        };
+        assert_eq!(
+            format_vendor_summary(false, &restored(3, 3)),
+            "All 3 packages are already vendored; restored files of 3 under .socket/vendor/."
+        );
+        assert_eq!(
+            format_vendor_summary(false, &restored(3, 1)),
+            "All 3 packages are already vendored; restored files of 1 under .socket/vendor/."
+        );
+        assert_eq!(
+            format_vendor_summary(false, &restored(1, 1)),
+            "1 package is already vendored; restored its files under .socket/vendor/."
+        );
+        let mixed = VendorTally {
+            restored: 1,
+            ..tally(1, 2, 0, 0, 1)
+        };
+        assert_eq!(
+            format_vendor_summary(false, &mixed),
+            "Vendored 1 package; 2 already vendored; 1 failed; restored files of 1 under \
+             .socket/vendor/."
+        );
+        // Restored, then refused: no package is in sync, and the restore
+        // is still said.
+        let failed = VendorTally {
+            restored: 1,
+            ..tally(0, 0, 0, 0, 1)
+        };
+        assert_eq!(
+            format_vendor_summary(false, &failed),
+            "Vendored 0 packages; 1 failed; restored files of 1 under .socket/vendor/."
+        );
+    }
+
+    /// The tally counts a package once however many of its events say
+    /// files were restored: the `rebuilt` event of a copy downloaded again
+    /// and the advisory for the uuid dir's git metadata. A gem vendored as
+    /// platform gems carries both under the patch it was vendored through.
+    #[test]
+    fn tally_counts_each_package_with_restored_files_once() {
+        let written = |env: &mut Envelope, purl: &str| {
+            let detail = vendor::git_metadata_written_detail(".socket/vendor/gem/u", "x@1");
+            push_advisory_event(
+                env,
+                purl,
+                &VendorWarning::new(vendor::GIT_METADATA_WRITTEN, detail),
+            );
+        };
+        let in_sync = |env: &mut Envelope, purl: &str| {
+            env.record(
+                PatchEvent::new(PatchAction::Skipped, purl)
+                    .with_reason("already_vendored", "in sync"),
+            );
+        };
+        let mut env = Envelope::new(Command::Vendor);
+        // Downloaded again and given its metadata: one package.
+        env.record(PatchEvent::new(PatchAction::Rebuilt, "pkg:gem/a@1"));
+        written(&mut env, "pkg:gem/a@1");
+        in_sync(&mut env, "pkg:gem/a@1");
+        // Metadata alone.
+        written(&mut env, "pkg:gem/b@1");
+        in_sync(&mut env, "pkg:gem/b@1");
+        // Untouched.
+        in_sync(&mut env, "pkg:gem/c@1");
+        let counted = VendorTally::from_envelope(&env, false, 0);
+        assert_eq!(
+            counted,
+            VendorTally {
+                restored: 2,
+                ..tally(0, 3, 0, 0, 0)
+            }
+        );
+        assert_eq!(
+            format_vendor_summary(false, &counted),
+            "All 3 packages are already vendored; restored files of 2 under .socket/vendor/."
+        );
+    }
+
+    /// The advisory is a note (the run did its job), not a warning.
+    #[test]
+    fn git_metadata_written_prints_as_a_note() {
+        let detail = vendor::git_metadata_written_detail(".socket/vendor/gem/u", "rack@3.2.9");
+        let line = format_advisory(vendor::GIT_METADATA_WRITTEN, &detail, false).unwrap();
+        assert!(line.starts_with("Note: restored .socket/vendor/gem/u/.gitignore and "));
+        assert!(line.ends_with("Commit them with the rest of .socket/vendor/"));
     }
 
     #[test]

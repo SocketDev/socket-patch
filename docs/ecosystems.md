@@ -5796,7 +5796,9 @@ before anything is downloaded, and so is a gem with a file git would still leave
 the copy is written.
 
 A gem that an earlier release vendored has neither file. The next vendored run, or
-`repair`, writes them; commit them with the rest of `.socket/vendor/`. Such a copy also
+`repair`, writes them; commit them with the rest of `.socket/vendor/`. The run names the two
+files (`vendor_git_metadata_written`) and ends with that commit as its next step, as does a
+run that downloads a copy again to restore files git left out of a clone. Such a copy also
 keeps the gem's own `.gitignore` as shipped. When that still hides a file, the run that
 writes the two files says so (`vendor_gem_copy_gitignored`); `git add -f` on the directory
 it names commits the whole copy.

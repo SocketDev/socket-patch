@@ -4373,7 +4373,7 @@ fn gem_vendor_and_repair_name_the_files_they_restore_and_the_commit() {
         for file in &metadata {
             assert!(proj.join(file).is_file(), "{what}: {file} is back");
             assert!(
-                stderr.contains(&format!("wrote {}", metadata[0])) && stderr.contains(file),
+                stderr.contains(&format!("restored {}", metadata[0])) && stderr.contains(file),
                 "{what} names {file}.\nstdout:\n{stdout}\nstderr:\n{stderr}"
             );
         }
@@ -4388,7 +4388,7 @@ fn gem_vendor_and_repair_name_the_files_they_restore_and_the_commit() {
     };
     let assert_quiet = |what: &str, stdout: &str, stderr: &str| {
         assert!(
-            !stdout.contains("Next steps:") && !stderr.contains("wrote "),
+            !stdout.contains("Next steps:") && !stderr.contains("restored "),
             "{what} restored nothing.\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     };

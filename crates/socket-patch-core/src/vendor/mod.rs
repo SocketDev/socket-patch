@@ -810,6 +810,21 @@ impl RevertOpts {
     }
 }
 
+/// A run over a copy that was already in place wrote the uuid dir's
+/// `.gitignore` or `.gitattributes` (missing, as on a copy an earlier
+/// release vendored, or changed): files the project has yet to commit,
+/// from a run that otherwise had nothing to do (#2471).
+pub const GIT_METADATA_WRITTEN: &str = "vendor_git_metadata_written";
+
+/// `uuid_dir_rel` is the uuid dir, `what` the vendored package.
+pub fn git_metadata_written_detail(uuid_dir_rel: &str, what: &str) -> String {
+    format!(
+        "restored {uuid_dir_rel}/.gitignore and {uuid_dir_rel}/.gitattributes (one or both \
+         were missing or changed): they keep the project's ignore rules and filters off the \
+         vendored copy of {what}. Commit them with the rest of .socket/vendor/"
+    )
+}
+
 /// Warning code for a recorded lock entry that no longer exists at revert
 /// time (the dependency was removed). See [`RevertOutcome::lock_entry_removed`].
 pub const LOCK_ENTRY_REMOVED_CODE: &str = "vendor_lock_entry_removed";
