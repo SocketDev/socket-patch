@@ -5442,8 +5442,7 @@ async fn lockfile_resolved(common: &GlobalArgs, unmatched: &[String]) -> HashSet
         return HashSet::new();
     }
     let ctx = crate::commands::context::ProjectContext::new(common);
-    let entries = &ctx.locks().await.entries;
-    let lock_purls: HashSet<PurlKey> = entries.iter().map(|e| PurlKey::new(&e.purl)).collect();
+    let lock_purls = ctx.lock_resolved().await;
     unmatched
         .iter()
         .filter(|p| lock_resolution_is_calm(p) && lock_purls.contains(&PurlKey::new(p)))

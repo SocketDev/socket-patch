@@ -876,6 +876,64 @@ async fn scan_global_prune_keeps_the_projects_entries() {
     assert_eq!(blob_count(&project), 4, "the kept records keep their blobs");
 }
 
+/// The project's Bundler lock names a gem only by its precompiled
+/// platform builds (no `ruby` entry). The lock still resolves that gem, so
+/// a global prune keeps its records like any other lockfile-listed entry
+/// of the project (#2452).
+#[tokio::test]
+#[serial]
+async fn scan_global_prune_keeps_a_gem_the_project_locks_only_as_platform_builds() {
+    let server = MockServer::start().await;
+    mock_batch_empty(&server).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("Gemfile"),
+        "source 'https://rubygems.org'\ngem 'nokogiri', '1.19.7'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("Gemfile.lock"),
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    \
+         nokogiri (1.19.7-arm64-darwin)\n    nokogiri (1.19.7-x86_64-linux-gnu)\n\n\
+         PLATFORMS\n  arm64-darwin\n  x86_64-linux\n\nDEPENDENCIES\n  nokogiri (= 1.19.7)\n\n\
+         BUNDLED WITH\n   2.6.9\n",
+    )
+    .unwrap();
+    write_record_with_blobs(
+        &project,
+        &[
+            "pkg:gem/nokogiri@1.19.7?platform=arm64-darwin",
+            "pkg:gem/nokogiri@1.19.7?platform=x86_64-linux-gnu",
+            "pkg:gem/installed-nowhere@1.0.0",
+        ],
+    );
+    let global_root = tmp.path().join("global/lib");
+    write_npm_package(&global_root, "global-pkg", "2.0.0");
+    let global = global_root.join("node_modules");
+
+    for dry_run in [true, false] {
+        let mut args = default_args(&project);
+        args.common.api_url = Some(server.uri());
+        args.common.global_prefix = Some(global.clone());
+        args.common.dry_run = dry_run;
+        args.prune = true;
+        assert_eq!(run_scrubbed(args).await, 0);
+    }
+
+    assert_eq!(
+        manifest_purls(&project),
+        [
+            "pkg:gem/nokogiri@1.19.7?platform=arm64-darwin",
+            "pkg:gem/nokogiri@1.19.7?platform=x86_64-linux-gnu",
+        ],
+        "a global prune keeps the builds the project's lock names"
+    );
+    assert_eq!(blob_count(&project), 4, "the kept records keep their blobs");
+}
+
 /// A prune whose manifest rewrite fails has pruned nothing: the manifest on
 /// disk still names every entry, so their blobs must survive the sweep.
 #[cfg(unix)]

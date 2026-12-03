@@ -71,6 +71,27 @@ pub fn package_names(purls: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// [`package_names`] for a listing with one entry per patch record, where
+/// the platform builds of one gem release are entries of their own: a name
+/// that would repeat carries its build, `nokogiri@1.19.7 (arm64-darwin)`.
+pub fn build_names(purls: &[&str]) -> Vec<String> {
+    use socket_patch_core::utils::purl::purl_qualifier;
+    let names = package_names(purls);
+    let repeats = |name: &String| names.iter().filter(|other| *other == name).count() > 1;
+    names
+        .iter()
+        .zip(purls)
+        .map(|(name, purl)| {
+            let build = purl_qualifier(purl, "platform")
+                .filter(|platform| purl.starts_with("pkg:gem/") && !platform.is_empty());
+            match build {
+                Some(platform) if repeats(name) => format!("{name} ({platform})"),
+                _ => name.clone(),
+            }
+        })
+        .collect()
+}
+
 /// `items` for a sentence, the first `shown` of them named: `a, b, c and
 /// 5 more`.
 pub fn folded(items: &[String], shown: usize) -> String {
@@ -360,6 +381,38 @@ mod tests {
         );
         assert_eq!(package_names(&["not a purl"]), ["not a purl"]);
         assert!(package_names(&[]).is_empty());
+    }
+
+    /// The builds of one gem release are told apart; a name that is
+    /// listed once stays as it is.
+    #[test]
+    fn builds_of_one_release_are_named_with_their_platform() {
+        assert_eq!(
+            build_names(&[
+                "pkg:gem/nokogiri@1.19.7?platform=arm64-darwin",
+                "pkg:gem/nokogiri@1.19.7?platform=ruby",
+                "pkg:gem/rack@3.2.9?platform=ruby",
+            ]),
+            [
+                "nokogiri@1.19.7 (arm64-darwin)",
+                "nokogiri@1.19.7 (ruby)",
+                "rack@3.2.9"
+            ]
+        );
+        // Named by purl beside another ecosystem, and still told apart.
+        assert_eq!(
+            build_names(&[
+                "pkg:gem/ffi@1.17.0?platform=x86_64-linux-gnu",
+                "pkg:gem/ffi@1.17.0",
+                "pkg:npm/b@2.0.0",
+            ]),
+            [
+                "pkg:gem/ffi@1.17.0 (x86_64-linux-gnu)",
+                "pkg:gem/ffi@1.17.0",
+                "pkg:npm/b@2.0.0"
+            ]
+        );
+        assert_eq!(build_names(&["pkg:npm/a@1.0.0"]), ["a@1.0.0"]);
     }
 
     /// One rule for the severity and the ids of a set of advisories,
