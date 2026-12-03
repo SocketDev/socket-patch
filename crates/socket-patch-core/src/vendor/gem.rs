@@ -771,9 +771,27 @@ async fn gem_prelude(
             // runs second so a hash mismatch short-circuits it.
             copy_ok = match locked.platforms.as_slice() {
                 [] => {
-                    copy_matches_after_hashes(&copy_dir, &files_beside_stub(&record.files, name))
-                        .await
-                        && stub_gemspec_valid(&copy_dir, name).await
+                    let held = files_beside_stub(&record.files, name);
+                    let tree_ok = match held.is_empty() && !record.files.is_empty() {
+                        // The patch names the stub's path alone, so no file
+                        // of the copy is left to hash: the ledger's
+                        // inventory vouches for the copy, or nothing does.
+                        true => {
+                            let inventory = recorded_copy(project_root, &record.uuid, &copy_rel)
+                                .await
+                                .and_then(|entry| entry.artifact.file_inventory);
+                            match inventory {
+                                Some(inventory) => {
+                                    super::verify::verify_dir_inventory(&copy_dir, &inventory, None)
+                                        .await
+                                        .is_ok()
+                                }
+                                None => false,
+                            }
+                        }
+                        false => copy_matches_after_hashes(&copy_dir, &held).await,
+                    };
+                    tree_ok && stub_gemspec_valid(&copy_dir, name).await
                 }
                 platforms => {
                     let recorded = recorded_copy(project_root, &record.uuid, &copy_rel).await;
@@ -1040,11 +1058,16 @@ pub(super) fn is_platform_dir_name(platform: &str) -> bool {
 /// from is held to every file of the patch before the stub is written
 /// ([`gem_service_copy`], [`stage_platform_builds`]); afterwards the stub's
 /// own bytes are for [`stub_gemspec_valid`] and the ledger's inventory.
+/// The path is matched exactly, as the gem's name spells it.
 pub(super) fn files_beside_stub<'f>(
     files: &'f HashMap<String, PatchFileInfo>,
     name: &str,
 ) -> std::borrow::Cow<'f, HashMap<String, PatchFileInfo>> {
-    let is_stub = |key: &str| normalize_file_path(key).strip_suffix(".gemspec") == Some(name);
+    // A name that is no plain gem token (one with a `/` would name a file
+    // below the root) names no stub: nothing is left out.
+    let is_stub = |key: &str| {
+        is_plain_gem_token(name) && normalize_file_path(key).strip_suffix(".gemspec") == Some(name)
+    };
     match files.keys().any(|key| is_stub(key)) {
         false => std::borrow::Cow::Borrowed(files),
         true => std::borrow::Cow::Owned(
@@ -1389,7 +1412,7 @@ pub async fn vendor_gem_builds<'a>(
                 ));
             }
             return done(
-                already_patched_result(purl, copy_dir, &record.files),
+                already_patched_result(purl, copy_dir, &files_beside_stub(&record.files, name)),
                 None,
                 warnings,
             );
@@ -1475,7 +1498,7 @@ pub async fn vendor_gem_builds<'a>(
             };
         }
         return done(
-            super::common::preview_result(purl, copy_dir, &record.files),
+            super::common::preview_result(purl, copy_dir, &files_beside_stub(&record.files, name)),
             None,
             Vec::new(),
         );
@@ -1808,8 +1831,9 @@ pub(super) async fn gem_service_copy(
     let policy = ServicePolicy::Refused;
 
     // Extract the patched `.gem`'s data.tar.gz into a STAGE sibling, add the
-    // stub as `<name>.gemspec` (a `.gem`'s data.tar.gz never carries one —
-    // the gemspec lives in metadata.gz), and swap it into the copy dir only
+    // stub as `<name>.gemspec` (a path source needs one: a `.gem` carries
+    // its gemspec in metadata.gz, and a `<name>.gemspec` among its files is
+    // whatever the gem's repository had), and swap it into the copy dir only
     // once fully verified — a failure then leaves any pre-existing (possibly
     // live-wired) copy untouched and no husk behind.
     let stage = stage_dir_for(copy_dir);
@@ -2591,7 +2615,8 @@ async fn materialise_patched_copy(
             ),
         ));
     }
-    Ok((already_patched_result(purl, copy_dir, &record.files), built))
+    let held = files_beside_stub(&record.files, name);
+    Ok((already_patched_result(purl, copy_dir, &held), built))
 }
 
 /// Revert a gem vendor entry: restore the Gemfile line / delete the managed
@@ -10586,6 +10611,48 @@ mod tests {
             verify(&root, &unrecorded, &nested).await,
             Err("file_not_found".to_string())
         );
+        // Nor does a name that is no plain gem token leave a file out.
+        assert_eq!(files_beside_stub(&nested.files, "spec/rack").len(), 2);
+        assert_eq!(files_beside_stub(&nested.files, "rack").len(), 2);
+        assert_eq!(files_beside_stub(&full.files, "rack").len(), 1);
+    }
+
+    /// A re-run over a copy whose patch names nothing but the gem's own
+    /// `<name>.gemspec` has no patched file to hash: the copy is in sync
+    /// while it matches the ledger's inventory, and is rebuilt when a file
+    /// of it changed or the ledger has no inventory.
+    #[tokio::test]
+    async fn a_rerun_holds_a_copy_with_only_its_stub_to_the_inventory() {
+        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let mut record = naming_own_gemspec(record, SHIPPED_GEMSPEC);
+        record.files.retain(|file, _| file == "rack.gemspec");
+        let gem = make_gem(&[("lib/rack.rb", PATCHED), ("rack.gemspec", SHIPPED_GEMSPEC)]);
+        let (sri, stub_sri) = (sri_sha512(&gem), sri_sha512(SERVICE_STUB));
+        let server = wiremock::MockServer::start().await;
+        mount_gem_granted(&server, &gem, &sri, Some((SERVICE_STUB, &stub_sri))).await;
+        let cfg = gem_service_cfg(&server.uri(), VendorSource::Service, false);
+        let rerun = || run_vendor_service(&root, &blobs, &installed, &record, &cfg);
+        let rebuilt = |warnings: &[VendorWarning]| {
+            warnings.iter().any(|w| w.code == "vendor_artifact_rebuilt")
+        };
+
+        let (result, entry, _) = unwrap_done(rerun().await);
+        assert!(result.success, "{:?}", result.error);
+        let entry = entry.expect("a ledger entry");
+        assert!(entry.artifact.file_inventory.is_some());
+
+        // No ledger entry yet: nothing vouches for the copy.
+        let (_, _, warnings) = unwrap_done(rerun().await);
+        assert!(rebuilt(&warnings), "{warnings:?}");
+
+        crate::vendor::test_support::persist(&root, PURL, entry).await;
+        let (_, again, warnings) = unwrap_done(rerun().await);
+        assert!(again.is_none() && warnings.is_empty(), "{warnings:?}");
+
+        tokio::fs::write(copy_lib(&root), PRISTINE).await.unwrap();
+        let (_, _, warnings) = unwrap_done(rerun().await);
+        assert!(rebuilt(&warnings), "{warnings:?}");
+        assert_eq!(tokio::fs::read(copy_lib(&root)).await.unwrap(), PATCHED);
     }
 
     /// `auto` + the same layout mismatch warns and falls back to the local

@@ -156,7 +156,10 @@ pub async fn vendored_jar_versioned_copies(
 }
 
 /// `Ok(())` iff every `record.files` entry hashes to its `afterHash` inside
-/// the vendored artifact named by `entry`. The error is a stable routing tag
+/// the vendored artifact named by `entry`. One entry is left out for a
+/// vendored tree of a gem: the gem's own `<name>.gemspec`, where the tree
+/// carries the stub gemspec (`gem::files_beside_stub`); the ledger's
+/// inventory covers that file. The error is a stable routing tag
 /// (see module docs) compatible with `vex::verify::FailedPatch.reason`.
 pub async fn verify_vendored_patch_record(
     project_root: &Path,
@@ -1191,8 +1194,9 @@ async fn untagged_manifest_sha256(dir: &Path, uuid: &str) -> Option<String> {
 /// routing tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactHealth {
-    /// Exists and every record file hashes to its afterHash (and, for
-    /// file-shaped artifacts, the whole file matches the ledger sha256).
+    /// Exists and every record file hashes to its afterHash, as
+    /// [`verify_vendored_patch_record`] holds the artifact to them (and,
+    /// for file-shaped artifacts, the whole file matches the ledger sha256).
     Healthy,
     /// Nothing at the artifact path: rebuildable.
     Missing,
