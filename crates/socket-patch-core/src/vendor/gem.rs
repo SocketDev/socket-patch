@@ -12784,6 +12784,17 @@ mod tests {
         }
 
         fn git(root: &Path, args: &[&str]) {
+            git_with_autocrlf(root, "false", args);
+        }
+
+        /// Clone the commit of `root` into `dest`, checked out under
+        /// `core.autocrlf` = `autocrlf`.
+        fn clone(root: &Path, autocrlf: &str, dest: &Path) {
+            let dest = dest.to_string_lossy();
+            git_with_autocrlf(root, autocrlf, &["clone", "-q", ".", &dest]);
+        }
+
+        fn git_with_autocrlf(root: &Path, autocrlf: &str, args: &[&str]) {
             let git = crate::utils::process::resolve_tool("git").expect("git");
             let out = std::process::Command::new(git)
                 .arg("-C")
@@ -12791,7 +12802,8 @@ mod tests {
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_SYSTEM", "/dev/null")
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
+                .args(["-c", &format!("core.autocrlf={autocrlf}")])
+                .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .output()
                 .expect("git runs");
@@ -12984,6 +12996,167 @@ mod tests {
                 .await
                 .expect("restore");
             emptied(&copy(&root));
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+        }
+
+        /// #2483: a `.gitattributes` the gem ships (solargraph's
+        /// `*.rb text eol=lf`, over files with CRLF line endings) wins over
+        /// the uuid dir's `* -text` for the files below it, so git commits
+        /// other bytes than the ledger records and every clone fails the
+        /// check. Each one whose rules convert a file of the copy is
+        /// emptied in it, at any depth, and reported once. One that
+        /// converts nothing (`merge=ours`, a rule that matches no file) and
+        /// one the patch rewrites keep their bytes. A clone of the commit
+        /// holds the recorded bytes, with and without `core.autocrlf`, a
+        /// second run is in sync, and `repair`'s restore reproduces the
+        /// same tree.
+        #[tokio::test]
+        async fn a_gitattributes_the_gem_ships_is_emptied_in_the_copy() {
+            const CRLF: &str = "lib/rack/crlf.rb";
+            const NESTED: &str = "bin/.gitattributes";
+            const TOOL: &str = "bin/tool";
+            const MERGE: &str = "lib/rack/.gitattributes";
+            const MERGE_RULES: &[u8] = b"version.rb merge=ours\n";
+            const TEMPLATE: &str = "lib/site_template/.gitattributes";
+            const TEMPLATE_RULES: &[u8] = b"*.md text eol=lf\n";
+            const PATCHED_ATTRS: &str = "ext/.gitattributes";
+            let (_tmp, root, mut record, _server, cfg) = project_serving(&[
+                (".gitattributes", b"*.rb  text eol=lf\n"),
+                (CRLF, b"a\r\nb\r\n"),
+                (NESTED, b"* text=auto\n"),
+                (TOOL, b"#!/usr/bin/env ruby\r\n"),
+                (MERGE, MERGE_RULES),
+                ("lib/rack/version.rb", b"VERSION = 1\n"),
+                (TEMPLATE, TEMPLATE_RULES),
+                ("lib/site_template/index.txt", b"site\r\n"),
+                (PATCHED_ATTRS, b"# the patch's own\n"),
+            ])
+            .await;
+            record.files.insert(
+                PATCHED_ATTRS.to_string(),
+                PatchFileInfo {
+                    before_hash: compute_git_sha256_from_bytes(b"*.c text\n"),
+                    after_hash: compute_git_sha256_from_bytes(b"# the patch's own\n"),
+                    mode: None,
+                },
+            );
+            if ts::git_project(&root, "").is_none() {
+                return; // no git, nothing to commit
+            }
+            let (entry, warnings) = vendor_and_persist(&root, &record, &cfg).await;
+            let neutralized: Vec<_> = warnings
+                .iter()
+                .filter(|w| w.code == "vendor_gem_gitattributes_neutralized")
+                .collect();
+            assert_eq!(neutralized.len(), 1, "{warnings:?}");
+            for file in [".gitattributes", NESTED] {
+                assert!(neutralized[0].detail.contains(file), "{neutralized:?}");
+            }
+            for file in [PATCHED_ATTRS, TEMPLATE, MERGE] {
+                assert!(!neutralized[0].detail.contains(file), "{neutralized:?}");
+            }
+            let emptied = |copy: &Path| {
+                for file in [".gitattributes", NESTED] {
+                    assert_eq!(std::fs::read(copy.join(file)).unwrap(), b"", "{file}");
+                }
+                for (file, rules) in [(TEMPLATE, TEMPLATE_RULES), (MERGE, MERGE_RULES)] {
+                    assert_eq!(
+                        std::fs::read(copy.join(file)).unwrap(),
+                        rules,
+                        "{file}: a `.gitattributes` that converts no file of the copy is the \
+                         gem's data"
+                    );
+                }
+                assert_eq!(
+                    std::fs::read(copy.join(PATCHED_ATTRS)).unwrap(),
+                    b"# the patch's own\n"
+                );
+            };
+            emptied(&copy(&root));
+            let inventory = entry.artifact.file_inventory.as_ref().expect("inventory");
+            assert_eq!(
+                inventory.get(NESTED).map(String::as_str),
+                Some(crate::utils::digest::sha256_hex_of(b"").as_str())
+            );
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+            let (again, rerun_entry, _) = unwrap_done(vendor(&root, &record, &cfg, false).await);
+            assert!(again.success && rerun_entry.is_none(), "{:?}", again.error);
+
+            // The commit holds the bytes the ledger recorded: a clone
+            // passes the check, whatever its line-ending setting.
+            git(&root, &["add", "-A"]);
+            git(&root, &["commit", "-q", "-m", "vendor"]);
+            let clones = tempfile::tempdir().unwrap();
+            for autocrlf in ["false", "true"] {
+                let cloned = clones.path().join(autocrlf);
+                clone(&root, autocrlf, &cloned);
+                for (file, bytes) in [
+                    (CRLF, &b"a\r\nb\r\n"[..]),
+                    (TOOL, b"#!/usr/bin/env ruby\r\n"),
+                ] {
+                    assert_eq!(
+                        std::fs::read(cloned.join(copy_rel()).join(file)).unwrap(),
+                        bytes,
+                        "autocrlf={autocrlf}: {file}"
+                    );
+                }
+                assert_eq!(
+                    check_vendored_artifact(&cloned, &entry, &record).await,
+                    ArtifactHealth::Healthy,
+                    "autocrlf={autocrlf}"
+                );
+            }
+
+            tokio::fs::remove_dir_all(copy(&root)).await.unwrap();
+            crate::vendor::redownload::restore(&root, &entry, &record, &cfg)
+                .await
+                .expect("restore");
+            emptied(&copy(&root));
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+        }
+
+        /// A copy an earlier release vendored holds the gem's
+        /// `.gitattributes` as shipped, and its ledger inventory says so.
+        /// `repair`'s restore reproduces that copy, byte for byte, so the
+        /// entry still verifies.
+        #[tokio::test]
+        async fn restore_keeps_a_shipped_gitattributes_an_earlier_release_recorded() {
+            const SHIPPED: &[u8] = b"*.rb text eol=lf\n";
+            let (_tmp, root, record, _server, cfg) = project_serving(&[
+                (".gitattributes", SHIPPED),
+                ("lib/rack/crlf.rb", b"a\r\nb\r\n"),
+            ])
+            .await;
+            let (mut entry, _) = vendor_and_persist(&root, &record, &cfg).await;
+            // The entry as the earlier release wrote it.
+            tokio::fs::write(copy(&root).join(".gitattributes"), SHIPPED)
+                .await
+                .unwrap();
+            entry.artifact.file_inventory = Some(
+                crate::vendor::verify::compute_dir_inventory(&copy(&root))
+                    .await
+                    .unwrap(),
+            );
+
+            tokio::fs::remove_dir_all(copy(&root)).await.unwrap();
+            crate::vendor::redownload::restore(&root, &entry, &record, &cfg)
+                .await
+                .expect("restore");
+            assert_eq!(
+                tokio::fs::read(copy(&root).join(".gitattributes"))
+                    .await
+                    .unwrap(),
+                SHIPPED
+            );
             assert_eq!(
                 check_vendored_artifact(&root, &entry, &record).await,
                 ArtifactHealth::Healthy
@@ -14887,6 +15060,93 @@ mod tests {
                 .await
                 .expect("restore");
             emptied(&copy);
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+        }
+
+        /// #2483: a prebuild that ships a `.gitattributes` of its own whose
+        /// rules convert a file of its tree would have git commit other
+        /// bytes than the ledger records. It is emptied in the copy and
+        /// reported; the check passes, a second run is in sync and
+        /// `repair`'s restore reproduces the tree. A copy an earlier
+        /// release vendored, whose inventory records the file as shipped,
+        /// is restored as that release wrote it.
+        #[tokio::test]
+        async fn a_gitattributes_a_prebuild_ships_is_emptied_in_the_copy() {
+            const ATTRS: &str = ".gitattributes";
+            const SHIPPED: &[u8] = b"*.rb text eol=lf\n";
+            const CRLF: &str = "lib/nokogiri/crlf.rb";
+            let shipping = |platform: &'static str| Served {
+                gem: Some(make_gem(&[
+                    (RB, RB_PATCHED),
+                    (SO, platform.as_bytes()),
+                    (ATTRS, SHIPPED),
+                    (CRLF, &b"a\r\nb\r\n"[..]),
+                ])),
+                ..served(platform)
+            };
+            let (_tmp, root, record) = project(&lock(None)).await;
+            if ts::git_project(&root, "").is_none() {
+                return; // no git, nothing to commit
+            }
+            let (_server, cfg) = service(UUID, &[shipping(DARWIN), shipping(LINUX)]).await;
+            let (result, entry, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(result.success, "{:?}", result.error);
+            let neutralized: Vec<_> = warnings
+                .iter()
+                .filter(|w| w.code == "vendor_gem_gitattributes_neutralized")
+                .collect();
+            assert_eq!(neutralized.len(), 1, "{warnings:?}");
+            for platform in [DARWIN, LINUX] {
+                let file = format!("{platform}/{ATTRS}");
+                assert!(neutralized[0].detail.contains(&file), "{neutralized:?}");
+            }
+            ts::persist(&root, NOKO, entry.expect("a ledger entry")).await;
+            let mut entry = crate::vendor::load_state(&root).await.unwrap().entries[NOKO].clone();
+
+            let copy = root.join(rel(UUID));
+            let holds = |copy: &Path, bytes: &[u8]| {
+                for platform in [DARWIN, LINUX] {
+                    let file = copy.join(platform).join(ATTRS);
+                    assert_eq!(std::fs::read(file).unwrap(), bytes, "{platform}");
+                }
+            };
+            holds(&copy, b"");
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+            let (again, rerun_entry, _) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(again.success && rerun_entry.is_none(), "{:?}", again.error);
+
+            tokio::fs::remove_dir_all(copy.join(LINUX)).await.unwrap();
+            crate::vendor::redownload::restore(&root, &entry, &record, &cfg)
+                .await
+                .expect("restore");
+            holds(&copy, b"");
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+
+            // The entry as an earlier release wrote it: the file as shipped.
+            for platform in [DARWIN, LINUX] {
+                std::fs::write(copy.join(platform).join(ATTRS), SHIPPED).unwrap();
+            }
+            entry.artifact.file_inventory = Some(
+                crate::vendor::verify::compute_dir_inventory(&copy)
+                    .await
+                    .unwrap(),
+            );
+            tokio::fs::remove_dir_all(copy.join(LINUX)).await.unwrap();
+            crate::vendor::redownload::restore(&root, &entry, &record, &cfg)
+                .await
+                .expect("restore");
+            holds(&copy, SHIPPED);
             assert_eq!(
                 check_vendored_artifact(&root, &entry, &record).await,
                 ArtifactHealth::Healthy
