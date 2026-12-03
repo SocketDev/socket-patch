@@ -293,6 +293,48 @@ async fn gem_refusals(
     gem::gem_lock_refusals(project_root, &gems).await
 }
 
+/// The gem purls of `refused` (each a refused patch purl with the code
+/// and detail of its refusal) whose refusal another patch of their gem
+/// reports: a refusal is the gem's when patches of it are refused for the
+/// same reason in the same words (what `Gemfile.lock` says of the gem is
+/// true of its ruby gem and of each of its platform gems), and a run with
+/// a patch for each locked build reports it once (#2436). It is reported
+/// under the patch of the ruby gem where that one is refused, else under
+/// the first of the gem's refused patches; the rest are returned. They
+/// stay refused: a caller leaves them out of what it downloads, prints
+/// and counts.
+pub fn repeated_gem_refusals<'a>(
+    refused: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) -> HashSet<String> {
+    use crate::utils::purl::{gem_platform_qualifier, purl_parts};
+    // `(name, version, code, detail)` of a refusal → the patch that
+    // reports it.
+    let mut reported: HashMap<(String, String, &str, &str), &str> = HashMap::new();
+    let mut repeats = HashSet::new();
+    for (purl, code, detail) in refused {
+        let Some((ecosystem, name, version)) = purl_parts(purl) else {
+            continue;
+        };
+        if ecosystem != "gem" {
+            continue;
+        }
+        match reported.entry((name, version, code, detail)) {
+            std::collections::hash_map::Entry::Vacant(first) => {
+                first.insert(purl);
+            }
+            std::collections::hash_map::Entry::Occupied(mut first) => {
+                let ruby_gem_takes_over = gem_platform_qualifier(purl).is_none()
+                    && gem_platform_qualifier(first.get()).is_some();
+                repeats.insert(match ruby_gem_takes_over {
+                    true => first.insert(purl).to_string(),
+                    false => purl.to_string(),
+                });
+            }
+        }
+    }
+    repeats
+}
+
 fn refuse(out: &mut VendorRefusals, purl: &str, code: &'static str, detail: &str) {
     out.entry(purl.to_string())
         .or_insert_with(|| VendorRefusal {
@@ -455,6 +497,64 @@ pub async fn pristine_fetch_is_verifiable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn refusals_of(rows: &[(&str, &'static str, &str)]) -> VendorRefusals {
+        rows.iter()
+            .map(|(purl, code, detail)| {
+                let detail = detail.to_string();
+                (purl.to_string(), VendorRefusal { code, detail })
+            })
+            .collect()
+    }
+
+    /// One refusal for a gem whose patches are all refused alike, under
+    /// the ruby gem's patch where it is one of them (#2436).
+    #[test]
+    fn a_gems_refusal_is_reported_under_one_patch() {
+        const CODE: &str = "platform_gem_unsupported";
+        let sorted = |refusals: &VendorRefusals| {
+            let refused = refusals
+                .iter()
+                .map(|(purl, refusal)| (purl.as_str(), refusal.code, refusal.detail.as_str()));
+            let mut repeats: Vec<String> = repeated_gem_refusals(refused).into_iter().collect();
+            repeats.sort();
+            repeats
+        };
+        // The ruby gem's patch sorts after the platform gems' and reports.
+        let refusals = refusals_of(&[
+            ("pkg:gem/nokogiri@1.19.7?platform=arm64-darwin", CODE, "why"),
+            ("pkg:gem/nokogiri@1.19.7?platform=ruby", CODE, "why"),
+            ("pkg:gem/nokogiri@1.19.7?platform=x86_64-linux", CODE, "why"),
+        ]);
+        assert_eq!(
+            sorted(&refusals),
+            [
+                "pkg:gem/nokogiri@1.19.7?platform=arm64-darwin",
+                "pkg:gem/nokogiri@1.19.7?platform=x86_64-linux"
+            ]
+        );
+        // No patch of the ruby gem: the first platform's patch reports.
+        let refusals = refusals_of(&[
+            ("pkg:gem/ffi@1.17.2?platform=arm64-darwin", CODE, "why"),
+            ("pkg:gem/ffi@1.17.2?platform=x86_64-linux", CODE, "why"),
+        ]);
+        assert_eq!(
+            sorted(&refusals),
+            ["pkg:gem/ffi@1.17.2?platform=x86_64-linux"]
+        );
+        // Another gem, another version, another reason and another
+        // ecosystem each keep their own report.
+        let refusals = refusals_of(&[
+            ("pkg:gem/ffi@1.17.2?platform=arm64-darwin", CODE, "why"),
+            ("pkg:gem/ffi@1.17.3?platform=arm64-darwin", CODE, "why"),
+            ("pkg:gem/ffi@1.17.2?platform=x86_64-linux", CODE, "other"),
+            ("pkg:gem/ffi@1.17.2", "another_code", "why"),
+            ("pkg:gem/rack@3.2.9", CODE, "why"),
+            ("pkg:pypi/six@1.16.0?artifact_id=a", CODE, "why"),
+            ("pkg:pypi/six@1.16.0?artifact_id=b", CODE, "why"),
+        ]);
+        assert!(sorted(&refusals).is_empty());
+    }
 
     /// #2269: a native gem that already holds the patch in hosted or
     /// agent mode is an expected skip; the refusal of one that does not
