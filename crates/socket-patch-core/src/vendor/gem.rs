@@ -771,7 +771,8 @@ async fn gem_prelude(
             // runs second so a hash mismatch short-circuits it.
             copy_ok = match locked.platforms.as_slice() {
                 [] => {
-                    copy_matches_after_hashes(&copy_dir, &record.files).await
+                    copy_matches_after_hashes(&copy_dir, &files_beside_stub(&record.files, name))
+                        .await
                         && stub_gemspec_valid(&copy_dir, name).await
                 }
                 platforms => {
@@ -1030,6 +1031,32 @@ pub(super) fn is_platform_dir_name(platform: &str) -> bool {
     is_safe_single_segment(platform) && is_plain_gem_token(platform)
 }
 
+/// The files of a patch that a vendored tree of the gem `name` is held to:
+/// `files` without the one at the stub gemspec's path, `<name>.gemspec` at
+/// the root of the tree. A gem may ship a gemspec of that name, and a patch
+/// may name it (one that fixes the gem's file permissions names every file
+/// it ships), but the vendored tree carries the stub there instead: bundler
+/// evaluates that file of a path source. The archive the tree is unpacked
+/// from is held to every file of the patch before the stub is written
+/// ([`gem_service_copy`], [`stage_platform_builds`]); afterwards the stub's
+/// own bytes are for [`stub_gemspec_valid`] and the ledger's inventory.
+pub(super) fn files_beside_stub<'f>(
+    files: &'f HashMap<String, PatchFileInfo>,
+    name: &str,
+) -> std::borrow::Cow<'f, HashMap<String, PatchFileInfo>> {
+    let is_stub = |key: &str| normalize_file_path(key).strip_suffix(".gemspec") == Some(name);
+    match files.keys().any(|key| is_stub(key)) {
+        false => std::borrow::Cow::Borrowed(files),
+        true => std::borrow::Cow::Owned(
+            files
+                .iter()
+                .filter(|(key, _)| !is_stub(key))
+                .map(|(key, info)| (key.clone(), info.clone()))
+                .collect(),
+        ),
+    }
+}
+
 /// Whether `tree` holds the stub gemspec of the gem `name`
 /// (`<name>.gemspec`, which a path source needs) with the attributes
 /// bundler requires of one.
@@ -1076,7 +1103,8 @@ async fn platform_copy_intact(
     for (platform, files) in trees {
         let tree = copy_dir.join(platform);
         let voucher = super::verify::TreeVoucher::Ledger(inventory);
-        if super::verify::verify_platform_tree(&tree, files, voucher)
+        let files = files_beside_stub(files, name);
+        if super::verify::verify_platform_tree(&tree, &files, voucher)
             .await
             .is_err()
             || !stub_gemspec_valid(&tree, name).await
@@ -1806,19 +1834,22 @@ pub(super) async fn gem_service_copy(
             ));
         }
     }
-    if let Err(e) = tokio::fs::write(stage.join(format!("{name}.gemspec")), &stub).await {
-        cleanup_failed_stage(&stage, uuid_dir, unwind_uuid_dir).await;
-        return Err(policy.hard(
-            "vendor_prebuilt_write_failed",
-            format!("cannot write the stub gemspec into the vendored dir: {e}"),
-        ));
-    }
+    // Checked while the tree is the gem's own files: a gem may ship a
+    // `<name>.gemspec` the patch names, which the stub then replaces (see
+    // `files_beside_stub`).
     if !copy_matches_after_hashes(&stage, &record.files).await {
         cleanup_failed_stage(&stage, uuid_dir, unwind_uuid_dir).await;
         return Err(policy.miss(format!(
             "prebuilt .gem for {name} extracted to an unexpected layout \
                  (patched files absent at their recorded paths)"
         )));
+    }
+    if let Err(e) = tokio::fs::write(stage.join(format!("{name}.gemspec")), &stub).await {
+        cleanup_failed_stage(&stage, uuid_dir, unwind_uuid_dir).await;
+        return Err(policy.hard(
+            "vendor_prebuilt_write_failed",
+            format!("cannot write the stub gemspec into the vendored dir: {e}"),
+        ));
     }
     let which = Shipped::Hiding { recorded };
     let emptied = match empty_shipped_gitignores(&stage, &record.files, which).await {
@@ -2115,6 +2146,22 @@ async fn stage_platform_builds(
                 format!("cannot extract the patched platform gem for {subject}: {e}"),
             ));
         }
+        // The gem passed the service's digest for this platform's patch
+        // above (`fetch_verified_archive`), which is what vouches for a
+        // tree that ships none of the patched files: only one it does ship
+        // can contradict the patch. Checked while the tree is the gem's own
+        // files, before the stub takes the place of a `<name>.gemspec` it
+        // ships (see `files_beside_stub`).
+        let verified = super::verify::TreeVoucher::VerifiedDownload;
+        if super::verify::verify_platform_tree(&tree, &patch.record.files, verified)
+            .await
+            .is_err()
+        {
+            return Err(policy.miss(format!(
+                "patched platform gem for {subject} does not carry its patch (a patched file \
+                 it ships is not the patched one)"
+            )));
+        }
         match empty_shipped_gitignores(&tree, &patch.record.files, Shipped::Every).await {
             Ok(files) => emptied.extend(files.into_iter().map(|file| format!("{platform}/{file}"))),
             Err(e) => {
@@ -2129,20 +2176,6 @@ async fn stage_platform_builds(
                 "vendor_prebuilt_write_failed",
                 format!("cannot write the stub gemspec for {subject} into the vendored dir: {e}"),
             ));
-        }
-        // The gem passed the service's digest for this platform's patch
-        // above (`fetch_verified_archive`), which is what vouches for a
-        // tree that ships none of the patched files: only one it does ship
-        // can contradict the patch.
-        let verified = super::verify::TreeVoucher::VerifiedDownload;
-        if super::verify::verify_platform_tree(&tree, &patch.record.files, verified)
-            .await
-            .is_err()
-        {
-            return Err(policy.miss(format!(
-                "patched platform gem for {subject} does not carry its patch (a patched file \
-                 it ships is not the patched one)"
-            )));
         }
         built.push(GemBuildEntry {
             platform: platform.to_string(),
@@ -10425,6 +10458,136 @@ mod tests {
         );
     }
 
+    /// The gemspec a gem ships under its own name, as bundler's template
+    /// writes one. A patch that fixes a gem's file permissions names it,
+    /// like every other file the gem ships.
+    const SHIPPED_GEMSPEC: &[u8] = b"Gem::Specification.new do |spec|\n  spec.name = \"rack\"\n  spec.files = `git ls-files -z`.split(\"\\x0\")\nend\n";
+
+    /// `record`, also naming the gem's own `rack.gemspec` with the content
+    /// `shipped` and a mode, as a patch of the gem's file permissions does.
+    fn naming_own_gemspec(mut record: PatchRecord, shipped: &[u8]) -> PatchRecord {
+        let hash = compute_git_sha256_from_bytes(shipped);
+        record.files.insert(
+            "rack.gemspec".to_string(),
+            PatchFileInfo {
+                before_hash: hash.clone(),
+                after_hash: hash,
+                mode: crate::manifest::schema::FileMode::parse("0644"),
+            },
+        );
+        record
+    }
+
+    /// A patch that names the gem's own `<name>.gemspec` vendors: the served
+    /// gem is held to every file of the patch, and the copy then carries the
+    /// stub at that path. A second run finds the copy in sync, and the copy
+    /// verifies by its other patched files and its inventory.
+    #[tokio::test]
+    async fn a_patch_naming_the_gems_own_gemspec_vendors_with_the_stub() {
+        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let record = naming_own_gemspec(record, SHIPPED_GEMSPEC);
+        let gem = make_gem(&[("lib/rack.rb", PATCHED), ("rack.gemspec", SHIPPED_GEMSPEC)]);
+        let (sri, stub_sri) = (sri_sha512(&gem), sri_sha512(SERVICE_STUB));
+        let server = wiremock::MockServer::start().await;
+        mount_gem_granted(&server, &gem, &sri, Some((SERVICE_STUB, &stub_sri))).await;
+        let cfg = gem_service_cfg(&server.uri(), VendorSource::Service, false);
+
+        let (result, entry, _) =
+            unwrap_done(run_vendor_service(&root, &blobs, &installed, &record, &cfg).await);
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            tokio::fs::read(copy_gemspec(&root)).await.unwrap(),
+            SERVICE_STUB,
+            "the copy carries the stub, not the gemspec the gem ships"
+        );
+        let entry = entry.expect("a ledger entry");
+        crate::vendor::test_support::persist(&root, PURL, entry.clone()).await;
+
+        // In sync: nothing is asked of the service and nothing is rebuilt.
+        let asked = crate::vendor::test_support::request_count(&server).await;
+        let (again, rebuilt, warnings) =
+            unwrap_done(run_vendor_service(&root, &blobs, &installed, &record, &cfg).await);
+        assert!(again.success, "{:?}", again.error);
+        assert!(rebuilt.is_none(), "no new ledger entry");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            crate::vendor::test_support::request_count(&server).await,
+            asked
+        );
+
+        let verify = || crate::vendor::verify::verify_vendored_patch_record(&root, &entry, &record);
+        assert_eq!(verify().await, Ok(()));
+        // The stub's bytes are the inventory's to vouch for.
+        tokio::fs::write(copy_gemspec(&root), b"tampered\n")
+            .await
+            .unwrap();
+        assert_eq!(verify().await, Err("vendor_inventory_mismatch".to_string()));
+        tokio::fs::write(copy_gemspec(&root), SERVICE_STUB)
+            .await
+            .unwrap();
+        // Every other file of the patch is still held to its hash.
+        tokio::fs::write(copy_lib(&root), PRISTINE).await.unwrap();
+        assert_eq!(verify().await, Err("vendor_hash_mismatch".to_string()));
+    }
+
+    /// The exemption is of the stub's path alone, and only for the copy:
+    /// a served gem whose own `<name>.gemspec` is not the one the patch
+    /// names is refused like any other file that is not the patched one.
+    #[tokio::test]
+    async fn a_served_gem_whose_own_gemspec_is_not_the_patched_one_is_refused() {
+        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let record = naming_own_gemspec(record, SHIPPED_GEMSPEC);
+        let gem = make_gem(&[("lib/rack.rb", PATCHED), ("rack.gemspec", b"other\n")]);
+        let (sri, stub_sri) = (sri_sha512(&gem), sri_sha512(SERVICE_STUB));
+        let server = wiremock::MockServer::start().await;
+        mount_gem_granted(&server, &gem, &sri, Some((SERVICE_STUB, &stub_sri))).await;
+        let cfg = gem_service_cfg(&server.uri(), VendorSource::Service, false);
+
+        let (code, detail) =
+            unwrap_refused(run_vendor_service(&root, &blobs, &installed, &record, &cfg).await);
+        assert_eq!(code, "vendor_prebuilt_required");
+        assert!(detail.contains("unexpected layout"), "{detail}");
+        assert!(!root.join(format!(".socket/vendor/gem/{UUID}")).exists());
+    }
+
+    /// A patch that names nothing but the gem's own `<name>.gemspec` leaves
+    /// no file of the copy to hash: without an inventory nothing vouches
+    /// for the copy, and it is not attested. A gemspec of the same name
+    /// below the root is no stub and stays held to its hash.
+    #[tokio::test]
+    async fn a_copy_with_only_its_stub_to_show_is_not_attested() {
+        let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+        let full = naming_own_gemspec(record.clone(), SHIPPED_GEMSPEC);
+        let gem = make_gem(&[("lib/rack.rb", PATCHED), ("rack.gemspec", SHIPPED_GEMSPEC)]);
+        let (sri, stub_sri) = (sri_sha512(&gem), sri_sha512(SERVICE_STUB));
+        let server = wiremock::MockServer::start().await;
+        mount_gem_granted(&server, &gem, &sri, Some((SERVICE_STUB, &stub_sri))).await;
+        let cfg = gem_service_cfg(&server.uri(), VendorSource::Service, false);
+        let (result, entry, _) =
+            unwrap_done(run_vendor_service(&root, &blobs, &installed, &full, &cfg).await);
+        assert!(result.success, "{:?}", result.error);
+        let entry = entry.expect("a ledger entry");
+
+        let mut only_stub = full.clone();
+        only_stub.files.retain(|file, _| file == "rack.gemspec");
+        let verify = crate::vendor::verify::verify_vendored_patch_record;
+        assert_eq!(verify(&root, &entry, &only_stub).await, Ok(()));
+        let mut unrecorded = entry.clone();
+        unrecorded.artifact.file_inventory = None;
+        assert_eq!(
+            verify(&root, &unrecorded, &only_stub).await,
+            Err("no_files".to_string())
+        );
+
+        let mut nested = record.clone();
+        let stub = full.files["rack.gemspec"].clone();
+        nested.files.insert("spec/rack.gemspec".to_string(), stub);
+        assert_eq!(
+            verify(&root, &unrecorded, &nested).await,
+            Err("file_not_found".to_string())
+        );
+    }
+
     /// `auto` + the same layout mismatch warns and falls back to the local
     /// build — the wrong-layout service bytes never land in the copy.
     #[tokio::test]
@@ -14241,6 +14404,65 @@ mod tests {
                 RB_PRISTINE,
                 "the installed copy is not touched"
             );
+        }
+
+        /// A patch that names the `nokogiri.gemspec` the platform gems
+        /// ship vendors: each served gem is held to it, each tree then
+        /// carries its stub there, a second run finds the copy in sync,
+        /// and the copy verifies. A served gem whose own gemspec is not
+        /// the one the patch names is refused.
+        #[tokio::test]
+        async fn a_patch_naming_the_gems_own_gemspec_vendors_platform_trees() {
+            const OWN: &str = "nokogiri.gemspec";
+            const SHIPPED: &[u8] =
+                b"Gem::Specification.new do |spec|\n  spec.name = \"nokogiri\"\nend\n";
+            let shipping = |platform: &'static str, gemspec: &[u8]| Served {
+                gem: Some(make_gem(&[
+                    (RB, RB_PATCHED),
+                    (SO, platform.as_bytes()),
+                    (OWN, gemspec),
+                ])),
+                ..served(platform)
+            };
+            let files = [(RB, RB_PRISTINE, RB_PATCHED), (OWN, SHIPPED, SHIPPED)];
+
+            let (_tmp, root, _) = project(&lock(None)).await;
+            let record = record(UUID, &files);
+            let (server, cfg) =
+                service(UUID, &[shipping(DARWIN, SHIPPED), shipping(LINUX, SHIPPED)]).await;
+            let entry = vendor_and_persist(&root, &record, &cfg).await;
+            for platform in [DARWIN, LINUX] {
+                assert_eq!(
+                    tokio::fs::read(root.join(rel(UUID)).join(platform).join(OWN))
+                        .await
+                        .unwrap(),
+                    stub(platform)
+                );
+            }
+            assert_eq!(
+                check_vendored_artifact(&root, &entry, &record).await,
+                ArtifactHealth::Healthy
+            );
+            let asked = ts::request_count(&server).await;
+            let (again, rebuilt, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(again.success, "{:?}", again.error);
+            assert!(rebuilt.is_none(), "no new ledger entry");
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(ts::request_count(&server).await, asked);
+
+            let (_tmp, root, _) = project(&lock(None)).await;
+            let before = ts::tree_snapshot(&root);
+            let (_server, cfg) = service(
+                UUID,
+                &[shipping(DARWIN, SHIPPED), shipping(LINUX, b"other\n")],
+            )
+            .await;
+            let (code, detail) =
+                unwrap_refused(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert_eq!(code, "vendor_prebuilt_required");
+            assert!(detail.contains("does not carry its patch"), "{detail}");
+            assert_eq!(ts::tree_snapshot(&root), before);
         }
 
         /// An installed ruby-platform copy of the gem (compiled on this
