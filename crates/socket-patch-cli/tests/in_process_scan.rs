@@ -891,23 +891,23 @@ async fn scan_global_prune_keeps_a_gem_the_project_locks_only_as_platform_builds
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
         project.join("Gemfile"),
-        "source 'https://rubygems.org'\ngem 'nokogiri', '1.19.7'\n",
+        "source 'https://rubygems.org'\ngem 'socket-fixture-gem', '1.19.7'\n",
     )
     .unwrap();
     std::fs::write(
         project.join("Gemfile.lock"),
         "GEM\n  remote: https://rubygems.org/\n  specs:\n    \
-         nokogiri (1.19.7-arm64-darwin)\n    nokogiri (1.19.7-x86_64-linux-gnu)\n\n\
-         PLATFORMS\n  arm64-darwin\n  x86_64-linux\n\nDEPENDENCIES\n  nokogiri (= 1.19.7)\n\n\
+         socket-fixture-gem (1.19.7-arm64-darwin)\n    socket-fixture-gem (1.19.7-x86_64-linux-gnu)\n\n\
+         PLATFORMS\n  arm64-darwin\n  x86_64-linux\n\nDEPENDENCIES\n  socket-fixture-gem (= 1.19.7)\n\n\
          BUNDLED WITH\n   2.6.9\n",
     )
     .unwrap();
     write_record_with_blobs(
         &project,
         &[
-            "pkg:gem/nokogiri@1.19.7?platform=arm64-darwin",
-            "pkg:gem/nokogiri@1.19.7?platform=x86_64-linux-gnu",
-            "pkg:gem/installed-nowhere@1.0.0",
+            "pkg:gem/socket-fixture-gem@1.19.7?platform=arm64-darwin",
+            "pkg:gem/socket-fixture-gem@1.19.7?platform=x86_64-linux-gnu",
+            "pkg:gem/socket-fixture-gone@1.0.0",
         ],
     );
     let global_root = tmp.path().join("global/lib");
@@ -926,8 +926,8 @@ async fn scan_global_prune_keeps_a_gem_the_project_locks_only_as_platform_builds
     assert_eq!(
         manifest_purls(&project),
         [
-            "pkg:gem/nokogiri@1.19.7?platform=arm64-darwin",
-            "pkg:gem/nokogiri@1.19.7?platform=x86_64-linux-gnu",
+            "pkg:gem/socket-fixture-gem@1.19.7?platform=arm64-darwin",
+            "pkg:gem/socket-fixture-gem@1.19.7?platform=x86_64-linux-gnu",
         ],
         "a global prune keeps the builds the project's lock names"
     );

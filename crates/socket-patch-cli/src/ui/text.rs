@@ -77,7 +77,11 @@ pub fn package_names(purls: &[&str]) -> Vec<String> {
 pub fn build_names(purls: &[&str]) -> Vec<String> {
     use socket_patch_core::utils::purl::purl_qualifier;
     let names = package_names(purls);
-    let repeats = |name: &String| names.iter().filter(|other| *other == name).count() > 1;
+    let mut listed: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for name in &names {
+        *listed.entry(name).or_default() += 1;
+    }
+    let repeats = |name: &str| listed.get(name).is_some_and(|count| *count > 1);
     names
         .iter()
         .zip(purls)
