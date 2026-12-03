@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-02, main `6280589`, release v5.1.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
+Last run: 2026-12-03, main `d987721` (= v5.2.0), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
 
-Compacted 2026-11-26 from a 110 KB file (runs 1-65 kept in branch history; per-run notes are in `entries/npm/`). Open npm bughunt issues: #2275, #2304, #2331, #2358, #2379 (also tracked: #2341 shared `vex` wording, #2423 non-bughunt). Every `#N` below is closed unless marked open.
+Compacted 2026-11-26 from a 110 KB file (runs 1-65 kept in branch history; per-run notes are in `entries/npm/`). Open npm bughunt issues: #2275, #2304, #2331, #2358, #2379, #2476 (also tracked: #2341 shared `vex` wording, #2423 non-bughunt). Every `#N` below is closed unless marked open.
 
 ## Coverage matrix
 
@@ -43,23 +43,24 @@ Linux unless noted. Every cell is a real npm install. Hosted and agent/vendored 
 | `npm update` / `npm audit fix` over vendored pins, 12.2.3 | n/a | npm drops the pins (known non-bug); `vex` / `vendor --check` fail closed, a bare re-scan rewires (2026-11-30) | known non-bug |
 | Mode-less `scan --prune` after `npm uninstall` of a vendored dep, 12.2.3 | n/a | GC reverts entry + artifact correctly (2026-11-30); closing totals miscount, see #2304 comment | n/a |
 | npm 12 `allow-remote` from env (`npm_config_allow_remote` / `NPM_CONFIG_ALLOW_REMOTE` none/root) or project `.npmrc` none/root/CRLF over hosted pins | n/a | n/a | pass 12.2.3 (2026-12-01): respected, warning names the env var and `npm ci --allow-remote=all` |
-| npm 11.21.3 `npm install --save-exact <dep>` / `npm shrinkwrap` over vendored pins | n/a | pass / known non-bug (2026-12-01; shrinkwrap: `vex_npm_shrinkwrap_only`, rollback refuses with rename hint, exit 1) | untested |
+| npm 11.21.3 `npm install --save-exact <dep>` / `npm shrinkwrap` over pins | n/a | pass / known non-bug (2026-12-01; shrinkwrap: `vex_npm_shrinkwrap_only`, rollback refuses with rename hint, exit 1) | pass / known non-bug (2026-12-03; `--save-exact` keeps the pin, `npm ci` patched, `vex` ok; after `npm shrinkwrap` `vex` exit 1 `vex_npm_shrinkwrap_only`, rollback restores the shrinkwrap) |
 | Git dep (`github:` spec) beside a registry dep on an npm 10.9.9 v2-mirror lock | untested | pass (2026-12-01; git copy refused `vendor_lock_entry_not_rewritable`) | pass (2026-12-01; git copy warned) |
 | v4 `postinstall: socket-patch apply --silent --ecosystems npm` hook under v5 (no manifest, manifest, API unreachable); then switch to hosted + rollback, 12.2.3 | pass (2026-12-01) | untested | pass (2026-12-01) |
 | `node_modules` is a symlink to a cache dir, 12.2.3 | pass (2026-12-01) | n/a | pass (2026-12-01) |
 | Agent-mode file `mode` (#2433): content patch + permissions-only patch, umask 002, 12.2.3 | pass (2026-12-02; `vex` wording says "original content" for a mode-only drift, nit) | n/a | n/a |
 | Cleanup beside a relocated manifest (#2390): workspaces `packages/` + `blobs/` user files, `--manifest-path` root / `state/` | pass (2026-12-02) | pass (2026-12-02) | pass (2026-12-02) |
 | Aliased git dep (`lp: github:left-pad…`) beside registry `left-pad@1.3.0`, 12.2.3 | pass (both copies patched) | pass (git copy refused, `vex` exit 1) | scan pass; standalone `vex` says "No patches … run scan" exit 2 (#2341 open, yarn-classic issue, npm comment 2026-12-02) |
+| Credentials in lock URLs (#2445): token in a git dep `resolved` (npm 10.9.9 / 12.2.3 write it verbatim), userinfo in a registry `resolved` | pass (2026-12-03) | **fail #2476** (open; `vendor --check` prints the git token; `scan` / `vex` / `repair` / `list` / `remove` redact) | pass (2026-12-03; rollback restores the registry URL without its userinfo) |
 | `report` (#2193) name / scoped / `%40` purl | pass (2026-11-27; alias name `lp` unmatched, same as `rollback`) | n/a | pass (2026-11-27) |
 | macOS / Windows | probes switched off (INSTRUCTIONS step 5); last pass 2026-10 | same | same |
 
 ## Backlog
 
-1. Re-check #2379, #2358, #2331, #2304 and #2275 when fixed (#2304, #2275 re-run 2026-12-02 on `6280589`: still open).
+1. Re-check #2476, #2379, #2358, #2331, #2304 and #2275 when fixed (#2304, #2275 re-run 2026-12-03 on `d987721`: still open; next re-triage #2331, #2358).
 2. Patch mirror on npm: vendored eject over mirrored pins, `allow-remote=root` with a mirror host, `SOCKET_PATCH_MIRROR_AUTHORIZATION` with `.npmrc` `_auth`.
 3. VEX products (#2243): prove or rule out a Grype / Trivy miss for `pkg:npm/@scope/name` vs `%40scope` (the Grype binary was denied 2026-11-27; try Trivy / Syft).
 4. Remaining pre-11-11 cells: npm 12 `allowScripts` (needs a patched package with an install script), `hasShrinkwrap` nested, CRLF-shebang bins, `install-strategy=nested/shallow`.
-5. Hosted `npm shrinkwrap` / `--save-exact` on npm 11.21.3; v4 postinstall hook with vendored mode.
+5. v4 postinstall hook with vendored mode; credentials in `.npmrc` (`registry=` userinfo, `_authToken`) through hosted warnings and `--json`.
 6. Archive limits (#2410) on npm vendored: a large real package (>64 MiB unpacked) vendored and checked.
 7. Git dep in agent mode on npm 8 / 10; npm 6 hosted cold cache re-run on the new main.
 

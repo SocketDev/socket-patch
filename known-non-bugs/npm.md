@@ -161,3 +161,4 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - 2026-11-30: a mode-less `scan --prune` is report-only (CLI_CONTRACT `--mode` row), so it skips a vendored package with "run `scan --mode vendored`". Only its closing "left to patch" line is wrong, and that's #2304.
 - Project `.npmrc` with an upper-case key (`ALLOW-REMOTE=none`): npm ignores upper-case keys (`npm config get allow-remote` stays the default), so hosted scan appending `allow-remote=all` is correct (npm 12.2.3, 2026-12-01).
 - Hosted `vex` after a failed `npm ci` (empty `node_modules`) attests both pins from the lock: documented lock-only attestation, same as the `--omit=dev` line (2026-12-01).
+- Hosted `rollback` of a pin whose original `resolved` carried userinfo (`https://ci:pw@registry.npmjs.org/...`) restores the canonical registry URL without it: same as the default-registry rollback rule; `npm ci` still works (2026-12-03).
