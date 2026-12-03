@@ -75,6 +75,7 @@ pub fn package_names(purls: &[&str]) -> Vec<String> {
 /// the platform builds of one gem release are entries of their own: a name
 /// that would repeat carries its build, `nokogiri@1.19.7 (arm64-darwin)`.
 pub fn build_names(purls: &[&str]) -> Vec<String> {
+    use socket_patch_core::crawlers::types::Ecosystem;
     use socket_patch_core::utils::purl::purl_qualifier;
     let names = package_names(purls);
     let mut listed: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -82,12 +83,13 @@ pub fn build_names(purls: &[&str]) -> Vec<String> {
         *listed.entry(name).or_default() += 1;
     }
     let repeats = |name: &str| listed.get(name).is_some_and(|count| *count > 1);
+    let is_gem = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
     names
         .iter()
         .zip(purls)
         .map(|(name, purl)| {
             let build = purl_qualifier(purl, "platform")
-                .filter(|platform| purl.starts_with("pkg:gem/") && !platform.is_empty());
+                .filter(|platform| is_gem(purl) && !platform.is_empty());
             match build {
                 Some(platform) if repeats(name) => format!("{name} ({platform})"),
                 _ => name.clone(),
