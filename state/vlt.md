@@ -1,45 +1,46 @@
 [agent] Progress ledger for the scheduled vlt bug-hunt routine (label pm:vlt).
 
-Last run: 2026-12-01, main `9f2bc04`, release v5.1.0, newest vlt **1.9.0** (`deploy` exists since 1.7.0).
+Last run: 2026-12-03, main `d987721` (= tag v5.2.0), release v5.2.0, newest vlt **1.9.0** (`deploy` exists since 1.7.0).
 
 Method: real vlt (`scripts/install-vlt.sh <ver> <prefix>`) against a local Node mock of the npm registry plus the patch API: the `mock.mjs` in #1494 (left-pad + right-pad 1.3.0, patchable), started on :18555 (registry) and :18556 (`SOCKET_PATCH_SERVER_URL`, `SOCKET_API_URL`), `SOCKET_NPM_REGISTRY` = :18555, `vlt.json` `config.registries.npm` = :18555. Add a non-patchable `wrapper@1.0.0` → `left-pad@1.3.0` for transitive shapes and a patchable scoped `@sc/pad@1.3.0` (tarball `/@sc/pad/-/pad-1.3.0.tgz`). Pre-1.0.10 vlt needs scalar `config.registry`; 0.0.0-x has no `--allow-scripts`. Clear the vlt XDG cache when you switch mock variants (it is keyed by URL). Isolate vlt's XDG dirs per project, outside the project. Run `vlt install` / `vlt ci` with `--allow-scripts :scripts` (the sandbox blocks vlt's security-data fetch). Oracle: `require('left-pad')` prints `patched` / `pristine`. Kill mocks with `pkill -f '^node .*mock[.]mjs'`. Release binaries download from the GitHub release assets (`socket-patch-x86_64-unknown-linux-gnu.tar.gz`). Linux only (probe branches off by instruction).
 
 ## Coverage matrix
 
-Cells tested before 2026-11-11 count as untested for the release (see INSTRUCTIONS).
+Cells tested before 2026-11-11 count as untested for the release (see INSTRUCTIONS). Mock variants used 2026-12-03 (each on its own port pair so the vlt cache never mixes them): `WW=1` (world-writable tarball + `mode: "0644"` permissions-only patch), a `postinstall` variant, `NO_ALT=` (brotli), and an uppercase / prerelease pair (`JSONStream@1.3.0`, `pre-pad@1.0.0-rc.1`).
 
 | Workflow (Linux) | Hosted | Vendored | Agent |
 | --- | --- | --- | --- |
-| Common path, 2 root deps: scan → `vlt ci` → patched → vex → re-run → rollback → `vlt ci` pristine | pass 1.9.0 / 1.8.2 / 1.4.0 / 1.2.0 / 1.0.10 (2026-12-01); rollback note false: #2323 | pass same versions, incl. `--frozen-lockfile`, `vendor --check` (2026-12-01); rollback note false: #2323 | pass same versions (2026-12-01) |
+| Common path, 2 root deps: scan → `vlt ci` → patched → vex → re-run → rollback → `vlt ci` pristine | pass 1.9.0 / 1.0.10 on v5.2.0 (2026-12-03), 1.8.2 / 1.4.0 / 1.2.0 (2026-12-01); rollback note false: #2323 | pass 1.9.0 / 1.0.10 incl. `--frozen-lockfile` (2026-12-03); rollback note false: #2323 | pass 1.9.0 / 1.0.10 (2026-12-03) |
 | Workspace (root + 2 members, member alias `npm:left-pad`, `workspace:*` edge) | pass 1.9.0 (2026-11-27) | pass 1.9.0 (2026-11-27) | pass 1.9.0 (2026-11-27) |
 | Transitive target (`wrapper` → left-pad), alone and beside a direct dep | pass 1.9.0: pinned, `vlt ci` patched, vex (2026-11-27) | refused `vendor_vlt_transitive_unsupported`, untouched (documented; 2026-11-27) | pass 1.9.0 (2026-11-27) |
 | Rollback note accuracy (`reinstall_required`) | fail #2323 (1.2.0 / 1.4.0 / 1.8.2 / 1.9.0, main and v5.1.0) | fail #2323 | n/a |
-| `vlt deploy` (vlt ≥ 1.7.0), root, `-w` member, transitive pin | pass 1.9.0 incl. transitive (2026-12-01) | fail #2374 (still on `9f2bc04`) | output pristine, expected (2026-11-29) |
+| `vlt deploy` (vlt ≥ 1.7.0), root, `-w` member, transitive pin | pass 1.9.0 incl. transitive (2026-12-01) | fail #2374 (still on `d987721`) | output pristine, expected (2026-11-29) |
 | Scoped name (`@sc/pad`, DepID `~npm~@sc+pad`), path with spaces / unicode | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) |
 | Mode switches (hosted↔vendored, agent→hosted, vendored→agent, hosted→agent) → rollback | pass 1.9.0 (2026-12-01) | pass (2026-12-01) | pass (2026-12-01) |
 | After patching: `vlt install`, add a dep, uninstall a patched dep (+ `--prune` remedy); lockfile-only checkout | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) | lockfile-only skips with a hint (2026-12-01) |
 | Older eras: rc.5 (lock v0), 0.0.0-20 (lock v0), rc.14 | pass rc.5; 0.0.0-20 advisory + `modifiers` remedy works; rc.14 blocked (its `vlt ci` ignores `config.registry`) (2026-12-01) | pass rc.5, 0.0.0-20 (2026-12-01) | pass rc.5, 0.0.0-20 (2026-12-01) |
 | Cross-version lock (1.0.10 writes, 1.9.0 installs, and the reverse) | pass (2026-12-01) | pass (2026-12-01) | n/a |
 | `pnpm-workspace.yaml` workspaces, nested non-member dirs (#1564 / #1584 fixed) | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) | untested |
-| Named / scoped / jsr registries (hint fixed by #1601) | hint pass 1.9.0 (2026-11-29) | untested since fix | untested since 2026-10 |
-| Lifecycle scripts (`preprepare` / `postprepare`, #1633 fixed) | untested | refused correctly 1.9.0 (2026-12-01) | n/a |
-| Brotli `tar.br` alternates (`NO_ALT=`) | untested since 2026-10 (#941 closed not_planned) | untested since 2026-10 | untested |
+| Named registries (+ userinfo credentials in `vlt.json`, #2445 redaction) | skip + hint pass; following "use agent mode" gives a working hosted + agent mix, rollback clean (2026-12-03) | refusal pass, no credential printed (2026-12-03) | pass (2026-12-03) |
+| Lifecycle scripts (`postinstall`; `preprepare` / `postprepare`, #1633 fixed) | pass 1.9.0: `vlt ci` / `vlt install` build the patched bytes, rollback rebuilds pristine (2026-12-03) | refused with a working "use --mode hosted" remedy (2026-12-03) | n/a |
+| Brotli `tar.br` alternates (`NO_ALT=`) | pass 1.9.0 incl. frozen; rollback restores `.tgz` (#941, not_planned) (2026-12-03) | pass 1.9.0, rollback restores `tar.br` (2026-12-03) | pass (2026-12-03) |
 | Peer variants (`~peer.<hex>`), graph modifiers | untested since 2026-10 | refused, documented | untested since 2026-10 |
 | Agent added file under a shipped empty dir | n/a | n/a | fail #862 (needs-human) |
-| Global mode `-g` (npm prefix, vlt project in cwd) | untested since 2026-10 | untested since 2026-10 | untested since 2026-10 |
+| Global mode `-g` (npm prefix, vlt project in cwd) | refused, documented (2026-12-03) | refused, documented (2026-12-03) | pass, project lock untouched (2026-12-03); `vex -g` product handed to npm |
+| Interrupted hosted scan (SIGKILL at 3–26 ms) | pass: lock always valid JSON, re-run + `vlt ci` patched; killed between lock rewrite and heal, a plain `vlt install` keeps pristine copies and `vex` refuses them (exit 1) (2026-12-03) | untested | n/a |
+| DepID edge: uppercase name, prerelease version | pass 1.9.0 (2026-12-03) | pass (2026-12-03) | pass (2026-12-03) |
+| Agent permissions-only patch (#2433 `mode`) | n/a | n/a | moot on vlt: vlt extracts every file 0644 under umask 022; CoW keeps the cache link intact (2026-12-03) |
 | macOS / Windows | untested (probes off) | untested | untested |
 
 ## Backlog
 
 1. #2323 / #2374 once fixed: re-verify; for #2323 also `remove`, `vendor --revert`, and a mixed hosted + vendored project.
-2. #2254 (not bughunt): check that rollback / remove no longer report an unchecked lock as pinned (#2265 landed in `9f2bc04`).
-3. Hosted lifecycle-script shapes: a `postprepare` / `hasInstallScript` package in hosted mode, and `vlt build` after a hosted scan.
-4. Workspace member with a named-registry dep → `vlt deploy -w`; a `~peer.<hex>` instance in hosted mode on 1.9.0.
-5. Brotli `tar.br` alternates (`NO_ALT=`) on 1.9.0, hosted and vendored.
-6. Global mode `-g` (npm prefix, vlt project in cwd).
-7. `repair` from a member with an alias dep (needs a mock that serves diff archives).
-8. #862 once `patch/rollback.rs` changes (rebuild the `ADD=1` / `EMPTYDIR=1` mock).
-9. Interrupted runs: kill a hosted scan mid-rewrite, then re-run and `vlt ci`.
+2. A `~peer.<hex>` instance in hosted mode on 1.9.0 (needs a mock with two versions of the peer target); workspace member with a named-registry dep → `vlt deploy -w`.
+3. Interrupted vendored scan (SIGKILL sweep, as done for hosted), then `vlt ci` and `vendor --check`.
+4. Common path on 1.8.2 / 1.4.0 / 1.2.0 against v5.2.0 (only 1.9.0 and 1.0.10 re-run this time).
+5. `repair` from a member with an alias dep (needs a mock that serves diff archives).
+6. `vlt build` after a hosted scan without a reinstall; `vlt install --allow-scripts` off (scripts blocked) with a postinstall package in hosted mode.
+7. #862 once `patch/rollback.rs` changes (rebuild the `ADD=1` / `EMPTYDIR=1` mock).
 
 ## Known non-bugs
 

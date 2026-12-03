@@ -74,3 +74,6 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - vlt 1.4.0 … 1.9.0 still write `lockfileVersion: 1` with root edge key `file~_d`; no new lock format to refuse (2026-11-27).
 - `vlt deploy` output of an agent-mode project is pristine: deploy installs fresh from the lock, like `vlt ci` (2026-11-29).
 - 2026-12-01: vlt's XDG cache is keyed by tarball URL, so after a mock changes a tarball's bytes, a fresh project still installs the old bytes. Clear the cache between mock variants (sandbox artifact, not a socket-patch bug).
+- vlt (1.9.0) extracts every tarball file at 0644 under umask 022, so an agent permissions-only patch (`mode`, #2433) finds nothing to tighten on vlt (2026-12-03).
+- A hosted scan killed (SIGKILL) between the lock rewrite and the heal leaves pins plus pristine copies that a plain `vlt install` keeps; `vex` refuses them (exit 1) and a re-run of the scan heals. An unavoidable kill window, not a bug (2026-12-03).
+- After the hosted "use agent mode" hint for a named-registry dep, every agent run warns `hosted_wiring_retained` for the hosted packages; documented in docs/ecosystems.md (2026-12-03).
