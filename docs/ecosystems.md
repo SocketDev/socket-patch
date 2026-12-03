@@ -5809,7 +5809,9 @@ empties each such file whose rules turn a conversion on for a file of the gem
 (`vendor_gem_gitattributes_neutralized` names them): `text` in any form but `-text`, a
 `filter` or a `working-tree-encoding` with a value, and `ident`. One that converts nothing
 (`merge=ours`, `eol` without `text`, a pattern that matches no file of the gem) and one the
-patch itself changes are kept as they are.
+patch itself changes are kept as they are. Where git's answer depends on the checkout,
+the rule counts as a conversion: letter case is ignored when a pattern is matched, as git
+does on macOS and Windows.
 
 A gem that 5.2.0 or earlier vendored keeps such a `.gitattributes` as shipped, and `repair`
 restores it that way. Each vendored run over the copy says so

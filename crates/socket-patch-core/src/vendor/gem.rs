@@ -1346,7 +1346,8 @@ pub async fn vendor_gem_builds<'a>(
             // A `.gitattributes` the gem ships that an earlier release
             // left as shipped still converts files of the copy (#2483).
             warnings.extend(
-                shipped_attributes_warning(copy_dir, copy_rel, platforms, &record.files).await,
+                shipped_attributes_warning(copy_dir, copy_rel, platforms, builds, &record.files)
+                    .await,
             );
             if *builds_kept {
                 let missing: Vec<String> = platforms
@@ -2119,6 +2120,14 @@ async fn stage_platform_builds(
                 format!("cannot extract the patched platform gem for {subject}: {e}"),
             ));
         }
+        // The stub is a file of the tree a shipped rule may name, so it is
+        // written before those rules are read.
+        if let Err(e) = tokio::fs::write(tree.join(format!("{name}.gemspec")), &stub).await {
+            return Err(policy.hard(
+                "vendor_prebuilt_write_failed",
+                format!("cannot write the stub gemspec for {subject} into the vendored dir: {e}"),
+            ));
+        }
         // The ledger's inventory of this tree, when a copy is restored.
         let in_tree: Option<std::collections::BTreeMap<String, String>> = recorded.map(|all| {
             all.iter()
@@ -2150,12 +2159,6 @@ async fn stage_platform_builds(
                     ));
                 }
             }
-        }
-        if let Err(e) = tokio::fs::write(tree.join(format!("{name}.gemspec")), &stub).await {
-            return Err(policy.hard(
-                "vendor_prebuilt_write_failed",
-                format!("cannot write the stub gemspec for {subject} into the vendored dir: {e}"),
-            ));
         }
         // The gem passed the service's digest for this platform's patch
         // above (`fetch_verified_archive`), which is what vouches for a
@@ -2268,10 +2271,11 @@ enum AttrState {
 }
 
 /// The pattern and the attribute words of one `.gitattributes` line, as
-/// git splits it: a pattern in double quotes has C-style escapes and may
-/// hold blanks. `None` for a blank line, a comment, a macro definition
-/// (`[attr]`, which git reads only at the top of a repository) and a line
-/// git does not take: a negated pattern, or an unfinished quote.
+/// git splits it: a pattern in double quotes has C-style escapes (octal
+/// ones among them) and may hold blanks. `None` for a blank line, a
+/// comment, a macro definition (`[attr]`, which git reads only at the top
+/// of a repository) and a line git does not take: a negated pattern, or
+/// an unfinished quote.
 fn attributes_line(line: &str) -> Option<(String, &str)> {
     let line = line.trim_start_matches([' ', '\t']).trim_end_matches('\r');
     if line.is_empty() || line.starts_with('#') || line.starts_with("[attr]") {
@@ -2279,17 +2283,39 @@ fn attributes_line(line: &str) -> Option<(String, &str)> {
     }
     let (pattern, rest) = match line.strip_prefix('"') {
         Some(quoted) => {
-            let mut pattern = String::new();
-            let mut chars = quoted.char_indices();
+            let mut pattern: Vec<u8> = Vec::new();
+            let mut bytes = quoted.bytes().enumerate();
             loop {
-                match chars.next()? {
-                    (at, '"') => break (pattern, &quoted[at + 1..]),
-                    (_, '\\') => pattern.push(match chars.next()?.1 {
-                        'n' => '\n',
-                        't' => '\t',
+                match bytes.next()? {
+                    (at, b'"') => {
+                        break (
+                            String::from_utf8_lossy(&pattern).into_owned(),
+                            &quoted[at + 1..],
+                        );
+                    }
+                    (_, b'\\') => pattern.push(match bytes.next()?.1 {
+                        b'a' => 0x07,
+                        b'b' => 0x08,
+                        b'f' => 0x0c,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'v' => 0x0b,
+                        first @ b'0'..=b'3' => {
+                            let mut value = u32::from(first - b'0');
+                            for _ in 0..2 {
+                                match bytes.next()?.1 {
+                                    digit @ b'0'..=b'7' => {
+                                        value = value * 8 + u32::from(digit - b'0');
+                                    }
+                                    _ => return None,
+                                }
+                            }
+                            u8::try_from(value).ok()?
+                        }
                         other => other,
                     }),
-                    (_, c) => pattern.push(c),
+                    (_, byte) => pattern.push(byte),
                 }
             }
         }
@@ -2312,14 +2338,22 @@ fn attributes_line(line: &str) -> Option<(String, &str)> {
 /// nothing to a file that is not text, and `binary` is `-text`. A pattern
 /// matches as in a `.gitignore`, except that one naming a directory does
 /// not reach the files inside it.
+///
+/// Where git's answer depends on the checkout, or the pattern is one this
+/// reader cannot match as git does, the rule is taken to convert: letter
+/// case is ignored (as git does under `core.ignorecase`, the default on
+/// macOS and Windows), and a pattern with a POSIX class (`[[:space:]]`) or
+/// one the matcher refuses stands for every file.
 fn converts_a_file(rules: &str, files: &[&str]) -> bool {
     const TEXT: usize = 0;
     const FILTER: usize = 1;
     const IDENT: usize = 2;
     const ENCODING: usize = 3;
     type Assignments = Vec<(usize, AttrState)>;
-    let mut lines: Vec<(ignore::gitignore::Gitignore, Assignments)> = Vec::new();
-    for line in rules.lines() {
+    // `None`: a pattern taken to match every file.
+    let mut lines: Vec<(Option<ignore::gitignore::Gitignore>, Assignments)> = Vec::new();
+    // Git skips a byte order mark at the head of the file.
+    for line in rules.trim_start_matches('\u{feff}').lines() {
         let Some((pattern, words)) = attributes_line(line) else {
             continue;
         };
@@ -2328,14 +2362,19 @@ fn converts_a_file(rules: &str, files: &[&str]) -> bool {
         }
         let mut assignments: Assignments = Vec::new();
         for word in words.split([' ', '\t']).filter(|word| !word.is_empty()) {
-            let (name, state) = if let Some(name) = word.strip_prefix('-') {
+            // A value after `-attr` or `!attr` is dropped, as git drops it.
+            let (name, value) = match word.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (word, false),
+            };
+            let (name, state) = if let Some(name) = name.strip_prefix('-') {
                 (name, AttrState::Unset)
-            } else if let Some(name) = word.strip_prefix('!') {
+            } else if let Some(name) = name.strip_prefix('!') {
                 (name, AttrState::Unspecified)
-            } else if let Some((name, _)) = word.split_once('=') {
+            } else if value {
                 (name, AttrState::Value)
             } else {
-                (word, AttrState::Set)
+                (name, AttrState::Set)
             };
             match name {
                 "text" => assignments.push((TEXT, state)),
@@ -2352,21 +2391,29 @@ fn converts_a_file(rules: &str, files: &[&str]) -> bool {
             continue;
         }
         // The pattern alone is a `.gitignore` line with the same meaning,
-        // once a leading `#` or `!` cannot be read as a comment or a
-        // negation (neither is one here: both were ruled out above).
+        // once a leading `#` cannot be read as a comment (a quoted pattern
+        // may start with one; a negation was ruled out above).
+        let pattern = match pattern.strip_prefix('#') {
+            Some(rest) => format!("\\#{rest}"),
+            None => pattern,
+        };
         let mut builder = ignore::gitignore::GitignoreBuilder::new("");
-        if builder.add_line(None, &pattern).is_err() {
-            continue;
-        }
-        let Ok(matcher) = builder.build() else {
-            continue;
+        let readable = !pattern.contains("[[:")
+            && builder.case_insensitive(true).is_ok()
+            && builder.add_line(None, &pattern).is_ok();
+        let matcher = match readable {
+            true => builder.build().ok(),
+            false => None,
         };
         lines.push((matcher, assignments));
     }
     files.iter().any(|file| {
         let mut state: [Option<AttrState>; 4] = [None; 4];
         for (matcher, assignments) in &lines {
-            if matcher.matched(Path::new(file), false).is_ignore() {
+            let matches = matcher
+                .as_ref()
+                .is_none_or(|matcher| matcher.matched(Path::new(file), false).is_ignore());
+            if matches {
                 for (attr, value) in assignments {
                     state[*attr] = Some(*value);
                 }
@@ -2739,20 +2786,33 @@ async fn shipped_attributes_warning(
     copy_dir: &Path,
     copy_rel: &str,
     platforms: &[String],
+    builds: &[GemBuildPatch<'_>],
     files: &HashMap<String, PatchFileInfo>,
 ) -> Option<VendorWarning> {
     let copy_dir = copy_dir.to_path_buf();
-    let platforms = platforms.to_vec();
     let patched = patched_paths(files);
+    // Each platform's tree with the files its own patch rewrites (the
+    // gem's patch stands in for a platform the run has no patch for).
+    let trees: Vec<(String, Vec<String>)> = platforms
+        .iter()
+        .map(|platform| {
+            let own = builds.iter().find(|build| build.platform == platform);
+            let patched = own.map_or_else(
+                || patched.clone(),
+                |build| patched_paths(&build.record.files),
+            );
+            (platform.clone(), patched)
+        })
+        .collect();
     let shipped = tokio::task::spawn_blocking(move || {
         let kind = ShippedFile::Gitattributes;
-        if platforms.is_empty() {
+        if trees.is_empty() {
             let found = kind.shipped_in(&copy_dir, &patched, false, None)?;
             return Ok(found.into_iter().map(|(_, rel)| rel).collect());
         }
         let mut shipped: Vec<String> = Vec::new();
-        for platform in &platforms {
-            let found = kind.shipped_in(&copy_dir.join(platform), &patched, false, None)?;
+        for (platform, patched) in &trees {
+            let found = kind.shipped_in(&copy_dir.join(platform), patched, false, None)?;
             shipped.extend(
                 found
                     .into_iter()
@@ -13622,6 +13682,14 @@ mod tests {
                 ("\"crlf.rb\" text\n", true, true),
                 ("* -text\n*.rb text\n", true, true),
                 ("*.rb binary text\n", true, true),
+                ("\u{feff}*.rb text\n", true, true),
+                ("  *.rb text\r\n", true, true),
+                ("*.rb !text=auto\n", true, true),
+                ("\"cr\\154f.rb\" text\n", true, true),
+                ("\"#crlf.rb\" text\n\"\\143rlf.rb\" ident\n", true, true),
+                ("[[:alpha:]]rlf.rb text\n", true, true),
+                ("*.RB text\n", true, false),
+                ("*.{rb text\n", true, false),
                 ("*.rb filter=lfs\n", true, false),
                 ("*.rb working-tree-encoding=UTF-16LE\n", true, false),
                 ("*.rb eol=lf\n", false, true),
@@ -13632,6 +13700,10 @@ mod tests {
                 ("*.rb binary\n", false, true),
                 ("*.rb text binary\n", false, true),
                 ("*.rb text\n* -text\n", false, true),
+                ("*.rb text\n*.rb -text=auto\n", false, true),
+                ("\"#crlf.rb\" text\n", false, true),
+                ("\"!crlf.rb\" text\n", false, true),
+                ("\"crlf.rb text\n", false, true),
                 ("*.rb !filter !ident -ident\n", false, true),
                 ("*.rb merge=ours diff=ruby linguist-vendored\n", false, true),
                 ("*.md text eol=lf\n", false, true),
@@ -15628,6 +15700,88 @@ mod tests {
                 assert!(warning.detail.contains(&file), "{warning:?}");
             }
             holds(&copy, SHIPPED);
+        }
+
+        /// The stub gemspec written into each platform tree is a file of
+        /// the copy like any other: a shipped rule that names only it
+        /// (`*.gemspec text`) converts a file of the tree, so the
+        /// `.gitattributes` is emptied.
+        #[tokio::test]
+        async fn a_prebuilds_gitattributes_over_the_stub_gemspec_is_emptied() {
+            let shipping = |platform: &'static str| Served {
+                gem: Some(make_gem(&[
+                    (RB, RB_PATCHED),
+                    (SO, platform.as_bytes()),
+                    (".gitattributes", &b"*.gemspec text\n"[..]),
+                ])),
+                ..served(platform)
+            };
+            let (_tmp, root, record) = project(&lock(None)).await;
+            let (_server, cfg) = service(UUID, &[shipping(DARWIN), shipping(LINUX)]).await;
+            let (result, _, warnings) =
+                unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert!(result.success, "{:?}", result.error);
+            assert!(
+                ts::has_warning(&warnings, "vendor_gem_gitattributes_neutralized"),
+                "{warnings:?}"
+            );
+            for platform in [DARWIN, LINUX] {
+                let tree = root.join(rel(UUID)).join(platform);
+                assert!(tree.join("nokogiri.gemspec").is_file(), "{platform}");
+                assert_eq!(std::fs::read(tree.join(".gitattributes")).unwrap(), b"");
+            }
+        }
+
+        /// A `.gitattributes` a platform's own patch rewrites is that
+        /// patch's, kept as it has it, whether or not the patch the gem is
+        /// vendored through lists the file: an in-sync run does not call
+        /// it one an earlier release left behind.
+        #[tokio::test]
+        async fn a_gitattributes_a_platform_patch_rewrites_is_not_reported() {
+            const ATTRS: &str = ".gitattributes";
+            const PATCHED_RULES: &[u8] = b"*.rb text\n";
+            let shipping = |platform: &'static str| Served {
+                gem: Some(make_gem(&[
+                    (RB, RB_PATCHED),
+                    (SO, platform.as_bytes()),
+                    (ATTRS, PATCHED_RULES),
+                ])),
+                ..served(platform)
+            };
+            let (_tmp, root, record) = project(&lock(None)).await;
+            let (_server, cfg) = service(UUID, &[shipping(DARWIN), shipping(LINUX)]).await;
+            let mut records = build_records(&record);
+            for (_, build) in &mut records {
+                build.files.insert(
+                    ATTRS.to_string(),
+                    PatchFileInfo {
+                        before_hash: compute_git_sha256_from_bytes(b"*.c text\n"),
+                        after_hash: compute_git_sha256_from_bytes(PATCHED_RULES),
+                        mode: None,
+                    },
+                );
+            }
+            let builds: Vec<GemBuildPatch<'_>> = records
+                .iter()
+                .map(|(platform, record)| GemBuildPatch { platform, record })
+                .collect();
+            let installed = not_installed(&root);
+            let (result, entry, warnings) =
+                unwrap_done(vendor_with(&root, &installed, &record, &builds, &cfg, false).await);
+            assert!(result.success, "{:?}", result.error);
+            assert!(
+                !ts::has_warning(&warnings, "vendor_gem_gitattributes_neutralized"),
+                "{warnings:?}"
+            );
+            ts::persist(&root, NOKO, entry.expect("a ledger entry")).await;
+            let (again, rerun_entry, warnings) =
+                unwrap_done(vendor_with(&root, &installed, &record, &builds, &cfg, false).await);
+            assert!(again.success && rerun_entry.is_none(), "{:?}", again.error);
+            assert_eq!(warnings, [], "the patch's own file is not a leftover");
+            for platform in [DARWIN, LINUX] {
+                let file = root.join(rel(UUID)).join(platform).join(ATTRS);
+                assert_eq!(std::fs::read(file).unwrap(), PATCHED_RULES, "{platform}");
+            }
         }
 
         /// A platform names a directory under the vendored dir, and the lock
