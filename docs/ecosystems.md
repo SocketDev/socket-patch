@@ -5807,9 +5807,10 @@ together with `.rb` files that have CRLF line endings, so git would commit those
 LF and every clone would hold other bytes than the vendor ledger records. Vendored mode
 empties each such file whose rules turn a conversion on for a file of the gem
 (`vendor_gem_gitattributes_neutralized` names them): `text` in any form but `-text`, a
-`filter` or a `working-tree-encoding` with a value, and `ident`. One that converts nothing
-(`merge=ours`, `eol` without `text`, a pattern that matches no file of the gem) and one the
-patch itself changes are kept as they are. Where git's answer depends on the checkout,
+`filter` with a value, a `working-tree-encoding` that is set (a bare one makes `git add`
+fail), and `ident`. One that converts nothing (`merge=ours`, `eol` without `text`, a
+pattern that matches no file of the gem) and one the patch itself changes are kept as they
+are. Where git's answer depends on the checkout,
 the rule counts as a conversion: letter case is ignored when a pattern is matched, as git
 does on macOS and Windows.
 

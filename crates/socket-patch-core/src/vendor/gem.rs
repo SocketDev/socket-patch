@@ -2333,8 +2333,9 @@ fn attributes_line(line: &str) -> Option<(String, &str)> {
 /// `* -text -filter -ident -working-tree-encoding`: for each file the last
 /// line that names an attribute decides it, and a file the rules leave
 /// alone keeps the uuid dir's. The conversions are `text` in any form but
-/// `-text` (`!text` hands the file back to `core.autocrlf`), a `filter` or
-/// a `working-tree-encoding` with a value, and `ident`. `eol` alone does
+/// `-text` (`!text` hands the file back to `core.autocrlf`), a `filter`
+/// with a value, a `working-tree-encoding` that is set (a bare one makes
+/// `git add` fail), and `ident`. `eol` alone does
 /// nothing to a file that is not text, and `binary` is `-text`. A pattern
 /// matches as in a `.gitignore`, except that one naming a directory does
 /// not reach the files inside it.
@@ -2424,7 +2425,9 @@ fn converts_a_file(rules: &str, files: &[&str]) -> bool {
             Some(AttrState::Set | AttrState::Value | AttrState::Unspecified)
         ) || state[FILTER] == Some(AttrState::Value)
             || state[IDENT] == Some(AttrState::Set)
-            || state[ENCODING] == Some(AttrState::Value)
+            // A bare `working-tree-encoding` is no encoding: git refuses
+            // to add the file at all, so it is emptied as well.
+            || matches!(state[ENCODING], Some(AttrState::Set | AttrState::Value))
     })
 }
 
@@ -13692,6 +13695,7 @@ mod tests {
                 ("*.{rb text\n", true, false),
                 ("*.rb filter=lfs\n", true, false),
                 ("*.rb working-tree-encoding=UTF-16LE\n", true, false),
+                ("*.rb working-tree-encoding\n", true, false),
                 ("*.rb eol=lf\n", false, true),
                 ("*.rb eol=crlf\n", false, true),
                 ("*.rb crlf\n", false, true),
