@@ -302,7 +302,8 @@ async fn gem_refusals(
 /// under the patch of the ruby gem where that one is refused, else under
 /// the first of the gem's refused patches; the rest are returned. They
 /// stay refused: a caller leaves them out of what it downloads, prints
-/// and counts.
+/// and counts. Only a refusal that fails the run is folded: an expected
+/// skip ([`refusal_is_benign`]) is left as it is.
 pub fn repeated_gem_refusals<'a>(
     refused: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
 ) -> HashSet<String> {
@@ -315,13 +316,17 @@ pub fn repeated_gem_refusals<'a>(
         let Some((ecosystem, name, version)) = purl_parts(purl) else {
             continue;
         };
-        if ecosystem != "gem" {
+        // An expected skip keeps its line and event for each patch.
+        if ecosystem != "gem" || refusal_is_benign(code) {
             continue;
         }
         match reported.entry((name, version, code, detail)) {
             std::collections::hash_map::Entry::Vacant(first) => {
                 first.insert(purl);
             }
+            // The same purl again (another patch of one build) is not a
+            // repeat: dropping it by purl would drop the report as well.
+            std::collections::hash_map::Entry::Occupied(first) if *first.get() == purl => {}
             std::collections::hash_map::Entry::Occupied(mut first) => {
                 let ruby_gem_takes_over = gem_platform_qualifier(purl).is_none()
                     && gem_platform_qualifier(first.get()).is_some();
@@ -512,6 +517,8 @@ mod tests {
     #[test]
     fn a_gems_refusal_is_reported_under_one_patch() {
         const CODE: &str = "platform_gem_unsupported";
+        const GEM_SKIP: &str = crate::vendor::gem::GEM_VERSION_NOT_LOCKED;
+        assert!(refusal_is_benign(GEM_SKIP));
         let sorted = |refusals: &VendorRefusals| {
             let refused = refusals
                 .iter()
@@ -552,8 +559,17 @@ mod tests {
             ("pkg:gem/rack@3.2.9", CODE, "why"),
             ("pkg:pypi/six@1.16.0?artifact_id=a", CODE, "why"),
             ("pkg:pypi/six@1.16.0?artifact_id=b", CODE, "why"),
+            // An expected skip is not folded.
+            ("pkg:gem/rake@13.2.1?platform=java", GEM_SKIP, "why"),
+            ("pkg:gem/rake@13.2.1?platform=ruby", GEM_SKIP, "why"),
         ]);
         assert!(sorted(&refusals).is_empty());
+        // One purl listed twice is reported, not dropped with its repeat.
+        let twice = [
+            ("pkg:gem/rack@3.2.9", CODE, "why"),
+            ("pkg:gem/rack@3.2.9", CODE, "why"),
+        ];
+        assert!(repeated_gem_refusals(twice.into_iter()).is_empty());
     }
 
     /// #2269: a native gem that already holds the patch in hosted or

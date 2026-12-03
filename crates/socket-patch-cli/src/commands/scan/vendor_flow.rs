@@ -153,7 +153,9 @@ impl VendorPreview {
     /// Keep only the rows of `selected` (the patches the rollout plan left
     /// in the run), so a preview computed before planning renders exactly
     /// what this run would vendor. Every verdict is per patch, so a row
-    /// does not depend on which other patches were previewed with it.
+    /// does not depend on which other patches were previewed with it (but
+    /// for a gem's refusal, which has one row for the patches refused
+    /// alike; the plan never takes a refused patch out of the run).
     pub(crate) fn retain_selected(&mut self, selected: &[PatchSearchResult]) {
         let keep: HashSet<(&str, &str)> = selected
             .iter()
