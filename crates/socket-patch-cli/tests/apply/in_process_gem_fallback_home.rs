@@ -505,8 +505,10 @@ fn gem_with_no_copy_anywhere_and_no_lock_entry_still_fails() {
 /// A gem the lock holds only as a precompiled platform build is the
 /// project's, though the lock inventory leaves it out. With the path
 /// still empty and a copy of the version in the `gem env` home, it is not
-/// another project's gem: it stays the not-installed failure it was, and
-/// nothing tells the user to roll back a patch the project needs.
+/// another project's gem, and nothing tells the user to roll back a patch
+/// the project needs. The lock resolves the gem, so it is the calm
+/// lockfile-only skip of a gem `bundle install` has not installed yet
+/// (#2452), as under a lock with a `ruby` entry.
 #[test]
 fn gem_the_lock_holds_as_a_platform_build_is_not_another_projects() {
     let fx = build_fixture(
@@ -528,11 +530,16 @@ fn gem_the_lock_holds_as_a_platform_build_is_not_another_projects() {
         find_other_project_skip(&env).is_none(),
         "the gem is the project's.\nenvelope: {env}"
     );
+    let skip = find_event(&env, "skipped", NOT_INSTALLED)
+        .unwrap_or_else(|| panic!("the gem must be reported as {NOT_INSTALLED}.\nenvelope: {env}"));
     assert!(
-        find_event(&env, "skipped", NOT_INSTALLED).is_some(),
+        skip["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("lockfile-only"),
         "envelope: {env}"
     );
-    assert_eq!(code, 1, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
     assert!(!stdout.contains("rollback"), "envelope: {env}");
     assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
 }
