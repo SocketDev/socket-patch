@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled Yarn Berry (2+) bug-hunt routine (label pm:yarn-berry).
 
-Last run: 2026-12-01 (run 51), main `1b3f422`, release v5.1.0, newest yarn 4.19.0 (also tested 4.0.2).
+Last run: 2026-12-03 (run 52), main `d987721` = release **v5.2.0**, newest yarn 4.19.0 (also tested 3.8.7).
 
-Compacted in run 49: the per-run matrix rows and the known-non-bug list (runs 1-48) moved out; the old version is in this branch's history (commit before run 49). Open `pm:yarn-berry` issues: #2369 (mirror warnings, filed run 50; still reproduces on `1b3f422`), #2415 (`pinChanged` false on a newly added descriptor, filed run 51).
+Compacted in run 49: the per-run matrix rows and the known-non-bug list (runs 1-48) moved out; the old version is in this branch's history (commit before run 49). Open `pm:yarn-berry` issues: #2369 (mirror warnings, filed run 50; no fix as of v5.2.0), #2415 (`pinChanged` false on a newly added descriptor, filed run 51; still reproduces on v5.2.0, commented run 52).
 
 Harness (rebuild each run, ~10 min): yarn via `corepack yarn@X` with `NODE_USE_ENV_PROXY=1 COREPACK_NPM_REGISTRY=https://registry.npmjs.org` (repo.yarnpkg.com is unreachable). A Python mock serves the patch API (`/v0/orgs/<org>/patches/{batch,by-package,package,view,blob}`), the tarball, `/upstream/npm/<uuid>.json` (needed by hosted rollback) and any `<base>/patch/...` path as a mirror. Pass `--patch-server-url <mock>` to every command, or rollback/remove/list don't see the pin. Put the mirror on a different port from the patch server: the patch-server origin owns its whole host. The checksum comes from a bootstrap `file:./patched.tgz` install. The mock must answer HEAD on the mirror and serve scoped purls as `pkg:npm/@scope/…`. Set `YARN_UNSAFE_HTTP_WHITELIST=127.0.0.1`. `patches-api.socket.dev` is blocked (403). Vendored: `vendor` is service-only now (a hand-staged `.socket/` + `--offline` fails `vendor_service_offline_conflict`), so pin hosted first and run `vendor --patch-server-url <mock>`; it downloads the hosted tarball. `mode_migration_npm` berry legs can't run here (their reqwest client rejects the proxy CA).
 
@@ -12,21 +12,22 @@ Linux only (macOS/Windows probes are off). Versions are yarn releases; date is t
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Common path: scan, fresh `--immutable --check-cache`, vex, rollback byte-exact | pass 4.19.0 (pnpm-linker workspace, 3 copies + `.store`), 2.4.2, 3.8.7 (2026-11-27) | pass 4.19.0 pnpm-linker workspace (2026-11-27); e2e CRLF 4.19.0 (2026-11-29) | pass 4.19.0 + 4.0.2 (2 packages, cold `--immutable --check-cache`, rollback byte-exact, 2026-12-01) |
+| Common path: scan, fresh `--immutable --check-cache`, vex, rollback byte-exact | pass v5.2.0: 4.19.0 + 3.8.7 pnpm-linker workspace (`.store` pruning, not-on-disk) (2026-12-03); 2.4.2 (2026-11-27) | pass 4.19.0 pnpm-linker workspace (2026-11-27); e2e CRLF 4.19.0 (2026-11-29) | pass v5.2.0 4.19.0 pnpm-linker workspace (2026-12-03); 4.0.2 (2026-12-01) |
 | Patch mirror (`SOCKET_PATCH_MIRROR_URL`, new since v5.1.0) | n/a | mirrored hosted pin → `vendor` takeover + `--revert` byte-exact: pass 4.19.0 (2026-11-27) | pass 4.19.0, 4.0.2: pin, fresh install, re-scan no-op, rollback byte-exact, `catalog:` + named catalog workspace, trailing-slash and host-case base, 404/down mirror → `redirect_mirror_unavailable` nothing written, earlier patch-server pin → `redirect_mirror_pin_not_moved` and its remedy works (but two false warnings beside it: fail #2369, 2026-11-29), pin on another base → `redirect_pin_on_unconfigured_host` (2026-11-27); `repair` (`redirect_only_project`) and `scan --mode hosted --prune` (`redirect_prune_ignored`) leave the mirror pin byte-identical (2026-12-01) |
 | Yarn 2/3 (cacheKey 7/8) | pass apply + rollback 2.4.2, 3.8.7 (2026-11-27) | refused by design (2026-11-27) | refused by design (2026-11-27) |
 | PnP refusal (`.pnp.cjs`, `${}` linker, `.env.yarn`) | e2e safety suite 26/26 (2026-11-29); shapes untested since 2026-11-11 | same | real PnP 4.19.0 refused `yarn_pnp_unsupported` (2026-11-29) |
 | Workspaces, `catalog:`, member adds, aliases | pass 4.0.2/4.18.1 (runs 38-48, untested since 2026-11-11) | e2e workspaces CRLF 4.19.0 (2026-11-29) | pass 4.19.0: catalog (2026-11-27); 3 ranges on one entry + `enableImmutableInstalls` + `workspaces focus` (2026-11-29) |
 | Renamed copies (`portal:`/`link:`/`file:`/`exec:`/`github:`) | n/a | pass 4.18.1 (run 48; untested since 2026-11-11) | same |
 | Custom registry / `npmScopes` / env registry rollback | n/a | untested since 2026-11-11 | scoped pkg + `npmScopes` token + `npmAlwaysAuth`: no auth to patch host, rollback byte-exact, 4.19.0 (2026-11-29); custom-registry rollback untested |
-| compressionLevel, CRLF / mixed EOL, BOM, zero-install cache | CRLF: e2e 4.19.0 (2026-11-29) | CRLF e2e 4.19.0 (2026-11-29) | compressionLevel quoted/`${}`/comment pass, `mixed`/`9` refused, 4.19.0; CRLF e2e (2026-11-29); BOM untested since 2026-11-11 |
+| compressionLevel, CRLF / mixed EOL, BOM, zero-install cache | CRLF: e2e 4.19.0 (2026-11-29) | CRLF e2e 4.19.0 (2026-11-29); BOM `.yarnrc.yml` + `mixed` refused (2026-12-03) | compressionLevel quoted/`${}`/comment pass, `mixed`/`9` refused, 4.19.0; CRLF e2e (2026-11-29); BOM `.yarnrc.yml` pin/install/rollback pass (2026-12-03) |
 | Takeovers (hosted↔vendored), interrupts (SIGKILL), journals | n/a | hosted→vendored + `--revert` byte-exact, 4.19.0 (2026-11-29) | vendored→hosted + rollback byte-exact, 4.19.0 (2026-11-29); interrupts untested since 2026-11-11 |
 | Unreadable vendor ledger (#2250) | n/a | rollback/remove/`--revert`/`--check` report `vendor_state_unreadable`, nothing written: pass 4.19.0 (2026-11-27) | n/a |
 | Stray `MODULE.bazel` (empty, or rules_js dep without a translate) | n/a | unaffected: pass 4.19.0 (2026-11-27) | same |
-| Repo berry e2e suites (redirect, vendor, pnpm linker, workspaces, PnP safety) | 74/74 pass 4.19.0 (2026-12-01, main `1b3f422`) | same | same |
+| Repo berry e2e suites (redirect, vendor, pnpm linker, workspaces, PnP safety) | 74/74 pass 4.19.0 (2026-12-03, v5.2.0) | same | same |
+| Credential redaction in yarn.lock quotes (#2445, v5.2.0) | n/a | `https://u:tok@…?auth_token=` descriptor redacted in the vendored error: pass 4.19.0 (2026-12-03) | redacted in `unsupported_protocol` warning: pass 4.19.0 (2026-12-03) |
 | Zero-install `.yarn/cache` + `yarn install --immutable --immutable-cache` | n/a | YN0056 after the pin, no warning: known docs gap (re-confirmed 4.19.0, 2026-11-27) | same |
 | Lock churn after pin (`yarn add`/`yarn up`) → rollback | n/a | untested | pass 4.19.0 (2026-11-29); workspace rollback byte-exact 4.19.0 (2026-12-01) |
-| `details.pinChanged` (new since v5.1.0, #2307) | n/a | n/a | fresh pin true, re-run false, sibling added later false/true, UUID update true, `get <uuid>`, dry run, workspace, mirror: pass 4.19.0 + 4.0.2 (2026-12-01); member adds a new range onto a pin → false: fail #2415 |
+| `details.pinChanged` (new since v5.1.0, #2307) | n/a | n/a | pnpm linker true/false (2026-12-03); fresh pin true, re-run false, sibling added later false/true, UUID update true, `get <uuid>`, dry run, workspace, mirror: pass 4.19.0 + 4.0.2 (2026-12-01); member adds a new range onto a pin → false: fail #2415 |
 | `report`, `vex --grype-config` | n/a | untested | pass 4.19.0 (2026-11-29) |
 | Global `-g` | pass 4.12.0 (pre-v5) | n/a | refused |
 
@@ -34,8 +35,8 @@ Linux only (macOS/Windows probes are off). Versions are yarn releases; date is t
 
 1. Re-check #2369 and #2415 when fixes land.
 2. Re-run the repo berry e2e suites on the next yarn release (`SOCKET_PATCH_YARN_BERRY_VERSION=<new> SOCKET_PATCH_YARN_E2E_REQUIRED=1`, plus `SOCKET_PATCH_YARN_BERRY_EOL=crlf`).
-3. `pinChanged` on the pnpm linker and when a user deletes the `resolutions` key while the lock pin stays (another descriptor-level change the comparison may miss).
-4. On 4.19.0: renamed copies (`portal:`/`link:`/`file:`/`exec:`/`github:`), custom-registry (`npmRegistryServer`) rollback, SIGKILL during hosted scan and vendor.
+3. On 4.19.0: renamed copies (`portal:`/`link:`/`exec:`/`github:`), custom-registry (`npmRegistryServer`) rollback by hand, SIGKILL during hosted scan and vendor.
+4. Vendored by hand on the 3.8.7/4.0.2 boundary after v5.2.0 (only e2e at 4.19.0 so far).
 5. Mirror: workspace member `get <uuid>`.
 6. A hosted pin whose patch the API no longer offers stays pinned after a re-scan (seen run 51 with a mock). Check the docs before treating it as a bug.
 7. Zero-install `--immutable-cache` YN0056 is a docs gap in known-non-bugs (never filed). Don't file it unless that line is removed.
@@ -51,6 +52,7 @@ Full list: `known-non-bugs/yarn-berry.md` (search it with `git grep`). The ones 
 - The default `scan` mode is hosted; pass `--mode agent` for the manifest flow.
 - Hosted vex on a tree that wasn't reinstalled reports `not_applied` (correct).
 - An uppercase scheme in `SOCKET_PATCH_MIRROR_URL` (`HTTP://`) is a usage error (exit 2); an uppercase host works.
+- Hosted deleted-`resolutions` with the lock pin kept → `redirect_yarn_berry_resolutions_conflict` (correct refusal, run 52). Same-name `https:`/`file:` copy → `shared_descriptor` (fail-closed).
 - Mixed CRLF/LF `yarn.lock` is refused by both modes (`*_mixed_line_endings`).
 - `compressionLevel: mixed` / non-zero is refused (`*_cache_unsupported`).
 - Zero-install committed `.yarn/cache`: hosted is lock-only and the cache entry is replaced on install (documented).

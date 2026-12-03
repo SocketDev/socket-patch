@@ -108,3 +108,5 @@ One line per item. Moved from state/yarn-berry.md on 2026-11-27 (runs 1-48); app
 - A mirror pin rolled back with `SOCKET_PATCH_MIRROR_URL` unset says "No patches in this project; nothing to roll back" (JSON `manifest_not_found`). Documented in CLI_CONTRACT "Patch mirror", *What every command reads*: without the setting a mirror pin is not a hosted pin (run 50).
 - A 4.19.0-written lock installed with yarn 4.0.2 `--immutable` fails YN0028 (`version: 10` → `8`, checksum respelled); the unpatched lock fails the same way (run 50).
 - `vex -o <file>` is `--org`; the output flag is `-O` (run 50).
+- A member's same-name `https:` tarball-URL copy of the patched package beside a registry `npm:` entry is refused by hosted (`unsupported_protocol` + `shared_descriptor`, nothing pinned) and vendored. That's the same fail-closed rule as the `file:` copy (run 52, v5.2.0).
+- A `package.json` with a UTF-8 BOM is rejected by yarn 4 itself ("Invalid package.json"); only `.yarnrc.yml` BOM is a real shape, and it passes (run 52).
