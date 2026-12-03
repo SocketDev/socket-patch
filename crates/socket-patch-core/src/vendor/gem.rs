@@ -2353,7 +2353,7 @@ fn converts_a_file(rules: &str, files: &[&str]) -> bool {
     // `None`: a pattern taken to match every file.
     let mut lines: Vec<(Option<ignore::gitignore::Gitignore>, Assignments)> = Vec::new();
     // Git skips a byte order mark at the head of the file.
-    for line in rules.trim_start_matches('\u{feff}').lines() {
+    for line in crate::formats::text::strip_bom(rules).lines() {
         let Some((pattern, words)) = attributes_line(line) else {
             continue;
         };
