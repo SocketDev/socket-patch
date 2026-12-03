@@ -4422,33 +4422,33 @@ async fn revert_gemfile_record(
                 return Ok(RecordRevert::Drifted);
             };
             let mut lines: Vec<&str> = text.split('\n').collect();
-            let (i, line) = if let Some(i) = find_wired_gemfile_line(&lines, written) {
-                if let Some(why) = own.rewrite_refusal(written, original) {
-                    return Err(own.refused(w, why));
+            let (i, line) = match find_wired_gemfile_line(&lines, written) {
+                Some(i) => {
+                    if let Some(why) = own.rewrite_refusal(written, original) {
+                        return Err(own.refused(w, why));
+                    }
+                    (i, restore_gemfile_line(lines[i], written, original))
                 }
-                (i, restore_gemfile_line(lines[i], written, original))
-            } else if let Some((i, line)) = own
-                .rewrite_refusal(written, original)
-                .is_none()
-                .then(|| restore_edited_gemfile_line(text, &lines, written, original, own))
-                .flatten()
-            {
-                // STILL WIRED, EDITED (#2338): restored around the user's
-                // edit.
-                (i, line)
-            } else {
-                // ALREADY CONVERGED: the pre-vendor line is back (a hand
-                // restore, a `bundle update` regeneration, an earlier partial
-                // revert) — not drift, nothing to write.
-                // Either line ending: a re-checkout may have changed it.
-                let original = original.strip_suffix('\r').unwrap_or(original);
-                if lines
-                    .iter()
-                    .any(|l| l.strip_suffix('\r').unwrap_or(l) == original)
-                {
-                    return Ok(RecordRevert::Done);
-                }
-                return Ok(gemfile_left_without_our_line(text, written));
+                None => match restore_edited_gemfile_line(text, &lines, written, original, own) {
+                    // STILL WIRED, EDITED (#2338): restored around the
+                    // user's edit.
+                    Some(restored) => restored,
+                    None => {
+                        // ALREADY CONVERGED: the pre-vendor line is back (a
+                        // hand restore, a `bundle update` regeneration, an
+                        // earlier partial revert) — not drift, nothing to
+                        // write. Either line ending: a re-checkout may have
+                        // changed it.
+                        let original = original.strip_suffix('\r').unwrap_or(original);
+                        if lines
+                            .iter()
+                            .any(|l| l.strip_suffix('\r').unwrap_or(l) == original)
+                        {
+                            return Ok(RecordRevert::Done);
+                        }
+                        return Ok(gemfile_left_without_our_line(text, written));
+                    }
+                },
             };
             lines[i] = &line;
             lines.join("\n")
@@ -4545,12 +4545,13 @@ impl OwnGem<'_> {
         let (mut pins, mut paths, mut keywords) = (0, 0, Vec::new());
         for (i, (_, arg)) in args.iter().enumerate() {
             let arg = arg.trim();
-            if let Some((_, value, after)) = quoted_literal(arg) {
-                // A bare string is a version constraint: the pin vendor
-                // wrote, first, and no other.
+            // A bare string is a version constraint: the pin vendor wrote,
+            // first, and no other. A string with more behind it is the key
+            // of an option (`"require" => false`).
+            if let Some((_, value, "")) = quoted_literal(arg) {
                 let value = value.trim();
                 let pinned = value.strip_prefix('=').map_or(value, str::trim_start);
-                if i != 0 || !after.is_empty() || pinned != self.version {
+                if i != 0 || pinned != self.version {
                     return None;
                 }
                 pins += 1;
@@ -4560,8 +4561,7 @@ impl OwnGem<'_> {
                     return None;
                 }
                 paths += 1;
-            } else if is_keyword_arg(arg) || gemfile::split_args(arg)?.len() == 1 && has_rocket(arg)
-            {
+            } else if is_keyword_arg(arg) || outside_strings(arg, "=>") {
                 keywords.push(arg);
             } else {
                 return None;
@@ -4573,22 +4573,35 @@ impl OwnGem<'_> {
             keywords,
         })
     }
+
+    /// The Gemfile's one line that declares the gem, or that names it in
+    /// a `gem` call the line grammar cannot read as another gem's
+    /// declaration. `None` when there is no such line, or more than one.
+    fn sole_declaration<'l>(&self, lines: &[&'l str]) -> Option<(usize, &'l str)> {
+        let mut declared = lines.iter().enumerate().filter(|(_, l)| {
+            let trimmed = l.trim_start();
+            match gem_declaration_any(trimmed) {
+                Some(decl) => decl.name == self.name,
+                None => gem_call_mentions_name(trimmed, &self.name),
+            }
+        });
+        let (i, line) = declared.next()?;
+        declared.next().is_none().then_some((i, *line))
+    }
 }
 
-/// Whether the argument `arg` holds a `=>` outside its strings: a
-/// hash-rocket option (`:require => false`).
-fn has_rocket(arg: &str) -> bool {
+/// Whether `code` holds `pat` outside its string literals.
+fn outside_strings(code: &str, pat: &str) -> bool {
     let mut quote: Option<char> = None;
-    let mut chars = arg.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut escaped = false;
+    for (i, c) in code.char_indices() {
         match quote {
-            Some(_) if c == '\\' => {
-                chars.next();
-            }
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
             Some(q) if c == q => quote = None,
             Some(_) => {}
             None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == '=' && chars.peek() == Some(&'>') => return true,
+            None if code[i..].starts_with(pat) => return true,
             None => {}
         }
     }
@@ -4606,7 +4619,7 @@ fn has_rocket(arg: &str) -> bool {
 /// - the `path:` option comes off;
 /// - every other option is the user's line's, so one they added stays and
 ///   one they took off stays off, as do the line's indentation (a move
-///   into a `group` block) and its quotes;
+///   into a `group`, `platforms` or conditional block) and its quotes;
 /// - the comment follows [`restore_gemfile_line`]: the original's, unless
 ///   the user changed the one vendor wrote.
 ///
@@ -4624,16 +4637,11 @@ fn restore_edited_gemfile_line(
     original: &str,
     own: &OwnGem<'_>,
 ) -> Option<(usize, String)> {
-    let mut declared = lines.iter().enumerate().filter(|(_, l)| {
-        let trimmed = l.trim_start();
-        !trimmed.starts_with('#')
-            && (gem_declaration(trimmed, &own.name).is_some()
-                || gem_call_mentions_name(trimmed, &own.name))
-    });
-    let (i, live) = declared.next()?;
-    if declared.next().is_some() {
+    // The ledger's lines are held to the rule of an unedited restore.
+    if own.rewrite_refusal(written, original).is_some() {
         return None;
     }
+    let (i, live) = own.sole_declaration(lines)?;
     let edited = own.edited_wired_line(live)?;
     let line_start: usize = lines[..i].iter().map(|l| l.len() + 1).sum();
     if crate::formats::gem::ruby::block_stack(text, line_start)
@@ -4644,11 +4652,16 @@ fn restore_edited_gemfile_line(
     }
 
     // The original's version constraints: its code up to the keyword
-    // options the vendored line carried over.
+    // options the vendored line carried over, less a `;` that ends the
+    // statement. Anything else behind a `;` is not this declaration's.
     let original_body = original.strip_suffix('\r').unwrap_or(original);
     let original_decl = gem_declaration(original_body, &own.name)?;
+    let original_head = &original_body[..original_body.len() - original_decl.rest.len()];
     let original_code = split_line_comment(original_decl.rest).0.trim_end();
-    if original_code.contains(';') {
+    let original_code = original_code
+        .strip_suffix(';')
+        .map_or(original_code, str::trim_end);
+    if outside_strings(original_code, ";") {
         return None;
     }
     let kept = kept_keywords(original_decl.rest);
@@ -4661,31 +4674,36 @@ fn restore_edited_gemfile_line(
             .strip_suffix(',')?
             .trim_end()
     };
-    // In the user's quotes, when the constraints are plain strings that
-    // read the same in either.
-    let requote =
-        edited.quote != original_decl.quote && !constraints.contains([edited.quote, '\\', '#']);
-    let constraints = if requote {
-        constraints.replace(original_decl.quote, &edited.quote.to_string())
-    } else {
-        constraints.to_string()
-    };
 
-    let mut line = format!("{}{constraints}", edited.head);
+    // The head is the user's. One vendor's rewrite left as it wrote it
+    // (`gem "<name>"`) goes back to the original's spelling, behind the
+    // line's indentation; one in other quotes takes the constraints along,
+    // when they are plain strings that read the same in either.
+    let written_body = written.strip_suffix('\r').unwrap_or(written);
+    let written_decl = gem_declaration(written_body, &own.name)?;
+    let written_head = &written_body[..written_body.len() - written_decl.rest.len()];
+    let indent = &edited.head[..edited.head.len() - edited.head.trim_start().len()];
+    let mut line = if edited.head.trim_start() == written_head {
+        format!("{indent}{original_head}{constraints}")
+    } else if edited.quote != original_decl.quote
+        && !constraints.contains([edited.quote, '\\', '#'])
+    {
+        let constraints = constraints.replace(original_decl.quote, &edited.quote.to_string());
+        format!("{}{constraints}", edited.head)
+    } else {
+        format!("{}{constraints}", edited.head)
+    };
     for keyword in &edited.keywords {
         line.push_str(", ");
         line.push_str(keyword);
     }
     let (live_code, live_comment) = split_line_comment(live);
     let (_, written_comment) = split_line_comment(written);
-    let suffix = if live_comment.trim() == written_comment.trim() {
-        &original_body[split_line_comment(original).0.trim_end().len()..]
+    if live_comment.trim() == written_comment.trim() {
+        line.push_str(&original_body[split_line_comment(original).0.trim_end().len()..]);
     } else {
         let live_body = live.strip_suffix('\r').unwrap_or(live);
-        &live_body[live_code.trim_end().len()..]
-    };
-    if !suffix.trim().is_empty() {
-        line.push_str(suffix);
+        line.push_str(live_body[live_code.trim_end().len()..].trim_end());
     }
 
     // What goes back is a declaration vendor could rewrite again: one
@@ -4715,16 +4733,7 @@ fn restore_edited_gemfile_line(
 /// rule.
 fn edited_managed_block(text: &str, own: &OwnGem<'_>) -> Option<std::ops::Range<usize>> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let mut declared = lines.iter().enumerate().filter(|(_, l)| {
-        let trimmed = l.trim_start();
-        !trimmed.starts_with('#')
-            && (gem_declaration(trimmed, &own.name).is_some()
-                || gem_call_mentions_name(trimmed, &own.name))
-    });
-    let (i, live) = declared.next()?;
-    if declared.next().is_some() {
-        return None;
-    }
+    let (i, live) = own.sole_declaration(&lines)?;
     own.edited_wired_line(live)?;
     let fence = |at: Option<usize>, want: &str| {
         at.and_then(|at| lines.get(at))
@@ -7165,7 +7174,17 @@ mod tests {
     #[tokio::test]
     async fn revert_edited_wired_gemfile_line_restores_the_pair_and_keeps_the_edit() {
         let rack_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
-        let cases: [(&str, String, &str); 8] = [
+        let cases: [(&str, String, &str); 10] = [
+            (
+                "moved into a conditional block",
+                format!("if ENV[\"RACK\"]\n  {rack_line}\nend"),
+                "if ENV[\"RACK\"]\n  gem \"rack\", \"~> 3.1\"\nend",
+            ),
+            (
+                "string-keyed option added",
+                format!("{rack_line}, \"require\" => false"),
+                "gem \"rack\", \"~> 3.1\", \"require\" => false",
+            ),
             (
                 "option added",
                 format!("{rack_line}, require: false"),
@@ -7282,6 +7301,67 @@ mod tests {
                 "{edited_line}"
             );
             assert_eq!(lock, LOCK_DIRECT, "{edited_line}");
+        }
+    }
+
+    /// #2338: what the original line holds beside its constraints does not
+    /// stand in the way of an edited line's restore: a string-keyed option,
+    /// a `;` (in a string, or ending the statement), a tab after `gem`, or
+    /// another gem's line that names this one.
+    #[tokio::test]
+    async fn revert_edited_wired_gemfile_line_reads_the_original_as_vendor_did() {
+        let path = format!("path: \"{}\"", copy_rel());
+        for (original_line, wired_line, edit, restored_line) in [
+            (
+                "gem \"rack\", \"~> 3.1\", \"require\" => false",
+                format!("gem \"rack\", \"3.2.6\", {path}, \"require\" => false"),
+                ", group: :web",
+                "gem \"rack\", \"~> 3.1\", \"require\" => false, group: :web",
+            ),
+            (
+                "gem \"rack\", \"~> 3.1\", require: \"a;b\"",
+                format!("gem \"rack\", \"3.2.6\", {path}, require: \"a;b\""),
+                ", group: :web",
+                "gem \"rack\", \"~> 3.1\", require: \"a;b\", group: :web",
+            ),
+            (
+                "gem \"rack\", \"~> 3.1\";",
+                format!("gem \"rack\", \"3.2.6\", {path}"),
+                ", require: false",
+                "gem \"rack\", \"~> 3.1\", require: false",
+            ),
+            (
+                "gem\t\"rack\", \"~> 3.1\"",
+                format!("gem \"rack\", \"3.2.6\", {path}"),
+                ", require: false",
+                "gem\t\"rack\", \"~> 3.1\", require: false",
+            ),
+            (
+                "gem \"rack\", \"~> 3.1\"\ngem \"puma-rack\", require: \"rack\"",
+                format!("gem \"rack\", \"3.2.6\", {path}"),
+                ", require: false",
+                "gem \"rack\", \"~> 3.1\", require: false\ngem \"puma-rack\", require: \"rack\"",
+            ),
+        ] {
+            let gemfile =
+                format!("source \"https://rubygems.org\"\n\ngem \"puma\"\n{original_line}\n");
+            let (outcome, left, lock) = revert_after_gemfile_edit(&gemfile, LOCK_DIRECT, |wired| {
+                assert!(wired.contains(&format!("{wired_line}\n")), "{wired}");
+                wired.replace(&wired_line, &format!("{wired_line}{edit}"))
+            })
+            .await;
+            assert!(outcome.success, "{original_line}: {:?}", outcome.error);
+            assert!(
+                outcome.warnings.is_empty(),
+                "{original_line}: {:?}",
+                outcome.warnings
+            );
+            assert_eq!(
+                left,
+                gemfile.replace(original_line, restored_line),
+                "{original_line}"
+            );
+            assert_eq!(lock, LOCK_DIRECT, "{original_line}");
         }
     }
 
