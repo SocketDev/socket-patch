@@ -1,7 +1,8 @@
 use clap::Args;
 use socket_patch_core::api::blob_fetcher::{
     fetch_blobs_replacing, format_fetch_failures, format_fetch_successes, get_corrupt_blobs,
-    get_missing_blobs, ArtifactNoun, BLOB, DIFF_ARCHIVE, PACKAGE_ARCHIVE,
+    get_missing_blobs, legacy_blobs_available, restore_from_legacy_dir, ArtifactNoun, BLOB,
+    DIFF_ARCHIVE, LEGACY_BLOBS_DIR, PACKAGE_ARCHIVE,
 };
 use socket_patch_core::api::client::{get_api_client_with_overrides, ApiClient};
 use socket_patch_core::manifest::cleanup_blobs::{
@@ -442,6 +443,16 @@ fn format_nothing_missing(
     }
 }
 
+/// The line for blobs copied (or, in a dry run, that would be copied) from
+/// the legacy `.socket/blob/` folder into `.socket/blobs/`.
+fn format_legacy_copy(count: usize, dry_run: bool) -> String {
+    let verb = if dry_run { "Would copy" } else { "Copied" };
+    format!(
+        "{verb} {} from `.socket/{LEGACY_BLOBS_DIR}/` to `.socket/blobs/`.",
+        BLOB.count(count)
+    )
+}
+
 /// Why a referenced blob has to be downloaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlobFault {
@@ -739,11 +750,51 @@ async fn repair_inner(
             )
         }
     };
+    // Step 0.5: blobs an older commit layout left under `.socket/blob/`.
+    // What `.socket/blobs/` lacks (or holds corrupt) and that folder holds
+    // intact is copied over, not downloaded: it works offline, and for a
+    // patch the server no longer serves. `apply` reads the folder as a
+    // fallback on every run; this is what makes that one-off. The folder
+    // itself is left as it is (it is the user's, and committed).
+    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
+    let wanted: Vec<String> = missing_artifacts
+        .iter()
+        .chain(&corrupt_artifacts)
+        .cloned()
+        .collect();
+    let from_legacy = if args.common.dry_run {
+        legacy_blobs_available(&wanted, &legacy_dir).await
+    } else {
+        restore_from_legacy_dir(&wanted, &legacy_dir, &blobs_path).await
+    };
+    let left = |ids: Vec<String>| -> Vec<String> {
+        ids.into_iter()
+            .filter(|id| !from_legacy.contains(id))
+            .collect()
+    };
+    let (missing_artifacts, corrupt_artifacts) = (left(missing_artifacts), left(corrupt_artifacts));
+    if !from_legacy.is_empty() {
+        if !quiet {
+            println!(
+                "{}",
+                format_legacy_copy(from_legacy.len(), args.common.dry_run)
+            );
+        }
+        env.warn(
+            crate::commands::fetch_stage::LEGACY_BLOB_DIR,
+            format!(
+                "{}; commit `.socket/blobs/`, after which `.socket/{LEGACY_BLOBS_DIR}/` can be \
+                 deleted",
+                format_legacy_copy(from_legacy.len(), args.common.dry_run).trim_end_matches('.')
+            ),
+        );
+    }
     let nothing_to_fetch = missing_artifacts.is_empty() && corrupt_artifacts.is_empty();
     // Whether stdout already carries a line, so the blank separators
     // between sections never open the output (the offline errors go to
     // stderr).
-    let mut stdout_started = !args.common.offline || nothing_to_fetch;
+    let mut stdout_started =
+        !args.common.offline || nothing_to_fetch || (!from_legacy.is_empty() && !quiet);
     let primary = if nothing_to_fetch {
         if !quiet {
             println!("{}", format_nothing_missing(manifest.as_ref()));
