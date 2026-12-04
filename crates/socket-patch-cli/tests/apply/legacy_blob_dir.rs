@@ -11,8 +11,8 @@
 use std::path::Path;
 
 use crate::apply_fixture::{
-    index_js_patches, install_npm_pkg, run_apply, write_manifest, write_root_package_json,
-    MM_AFTER, MM_BEFORE,
+    index_js_patches, install_npm_pkg, one_file, patch_record, run_apply, write_manifest,
+    write_root_package_json, MM_AFTER, MM_BEFORE,
 };
 use crate::common::envelope::{parse_json_envelope, warning_codes};
 use crate::common::{git_sha256, run_with_env};
@@ -112,6 +112,81 @@ fn apply_online_does_not_download_what_the_legacy_folder_holds() {
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(std::fs::read(&index).unwrap(), MM_AFTER);
     assert!(!stderr.contains("Downloaded"), "{stderr}");
+}
+
+/// With one patch's file in the legacy folder and another's nowhere, the
+/// run downloads only the second, and applies both.
+#[tokio::test]
+async fn apply_downloads_only_what_the_legacy_folder_lacks() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let other_after = b"module.exports = 'gadget, patched';\n";
+    let tmp = tempfile::tempdir().unwrap();
+    write_root_package_json(tmp.path());
+    write_manifest(
+        tmp.path(),
+        serde_json::json!({
+            PURL: patch_record(
+                "aaaaaaaa-0000-4000-8000-000000000001",
+                one_file("package/index.js", MM_BEFORE, MM_AFTER),
+            ),
+            "pkg:npm/gadget@1.0.0": patch_record(
+                "aaaaaaaa-0000-4000-8000-000000000002",
+                one_file("package/index.js", MM_BEFORE, other_after),
+            ),
+        }),
+    );
+    let widget = install_npm_pkg(tmp.path(), "widget", "1.0.0", Some(MM_BEFORE));
+    let gadget = install_npm_pkg(tmp.path(), "gadget", "1.0.0", Some(MM_BEFORE));
+    write_legacy_blob(tmp.path(), &git_sha256(MM_AFTER), MM_AFTER);
+
+    // Every blob request is answered with the second patch's bytes: a
+    // request for the first would fail its hash check, and is counted.
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(other_after.to_vec()))
+        .mount(&mock)
+        .await;
+    let uri = mock.uri();
+    let root = tmp.path().to_path_buf();
+    let (code, stdout, stderr) = tokio::task::spawn_blocking(move || {
+        run_apply(
+            &root,
+            &[],
+            &[
+                ("SOCKET_API_URL", uri.as_str()),
+                ("SOCKET_API_TOKEN", "fake-token-for-test"),
+                ("SOCKET_ORG_SLUG", "test-org"),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(std::fs::read(&widget).unwrap(), MM_AFTER);
+    assert_eq!(std::fs::read(&gadget).unwrap(), other_after);
+    assert!(stderr.contains("Downloaded 1 blob"), "{stderr}");
+    assert!(
+        stderr.contains("read 1 patch file from `.socket/blob/`"),
+        "{stderr}"
+    );
+    let blob_requests: Vec<String> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .filter(|path| path.contains("/patches/blob/"))
+        .collect();
+    assert_eq!(
+        blob_requests,
+        [format!(
+            "/v0/orgs/test-org/patches/blob/{}",
+            git_sha256(other_after)
+        )],
+        "the legacy folder's blob is not a download"
+    );
 }
 
 /// `--json` carries the advisory as a run warning; `--silent` prints

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use socket_patch_core::api::blob_fetcher::{
-    fetch_blobs_by_hash, get_missing_blobs, read_legacy_blob, FetchMissingBlobsResult,
+    fetch_blobs_replacing, get_missing_blobs, read_legacy_blob, FetchMissingBlobsResult,
     LEGACY_BLOBS_DIR,
 };
 use socket_patch_core::manifest::schema::PatchManifest;
@@ -278,9 +278,12 @@ pub(crate) async fn stage_patch_sources(
     let client = common.api_client(client).await;
     let mut status = StatusLine::stderr(common.json, common.silent);
     status.set("Downloading missing patch artifacts...");
-    // By hash, not by manifest: the legacy folder's blobs are absent from
-    // the overlay too, and are not downloads.
-    let fetch_result = fetch_blobs_by_hash(&missing_blobs, &staged.blobs, client, None).await;
+    // What the overlay lacks, less the legacy folder's blobs: those are
+    // absent from the overlay too, and are not downloads.
+    let mut to_fetch = get_missing_blobs(manifest, &staged.blobs).await;
+    to_fetch.retain(|hash| !staged.legacy.contains_key(hash));
+    let to_fetch: Vec<String> = to_fetch.into_iter().collect();
+    let fetch_result = fetch_blobs_replacing(&to_fetch, &staged.blobs, client, None).await;
     status.finish();
     if !quiet {
         for line in format_fetch_summary(&fetch_result) {
