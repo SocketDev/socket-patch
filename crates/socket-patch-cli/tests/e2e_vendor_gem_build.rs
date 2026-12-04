@@ -4148,28 +4148,30 @@ fn git(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// A project whose `.gitignore` has a rule that matches a file the gem
-/// ships: diff-lcs 1.5.1 ships `.rspec`, which GitHub's stock
-/// `Rails.gitignore` names. The vendoring checkout holds the file either
-/// way, so the proof is a real `git commit` and `git clone`: the clone
-/// holds the whole copy, `vendor --check` passes there as it does in the
-/// checkout that vendored, and a frozen `bundle install` loads the patched
-/// gem.
-#[test]
-#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
-            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
-fn gem_vendor_file_a_project_rule_ignores_reaches_a_git_clone() {
-    const GEM: &str = "diff-lcs";
-    const VERSION: &str = "1.5.1";
-    const RB: &str = "lib/diff/lcs.rb";
-    // Lines of GitHub's `Rails.gitignore`, and the gem home of this test.
+/// diff-lcs 1.5.1, which ships a `.rspec`: a file GitHub's stock
+/// `Rails.gitignore` names.
+const LCS: &str = "diff-lcs";
+const LCS_VERSION: &str = "1.5.1";
+const LCS_RB: &str = "lib/diff/lcs.rb";
+
+/// A git checkout whose `.gitignore` (lines of GitHub's `Rails.gitignore`,
+/// and the gem home of the test) has a rule that matches a file the gem
+/// ships, with diff-lcs installed, patched and vendored. `None` (message
+/// printed) without a bundler, git or the registry.
+struct VendoredLcs {
+    tmp: tempfile::TempDir,
+    proj: PathBuf,
+    /// `bundle config set --local path vendor/bundle`, as this bundler
+    /// spells it.
+    path_config: Vec<String>,
+}
+
+fn vendored_lcs_project(tag: &str) -> Option<VendoredLcs> {
     const RULES: &str = "*.rbc\n.rspec\n/log/*\n/coverage/\n/vendor/bundle\n";
-    let Some(bundler) = gate("gitignored-file") else {
-        return;
-    };
+    let bundler = gate(tag)?;
     if Command::new("git").arg("--version").output().is_err() {
         println!("SKIP e2e_vendor_gem_build: no git on PATH");
-        return;
+        return None;
     }
 
     let tmp = tempfile::tempdir().unwrap();
@@ -4177,7 +4179,7 @@ fn gem_vendor_file_a_project_rule_ignores_reaches_a_git_clone() {
     std::fs::create_dir_all(&proj).unwrap();
     std::fs::write(
         proj.join("Gemfile"),
-        format!("source \"https://rubygems.org\"\n\ngem \"{GEM}\", \"{VERSION}\"\n"),
+        format!("source \"https://rubygems.org\"\n\ngem \"{LCS}\", \"{LCS_VERSION}\"\n"),
     )
     .unwrap();
     let path_config = argv(&bundler.config_local_args("path", "vendor/bundle"))
@@ -4188,11 +4190,11 @@ fn gem_vendor_file_a_project_rule_ignores_reaches_a_git_clone() {
     let install = bundle(&proj, &["install"], false);
     if !config.status.success() || !install.status.success() {
         println!(
-            "SKIP e2e_vendor_gem_build: could not install {GEM} {VERSION} (registry \
+            "SKIP e2e_vendor_gem_build: could not install {LCS} {LCS_VERSION} (registry \
              unreachable?):\n{}",
             String::from_utf8_lossy(&install.stderr)
         );
-        return;
+        return None;
     }
     git(&proj, &["init", "-q"]);
     std::fs::write(proj.join(".gitignore"), RULES).unwrap();
@@ -4206,18 +4208,18 @@ fn gem_vendor_file_a_project_rule_ignores_reaches_a_git_clone() {
         .join("vendor/bundle/ruby")
         .join(&api)
         .join("gems")
-        .join(format!("{GEM}-{VERSION}"));
+        .join(format!("{LCS}-{LCS_VERSION}"));
     assert!(
         gem_dir.join(".rspec").is_file(),
-        "{GEM} {VERSION} ships .rspec (test premise)"
+        "{LCS} {LCS_VERSION} ships .rspec (test premise)"
     );
-    let orig = std::fs::read(gem_dir.join(RB)).expect("the installed file");
+    let orig = std::fs::read(gem_dir.join(LCS_RB)).expect("the installed file");
     let marker = format!(
         "\nmodule Diff\n  module LCS\n    SOCKET_PATCH_VENDOR_E2E = \"{UUID}\"\n  end\nend\n"
     );
     let patched: Vec<u8> = [orig.as_slice(), marker.as_bytes()].concat();
-    let purl = format!("pkg:gem/{GEM}@{VERSION}");
-    stage_patch_with_vuln(&proj, &purl, RB, &orig, &patched);
+    let purl = format!("pkg:gem/{LCS}@{LCS_VERSION}");
+    stage_patch_with_vuln(&proj, &purl, LCS_RB, &orig, &patched);
 
     let cwd = proj.to_str().unwrap();
     let (code, stdout, stderr) =
@@ -4228,6 +4230,35 @@ fn gem_vendor_file_a_project_rule_ignores_reaches_a_git_clone() {
     );
     let env = parse_json_envelope(&stdout);
     assert_eq!(env["summary"]["applied"], 1, "one package vendored: {env}");
+    Some(VendoredLcs {
+        tmp,
+        proj,
+        path_config,
+    })
+}
+
+/// A project whose `.gitignore` has a rule that matches a file the gem
+/// ships ([`vendored_lcs_project`]). The vendoring checkout holds the file
+/// either way, so the proof is a real `git commit` and `git clone`: the
+/// clone holds the whole copy, `vendor --check` passes there as it does in
+/// the checkout that vendored, and a frozen `bundle install` loads the
+/// patched gem.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_file_a_project_rule_ignores_reaches_a_git_clone() {
+    const GEM: &str = LCS;
+    const VERSION: &str = LCS_VERSION;
+    const RB: &str = LCS_RB;
+    let Some(VendoredLcs {
+        tmp,
+        proj,
+        path_config,
+    }) = vendored_lcs_project("gitignored-file")
+    else {
+        return;
+    };
+    let cwd = proj.to_str().unwrap();
 
     // What the vendoring checkout says: every file of the copy is one git
     // commits, and the check passes.
@@ -4310,6 +4341,169 @@ fn gem_vendor_file_a_project_rule_ignores_reaches_a_git_clone() {
     assert!(
         probe_out.contains(&format!("{copy_rel}/{RB}")),
         "loaded from the vendored path:\n{probe_out}"
+    );
+}
+
+/// #2471: a copy that 5.1.0 vendored has no `.gitignore` or
+/// `.gitattributes` in its uuid dir, and a fresh clone of it lacks the
+/// files a project rule ignored. The next `vendor` (the run behind `scan
+/// --mode vendored`) or `repair` restores them, and each must say so: the
+/// two files by name, a summary that is not "nothing to do", and the
+/// commit step, on the run that wrote them and on no later one. After the
+/// commit they name, a clone passes `vendor --check`.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_and_repair_name_the_files_they_restore_and_the_commit() {
+    const COMMIT: &str = "Commit .socket/vendor/: the files this run restored there";
+    let Some(VendoredLcs { tmp, proj, .. }) = vendored_lcs_project("restored-files") else {
+        return;
+    };
+    let cwd = proj.to_str().unwrap();
+    let uuid_dir = format!(".socket/vendor/gem/{UUID}");
+    let copy_rel = format!("{uuid_dir}/{LCS}-{LCS_VERSION}");
+    let metadata = [".gitignore", ".gitattributes"].map(|file| format!("{uuid_dir}/{file}"));
+    // The tree as 5.1.0 left it: no metadata in the uuid dir.
+    let drop_metadata = || {
+        for file in &metadata {
+            std::fs::remove_file(proj.join(file)).unwrap();
+        }
+    };
+    let assert_restored = |what: &str, stdout: &str, stderr: &str| {
+        for file in &metadata {
+            assert!(proj.join(file).is_file(), "{what}: {file} is back");
+            assert!(
+                stderr.contains(&format!("restored {}", metadata[0])) && stderr.contains(file),
+                "{what} names {file}.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        assert!(
+            stdout.contains("Next steps:") && stdout.contains(COMMIT),
+            "{what} names the commit.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains("nothing to do"),
+            "{what} did something.\nstdout:\n{stdout}"
+        );
+    };
+    let assert_quiet = |what: &str, stdout: &str, stderr: &str| {
+        assert!(
+            !stdout.contains("Next steps:") && !stderr.contains("restored "),
+            "{what} restored nothing.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    };
+
+    // ── vendor: the metadata alone ───────────────────────────────────────
+    drop_metadata();
+    let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--offline", "--cwd", cwd]);
+    assert_eq!(
+        code, 0,
+        "vendor re-run.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_restored("the vendor re-run", &stdout, &stderr);
+    assert!(
+        stdout.contains("1 package is already vendored; restored its files under .socket/vendor/."),
+        "{stdout}"
+    );
+    // `--json` carries the same advisory, uncounted.
+    drop_metadata();
+    let (code, stdout, stderr) =
+        run_socket(&proj, &["vendor", "--json", "--offline", "--cwd", cwd]);
+    assert_eq!(
+        code, 0,
+        "vendor --json.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let env = parse_json_envelope(&stdout);
+    let events = env["events"].as_array().unwrap();
+    let written: Vec<_> = events
+        .iter()
+        .filter(|e| e["errorCode"] == "vendor_git_metadata_written")
+        .collect();
+    assert_eq!(written.len(), 1, "{env}");
+    assert_eq!(env["summary"]["applied"], 0, "{env}");
+    // In sync: nothing restored, nothing to commit.
+    let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--offline", "--cwd", cwd]);
+    assert_eq!(
+        code, 0,
+        "in-sync vendor.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_quiet("the in-sync vendor", &stdout, &stderr);
+    assert!(
+        stdout.contains("1 package is already vendored; nothing to do."),
+        "{stdout}"
+    );
+
+    // ── vendor: a file git left out of the clone, downloaded again ───────
+    drop_metadata();
+    std::fs::remove_file(proj.join(&copy_rel).join(".rspec")).unwrap();
+    let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--offline", "--cwd", cwd]);
+    assert_eq!(
+        code, 0,
+        "vendor rebuild.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        proj.join(&copy_rel).join(".rspec").is_file(),
+        "the file is back"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "Redownloaded pkg:gem/{LCS}@{LCS_VERSION} ({copy_rel})"
+        )),
+        "the rebuild names the copy.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Next steps:") && stdout.contains(COMMIT),
+        "the rebuild names the commit.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!stdout.contains("nothing to do"), "{stdout}");
+
+    // ── repair: the same two cases ───────────────────────────────────────
+    drop_metadata();
+    let (code, stdout, stderr) = run_socket(&proj, &["repair", "--offline", "--cwd", cwd]);
+    assert_eq!(code, 0, "repair.\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_restored("repair", &stdout, &stderr);
+    let (code, stdout, stderr) = run_socket(&proj, &["repair", "--offline", "--cwd", cwd]);
+    assert_eq!(
+        code, 0,
+        "in-sync repair.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_quiet("the in-sync repair", &stdout, &stderr);
+    std::fs::remove_file(proj.join(&copy_rel).join(".rspec")).unwrap();
+    let (code, stdout, stderr) = run_socket(&proj, &["repair", "--offline", "--cwd", cwd]);
+    assert_eq!(
+        code, 0,
+        "repair redownload.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Redownloaded") && stdout.contains(COMMIT),
+        "the redownload names the commit.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    // A dry run restores nothing and names no commit.
+    drop_metadata();
+    let (code, stdout, stderr) =
+        run_socket(&proj, &["repair", "--dry-run", "--offline", "--cwd", cwd]);
+    assert_eq!(
+        code, 0,
+        "repair --dry-run.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_quiet("the dry run", &stdout, &stderr);
+    assert!(
+        !proj.join(&metadata[0]).exists(),
+        "a dry run writes nothing"
+    );
+    let (code, stdout, stderr) = run_socket(&proj, &["repair", "--offline", "--cwd", cwd]);
+    assert_eq!(code, 0, "repair.\nstdout:\n{stdout}\nstderr:\n{stderr}");
+
+    // The commit the run names is what a clone needs.
+    git(&proj, &["add", "-A"]);
+    git(&proj, &["commit", "-q", "-m", "vendor"]);
+    let clone = tmp.path().join("clone");
+    git(tmp.path(), &["clone", "-q", cwd, clone.to_str().unwrap()]);
+    let clone_cwd = clone.to_str().unwrap();
+    let (code, stdout, stderr) = run_socket(&clone, &["vendor", "--check", "--cwd", clone_cwd]);
+    assert_eq!(
+        code, 0,
+        "vendor --check in a clone of the commit.\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
 
