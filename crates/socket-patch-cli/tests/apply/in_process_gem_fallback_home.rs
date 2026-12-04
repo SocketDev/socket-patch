@@ -390,6 +390,67 @@ fn explicit_path_with_only_another_projects_copy_is_a_calm_skip() {
     assert_eq!(format!("{stdout}{stderr}"), "");
 }
 
+/// A stale patch beside a record for another project's gem: no record
+/// matched a copy the project loads, one is another project's (a skip of
+/// its own), and the one left over is for a version of a gem the lock
+/// resolves at another version. A run in which nothing matched used to
+/// fail on that record: a stale patch does not fail it.
+#[test]
+fn a_stale_patch_beside_another_projects_copy_does_not_fail_the_run() {
+    const STALE: &str = "pkg:gem/colorize@1.0.0";
+    let fx = build_fixture(
+        Store::ExplicitEmpty,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    // The lock resolves colorize 1.1.0.
+    write_lock_without_the_gem(&fx);
+    let manifest_path = fx.project.path().join(".socket").join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["patches"][STALE] = patch_record(
+        "66616c6c-6261-4b63-8368-6f6d65000001",
+        one_file("lib/colorize.rb", ORIGINAL, &patched_bytes()),
+    );
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["status"], "success", "envelope: {env}");
+    assert!(
+        find_other_project_skip(&env).is_some(),
+        "the copy that was found is still its own skip.\nenvelope: {env}"
+    );
+    let stale = find_event(&env, "skipped", "patch_stale")
+        .unwrap_or_else(|| panic!("the record must be a patch_stale skip.\nenvelope: {env}"));
+    assert_eq!(stale["purl"], STALE, "envelope: {env}");
+    assert!(
+        stale["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("the project lockfile resolves 1.1.0")),
+        "envelope: {env}"
+    );
+    assert!(
+        find_event(&env, "skipped", NOT_INSTALLED).is_none(),
+        "envelope: {env}"
+    );
+
+    let (code, stdout, stderr) = run_apply(&fx, &[]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(!stderr.contains("Error:"), "stderr={stderr}");
+    assert!(
+        stderr.contains("Warning: 1 manifest patch is stale")
+            && stderr.contains("  - pkg:gem/colorize@1.0.0 (the project lockfile resolves 1.1.0)"),
+        "stderr={stderr}"
+    );
+}
+
 /// A project with no `Gemfile.lock` (a gem library that commits none):
 /// nothing was read that could say the project does not use the gem, so
 /// the copy in the `gem env` home is not called another project's and no

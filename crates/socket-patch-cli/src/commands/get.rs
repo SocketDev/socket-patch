@@ -2487,11 +2487,13 @@ async fn save_and_apply_patch(
         // result in one line (`Applied 1 patch.`).
         apply_report = Some(
             run_nested_apply(
-                "get",
+                super::apply::NestedApply {
+                    caller_json: args.common.json,
+                    report_user_patch_skips: true,
+                    command: "get",
+                    prune_follows: false,
+                },
                 nested_apply_args(&args.common, &manifest_path, quiet),
-                args.common.json,
-                true,
-                false,
                 &recorded,
                 client,
                 lock,

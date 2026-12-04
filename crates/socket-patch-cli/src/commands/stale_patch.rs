@@ -126,9 +126,15 @@ impl StalePatch {
     pub(crate) fn warning(&self, common: &GlobalArgs) -> RunWarning {
         RunWarning::new(
             PATCH_STALE,
-            format!("{}: {}", normalize_purl(&self.purl), self.detail(common)),
+            warning_detail(&self.purl, &self.detail(common)),
         )
     }
+}
+
+/// The detail of the run warning for the stale patch `purl` whose event
+/// reason is `reason`.
+pub(crate) fn warning_detail(purl: &str, reason: &str) -> String {
+    format!("{}: {reason}", normalize_purl(purl))
 }
 
 /// The command that removes stale records, scoped to the tree `common`
