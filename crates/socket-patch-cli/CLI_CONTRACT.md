@@ -2189,7 +2189,16 @@ worse, lets a warm cache silently serve unpatched bytes):
   with `bundle remove`, or moved to another release — is not drift: it warns
   `vendor_lock_entry_removed`, both files stay as the user left them, and the artifact and entry
   are removed, so `vendor --revert` / `rollback` / `remove` / `scan --prune` clean up after it (a
-  file of the two that cannot be read fails the revert, which keeps both); composer / maven / nuget, whose
+  file of the two that cannot be read fails the revert, which keeps both; and where the `Gemfile`
+  line vendor wrote is still the gem's wiring after the user edited it — it is the gem's one
+  declaration, pins the vendored version, and its `path:` names this patch's copy, with options
+  added or taken off, the quotes switched, or the line moved into a `group`, `platforms` or
+  conditional block — so the revert
+  takes the `path:` off, puts the pre-vendor version requirement back and keeps the rest of the
+  line as the user has it, and the managed block of a transitive gem goes whole with an edit of
+  its line; a line that pins another version, carries a statement modifier or a second
+  statement, or sits in a `source` / `git` / `github` / `path` block stays drift, as does any
+  edited line while another line declares the gem too); composer / maven / nuget, whose
   whole-file wiring cannot tell a converged fragment from a drifted one, keep the artifact exactly
   while the live `composer.lock` / `pom.xml` / `nuget.config` still names its
   `.socket/vendor/<eco>/<uuid>` dir — a file that no longer references it is warned about and the
