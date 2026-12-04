@@ -186,7 +186,7 @@ pub struct GoWorkspace {
     pub work_file: PathBuf,
     /// Its text, normalized for reading.
     pub work: String,
-    /// `go.work.sum`, when readable.
+    /// The workspace's sum file ([`sum_file`]), when readable.
     pub work_sum: Option<String>,
     /// The `use` members, in go.work order.
     pub members: Vec<Member>,
@@ -258,8 +258,8 @@ pub enum Loaded {
     Invalid(String),
 }
 
-/// Load the workspace in effect for `project_root` from disk: go.work,
-/// go.work.sum, and every member's go.mod and go.sum.
+/// Load the workspace in effect for `project_root` from disk: the work
+/// file, its sum file ([`sum_file`]), and every member's go.mod and go.sum.
 pub async fn load(project_root: &Path) -> Loaded {
     load_with(
         project_root,
@@ -284,6 +284,16 @@ pub async fn load_with(project_root: &Path, gowork: Option<&str>) -> Loaded {
             .await
         }
     }
+}
+
+/// The sum file of the workspace `work_file` governs, as go names it: the
+/// work file's name with `.sum` appended. That is `go.work.sum` for a
+/// `go.work`, and `ci.work.sum` under `GOWORK=/repo/ci.work`, where go
+/// neither reads nor writes a `go.work.sum` beside it.
+pub fn sum_file(work_file: &Path) -> PathBuf {
+    let mut name = work_file.as_os_str().to_os_string();
+    name.push(".sum");
+    PathBuf::from(name)
 }
 
 /// Read `work_file` and what it names. A `use` member outside `bound`
@@ -325,9 +335,7 @@ async fn load_file(work_file: PathBuf, bound: &crate::utils::repo_root::ReadBoun
             go_sum,
         });
     }
-    let work_sum = read_regular_to_string(&work_dir.join("go.work.sum"))
-        .await
-        .ok();
+    let work_sum = read_regular_to_string(&sum_file(&work_file)).await.ok();
     Loaded::Workspace(GoWorkspace {
         work_file,
         work: text,
