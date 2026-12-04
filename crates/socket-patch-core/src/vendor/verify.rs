@@ -937,11 +937,12 @@ fn read_zip_within<R: Read + std::io::Seek>(
         let mut entry = zip.by_index(i).map_err(|_| ZipError::Unreadable)?;
         if strict {
             let non_canonical = || ZipError::NonCanonical;
-            if entry.is_symlink() || entry.name().starts_with('/') {
+            let name = entry.name().map_err(|_| ZipError::Unreadable)?;
+            if entry.is_symlink() || name.starts_with('/') {
                 return Err(non_canonical());
             }
-            let key = crate::patch::package::canonical_member_key(entry.name())
-                .ok_or_else(non_canonical)?;
+            let key =
+                crate::patch::package::canonical_member_key(&name).ok_or_else(non_canonical)?;
             // Directories share the key space: a dir `six.py/` next to a
             // file `SIX.py` collides on disk too.
             if !seen.insert(key) {
@@ -966,7 +967,7 @@ fn read_zip_within<R: Read + std::io::Seek>(
             };
             return Err(ZipError::TooLarge(budget.exceeded(unpacked)));
         }
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|_| ZipError::Unreadable)?.into_owned();
         let mut bytes = Vec::new();
         // +1 so an entry that would exceed the remaining budget reads one
         // byte past it and is rejected, rather than truncating silently.

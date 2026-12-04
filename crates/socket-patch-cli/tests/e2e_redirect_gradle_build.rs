@@ -117,7 +117,7 @@ fn patched_jar() -> Vec<u8> {
         let mut entry = archive.by_index(i).unwrap();
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf).unwrap();
-        let name = entry.name().to_string();
+        let name = entry.name().unwrap().into_owned();
         let buf = if name == NOTICE {
             patched_notice()
         } else if name == VICTIM_CLASS_MEMBER {
@@ -1543,7 +1543,7 @@ fn served_consumer() -> Served {
         let mut entry = archive.by_index(i).unwrap();
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf).unwrap();
-        members.push((entry.name().to_string(), buf));
+        members.push((entry.name().unwrap().into_owned(), buf));
     }
     members.push((CONSUMER_PATCHED_MEMBER.to_string(), b"patched\n".to_vec()));
     let upstream_pom = central_file(&repo_path(CONSUMER, CONSUMER_VERSION, None, "pom"));

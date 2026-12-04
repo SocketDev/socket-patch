@@ -333,7 +333,7 @@ fn patched_nupkg(upstream: &[u8], patched: &[u8]) -> Vec<u8> {
         let mut replaced = false;
         for i in 0..archive.len() {
             let mut f = archive.by_index(i).unwrap();
-            let name = f.name().to_string();
+            let name = f.name().unwrap().into_owned();
             if name == ".signature.p7s" || f.is_dir() {
                 continue;
             }

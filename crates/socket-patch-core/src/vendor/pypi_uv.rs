@@ -2375,7 +2375,7 @@ pub(super) fn wheel_metadata_text(bytes: &[u8]) -> Option<String> {
     let mut metadata_name: Option<String> = None;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).ok()?;
-        let name = entry.name();
+        let name = entry.name().ok()?;
         // A wheel's metadata lives at `<dist>-<ver>.dist-info/METADATA`, one
         // level below the root — never nested inside another directory.
         if let Some(stem) = name.strip_suffix("/METADATA") {

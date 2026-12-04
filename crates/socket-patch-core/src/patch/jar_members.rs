@@ -216,7 +216,8 @@ impl<R: Read + Seek> Jar<R> {
         mut each: impl FnMut(&[u8], usize),
     ) -> Result<(), JarError> {
         for index in 0..self.zip.len() {
-            let decoded = self.zip.name_for_index(index);
+            // A name the reader cannot decode is read raw below.
+            let decoded = self.zip.name_for_index(index).and_then(Result::ok);
             if let Some(name) = decoded.filter(|name| self.zip.index_for_name(name) == Some(index))
             {
                 if !name.ends_with('/') {
@@ -291,7 +292,11 @@ impl<R: Read + Seek> Jar<R> {
     /// Whether the jar holds a signature file (`META-INF/*.SF`, `.RSA`,
     /// `.DSA`, `.EC`).
     pub(crate) fn has_signature_file(&self) -> bool {
-        self.zip.file_names().any(crate::vendor::jvm::is_signature)
+        // A name the reader cannot decode counts as one: the signed jar's
+        // checks are the stricter path.
+        self.zip
+            .file_names()
+            .any(|name| name.map_or(true, |name| crate::vendor::jvm::is_signature(&name)))
     }
 
     /// Inflate the member `name` into `sink`, within the pass's budget.
@@ -1030,7 +1035,7 @@ mod tests {
         let decoded: Vec<String> = zip::ZipArchive::new(std::io::Cursor::new(&bytes))
             .unwrap()
             .file_names()
-            .map(str::to_string)
+            .map(|n| n.unwrap().into_owned())
             .collect();
         assert!(!decoded.iter().any(|name| name == NAME), "{decoded:?}");
         let mut jar = Jar::of_bytes(&bytes).unwrap();

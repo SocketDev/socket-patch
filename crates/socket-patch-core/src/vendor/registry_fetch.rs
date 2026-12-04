@@ -451,7 +451,13 @@ fn plan_zip(
         if file.is_dir() {
             continue;
         }
-        let raw = PathBuf::from(file.name());
+        let raw = match file.name() {
+            Ok(name) => PathBuf::from(name.as_ref()),
+            Err(e) => {
+                plan.header_refusal = Some((i, format!("unreadable zip entry name: {e}")));
+                break;
+            }
+        };
         let rel = if strip_first {
             match strip_first_component(&raw) {
                 Some(rel) => rel,
@@ -837,7 +843,10 @@ pub(crate) fn go_h1_of_zip(bytes: &[u8]) -> Result<String, String> {
         if file.is_dir() {
             continue; // go module zips carry files only
         }
-        let name = file.name().to_string();
+        let name = file
+            .name()
+            .map_err(|e| format!("unreadable module zip entry name: {e}"))?
+            .into_owned();
         if name.contains('\n') {
             return Err("module zip entry name contains a newline".to_string());
         }
@@ -947,7 +956,10 @@ pub(crate) fn extract_zip_with_prefix_skipping(
         if file.is_dir() {
             continue;
         }
-        let name = file.name().to_string();
+        let name = file
+            .name()
+            .map_err(|e| format!("unreadable module zip entry name: {e}"))?
+            .into_owned();
         let Some(rel) = name.strip_prefix(prefix) else {
             return Err(format!(
                 "module zip entry `{name}` lies outside `{prefix}` — refusing the artifact"
@@ -2540,7 +2552,7 @@ mod tests {
             if file.is_dir() {
                 continue;
             }
-            let name = file.name().to_string();
+            let name = file.name().unwrap().into_owned();
             // `tree_of` reads no mode off a non-Unix disk (it reports 0),
             // so the oracle expects none there either.
             let mode = if !cfg!(unix) {
