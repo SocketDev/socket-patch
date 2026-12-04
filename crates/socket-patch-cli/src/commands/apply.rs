@@ -194,6 +194,19 @@ pub struct NestedApply {
     /// The command the user ran (`scan`, `get`): what the nested run's
     /// telemetry reports as its command.
     pub command: &'static str,
+    /// The caller prunes the manifest right after this apply (`scan
+    /// --prune` / `--sync`): the stale records it skips are about to be
+    /// removed, so it does not ask the user to remove them.
+    pub prune_follows: bool,
+}
+
+impl ApplyArgs {
+    /// Whether this run names the stale patches it skips with the command
+    /// that removes them: not when the command that runs it prunes them
+    /// next. Their `skipped` events and telemetry stand either way.
+    fn announces_stale(&self) -> bool {
+        !self.nested.is_some_and(|nested| nested.prune_follows)
+    }
 }
 
 impl ApplyArgs {
@@ -642,7 +655,7 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     // another version is stale, which is said in so many words: a patch
     // "not installed, skipped" reads as one the next install brings back.
     // It is no drift, since `apply` skips it too.
-    let stale = Box::pin(stale_patch::detect(&args.common, &not_installed)).await;
+    let stale = boxed(|| stale_patch::detect(&args.common, &not_installed)).await;
     stale_patch::without(&mut not_installed, &stale);
     print_stale_notice(args, &stale);
 
@@ -2641,8 +2654,11 @@ pub(crate) async fn run_locked(
             );
             // A stale patch is rarely one the caller selected, so its
             // skip would go unsaid in the caller's envelope: a warning
-            // each, which names the patch and the remedy.
-            warnings.extend(stale.iter().map(|patch| patch.warning(&args.common)));
+            // each, which names the patch and the remedy. Not when the
+            // caller prunes it next.
+            if args.announces_stale() {
+                warnings.extend(stale.iter().map(|patch| patch.warning(&args.common)));
+            }
             let (applied, skipped) = collect_apply_outcomes(
                 &results,
                 &caveats,
@@ -3914,7 +3930,7 @@ async fn apply_patches_inner(
         let unresolved = unresolved_purls(&unmatched, &lockfile_only);
         // A record for a version the project no longer uses is stale: a
         // skip of its own, and no reason to fail either.
-        let stale = Box::pin(stale_patch::detect(&args.common, &unresolved)).await;
+        let stale = boxed(|| stale_patch::detect(&args.common, &unresolved)).await;
         stale_patch::without(&mut unmatched, &stale);
         let unresolved = unresolved_purls(&unmatched, &lockfile_only);
         // This diagnostic flips the exit code, so it is an error — and it
@@ -4718,7 +4734,7 @@ async fn apply_patches_inner(
     let unresolved = unresolved_purls(&unmatched, &lockfile_only);
     // A record for a version the project no longer uses is stale: a skip
     // of its own, which never fails the run, alone or beside a live patch.
-    let stale = Box::pin(stale_patch::detect(&args.common, &unresolved)).await;
+    let stale = boxed(|| stale_patch::detect(&args.common, &unresolved)).await;
     stale_patch::without(&mut unmatched, &stale);
     let unresolved = unresolved_purls(&unmatched, &lockfile_only);
 
@@ -5581,7 +5597,7 @@ fn print_lockfile_only_note(
 /// The human warning for stale patches (never an error; muted by
 /// `--silent` and `--json`, whose `skipped` events carry it).
 fn print_stale_notice(args: &ApplyArgs, stale: &[StalePatch]) {
-    if args.common.silent || args.common.json {
+    if args.common.silent || args.common.json || !args.announces_stale() {
         return;
     }
     for line in stale_patch::notice_lines(stale, &args.common) {

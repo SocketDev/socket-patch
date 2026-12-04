@@ -1047,6 +1047,7 @@ fn download_params(args: &ScanArgs, save_only: bool, json: bool, silent: bool) -
         strict: args.common.strict,
         allow_patch_conflicts: args.common.allow_patch_conflicts,
         user_patch_skips_reported: true,
+        prune_follows: args.prune || args.sync,
         ecosystems: args.common.ecosystems.clone(),
         persist_blobs: args.mode != Some(ScanMode::Vendored),
         patch_server_url: args.common.patch_server_url.clone(),

@@ -364,6 +364,10 @@ pub struct DownloadParams {
     /// gate holds (`scan`), so the nested apply need not repeat the
     /// manifest entries it skips for them. `get` checks only its selection.
     pub user_patch_skips_reported: bool,
+    /// The caller prunes the manifest right after the nested apply
+    /// (`scan --prune` / `--sync`), so the apply does not ask the user to
+    /// prune the stale records it skips: they are about to be removed.
+    pub prune_follows: bool,
     /// `--ecosystems` forwarded to the nested apply, so it never touches
     /// other ecosystems' packages the user filtered out.
     pub ecosystems: Option<Vec<String>>,
@@ -2047,6 +2051,7 @@ pub(crate) async fn run_nested_apply(
     common: GlobalArgs,
     json: bool,
     report_user_patch_skips: bool,
+    prune_follows: bool,
     recorded: &[(String, String)],
     client: &ApiClient,
     lock: LockGuard,
@@ -2062,6 +2067,7 @@ pub(crate) async fn run_nested_apply(
             caller_json: json,
             report_user_patch_skips,
             command,
+            prune_follows,
         }),
     };
     // The nested apply runs on the host's client: seeded, never rebuilt.
@@ -2596,6 +2602,7 @@ pub async fn download_and_apply_patches_into(
                     nested_apply_args_from_params(params, run, &manifest_path),
                     params.json,
                     !params.user_patch_skips_reported,
+                    params.prune_follows,
                     &recorded,
                     run.api_client,
                     lock,

@@ -98,8 +98,24 @@ impl StalePatch {
 
 /// The command that removes stale records, scoped to the tree `common`
 /// names so it can be pasted as printed.
+///
+/// An apply that `get` or `scan` runs is handed its manifest path made
+/// absolute. When that path is the default manifest of `--cwd`, the
+/// command leaves the flag out, as the one the user typed did.
 pub(crate) fn prune_command(common: &GlobalArgs) -> String {
-    format!("socket-patch scan --prune{}", crate::ui::scope_args(common))
+    use socket_patch_core::constants::DEFAULT_PATCH_MANIFEST_PATH;
+    let absolute = |path: std::path::PathBuf| std::path::absolute(&path).unwrap_or(path);
+    let is_default = absolute(common.resolved_manifest_path())
+        == absolute(common.cwd.join(DEFAULT_PATCH_MANIFEST_PATH));
+    let scope = if is_default {
+        crate::ui::scope_args(&GlobalArgs {
+            manifest_path: DEFAULT_PATCH_MANIFEST_PATH.to_string(),
+            ..common.clone()
+        })
+    } else {
+        crate::ui::scope_args(common)
+    };
+    format!("socket-patch scan --prune{scope}")
 }
 
 /// The human notice for `stale` (empty when there is none): what is stale,
@@ -386,6 +402,21 @@ mod tests {
         assert_eq!(
             prune_command(&scoped),
             "socket-patch scan --prune --cwd app --ecosystems npm"
+        );
+        // A nested apply's absolute path to the default manifest of
+        // `--cwd` is left out; any other manifest is named.
+        let nested = GlobalArgs {
+            manifest_path: std::path::absolute("app/.socket/manifest.json")
+                .unwrap()
+                .display()
+                .to_string(),
+            ..scoped.clone()
+        };
+        assert_eq!(prune_command(&nested), prune_command(&scoped));
+        let elsewhere = common(&["--manifest-path", "other/manifest.json"]);
+        assert_eq!(
+            prune_command(&elsewhere),
+            "socket-patch scan --prune --manifest-path other/manifest.json"
         );
         let event = stale(&["2.0.0"], Evidence::Lockfile).event(&scoped);
         assert_eq!(event.action, PatchAction::Skipped);
