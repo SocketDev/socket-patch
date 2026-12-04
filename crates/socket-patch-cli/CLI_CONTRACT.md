@@ -1378,7 +1378,9 @@ which is what hosted mode installs. `apply --check`, `vex` and `rollback` judge 
 record's files alone. A record for the copy's platform that changes a build input and brings no
 library is built like the ruby-platform record: no binary in it was built from that input. So is
 one that brings a library kept per Ruby (`lib/a/3.4/a.so`) and leaves out the same library of
-another Ruby the copy ships it for: that Ruby would go on loading the unpatched code.
+another Ruby the copy ships it for: that Ruby would go on loading the unpatched code. Such a
+record is handled as 5.2.0 handled every platform record, with the failure described next when the
+build lands on a binary the record brings, and that copy is not repaired.
 
 5.2.0 built the source gem for such a record too, and put that build over the record's binary for
 the Ruby that ran `apply`. That file then held neither content of the record, so `apply`,

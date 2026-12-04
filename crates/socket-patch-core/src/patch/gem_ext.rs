@@ -10654,6 +10654,51 @@ mod tests {
         assert_build_kept(&added);
     }
 
+    /// A platform record that leaves out the binary of a Ruby the copy
+    /// ships one for is handled as 5.2.0 handled every platform record:
+    /// its source is a build input, so `apply` builds for the Ruby that
+    /// runs it (this run cannot, and says so) and never reports the copy
+    /// patched on its files alone. A build 5.2.0 put over a binary of such
+    /// a record is not undone either.
+    #[tokio::test]
+    async fn a_record_that_leaves_out_a_rubys_binary_is_built_as_before() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (record, patched) = own_build_record(&blobs);
+        let mut one_ruby = record.clone();
+        one_ruby.remove("lib/a/3.3/a.bundle").unwrap();
+
+        let copy = precompiled_gem(&tmp.path().join("clean"));
+        let gem = InstalledGem::at(&copy.gem_dir).await;
+        assert_eq!(gem.scope(OWN_PURL, &one_ruby).inputs, ["ext/a/a.c"]);
+        let applied = apply_offline(&copy, OWN_PURL, &one_ruby, &blobs).await;
+        assert!(!applied.result.success);
+        assert_eq!(
+            applied.warning.map(|(code, _)| code).as_deref(),
+            Some(UNSUPPORTED_CODE)
+        );
+        assert_eq!(
+            std::fs::read(copy.gem_dir.join("lib/a/3.4/a.bundle")).unwrap(),
+            PREBUILT,
+            "nothing was written"
+        );
+        assert_eq!(
+            gem.verify_native_build(OWN_PURL, &one_ruby).await,
+            Err(NOT_REBUILT_REASON.to_string())
+        );
+
+        let stuck =
+            copy_with_a_build_over_the_records_binary(&tmp.path().join("stuck"), &record, &patched);
+        assert!(replaced_build_files(&stuck.gem_dir, OWN_PURL, &one_ruby)
+            .await
+            .is_empty());
+        assert_eq!(
+            put_back_replaced_build(&stuck.gem_dir, OWN_PURL, &one_ruby).await,
+            Ok(false)
+        );
+        assert_build_kept(&stuck);
+    }
+
     /// A dry run puts nothing back and says what the run does: the copy is
     /// left as it was, and the result is the success `apply` then has.
     #[tokio::test]
