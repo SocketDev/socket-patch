@@ -159,6 +159,35 @@ impl PurlKey {
     pub fn into_string(self) -> String {
         self.0
     }
+
+    /// The key split into its package (`pkg:npm/@scope/x`) and its version
+    /// (`1.2.3`); `None` for a key with no version or no name.
+    pub fn package_and_version(&self) -> Option<(&str, &str)> {
+        let coordinate = self.0.strip_prefix("pkg:")?.split_once('/')?.1;
+        let at = coordinate.rfind('@').filter(|&at| at > 0)?;
+        let split = self.0.len() - coordinate.len() + at;
+        let (package, version) = (&self.0[..split], &self.0[split + 1..]);
+        (!version.is_empty()).then_some((package, version))
+    }
+
+    /// `other`'s version when it is another release of this key's package:
+    /// the same package (type, namespace and name, compared as keys
+    /// compare them) and a different release. `None` for the same release,
+    /// under PEP 440 equality for PyPI (`1.16` and `1.16.0`), and for
+    /// another package.
+    pub fn other_release<'a>(&self, other: &'a PurlKey) -> Option<&'a str> {
+        let (package, version) = self.package_and_version()?;
+        let (other_package, other_version) = other.package_and_version()?;
+        if package != other_package || version == other_version {
+            return None;
+        }
+        if package.starts_with("pkg:pypi/")
+            && crate::utils::pep440::versions_equal(version, other_version)
+        {
+            return None;
+        }
+        Some(other_version)
+    }
 }
 
 impl fmt::Display for PurlKey {
@@ -254,6 +283,79 @@ mod nuget_vendor_tests;
 mod tests {
     use super::*;
     use crate::utils::composer_version::composer_versions_equivalent;
+
+    #[test]
+    fn a_key_splits_into_package_and_version() {
+        let split = |purl: &str| {
+            PurlKey::new(purl)
+                .package_and_version()
+                .map(|(package, version)| (package.to_string(), version.to_string()))
+        };
+        let pair = |package: &str, version: &str| Some((package.to_string(), version.to_string()));
+        assert_eq!(
+            split("pkg:npm/left-pad@1.3.0"),
+            pair("pkg:npm/left-pad", "1.3.0")
+        );
+        assert_eq!(
+            split("pkg:npm/%40scope/x@1.0.0?artifact_id=a"),
+            pair("pkg:npm/@scope/x", "1.0.0")
+        );
+        assert_eq!(
+            split("pkg:maven/org.example/lib@2.1"),
+            pair("pkg:maven/org.example/lib", "2.1")
+        );
+        // No version, or a scope's `@` alone: nothing to split.
+        assert_eq!(split("pkg:npm/left-pad"), None);
+        assert_eq!(split("pkg:npm/@scope/x"), None);
+        assert_eq!(split("pkg:npm/left-pad@"), None);
+        assert_eq!(split("not a purl"), None);
+    }
+
+    #[test]
+    fn other_release_names_another_version_of_the_same_package() {
+        let other = |a: &str, b: &str| {
+            PurlKey::new(a)
+                .other_release(&PurlKey::new(b))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            other("pkg:npm/a@1.0.0", "pkg:npm/a@2.0.0").as_deref(),
+            Some("2.0.0")
+        );
+        // The same release, in any spelling, is not another one.
+        assert_eq!(other("pkg:npm/a@1.0.0", "pkg:npm/a@1.0.0?x=y"), None);
+        assert_eq!(other("pkg:pypi/six@1.16", "pkg:pypi/Six@1.16.0"), None);
+        assert_eq!(
+            other(
+                "pkg:composer/psr/log@3.0.2",
+                "pkg:composer/psr/log@v3.0.2.0"
+            ),
+            None
+        );
+        assert_eq!(
+            other(
+                "pkg:nuget/Newtonsoft.Json@13.0.3",
+                "pkg:nuget/newtonsoft.json@13.0.3.0"
+            ),
+            None
+        );
+        // Names fold as keys fold them.
+        assert_eq!(
+            other(
+                "pkg:pypi/typing_extensions@4.0.0",
+                "pkg:pypi/typing-extensions@4.12.2"
+            )
+            .as_deref(),
+            Some("4.12.2")
+        );
+        // Another package, or another ecosystem's package of the same name.
+        assert_eq!(other("pkg:npm/a@1.0.0", "pkg:npm/ab@2.0.0"), None);
+        assert_eq!(other("pkg:npm/a@1.0.0", "pkg:pypi/a@2.0.0"), None);
+        assert_eq!(other("pkg:npm/a@1.0.0", "pkg:npm/@scope/a@2.0.0"), None);
+        // Nothing to compare without a version on both sides.
+        assert_eq!(other("pkg:npm/a", "pkg:npm/a@2.0.0"), None);
+        assert_eq!(other("pkg:npm/a@1.0.0", "pkg:npm/a"), None);
+    }
 
     #[test]
     fn canonical_fast_path_matches_the_rebuild() {

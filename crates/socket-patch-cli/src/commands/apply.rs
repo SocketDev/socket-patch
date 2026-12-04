@@ -32,6 +32,7 @@ use std::time::Duration;
 use crate::args::{apply_env_toggles, is_local_go, GlobalArgs, RunApiClient};
 use crate::commands::fetch_stage::{stage_patch_sources, StageOutcome};
 use crate::commands::lock_cli::acquire_or_emit;
+use crate::commands::stale_patch::{self, StalePatch};
 use crate::commands::vex::{
     generate_vex_from_manifest_path, generate_vex_without_manifest, ManifestlessVex, VexEmbedArgs,
 };
@@ -637,6 +638,13 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
         checked += in_sync.len();
     }
     drifts.sort();
+    // A record with no installed copy whose package the project uses at
+    // another version is stale, which is said in so many words: a patch
+    // "not installed, skipped" reads as one the next install brings back.
+    // It is no drift, since `apply` skips it too.
+    let stale = Box::pin(stale_patch::detect(&args.common, &not_installed)).await;
+    stale_patch::without(&mut not_installed, &stale);
+    print_stale_notice(args, &stale);
 
     // A drifting package the project patched itself is one a plain `apply`
     // skips, so the generic remedy cannot clear it: its drift names the
@@ -656,6 +664,9 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
         if args.common.json {
             let mut env = Envelope::new(Command::Apply);
             record_check_skips(&mut env, &in_sync, &not_installed, &skipped_copies);
+            for patch in &stale {
+                env.record(patch.event(&args.common));
+            }
             for event in not_supported {
                 env.record(event);
             }
@@ -670,6 +681,7 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                 format_check_in_sync(
                     checked,
                     not_installed.len(),
+                    stale.len(),
                     only_skipped_copies,
                     unchecked_events.len()
                 )
@@ -686,6 +698,9 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                 );
             }
             record_check_skips(&mut env, &in_sync, &not_installed, &skipped_copies);
+            for patch in &stale {
+                env.record(patch.event(&args.common));
+            }
             for event in not_supported {
                 env.record(event);
             }
@@ -1108,12 +1123,15 @@ fn check_remedy(common: &GlobalArgs, user_patched: bool) -> String {
 
 /// The `apply --check` success line: how many patches were checked, and how
 /// many were skipped for having no installed copy, so a check over an
-/// uninstalled tree never reads as a vacuous "in sync". With `unchecked`
-/// records of an ecosystem this CLI does not support, the line claims "in
-/// sync" only for the patches it did check.
+/// uninstalled tree never reads as a vacuous "in sync". A `stale` patch
+/// (the project uses another version of its package) is counted as such,
+/// never as "not installed". With `unchecked` records of an ecosystem this
+/// CLI does not support, the line claims "in sync" only for the patches it
+/// did check.
 fn format_check_in_sync(
     checked: usize,
     not_installed: usize,
+    stale: usize,
     not_supported: usize,
     unchecked: usize,
 ) -> String {
@@ -1124,6 +1142,12 @@ fn format_check_in_sync(
             plural(not_installed, "patch", "patches")
         ));
     }
+    if stale > 0 {
+        skipped.push_str(&format!(
+            "; {} stale, skipped",
+            plural(stale, "patch", "patches")
+        ));
+    }
     // Installed, and `apply` skips it too (a compiled conda build).
     if not_supported > 0 {
         skipped.push_str(&format!(
@@ -1131,7 +1155,7 @@ fn format_check_in_sync(
             plural(not_supported, "patch", "patches")
         ));
     }
-    let nothing_checked = checked == 0 && not_installed == 0 && not_supported == 0;
+    let nothing_checked = checked == 0 && not_installed == 0 && stale == 0 && not_supported == 0;
     if unchecked == 0 {
         return if nothing_checked {
             "No patches to check.".to_string()
@@ -1842,8 +1866,7 @@ fn collect_apply_failures(
 fn collect_apply_outcomes(
     results: &[ApplyResult],
     caveats: &GemCaveats,
-    unmatched: &[String],
-    lockfile_only: &HashSet<String>,
+    absent: &[PatchEvent],
     mut skipped: Vec<PatchEvent>,
     dry_run: bool,
 ) -> (Vec<String>, Vec<PatchEvent>) {
@@ -1864,17 +1887,7 @@ fn collect_apply_outcomes(
             _ => {}
         }
     }
-    for purl in unmatched {
-        let detail = if lockfile_only.contains(purl) {
-            LOCKFILE_ONLY_DETAIL
-        } else {
-            not_installed_detail(purl)
-        };
-        skipped.push(
-            PatchEvent::new(PatchAction::Skipped, purl)
-                .with_reason("package_not_installed", detail),
-        );
-    }
+    skipped.extend(absent.iter().cloned());
     let applied_keys: HashSet<&str> = applied.iter().map(String::as_str).collect();
     let failed_keys: HashSet<&str> = results
         .iter()
@@ -2085,6 +2098,7 @@ pub(crate) async fn run_locked(
             results,
             unmatched,
             lockfile_only,
+            stale,
             run_warnings,
             fallback_skips,
             unreported,
@@ -2093,6 +2107,9 @@ pub(crate) async fn run_locked(
             show_summary,
             nuget,
         }) => {
+            // The manifest purls no installed copy matched, as events:
+            // the envelope's, a nested caller's and telemetry's are one.
+            let absent = absent_events(&args.common, &unmatched, &lockfile_only, &stale);
             let patched_count = results
                 .iter()
                 .filter(|r| r.success && !r.files_patched.is_empty())
@@ -2366,17 +2383,16 @@ pub(crate) async fn run_locked(
                 if args.common.verbose && !results.is_empty() {
                     print_verbose_verification(&results);
                 }
+                let tally = ApplyTally {
+                    stale: stale.len(),
+                    ..tally_results(&results, &caveats)
+                };
                 if show_summary && compact {
                     println!(
                         "{}",
-                        format_compact_summary(
-                            &tally_results(&results, &caveats),
-                            targeted,
-                            unmatched.len()
-                        )
+                        format_compact_summary(&tally, targeted, unmatched.len())
                     );
                 } else if show_summary {
-                    let tally = tally_results(&results, &caveats);
                     println!();
                     if args.common.dry_run {
                         for line in format_dry_run_summary(&tally, unmatched.len()) {
@@ -2457,17 +2473,11 @@ pub(crate) async fn run_locked(
                 }
                 // Manifest entries that targeted in-scope ecosystems but
                 // had no installed package on disk — emit one Skipped
-                // event per purl so downstream consumers can surface them.
-                for purl in &unmatched {
-                    let detail = if lockfile_only.contains(purl) {
-                        LOCKFILE_ONLY_DETAIL
-                    } else {
-                        not_installed_detail(purl)
-                    };
-                    env.record(
-                        PatchEvent::new(PatchAction::Skipped, purl.clone())
-                            .with_reason("package_not_installed", detail),
-                    );
+                // event per purl so downstream consumers can surface them:
+                // `package_not_installed`, or `patch_stale` for a record
+                // whose package the project uses at another version.
+                for event in &absent {
+                    env.record(event.clone());
                 }
                 // Gem copies left as they were on purpose: one Skipped event
                 // each, with the reason. Never an `applied` event with no
@@ -2594,6 +2604,7 @@ pub(crate) async fn run_locked(
                 &caveats,
                 &failures,
                 &unreported,
+                &absent,
                 args.common.dry_run,
                 &patch_uuids,
             );
@@ -2628,11 +2639,14 @@ pub(crate) async fn run_locked(
                     .filter(|w| !is_stage_failure_code(&w.code))
                     .cloned(),
             );
+            // A stale patch is rarely one the caller selected, so its
+            // skip would go unsaid in the caller's envelope: a warning
+            // each, which names the patch and the remedy.
+            warnings.extend(stale.iter().map(|patch| patch.warning(&args.common)));
             let (applied, skipped) = collect_apply_outcomes(
                 &results,
                 &caveats,
-                &unmatched,
-                &lockfile_only,
+                &absent,
                 user_patch_skips,
                 args.common.dry_run,
             );
@@ -2700,10 +2714,14 @@ fn telemetry_command(args: &ApplyArgs) -> &'static str {
 /// a refusal of the whole base stands beside its applied copies), and the
 /// patches that failed
 /// the run by not being installed (`failures`), each under the patch its
-/// manifest record names.
+/// manifest record names. Last come the records no installed copy matched
+/// (`absent`, [`absent_events`]): a stale patch as `stale`, the others as
+/// `skipped` / `package_not_installed`. A run that succeeded reports them
+/// too; on one they failed, the failure above says more and stands.
 ///
-/// `unreported` comes before `failures`: a copy no release variant matches
-/// leaves its variants unmatched too, and that copy is installed.
+/// `unreported` comes before `failures` and `absent`: a copy no release
+/// variant matches leaves its variants unmatched too, and that copy is
+/// installed.
 ///
 /// A plain fn, so the events it builds stay off the async frame of `run`.
 fn reported_patches(
@@ -2711,6 +2729,7 @@ fn reported_patches(
     caveats: &GemCaveats,
     failures: &[ApplyFailure],
     unreported: &[(String, ApplyFailureCause)],
+    absent: &[PatchEvent],
     dry_run: bool,
     patch_uuids: &HashMap<String, String>,
 ) -> Vec<socket_patch_core::telemetry::PatchOutcome> {
@@ -2739,6 +2758,17 @@ fn reported_patches(
                 .iter()
                 .filter(|f| f.code == "package_not_installed" && !named.contains(f.purl.as_str()))
                 .map(|f| f.event(&f.purl)),
+        )
+        .chain(
+            absent
+                .iter()
+                .filter(|event| {
+                    event
+                        .purl
+                        .as_deref()
+                        .is_none_or(|purl| !named.contains(purl))
+                })
+                .cloned(),
         )
         .collect();
     crate::telemetry_outcomes::patch_outcomes(
@@ -2872,6 +2902,11 @@ struct ApplyOutcome {
     /// optional dependency, a devDependency under `--omit=dev`), so a calm
     /// skip that never fails the run (#403).
     lockfile_only: HashSet<String>,
+    /// In-scope manifest purls for a version of a package the project no
+    /// longer uses: its lockfiles or its installed tree hold another one.
+    /// A skip of its own (`patch_stale`) that never fails the run, and
+    /// never one of [`Self::unmatched`].
+    stale: Vec<StalePatch>,
     /// Run-level advisories: JSON `warnings[]`, and one gated stderr line
     /// each on the human path (`--silent` = errors only) except the
     /// sources-unavailable codes (already printed by the stager): the gem
@@ -3040,6 +3075,11 @@ struct ApplyTally {
     /// Every copy was skipped because patching it is not supported yet (a
     /// compiled conda build). The package is not patched.
     unsupported: usize,
+    /// The record is for a version of the package the project no longer
+    /// uses ([`StalePatch`]): nothing to patch, and never "not found on
+    /// disk". Set by `run`, which knows the run's stale patches;
+    /// [`tally_results`] counts results only.
+    stale: usize,
 }
 
 fn tally_results(results: &[ApplyResult], caveats: &GemCaveats) -> ApplyTally {
@@ -3142,6 +3182,9 @@ fn format_summary_line(tally: &ApplyTally, targeted: usize, not_found: usize) ->
     if tally.failed > 0 {
         parts.push(format!("{} failed", tally.failed));
     }
+    if tally.stale > 0 {
+        parts.push(format!("{} stale", tally.stale));
+    }
     parts.push(format!("{not_found} not found on disk"));
     format!("Summary: {}", parts.join(", "))
 }
@@ -3158,6 +3201,7 @@ fn format_compact_summary(tally: &ApplyTally, targeted: usize, not_found: usize)
         (tally.not_in_effect, "not in effect"),
         (tally.unsupported, "not supported"),
         (tally.failed, "failed"),
+        (tally.stale, "stale"),
         (not_found, "not found on disk"),
     ]
     .into_iter()
@@ -3213,6 +3257,12 @@ fn format_dry_run_summary(tally: &ApplyTally, not_found: usize) -> Vec<String> {
         lines.push(format!(
             "  {} cannot be patched",
             plural(tally.failed, "package", "packages")
+        ));
+    }
+    if tally.stale > 0 {
+        lines.push(format!(
+            "  {} stale",
+            plural(tally.stale, "patch", "patches")
         ));
     }
     if not_found > 0 {
@@ -3665,6 +3715,7 @@ async fn apply_patches_inner(
                 results: Vec::new(),
                 unmatched: Vec::new(),
                 lockfile_only: HashSet::new(),
+                stale: Vec::new(),
                 run_warnings: vec![stage_failure_warning(args.common.offline)],
                 fallback_skips: Vec::new(),
                 unreported: Vec::new(),
@@ -3709,6 +3760,7 @@ async fn apply_patches_inner(
             results: reconcile_failures,
             unmatched: Vec::new(),
             lockfile_only: HashSet::new(),
+            stale: Vec::new(),
             run_warnings: Vec::new(),
             fallback_skips: Vec::new(),
             unreported: Vec::new(),
@@ -3860,6 +3912,11 @@ async fn apply_patches_inner(
             boxed(|| other_project_gem_copies(&args.common, &unresolved, &all_packages)).await;
         unmatched.retain(|purl| !other_project.iter().any(|copy| copy.purl == *purl));
         let unresolved = unresolved_purls(&unmatched, &lockfile_only);
+        // A record for a version the project no longer uses is stale: a
+        // skip of its own, and no reason to fail either.
+        let stale = Box::pin(stale_patch::detect(&args.common, &unresolved)).await;
+        stale_patch::without(&mut unmatched, &stale);
+        let unresolved = unresolved_purls(&unmatched, &lockfile_only);
         // This diagnostic flips the exit code, so it is an error — and it
         // prints even under --silent ("errors only", never a mute exit 1);
         // `--json`
@@ -3871,11 +3928,13 @@ async fn apply_patches_inner(
             }
         }
         print_lockfile_only_note(args, &unmatched, &lockfile_only);
+        print_stale_notice(args, &stale);
         return Ok(ApplyOutcome {
             success: unresolved.is_empty() && results.iter().all(|r| r.success),
             results,
             unmatched,
             lockfile_only,
+            stale,
             run_warnings,
             fallback_skips,
             unreported,
@@ -4657,6 +4716,11 @@ async fn apply_patches_inner(
         boxed(|| other_project_gem_copies(&args.common, &unresolved, &all_packages)).await;
     unmatched.retain(|purl| !caveats.other_project.iter().any(|copy| copy.purl == *purl));
     let unresolved = unresolved_purls(&unmatched, &lockfile_only);
+    // A record for a version the project no longer uses is stale: a skip
+    // of its own, which never fails the run, alone or beside a live patch.
+    let stale = Box::pin(stale_patch::detect(&args.common, &unresolved)).await;
+    stale_patch::without(&mut unmatched, &stale);
+    let unresolved = unresolved_purls(&unmatched, &lockfile_only);
 
     // Nothing matched and some purl has no lock evidence either: this
     // fails the run, so it is an error — and errors print even under
@@ -4686,6 +4750,7 @@ async fn apply_patches_inner(
         }
     }
     print_lockfile_only_note(args, &unmatched, &lockfile_only);
+    print_stale_notice(args, &stale);
 
     // The human summary is printed by `run`, after the per-package list.
 
@@ -4708,6 +4773,7 @@ async fn apply_patches_inner(
         results,
         unmatched,
         lockfile_only,
+        stale,
         run_warnings,
         fallback_skips,
         unreported,
@@ -5512,6 +5578,44 @@ fn print_lockfile_only_note(
     }
 }
 
+/// The human warning for stale patches (never an error; muted by
+/// `--silent` and `--json`, whose `skipped` events carry it).
+fn print_stale_notice(args: &ApplyArgs, stale: &[StalePatch]) {
+    if args.common.silent || args.common.json {
+        return;
+    }
+    for line in stale_patch::notice_lines(stale, &args.common) {
+        eprintln!("{line}");
+    }
+}
+
+/// The `skipped` events of the manifest purls no installed copy matched,
+/// as `apply --json` prints them: `package_not_installed` for each of
+/// `unmatched` (with the lockfile-only reason for the ones a lockfile
+/// resolves), then `patch_stale` for each of `stale`.
+///
+/// A plain fn, so the events it builds stay off the async frame of `run`.
+fn absent_events(
+    common: &GlobalArgs,
+    unmatched: &[String],
+    lockfile_only: &HashSet<String>,
+    stale: &[StalePatch],
+) -> Vec<PatchEvent> {
+    unmatched
+        .iter()
+        .map(|purl| {
+            let detail = if lockfile_only.contains(purl) {
+                LOCKFILE_ONLY_DETAIL
+            } else {
+                not_installed_detail(purl)
+            };
+            PatchEvent::new(PatchAction::Skipped, purl.clone())
+                .with_reason("package_not_installed", detail)
+        })
+        .chain(stale.iter().map(|patch| patch.event(common)))
+        .collect()
+}
+
 /// `Error: Failed to patch <purl>: <why>` (stderr, even under --silent).
 fn format_patch_failure(purl: &str, why: &str) -> String {
     format!("Error: Failed to patch {purl}: {why}")
@@ -5920,11 +6024,21 @@ mod tests {
         already_patched.package_key = "pkg:npm/already@1.0.0".into();
         unchanged_copy.package_path = "/another/node_modules/minimist".into();
         let missing = "pkg:npm/missing@1.0.0".to_string();
+        let stale = StalePatch {
+            purl: "pkg:npm/moved@1.0.0".to_string(),
+            version: "1.0.0".to_string(),
+            others: vec!["2.0.0".to_string()],
+            evidence: stale_patch::Evidence::Lockfile,
+        };
         let (applied, skipped) = collect_apply_outcomes(
             &[unchanged_copy, changed_copy, vendored, already_patched],
             &GemCaveats::default(),
-            std::slice::from_ref(&missing),
-            &HashSet::from([missing.clone()]),
+            &absent_events(
+                &GlobalArgs::default(),
+                std::slice::from_ref(&missing),
+                &HashSet::from([missing.clone()]),
+                std::slice::from_ref(&stale),
+            ),
             Vec::new(),
             false,
         );
@@ -5938,6 +6052,7 @@ mod tests {
             vec![
                 ("pkg:npm/already@1.0.0", "already_patched"),
                 ("pkg:npm/missing@1.0.0", "package_not_installed"),
+                ("pkg:npm/moved@1.0.0", "patch_stale"),
                 ("pkg:npm/vendor@1.0.0", "vendored"),
             ]
         );
@@ -5997,6 +6112,7 @@ mod tests {
             &GemCaveats::default(),
             &failures,
             &unreported,
+            &[],
             false,
             &uuids,
         );
@@ -6010,6 +6126,129 @@ mod tests {
                 ("u-wheel", "failed", Some("no_matching_variant")),
                 ("u-maven", "failed", Some("gradle_ro_cache_shadows")),
                 ("u-gone", "failed", Some("package_not_installed")),
+            ]
+        );
+    }
+
+    fn stale_patch_of(purl: &str) -> StalePatch {
+        StalePatch {
+            purl: purl.to_string(),
+            version: "1.0.0".to_string(),
+            others: vec!["2.0.0".to_string()],
+            evidence: stale_patch::Evidence::Lockfile,
+        }
+    }
+
+    /// A run that succeeds still names the records no installed copy
+    /// matched: a stale patch as `stale` under `patch_stale`, and the
+    /// others (resolved by a lockfile, or not installed beside a patch
+    /// that applied) as `skipped` / `package_not_installed`. Such a run
+    /// has no failures to carry them.
+    #[test]
+    fn a_successful_run_reports_its_stale_and_absent_patches() {
+        let uuids = HashMap::from([
+            ("pkg:npm/minimist@1.2.2".to_string(), "u-live".to_string()),
+            ("pkg:npm/moved@1.0.0".to_string(), "u-stale".to_string()),
+            ("pkg:npm/optional@1.0.0".to_string(), "u-locked".to_string()),
+            ("pkg:npm/absent@1.0.0".to_string(), "u-absent".to_string()),
+        ]);
+        let unmatched = [
+            "pkg:npm/absent@1.0.0".to_string(),
+            "pkg:npm/optional@1.0.0".to_string(),
+        ];
+        let absent = absent_events(
+            &GlobalArgs::default(),
+            &unmatched,
+            &HashSet::from(["pkg:npm/optional@1.0.0".to_string()]),
+            &[stale_patch_of("pkg:npm/moved@1.0.0")],
+        );
+        let reported = reported_patches(
+            &[sample_applied(VerifyStatus::Ready)],
+            &GemCaveats::default(),
+            &[],
+            &[],
+            &absent,
+            false,
+            &uuids,
+        );
+        let named: Vec<(&str, &str, Option<&str>)> = reported
+            .iter()
+            .map(|p| (p.uuid.as_str(), p.outcome, p.code.as_deref()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("u-live", "applied", None),
+                ("u-absent", "skipped", Some("package_not_installed")),
+                ("u-locked", "skipped", Some("package_not_installed")),
+                ("u-stale", "stale", Some("patch_stale")),
+            ]
+        );
+
+        // A run of nothing but a stale patch reports it, and no failure.
+        let only_stale = absent_events(
+            &GlobalArgs::default(),
+            &[],
+            &HashSet::new(),
+            &[stale_patch_of("pkg:npm/moved@1.0.0")],
+        );
+        let reported = reported_patches(
+            &[],
+            &GemCaveats::default(),
+            &[],
+            &[],
+            &only_stale,
+            false,
+            &uuids,
+        );
+        assert_eq!(reported.len(), 1);
+        assert_eq!(
+            (reported[0].outcome, reported[0].code.as_deref()),
+            ("stale", Some("patch_stale"))
+        );
+    }
+
+    /// A record that failed the run by not being installed is reported
+    /// once, as the failure: its `skipped` event says less. A stale patch
+    /// beside it is still `stale`, and never a failure.
+    #[test]
+    fn a_failed_run_keeps_the_failure_beside_a_stale_patch() {
+        let uuids = HashMap::from([
+            ("pkg:npm/gone@1.0.0".to_string(), "u-gone".to_string()),
+            ("pkg:npm/moved@1.0.0".to_string(), "u-stale".to_string()),
+        ]);
+        let unmatched = ["pkg:npm/gone@1.0.0".to_string()];
+        let failures =
+            collect_apply_failures(&[], &GemCaveats::default(), &unmatched, &HashSet::new());
+        assert_eq!(
+            failures.len(),
+            1,
+            "a stale patch is no failure: {failures:?}"
+        );
+        let absent = absent_events(
+            &GlobalArgs::default(),
+            &unmatched,
+            &HashSet::new(),
+            &[stale_patch_of("pkg:npm/moved@1.0.0")],
+        );
+        let reported = reported_patches(
+            &[],
+            &GemCaveats::default(),
+            &failures,
+            &[],
+            &absent,
+            false,
+            &uuids,
+        );
+        let named: Vec<(&str, &str, Option<&str>)> = reported
+            .iter()
+            .map(|p| (p.uuid.as_str(), p.outcome, p.code.as_deref()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("u-gone", "failed", Some("package_not_installed")),
+                ("u-stale", "stale", Some("patch_stale")),
             ]
         );
     }
@@ -6044,6 +6283,7 @@ mod tests {
             &GemCaveats::default(),
             &failures,
             &unreported,
+            &[],
             false,
             &uuids,
         );
@@ -6067,6 +6307,7 @@ mod tests {
             &GemCaveats::default(),
             &[],
             &refused,
+            &[],
             false,
             &uuids,
         );
@@ -6418,6 +6659,22 @@ mod tests {
             format_compact_summary(&partial, 3, 0),
             "Applied 1 of 3 patches: 1 not applicable, 1 not in effect."
         );
+        // A stale patch has a bucket of its own, shown only when there is
+        // one: it is never counted as not found on disk.
+        let stale = ApplyTally {
+            applied: 1,
+            stale: 2,
+            ..ApplyTally::default()
+        };
+        assert_eq!(
+            format_summary_line(&stale, 3, 0),
+            "Summary: 1 of 3 targeted patches applied, 0 already patched, 2 stale, 0 not found \
+             on disk"
+        );
+        assert_eq!(
+            format_compact_summary(&stale, 3, 0),
+            "Applied 1 of 3 patches: 2 stale."
+        );
     }
 
     #[test]
@@ -6461,6 +6718,7 @@ mod tests {
                 not_applicable: 0,
                 not_in_effect: 0,
                 unsupported: 0,
+                stale: 0,
             }
         );
         assert_eq!(
@@ -6525,8 +6783,7 @@ mod tests {
         assert_eq!(v["reason"], "not part of it");
         assert_eq!(v["purl"], GEM_PURL);
         // For a nested caller it is a skip of the patch as well.
-        let (applied, skipped) =
-            collect_apply_outcomes(&[], &caveats, &[], &HashSet::new(), Vec::new(), false);
+        let (applied, skipped) = collect_apply_outcomes(&[], &caveats, &[], Vec::new(), false);
         assert!(applied.is_empty());
         assert_eq!(skipped.len(), 1);
         assert_eq!(
@@ -6587,19 +6844,12 @@ mod tests {
                 cause: None,
             }]
         );
-        let (applied, skipped) =
-            collect_apply_outcomes(&results, &caveats, &[], &HashSet::new(), Vec::new(), false);
+        let (applied, skipped) = collect_apply_outcomes(&results, &caveats, &[], Vec::new(), false);
         assert!(applied.is_empty(), "{applied:?}");
         assert!(skipped.is_empty());
         // Without the caveat the same result is a patched package.
-        let (applied, _) = collect_apply_outcomes(
-            &results,
-            &GemCaveats::default(),
-            &[],
-            &HashSet::new(),
-            Vec::new(),
-            false,
-        );
+        let (applied, _) =
+            collect_apply_outcomes(&results, &GemCaveats::default(), &[], Vec::new(), false);
         assert_eq!(applied, [GEM_PURL]);
     }
 
@@ -6743,7 +6993,7 @@ mod tests {
             );
             assert!(format_results_block(&results, &caveats, false, Path::new("/p")).is_empty());
             let (applied, skipped) =
-                collect_apply_outcomes(&results, &caveats, &[], &HashSet::new(), Vec::new(), false);
+                collect_apply_outcomes(&results, &caveats, &[], Vec::new(), false);
             assert!(applied.is_empty(), "{applied:?}");
             assert!(skipped.is_empty());
             let failures = collect_apply_failures(&results, &caveats, &[], &HashSet::new());
@@ -6829,7 +7079,6 @@ mod tests {
             std::slice::from_ref(&applied),
             &two_envs,
             &[],
-            &HashSet::new(),
             Vec::new(),
             false,
         );
@@ -6854,12 +7103,12 @@ mod tests {
         // `apply --check` names it apart from a package that is not
         // installed.
         assert_eq!(
-            format_check_in_sync(1, 1, 2, 0),
+            format_check_in_sync(1, 1, 0, 2, 0),
             "Patches are in sync (1 patch checked; 1 patch not installed, skipped; \
              2 patches not supported, skipped)."
         );
         assert_eq!(
-            format_check_in_sync(0, 0, 1, 0),
+            format_check_in_sync(0, 0, 0, 1, 0),
             "Patches are in sync (0 patches checked; 1 patch not supported, skipped)."
         );
     }
@@ -6875,6 +7124,7 @@ mod tests {
             not_applicable: 1,
             not_in_effect: 2,
             unsupported: 1,
+            stale: 2,
         };
         assert_eq!(
             format_dry_run_summary(&t, 3),
@@ -6886,6 +7136,7 @@ mod tests {
                 "  2 packages would not take effect",
                 "  1 package not supported",
                 "  1 package cannot be patched",
+                "  2 patches stale",
                 "  3 packages not found on disk",
             ]
         );
@@ -6997,33 +7248,44 @@ mod tests {
 
     #[test]
     fn check_in_sync_line() {
-        assert_eq!(format_check_in_sync(0, 0, 0, 0), "No patches to check.");
+        assert_eq!(format_check_in_sync(0, 0, 0, 0, 0), "No patches to check.");
         assert_eq!(
-            format_check_in_sync(1, 0, 0, 0),
+            format_check_in_sync(1, 0, 0, 0, 0),
             "Patches are in sync (1 patch checked)."
         );
         assert_eq!(
-            format_check_in_sync(3, 0, 0, 0),
+            format_check_in_sync(3, 0, 0, 0, 0),
             "Patches are in sync (3 patches checked)."
         );
         // A check that skipped uninstalled packages says so, never a bare
         // vacuous "in sync".
         assert_eq!(
-            format_check_in_sync(0, 2, 0, 0),
+            format_check_in_sync(0, 2, 0, 0, 0),
             "Patches are in sync (0 patches checked; 2 patches not installed, skipped)."
+        );
+        // A stale patch is counted as stale, never as not installed, and a
+        // check of nothing else still says what it skipped.
+        assert_eq!(
+            format_check_in_sync(0, 0, 1, 0, 0),
+            "Patches are in sync (0 patches checked; 1 patch stale, skipped)."
+        );
+        assert_eq!(
+            format_check_in_sync(2, 1, 2, 0, 0),
+            "Patches are in sync (2 patches checked; 1 patch not installed, skipped; 2 patches \
+             stale, skipped)."
         );
         // Records of an unsupported ecosystem were not checked: "in sync"
         // is claimed only for the ones that were.
         assert_eq!(
-            format_check_in_sync(0, 0, 0, 3),
+            format_check_in_sync(0, 0, 0, 0, 3),
             "No patches checked: 3 patches not checked (unsupported ecosystem)."
         );
         assert_eq!(
-            format_check_in_sync(1, 0, 0, 1),
+            format_check_in_sync(1, 0, 0, 0, 1),
             "1 checked patch is in sync; 1 patch not checked (unsupported ecosystem)."
         );
         assert_eq!(
-            format_check_in_sync(2, 1, 0, 2),
+            format_check_in_sync(2, 1, 0, 0, 2),
             "2 checked patches are in sync; 1 patch not installed, skipped; 2 patches not \
              checked (unsupported ecosystem)."
         );

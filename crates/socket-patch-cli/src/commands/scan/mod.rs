@@ -2742,6 +2742,15 @@ async fn scan_project(
 
     // Read existing manifest once for update detection.
     let existing_manifest = ctx.ledgers().await.manifest;
+    // Records for a version of a package the project no longer uses. A
+    // pruning run removes them in its GC; every other run names them and
+    // the command that does (hosted mode runs no GC, whatever it was told).
+    let stale_records = match existing_manifest {
+        Some(manifest) if !prune || hosted => {
+            gc::stale_records(manifest, &scanned_purls, &vendored_purls)
+        }
+        _ => Vec::new(),
+    };
     // A manifest that exists but cannot be loaded (rule shared by every
     // command: `manifest_invalid` / `manifest_unreadable`). Agent mode
     // reads and rewrites it (its dry run previews against it), so it fails
@@ -4015,6 +4024,19 @@ async fn scan_project(
             .await;
         }
 
+        // A nested apply names the stale records it skipped; a run that
+        // applied nothing names them here.
+        if !env
+            .warnings
+            .iter()
+            .any(|w| w.code == crate::commands::stale_patch::PATCH_STALE)
+        {
+            env.warnings.extend(
+                stale_records
+                    .iter()
+                    .map(|patch| patch.warning(&args.common)),
+            );
+        }
         finish_rollout_json(&stage, &mut env);
         let final_code = embed_vex_into_json(
             &args.common,
@@ -4044,8 +4066,16 @@ async fn scan_project(
     let client_ref: &ApiClient = &api_client;
     let (scanned_ref, vendored_ref) = (&scanned_purls, &vendored_purls);
     let policy_ref: &ScanPolicy = &policy;
+    let stale_ref = &stale_records;
     let finish_human = move |code: i32| async move {
         policy_ref.print_human(silent, verbose);
+        // No apply ran on any exit that ends here, so nothing has named
+        // the stale records yet (a nested apply warns of its own).
+        if !silent && code == 0 {
+            for line in crate::commands::stale_patch::notice_lines(stale_ref, &args_ref.common) {
+                eprintln!("{line}");
+            }
+        }
         if prune && !hosted && code == 0 {
             gc::run_human_gc(
                 &args_ref.common,
@@ -4467,6 +4497,9 @@ async fn scan_project(
         if !silent {
             for line in render::report_only_hint(&args.common) {
                 println!("{line}");
+            }
+            for line in crate::commands::stale_patch::notice_lines(&stale_records, &args.common) {
+                eprintln!("{line}");
             }
         }
         if prune {

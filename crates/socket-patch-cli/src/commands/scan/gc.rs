@@ -915,6 +915,25 @@ fn detect_prunable(
         .collect()
 }
 
+/// The stale records of `manifest`: the entries a `--prune` would drop
+/// ([`detect_prunable`]) whose package the scan found at another version
+/// (`scanned_purls`: installed, or resolved by a lockfile). Sorted.
+///
+/// A scan that does not prune names them with the remedy, as `apply` does
+/// for the ones it skips (see [`crate::commands::stale_patch`]); an entry
+/// for a package the scan found no version of is not among them.
+pub(super) fn stale_records(
+    manifest: &PatchManifest,
+    scanned_purls: &HashSet<String>,
+    vendored: &HashSet<PurlKey>,
+) -> Vec<crate::commands::stale_patch::StalePatch> {
+    use crate::commands::stale_patch::{classify, Evidence};
+    let mut prunable = detect_prunable(manifest, scanned_purls, vendored);
+    prunable.sort();
+    let scanned: Vec<PurlKey> = scanned_purls.iter().map(|p| PurlKey::new(p)).collect();
+    classify(&prunable, &scanned, Evidence::Project).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
