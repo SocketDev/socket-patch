@@ -80,38 +80,51 @@ fn apply_offline_uses_blobs_committed_to_the_legacy_folder() {
     assert_eq!(code, 0, "{stderr}");
 }
 
-/// Online, a run that finds every file in the legacy folder downloads
-/// nothing: it succeeds against an endpoint that refuses every request.
-#[test]
-fn apply_online_does_not_download_what_the_legacy_folder_holds() {
+/// Online, a run that finds every file in the legacy folder asks the
+/// server for nothing.
+#[tokio::test]
+async fn apply_online_does_not_download_what_the_legacy_folder_holds() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     let tmp = tempfile::tempdir().unwrap();
     let index = project(tmp.path());
     write_legacy_blob(tmp.path(), &git_sha256(MM_AFTER), MM_AFTER);
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let url = format!("http://127.0.0.1:{port}");
-    let token = format!("sktsec_{}_api", "x".repeat(44));
-    let (code, stdout, stderr) = run_apply(
-        tmp.path(),
-        &[
-            "--api-url",
-            &url,
-            "--proxy-url",
-            &url,
-            "--api-token",
-            &token,
-            "--org",
-            "test-org",
-        ],
-        &[],
-    );
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(MM_AFTER.to_vec()))
+        .mount(&mock)
+        .await;
+    let uri = mock.uri();
+    let root = tmp.path().to_path_buf();
+    let (code, stdout, stderr) = tokio::task::spawn_blocking(move || {
+        run_apply(
+            &root,
+            &[],
+            &[
+                ("SOCKET_API_URL", uri.as_str()),
+                ("SOCKET_API_TOKEN", "fake-token-for-test"),
+                ("SOCKET_ORG_SLUG", "test-org"),
+            ],
+        )
+    })
+    .await
+    .unwrap();
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(std::fs::read(&index).unwrap(), MM_AFTER);
-    assert!(!stderr.contains("Downloaded"), "{stderr}");
+    assert!(!stderr.contains("ownload"), "{stderr}");
+    let blob_requests = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().contains("/patches/blob/"))
+        .count();
+    assert_eq!(
+        blob_requests, 0,
+        "the legacy folder's blob is not a download"
+    );
 }
 
 /// With one patch's file in the legacy folder and another's nowhere, the
@@ -279,12 +292,20 @@ fn repair_copies_legacy_blobs_into_the_cache() {
         stdout.contains("Would copy 1 blob from `.socket/blob/` to `.socket/blobs/`."),
         "{stdout}"
     );
+    // Nothing was copied: nothing to commit, and not "all present" yet.
+    assert!(
+        !stdout.contains("Commit") && !stdout.contains("present locally"),
+        "{stdout}"
+    );
     assert!(!cached.exists());
 
     let (code, stdout, stderr) = run_with_env(tmp.path(), &["repair", "--offline"], &[]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
-        stdout.contains("Copied 1 blob from `.socket/blob/` to `.socket/blobs/`."),
+        stdout.contains(
+            "Copied 1 blob from `.socket/blob/` to `.socket/blobs/`. Commit `.socket/blobs/`; \
+             `.socket/blob/` can then be deleted."
+        ),
         "{stdout}"
     );
     assert_eq!(std::fs::read(&cached).unwrap(), MM_AFTER);

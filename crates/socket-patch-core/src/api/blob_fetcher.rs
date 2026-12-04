@@ -185,7 +185,7 @@ pub async fn legacy_blobs_available(hashes: &[String], legacy_dir: &Path) -> Vec
 }
 
 /// Whether `legacy_dir` is a real directory (lstat: a link is not).
-async fn legacy_dir_exists(legacy_dir: &Path) -> bool {
+pub async fn legacy_dir_exists(legacy_dir: &Path) -> bool {
     tokio::fs::symlink_metadata(legacy_dir)
         .await
         .is_ok_and(|meta| meta.is_dir())

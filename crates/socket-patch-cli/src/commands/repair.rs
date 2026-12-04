@@ -1,8 +1,8 @@
 use clap::Args;
 use socket_patch_core::api::blob_fetcher::{
     fetch_blobs_replacing, format_fetch_failures, format_fetch_successes, get_corrupt_blobs,
-    get_missing_blobs, legacy_blobs_available, restore_from_legacy_dir, ArtifactNoun, BLOB,
-    DIFF_ARCHIVE, LEGACY_BLOBS_DIR, PACKAGE_ARCHIVE,
+    get_missing_blobs, legacy_blobs_available, legacy_dir_exists, restore_from_legacy_dir,
+    ArtifactNoun, BLOB, DIFF_ARCHIVE, LEGACY_BLOBS_DIR, PACKAGE_ARCHIVE,
 };
 use socket_patch_core::api::client::{get_api_client_with_overrides, ApiClient};
 use socket_patch_core::manifest::cleanup_blobs::{
@@ -443,14 +443,20 @@ fn format_nothing_missing(
     }
 }
 
-/// The line for blobs copied (or, in a dry run, that would be copied) from
-/// the legacy `.socket/blob/` folder into `.socket/blobs/`.
+/// What `repair` says about blobs copied (or, in a dry run, that would be
+/// copied) from the legacy `.socket/blob/` folder into `.socket/blobs/`.
+/// A real run adds what is left to the user: commit the new folder. A dry
+/// run copied nothing, so it has nothing to commit.
 fn format_legacy_copy(count: usize, dry_run: bool) -> String {
-    let verb = if dry_run { "Would copy" } else { "Copied" };
-    format!(
-        "{verb} {} from `.socket/{LEGACY_BLOBS_DIR}/` to `.socket/blobs/`.",
-        BLOB.count(count)
-    )
+    let blobs = BLOB.count(count);
+    if dry_run {
+        format!("Would copy {blobs} from `.socket/{LEGACY_BLOBS_DIR}/` to `.socket/blobs/`.")
+    } else {
+        format!(
+            "Copied {blobs} from `.socket/{LEGACY_BLOBS_DIR}/` to `.socket/blobs/`. Commit \
+             `.socket/blobs/`; `.socket/{LEGACY_BLOBS_DIR}/` can then be deleted."
+        )
+    }
 }
 
 /// Why a referenced blob has to be downloaded.
@@ -756,17 +762,32 @@ async fn repair_inner(
     // patch the server no longer serves. `apply` reads the folder as a
     // fallback on every run; this is what makes that one-off. The folder
     // itself is left as it is (it is the user's, and committed).
+    //
+    // By the FULL manifest, not the scoped one: `apply` stages (and so
+    // reads from the legacy folder) for vendored records too, and its
+    // advisory must clear once this has run. These are the user's own
+    // committed files moving to the folder the CLI reads, not sources
+    // fetched for a vendored project, and the sweep below keeps them (it
+    // goes by the full manifest as well).
     let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
-    let wanted: Vec<String> = missing_artifacts
-        .iter()
-        .chain(&corrupt_artifacts)
-        .cloned()
-        .collect();
-    let from_legacy = if args.common.dry_run {
-        legacy_blobs_available(&wanted, &legacy_dir).await
-    } else {
-        restore_from_legacy_dir(&wanted, &legacy_dir, &blobs_path).await
+    let from_legacy = match manifest.as_ref() {
+        Some(m) if legacy_dir_exists(&legacy_dir).await => {
+            let mut wanted: Vec<String> = get_missing_blobs(m, &blobs_path)
+                .await
+                .into_iter()
+                .chain(get_corrupt_blobs(m, &blobs_path).await)
+                .collect();
+            wanted.sort();
+            if args.common.dry_run {
+                legacy_blobs_available(&wanted, &legacy_dir).await
+            } else {
+                restore_from_legacy_dir(&wanted, &legacy_dir, &blobs_path).await
+            }
+        }
+        _ => Vec::new(),
     };
+    // A dry run copied nothing: what it would copy is still neither a
+    // download nor an offline failure.
     let left = |ids: Vec<String>| -> Vec<String> {
         ids.into_iter()
             .filter(|id| !from_legacy.contains(id))
@@ -774,19 +795,13 @@ async fn repair_inner(
     };
     let (missing_artifacts, corrupt_artifacts) = (left(missing_artifacts), left(corrupt_artifacts));
     if !from_legacy.is_empty() {
+        let line = format_legacy_copy(from_legacy.len(), args.common.dry_run);
         if !quiet {
-            println!(
-                "{}",
-                format_legacy_copy(from_legacy.len(), args.common.dry_run)
-            );
+            println!("{line}");
         }
         env.warn(
             crate::commands::fetch_stage::LEGACY_BLOB_DIR,
-            format!(
-                "{}; commit `.socket/blobs/`, after which `.socket/{LEGACY_BLOBS_DIR}/` can be \
-                 deleted",
-                format_legacy_copy(from_legacy.len(), args.common.dry_run).trim_end_matches('.')
-            ),
+            line.trim_end_matches('.'),
         );
     }
     let nothing_to_fetch = missing_artifacts.is_empty() && corrupt_artifacts.is_empty();
@@ -796,7 +811,10 @@ async fn repair_inner(
     let mut stdout_started =
         !args.common.offline || nothing_to_fetch || (!from_legacy.is_empty() && !quiet);
     let primary = if nothing_to_fetch {
-        if !quiet {
+        // A dry run that would copy from the legacy folder has said so:
+        // "all present" is not true until a real run.
+        let would_copy = args.common.dry_run && !from_legacy.is_empty();
+        if !quiet && !would_copy {
             println!("{}", format_nothing_missing(manifest.as_ref()));
         }
         DownloadPass::default()

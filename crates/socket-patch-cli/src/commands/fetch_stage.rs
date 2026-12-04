@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use socket_patch_core::api::blob_fetcher::{
-    fetch_blobs_replacing, get_missing_blobs, read_legacy_blob, FetchMissingBlobsResult,
-    LEGACY_BLOBS_DIR,
+    fetch_blobs_replacing, get_missing_blobs, legacy_dir_exists, read_legacy_blob,
+    FetchMissingBlobsResult, LEGACY_BLOBS_DIR,
 };
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::apply::PatchSources;
@@ -70,13 +70,17 @@ pub(crate) const LEGACY_BLOB_DIR: &str = "legacy_blob_dir";
 /// The blobs of `missing` (hashes `.socket/blobs` lacks) that the legacy
 /// folder `socket_dir/blob` holds, verified ([`read_legacy_blob`]). Empty,
 /// after one `lstat`, for a project with no such folder.
+///
+/// All of them are read up front, on every run, a no-op run included: the
+/// offline gate and the download plan need to know now which hashes have a
+/// usable source, and only a read can tell (a file is one only when its
+/// bytes hash to its name). Holding the verified bytes is also what makes
+/// the bytes checked the bytes written. It replaces a download of the same
+/// blobs on every run; `repair` ends it.
 async fn legacy_blobs(socket_dir: &Path, missing: &HashSet<String>) -> HashMap<String, Vec<u8>> {
     let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
     let mut found = HashMap::new();
-    if !tokio::fs::symlink_metadata(&legacy_dir)
-        .await
-        .is_ok_and(|meta| meta.is_dir())
-    {
+    if !legacy_dir_exists(&legacy_dir).await {
         return found;
     }
     for hash in missing {
