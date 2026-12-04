@@ -27,6 +27,7 @@
 use std::fmt;
 
 use crate::crawlers::python_crawler::canonicalize_pypi_name;
+use crate::crawlers::Ecosystem;
 use crate::utils::composer_version::composer_version_key;
 use crate::utils::purl::{normalize_purl, strip_purl_qualifiers};
 use crate::vendor::nuget_feed::normalize_nuget_version;
@@ -181,7 +182,7 @@ impl PurlKey {
         if package != other_package || version == other_version {
             return None;
         }
-        if package.starts_with("pkg:pypi/")
+        if Ecosystem::from_purl(package) == Some(Ecosystem::Pypi)
             && crate::utils::pep440::versions_equal(version, other_version)
         {
             return None;
