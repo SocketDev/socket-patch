@@ -47,6 +47,13 @@ impl StagedSources {
 
     /// The advisory for a run that read patch files from the legacy
     /// `.socket/blob` folder, `None` when it read none.
+    ///
+    /// `scan` is the first remedy: a project in that layout was set up long
+    /// ago and often holds a patch that has since been replaced, and now
+    /// that its `apply` runs offline this line is the only notice it gets.
+    /// `scan` moves the manifest to the current patches and stores their
+    /// files in `.socket/blobs`; `repair` only copies the files as they
+    /// are.
     pub(crate) fn legacy_blob_dir_warning(&self) -> Option<(&'static str, String)> {
         let n = self.legacy.len();
         (n > 0).then(|| {
@@ -54,8 +61,9 @@ impl StagedSources {
                 LEGACY_BLOB_DIR,
                 format!(
                     "read {} from `.socket/{LEGACY_BLOBS_DIR}/`; socket-patch keeps patch \
-                     files in `.socket/blobs/`. Run `socket-patch repair` to copy them there, \
-                     then commit `.socket/blobs/`",
+                     files in `.socket/blobs/`. Run `socket-patch scan` to update the patches \
+                     and store their files there (or `socket-patch repair` to copy them as \
+                     they are), then commit `.socket/`",
                     plural(n, "patch file", "patch files")
                 ),
             )
@@ -475,9 +483,12 @@ mod tests {
             );
             let (code, detail) = staged.legacy_blob_dir_warning().expect("advisory");
             assert_eq!(code, "legacy_blob_dir");
-            assert!(
-                detail.starts_with("read 1 patch file from `.socket/blob/`"),
-                "{detail}"
+            assert_eq!(
+                detail,
+                "read 1 patch file from `.socket/blob/`; socket-patch keeps patch files in \
+                 `.socket/blobs/`. Run `socket-patch scan` to update the patches and store \
+                 their files there (or `socket-patch repair` to copy them as they are), then \
+                 commit `.socket/`"
             );
             assert!(!socket_dir.join("blobs").exists(), "apply writes no cache");
         }

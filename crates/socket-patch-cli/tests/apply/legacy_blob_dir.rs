@@ -66,7 +66,9 @@ fn apply_offline_uses_blobs_committed_to_the_legacy_folder() {
     assert!(
         stderr.contains(
             "Warning: read 1 patch file from `.socket/blob/`; socket-patch keeps patch files \
-             in `.socket/blobs/`. Run `socket-patch repair` to copy them there"
+             in `.socket/blobs/`. Run `socket-patch scan` to update the patches and store their \
+             files there (or `socket-patch repair` to copy them as they are), then commit \
+             `.socket/`"
         ),
         "the run says where the files belong: {stderr}"
     );
