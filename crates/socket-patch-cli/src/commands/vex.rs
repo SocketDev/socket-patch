@@ -3051,7 +3051,7 @@ fn omission_lines(failed: &[FailedPatch], verbose: bool) -> Vec<String> {
                 "Warning: omitting {} packages from VEX: {} ({reason}): {}{}",
                 purls.len(),
                 omission_phrase(reason),
-                crate::ui::folded(&crate::ui::package_names(&purls), NAMES_SHOWN),
+                crate::ui::folded(&crate::ui::build_names(&purls), NAMES_SHOWN),
                 if purls.len() > NAMES_SHOWN {
                     " (--verbose lists them all)"
                 } else {
@@ -3523,6 +3523,21 @@ mod tests {
                  (vex_pnpm_bundled_copy): @scope/glob@10.3.16, tar@7.4.3",
                 "Warning: omitting pkg:npm/gone@1.0.0 from VEX: the package is not installed \
                  (package_not_found)",
+            ]
+        );
+        // The platform builds of one gem are told apart (#2452).
+        let builds = ["arm64-darwin", "ruby", "x86_64-linux-musl", "x86_64-darwin"].map(|p| {
+            failed(
+                &format!("pkg:gem/nokogiri@1.19.7?platform={p}"),
+                "package_not_found",
+            )
+        });
+        assert_eq!(
+            omission_lines(&builds, false),
+            [
+                "Warning: omitting 4 packages from VEX: the package is not installed \
+                 (package_not_found): nokogiri@1.19.7 (arm64-darwin), nokogiri@1.19.7 (ruby), \
+                 nokogiri@1.19.7 (x86_64-linux-musl) and 1 more (--verbose lists them all)"
             ]
         );
         let verbose = omission_lines(&patches, true);

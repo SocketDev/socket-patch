@@ -505,8 +505,10 @@ fn gem_with_no_copy_anywhere_and_no_lock_entry_still_fails() {
 /// A gem the lock holds only as a precompiled platform build is the
 /// project's, though the lock inventory leaves it out. With the path
 /// still empty and a copy of the version in the `gem env` home, it is not
-/// another project's gem: it stays the not-installed failure it was, and
-/// nothing tells the user to roll back a patch the project needs.
+/// another project's gem, and nothing tells the user to roll back a patch
+/// the project needs. The lock resolves the gem, so it is the calm
+/// lockfile-only skip of a gem `bundle install` has not installed yet
+/// (#2452), as under a lock with a `ruby` entry.
 #[test]
 fn gem_the_lock_holds_as_a_platform_build_is_not_another_projects() {
     let fx = build_fixture(
@@ -528,11 +530,16 @@ fn gem_the_lock_holds_as_a_platform_build_is_not_another_projects() {
         find_other_project_skip(&env).is_none(),
         "the gem is the project's.\nenvelope: {env}"
     );
+    let skip = find_event(&env, "skipped", NOT_INSTALLED)
+        .unwrap_or_else(|| panic!("the gem must be reported as {NOT_INSTALLED}.\nenvelope: {env}"));
     assert!(
-        find_event(&env, "skipped", NOT_INSTALLED).is_some(),
+        skip["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("lockfile-only"),
         "envelope: {env}"
     );
-    assert_eq!(code, 1, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
     assert!(!stdout.contains("rollback"), "envelope: {env}");
     assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
 }
@@ -634,6 +641,146 @@ fn explicit_path_with_nothing_installed_is_a_calm_skip_under_a_lock() {
         "stdout={stdout}"
     );
     assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
+}
+
+/// A `Gemfile.lock` that names the fixture's gem only by its precompiled
+/// platform builds, with no `ruby` entry: what Bundler 2.5 and 2.6 write,
+/// and Bundler 4 after `bundle lock --remove-platform ruby`.
+fn write_platform_only_lock(fx: &Fixture) {
+    std::fs::write(
+        fx.project.path().join("Gemfile.lock"),
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.1.0-arm64-darwin)\n    \
+         rack (3.1.0-x86_64-linux)\n\n\
+         PLATFORMS\n  arm64-darwin\n  x86_64-linux\n\nDEPENDENCIES\n  rack\n\n\
+         BUNDLED WITH\n   2.6.9\n",
+    )
+    .unwrap();
+}
+
+/// Replace the fixture's manifest with one record per purl of `purls`.
+/// The first carries the fixture's patch; each later one patches its own
+/// build's bytes, as the platform builds of one release differ.
+fn write_records(fx: &Fixture, purls: &[&str]) {
+    let root = fx.project.path();
+    let records: serde_json::Map<String, serde_json::Value> = purls
+        .iter()
+        .enumerate()
+        .map(|(i, purl)| {
+            let mut before = ORIGINAL.to_vec();
+            if i > 0 {
+                before.extend_from_slice(format!("# build {i}\n").as_bytes());
+            }
+            let after = [before.as_slice(), MARKER].concat();
+            stage_blob(root, &git_sha256(&after), &after);
+            let record = patch_record(
+                &format!("66616c6c-6261-4b63-8368-6f6d6500000{i}"),
+                one_file("lib/rack.rb", &before, &after),
+            );
+            (purl.to_string(), record)
+        })
+        .collect();
+    write_manifest(root, serde_json::Value::Object(records));
+}
+
+const DARWIN_PURL: &str = "pkg:gem/rack@3.1.0?platform=arm64-darwin";
+const LINUX_PURL: &str = "pkg:gem/rack@3.1.0?platform=x86_64-linux";
+const MUSL_PURL: &str = "pkg:gem/rack@3.1.0?platform=x86_64-linux-musl";
+
+/// #2452: the fresh clone again, with a lock that names the gem only by
+/// its platform builds and a portable manifest (`scan --all-releases`)
+/// that records a patch per build. The lock resolves the gem, so the
+/// records are the same calm lockfile-only skip as under a lock with a
+/// `ruby` entry, never the all-miss failure.
+#[test]
+fn nothing_installed_is_a_calm_skip_under_a_platform_only_lock() {
+    let fx = build_fixture(
+        Store::ExplicitEmpty,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_platform_only_lock(&fx);
+    write_records(&fx, &[DARWIN_PURL, LINUX_PURL, MUSL_PURL]);
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["status"], "success", "envelope: {env}");
+    let events = env["events"].as_array().expect("events");
+    for purl in [DARWIN_PURL, LINUX_PURL, MUSL_PURL] {
+        let skip = events
+            .iter()
+            .find(|e| e["purl"] == purl)
+            .unwrap_or_else(|| panic!("no event for {purl}.\nenvelope: {env}"));
+        assert_eq!(skip["action"], "skipped", "envelope: {env}");
+        assert_eq!(skip["errorCode"], NOT_INSTALLED, "envelope: {env}");
+        assert!(
+            skip["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("lockfile-only"),
+            "envelope: {env}"
+        );
+    }
+
+    let (code, stdout, stderr) = run_apply(&fx, &[]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains(
+            "Note: 3 manifest patches target packages not installed on this host \
+             (resolved by the project lockfile; skipped):"
+        ),
+        "stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("had no matching installed package") && !stderr.contains("Error:"),
+        "stderr={stderr}"
+    );
+    assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
+}
+
+/// #2452: one build is installed and patched, and the records of the
+/// other builds get the note, not the "no matching installed package"
+/// warning: the lock resolves the gem whether or not it has a `ruby`
+/// entry.
+#[test]
+fn other_builds_of_an_installed_gem_are_a_note_under_a_platform_only_lock() {
+    let fx = build_fixture(
+        Store::ExplicitEmpty,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_platform_only_lock(&fx);
+    write_records(&fx, &[LINUX_PURL, DARWIN_PURL, MUSL_PURL]);
+    // The build this host installed, in the project's bundle path.
+    let store = fx.bundle_path.as_ref().unwrap();
+    let installed = store.join("gems/rack-3.1.0-x86_64-linux/lib/rack.rb");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::write(&installed, ORIGINAL).unwrap();
+    std::fs::create_dir_all(store.join("specifications")).unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &[]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(
+        std::fs::read(&installed).unwrap(),
+        patched_bytes(),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "Note: 2 manifest patches target packages not installed on this host \
+             (resolved by the project lockfile; skipped):"
+        ),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    for purl in [DARWIN_PURL, MUSL_PURL] {
+        assert!(stderr.contains(&format!("  - {purl}")), "stderr={stderr}");
+    }
+    assert!(
+        !stderr.contains("had no matching installed package"),
+        "stderr={stderr}"
+    );
 }
 
 /// A default gem only ever lives in the system home, and Bundler loads it
