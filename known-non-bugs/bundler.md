@@ -271,3 +271,6 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - A vendored tree that looks uncommitted after `git add -A 2>&1 | head`: the closed pipe kills `git add`. Redirect its output to a file (12-03).
 - A SIGINT sent to a `socket-patch` started with `&` from a script does nothing: a non-interactive shell starts background jobs with SIGINT ignored. Restore the default first (the state file has the line) (12-04).
 - v5.1.0 prints no "Rebuilding the native extension" line during a hosted `rollback`: the line is new in 5.2.0, the rebuild runs in both, and #2500 reproduces on both (12-04).
+- Agent `vex` on a machine holding another build than the manifest's record (musl tree, glibc record) names the record's build in the product purls: applied by content as documented, the unqualified purl is listed too, `scan --all-releases` gives each build its own record (2026-12-04).
+- `gem install --platform x86_64-linux-musl` on glibc falls back to the ruby gem and leaves a half-built `gems/nokogiri-<v>`; `apply` then patches that directory. Harness artifact: unpack the musl gem by hand (2026-12-04).
+- A second project on a shared gem path (global-config `path`) loads the copies agent mode patched for the first: in place by design, as with a system gem home (2026-12-04).
