@@ -669,7 +669,8 @@ fn locked_build_patch<'r>(
     let mut matches = refs.iter().filter(|(uuid, r)| {
         usable(uuid, refs)
             && family_of(uuid, refs) == family_of(wired, refs)
-            && platform_of(uuid, r).is_some_and(|platform| platform == build.platform)
+            && platform_of(uuid, r)
+                .is_some_and(|platform| same_platform(&platform, &build.platform))
             && r.registry_override
                 .as_ref()
                 .and_then(|o| o.identifiers.gem_checksum_sha256.as_deref())
@@ -1638,6 +1639,43 @@ mod tests {
             locked_build_patch(&locked_build(None), "sha-ruby", &gem, SRC_A, &bare, &none),
             Ok(SRC_A)
         );
+    }
+
+    /// The lock and the patch's purl may spell the glibc Linux platform
+    /// differently (`x86_64-linux` against `x86_64-linux-gnu`), or in
+    /// another case: the build still finds its patch, whose bytes the
+    /// digest pins.
+    #[test]
+    fn a_locked_build_finds_its_patch_under_either_glibc_spelling() {
+        let gem = ("nokogiri".to_string(), "1.19.3".to_string());
+        let none = HashMap::new();
+        for (locked, stated) in [
+            ("x86_64-linux-gnu", "x86_64-linux"),
+            ("x86_64-linux", "x86_64-linux-gnu"),
+            ("x86_64-linux-gnu", "X86_64-Linux-GNU"),
+        ] {
+            let mut refs = fix_a_references(true);
+            refs.insert(
+                A_LINUX.to_string(),
+                gem_reference(
+                    &format!("pkg:gem/nokogiri@1.19.3?platform={stated}"),
+                    Some(SRC_A),
+                    "sha-linux",
+                ),
+            );
+            assert_eq!(
+                locked_build_patch(
+                    &locked_build(Some(locked)),
+                    "sha-linux",
+                    &gem,
+                    SRC_A,
+                    &refs,
+                    &none
+                ),
+                Ok(A_LINUX),
+                "{locked} against {stated}"
+            );
+        }
     }
 
     /// A reference that contradicts what the search says of its patch is
