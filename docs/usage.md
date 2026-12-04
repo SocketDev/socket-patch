@@ -389,6 +389,17 @@ removes the record:
 socket-patch scan --prune
 ```
 
+`scan --prune` keeps a Cargo or PyPI record while a copy of the old version on the
+machine is still patched, such as one in Cargo's shared registry cache. For such a
+record the warning names the command that restores the copy and removes the record:
+
+```sh
+socket-patch rollback <purl>
+```
+
+The command printed adds `-g` when the copy is outside the project, such as a Python
+package in another interpreter or a tool's environment.
+
 `apply --check` and `scan` name stale patches too, and `--silent` hides the warning.
 A record is stale only when the project's lockfiles or its installed packages hold the
 same package at another version. A record for a package the project doesn't have at

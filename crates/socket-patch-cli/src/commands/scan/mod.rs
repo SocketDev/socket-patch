@@ -2748,7 +2748,16 @@ async fn scan_project(
     // the command that does (hosted mode runs no GC, whatever it was told).
     let stale_records = match existing_manifest {
         Some(manifest) if !prune || hosted => {
-            gc::stale_records(manifest, &scanned_purls, &vendored_purls)
+            boxed(|| {
+                gc::stale_records(
+                    &args.common,
+                    manifest,
+                    &socket_dir,
+                    &scanned_purls,
+                    &vendored_purls,
+                )
+            })
+            .await
         }
         _ => Vec::new(),
     };

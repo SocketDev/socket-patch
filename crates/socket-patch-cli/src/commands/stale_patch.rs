@@ -8,6 +8,13 @@
 //! run for it, `apply --check` and `scan` name it, and `scan --prune`
 //! removes it.
 //!
+//! One kind of record `scan --prune` keeps: a copy of the record's version
+//! is still patched on the machine (a crate in the shared Cargo registry
+//! cache, a Python package in a shared interpreter), and the record holds
+//! what restores it. For such a record the remedy is the `rollback` that
+//! restores the copy and then drops the record ([`StalePatch::still_patched`]),
+//! with `-g` when the copy is one only a global rollback reaches.
+//!
 //! A record is stale only on evidence: the project's lockfiles or its
 //! installed tree hold the same package at another version, and neither
 //! holds the record's own. A record for a package the project shows no
@@ -16,6 +23,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use socket_patch_core::crawlers::Ecosystem;
+use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::utils::purl::normalize_purl;
 use socket_patch_core::utils::purl_key::PurlKey;
 
@@ -41,6 +49,17 @@ pub(crate) enum Evidence {
     Project,
 }
 
+/// Which `rollback` reaches a copy that is still patched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PatchedCopy {
+    /// `rollback <purl>` with the run's own scope.
+    InScope,
+    /// Only `rollback <purl> -g`: a Python package in another interpreter
+    /// or a tool's environment, a crate in the registry cache that a
+    /// `cargo vendor` directory hides.
+    Global,
+}
+
 /// A manifest record whose package the project uses at another version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StalePatch {
@@ -51,6 +70,11 @@ pub(crate) struct StalePatch {
     /// The versions the project uses instead: sorted, never empty.
     pub(crate) others: Vec<String>,
     pub(crate) evidence: Evidence,
+    /// A copy of the record's version outside what the project uses is
+    /// still patched (or could not be read to tell): `scan --prune` keeps
+    /// the record, whose blobs are what restores that copy, and `rollback`
+    /// is what removes it ([`mark_still_patched`]).
+    pub(crate) still_patched: Option<PatchedCopy>,
 }
 
 impl StalePatch {
@@ -72,11 +96,22 @@ impl StalePatch {
     /// The reason of the `skipped` event: what the project uses instead,
     /// and the command that removes the record.
     pub(crate) fn detail(&self, common: &GlobalArgs) -> String {
+        let remedy = match self.still_patched {
+            Some(copy) => format!(
+                "a copy of {} on this machine is still patched, so run `{}` to restore it and \
+                 remove the patch from the manifest",
+                self.version,
+                rollback_command(common, &self.purl, copy)
+            ),
+            None => format!(
+                "run `{}` to remove it from the manifest",
+                prune_command(common)
+            ),
+        };
         format!(
-            "The patch is for {}, but {} (stale patch); run `{}` to remove it from the manifest",
+            "The patch is for {}, but {} (stale patch); {remedy}",
             self.version,
             self.found(),
-            prune_command(common)
         )
     }
 
@@ -103,23 +138,49 @@ impl StalePatch {
 /// absolute. When that path is the default manifest of `--cwd`, the
 /// command leaves the flag out, as the one the user typed did.
 pub(crate) fn prune_command(common: &GlobalArgs) -> String {
+    format!("socket-patch scan --prune{}", scope(common))
+}
+
+/// The command that restores the copy of `purl` that is still patched and
+/// then drops its record, scoped like [`prune_command`], with `-g` added
+/// for a copy only a global rollback reaches.
+fn rollback_command(common: &GlobalArgs, purl: &str, copy: PatchedCopy) -> String {
+    let scope = match copy {
+        PatchedCopy::Global if !common.global && common.global_prefix.is_none() => {
+            scope(&GlobalArgs {
+                global: true,
+                ..common.clone()
+            })
+        }
+        _ => scope(common),
+    };
+    format!(
+        "socket-patch rollback {}{scope}",
+        crate::ui::shell_word(purl)
+    )
+}
+
+/// The flags that pick the tree `common` names, as a pasteable suffix
+/// (see [`crate::ui::scope_args`]), without a `--manifest-path` that is
+/// the default manifest of `--cwd` spelled as an absolute path.
+fn scope(common: &GlobalArgs) -> String {
     use socket_patch_core::constants::DEFAULT_PATCH_MANIFEST_PATH;
     let absolute = |path: std::path::PathBuf| std::path::absolute(&path).unwrap_or(path);
     let is_default = absolute(common.resolved_manifest_path())
         == absolute(common.cwd.join(DEFAULT_PATCH_MANIFEST_PATH));
-    let scope = if is_default {
+    if is_default {
         crate::ui::scope_args(&GlobalArgs {
             manifest_path: DEFAULT_PATCH_MANIFEST_PATH.to_string(),
             ..common.clone()
         })
     } else {
         crate::ui::scope_args(common)
-    };
-    format!("socket-patch scan --prune{scope}")
+    }
 }
 
 /// The human notice for `stale` (empty when there is none): what is stale,
-/// what the project uses instead, and the remedy.
+/// what the project uses instead, and the remedy. The records `scan
+/// --prune` removes share one remedy line; a record it keeps has its own.
 pub(crate) fn notice_lines(stale: &[StalePatch], common: &GlobalArgs) -> Vec<String> {
     if stale.is_empty() {
         return Vec::new();
@@ -133,12 +194,70 @@ pub(crate) fn notice_lines(stale: &[StalePatch], common: &GlobalArgs) -> Vec<Str
             .iter()
             .map(|patch| format!("  - {} ({})", normalize_purl(&patch.purl), patch.found())),
     );
-    lines.push(format!(
-        "Run `{}` to remove {} from the manifest.",
-        prune_command(common),
-        if stale.len() == 1 { "it" } else { "them" }
-    ));
+    let prunable = stale
+        .iter()
+        .filter(|patch| patch.still_patched.is_none())
+        .count();
+    for patch in stale {
+        let Some(copy) = patch.still_patched else {
+            continue;
+        };
+        lines.push(format!(
+            "A copy of {} on this machine is still patched: run `{}` to restore it and remove \
+             the patch from the manifest.",
+            normalize_purl(&patch.purl),
+            rollback_command(common, &patch.purl, copy)
+        ));
+    }
+    if prunable > 0 {
+        lines.push(format!(
+            "Run `{}` to remove {} from the manifest.",
+            prune_command(common),
+            match (prunable == stale.len(), prunable) {
+                (true, 1) => "it",
+                (true, _) => "them",
+                (false, _) => "the rest",
+            }
+        ));
+    }
     lines
+}
+
+/// Mark the `stale` patches whose record `scan --prune` keeps: a Cargo or
+/// PyPI record with a copy of its version that is still patched (or cannot
+/// be read to tell) where the project crawl no longer looks, by the very
+/// rule the prune keeps it by, and which `rollback` reaches that copy.
+/// Reads those copies, and only when a Cargo or PyPI record is stale.
+pub(crate) async fn mark_still_patched(
+    common: &GlobalArgs,
+    manifest: &PatchManifest,
+    socket_dir: &std::path::Path,
+    stale: &mut [StalePatch],
+) {
+    use crate::ecosystem_dispatch::{cargo_copies_still_patched, pypi_copies_still_patched_within};
+    let purls: Vec<String> = stale.iter().map(|patch| patch.purl.clone()).collect();
+    let options = common.crawler_options();
+    let blobs = socket_dir.join("blobs");
+    // The copies a plain `rollback <purl>` restores, then every copy the
+    // prune keeps a record for.
+    let mut reach = [Vec::new(), Vec::new()];
+    for (kept, global) in reach.iter_mut().zip([false, true]) {
+        *kept = cargo_copies_still_patched(manifest, purls.iter(), &options, &blobs, global).await;
+        kept.extend(
+            pypi_copies_still_patched_within(manifest, purls.iter(), &options, &blobs, global)
+                .await,
+        );
+    }
+    let [in_scope, anywhere] = reach;
+    for patch in stale.iter_mut() {
+        patch.still_patched = if in_scope.contains(&patch.purl) {
+            Some(PatchedCopy::InScope)
+        } else if anywhere.contains(&patch.purl) {
+            Some(PatchedCopy::Global)
+        } else {
+            None
+        };
+    }
 }
 
 /// Split `candidates` (manifest keys with no installed copy) by what
@@ -183,6 +302,7 @@ pub(crate) fn classify(
                 version: version.to_string(),
                 others: others.into_iter().map(str::to_string).collect(),
                 evidence,
+                still_patched: None,
             });
         }
     }
@@ -195,8 +315,15 @@ pub(crate) fn classify(
 ///
 /// The project's lockfiles are asked first. The installed tree is crawled
 /// only for the candidates no lockfile names, and only in their
-/// ecosystems: a project with no lockfile, a global run.
-pub(crate) async fn detect(common: &GlobalArgs, candidates: &[String]) -> Vec<StalePatch> {
+/// ecosystems: a project with no lockfile, a global run. `manifest` and
+/// `socket_dir` tell which of them `scan --prune` keeps
+/// ([`mark_still_patched`]).
+pub(crate) async fn detect(
+    common: &GlobalArgs,
+    manifest: &PatchManifest,
+    socket_dir: &std::path::Path,
+    candidates: &[String],
+) -> Vec<StalePatch> {
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -245,6 +372,7 @@ pub(crate) async fn detect(common: &GlobalArgs, candidates: &[String]) -> Vec<St
         }
     }
     stale.sort_by(|a, b| a.purl.cmp(&b.purl));
+    mark_still_patched(common, manifest, socket_dir, &mut stale).await;
     stale
 }
 
@@ -298,12 +426,14 @@ mod tests {
                     version: "2.1.0".to_string(),
                     others: vec!["2.2.0".to_string()],
                     evidence: Evidence::Lockfile,
+                    still_patched: None,
                 },
                 StalePatch {
                     purl: "pkg:npm/widget@1.0.0".to_string(),
                     version: "1.0.0".to_string(),
                     others: vec!["2.0.0".to_string(), "3.0.0".to_string()],
                     evidence: Evidence::Lockfile,
+                    still_patched: None,
                 },
             ]
         );
@@ -364,7 +494,71 @@ mod tests {
             version: "1.0.0".to_string(),
             others: others.iter().map(|v| (*v).to_string()).collect(),
             evidence,
+            still_patched: None,
         }
+    }
+
+    /// A record `scan --prune` keeps names the `rollback` that restores
+    /// its still-patched copy, in the reason and on a line of its own.
+    #[test]
+    fn a_record_whose_copy_is_still_patched_names_rollback() {
+        let default = common(&[]);
+        let kept = StalePatch {
+            purl: "pkg:cargo/gadget@1.0.0".to_string(),
+            still_patched: Some(PatchedCopy::InScope),
+            ..stale(&["1.1.0"], Evidence::Lockfile)
+        };
+        assert_eq!(
+            kept.detail(&default),
+            "The patch is for 1.0.0, but the project lockfile resolves 1.1.0 (stale patch); a \
+             copy of 1.0.0 on this machine is still patched, so run `socket-patch rollback \
+             pkg:cargo/gadget@1.0.0` to restore it and remove the patch from the manifest"
+        );
+        assert_eq!(
+            notice_lines(
+                &[stale(&["2.0.0"], Evidence::Lockfile), kept.clone()],
+                &default
+            ),
+            vec![
+                "Warning: 2 manifest patches are stale (the project uses another version of the \
+                 package; skipped):"
+                    .to_string(),
+                "  - pkg:npm/widget@1.0.0 (the project lockfile resolves 2.0.0)".to_string(),
+                "  - pkg:cargo/gadget@1.0.0 (the project lockfile resolves 1.1.0)".to_string(),
+                "A copy of pkg:cargo/gadget@1.0.0 on this machine is still patched: run \
+                 `socket-patch rollback pkg:cargo/gadget@1.0.0` to restore it and remove the \
+                 patch from the manifest."
+                    .to_string(),
+                "Run `socket-patch scan --prune` to remove the rest from the manifest.".to_string(),
+            ]
+        );
+        // With nothing to prune, the prune line is left out.
+        let scoped = common(&["--cwd", "app"]);
+        let lines = notice_lines(std::slice::from_ref(&kept), &scoped);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[2].contains("`socket-patch rollback pkg:cargo/gadget@1.0.0 --cwd app`"),
+            "{lines:?}"
+        );
+        // A copy only a global rollback reaches: the command says so, once.
+        let elsewhere = StalePatch {
+            still_patched: Some(PatchedCopy::Global),
+            ..kept
+        };
+        assert!(
+            elsewhere
+                .detail(&scoped)
+                .contains("`socket-patch rollback pkg:cargo/gadget@1.0.0 --cwd app -g`"),
+            "{}",
+            elsewhere.detail(&scoped)
+        );
+        assert!(
+            elsewhere
+                .detail(&common(&["--global"]))
+                .contains("`socket-patch rollback pkg:cargo/gadget@1.0.0 -g`"),
+            "{}",
+            elsewhere.detail(&common(&["--global"]))
+        );
     }
 
     #[test]

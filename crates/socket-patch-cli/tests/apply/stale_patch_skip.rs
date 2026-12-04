@@ -14,10 +14,11 @@ use std::path::Path;
 use serde_json::json;
 
 use super::apply_fixture::{
-    index_js_patches, install_npm_pkg, run_apply, stage_blob, write_manifest, MM_AFTER, MM_BEFORE,
+    index_js_patches, install_npm_pkg, one_file, patch_record, run_apply, stage_blob,
+    write_manifest, MM_AFTER, MM_BEFORE,
 };
 use crate::common::envelope::{event_for, events};
-use crate::common::{git_sha256, parse_json_envelope};
+use crate::common::{git_sha256, parse_json_envelope, run_with_env};
 
 const STALE: &str = "pkg:npm/widget@1.0.0";
 const LIVE: &str = "pkg:npm/gadget@1.0.0";
@@ -308,4 +309,153 @@ fn check_reports_a_stale_patch_and_stays_in_sync() {
     let (code, stdout, stderr) = run_apply(tmp.path(), &["--check", "--silent"], &[]);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.trim().is_empty() && stderr.trim().is_empty());
+}
+
+const CRATE_STALE: &str = "pkg:cargo/gadget@1.0.0";
+const CRATE_BEFORE: &[u8] = b"pub fn fmt() {}\n";
+const CRATE_AFTER: &[u8] = b"pub fn fmt() {}\npub fn socket_patched() {}\n";
+
+/// A Cargo project that moved `gadget` from 1.0.0 to 1.1.0, with a
+/// project-local `CARGO_HOME` under `.cargo`. `old_copy` is what the
+/// registry cache still holds of 1.0.0 (`None`: nothing). The manifest
+/// still records the 1.0.0 patch. Returns the `CARGO_HOME` path.
+fn write_moved_cargo_project(root: &Path, old_copy: Option<&[u8]>) -> String {
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ngadget = \"=1.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n          \"gadget\",\n]\n\n[[package]]\nname = \"gadget\"\nversion = \"1.1.0\"\nsource =          \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let cargo_home = root.join(".cargo");
+    let registry = cargo_home.join("registry/src/index.crates.io-test");
+    let unpack = |version: &str, lib: &[u8]| {
+        let dir = registry.join(format!("gadget-{version}"));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"gadget\"\nversion = \"{version}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
+    };
+    unpack("1.1.0", CRATE_BEFORE);
+    if let Some(lib) = old_copy {
+        unpack("1.0.0", lib);
+    }
+
+    write_manifest(
+        root,
+        json!({ CRATE_STALE: patch_record(
+            "57a1e001-0000-4000-8000-000000000000",
+            one_file("src/lib.rs", CRATE_BEFORE, CRATE_AFTER),
+        ) }),
+    );
+    stage_blob(root, &git_sha256(CRATE_BEFORE), CRATE_BEFORE);
+    stage_blob(root, &git_sha256(CRATE_AFTER), CRATE_AFTER);
+    cargo_home.to_string_lossy().into_owned()
+}
+
+/// The registry cache is shared, so `scan --prune` keeps a record whose
+/// old-version copy there is still patched. The notice names the command
+/// that does clear it, `rollback`, and running it as printed restores the
+/// copy and removes the record.
+#[test]
+fn a_stale_cargo_patch_whose_cache_copy_is_still_patched_names_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cargo_home = write_moved_cargo_project(tmp.path(), Some(CRATE_AFTER));
+    let env = [("CARGO_HOME", cargo_home.as_str())];
+
+    let (code, _stdout, stderr) =
+        run_apply(tmp.path(), &["--offline", "--ecosystems", "cargo"], &env);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stderr.trim(),
+        "Warning: 1 manifest patch is stale (the project uses another version of the package; \
+         skipped):\n  - pkg:cargo/gadget@1.0.0 (the project lockfile resolves 1.1.0)\n\
+         A copy of pkg:cargo/gadget@1.0.0 on this machine is still patched: run `socket-patch \
+         rollback pkg:cargo/gadget@1.0.0 --ecosystems cargo` to restore it and remove the patch \
+         from the manifest.",
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("scan --prune"),
+        "prune keeps this record, so it is not the remedy; {stderr}"
+    );
+
+    let (code, stdout, stderr) = run_apply(
+        tmp.path(),
+        &["--offline", "--ecosystems", "cargo", "--json"],
+        &env,
+    );
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    let ev = event_for(&v, CRATE_STALE);
+    assert_eq!(ev["errorCode"], "patch_stale", "{ev}");
+    let reason = ev["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("`socket-patch rollback pkg:cargo/gadget@1.0.0 --ecosystems cargo`")
+            && !reason.contains("scan --prune"),
+        "{ev}"
+    );
+
+    // The remedy as printed.
+    let (code, stdout, stderr) = run_with_env(
+        tmp.path(),
+        &[
+            "rollback",
+            CRATE_STALE,
+            "--ecosystems",
+            "cargo",
+            "--offline",
+        ],
+        &env,
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read(
+            tmp.path()
+                .join(".cargo/registry/src/index.crates.io-test/gadget-1.0.0/src/lib.rs")
+        )
+        .unwrap(),
+        CRATE_BEFORE,
+        "rollback restores the cache copy"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(tmp.path().join(".socket/manifest.json")).unwrap())
+            .unwrap();
+    assert!(
+        manifest["patches"].get(CRATE_STALE).is_none(),
+        "rollback removes the record; {manifest}"
+    );
+}
+
+/// The old copy in the cache is pristine, or gone: prune removes the
+/// record, so prune is the remedy named.
+#[test]
+fn a_stale_cargo_patch_with_no_patched_copy_names_prune() {
+    for old_copy in [Some(CRATE_BEFORE), None] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_home = write_moved_cargo_project(tmp.path(), old_copy);
+        let env = [("CARGO_HOME", cargo_home.as_str())];
+
+        let (code, _stdout, stderr) =
+            run_apply(tmp.path(), &["--offline", "--ecosystems", "cargo"], &env);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            stderr.contains("  - pkg:cargo/gadget@1.0.0 (the project lockfile resolves 1.1.0)")
+                && stderr.contains(
+                    "Run `socket-patch scan --prune --ecosystems cargo` to remove it from the \
+                     manifest."
+                )
+                && !stderr.contains("rollback"),
+            "old copy {old_copy:?}: {stderr}"
+        );
+    }
 }

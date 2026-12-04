@@ -655,7 +655,9 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     // another version is stale, which is said in so many words: a patch
     // "not installed, skipped" reads as one the next install brings back.
     // It is no drift, since `apply` skips it too.
-    let stale = boxed(|| stale_patch::detect(&args.common, &not_installed)).await;
+    let socket_dir = args.common.socket_dir();
+    let stale =
+        boxed(|| stale_patch::detect(&args.common, &manifest, &socket_dir, &not_installed)).await;
     stale_patch::without(&mut not_installed, &stale);
     print_stale_notice(args, &stale);
 
@@ -3930,7 +3932,8 @@ async fn apply_patches_inner(
         let unresolved = unresolved_purls(&unmatched, &lockfile_only);
         // A record for a version the project no longer uses is stale: a
         // skip of its own, and no reason to fail either.
-        let stale = boxed(|| stale_patch::detect(&args.common, &unresolved)).await;
+        let stale =
+            boxed(|| stale_patch::detect(&args.common, &manifest, &socket_dir, &unresolved)).await;
         stale_patch::without(&mut unmatched, &stale);
         let unresolved = unresolved_purls(&unmatched, &lockfile_only);
         // This diagnostic flips the exit code, so it is an error — and it
@@ -4734,7 +4737,8 @@ async fn apply_patches_inner(
     let unresolved = unresolved_purls(&unmatched, &lockfile_only);
     // A record for a version the project no longer uses is stale: a skip
     // of its own, which never fails the run, alone or beside a live patch.
-    let stale = boxed(|| stale_patch::detect(&args.common, &unresolved)).await;
+    let stale =
+        boxed(|| stale_patch::detect(&args.common, &manifest, &socket_dir, &unresolved)).await;
     stale_patch::without(&mut unmatched, &stale);
     let unresolved = unresolved_purls(&unmatched, &lockfile_only);
 
@@ -6045,6 +6049,7 @@ mod tests {
             version: "1.0.0".to_string(),
             others: vec!["2.0.0".to_string()],
             evidence: stale_patch::Evidence::Lockfile,
+            still_patched: None,
         };
         let (applied, skipped) = collect_apply_outcomes(
             &[unchanged_copy, changed_copy, vendored, already_patched],
@@ -6152,6 +6157,7 @@ mod tests {
             version: "1.0.0".to_string(),
             others: vec!["2.0.0".to_string()],
             evidence: stale_patch::Evidence::Lockfile,
+            still_patched: None,
         }
     }
 

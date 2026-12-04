@@ -915,23 +915,31 @@ fn detect_prunable(
         .collect()
 }
 
-/// The stale records of `manifest`: the entries a `--prune` would drop
+/// The stale records of `manifest`: the entries a `--prune` would judge
 /// ([`detect_prunable`]) whose package the scan found at another version
-/// (`scanned_purls`: installed, or resolved by a lockfile). Sorted.
+/// (`scanned_purls`: installed, or resolved by a lockfile). Sorted. The
+/// ones the prune keeps for a copy that is still patched are marked, and
+/// name `rollback` (see [`keep_patched_cargo_copies`]).
 ///
 /// A scan that does not prune names them with the remedy, as `apply` does
 /// for the ones it skips (see [`crate::commands::stale_patch`]); an entry
 /// for a package the scan found no version of is not among them.
-pub(super) fn stale_records(
+pub(super) async fn stale_records(
+    common: &GlobalArgs,
     manifest: &PatchManifest,
+    socket_dir: &Path,
     scanned_purls: &HashSet<String>,
     vendored: &HashSet<PurlKey>,
 ) -> Vec<crate::commands::stale_patch::StalePatch> {
-    use crate::commands::stale_patch::{classify, Evidence};
+    use crate::commands::stale_patch::{classify, mark_still_patched, Evidence};
     let mut prunable = detect_prunable(manifest, scanned_purls, vendored);
     prunable.sort();
     let scanned: Vec<PurlKey> = scanned_purls.iter().map(|p| PurlKey::new(p)).collect();
-    classify(&prunable, &scanned, Evidence::Project).0
+    let mut stale = classify(&prunable, &scanned, Evidence::Project).0;
+    if !stale.is_empty() {
+        mark_still_patched(common, manifest, socket_dir, &mut stale).await;
+    }
+    stale
 }
 
 #[cfg(test)]
