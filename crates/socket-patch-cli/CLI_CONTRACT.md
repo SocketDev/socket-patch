@@ -1369,6 +1369,22 @@ lookup of `get` / `scan` do not judge the ruby-platform record on that copy eith
 other installed copy to match, that record is `package_not_installed` in `apply` and in
 `apply --check` alike, and `vex` omits it as not installed.
 
+**A platform record that brings its binaries.** A record for a precompiled copy's own platform
+that replaces or adds a shared library (`.so`, `.bundle`, `.dylib`, `.dll`) is the diff of the
+platform gem itself: the sources the gem packs and the binaries built from them, one per Ruby the
+gem supports. It has no build inputs on that copy. `apply` writes its files and starts no build,
+and leaves no build marker and no backup, so the copy holds the files of the patched platform gem,
+which is what hosted mode installs. `apply --check`, `vex` and `rollback` judge the copy by the
+record's files alone. A record for the copy's platform that changes a build input and brings no
+library is built like the ruby-platform record: no binary in it was built from that input.
+
+5.2.0 built the source gem for such a record too, and put that build over the record's binary for
+the Ruby that ran `apply`. That file then held neither content of the record, so `apply`,
+`apply --check`, `vex` and `rollback` failed on the copy (`hash_mismatch`). `apply` and
+`rollback` now put the binary that build replaced back first, from the backup that run took, and
+drop its marker and backup. They do so only when that leaves every file of the record with
+content the record knows; any other copy is left as it is.
+
 **Without a build from the source gem.** Whatever keeps a gem RubyGems built from being rebuilt
 from its source gem, before anything of the installed copy is written, leaves it the rebuild it
 had in 5.1.0: in place, from its own tree. That is: no archive (offline and not cached, a private

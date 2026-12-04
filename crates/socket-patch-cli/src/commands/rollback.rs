@@ -4101,6 +4101,16 @@ pub(crate) async fn rollback_patches_inner(
                     // A build input `apply` added to a gem copy that did not
                     // hold it (a precompiled gem never shipped it; a build
                     // removed it) is removed, not restored.
+                    //
+                    // First, a build an earlier release made over a binary
+                    // the record itself brings is put back: with it there,
+                    // that file holds neither content and nothing could be
+                    // restored. A copy it does not put right is read as it
+                    // is, and fails below with what to run.
+                    if is_gem && !common.dry_run {
+                        let _ =
+                            gem_ext::put_back_replaced_build(pkg_path, purl, &patch.files).await;
+                    }
                     let gem_files = if is_gem {
                         Some(gem_ext::rollback_files(pkg_path, purl, &patch.files).await)
                     } else {
