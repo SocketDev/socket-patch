@@ -1,0 +1,197 @@
+//! `scan` over a project whose manifest still records a patch for a
+//! version of a package the project no longer uses (a stale patch).
+//!
+//! A scan that does not prune names the record and the command that
+//! removes it: before, it said "No patches available for installed
+//! packages" and left the record for `apply` to fail on. `--json` carries
+//! it as a `patch_stale` warning. A pruning scan removes the record and
+//! has nothing to name; an agent scan leaves the naming to the apply it
+//! runs, once.
+
+use crate::common::envelope::parse_json_envelope;
+use crate::scan_fixture::{
+    mount_empty_batch, mount_one_patch_api, read_manifest, run_scan_agent, run_scan_api,
+    seed_manifest, write_npm_package, write_root_package_json, MINIMIST,
+};
+
+use wiremock::MockServer;
+
+const STALE: &str = "pkg:npm/widget@1.0.0";
+const STALE_UUID: &str = "57a1e000-0000-4000-8000-000000000001";
+const NOTICE: &str =
+    "Warning: 1 manifest patch is stale (the project uses another version of the package; \
+     skipped):";
+const REMEDY: &str = "Run `socket-patch scan --prune` to remove it from the manifest.";
+
+/// `widget@2.0.0` installed, and a manifest record for `widget@1.0.0`.
+fn moved_project() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    write_root_package_json(tmp.path());
+    write_npm_package(tmp.path(), "widget", "2.0.0", b"before\n");
+    seed_manifest(tmp.path(), &[(STALE, STALE_UUID)]);
+    tmp
+}
+
+fn stale_warnings(v: &serde_json::Value) -> Vec<&str> {
+    v["warnings"]
+        .as_array()
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter(|w| w["code"] == "patch_stale")
+                .filter_map(|w| w["detail"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A scan that finds nothing to patch still names the stale record and
+/// how to remove it, on stderr; `--silent` keeps quiet.
+#[tokio::test]
+async fn a_scan_names_a_stale_record_and_the_remedy() {
+    let mock = MockServer::start().await;
+    mount_empty_batch(&mock).await;
+    let tmp = moved_project();
+
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("No patches available for installed packages."),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(NOTICE)
+            && stderr.contains("  - pkg:npm/widget@1.0.0 (the project uses 2.0.0)")
+            && stderr.contains(REMEDY),
+        "{stderr}"
+    );
+    // Naming it changes nothing: the record is still there.
+    assert!(read_manifest(tmp.path())["patches"][STALE].is_object());
+
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--silent"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(!stderr.contains("stale"), "{stderr}");
+}
+
+/// `--json`: one `patch_stale` warning that names the record, the version
+/// in use and the remedy. Never an event or a failure of the scan.
+#[tokio::test]
+async fn a_json_scan_carries_the_stale_record_as_a_warning() {
+    let mock = MockServer::start().await;
+    mount_empty_batch(&mock).await;
+    let tmp = moved_project();
+
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--json"]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(v["status"], "success", "{v}");
+    assert_eq!(
+        stale_warnings(&v),
+        [
+            "pkg:npm/widget@1.0.0: The patch is for 1.0.0, but the project uses 2.0.0 (stale \
+             patch); run `socket-patch scan --prune` to remove it from the manifest"
+        ],
+        "{v}"
+    );
+}
+
+/// The remedy does what the notice says: the record is gone, the scan
+/// that removed it names nothing, and neither does the next one.
+#[tokio::test]
+async fn a_pruning_scan_removes_the_record_and_names_nothing() {
+    let mock = MockServer::start().await;
+    mount_empty_batch(&mock).await;
+    let tmp = moved_project();
+
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--prune"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(!stderr.contains("stale"), "{stderr}");
+    assert!(stdout.contains("GC: pruned 1 manifest entry"), "{stdout}");
+    assert!(read_manifest(tmp.path())["patches"][STALE].is_null());
+
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--json"]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert!(stale_warnings(&v).is_empty(), "{v}");
+}
+
+/// An agent scan that patches something runs `apply` over the manifest:
+/// the apply names the stale record, and the scan does not name it a
+/// second time, on stderr or in the envelope. The run still succeeds.
+#[tokio::test]
+async fn an_agent_scan_names_a_stale_record_once() {
+    let before = b"before\n";
+    let mock = MockServer::start().await;
+    mount_one_patch_api(&mock, MINIMIST, before).await;
+    let tmp = moved_project();
+    write_npm_package(tmp.path(), "minimist", "1.2.2", before);
+
+    let (code, stdout, stderr) = run_scan_agent(tmp.path(), &mock.uri(), &["--json", "--yes"]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(
+        code, 0,
+        "a stale record must not fail the scan; {v}\n{stderr}"
+    );
+    assert_eq!(v["status"], "success", "{v}");
+    assert_eq!(
+        std::fs::read(tmp.path().join("node_modules/minimist/index.js")).unwrap(),
+        b"after\n"
+    );
+    let warnings = stale_warnings(&v);
+    assert_eq!(warnings.len(), 1, "{v}");
+    assert_eq!(
+        warnings[0],
+        "pkg:npm/widget@1.0.0: The patch is for 1.0.0, but 2.0.0 is installed (stale patch); \
+         run `socket-patch scan --prune` to remove it from the manifest",
+        "{v}"
+    );
+    // The selected patch is the run's only event for a patch: the stale
+    // record is not one this run selected.
+    assert!(
+        v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["purl"] != STALE),
+        "{v}"
+    );
+
+    // The human run over the same tree (the patch is already in place):
+    // one notice, from the apply.
+    let (code, stdout, stderr) = run_scan_agent(tmp.path(), &mock.uri(), &["--yes"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(
+        stderr.matches("manifest patch is stale").count(),
+        1,
+        "{stderr}"
+    );
+}
+
+/// `scan --sync` applies and then prunes: the stale record is removed in
+/// the same run, so nothing asks the user to remove it, on stderr or in
+/// the envelope.
+#[tokio::test]
+async fn a_syncing_scan_prunes_the_record_without_asking_for_it() {
+    let before = b"before\n";
+    let mock = MockServer::start().await;
+    mount_one_patch_api(&mock, MINIMIST, before).await;
+
+    let tmp = moved_project();
+    write_npm_package(tmp.path(), "minimist", "1.2.2", before);
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--sync", "--yes"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(!stderr.contains("stale"), "{stderr}");
+    assert!(!stderr.contains("scan --prune"), "{stderr}");
+    let manifest = read_manifest(tmp.path());
+    assert!(manifest["patches"][STALE].is_null(), "{manifest}");
+    assert!(manifest["patches"][MINIMIST].is_object(), "{manifest}");
+
+    let tmp = moved_project();
+    write_npm_package(tmp.path(), "minimist", "1.2.2", before);
+    let (code, stdout, stderr) =
+        run_scan_api(tmp.path(), &mock.uri(), &["--sync", "--yes", "--json"]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert!(stale_warnings(&v).is_empty(), "{v}");
+    assert!(read_manifest(tmp.path())["patches"][STALE].is_null());
+}
