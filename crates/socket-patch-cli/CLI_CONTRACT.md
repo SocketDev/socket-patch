@@ -1376,7 +1376,9 @@ gem supports. It has no build inputs on that copy. `apply` writes its files and 
 and leaves no build marker and no backup, so the copy holds the files of the patched platform gem,
 which is what hosted mode installs. `apply --check`, `vex` and `rollback` judge the copy by the
 record's files alone. A record for the copy's platform that changes a build input and brings no
-library is built like the ruby-platform record: no binary in it was built from that input.
+library is built like the ruby-platform record: no binary in it was built from that input. So is
+one that brings a library kept per Ruby (`lib/a/3.4/a.so`) and leaves out the same library of
+another Ruby the copy ships it for: that Ruby would go on loading the unpatched code.
 
 5.2.0 built the source gem for such a record too, and put that build over the record's binary for
 the Ruby that ran `apply`. That file then held neither content of the record, so `apply`,
@@ -1386,10 +1388,10 @@ drop its marker and backup. They do so only when the record can then be applied,
 
 - `apply`: with the replaced binaries left out, the rest of the record passes a dry run under the
   run's own mismatch policy (so files an earlier Socket patch wrote count as they do in any
-  apply), and every blob the record writes is stored.
+  apply), and every blob the record writes is stored and holds the content the record names.
 - `rollback`: every other file of the record holds its original or its patched content.
-- Neither puts anything back when the backup holds content the record does not know, or lists
-  files the patch added to the copy.
+- Neither puts anything back when the backup holds content the record does not know or a file
+  that is not the record's, or lists files the patch added to the copy.
 
 Any other copy is left as it is, with the build that runs the patched source in place, and fails
 as before. A dry run of either command puts nothing back and reports what the run does:
