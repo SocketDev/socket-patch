@@ -605,6 +605,16 @@ pub fn hosted_platform_builds(
     Ok(builds.into_values().collect())
 }
 
+/// Whether two gem platforms (`None`: ruby) are one. RubyGems spells the
+/// glibc Linux platform with and without `-gnu`.
+fn same_platform(a: &Option<String>, b: &Option<String>) -> bool {
+    let plain = |p: &Option<String>| {
+        p.as_deref()
+            .map(|p| p.to_ascii_lowercase().trim_end_matches("-gnu").to_string())
+    };
+    plain(a) == plain(b)
+}
+
 /// The granted patch of the wired fix for one locked build: the patch of
 /// `wired`'s family that is for the build's platform and whose gem has the
 /// sha256 `digest`, which the fix's registry lists for the build.
@@ -612,8 +622,12 @@ pub fn hosted_platform_builds(
 /// `searched` is the platform of each patch the search offers for the gem,
 /// by uuid. A patch's purl there states its platform; the purl of its
 /// package reference may name the gem alone (`pkg:gem/nokogiri@1.19.3` for
-/// the patch of `?platform=x86_64-linux-gnu`), so it is read only for a
-/// patch the search does not list.
+/// the patch of `?platform=x86_64-linux-gnu`), so it places only a patch
+/// the search does not list. Such a patch that was built from another
+/// (`rebuiltFromUuid`) and whose reference names the gem alone is a
+/// platform gem's with no platform stated anywhere: it matches no build.
+/// A reference that contradicts the search (another gem, or a `platform`
+/// qualifier naming another platform) matches none either.
 fn locked_build_patch<'r>(
     build: &HostedGemBuild,
     digest: &str,
@@ -622,14 +636,35 @@ fn locked_build_patch<'r>(
     refs: &'r HashMap<String, PackageVendorResult>,
     searched: &HashMap<&str, Option<String>>,
 ) -> Result<&'r str, String> {
-    let platform_of = |uuid: &str, reference: &PackageVendorResult| match searched.get(uuid) {
-        Some(platform) => Some(platform.clone()),
-        None => reference
+    let platform_of = |uuid: &str, reference: &PackageVendorResult| {
+        // What the reference itself says: the gem, and a platform when its
+        // purl carries the qualifier.
+        let stated = reference.purl.as_deref().and_then(gem_of);
+        let qualifier = reference
             .purl
             .as_deref()
-            .and_then(gem_of)
-            .filter(|(named, _)| named == gem)
-            .map(|(_, platform)| platform),
+            .and_then(|purl| crate::utils::purl::purl_qualifier(purl, "platform"));
+        let built = reference
+            .rebuilt_from_uuid
+            .as_deref()
+            .is_some_and(|source| !source.is_empty());
+        match (searched.get(uuid), stated) {
+            // A reference that names another gem, or another platform than
+            // the search does, is no patch of this build.
+            (Some(_), Some((named, _))) if named != *gem => None,
+            (Some(listed), Some((_, platform)))
+                if qualifier.is_some() && !same_platform(&platform, listed) =>
+            {
+                None
+            }
+            (Some(listed), _) => Some(listed.clone()),
+            (None, Some((named, _))) if named != *gem => None,
+            // A platform gem's patch whose reference names the gem alone:
+            // nothing says which platform it is for.
+            (None, Some((_, None))) if built && qualifier.is_none() => None,
+            (None, Some((_, platform))) => Some(platform),
+            (None, None) => None,
+        }
     };
     let mut matches = refs.iter().filter(|(uuid, r)| {
         usable(uuid, refs)
@@ -1582,15 +1617,83 @@ mod tests {
         )
         .is_err());
         // With bare purls and no search, a platform build has no patch
-        // that says it is for that platform.
+        // that says it is for that platform, and a platform gem's patch
+        // is not read as the ruby gem's: nothing states its platform.
+        let bare = fix_a_references(false);
         assert!(locked_build_patch(
             &locked_build(Some("x86_64-linux-gnu")),
             "sha-linux",
             &gem,
             SRC_A,
-            &fix_a_references(false),
+            &bare,
             &none
         )
         .is_err());
+        assert_eq!(
+            locked_build_patch(&locked_build(None), "sha-linux", &gem, SRC_A, &bare, &none),
+            Err("no granted patch matches 1.19.3".to_string())
+        );
+        // The ruby gem's own patch is placed by its bare reference.
+        assert_eq!(
+            locked_build_patch(&locked_build(None), "sha-ruby", &gem, SRC_A, &bare, &none),
+            Ok(SRC_A)
+        );
+    }
+
+    /// A reference that contradicts what the search says of its patch is
+    /// no patch of the build: one that names another gem, or carries the
+    /// `platform` of another build. The two spellings of the glibc Linux
+    /// platform are one, and so are `?platform=ruby` and no qualifier.
+    #[test]
+    fn a_reference_that_contradicts_the_search_matches_no_build() {
+        let gem = ("nokogiri".to_string(), "1.19.3".to_string());
+        let found = fix_a();
+        let searched = searched_platforms(&found);
+        let linux = locked_build(Some("x86_64-linux-gnu"));
+        let with = |uuid: &str, purl: &str, source: Option<&str>, sha: &str| {
+            let mut refs = fix_a_references(true);
+            refs.insert(uuid.to_string(), gem_reference(purl, source, sha));
+            refs
+        };
+        let placed = |refs: &HashMap<String, PackageVendorResult>| {
+            locked_build_patch(&linux, "sha-linux", &gem, SRC_A, refs, &searched)
+                .map(str::to_string)
+        };
+        for contradicting in [
+            "pkg:gem/racc@1.19.3?platform=x86_64-linux-gnu",
+            "pkg:gem/nokogiri@1.19.2?platform=x86_64-linux-gnu",
+            "pkg:gem/nokogiri@1.19.3?platform=arm64-darwin",
+            "pkg:gem/nokogiri@1.19.3?platform=ruby",
+        ] {
+            let refs = with(A_LINUX, contradicting, Some(SRC_A), "sha-linux");
+            assert!(placed(&refs).is_err(), "{contradicting}");
+        }
+        for agreeing in [
+            "pkg:gem/nokogiri@1.19.3",
+            "pkg:gem/nokogiri@1.19.3?platform=x86_64-linux",
+            "pkg:gem/nokogiri@1.19.3?platform=x86_64-linux-gnu",
+        ] {
+            let refs = with(A_LINUX, agreeing, Some(SRC_A), "sha-linux");
+            assert_eq!(placed(&refs), Ok(A_LINUX.to_string()), "{agreeing}");
+        }
+        // The ruby gem's patch, named either way.
+        for ruby in [
+            "pkg:gem/nokogiri@1.19.3",
+            "pkg:gem/nokogiri@1.19.3?platform=ruby",
+        ] {
+            let refs = with(SRC_A, ruby, None, "sha-ruby");
+            assert_eq!(
+                locked_build_patch(
+                    &locked_build(None),
+                    "sha-ruby",
+                    &gem,
+                    SRC_A,
+                    &refs,
+                    &searched
+                ),
+                Ok(SRC_A),
+                "{ruby}"
+            );
+        }
     }
 }

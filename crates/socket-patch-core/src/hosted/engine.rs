@@ -448,7 +448,7 @@ fn candidate_of(
     let platform_gem = match crate::utils::purl::gem_platform_qualifier(sel_purl) {
         Some(platform)
             if Ecosystem::from_purl(served) == Some(Ecosystem::Gem)
-                && crate::utils::purl::gem_platform_qualifier(served).is_none() =>
+                && crate::utils::purl::purl_qualifier(served, "platform").is_none() =>
         {
             Some(format!(
                 "{}?platform={platform}",
@@ -7762,6 +7762,26 @@ mod tests {
             "pkg:gem/nokogiri@1.19.3?platform=x86_64-linux-gnu"
         );
         assert_eq!(gem_platform(&linux.dep), Some("x86_64-linux-gnu"));
+
+        // A reference that names a platform itself, the ruby one included,
+        // is reported as it states: the selection's platform fills in only
+        // where the reference names none.
+        let named = |purl: &str| {
+            let mut reference =
+                gem_reference(GEM_LINUX, Some("x86_64-linux-gnu"), Some(GEM_SOURCE));
+            reference.purl = Some(purl.to_string());
+            let refs = HashMap::from([(GEM_LINUX.to_string(), reference)]);
+            let (mut skipped, mut warnings) = (Vec::new(), Vec::new());
+            let candidates =
+                build_candidates(&selected[1..], &refs, &[], &mut skipped, &mut warnings);
+            candidates[0].purl.clone()
+        };
+        for stated in [
+            "pkg:gem/nokogiri@1.19.3?platform=ruby",
+            "pkg:gem/nokogiri@1.19.3?platform=arm64-darwin",
+        ] {
+            assert_eq!(named(stated), stated);
+        }
     }
 
     /// A lock of platform builds alone selects no patch of the ruby gem,

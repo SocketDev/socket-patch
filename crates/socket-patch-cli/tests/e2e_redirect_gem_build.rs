@@ -7744,7 +7744,7 @@ async fn gem_hosted_lock_gaining_a_platform_keeps_the_gemfile_line() {
         &server,
         &patched_builds,
         &platforms,
-        (&orig, &|_| patched.clone()),
+        (&orig, &patched_of),
         false,
         5,
         ReferencePurls::Qualified,
@@ -7943,7 +7943,9 @@ enum ReferencePurls {
     /// gem's patch.
     Qualified,
     /// The gem alone ([`PURL`]) for every patch of the fix, a platform
-    /// gem's included: what the patch service states.
+    /// gem's included, while the search and the view name each patch by
+    /// its own purl, the ruby gem's as `?platform=ruby`: what the patch
+    /// service states.
     GemOnly,
     /// The patch's own purl, and the ruby gem's patch is `?platform=ruby`
     /// wherever it is named: the search, its view and its reference.
@@ -7978,8 +7980,10 @@ async fn mount_gem_fix_api(
     };
     // `(purl, uuid, token)` of each patch, the source first.
     let source = match reference_purls {
-        ReferencePurls::QualifiedWithRuby => format!("{PURL}?platform=ruby"),
-        ReferencePurls::Qualified | ReferencePurls::GemOnly => PURL.to_string(),
+        ReferencePurls::QualifiedWithRuby | ReferencePurls::GemOnly => {
+            format!("{PURL}?platform=ruby")
+        }
+        ReferencePurls::Qualified => PURL.to_string(),
     };
     let mut patches: Vec<(String, String, String)> =
         vec![(source, UUID.to_string(), DEP_VERSION.to_string())];
