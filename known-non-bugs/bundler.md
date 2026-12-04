@@ -269,3 +269,5 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - "1 package has a newer patch available" on every agent re-scan of a patched platform gem (`updates[]` names another build's patch of the same fix): covered by #2370 (12-03).
 - After a hosted scan was interrupted (#2484), a plain `bundle install` followed by `rollback` returns a lock with the gem's `ruby` build and `mini_portile2` added: Bundler's own resolve from the patch registry wrote them, not socket-patch (12-03).
 - A vendored tree that looks uncommitted after `git add -A 2>&1 | head`: the closed pipe kills `git add`. Redirect its output to a file (12-03).
+- A SIGINT sent to a `socket-patch` started with `&` from a script does nothing: a non-interactive shell starts background jobs with SIGINT ignored. Restore the default first (the state file has the line) (12-04).
+- v5.1.0 prints no "Rebuilding the native extension" line during a hosted `rollback`: the line is new in 5.2.0, the rebuild runs in both, and #2500 reproduces on both (12-04).
