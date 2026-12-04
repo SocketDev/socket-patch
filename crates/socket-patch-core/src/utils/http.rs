@@ -259,7 +259,7 @@ pub(crate) fn secure_url(url: &str) -> Result<reqwest::Url, String> {
         .ok_or_else(|| {
             format!(
                 "`{}` is not an https URL (plain http is accepted for a loopback host only)",
-                crate::utils::redact::redact_urls_in(url)
+                crate::utils::redact::redact_url(url)
             )
         })
 }
@@ -339,8 +339,8 @@ fn redirect_refusal(from: &reqwest::Url, to: &reqwest::Url) -> Option<String> {
     (!followed).then(|| {
         format!(
             "refusing a redirect from {} to {}, which is not an https URL",
-            crate::utils::redact::redact_urls_in(from.as_str()),
-            crate::utils::redact::redact_urls_in(to.as_str())
+            crate::utils::redact::redact_url(from.as_str()),
+            crate::utils::redact::redact_url(to.as_str())
         )
     })
 }
@@ -477,6 +477,13 @@ mod tests {
         )
         .unwrap();
         assert!(!why.contains("hunter2"), "{why}");
+        // Each side is one URL: a secret value that holds a `)` is cut whole.
+        let why = redirect_refusal(
+            &url("https://rubygems.org/gems/a-1.gem?token=ab)FROMSECRET"),
+            &url("http://cdn.example.test/a-1.gem?sig=ab)TOSECRET"),
+        )
+        .unwrap();
+        assert!(!why.contains("SECRET"), "{why}");
     }
 
     /// Serve one raw HTTP/1.1 response on loopback and return a response
