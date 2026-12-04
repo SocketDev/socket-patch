@@ -4098,51 +4098,31 @@ pub(crate) async fn rollback_patches_inner(
                 None => {
                     use socket_patch_core::patch::gem_ext;
                     let is_gem = Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
-                    // A build input `apply` added to a gem copy that did not
-                    // hold it (a precompiled gem never shipped it; a build
-                    // removed it) is removed, not restored.
-                    //
-                    // First, a build an earlier release made over a binary
-                    // the record itself brings is put back: with it there,
-                    // that file holds neither content and nothing could be
-                    // restored. A dry run puts nothing back and reads the
-                    // copy without those files, which the run restores
-                    // from that build's backup. A copy this does not put
-                    // right is read as it is, and fails below with what
-                    // to run.
-                    let mut put_back_failed = None;
-                    let mut restored_first = Vec::new();
-                    if is_gem && common.dry_run {
-                        restored_first =
-                            gem_ext::replaced_build_files(pkg_path, purl, &patch.files).await;
-                    } else if is_gem {
-                        put_back_failed =
-                            gem_ext::put_back_replaced_build(pkg_path, purl, &patch.files)
-                                .await
-                                .err();
-                    }
-                    let gem_files = if is_gem {
-                        let mut files = gem_ext::rollback_files(pkg_path, purl, &patch.files).await;
-                        files.retain(|key, _| !restored_first.contains(key));
-                        Some(files)
+                    // A gem's files go back through `rollback_gem_patch`,
+                    // which first puts back a build an earlier release made
+                    // over a binary the record itself brings, and removes a
+                    // build input `apply` added rather than restoring it.
+                    let mut result = if is_gem {
+                        gem_ext::rollback_gem_patch(
+                            common.read_scope(),
+                            purl,
+                            pkg_path,
+                            &patch.files,
+                            &blobs_path,
+                            common.dry_run,
+                        )
+                        .await
                     } else {
-                        None
+                        rollback_package_patch(
+                            common.read_scope(),
+                            purl,
+                            pkg_path,
+                            &patch.files,
+                            &blobs_path,
+                            common.dry_run,
+                        )
+                        .await
                     };
-                    let mut result = rollback_package_patch(
-                        common.read_scope(),
-                        purl,
-                        pkg_path,
-                        gem_files.as_ref().unwrap_or(&patch.files),
-                        &blobs_path,
-                        common.dry_run,
-                    )
-                    .await;
-                    // A put-back that failed partway is the cause, whatever
-                    // the files then showed.
-                    if let Some(why) = put_back_failed {
-                        result.success = false;
-                        result.error = Some(format!("{}: {why}", gem_ext::RESTORE_FAILED_CODE));
-                    }
                     // A gem whose native extension `apply` rebuilt gets its
                     // original compiled extension back with its sources
                     // (#1996).
