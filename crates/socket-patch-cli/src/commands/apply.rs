@@ -3766,6 +3766,11 @@ async fn apply_patches_inner(
         .map(|d| d.stores.as_slice())
         .unwrap_or(&[]);
     let mut run_warnings: Vec<RunWarning> = ledger_warning.into_iter().collect();
+    // Patch files read from the legacy `.socket/blob` folder: the run is
+    // whole, and `repair` moves them where every other command looks.
+    if let Some((code, detail)) = staged.legacy_blob_dir_warning() {
+        run_warnings.push(RunWarning::new(code, detail));
+    }
     if let Some(value) = gem_discovery
         .as_ref()
         .and_then(|d| d.skipped_config_path.as_deref())
