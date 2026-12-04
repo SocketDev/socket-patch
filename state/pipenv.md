@@ -48,5 +48,3 @@ Full list: `known-non-bugs/pipenv.md` (search it with `git grep`). The ones most
 - From a subdirectory of the project the CLI does not walk up to the Pipfile (docs "CLI scope"); run in the project dir or pass `--cwd`.
 - Pipfile.lock `pipfile-spec` < 6 and vendored on Pipenv 7–11 are refused (documented).
 - Under a patch mirror, a pin on a custom `--patch-server-url` origin isn't moved (`redirect_mirror_pin_not_moved`); a patch.socket.dev pin is.
-- `uv pip install -r pylock.toml` of a Pipenv pylock installs nothing even before socket-patch runs (Pipenv/uv interplay).
-- Mock-API notes: vendoring needs `integrity.sha512`; batch must filter by purl; the mock is rebuilt each run (python http.server with batch / by-package / view with base64 `blobContent` / package grant / serve, plus a second instance with `MOCK_PREFIX` as the mirror).
