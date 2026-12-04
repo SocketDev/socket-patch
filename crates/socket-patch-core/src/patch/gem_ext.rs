@@ -5987,25 +5987,20 @@ pub async fn apply_gem_package_patch(
     let scope = gem.scope(package_key, files);
     let own_build = gem.brings_own_build(package_key, files);
     let copy = gem.copy;
-    // A release that did not know a record can bring the copy's binaries
-    // (5.2.0) built the source gem over one of them. That build goes, and
-    // what it replaced comes back, before the record is applied whole.
-    if let (true, false, false, Some(copy)) = (own_build, dry_run, unreadable_mode, &copy) {
-        if let Err(e) = put_back_build_over_own_binaries(copy, files).await {
-            return refusal(
-                package_key,
-                pkg_path,
-                UNSUPPORTED_CODE,
-                format!(
-                    "{} holds a build an earlier socket-patch made over the binaries this \
-                     patch brings, and it could not be put back ({e}); nothing of the patch \
-                     was written. Run `gem pristine {}` to reinstall the gem as it shipped, \
-                     then apply again",
-                    copy.full_name,
-                    gem_name_of(&copy.full_name)
-                ),
-            );
-        }
+    // The record brings the copy's binaries: it is applied whole, after a
+    // build an earlier release made over one of them is put back. (Boxed:
+    // its own `plain_apply` calls stay out of this function's poll frame.)
+    if let (true, false, Some(copy)) = (own_build, unreadable_mode, &copy) {
+        let own = OwnBuildApply {
+            read_scope,
+            package_key,
+            pkg_path,
+            sources,
+            dry_run,
+            policy,
+            copy,
+        };
+        return Box::pin(own.apply(files)).await;
     }
     if unreadable_mode || scope.inputs.is_empty() {
         return plain_apply(
@@ -6771,99 +6766,324 @@ async fn rebuild_unpatched_from_source_gem(
     Ok(moved_in)
 }
 
-/// Undo a build of the source gem that was grafted over the binaries the
-/// record itself brings ([`brings_own_build`]), so the record `files` can
-/// be applied to `copy` whole. `Ok(true)` when a build was put back.
+/// The apply of a record that brings a precompiled copy its compiled code
+/// ([`brings_own_build`]): the record's files are written as they are.
+struct OwnBuildApply<'a> {
+    read_scope: crate::utils::repo_root::ReadScope,
+    package_key: &'a str,
+    pkg_path: &'a Path,
+    sources: &'a PatchSources<'a>,
+    dry_run: bool,
+    policy: MismatchPolicy,
+    copy: &'a GemCopy,
+}
+
+impl OwnBuildApply<'_> {
+    async fn plain(&self, files: &HashMap<String, PatchFileInfo>, dry_run: bool) -> GemApplied {
+        plain_apply(
+            self.read_scope,
+            self.package_key,
+            self.pkg_path,
+            files,
+            self.sources,
+            dry_run,
+            self.policy,
+        )
+        .await
+    }
+
+    /// Whether the patched content of every file of `files` can be had: a
+    /// record that cannot be written whole is not worth undoing a build
+    /// for.
+    async fn every_blob_is_there(&self, files: &HashMap<String, PatchFileInfo>) -> bool {
+        for entry in files.values() {
+            let hash = entry.after_hash.as_str();
+            let stored = self.sources.mem_blobs.is_some_and(|m| m.contains_key(hash))
+                || tokio::fs::symlink_metadata(self.sources.blobs_path.join(hash))
+                    .await
+                    .is_ok_and(|m| m.is_file());
+            if !hash.is_empty() && !stored {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Apply `files` to the copy.
+    ///
+    /// 5.2.0 took such a record's C sources for build inputs: it wrote
+    /// the record's files, then built the source gem and put that build's
+    /// library over the record's own, for the Ruby that ran `apply`. That
+    /// file holds neither content of the record since, so every later
+    /// command failed on the copy. Here the binary that build replaced is
+    /// put back first ([`replaced_binaries`], [`restore_backup`]), but only
+    /// when the record then applies: with those binaries left out, the
+    /// rest of the record passes a dry run under this run's own mismatch
+    /// policy, and every blob it writes is there. Any other copy is left
+    /// as it is and fails as it did, with the build that runs the patched
+    /// source still in place.
+    ///
+    /// A dry run puts nothing back. It reports what the run would do: the
+    /// rest of the record as it stands, and each binary the run restores
+    /// first as a file to patch.
+    async fn apply(self, files: &HashMap<String, PatchFileInfo>) -> GemApplied {
+        let copy = self.copy;
+        // A build an earlier run started for this copy and did not finish
+        // left its stage, and may have parked the previous build.
+        if !self.dry_run {
+            if let Err(e) = recover_interrupted_rebuild(copy).await {
+                return refusal(
+                    self.package_key,
+                    self.pkg_path,
+                    UNSUPPORTED_CODE,
+                    format!("{}; nothing was written", recovery_refusal(copy, &e)),
+                );
+            }
+        }
+        // A backup that cannot be read is no reason to refuse: the record
+        // is applied to the copy as it is.
+        let replaced = replaced_binaries(copy, files).await.unwrap_or_default();
+        if !replaced.is_empty() && self.every_blob_is_there(files).await {
+            let mut rest = files.clone();
+            rest.retain(|key, _| !replaced.contains(key));
+            let would = self.plain(&rest, true).await;
+            if would.result.success {
+                if self.dry_run {
+                    let mut would = would;
+                    // The run writes each of these once what the build
+                    // replaced is back.
+                    would
+                        .result
+                        .files_verified
+                        .extend(replaced.iter().map(|file| {
+                            crate::patch::apply::VerifyResult {
+                                file: file.clone(),
+                                status: crate::patch::apply::VerifyStatus::Ready,
+                                message: Some(
+                                    "a build of an earlier socket-patch is replaced by the \
+                                 patch's own binary"
+                                        .to_string(),
+                                ),
+                                current_hash: None,
+                                expected_hash: Some(files[file].before_hash.clone()),
+                                target_hash: Some(files[file].after_hash.clone()),
+                                permissions_only: false,
+                            }
+                        }));
+                    return would;
+                }
+                let c = copy.clone();
+                let restored = crate::utils::fs::run_blocking(move || {
+                    restore_backup(&c, read_marker_sync(&c.gem_dir).as_ref())
+                })
+                .await;
+                if let Err(e) = restored {
+                    return refusal(
+                        self.package_key,
+                        self.pkg_path,
+                        RESTORE_FAILED_CODE,
+                        format!(
+                            "an earlier socket-patch built over a binary this patch brings \
+                             ({}), and what that build replaced could not be put back ({e}); \
+                             part of it may be back, and nothing of the patch was written. \
+                             Run `gem pristine {}` to reinstall the gem as it shipped, then \
+                             apply again",
+                            replaced.join(", "),
+                            gem_name_of(&copy.full_name)
+                        ),
+                    );
+                }
+            }
+        }
+        let applied = self.plain(files, self.dry_run).await;
+        if applied.result.success && !self.dry_run {
+            let (c, files) = (copy.clone(), files.clone());
+            crate::utils::fs::run_blocking(move || drop_graft_leftovers(&c, &files)).await;
+        }
+        applied
+    }
+}
+
+/// Whether the file at `path` holds content the record entry knows, its
+/// original or its patched content. `None` when there is no file.
+fn holds_known_content(path: &Path, entry: &PatchFileInfo) -> std::io::Result<Option<bool>> {
+    let bytes = match read_regular_to_bytes_sync(path) {
+        Ok(bytes) => bytes,
+        Err(e) if crate::patch::apply::is_missing_path(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let hash = compute_git_sha256_from_bytes(&bytes);
+    Ok(Some(
+        hash.eq_ignore_ascii_case(&entry.before_hash)
+            || hash.eq_ignore_ascii_case(&entry.after_hash),
+    ))
+}
+
+/// The files of the record `files` (its keys, sorted) that a graft's
+/// backup in `copy` would put right: each holds neither content of the
+/// record, and the backup restores it to content the record knows. That
+/// is a binary a build of the source gem replaced after the record's own
+/// was written ([`OwnBuildApply::apply`]).
 ///
-/// 5.2.0 took such a record's C sources for build inputs: it wrote the
-/// record's files, then built the source gem and put that build's library
-/// over the record's own, for the Ruby that ran `apply`. That file holds
-/// neither content of the record since, so `apply`, `apply --check`,
-/// `vex` and `rollback` all fail on the copy.
-///
-/// The backup that run took is put back ([`restore_backup`]) only when
-/// that is known to leave a copy the record applies to: every file of the
-/// record that holds neither content is one the backup restores, to
-/// content the record knows. Any other copy is left as it is, a backup
-/// that is not a graft's included: a file edited by hand stays, and so
-/// does the build over it, which runs the patched source.
-async fn put_back_build_over_own_binaries(
+/// Empty when the copy has no backup, when the backup is not a graft's,
+/// and when the backup lists files the patch added to the copy
+/// (`absent_files`): `rollback` reads that list from the backup, which
+/// putting the build back removes.
+async fn replaced_binaries(
     copy: &GemCopy,
     files: &HashMap<String, PatchFileInfo>,
-) -> std::io::Result<bool> {
+) -> std::io::Result<Vec<String>> {
     let (copy, files) = (copy.clone(), files.clone());
     crate::utils::fs::run_blocking(move || {
         let backup = copy.gem_dir.join(BACKUP_DIR);
         refuse_link(&backup, "a backup this tool made")?;
         if try_entry_type(&backup.join(BACKUP_INFO))?.is_none() {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let info: BackupInfo =
             serde_json::from_slice(&read_regular_to_bytes_sync(&backup.join(BACKUP_INFO))?)
                 .map_err(std::io::Error::other)?;
-        if !info.grafted {
-            return Ok(false);
+        if !info.grafted || !info.absent_files.is_empty() {
+            return Ok(Vec::new());
         }
-        // Whether the file at `path` holds content the entry knows; `None`
-        // when there is no file.
-        let known = |path: &Path, entry: &PatchFileInfo| -> std::io::Result<Option<bool>> {
-            let bytes = match read_regular_to_bytes_sync(path) {
-                Ok(bytes) => bytes,
-                Err(e) if crate::patch::apply::is_missing_path(&e) => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            let hash = compute_git_sha256_from_bytes(&bytes);
-            Ok(Some(
-                hash.eq_ignore_ascii_case(&entry.before_hash)
-                    || hash.eq_ignore_ascii_case(&entry.after_hash),
-            ))
-        };
-        let mut replaced = false;
+        let mut replaced = Vec::new();
         for (file, entry) in &files {
             let rel = normalize_file_path(file);
-            if entry.is_permissions_only() || !is_safe_relative_subpath(rel) {
+            if entry.is_permissions_only()
+                || !is_safe_relative_subpath(rel)
+                || !info.lib_files.iter().any(|lib| lib == rel)
+            {
                 continue;
             }
-            if known(&copy.gem_dir.join(rel), entry)? != Some(false) {
-                continue;
+            if holds_known_content(&copy.gem_dir.join(rel), entry)? == Some(false)
+                && holds_known_content(&backup.join("lib").join(rel), entry)? == Some(true)
+            {
+                replaced.push(file.clone());
             }
-            let restorable = info.lib_files.iter().any(|lib| lib == rel)
-                && known(&backup.join("lib").join(rel), entry)? == Some(true);
-            if !restorable {
-                return Ok(false);
-            }
-            replaced = true;
         }
-        if !replaced {
-            return Ok(false);
-        }
-        restore_backup(&copy, read_marker_sync(&copy.gem_dir).as_ref())?;
-        Ok(true)
+        replaced.sort();
+        Ok(replaced)
     })
     .await
 }
 
-/// [`put_back_build_over_own_binaries`] for the gem copy at `pkg_path`
-/// and the record `key` (a manifest purl), when that record brings the
-/// copy its compiled code ([`brings_own_build`]); `Ok(false)` for any
-/// other record or copy. What `rollback` runs before it reads the copy:
-/// with the replaced binary back, every file of the record holds content
-/// the record knows, and the files can be restored.
+/// After the record `files` was applied whole to `copy`: drop what an
+/// earlier graft left there and the record now makes stale, so the copy
+/// carries no marker and no backup, as a copy the record was first applied
+/// to carries none. A later `rollback` would otherwise restore that backup
+/// over the record's own files, or refuse a marker with no backup.
+///
+/// Only a graft's leftovers go, and only when every file they name is one
+/// the record wrote: a backup with any other file, or one that lists files
+/// the patch added (`absent_files`), is kept.
+fn drop_graft_leftovers(copy: &GemCopy, files: &HashMap<String, PatchFileInfo>) {
+    let written = |rel: &String| {
+        files
+            .iter()
+            .any(|(key, entry)| !entry.is_permissions_only() && normalize_file_path(key) == rel)
+    };
+    let backup = copy.gem_dir.join(BACKUP_DIR);
+    let info = refuse_link(&backup, "a backup this tool made")
+        .ok()
+        .and_then(|()| read_regular_to_bytes_sync(&backup.join(BACKUP_INFO)).ok())
+        .and_then(|bytes| serde_json::from_slice::<BackupInfo>(&bytes).ok());
+    let stale_backup = info.as_ref().is_some_and(|info| {
+        info.grafted && info.absent_files.is_empty() && info.lib_files.iter().all(written)
+    });
+    let no_backup = matches!(std::fs::symlink_metadata(&backup), Err(e) if crate::patch::apply::is_missing_path(&e));
+    if !stale_backup && !no_backup {
+        return;
+    }
+    let stale_marker = read_marker_sync(&copy.gem_dir)
+        .is_some_and(|marker| marker.grafted && marker.lib_artifacts.keys().all(written));
+    if stale_backup {
+        let unmarked = read_marker_sync(&copy.gem_dir).is_none();
+        if stale_marker || unmarked {
+            let _ = remove_dir_if_exists(&backup);
+        }
+    }
+    if stale_marker {
+        let _ = std::fs::remove_file(copy.gem_dir.join(MARKER_FILE));
+    }
+}
+
+/// What `rollback` asks before it reads the gem copy at `pkg_path` for the
+/// record `key` (a manifest purl): the files of the record that hold a
+/// build an earlier release made over the record's own binary, and that
+/// the backup of that run puts back ([`replaced_binaries`]). Empty for a
+/// record that does not bring the copy its compiled code
+/// ([`brings_own_build`]), and unless every other file of the record
+/// holds its original or its patched content: `rollback` restores no
+/// other copy, so its build is left alone.
+pub async fn replaced_build_files(
+    pkg_path: &Path,
+    key: &str,
+    files: &HashMap<String, PatchFileInfo>,
+) -> Vec<String> {
+    let gem = InstalledGem::at(pkg_path).await;
+    if !gem.brings_own_build(key, files) {
+        return Vec::new();
+    }
+    let Some(copy) = gem.copy else {
+        return Vec::new();
+    };
+    let replaced = replaced_binaries(&copy, files).await.unwrap_or_default();
+    if replaced.is_empty() {
+        return replaced;
+    }
+    let (gem_dir, rest) = (copy.gem_dir.clone(), files.clone());
+    let skip = replaced.clone();
+    let rest_known = crate::utils::fs::run_blocking(move || {
+        rest.iter()
+            .filter(|(key, entry)| !skip.contains(*key) && !entry.is_permissions_only())
+            .all(|(key, entry)| {
+                let rel = normalize_file_path(key);
+                // A file the record adds may be gone already.
+                match holds_known_content(&gem_dir.join(rel), entry) {
+                    Ok(Some(known)) => known,
+                    Ok(None) => entry.before_hash.is_empty(),
+                    Err(_) => false,
+                }
+            })
+    })
+    .await;
+    if rest_known {
+        replaced
+    } else {
+        Vec::new()
+    }
+}
+
+/// Put back the binaries [`replaced_build_files`] names for the gem copy
+/// at `pkg_path`, from the backup of the run that replaced them, and drop
+/// that run's marker and backup ([`restore_backup`]). `Ok(false)` when
+/// there is nothing to put back. What `rollback` runs first: with those
+/// binaries back, every file of the record holds content the record
+/// knows, and the files can be restored.
 pub async fn put_back_replaced_build(
     pkg_path: &Path,
     key: &str,
     files: &HashMap<String, PatchFileInfo>,
 ) -> Result<bool, String> {
-    let gem = InstalledGem::at(pkg_path).await;
-    if !gem.brings_own_build(key, files) {
+    if replaced_build_files(pkg_path, key, files).await.is_empty() {
         return Ok(false);
     }
-    let Some(copy) = gem.copy else {
+    let Some(copy) = GemCopy::of(pkg_path) else {
         return Ok(false);
     };
-    put_back_build_over_own_binaries(&copy, files)
-        .await
-        .map_err(|e| e.to_string())
+    let gem_name = gem_name_of(&copy.full_name).to_string();
+    crate::utils::fs::run_blocking(move || {
+        restore_backup(&copy, read_marker_sync(&copy.gem_dir).as_ref())
+    })
+    .await
+    .map(|()| true)
+    .map_err(|e| {
+        format!(
+            "an earlier socket-patch built over a binary this patch brings, and what that \
+             build replaced could not be put back ({e}); run `gem pristine {gem_name}` to \
+             reinstall the gem as it shipped"
+        )
+    })
 }
 
 /// Put the backed-up original build back over socket-patch's build, then
@@ -9971,14 +10191,25 @@ mod tests {
         record: &HashMap<String, PatchFileInfo>,
         blobs: &Path,
     ) -> GemApplied {
+        apply_offline_with(copy, purl, record, blobs, false, MismatchPolicy::Strict).await
+    }
+
+    async fn apply_offline_with(
+        copy: &GemCopy,
+        purl: &str,
+        record: &HashMap<String, PatchFileInfo>,
+        blobs: &Path,
+        dry_run: bool,
+        policy: MismatchPolicy,
+    ) -> GemApplied {
         apply_gem_package_patch(
             crate::utils::repo_root::ReadScope::Workspace,
             purl,
             &copy.gem_dir,
             record,
             &PatchSources::blobs_only(blobs),
-            false,
-            MismatchPolicy::Strict,
+            dry_run,
+            policy,
             &RubyEnv {
                 cwd: copy.home.clone(),
                 rebuild: true,
@@ -10162,9 +10393,7 @@ mod tests {
         assert!(!copy.gem_dir.join(MARKER_FILE).exists());
         assert!(!copy.gem_dir.join(BACKUP_DIR).exists());
         // A second run has nothing to put back and nothing to write.
-        assert!(!put_back_build_over_own_binaries(&copy, &record)
-            .await
-            .unwrap());
+        assert!(replaced_binaries(&copy, &record).await.unwrap().is_empty());
         let again = apply_offline(&copy, OWN_PURL, &record, &blobs).await;
         assert!(again.result.success, "{:?}", again.result.error);
         assert!(again.result.files_patched.is_empty());
@@ -10198,42 +10427,270 @@ mod tests {
         assert!(other.gem_dir.join(MARKER_FILE).exists());
     }
 
-    /// A copy the backup does not put right is left as it is: a file of
-    /// the record that holds neither content and is not one the backup
-    /// restores (a source edited by hand) keeps the build over it, which
-    /// runs the patched source. `apply` fails on that file and changes
-    /// nothing.
+    const GRAFTED: &str = "lib/a/3.4/a.bundle";
+
+    /// The grafted build, its marker and its backup are all still there.
+    fn assert_build_kept(copy: &GemCopy) {
+        assert_eq!(
+            std::fs::read(copy.gem_dir.join(GRAFTED)).unwrap(),
+            b"built by 3.4"
+        );
+        assert!(copy.gem_dir.join(MARKER_FILE).exists());
+        assert!(copy.gem_dir.join(BACKUP_DIR).join(BACKUP_INFO).exists());
+    }
+
+    /// A copy the backup does not put right keeps the build over the
+    /// record's binary, which runs the patched source: `apply` fails as it
+    /// did and changes nothing. That is a copy where another file of the
+    /// record holds neither content (a source edited by hand), where one
+    /// the record replaces is gone, where a blob the record writes is
+    /// missing, where the backup holds content the record does not know,
+    /// or where the backup lists files the patch added to the copy.
     #[tokio::test]
     async fn a_build_is_kept_when_the_backup_would_not_make_the_record_apply() {
         let tmp = tempfile::tempdir().unwrap();
         let blobs = tmp.path().join("blobs");
         let (record, patched) = own_build_record(&blobs);
-        let copy = copy_with_a_build_over_the_records_binary(tmp.path(), &record, &patched);
-        std::fs::write(copy.gem_dir.join("ext/a/a.c"), b"int a = 2; /* mine */").unwrap();
+        let stuck = |name: &str| {
+            copy_with_a_build_over_the_records_binary(&tmp.path().join(name), &record, &patched)
+        };
 
-        assert!(!put_back_build_over_own_binaries(&copy, &record)
-            .await
-            .unwrap());
-        let applied = apply_offline(&copy, OWN_PURL, &record, &blobs).await;
-        assert!(!applied.result.success);
-        assert_eq!(
-            std::fs::read(copy.gem_dir.join("lib/a/3.4/a.bundle")).unwrap(),
-            b"built by 3.4"
+        let edited = stuck("edited");
+        std::fs::write(edited.gem_dir.join("ext/a/a.c"), b"int a = 2; /* mine */").unwrap();
+        assert!(
+            !apply_offline(&edited, OWN_PURL, &record, &blobs)
+                .await
+                .result
+                .success
         );
-        assert!(copy.gem_dir.join(MARKER_FILE).exists());
-        assert!(copy.gem_dir.join(BACKUP_DIR).join(BACKUP_INFO).exists());
+        assert_build_kept(&edited);
+        assert!(replaced_build_files(&edited.gem_dir, OWN_PURL, &record)
+            .await
+            .is_empty());
+        assert_eq!(
+            put_back_replaced_build(&edited.gem_dir, OWN_PURL, &record).await,
+            Ok(false)
+        );
+        assert_build_kept(&edited);
 
-        // Nor when the backup holds content the record does not know.
-        std::fs::write(copy.gem_dir.join("ext/a/a.c"), b"int a = 1;").unwrap();
+        let missing = stuck("missing");
+        std::fs::remove_file(missing.gem_dir.join("ext/a/a.c")).unwrap();
+        assert!(
+            !apply_offline(&missing, OWN_PURL, &record, &blobs)
+                .await
+                .result
+                .success
+        );
+        assert_build_kept(&missing);
+        assert!(replaced_build_files(&missing.gem_dir, OWN_PURL, &record)
+            .await
+            .is_empty());
+
+        let no_blob = stuck("no-blob");
+        let other_blobs = tmp.path().join("other-blobs");
+        std::fs::create_dir_all(&other_blobs).unwrap();
+        for (file, entry) in &record {
+            if file != GRAFTED {
+                std::fs::copy(
+                    blobs.join(&entry.after_hash),
+                    other_blobs.join(&entry.after_hash),
+                )
+                .unwrap();
+            }
+        }
+        assert!(
+            !apply_offline(&no_blob, OWN_PURL, &record, &other_blobs)
+                .await
+                .result
+                .success
+        );
+        assert_build_kept(&no_blob);
+
+        let other_backup = stuck("other-backup");
         std::fs::write(
-            copy.gem_dir.join(BACKUP_DIR).join("lib/lib/a/3.4/a.bundle"),
+            other_backup
+                .gem_dir
+                .join(BACKUP_DIR)
+                .join("lib")
+                .join(GRAFTED),
             b"not the prebuilt binary",
         )
         .unwrap();
-        assert!(!put_back_build_over_own_binaries(&copy, &record)
+        assert!(replaced_binaries(&other_backup, &record)
             .await
-            .unwrap());
-        assert!(copy.gem_dir.join(MARKER_FILE).exists());
+            .unwrap()
+            .is_empty());
+        assert!(
+            !apply_offline(&other_backup, OWN_PURL, &record, &blobs)
+                .await
+                .result
+                .success
+        );
+        assert_build_kept(&other_backup);
+
+        let added = stuck("added");
+        let backup = added.gem_dir.join(BACKUP_DIR);
+        let mut info = read_backup_info(&backup).unwrap();
+        info.absent_files = vec!["ext/a/a.c".to_string()];
+        write_backup_info(&backup, &info).unwrap();
+        assert!(replaced_binaries(&added, &record).await.unwrap().is_empty());
+        assert!(
+            !apply_offline(&added, OWN_PURL, &record, &blobs)
+                .await
+                .result
+                .success
+        );
+        assert_build_kept(&added);
+    }
+
+    /// A dry run puts nothing back and says what the run does: the copy is
+    /// left as it was, and the result is the success `apply` then has.
+    #[tokio::test]
+    async fn a_dry_run_over_a_replaced_binary_reports_what_apply_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (record, patched) = own_build_record(&blobs);
+        let copy = copy_with_a_build_over_the_records_binary(tmp.path(), &record, &patched);
+        let would = apply_offline_with(
+            &copy,
+            OWN_PURL,
+            &record,
+            &blobs,
+            true,
+            MismatchPolicy::Strict,
+        )
+        .await;
+        assert!(would.result.success, "{:?}", would.result.error);
+        // The run has that binary to write: the copy is not reported as
+        // already patched.
+        let ready: Vec<&str> = would
+            .result
+            .files_verified
+            .iter()
+            .filter(|v| v.status == crate::patch::apply::VerifyStatus::Ready)
+            .map(|v| v.file.as_str())
+            .collect();
+        assert_eq!(ready, [GRAFTED]);
+        assert_eq!(would.result.files_verified.len(), record.len());
+        assert_build_kept(&copy);
+        assert_eq!(
+            replaced_build_files(&copy.gem_dir, OWN_PURL, &record).await,
+            [GRAFTED]
+        );
+        assert_build_kept(&copy);
+        let applied = apply_offline(&copy, OWN_PURL, &record, &blobs).await;
+        assert!(applied.result.success, "{:?}", applied.result.error);
+    }
+
+    /// The patch was published again since: the copy holds the earlier
+    /// patch's files, and a build over one of its binaries. Under the
+    /// policy that overwrites content a Socket patch wrote, the record
+    /// applies once the replaced binary is back, so it is put back. Under
+    /// the strict policy the earlier patch's files are a mismatch, and the
+    /// build is kept.
+    #[tokio::test]
+    async fn a_build_over_an_earlier_patchs_binary_is_put_back_for_the_new_patch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (earlier, earlier_patched) = own_build_record(&blobs);
+        let copy =
+            copy_with_a_build_over_the_records_binary(tmp.path(), &earlier, &earlier_patched);
+        // The new patch of the same gem: other bytes for every file.
+        let mut record = earlier.clone();
+        let mut patched = Vec::new();
+        for (file, _) in &earlier_patched {
+            let after = format!("{file} of the new patch").into_bytes();
+            let entry = record.get_mut(*file).unwrap();
+            entry.after_hash = compute_git_sha256_from_bytes(&after);
+            std::fs::write(blobs.join(&entry.after_hash), &after).unwrap();
+            patched.push((*file, after));
+        }
+        let strict = apply_offline(&copy, OWN_PURL, &record, &blobs).await;
+        assert!(!strict.result.success);
+        assert_build_kept(&copy);
+
+        let applied = apply_offline_with(
+            &copy,
+            OWN_PURL,
+            &record,
+            &blobs,
+            false,
+            MismatchPolicy::SocketContent,
+        )
+        .await;
+        assert!(applied.result.success, "{:?}", applied.result.error);
+        for (file, after) in &patched {
+            assert_eq!(
+                &std::fs::read(copy.gem_dir.join(file)).unwrap(),
+                after,
+                "{file}"
+            );
+        }
+        assert!(!copy.gem_dir.join(MARKER_FILE).exists());
+        assert!(!copy.gem_dir.join(BACKUP_DIR).exists());
+    }
+
+    /// What an earlier graft left on a copy the record then applies to
+    /// whole is dropped: a backup with no build over it (the run stopped
+    /// before the graft), and a build the run was told to overwrite. A
+    /// backup that holds any file the record did not write is kept.
+    #[tokio::test]
+    async fn leftovers_of_an_earlier_graft_go_once_the_record_is_applied_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (record, patched) = own_build_record(&blobs);
+
+        // Backed up, the record's files written, never grafted.
+        let copy = precompiled_gem(&tmp.path().join("never-grafted"));
+        let staged = staged_build(&tmp.path().join("stage"), &["a/a.bundle"], b"built by 3.4");
+        let grafts = plan_graft(&copy, &probe_for(&copy, "3.4.10"), &staged).unwrap();
+        assert!(back_up_prebuilt(&copy, &grafts, &[]).unwrap());
+        let applied = apply_offline(&copy, OWN_PURL, &record, &blobs).await;
+        assert!(applied.result.success, "{:?}", applied.result.error);
+        assert!(!copy.gem_dir.join(BACKUP_DIR).exists());
+
+        // A hand edit beside the build, and a run told to overwrite it.
+        let forced = copy_with_a_build_over_the_records_binary(
+            &tmp.path().join("forced"),
+            &record,
+            &patched,
+        );
+        std::fs::write(forced.gem_dir.join("ext/a/a.c"), b"int a = 2; /* mine */").unwrap();
+        let applied = apply_offline_with(
+            &forced,
+            OWN_PURL,
+            &record,
+            &blobs,
+            false,
+            MismatchPolicy::Warn,
+        )
+        .await;
+        assert!(applied.result.success, "{:?}", applied.result.error);
+        for (file, after) in &patched {
+            assert_eq!(
+                &std::fs::read(forced.gem_dir.join(file)).unwrap(),
+                after,
+                "{file}"
+            );
+        }
+        assert!(!forced.gem_dir.join(MARKER_FILE).exists());
+        assert!(!forced.gem_dir.join(BACKUP_DIR).exists());
+
+        // A backup that also holds a file the record does not write.
+        let kept = precompiled_gem(&tmp.path().join("kept"));
+        assert!(back_up_prebuilt(
+            &kept,
+            &plan_graft(&kept, &probe_for(&kept, "3.4.10"), &staged).unwrap(),
+            &[]
+        )
+        .unwrap());
+        let backup = kept.gem_dir.join(BACKUP_DIR);
+        let mut info = read_backup_info(&backup).unwrap();
+        info.lib_files.push("lib/a/other.bundle".to_string());
+        write_backup_info(&backup, &info).unwrap();
+        let applied = apply_offline(&kept, OWN_PURL, &record, &blobs).await;
+        assert!(applied.result.success, "{:?}", applied.result.error);
+        assert!(backup.join(BACKUP_INFO).exists());
     }
 
     /// A copy built from these sources starts no Ruby on the next `apply`,

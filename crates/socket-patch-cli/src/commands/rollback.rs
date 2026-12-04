@@ -4105,14 +4105,26 @@ pub(crate) async fn rollback_patches_inner(
                     // First, a build an earlier release made over a binary
                     // the record itself brings is put back: with it there,
                     // that file holds neither content and nothing could be
-                    // restored. A copy it does not put right is read as it
-                    // is, and fails below with what to run.
-                    if is_gem && !common.dry_run {
-                        let _ =
-                            gem_ext::put_back_replaced_build(pkg_path, purl, &patch.files).await;
+                    // restored. A dry run puts nothing back and reads the
+                    // copy without those files, which the run restores
+                    // from that build's backup. A copy this does not put
+                    // right is read as it is, and fails below with what
+                    // to run.
+                    let mut put_back_failed = None;
+                    let mut restored_first = Vec::new();
+                    if is_gem && common.dry_run {
+                        restored_first =
+                            gem_ext::replaced_build_files(pkg_path, purl, &patch.files).await;
+                    } else if is_gem {
+                        put_back_failed =
+                            gem_ext::put_back_replaced_build(pkg_path, purl, &patch.files)
+                                .await
+                                .err();
                     }
                     let gem_files = if is_gem {
-                        Some(gem_ext::rollback_files(pkg_path, purl, &patch.files).await)
+                        let mut files = gem_ext::rollback_files(pkg_path, purl, &patch.files).await;
+                        files.retain(|key, _| !restored_first.contains(key));
+                        Some(files)
                     } else {
                         None
                     };
@@ -4125,6 +4137,12 @@ pub(crate) async fn rollback_patches_inner(
                         common.dry_run,
                     )
                     .await;
+                    // A put-back that failed partway is the cause, whatever
+                    // the files then showed.
+                    if let Some(why) = put_back_failed {
+                        result.success = false;
+                        result.error = Some(format!("{}: {why}", gem_ext::RESTORE_FAILED_CODE));
+                    }
                     // A gem whose native extension `apply` rebuilt gets its
                     // original compiled extension back with its sources
                     // (#1996).
