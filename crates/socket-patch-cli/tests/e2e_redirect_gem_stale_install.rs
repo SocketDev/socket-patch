@@ -7281,6 +7281,89 @@ async fn vendored_takeover_of_a_superseded_native_gem_names_the_extension() {
     assert!(!proj.join(".socket").join("vendor").exists());
 }
 
+// ── an installed gem at other bytes, with one patch to vendor ─────────
+
+/// #2289: the installed copy of a gem holds bytes that are neither side
+/// of the one patch the run has for it. Agent mode patched it in place and
+/// a newer patch was published since, or somebody edited the file.
+/// Vendoring commits the service's copy and takes no file of the installed
+/// one, so `scan --mode vendored` and `get --mode vendored` vendor the
+/// patch as they do on a checkout with no gems installed, and leave the
+/// installed copy alone. Before the fix both reported the gem as "no
+/// installed package found on disk" and exited 1, after a dry run that
+/// previewed the vendoring.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_takes_a_gem_whose_installed_copy_holds_other_bytes() {
+    let takeovers: [&[&str]; 2] = [
+        &["scan", "--mode", "vendored"],
+        &["get", NEWER_UUID, "--mode", "vendored"],
+    ];
+    for installed in ["an earlier agent patch", "an edited file"] {
+        for takeover in takeovers {
+            let lane = format!("{installed}, {takeover:?}");
+            let server = MockServer::start().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let proj = tmp.path().join("proj");
+            let home = vendorable_project(&server, &proj).await;
+            let gem_dir = match installed {
+                "an earlier agent patch" => agent_patched_install(&proj, &home),
+                _ => {
+                    let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+                    let lib = gem_dir.join("lib").join("stale_probe_gem.rb");
+                    std::fs::write(lib, "# edited by hand\n").unwrap();
+                    gem_dir
+                }
+            };
+            let held = installed_lib(&gem_dir);
+            server.reset().await;
+            mount_newer_patch(&server).await;
+            let uri = server.uri();
+            let home_before = snapshot(&home);
+            let pair_before = read_pair(&proj);
+            let run = |extra: &[&str]| {
+                let mut args = takeover.to_vec();
+                args.extend(["--yes", "--json"]);
+                args.extend(extra);
+                let (code, stdout, stderr) = unwind_run(&proj, &uri, &args);
+                let env = common::parse_json_envelope(&stdout);
+                assert!(
+                    !env.to_string().contains("package_not_installed"),
+                    "{lane} {extra:?}: the gem is installed: {env}"
+                );
+                assert_eq!(code, 0, "{lane} {extra:?}: {env}\nstderr:\n{stderr}");
+                env
+            };
+
+            run(&["--dry-run"]);
+            assert_eq!(read_pair(&proj), pair_before, "{lane}: the dry run");
+            assert!(!proj.join(".socket").join("vendor").exists(), "{lane}");
+
+            let env = run(&[]);
+            let copy_rel = format!(".socket/vendor/gem/{NEWER_UUID}/{DEP}-{DEP_VERSION}");
+            let (gemfile, lock) = read_pair(&proj);
+            assert!(
+                gemfile.contains(&copy_rel) && lock.contains(&copy_rel),
+                "{lane}: the pair names the newer patch's copy:\n{gemfile}\n{lock}\n{env}"
+            );
+            assert_eq!(
+                installed_lib(&proj.join(&copy_rel)),
+                NEWER_PATCHED_LIB,
+                "{lane}: the vendored copy is the newer patch"
+            );
+            assert_eq!(installed_lib(&gem_dir), held, "{lane}");
+            assert!(
+                snapshot(&home) == home_before,
+                "{lane}: the installed copy is left alone: {env}"
+            );
+
+            let pair = read_pair(&proj);
+            let env = run(&[]);
+            assert_eq!(read_pair(&proj), pair, "{lane}: the re-run: {env}");
+            assert!(snapshot(&home) == home_before, "{lane}: the re-run: {env}");
+        }
+    }
+}
+
 // ── a gem vendored mode refuses, patched in the mode its refusal names ──
 
 /// The skip of a gem vendored mode cannot vendor that already holds the
