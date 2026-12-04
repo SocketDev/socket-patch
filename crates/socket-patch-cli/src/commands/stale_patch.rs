@@ -18,7 +18,10 @@
 //! A record is stale only on evidence: the project's lockfiles or its
 //! installed tree hold the same package at another version, and neither
 //! holds the record's own. A record for a package the project shows no
-//! sign of is not stale; it stays `package_not_installed`.
+//! sign of is not stale; it stays `package_not_installed`. A version found
+//! in a store every project on the machine shares is no such sign
+//! ([`installed_tree_is_the_projects`]), and a global run has no project
+//! to ask.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -128,6 +131,25 @@ impl StalePatch {
             PATCH_STALE,
             warning_detail(&self.purl, &self.detail(common)),
         )
+    }
+}
+
+/// Add the `patch_stale` warning of each of `stale` that `env` does not
+/// name yet: a nested apply names the ones it skipped, in its own words.
+pub(crate) fn warn_once(
+    env: &mut crate::json_envelope::Envelope,
+    stale: &[StalePatch],
+    common: &GlobalArgs,
+) {
+    for patch in stale {
+        let named = warning_detail(&patch.purl, "");
+        if !env
+            .warnings
+            .iter()
+            .any(|w| w.code == PATCH_STALE && w.detail.starts_with(&named))
+        {
+            env.warnings.push(patch.warning(common));
+        }
     }
 }
 
@@ -316,13 +338,56 @@ pub(crate) fn classify(
     (stale, undecided)
 }
 
+/// Whether an installed copy of another version of `purl`'s package says
+/// the project moved to it: only where a project's packages are installed
+/// in a tree of its own (`node_modules`, a Python environment or the
+/// packages the project declares in a shared interpreter, Composer's
+/// `vendor/`). A gem home, the Cargo registry, the Go module cache, a
+/// Maven or Gradle repository and the NuGet packages folder hold what
+/// every project on the machine installed, so a version found there may
+/// be another project's, and only a lockfile says what this one uses.
+pub(crate) fn installed_tree_is_the_projects(purl: &str) -> bool {
+    matches!(
+        Ecosystem::from_purl(purl),
+        Some(Ecosystem::Npm | Ecosystem::Pypi | Ecosystem::Composer)
+    )
+}
+
+/// The `candidates` the project's lockfiles resolve at another version
+/// only, and the ones no lockfile names.
+pub(crate) async fn stale_by_lock(
+    common: &GlobalArgs,
+    candidates: &[String],
+) -> (Vec<StalePatch>, Vec<String>) {
+    let ctx = crate::commands::context::ProjectContext::new(common);
+    let mut locked: Vec<PurlKey> = ctx
+        .locks()
+        .await
+        .entries
+        .iter()
+        .map(|entry| PurlKey::new(&entry.purl))
+        .collect();
+    // A gem the lock resolves only as platform builds is left out of
+    // the inventory, and is resolved all the same.
+    locked.extend(
+        ctx.gem_platform_only_purls()
+            .await
+            .iter()
+            .map(|purl| PurlKey::new(purl)),
+    );
+    classify(candidates, &locked, Evidence::Lockfile)
+}
+
 /// The stale ones among `candidates`: manifest keys no installed copy
 /// matched and no lockfile resolves at their own version (sorted).
 ///
 /// The project's lockfiles are asked first. The installed tree is crawled
-/// only for the candidates no lockfile names, and only in their
-/// ecosystems: a project with no lockfile, a global run. `manifest` and
-/// `socket_dir` tell which of them `scan --prune` keeps
+/// only for the candidates no lockfile names, and only in the ecosystems
+/// whose installed tree is the project's own
+/// ([`installed_tree_is_the_projects`]). A global run has no project to
+/// ask, and what is installed globally says nothing of the records of the
+/// project in `--cwd`: nothing is stale there. `manifest` and `socket_dir`
+/// tell which of the stale records `scan --prune` keeps
 /// ([`mark_still_patched`]).
 pub(crate) async fn detect(
     common: &GlobalArgs,
@@ -330,32 +395,11 @@ pub(crate) async fn detect(
     socket_dir: &std::path::Path,
     candidates: &[String],
 ) -> Vec<StalePatch> {
-    if candidates.is_empty() {
+    if candidates.is_empty() || common.is_global() {
         return Vec::new();
     }
-    let mut stale = Vec::new();
-    let mut undecided = candidates.to_vec();
-    if !common.is_global() {
-        let ctx = crate::commands::context::ProjectContext::new(common);
-        let mut locked: Vec<PurlKey> = ctx
-            .locks()
-            .await
-            .entries
-            .iter()
-            .map(|entry| PurlKey::new(&entry.purl))
-            .collect();
-        // A gem the lock resolves only as platform builds is left out of
-        // the inventory, and is resolved all the same.
-        locked.extend(
-            ctx.gem_platform_only_purls()
-                .await
-                .iter()
-                .map(|purl| PurlKey::new(purl)),
-        );
-        let (found, rest) = classify(&undecided, &locked, Evidence::Lockfile);
-        stale.extend(found);
-        undecided = rest;
-    }
+    let (mut stale, mut undecided) = stale_by_lock(common, candidates).await;
+    undecided.retain(|purl| installed_tree_is_the_projects(purl));
     if !undecided.is_empty() {
         let ecosystems: Vec<String> = undecided
             .iter()
@@ -364,18 +408,16 @@ pub(crate) async fn detect(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        if !ecosystems.is_empty() {
-            let (installed, _, _) = crate::ecosystem_dispatch::crawl_ecosystems_for_name(
-                &common.crawler_options(),
-                Some(&ecosystems),
-            )
-            .await;
-            let installed: Vec<PurlKey> = installed
-                .iter()
-                .map(|package| PurlKey::new(&package.purl))
-                .collect();
-            stale.extend(classify(&undecided, &installed, Evidence::Installed).0);
-        }
+        let (installed, _, _) = crate::ecosystem_dispatch::crawl_ecosystems_for_name(
+            &common.crawler_options(),
+            Some(&ecosystems),
+        )
+        .await;
+        let installed: Vec<PurlKey> = installed
+            .iter()
+            .map(|package| PurlKey::new(&package.purl))
+            .collect();
+        stale.extend(classify(&undecided, &installed, Evidence::Installed).0);
     }
     stale.sort_by(|a, b| a.purl.cmp(&b.purl));
     mark_still_patched(common, manifest, socket_dir, &mut stale).await;
@@ -506,6 +548,39 @@ mod tests {
 
     /// A record `scan --prune` keeps names the `rollback` that restores
     /// its still-patched copy, in the reason and on a line of its own.
+    /// Installed evidence counts only where the tree is the project's
+    /// own, and a global run has no project: nothing is stale there.
+    #[tokio::test]
+    async fn shared_stores_and_global_runs_give_no_installed_evidence() {
+        for purl in [
+            "pkg:npm/a@1.0.0",
+            "pkg:pypi/a@1.0.0",
+            "pkg:composer/a/b@1.0.0",
+        ] {
+            assert!(installed_tree_is_the_projects(purl), "{purl}");
+        }
+        for purl in [
+            "pkg:gem/a@1.0.0",
+            "pkg:cargo/a@1.0.0",
+            "pkg:golang/a.example/b@v1.0.0",
+            "pkg:maven/a/b@1.0.0",
+            "pkg:nuget/a@1.0.0",
+        ] {
+            assert!(!installed_tree_is_the_projects(purl), "{purl}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let global = common(&["--global", "--cwd", tmp.path().to_str().unwrap()]);
+        let manifest = PatchManifest::default();
+        let found = detect(
+            &global,
+            &manifest,
+            &tmp.path().join(".socket"),
+            &["pkg:npm/widget@1.0.0".to_string()],
+        )
+        .await;
+        assert!(found.is_empty(), "{found:?}");
+    }
+
     #[test]
     fn a_record_whose_copy_is_still_patched_names_rollback() {
         let default = common(&[]);

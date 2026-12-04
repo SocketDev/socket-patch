@@ -459,3 +459,28 @@ fn a_stale_cargo_patch_with_no_patched_copy_names_prune() {
         );
     }
 }
+
+/// The Cargo registry cache is shared by every project on the machine,
+/// so another version of the crate in it is not evidence that this
+/// project moved: with no lockfile to say so, the record stays not
+/// installed and the all-miss run still fails.
+#[test]
+fn another_version_in_a_shared_cache_is_not_evidence_without_a_lockfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cargo_home = write_moved_cargo_project(tmp.path(), None);
+    std::fs::remove_file(tmp.path().join("Cargo.lock")).unwrap();
+    let env = [("CARGO_HOME", cargo_home.as_str())];
+
+    let (code, stdout, stderr) = run_apply(
+        tmp.path(),
+        &["--offline", "--ecosystems", "cargo", "--json"],
+        &env,
+    );
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 1, "{v}\n{stderr}");
+    assert_eq!(
+        event_for(&v, CRATE_STALE)["errorCode"],
+        "package_not_installed",
+        "{v}"
+    );
+}

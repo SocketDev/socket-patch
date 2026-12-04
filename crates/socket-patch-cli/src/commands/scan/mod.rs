@@ -3806,6 +3806,7 @@ async fn scan_project(
         // Hosted mode: the redirect engine records its events into this
         // envelope and prints it.
         if hosted {
+            crate::commands::stale_patch::warn_once(&mut env, &stale_records, &args.common);
             if let Some(sweep) = withdrawn_sweep {
                 sweep.record_into(&mut env);
             }
@@ -3995,6 +3996,9 @@ async fn scan_project(
             }
         // --- Vendor path (if requested; --sync selects agent instead) ---
         } else if vendor {
+            // The vendor step prints the envelope: it runs no apply, so
+            // nothing else names the stale records.
+            crate::commands::stale_patch::warn_once(&mut env, &stale_records, &args.common);
             // Must STAY a boxed fn: this branch's temporaries would otherwise
             // live in the enclosing poll frame in debug builds, which has to
             // fit Windows' 1 MiB main-thread stack.
@@ -4034,19 +4038,10 @@ async fn scan_project(
             .await;
         }
 
-        // A nested apply names the stale records it skipped; a run that
-        // applied nothing names them here.
-        if !env
-            .warnings
-            .iter()
-            .any(|w| w.code == crate::commands::stale_patch::PATCH_STALE)
-        {
-            env.warnings.extend(
-                stale_records
-                    .iter()
-                    .map(|patch| patch.warning(&args.common)),
-            );
-        }
+        // A nested apply names the stale records it skipped; the ones it
+        // did not (a run that applied nothing, a record out of the
+        // apply's reach) are named here.
+        crate::commands::stale_patch::warn_once(&mut env, &stale_records, &args.common);
         finish_rollout_json(&stage, &mut env);
         let final_code = embed_vex_into_json(
             &args.common,
@@ -4270,6 +4265,13 @@ async fn scan_project(
     // engine (the same entry as `get --mode hosted`) — it must NOT fall
     // through to the apply/vendor branches.
     if hosted {
+        // No apply runs on this path, so nothing else names the stale
+        // records.
+        if !silent {
+            for line in crate::commands::stale_patch::notice_lines(&stale_records, &args.common) {
+                eprintln!("{line}");
+            }
+        }
         let pairs: Vec<(String, String)> = rows
             .iter()
             .map(|r| (r.writer.purl.clone(), r.writer.uuid.clone()))
@@ -4617,6 +4619,13 @@ async fn scan_project(
 
     let mut agent_steps: Vec<String> = Vec::new();
     let code = if vendor {
+        // No apply runs on this path, so nothing else names the stale
+        // records.
+        if !silent {
+            for line in crate::commands::stale_patch::notice_lines(&stale_records, &args.common) {
+                eprintln!("{line}");
+            }
+        }
         // Boxed for the same Windows 1 MiB frame reason as the JSON path.
         boxed_vendor_interactive_path(
             &args,
