@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Bun bug-hunt routine (label pm:bun).
 
-Last run: 2026-12-03 (run 56), main `d987721` (= v5.2.0), latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261202.1).
+Last run: 2026-12-04 (run 57), main `d987721` (= v5.2.0), latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261203.1).
 
 The per-run narrative (runs 1–48) and the old per-version matrices are in the branch history (`git log -p -- state/bun.md`) and in `entries/bun/`.
 
@@ -20,7 +20,7 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 101 tests) | pass 1.4.5, 102 tests (`6280589`, 2026-12-02); 1.1.39 / 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
+| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 101 tests) | pass 1.1.39 / 1.4.5 / canary 20261203.1, 102 tests (v5.2.0, 2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
 | Common path, single project, `bun.lock` v0/v1/v2 (scan → frozen fresh install → `vex` → rollback → install) | pass 1.1.39 v0 / 1.2.23 v1 / 1.3.10 v1 / 1.4.5 v2 (v5.2.0, 2026-12-03) | pass same, revert byte-exact (v5.2.0, 2026-12-03) | pass same, rollback byte-exact; credentialed bunfig registry + unreachable-registry fallback byte-exact, no secret printed (v5.2.0, 2026-12-03) |
 | Common path, single project, `bun.lockb` (1.1.39 → 1.4.5) | pass 1.1.39 / 1.2.23 / 1.3.10 / 1.4.5 (v5.2.0, 2026-12-03) | pass same, revert byte-exact (v5.2.0, 2026-12-03) | pass same; rollback refuses (documented) (v5.2.0, 2026-12-03) |
 | Workspaces (text v0/v1/v2 + lockb, hoisted + isolated) | pass 1.2.23 / 1.4.5 text + lockb, hoisted + isolated, frozen + `apply` + `vex` (root) + rollback (v5.2.0, 2026-12-03); 1.3.10 (2026-12-02); 1.1.39 (2026-11-27); npm alias in an isolated ws: scan, `vex`, frozen + `apply`, `rollback` byte-exact (1.4.5, 2026-12-01) | pass 1.2.23 lockb / 1.4.5 text + lockb, hoisted + isolated (v5.2.0, 2026-12-03); 1.3.10 lockb (2026-12-02); lockb all four + text v2 1.4.5; npm alias + member-nested copy on 1.2.23 lockb / 1.4.5 (2026-11-29); alias of a scoped package text + lockb, hosted + vendored (1.4.5, 2026-11-30); text v0/v1 refused `vendor_bun_workspace_unsupported` (documented); lockb on 1.2.23/1.3.10 survives unfrozen install + member `bun add` (2026-11-27) | pass 1.2.23 / 1.4.5 text + lockb, hoisted + isolated (v5.2.0, 2026-12-03); 1.3.10 (2026-12-02); v1/v2 + lockb; v0 refused `redirect_bun_workspace_unsupported` (documented) (2026-11-27). Catalogs (`catalog:` / named), `!` negation, dot-dir members: pass all three modes, text + lockb 1.4.5 (2026-11-28) |
@@ -38,8 +38,8 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 | `bun patch` interplay (#367 / #1019) | n/a | URL-keyed user patch skipped on takeover, rollback warns dropped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped / refused with `--allow-patch-conflicts` (1.4.5, 2026-11-30) | URL-keyed survives superseding; registry-keyed lockb skipped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped (1.4.5, 2026-11-30) |
 | Lifecycle scripts / `trustedDependencies` / default trust | n/a | default-trust refusal incl. alias pass; explicit trust by real name on an npm alias: fail #2335 (1.4.0+ lockb, 1.4.4+ text; hosted still fails on `6280589`, 2026-12-02) | same: skip pass, alias trust fail #2335 (2026-11-28) |
 | `.gitignore` / LFS on vendored artifacts | n/a | `*.tgz` rule: still committed; `.socket/` / `vendor/` rules: clear refusal, nothing written (1.4.5, 2026-11-28). LFS pre-5.1 | n/a |
-| Self-update of a Bun-installed CLI (#1621) | pre-5.1 | — | — |
-| Canary lock bytes vs stable | canary 20261201.1 (1.4.6-canary.1) = 1.4.5 for text + lockb after the hosted and vendored rewrites; its unfrozen `bun install` keeps the rewritten lock (2026-12-02) | | |
+| Self-update of a Bun-installed CLI (#1621) | pass: `--update` refuses `managed_install` with `bun add -g …@latest` (global) / `bun add …@latest` (project, hoisted + isolated); the project remedy keeps it a devDependency and frozen install stays clean (1.4.5, v5.2.0, 2026-12-04) | — | — |
+| Canary lock bytes vs stable | canary 20261201.1 (1.4.6-canary.1) = 1.4.5 for text + lockb after the hosted and vendored rewrites; its unfrozen `bun install` keeps the rewritten lock (2026-12-02); canary 20261203.1 passes the 102 repo e2e tests (2026-12-04) | | |
 | Agent-mode file `mode` (#2433, new) | pass 1.4.5 hoisted + isolated, umask 000 (Bun keeps 0666 and hardlinks to its cache): content + mode and mode-only patches tighten to 0644 via rename, cache copy untouched, `apply --check` / `vex` catch a reinstall, `apply` re-tightens, rollback keeps the mode (documented) (2026-12-02) | n/a (content only) | `mode` in `view` doesn't disturb hosted (2026-12-02) |
 | Vendored dry run / `--max-new-patches` on a URL-tarball dep (text + lockb) | n/a | fail #2479: preview `verified`, rollout "Next up" then exit 1 every run (1.2.23 / 1.4.5, v5.2.0, 2026-12-03); hosted dry run warns correctly | pass: dry run and wet run warn `redirect_bun_non_registry_entry_skipped`; a credential in the dep URL is never printed (#2445) (1.4.5, 2026-12-03) |
 | macOS / Windows | untested on main: probe workflows are off, Linux only | | |
@@ -49,8 +49,8 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 1. #2479: re-test when fixed (dry run `[would-refuse]`, rollout skips the refused purl, no view fetch; text + lockb; also a bundled-only copy and a `file:` tarball).
 2. #2406 / #2384 (likely one root cause: `read.files` lacks `bun.lockb`): re-test both when fixed (lockb reverse case on 1.1.39 / 1.2.23 / 1.4.5; lockb re-run with the mirror at 200 / 401 / 5xx sends no HEAD; a lockb ws with one existing and one new pin; text unchanged).
 3. #2335: re-test when fixed (alias trusted by real name, hosted + vendored, text 1.4.4+ / lockb 1.4.0+; also the reverse, trusted by alias name only; and the default-trust skip remedy for an alias).
-4. Each new main SHA after v5.2.0: re-run the common path (done on `d987721`). Workspaces on 1.1.39 still dated 2026-11-27. Takeovers and the patch mirror not re-run on v5.2.0.
-5. Remaining pre-5.1 rows: self-update (#1621), `.gitignore` + LFS `repair` (#1581).
+4. Each new main SHA after v5.2.0: re-run the common path (done on `d987721`). Workspaces on 1.1.39 still dated 2026-11-27. Patch mirror and the takeover matrix outside the repo suites not re-run on v5.2.0 (repo takeover/migration suites pass on v5.2.0).
+5. Remaining pre-5.1 row: `.gitignore` + LFS `repair` (#1581).
 6. Spot-check #1631 (dot-dir workspaces) fully on main; vendored on a `file:` folder copy in a lockb workspace.
 7. Each new Bun release or canary: compare its text and lockb bytes with the latest stable.
 8. macOS / Windows (path quoting, junctions, `bun.cmd`): can't be probed now. Note likely platform differences in issues.
