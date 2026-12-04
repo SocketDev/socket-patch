@@ -162,3 +162,5 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - Project `.npmrc` with an upper-case key (`ALLOW-REMOTE=none`): npm ignores upper-case keys (`npm config get allow-remote` stays the default), so hosted scan appending `allow-remote=all` is correct (npm 12.2.3, 2026-12-01).
 - Hosted `vex` after a failed `npm ci` (empty `node_modules`) attests both pins from the lock: documented lock-only attestation, same as the `--omit=dev` line (2026-12-01).
 - Hosted `rollback` of a pin whose original `resolved` carried userinfo (`https://ci:pw@registry.npmjs.org/...`) restores the canonical registry URL without it: same as the default-registry rollback rule; `npm ci` still works (2026-12-03).
+- `vex` with no `node_modules` attests a hosted pin from the lock alone (CLI_CONTRACT "With nothing installed … attests from that pin"; 2026-12-04).
+- A mirrored hosted pin is not a patch for a run without `SOCKET_PATCH_MIRROR_URL` (`vex`: "No patches in this project"), and vendoring over mirror pins downloads from the patch server (CLI_CONTRACT "Patch mirror"; 2026-12-04).
