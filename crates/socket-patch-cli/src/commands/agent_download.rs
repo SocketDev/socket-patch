@@ -1408,6 +1408,20 @@ pub(crate) async fn fetch_selected_patches(
         } else {
             (selected, Vec::new())
         };
+    // A refusal that is the gem's (what its lock says) is reported under
+    // one patch of the gem, not once for each of its builds' patches: the
+    // others are refused with it and have no line, event or count of
+    // their own.
+    let repeats = socket_patch_core::vendor::refusals::repeated_gem_refusals(
+        selected.iter().filter_map(|sr| {
+            let refusal = refusals.get(&sr.purl)?;
+            Some((sr.purl.as_str(), refusal.code, refusal.detail.as_str()))
+        }),
+    );
+    let selected: Vec<PatchSearchResult> = selected
+        .into_iter()
+        .filter(|sr| !repeats.contains(&sr.purl))
+        .collect();
     status.finish();
     prefetched.extend(views);
     // The callers have already listed the patches (`scan`'s rows, `get`'s
