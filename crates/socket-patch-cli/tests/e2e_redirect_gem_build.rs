@@ -6852,10 +6852,10 @@ fn build_marked(lib: String) -> String {
 /// Author and `gem build` one build of the fixture gem: the ruby gem, or,
 /// with `platform`, a platform gem. A platform gem needs no binary: a
 /// pure-Ruby gem whose gemspec sets `s.platform` is one. Every build
-/// carries the same `lib/vuln_gem.rb` (`lib`, the file the patch replaces)
-/// and its own `lib/vuln_gem/build.rb`, which says which build Ruby loaded:
-/// a real prebuild differs from the ruby gem only outside the patched
-/// files, so one patch record's hashes hold for every build.
+/// carries `lib/vuln_gem.rb` (`lib`, the file the patch replaces) and its
+/// own `lib/vuln_gem/build.rb`, which says which build Ruby loaded.
+/// Upstream's builds hold the same `lib`; a patched build holds the one
+/// its own patch wrote.
 fn build_gem_build(stage: &Path, tag: &str, platform: Option<&str>, lib: &str) -> Vec<u8> {
     let build = platform.unwrap_or("ruby");
     let dir = stage.join(format!("{DEP}-{tag}-{build}-src"));
@@ -6956,6 +6956,7 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
     checksums_lock: bool,
     ruby_entry: bool,
     takeover: bool,
+    reference_purls: ReferencePurls,
 ) {
     // Bundler locks the specific platform's gem from 2.2; `CHECKSUMS` from
     // 2.6. Vendor takes platform gems from a lock bundler 2.3 or newer wrote.
@@ -6974,22 +6975,34 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
     let tmp = tempfile::tempdir().unwrap();
     let stage = tmp.path().join("gem-stage");
     let (orig, patched) = (build_marked(orig_lib()), build_marked(patched_lib()));
-    let builds_of = |tag: &str, lib: &str| -> Vec<IndexBuild> {
+    // Each patch of a fix has bytes of its own in the file it patches (the
+    // patch service writes the patch's own header into it), so the patched
+    // ruby gem and the patched foreign platform gem differ from this
+    // machine's patched gem, whose file is `patched`.
+    let own_token = format!("{DEP_VERSION}-{own}");
+    let patched_of = |token: &str| match token == own_token {
+        true => patched.clone(),
+        false => format!("{patched}# the patch of {DEP}-{token}\n"),
+    };
+    let builds_of = |tag: &str, lib_of: &dyn Fn(&str) -> String| -> Vec<IndexBuild> {
         [None, Some(own.as_str()), Some(foreign.as_str())]
             .into_iter()
-            .map(|platform| IndexBuild {
-                name: DEP,
-                token: match platform {
+            .map(|platform| {
+                let token = match platform {
                     Some(p) => format!("{DEP_VERSION}-{p}"),
                     None => DEP_VERSION.to_string(),
-                },
-                deps: vec![format!("{TRANSITIVE}:>= 0")],
-                gem: build_gem_build(&stage, tag, platform, lib),
+                };
+                IndexBuild {
+                    name: DEP,
+                    deps: vec![format!("{TRANSITIVE}:>= 0")],
+                    gem: build_gem_build(&stage, tag, platform, &lib_of(&token)),
+                    token,
+                }
             })
             .collect()
     };
-    let mut upstream_builds = builds_of("orig", &orig);
-    let patched_builds = builds_of("patched", &patched);
+    let mut upstream_builds = builds_of("orig", &|_| orig.clone());
+    let patched_builds = builds_of("patched", &patched_of);
     let sha_of = |builds: &[IndexBuild], token: &str| {
         let build = builds.iter().find(|b| b.token == token).expect("build");
         sha256_hex(&build.gem)
@@ -7020,9 +7033,10 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
         &server,
         &patched_builds,
         &platforms,
-        (&orig, &patched),
+        (&orig, &patched_of),
         false,
         5,
+        reference_purls,
     )
     .await;
 
@@ -7145,7 +7159,12 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
         .map(|p| (format!("{PURL}?platform={p}"), platform_uuid(p)))
         .collect();
     if ruby_entry {
-        expected.push((PURL.to_string(), UUID.to_string()));
+        // An event names its patch as the patch's reference does.
+        let ruby = match reference_purls {
+            ReferencePurls::QualifiedWithRuby => format!("{PURL}?platform=ruby"),
+            ReferencePurls::Qualified | ReferencePurls::GemOnly => PURL.to_string(),
+        };
+        expected.push((ruby, UUID.to_string()));
     }
     expected.sort();
     assert_eq!(
@@ -7391,9 +7410,10 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
             &fx._server,
             &patched_builds,
             &platforms,
-            (&orig, &patched),
+            (&orig, &patched_of),
             true,
             1,
+            reference_purls,
         )
         .await;
         // By the fix's source patch on one arm (`get <uuid>` takes the
@@ -7616,7 +7636,26 @@ async fn platform_prebuilds_install_frozen_and_roll_back(
         }
     }
 
-    // 6. Standalone VEX over the fresh checkout bundler installed.
+    // 6. Standalone VEX over the fresh checkout bundler installed. First
+    //    with the installed build put back on upstream's bytes: it fails
+    //    its own patch's check, and the lock's pin is then no evidence for
+    //    the builds this machine does not install either, so no build of
+    //    the gem is attested.
+    {
+        use vex_e2e_common::{assert_absent, assert_not_attested, run_vex};
+        std::fs::write(&installed, &orig).unwrap();
+        let out = run_vex(&binary(), &fresh, &vex_run(&fx));
+        assert_eq!(out.code, Some(1), "unpatched installed build: {out}");
+        for (purl, _) in &expected {
+            let reason = match purl.ends_with(&format!("?platform={own}")) {
+                true => "not_applied",
+                false => "package_not_found",
+            };
+            assert_not_attested(&out.envelope, purl, reason);
+            assert_absent(out.doc.as_ref(), purl);
+        }
+        std::fs::write(&installed, &patched).unwrap();
+    }
     manifestless_vex_matrix_for(&fx, &fresh, &expected).await;
 }
 
@@ -7652,22 +7691,34 @@ async fn gem_hosted_lock_gaining_a_platform_keeps_the_gemfile_line() {
     let tmp = tempfile::tempdir().unwrap();
     let stage = tmp.path().join("gem-stage");
     let (orig, patched) = (build_marked(orig_lib()), build_marked(patched_lib()));
-    let builds_of = |tag: &str, lib: &str| -> Vec<IndexBuild> {
+    // Each patch of a fix has bytes of its own in the file it patches (the
+    // patch service writes the patch's own header into it), so the patched
+    // ruby gem and the patched foreign platform gem differ from this
+    // machine's patched gem, whose file is `patched`.
+    let own_token = format!("{DEP_VERSION}-{own}");
+    let patched_of = |token: &str| match token == own_token {
+        true => patched.clone(),
+        false => format!("{patched}# the patch of {DEP}-{token}\n"),
+    };
+    let builds_of = |tag: &str, lib_of: &dyn Fn(&str) -> String| -> Vec<IndexBuild> {
         [None, Some(own.as_str()), Some(foreign.as_str())]
             .into_iter()
-            .map(|platform| IndexBuild {
-                name: DEP,
-                token: match platform {
+            .map(|platform| {
+                let token = match platform {
                     Some(p) => format!("{DEP_VERSION}-{p}"),
                     None => DEP_VERSION.to_string(),
-                },
-                deps: vec![format!("{TRANSITIVE}:>= 0")],
-                gem: build_gem_build(&stage, tag, platform, lib),
+                };
+                IndexBuild {
+                    name: DEP,
+                    deps: vec![format!("{TRANSITIVE}:>= 0")],
+                    gem: build_gem_build(&stage, tag, platform, &lib_of(&token)),
+                    token,
+                }
             })
             .collect()
     };
-    let mut upstream_builds = builds_of("orig", &orig);
-    let patched_builds = builds_of("patched", &patched);
+    let mut upstream_builds = builds_of("orig", &|_| orig.clone());
+    let patched_builds = builds_of("patched", &patched_of);
     let token = |platform: &str| format!("{DEP_VERSION}-{platform}");
     let patched_sha = |platform: &str| {
         let build = patched_builds.iter().find(|b| b.token == token(platform));
@@ -7693,9 +7744,10 @@ async fn gem_hosted_lock_gaining_a_platform_keeps_the_gemfile_line() {
         &server,
         &patched_builds,
         &platforms,
-        (&orig, &patched),
+        (&orig, &|_| patched.clone()),
         false,
         5,
+        ReferencePurls::Qualified,
     )
     .await;
 
@@ -7882,22 +7934,41 @@ fn platform_uuid(platform: &str) -> String {
     format!("{}{:012x}", &UUID[..24], tail & 0xffff_ffff_ffff)
 }
 
+/// What the package reference of a gem patch states as its `purl`. The
+/// search always lists a patch under its own purl; the reference is where
+/// the two shapes differ, and a run has to place a patch of either.
+#[derive(Clone, Copy)]
+enum ReferencePurls {
+    /// The patch's own purl, with the `platform` qualifier of a platform
+    /// gem's patch.
+    Qualified,
+    /// The gem alone ([`PURL`]) for every patch of the fix, a platform
+    /// gem's included: what the patch service states.
+    GemOnly,
+    /// The patch's own purl, and the ruby gem's patch is `?platform=ruby`
+    /// wherever it is named: the search, its view and its reference.
+    QualifiedWithRuby,
+}
+
 /// The patches API of one fix of [`DEP`]: the patch of the ruby gem
 /// ([`UUID`], the fix's source) and the patch of each platform gem in
 /// `platforms` ([`platform_uuid`]), built from it. Each patch is found
 /// under its own purl (`?platform=<platform>`), and its reference is a gem
 /// patch's: a `tarball`, its registry and its sha256. With `vendorable`,
 /// the references also state each gem's sha512 and serve a stub gemspec,
-/// which a vendored run takes. `(orig, patched)` are the lib's two texts,
-/// for the patch views. `priority`: the mocks' wiremock priority (lower
+/// which a vendored run takes. `(orig, patched_of)` are the lib's text
+/// before the patch and, by a build's index token, after its patch, for
+/// the patch views. `priority`: the mocks' wiremock priority (lower
 /// wins), so a later mount can take over from an earlier one.
+/// `reference_purls`: what each reference states as its `purl`.
 async fn mount_gem_fix_api(
     server: &MockServer,
     patched_builds: &[IndexBuild],
     platforms: &[&str],
-    (orig, patched): (&str, &str),
+    (orig, patched_of): (&str, &dyn Fn(&str) -> String),
     vendorable: bool,
     priority: u8,
+    reference_purls: ReferencePurls,
 ) {
     let gem_of = |token: &str| {
         let build = patched_builds
@@ -7906,8 +7977,12 @@ async fn mount_gem_fix_api(
         &build.expect("build").gem
     };
     // `(purl, uuid, token)` of each patch, the source first.
+    let source = match reference_purls {
+        ReferencePurls::QualifiedWithRuby => format!("{PURL}?platform=ruby"),
+        ReferencePurls::Qualified | ReferencePurls::GemOnly => PURL.to_string(),
+    };
     let mut patches: Vec<(String, String, String)> =
-        vec![(PURL.to_string(), UUID.to_string(), DEP_VERSION.to_string())];
+        vec![(source, UUID.to_string(), DEP_VERSION.to_string())];
     for platform in platforms {
         patches.push((
             format!("{PURL}?platform={platform}"),
@@ -7996,7 +8071,12 @@ async fn mount_gem_fix_api(
             serde_json::json!({
                 "status": "granted",
                 "url": url,
-                "purl": purl,
+                "purl": match reference_purls {
+                    ReferencePurls::Qualified | ReferencePurls::QualifiedWithRuby => {
+                        purl.as_str()
+                    }
+                    ReferencePurls::GemOnly => PURL,
+                },
                 "rebuiltFromUuid": (uuid.as_str() != UUID).then_some(UUID),
                 "artifacts": artifacts,
                 "registryOverride": {
@@ -8027,7 +8107,8 @@ async fn mount_gem_fix_api(
         .with_priority(priority)
         .mount(server)
         .await;
-    for (purl, uuid, _) in &patches {
+    for (purl, uuid, token) in &patches {
+        let patched = patched_of(token);
         Mock::given(method("GET"))
             .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -8065,6 +8146,7 @@ async fn gem_hosted_platform_prebuilds_install_frozen_and_roll_back() {
         true,
         false,
         false,
+        ReferencePurls::GemOnly,
     )
     .await;
 }
@@ -8078,6 +8160,22 @@ async fn gem_hosted_platform_prebuilds_beside_the_ruby_entry_install_frozen_and_
         true,
         true,
         false,
+        ReferencePurls::GemOnly,
+    )
+    .await;
+}
+
+/// The ruby gem's patch named `?platform=ruby` by its reference too.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 2.6 for the CHECKSUMS lock); \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_platform_prebuilds_beside_a_ruby_entry_named_by_platform() {
+    platform_prebuilds_install_frozen_and_roll_back(
+        "platform-prebuilds-ruby-named",
+        true,
+        true,
+        false,
+        ReferencePurls::QualifiedWithRuby,
     )
     .await;
 }
@@ -8086,8 +8184,14 @@ async fn gem_hosted_platform_prebuilds_beside_the_ruby_entry_install_frozen_and_
 #[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 2.2); \
             the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
 async fn gem_hosted_platform_prebuilds_without_checksums_install_frozen_and_roll_back() {
-    platform_prebuilds_install_frozen_and_roll_back("platform-prebuilds", false, false, false)
-        .await;
+    platform_prebuilds_install_frozen_and_roll_back(
+        "platform-prebuilds",
+        false,
+        false,
+        false,
+        ReferencePurls::Qualified,
+    )
+    .await;
 }
 
 /// #2174: a platform gem that went from hosted to vendored, then unwound.
@@ -8100,6 +8204,7 @@ async fn gem_vendored_unwind_restores_a_platform_install_the_hosted_scan_patched
         true,
         false,
         true,
+        ReferencePurls::GemOnly,
     )
     .await;
 }
@@ -8113,6 +8218,7 @@ async fn gem_vendored_unwind_restores_a_platform_install_without_checksums() {
         false,
         false,
         true,
+        ReferencePurls::Qualified,
     )
     .await;
 }

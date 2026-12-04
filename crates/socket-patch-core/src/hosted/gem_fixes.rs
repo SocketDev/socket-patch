@@ -605,6 +605,50 @@ pub fn hosted_platform_builds(
     Ok(builds.into_values().collect())
 }
 
+/// The granted patch of the wired fix for one locked build: the patch of
+/// `wired`'s family that is for the build's platform and whose gem has the
+/// sha256 `digest`, which the fix's registry lists for the build.
+///
+/// `searched` is the platform of each patch the search offers for the gem,
+/// by uuid. A patch's purl there states its platform; the purl of its
+/// package reference may name the gem alone (`pkg:gem/nokogiri@1.19.3` for
+/// the patch of `?platform=x86_64-linux-gnu`), so it is read only for a
+/// patch the search does not list.
+fn locked_build_patch<'r>(
+    build: &HostedGemBuild,
+    digest: &str,
+    gem: &(String, String),
+    wired: &str,
+    refs: &'r HashMap<String, PackageVendorResult>,
+    searched: &HashMap<&str, Option<String>>,
+) -> Result<&'r str, String> {
+    let platform_of = |uuid: &str, reference: &PackageVendorResult| match searched.get(uuid) {
+        Some(platform) => Some(platform.clone()),
+        None => reference
+            .purl
+            .as_deref()
+            .and_then(gem_of)
+            .filter(|(named, _)| named == gem)
+            .map(|(_, platform)| platform),
+    };
+    let mut matches = refs.iter().filter(|(uuid, r)| {
+        usable(uuid, refs)
+            && family_of(uuid, refs) == family_of(wired, refs)
+            && platform_of(uuid, r).is_some_and(|platform| platform == build.platform)
+            && r.registry_override
+                .as_ref()
+                .and_then(|o| o.identifiers.gem_checksum_sha256.as_deref())
+                == Some(digest)
+    });
+    let (uuid, _) = matches
+        .next()
+        .ok_or_else(|| format!("no granted patch matches {}", build.token))?;
+    if matches.next().is_some() {
+        return Err(format!("ambiguous patches for {}", build.token));
+    }
+    Ok(uuid)
+}
+
 /// Resolve every locked build to a granted patch of the wired family whose
 /// digest matches both its registry and any checksum in the lock.
 pub async fn hosted_build_records(
@@ -619,12 +663,14 @@ pub async fn hosted_build_records(
         .search_patches_by_package(crate::utils::purl::strip_purl_qualifiers(purl))
         .await
         .map_err(|_| "gem patch search failed")?;
-    let mut uuids: Vec<_> = found
+    let searched: HashMap<&str, Option<String>> = found
         .patches
         .iter()
-        .filter(|p| gem_of(&p.purl).is_some_and(|(g, _)| g == gem))
-        .map(|p| p.uuid.clone())
+        .filter_map(|p| Some((p.uuid.as_str(), gem_of(&p.purl)?)))
+        .filter(|(_, (named, _))| *named == gem)
+        .map(|(uuid, (_, platform))| (uuid, platform))
         .collect();
+    let mut uuids: Vec<String> = searched.keys().map(|uuid| (*uuid).to_owned()).collect();
     uuids.push(wired.to_owned());
     uuids.sort();
     uuids.dedup();
@@ -648,25 +694,8 @@ pub async fn hosted_build_records(
                     b.token
                 ));
             }
-            let mut matches = refs.iter().filter(|(uuid, r)| {
-                usable(uuid, &refs)
-                    && family_of(uuid, &refs) == family_of(wired, &refs)
-                    && r.purl
-                        .as_deref()
-                        .and_then(gem_of)
-                        .is_some_and(|(g, p)| g == gem && p == b.platform)
-                    && r.registry_override
-                        .as_ref()
-                        .and_then(|o| o.identifiers.gem_checksum_sha256.as_deref())
-                        == Some(&digest)
-            });
-            let (uuid, _) = matches
-                .next()
-                .ok_or_else(|| format!("no granted patch matches {}", b.token))?;
-            if matches.next().is_some() {
-                return Err(format!("ambiguous patches for {}", b.token));
-            }
-            Ok((uuid.clone(), b.pin.clone()))
+            let uuid = locked_build_patch(b, &digest, &gem, wired, &refs, &searched)?;
+            Ok((uuid.to_owned(), b.pin.clone()))
         })
         .collect()
 }
@@ -1407,5 +1436,161 @@ mod tests {
         lock.choose(&mut offers, &references, &RecordedIndex::default());
         assert_eq!(offers.selected[RUBY].uuid, SRC_A);
         assert_eq!(offers.selected[LINUX].uuid, A_LINUX);
+    }
+
+    /// A granted gem reference with `purl` and the sha256 of its gem.
+    fn gem_reference(purl: &str, source: Option<&str>, sha256: &str) -> PackageVendorResult {
+        serde_json::from_value(serde_json::json!({
+            "status": "granted",
+            "purl": purl,
+            "rebuiltFromUuid": source,
+            "registryOverride": {
+                "kind": "rubygems-compact-index",
+                "indexUrl": "https://patch.example/patch-registry/gem/t/u/",
+                "identifiers": {
+                    "name": "nokogiri",
+                    "version": "1.19.3",
+                    "gemChecksumSha256": sha256,
+                }
+            },
+        }))
+        .unwrap()
+    }
+
+    fn locked_build(platform: Option<&str>) -> HostedGemBuild {
+        HostedGemBuild {
+            token: match platform {
+                Some(platform) => format!("1.19.3-{platform}"),
+                None => "1.19.3".to_string(),
+            },
+            platform: platform.map(str::to_string),
+            pin: None,
+        }
+    }
+
+    /// The references of fix A as the patch service states them: the purl
+    /// of every reference names the gem alone, the platform patch's
+    /// included. `qualified` gives each its patch's own purl instead.
+    fn fix_a_references(qualified: bool) -> HashMap<String, PackageVendorResult> {
+        let purl = |own: &str| match qualified {
+            true => own.to_string(),
+            false => "pkg:gem/nokogiri@1.19.3".to_string(),
+        };
+        HashMap::from([
+            (
+                SRC_A.to_string(),
+                gem_reference(&purl(RUBY), None, "sha-ruby"),
+            ),
+            (
+                A_LINUX.to_string(),
+                gem_reference(&purl(LINUX), Some(SRC_A), "sha-linux"),
+            ),
+            (
+                A_DARWIN.to_string(),
+                gem_reference(&purl(DARWIN), Some(SRC_A), "sha-darwin"),
+            ),
+        ])
+    }
+
+    fn searched_platforms(found: &[PatchSearchResult]) -> HashMap<&str, Option<String>> {
+        found
+            .iter()
+            .map(|p| (p.uuid.as_str(), gem_of(&p.purl).unwrap().1))
+            .collect()
+    }
+
+    /// A locked build is matched to the patch of its own platform whether
+    /// the package reference names that platform in its purl or leaves it
+    /// out: the patch service states the gem alone there, and the search
+    /// is what says which platform a patch is for.
+    #[test]
+    fn a_locked_build_finds_its_patch_when_the_reference_purl_names_no_platform() {
+        let gem = ("nokogiri".to_string(), "1.19.3".to_string());
+        let found = fix_a();
+        let searched = searched_platforms(&found);
+        for qualified in [false, true] {
+            let refs = fix_a_references(qualified);
+            for (platform, digest, uuid) in [
+                (Some("x86_64-linux-gnu"), "sha-linux", A_LINUX),
+                (Some("arm64-darwin"), "sha-darwin", A_DARWIN),
+                (None, "sha-ruby", SRC_A),
+            ] {
+                assert_eq!(
+                    locked_build_patch(
+                        &locked_build(platform),
+                        digest,
+                        &gem,
+                        SRC_A,
+                        &refs,
+                        &searched
+                    ),
+                    Ok(uuid),
+                    "{platform:?}, qualified reference purls: {qualified}"
+                );
+            }
+            // The registry lists another gem for the build than any patch
+            // of the fix states: nothing is attested by a guess.
+            assert_eq!(
+                locked_build_patch(
+                    &locked_build(Some("x86_64-linux-gnu")),
+                    "sha-darwin",
+                    &gem,
+                    SRC_A,
+                    &refs,
+                    &searched
+                ),
+                Err("no granted patch matches 1.19.3-x86_64-linux-gnu".to_string())
+            );
+        }
+    }
+
+    /// A patch the search does not list (one that is no longer on offer)
+    /// is placed by its reference's purl, and a reference that names
+    /// another gem is no patch of this one.
+    #[test]
+    fn a_patch_the_search_does_not_list_is_placed_by_its_reference() {
+        let gem = ("nokogiri".to_string(), "1.19.3".to_string());
+        let refs = fix_a_references(true);
+        let none = HashMap::new();
+        assert_eq!(
+            locked_build_patch(
+                &locked_build(Some("x86_64-linux-gnu")),
+                "sha-linux",
+                &gem,
+                SRC_A,
+                &refs,
+                &none
+            ),
+            Ok(A_LINUX)
+        );
+        let mut other = refs.clone();
+        other.insert(
+            A_LINUX.to_string(),
+            gem_reference(
+                "pkg:gem/racc@1.19.3?platform=x86_64-linux-gnu",
+                Some(SRC_A),
+                "sha-linux",
+            ),
+        );
+        assert!(locked_build_patch(
+            &locked_build(Some("x86_64-linux-gnu")),
+            "sha-linux",
+            &gem,
+            SRC_A,
+            &other,
+            &none
+        )
+        .is_err());
+        // With bare purls and no search, a platform build has no patch
+        // that says it is for that platform.
+        assert!(locked_build_patch(
+            &locked_build(Some("x86_64-linux-gnu")),
+            "sha-linux",
+            &gem,
+            SRC_A,
+            &fix_a_references(false),
+            &none
+        )
+        .is_err());
     }
 }

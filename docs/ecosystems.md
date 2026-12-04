@@ -5493,9 +5493,11 @@ such gem) and moves the gem only when the registry serves every locked build wit
 the lock is about to pin. `bundle install` then fetches the one patched platform gem of the
 machine it runs on and compiles nothing, in frozen and deployment mode too. The run reports each
 locked build under its own patch: `--json` has one `applied` event per build, and the run's
-`--vex` attests each build by its own patch UUID. A later `socket-patch vex` reads the lock,
-which holds the one registry: it attests the gem by the patch that registry belongs to, the
-ruby gem's.
+`--vex` attests each build by its own patch UUID. A later `socket-patch vex` does the same. The
+lock holds the one registry, so the command asks the patch service which patch each locked build
+belongs to (it needs the network for such a gem). It checks the build this machine installed
+against that build's own patch, and attests the builds this machine does not install from the
+lock's pin. While the installed build fails its check, it attests no build of the gem.
 
 When the patch of the ruby gem is not available to the run (it is not offered to the
 organisation, say) while every locked build has its own, the gem is moved all the same: any
