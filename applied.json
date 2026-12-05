@@ -112,7 +112,8 @@
   "20261201T132251Z-janitor.json",
   "20261202T132159Z-janitor.json",
   "20261203T132010Z-janitor.json",
-  "20261204T132600Z-janitor.json"
+  "20261204T132600Z-janitor.json",
+  "20261205T132004Z-janitor.json"
  ],
  "failed": {
   "00000000T000000Z-bridge-test.json": [
