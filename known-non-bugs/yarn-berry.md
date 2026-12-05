@@ -110,3 +110,4 @@ One line per item. Moved from state/yarn-berry.md on 2026-11-27 (runs 1-48); app
 - `vex -o <file>` is `--org`; the output flag is `-O` (run 50).
 - A member's same-name `https:` tarball-URL copy of the patched package beside a registry `npm:` entry is refused by hosted (`unsupported_protocol` + `shared_descriptor`, nothing pinned) and vendored. That's the same fail-closed rule as the `file:` copy (run 52, v5.2.0).
 - A `package.json` with a UTF-8 BOM is rejected by yarn 4 itself ("Invalid package.json"); only `.yarnrc.yml` BOM is a real shape, and it passes (run 52).
+- A hosted tarball that fails its published sha512 is a `skipped` event (`npm_manifest_unavailable`) and the scan exits 0. That is documented (docs/ecosystems.md), not a bug (run 53).
