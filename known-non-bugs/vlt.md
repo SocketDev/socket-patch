@@ -77,3 +77,5 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - vlt (1.9.0) extracts every tarball file at 0644 under umask 022, so an agent permissions-only patch (`mode`, #2433) finds nothing to tighten on vlt (2026-12-03).
 - A hosted scan killed (SIGKILL) between the lock rewrite and the heal leaves pins plus pristine copies that a plain `vlt install` keeps; `vex` refuses them (exit 1) and a re-run of the scan heals. An unavoidable kill window, not a bug (2026-12-03).
 - After the hosted "use agent mode" hint for a named-registry dep, every agent run warns `hosted_wiring_retained` for the hosted packages; documented in docs/ecosystems.md (2026-12-03).
+- A SIGKILLed vendored scan's leftover `.socket-stage-*` temp files after journal replay are #2337 (open, cross-PM); `vendor --check` not replaying a pending journal is #809 (closed not_planned). Don't re-file (2026-12-05).
+- `vlt build` right after a hosted scan reports "No packages needed building" and leaves node_modules incomplete; the scan already warns to run `vlt install` / `vlt ci` (2026-12-05).
