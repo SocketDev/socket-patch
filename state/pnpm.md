@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled pnpm bug-hunt routine (label pm:pnpm).
 
-Last run: 2026-12-04 (run 58), main `d987721` (5.2.0 release commit, not yet tagged), release v5.1.0, newest pnpm 12.26.0 (`latest`; 11.29.0, 10.34.9, 9.15.9, 8.15.9, 7.33.7 latest per major).
+Last run: 2026-12-05 (run 59), main `cd7c5c5` (v5.2.0 tagged at `d987721`; since then gem-only commits), release v5.2.0, newest pnpm 12.27.0 (`next-12`; `latest` 12.26.0; 11.29.0, 10.34.9, 9.15.9, 8.15.9, 7.33.7 latest per major).
 
 Method (since run 51): agent = real npmjs packages + hand-staged `.socket/` + `apply --offline` (stage only the after blob, so offline rollback of an applied patch needs the before blob too); vendored = local uncommitted test that starts `prebuilt_common::Server::project` and exports `SOCKET_VENDOR_URL` (running the issue-embedded mock is blocked by the sandbox); hosted = `e2e_redirect_pnpm_build pnpm_pinned_matrix` with `SOCKET_PATCH_PNPM_E2E_BIN`. Vendored lock-off cells (run 58): vendor via the fixture server, copy the committable files, mutate the config, install from an empty store, then `vex --offline -O` (`-o` is `--org`). Earlier method: real pnpm installs on Linux against a local Python stand-in for the patch server and npm registry, modeled on the registry-route legs of `crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs` (packages `leaf`, `mid`→`leaf`, `host`, `peer-user` (peer `host`, dep `leaf`); patches A=`leaf` uuid `aaaaaaaa-…`, B=`peer-user` uuid `bbbbbbbb-…`, grants with `npmRegistryUrl`). The script is embedded in #2263. Set `SOCKET_PATCH_SERVER_URL` and `SOCKET_NPM_REGISTRY` to the mock, strip proxy env for pnpm 12, use `--store-dir` per step. Oracle: marker at the top of `index.js` after a fresh-clone `--frozen-lockfile` install from an empty store. Release focus: cells last tested before 2026-11-11 count as untested.
 
@@ -10,7 +10,7 @@ One row per workflow; "≤10-18" = last passed by 2026-10-18 on 5.0.x/main of th
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Common path: scan → fresh frozen install → vex → rollback byte-exact | pass 10.34.9 / 11.29.0 / 12.25.1 workspace (12-03, warm store stays clean); 12.26.0 (12-02); 9.15.9 (11-27) | pass pinned matrix 10.4.1 / 10.5.1 / 11.0.2 / 12.25.1 (12-03); 12.26.0 (12-02); 9.15.9 / 10.34.9 / 11.29.0 (11-27) | pass pinned matrix 10.4.1 / 10.5.1 / 11.0.2 / 12.25.1 (12-03); registry route 12.26.0 all `pnpm12_*` legs (12-02); 11.20.0 / 11.29.0 (11-26); trustLockfile path ≤10-18 |
+| Common path: scan → fresh frozen install → vex → rollback byte-exact | pass 12.27.0 (12-05); 10.34.9 / 11.29.0 / 12.25.1 workspace (12-03, warm store stays clean); 12.26.0 (12-02); 9.15.9 (11-27) | pass pinned matrix 12.27.0 (12-05), incl. `remove` / `add` / `add -D` in-place lock updates with overrides; 10.4.1 / 10.5.1 / 11.0.2 / 12.25.1 (12-03); 12.26.0 (12-02); 9.15.9 / 10.34.9 / 11.29.0 (11-27) | pass pinned matrix + all `pnpm12_*` legs 12.27.0 (12-05); pinned 10.4.1 / 10.5.1 / 11.0.2 / 12.25.1 (12-03); registry route 12.26.0 all `pnpm12_*` legs (12-02); 11.20.0 / 11.29.0 (11-26); trustLockfile path ≤10-18 |
 | Registry route: re-lock byte-identical, `update`, `dedupe` keep patch | n/a | n/a | pass 11.20.0 / 11.29.0 / 12.23.0 (11-26) |
 | Registry route: `remove` one patch, `repair --offline` after `pnpm remove` | n/a | n/a | pass 11.29.0 / 12.23.0 (11-26) |
 | Registry route: `packageManager` with `+sha512.` suffix | n/a | n/a | pass 12.23.0 (11-26) |
@@ -23,21 +23,21 @@ One row per workflow; "≤10-18" = last passed by 2026-10-18 on 5.0.x/main of th
 | Legacy locks (shrinkwrap.yaml, 5.x, 6.0) on pnpm 2–8 | n/a (agent ignores the lock) | pass pinned matrix 7.33.7 / 8.15.9 (11-28); pnpm 1–6 untested | pass pinned matrix incl. workspace peer instances 7.33.7 / 8.15.9 (11-28); pnpm 1–6 untested |
 | Rush / subspaces | untested (≤10-18) | n/a | untested (≤10-18) |
 | `patchedDependencies`, aliases, peer-suffixed, injected | patchedDependencies: `user_patch_conflict` refusal, `--allow-patch-conflicts` apply + vex, store clean pass 10.34.9 / 12.23.0 (11-28); `npm:` aliases (alias + direct, alias-only) apply / vex / rollback pass 12.23.0 (11-29); injected (`dependenciesMeta`) apply / check / vex pass 12.23.0 (11-30); peer-suffixed instances (react 17 / 18), also with `virtualStoreDirMaxLength: 40` hashed entry names: both copies patched, store clean, vex, byte-exact rollback pass 10.34.9 / 12.25.1 (12-03); variants reached from different importers: phantom `already_patched` / `already_original` events #2495 (10.34.9 / 12.26.0, also on v5.1.0); `link:` dep with its own `node_modules` pass 12.26.0 (12-04) | injected pass 11.29.0 / 12.23.0, 10.34.9 upstream lock bug (11-30); rest untested (≤10-18) | untested (≤10-18) |
-| Build approvals (`allowBuilds`, `onlyBuiltDependencies`) | n/a | pass 10.30.0 / 10.34.9 / 11.5.2 / 11.5.3 / 11.29.0 / 12.23.0: block, quoted, `name@ver` keys, CRLF file, `package.json#pnpm`; flow style gives `vendor_pnpm_build_approval_lost` and its remedy works (11-28); `allowBuilds` 12.26.0 (12-02) | pass 12.25.1 (12-02, #2420): pins by `packageManager` / `devEngines` / `engines`, `name@ver` key, denial, CRLF + `packages:`, quoted key, comments, 4-space indent; 12.26.0 official legs |
+| Build approvals (`allowBuilds`, `onlyBuiltDependencies`) | n/a | pass 10.30.0 / 10.34.9 / 11.5.2 / 11.5.3 / 11.29.0 / 12.23.0: block, quoted, `name@ver` keys, CRLF file, `package.json#pnpm`; flow style gives `vendor_pnpm_build_approval_lost` and its remedy works (11-28); `allowBuilds` 12.26.0 (12-02) | pass 12.27.0 / 11.29.0 (12-05): transitive, member, member-transitive built package; keys `name`, `name@ver`, `name@a || b`; denial; flow / own `overrides` of it / mixed true+false fall back to trust with a reason; BOM / CRLF workspace file. 12.25.1 (12-02, #2420): pins by `packageManager` / `devEngines` / `engines`, `name@ver` key, denial, CRLF + `packages:`, quoted key, comments, 4-space indent; 12.26.0 official legs |
 | CRLF-shebang bins (#1756 family) | fail #2352 on 12.x (pnpm 12 keeps CRLF; rollback rewrites / not byte-exact, `apply --check` false fail); pass 9.15.9 / 10.34.9 / 11.0.0 / 11.29.0 apply, vex, byte-exact rollback (11-29) | pass registry pkg 10.34.9 / 11.29.0 / 12.23.0: vendor, re-run, `--check`, vex (source + fresh frozen), bin runs, revert (11-30) | untested |
 | `-g` global install | untested (≤10-18, Linux only) | n/a | n/a |
 | macOS / Windows | probes switched off (INSTRUCTIONS.md) | — | — |
 
 ## Backlog
 
-1. Hosted build approvals beyond the root dependency: a transitive built package, a workspace member's dependency, and supersede A→A' on 12.26.0; hosted CRLF-shebang bin on 11.29.0 / 12.26.0 (`routed_package_keeps_its_approved_install_script` harness).
-2. #2353 store-liveness walk, rest: `pnpm install --filter` partial installs, a member outside the root (`../shared`), after `pnpm add` of another version (`link:` dep passed in run 58).
-3. Hosted route edge shapes on 12.26.0 / 11.29.0: `sharedWorkspaceLockfile: false` members, scoped package, user's own `namedRegistries` / `overrides`, a pin that drops below 11.20.
+1. #2353 store-liveness walk, rest: `pnpm install --filter` partial installs, a member outside the root (`../shared`), after `pnpm add` of another version (`link:` dep passed in run 58).
+2. Hosted route edge shapes on 12.27.0 / 11.29.0: `sharedWorkspaceLockfile: false` members, scoped package, a pin that drops below 11.20 (build approvals and user `overrides` passed run 59).
+3. Hosted CRLF-shebang bin on 11.29.0 / 12.27.0.
 4. Vendored lock-off with a `packageManager` pin that differs from `.modules.yaml` (10.4.1 pin, 10.34.9 installed, and a pnpm 11 pin), a contract case not run yet.
-5. Re-verify #2264, #2298, #2352, #2391, #2495 once a fix lands (none merged as of `d987721`).
+5. Re-verify #2264, #2298, #2352, #2391, #2495 once a fix lands (none merged as of `cd7c5c5`).
 6. Re-verify closed #1619 (hosted scoped `tarball:` rollback on 12.0–12.12) on main with real pnpm.
 7. Pinned matrix for pnpm 1–6 (needs Node 10 / 16) on main; pnpm 7/8 vendored moved checkout.
-8. Rush / subspace locks on 12.26, `--frozen-lockfile` / `--offline`.
+8. Rush / subspace locks on 12.27, `--frozen-lockfile` / `--offline`.
 
 
 ## Known non-bugs
