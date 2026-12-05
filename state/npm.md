@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled npm bug-hunt routine (label pm:npm).
 
-Last run: 2026-12-04, main `d987721` (= v5.2.0), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
+Last run: 2026-12-05, main `cd7c5c5` (v5.2.0 + 2 gem commits), release v5.2.0, newest npm 12.2.3 (next-11 11.21.3, next-10 10.9.11).
 
 Compacted 2026-11-26 from a 110 KB file (runs 1-65 kept in branch history; per-run notes are in `entries/npm/`). Open npm bughunt issues: #2275, #2304, #2331, #2358, #2379, #2476, #2502 (also tracked: #2341 shared `vex` wording, #2423 non-bughunt). Every `#N` below is closed unless marked open.
 
@@ -10,7 +10,7 @@ Linux unless noted. Every cell is a real npm install. Hosted and agent/vendored 
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Common-path cycle, npm 12.2.3 / Node 22 | pass 12.2.3 (2026-12-02, main `6280589`) | pass 12.2.3 (2026-12-02; `vendor --check`) | pass 12.2.3 (2026-12-02; rollback removes the `.npmrc` it created) |
+| Common-path cycle, npm 12.2.3 / Node 22 | pass 12.2.3 (2026-12-05, main `cd7c5c5`) | pass 12.2.3 (2026-12-05) | pass 12.2.3 (2026-12-05; rollback removes the `.npmrc` it created, keeps an appended line with `npm_allow_remote_left`) |
 | Common-path cycle, npm 10.9.9 | pass 10.9.9 (2026-12-02) | pass 10.9.9 (2026-12-02) | pass 10.9.9 (2026-12-02) |
 | `omit-lockfile-registry-resolved=true` + `npm install` (8.19.4 / 10.9.9 / 11.21.3 / 12.2.3) | n/a | **fail #2331** (open; `file:` resolved stripped, cold `npm ci` EINTEGRITY, no warning; v5.1.0 too) | warned (#1871, documented); remedy it names is #2331 |
 | Common-path cycle, npm 11.21.3 | pass 11.21.3 (2026-12-02) | pass 11.21.3 (2026-12-02) | pass 11.21.3 (2026-12-02) |
@@ -18,7 +18,7 @@ Linux unless noted. Every cell is a real npm install. Hosted and agent/vendored 
 | Common-path cycle, npm 8.19.4 (v2 lock) | pass 8.19.4 (2026-12-02) | pass 8.19.4 (2026-12-02) | pass 8.19.4 (2026-12-02) |
 | Common-path cycle, npm 6.14.18 (v1 lock) | pass (2026-12-02) | refused (documented, 2026-12-02) | pass warm cache (2026-12-02); cold-cache EINTEGRITY + `redirect_npm_legacy_client` (documented, 11-27) |
 | Scoped + VEX products (#2243) | n/a | n/a | pass 12.2.3 (2026-11-26): scoped `@tootallnate/once` + alias `lp@npm:left-pad` products named by Socket purl (`@`, not `%40`); scanner match unverified |
-| Patch mirror (`SOCKET_PATCH_MIRROR_URL`, #2180) | n/a | pass 10.9.9 (2026-12-04): hosted mirror pins → `scan --mode vendored` takeover → `npm ci` patched, `vex`, `vendor --check`, `rollback`, `npm ci` upstream; vendor download reads the patch server (documented) | pass 12.2.3 (2026-11-26): pins under the base, `npm ci` via mirror, `vex`, re-run no-op, re-pin from patch server, `rollback`; 403 → `redirect_mirror_unverified`, 404 → `redirect_mirror_unavailable` |
+| Patch mirror (`SOCKET_PATCH_MIRROR_URL`, #2180) | n/a | pass 10.9.9 (2026-12-04): hosted mirror pins → `scan --mode vendored` takeover → `npm ci` patched, `vex`, `vendor --check`, `rollback`, `npm ci` upstream; vendor download reads the patch server (documented) | pass 12.2.3 (2026-11-26): pins under the base, `npm ci` via mirror, `vex`, re-run no-op, re-pin from patch server, `rollback`; 403 → `redirect_mirror_unverified`, 404 → `redirect_mirror_unavailable`; 12.2.3 (2026-12-05): authenticated mirror (`.npmrc` `//host/:_auth`, with and without `SOCKET_PATCH_MIRROR_AUTHORIZATION` → 401 `redirect_mirror_unverified`), `allow-remote=root` (direct deps) and `replace-registry-host=always` (warned, E404, documented) |
 | Workspaces, root scan, 2 members (npm 12.2.3) | pass (2026-11-26) | pass (2026-11-26) | pass (2026-11-26) |
 | Workspaces: member dir (unhoisted copy), root cycle on a nested member copy | agent pass (2026-11-27) | member refused, root pass (2026-11-27) | member `redirect_workspace_lockfile_elsewhere`, root pass (2026-11-27) |
 | Workspaces: hidden `.github/actions/x` + `build/y` members, 12.2.3 | pass (2026-11-28) | pass (2026-11-28) | pass (2026-11-28) |
@@ -27,8 +27,10 @@ Linux unless noted. Every cell is a real npm install. Hosted and agent/vendored 
 | npm 12 `allow-remote=root` (transitive pin) / `allowScripts` (#1595) / `allow-file` (#969) | n/a | `allowScripts`, `allow-file` pass before 11-11 | `allow-remote=root` respected + warned, `npm ci` EALLOWREMOTE (documented; 2026-11-27) |
 | `overrides` (flat, `$ref`; alias / URL target #1965 before 11-11), fresh `npm ci` and `npm install` | n/a | pass 12.2.3 (2026-11-27) | pass 12.2.3 (2026-11-27) |
 | Aliases + scoped (`lp@npm:left-pad`, `@tootallnate/once`), 12.2.3 | pass (2026-11-26) | pass (2026-11-26) | pass (2026-11-26) |
+| Alias `lp@npm:left-pad` on an npm 7.24.2 v2 lock (legacy mirror node); npm 6.14.18 cold `npm ci` of the vendored lock | pass (2026-12-05) | pass (2026-12-05) | pass (2026-12-05) |
+| Workspace at a path with spaces + unicode (`proj ü x/packages/my app é`), 12.2.3, root cycle | pass (2026-12-05) | pass (2026-12-05) | pass (2026-12-05) |
 | Bundled deps (#1618) dependency-bundled copy, 12.2.3; `hasShrinkwrap` nested (#753) | patched (2026-11-28) | refused loudly, exit 1 (2026-11-28) | refused loudly, exit 0 (2026-11-28); `hasShrinkwrap` before 11-11 |
-| `install-strategy=linked` 12.2.3 (nested/shallow before 11-11) | pass (2026-11-28) | pass (2026-11-28) | pass (2026-11-28) |
+| `install-strategy=linked` / `nested` / `shallow` 12.2.3 (nested/shallow with a transitive patched copy) | pass (linked 2026-11-28; nested, shallow 2026-12-05) | pass (same) | pass (same) |
 | Lock layout CRLF / BOM+CRLF / tab; CRLF-shebang bins (#1756) | n/a | layouts pass 12.2.3 (2026-11-27); bins before 11-11 | layouts pass 12.2.3 (2026-11-27); bins before 11-11 |
 | Unreadable vendor ledger (merge conflict in `state.json`) | n/a | **fail #2275** (open; remedy loop vex → vendor → repair; v5.1.0 too) | n/a |
 | `vex --grype-config` (#2252) | n/a | n/a | pass 12.2.3 (2026-11-26: created, then removed after rollback) |
@@ -58,15 +60,15 @@ Linux unless noted. Every cell is a real npm install. Hosted and agent/vendored 
 
 ## Backlog
 
-1. Re-check #2502, #2476, #2379, #2358, #2331, #2304 and #2275 when fixed (#2331 re-run 2026-12-04 on `d987721`: still EINTEGRITY; next re-triage #2358, #2379).
-2. Patch mirror on npm 12: `allow-remote=root` with a mirror host; mirror needing `.npmrc` `//<host>/:_auth` (npm ci through an authenticated mirror); `redirect_mirror_unverified` on 401.
+1. Re-check #2502, #2476, #2379, #2358, #2331, #2304 and #2275 when fixed (#2358, #2379 re-run 2026-12-05 on `cd7c5c5`: both still reproduce; next re-triage #2331, #2304).
+2. Patch mirror on npm 12 with `allow-remote=root` and a transitive pin; mirror on npm 7 / 8 v2 locks.
 3. VEX products (#2243): prove or rule out a Grype / Trivy miss for `pkg:npm/@scope/name` vs `%40scope` (the Grype binary was denied 2026-11-27; try Trivy / Syft).
-4. Remaining pre-11-11 cells: npm 12 `allowScripts` (needs a patched package with an install script), `hasShrinkwrap` nested, CRLF-shebang bins, `install-strategy=nested/shallow`.
+4. Remaining pre-11-11 cells: npm 12 `allowScripts` (needs a patched package with an install script), `hasShrinkwrap` nested, CRLF-shebang bins.
 5. v4 postinstall hook with vendored mode; `vex -g` + `--product` vs global-only packages after #2502 is fixed.
 6. Archive limits (#2410) on npm vendored: a large real package (>64 MiB unpacked) vendored and checked.
 7. Git dep in agent mode on npm 8 / 10; npm 6 hosted cold cache re-run on the new main.
 
-Mock tip: rebuild the mock from the wiremock fixtures in `crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs` (batch, view, blob, package, and the npm version document under `npmRegistryUrl`). The hosted mock must be passed as `--patch-server-url` as well as `--api-url`, or lockfile discovery (`vex`, `rollback`) doesn't recognize the pins ("No patches in this project").
+Mock tip: the 2026-12-05 run's Python mock (batch / view / blob / package / tarball routes, marker patch built from the real npm tarball, gzip mtime=0, `sha512-` prefixed SRI) plus a base-path Basic-auth mirror proxy took ~15 min to rewrite; rebuild the mock from the wiremock fixtures in `crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs` (batch, view, blob, package, and the npm version document under `npmRegistryUrl`). The hosted mock must be passed as `--patch-server-url` as well as `--api-url`, or lockfile discovery (`vex`, `rollback`) doesn't recognize the pins ("No patches in this project").
 
 ## Known non-bugs
 
@@ -82,4 +84,5 @@ Full list: `known-non-bugs/npm.md` (search it with `git grep`). Most likely to b
 - Hosted `rollback` reads the version document only from the default registry, not a project `.npmrc` `registry=`.
 - Agent mode: `npm ci` reinstalls upstream bytes; `apply` re-patches. Not a bug.
 - npm ignores upper-case `.npmrc` keys (`ALLOW-REMOTE=none`), so hosted scan appending `allow-remote=all` beside one is correct.
+- `vex` / `list` / `scan` / `apply` from a workspace member dir see nothing when the lock and `.socket/` are at the root (cwd-scoped).
 - `report` / `rollback` match registry names, not an npm alias name (`lp`); the error says to use the UUID.

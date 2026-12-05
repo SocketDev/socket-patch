@@ -164,3 +164,5 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - Hosted `rollback` of a pin whose original `resolved` carried userinfo (`https://ci:pw@registry.npmjs.org/...`) restores the canonical registry URL without it: same as the default-registry rollback rule; `npm ci` still works (2026-12-03).
 - `vex` with no `node_modules` attests a hosted pin from the lock alone (CLI_CONTRACT "With nothing installed … attests from that pin"; 2026-12-04).
 - A mirrored hosted pin is not a patch for a run without `SOCKET_PATCH_MIRROR_URL` (`vex`: "No patches in this project"), and vendoring over mirror pins downloads from the patch server (CLI_CONTRACT "Patch mirror"; 2026-12-04).
+- `vex` / `list` from a workspace member directory say "No patches in this project" (exit 2) when the lock and `.socket/` live at the workspace root: discovery is cwd-scoped, same as `scan` / `apply` (npm 12.2.3, 2026-12-05).
+- Hosted pins under `replace-registry-host=always` (patch server or patch mirror): scan warns `redirect_npm_replace_registry_host` and `npm ci` fails E404, as CLI_CONTRACT documents (npm 12.2.3, 2026-12-05).
