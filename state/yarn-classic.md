@@ -1,20 +1,24 @@
 [agent] Progress ledger for the scheduled Yarn classic (1.x) bug-hunt routine (label pm:yarn-classic).
 
-Last run: 2026-12-04 (run 50), main `d987721` (= tag v5.2.0), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` issues: #2511 (new: vendored on yarn ≤ 1.6), #2341 (still reproduces on `d987721`), #691 (`agent:needs-human`).
+Last run: 2026-12-06 (run 51), main `cd7c5c5` (v5.2.0 + 2 gem-only commits), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` issues: #2511 (also via `.yarnrc yarn-path`, commented 2026-12-06), #2341 (still reproduces on `cd7c5c5`), #691 (`agent:needs-human`).
 
 ## Coverage matrix
 
-H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = agent (`scan --mode agent`, then `apply` after each fresh install; `setup` was removed in v5). Every cell runs: install, scan, fresh-checkout `yarn install --frozen-lockfile` on a cold cache, patched bytes loaded, `vex -O` attests `not_affected` naming `pkg:npm/left-pad@1.3.0`, `rollback`, then another fresh frozen install (unpatched). Local mock patch API (see known-non-bugs "Run-50 harness"). Linux only (probe workflows are switched off). CI's `yarn-classic-matrix` (1.0.2, 1.6.0, 1.7.0, 1.9.4, 1.10.1, 1.22.22) is green on the 2026-11-25 and 11-26 nightlies.
+H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = agent (`scan --mode agent`, then `apply` after each fresh install; `setup` was removed in v5). Every cell runs: install, scan, fresh-checkout `yarn install --frozen-lockfile` on a cold cache, patched bytes loaded, `vex -O` attests `not_affected` naming `pkg:npm/left-pad@1.3.0`, `rollback`, then another fresh frozen install (unpatched). Local mock patch API (see known-non-bugs "Run-51 harness"). Linux only (probe workflows are switched off). CI's `yarn-classic-matrix` (1.0.2, 1.6.0, 1.7.0, 1.9.4, 1.10.1, 1.22.22) is green on the 2026-11-25 and 11-26 nightlies.
 
 | workflow | H | V | A |
 | --- | --- | --- | --- |
-| Single dep, common path | pass 1.0.2 / 1.10.1 / 1.22.22 (2026-12-04, v5.2.0), 1.7.0 (2026-12-02), 1.9.4 (2026-11-28) | pass 1.7.0 / 1.10.1 / 1.22.22 (2026-12-04); 1.0.2 / 1.6.0 install nothing, no warning: #2511 | pass 1.0.2 / 1.10.1 / 1.22.22 (2026-12-04) |
+| Single dep, common path | pass 1.22.22 (2026-12-06), 1.0.2 / 1.10.1 (2026-12-04), 1.7.0 (2026-12-02) | pass 1.22.22 (2026-12-06), 1.7.0 / 1.10.1 (2026-12-04); 1.0.2 / 1.6.0 (and `yarn-path` → 1.6.0) install nothing, no warning: #2511 | pass 1.22.22 (2026-12-06), 1.0.2 / 1.10.1 (2026-12-04) |
+| `.yarnrc yarn-path` → yarn 1.6.0 release file (global 1.22.22) | pass 1.22.22 (2026-12-06) | fail #2511 (2026-12-06) | pass 1.22.22 (2026-12-06) |
+| devDependency + `--frozen-lockfile --production` | pass 1.22.22 (2026-12-06) | pass 1.22.22 (2026-12-06) | pass 1.22.22 (2026-12-06) |
+| `yarn check` / `--integrity` / `--verify-tree` after scan | pass 1.22.22, ws 1.9.4 (2026-12-06) | pass 1.22.22, ws 1.9.4 (2026-12-06) | pass 1.22.22 (2026-12-06) |
 | Workspaces (`^1.3.0` + `1.3.0` merged block; member on another version `~1.1.0` left alone) | pass 1.7.0 / 1.9.4 / 1.10.1 (2026-12-04), 1.22.22 (2026-12-02) | pass 1.7.0 / 1.9.4 / 1.10.1 (2026-12-04), 1.22.22 (2026-12-02); member-dir install: #691 | pass 1.7.0 / 1.9.4 / 1.10.1 (2026-12-04), 1.22.22 (2026-12-02) |
 | CRLF / BOM / CRLF+BOM yarn.lock (incl. workspace + member `file:` copy) | pass 1.22.22 (2026-12-04), ws+CRLF 1.7.0 / 1.9.4 (2026-12-04); `file:` shape vex = #2341 | pass 1.22.22, ws+CRLF 1.7.0 / 1.9.4 (2026-12-04; rollback byte-for-byte) | pass 1.22.22, ws+CRLF 1.7.0 / 1.9.4 (2026-12-04) |
-| `resolutions` forcing the patched version | pass 1.7.0 / 1.10.1 / 1.22.22 (2026-11-26) | pass 1.7.0 / 1.10.1 / 1.22.22 (2026-11-26) | pass 1.22.22 (2026-11-26) |
+| `resolutions` forcing the patched version (single; + workspaces with members on `~1.1.0` / `^1.2.0`) | pass ws 1.7.0 / 1.9.4 / 1.22.22 (2026-12-06), single 1.7.0 / 1.10.1 / 1.22.22 (2026-11-26) | pass ws 1.7.0 / 1.9.4 / 1.22.22 (2026-12-06), single 1.7.0 / 1.10.1 / 1.22.22 (2026-11-26) | pass ws 1.7.0 / 1.9.4 / 1.22.22 (2026-12-06) |
 | `npm:` alias (alias only / alias + direct / + CRLF / in a workspace member) | refused `redirect_yarn_classic_alias_skipped`, vex omits (`patched_ref_unattributable`, documented) 1.22.22 (2026-12-04) | pass 1.22.22 incl. CRLF + member (2026-12-04) | pass 1.22.22 incl. CRLF + member (2026-12-04) |
 | Offline mirror (`.yarnrc`, user `~/.yarnrc`, `.npmrc`, env; pruning) + `yarn add` + rollback | refused `redirect_yarn_classic_offline_mirror` in all four 1.22.22 (2026-11-28) | pass 1.7.0 incl. `--offline` (2026-12-04), 1.10.1 / 1.22.22 (2026-11-26) | pass 1.22.22 (2026-11-28) |
-| Re-run idempotency + mode switch H→V→A→H→rollback | pass 1.22.22 (2026-12-04: re-run `applied` with `details.pinChanged: false`, lock unchanged) | pass 1.22.22 (2026-11-26) | pass (keeps vendored ownership) 1.22.22 (2026-11-26) |
+| Re-run idempotency + mode switch H→V→A→H→rollback | pass 1.7.0 / 1.9.4 (2026-12-06, lock without `integrity`), 1.22.22 (2026-12-04: re-run `applied`, `pinChanged: false`) | pass 1.7.0 / 1.9.4 (2026-12-06), 1.22.22 (2026-11-26) | pass (keeps vendored ownership) 1.7.0 / 1.9.4 (2026-12-06) |
+| `get <uuid> --mode X` on a CRLF workspace lock (sibling member on `~1.1.0`) | pass 1.22.22 (2026-12-06; CRLF kept, rollback byte-for-byte) | pass 1.7.0 / 1.22.22 (2026-12-06) | pass 1.22.22 (2026-12-06) |
 | `get <name>` / `list` / `remove <name>` | pass 1.22.22 (2026-11-26) | pass 1.22.22 (2026-11-26) | pass 1.22.22 (2026-11-26) |
 | git dep (alone / member git copy beside registry) | pass, skips `redirect_yarn_classic_git_skipped` 1.22.22 (2026-11-28); standalone vex remedy: #2341 | pass (git-only refuses `vendor_lock_entry_not_rewritable`) 1.22.22 (2026-11-28) | pass 1.22.22 (2026-11-28) |
 | Merge flows (patch branch × `yarn add` branch, both orders; range-change conflict resolved by yarn's lock auto-merge) | pass 1.22.22 (2026-12-02) | pass 1.22.22 (2026-12-02) | n/a |
@@ -28,11 +32,11 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 
 ## Backlog
 
-1. #2511 follow-up: if fixed, check the warning/refusal fires for `packageManager: yarn@1.0`–`1.6.x` and stays silent on 1.7.0+, and that hosted mode is still offered.
-2. `.yarnrc` `yarn-path` pointing at an old yarn 1.x with vendored wiring (another way the yarn version is knowable; #2511 context).
-3. `resolutions` + workspaces on 1.7.0 / 1.9.4 (resolutions only covered single-project so far).
-4. Mode switch H→V→A on 1.7.0 / 1.9.4 (a lock without `integrity`).
-5. `get <uuid> --mode hosted` / `--mode vendored` on a workspace with CRLF.
+1. #2511 follow-up: if fixed, check the warning/refusal fires for `packageManager: yarn@1.0`–`1.6.x` and for `.yarnrc yarn-path` → a 1.0–1.6 release file, stays silent on 1.7.0+, and that hosted mode is still offered.
+2. `engines.yarn` / `.yarnrc yarn-path` in a workspace member (does the vendored wiring respect a member-level rc?).
+3. Re-run the CRLF / BOM, `npm:` alias and offline-mirror cells on main once a yarn-touching commit lands (all last passed 2026-12-04 on v5.2.0).
+4. `resolutions` with a nested path (`"**/left-pad"`, `"a/left-pad"`) on 1.7.0 / 1.22.22.
+5. `yarn install --check-files` and `--force` after an agent `apply` (does yarn restore unpatched bytes; does `apply` re-patch).
 6. `vex --grype-config` with a yarn project (needs grype; generic, low priority).
 7. #691 (`agent:needs-human`): leave it alone unless a maintainer comments.
 
