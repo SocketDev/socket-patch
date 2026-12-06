@@ -3,7 +3,7 @@
 
 [agent] Rendered from `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Last updated 2026-12-06 · 123 runs under this charter · `main` at cd7c5c5._
+_Last updated 2026-12-06 · 124 runs under this charter · `main` at cd7c5c5._
 
 ### In flight
 | PR | Issue | State |
@@ -22,15 +22,15 @@ _Last updated 2026-12-06 · 123 runs under this charter · `main` at cd7c5c5._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 90 leads, L01 to L300 | — | in the entries | rejected (87) or already fixed (L05, L11, L12) |
+| 92 leads, L01 to L302 | — | in the entries | rejected (89) or already fixed (L05, L11, L12) |
 | 15 leads, L04 to L140 | — | named in the PRs | fixed (ten PRs, #2261 to #2445) |
 | L106, L136, #2448 | — | #2381, #2439 | in PR #2453, #2458, #2461 |
-| 23 leads, L119 to L296 | — | in the entries | filed as comments, #2312 to #2537 |
-| 43 leads, L08 to L272 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112 need a decision; the contract allows L27 to L29, L32, L35, L45. L130, L131 are in #2419 |
+| 25 leads, L119 to L304 | — | in the entries | filed as comments, #2312 to #2539 |
+| 44 leads, L08 to L305 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112 need a decision; the contract allows L27 to L29, L32, L35, L45. L130, L131 are in #2419 |
 | L22 | prune GC: no Go undo warning after it reverts a vendored Go module | CLI `vendor.rs` | filed #1910 |
 | other leads, L06 to L299 | — | in the issues | filed #2259 to #2539: in Next PR |
 
-Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; seven confirmed (in Next PR); 41 more out of charter. All open at 12-06 06:58Z seen.
+Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; seven confirmed (in Next PR); 41 more out of charter. All open at 12-06 08:57Z seen.
 
 ### Areas examined
 | Area | Date | `main` | Found |
@@ -41,22 +41,22 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 - Build with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once, `CARGO_TARGET_DIR` unset.
 - CI's clippy: `cargo clippy --locked --workspace --all-features -- -D warnings`. `--all-targets` fails there.
 - `--cwd` defaults to `.`: absolutize it before `ancestors()`; test via chdir under `#[serial]`. Run a path argument relative, as `.` and absolute, without `--cwd` (#2336).
-- Set `SOCKET_TELEMETRY_DISABLED=1 SOCKET_NO_CONFIG=1`. A patch API: `socket-patch-bench serve <pm>/hosted --bin <cli> --scale 0.02 --work-dir <dir>` builds a hosted project for 20 tools, no blobs; its env refuses outside registries; a dead `--api-url` asks the public proxy. Fixtures: a stand-in (`papi.py`: 11-29 14:55Z; wheels: `mkwheel2.py`, 12-05 02:55Z; tarballs: `mknpm2.py`, 04:55Z; windows: `papi3.py`, 12-06 00:55Z), proxies (11-29 10:55Z), global npm prefix (12-02 22:55Z), `outmatrix.py` (12-04 00:55Z), `mkberry.py` (12-05 08:55Z), `orders.py`, `rush-check.sh` (18:55Z), `after.py` (20:55Z), `after_npm.py` (22:55Z), offline .NET (12-05 00:55Z). PDM reaches loopback only with no proxy set.
-- Vendored: `vendor_ecosystem_fixtures` has ten projects (`scan` asks the public API); an ignored test holding `Server::project(<dir>)` open serves shell rows (12-01 08:55Z), behind `vproxy.py`, or an edited copy (12-06 02:55Z); Maven shapes: `vendor_jvm_cli.rs`'s `fixture()`, then a real `mvn` (11-30 04:55Z; hosted: 12-01 06:55Z). A test build rebuilds `target/debug/socket-patch`: copy it aside.
+- Set `SOCKET_TELEMETRY_DISABLED=1 SOCKET_NO_CONFIG=1`. A patch API: `socket-patch-bench serve <pm>/hosted --bin <cli> --scale 0.02 --work-dir <dir>` builds a hosted project for 20 tools, no blobs; its env refuses outside registries; a dead `--api-url` asks the public proxy. Fixtures: a stand-in (`papi.py`; wheels: `mkwheel2.py`; tarballs: `mknpm2.py`; windows: `papi3.py`; grep the entries), proxies (11-29 10:55Z), global npm prefix (12-02 22:55Z), `outmatrix.py`, `mkberry.py`, `orders.py`, `rush-check.sh`, `after.py`, `after_npm.py`, offline .NET (12-05 00:55Z). PDM reaches loopback only with no proxy set.
+- Vendored: `vendor_ecosystem_fixtures` has ten projects (`scan` asks the public API); an ignored test holding `Server::project(<dir>)` open serves shell rows (12-01 08:55Z), behind `vproxy.py`, or an edited copy (12-06 02:55Z), or a probe test in `e2e_vendor_<eco>_build.rs` (08:55Z); Maven shapes: `vendor_jvm_cli.rs`'s `fixture()`, then a real `mvn` (11-30 04:55Z; hosted: 12-01 06:55Z). A test build rebuilds `target/debug/socket-patch`: copy it aside.
 - For a test that can't fail, mutate production at the call site (#2267); trace which suites reach each gate (12-01 23:14Z); grep a handed-down flag's readers.
-- For a crash, stop the binary before each rename or unlink with the preload shim (11-30 08:55Z); to fail one, `faultshim.c` (12-04 02:55Z). For a rule all commands share: the bench's 21 fixtures, the ten vendored (`strace`: 11-30 10:55Z).
+- For a crash, stop the binary before each rename or unlink with the preload shim (11-30 08:55Z); to fail one, `faultshim.c`. For a rule all commands share: the bench's 21 fixtures, the ten vendored (`strace`: 11-30 10:55Z).
 - Notify the owner of each new issue of harm (to #2539).
 - Run `/code-review high` until a pass is clean; give the reviewer tools and a worktree; run a finding and its fix first. Run the `cli` suite after a test-file change. After a clean editor fuzz, ask the file's other readers and the tool's own loader (#2528). Fuzz a text helper alone (`rustc --test utils/redact.rs`; a port: a test beside it, its tool the oracle: #2503), against `main`'s copy for a byte only it hides (#2461), and grep the suites for a changed message's text (#2445).
 - `main` wants every thread resolved; a push dismisses no approval.
 - Issue search: `gh api -X GET search/issues -f q='repo:SocketDev/socket-patch is:issue <words>'`. `git fetch --deepen=2500 origin main` makes `git log -S` work.
-- Here: node, npm, pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.24, gcc, cargo. PDM (drop `.pdm-python`; 4.5.0: 12-05 14:55Z), Pipenv, Hatch install from PyPI. `dockerd` starts Docker: its suites, .NET 6, 8, 10 and scala-cli run (11-29 02:55Z). sbt: `sbt-launch-1.13.0.jar` (11-29 06:56Z). Rush: `npm x -y @microsoft/rush@5.182.1`, `RUSH_*` unset. A pnpm, Yarn berry or socket-patch release: `npm i pnpm@<v>`, `@yarnpkg/cli-dist@<v>`, `@socketsecurity/socket-patch@<v>`. Not here: deno, bazel, conda, pixi, JDK 8, the public patch API, a scanner (`vexmatch`: #2494).
+- Here: node, npm, pnpm 10.28, yarn 1, bun, uv, poetry, ruby, bundler, composer, java 21, mvn, gradle 8, go 1.24, gcc, cargo. PDM (drop `.pdm-python`; 4.5.0: 12-05 14:55Z), Pipenv, Hatch install from PyPI. `dockerd` starts Docker: its suites, .NET 6, 8, 10 and scala-cli run (11-29 02:55Z). sbt: `sbt-launch-1.13.0.jar` (11-29 06:56Z). Rush: `npm x -y @microsoft/rush@5.182.1`, `RUSH_*` unset. A pnpm, Yarn berry or socket-patch release: `npm i pnpm@<v>`, `@yarnpkg/cli-dist@<v>`, `@socketsecurity/socket-patch@<v>`. corepack fetches no Yarn: a `PATH` script over cli-dist's `yarn.js` (12-06 08:55Z). Not here: deno, bazel, conda, pixi, JDK 8, the public patch API, a scanner (`vexmatch`: #2494).
 - Real vlt: `scripts/install-vlt.sh 1.2.0 <dir>` prints `SOCKET_PATCH_VLT_E2E_JS` (set `_VERSION`, `_REQUIRED=1`); `vlt.json` needs `config.registries.npm`; `grep -R` its links. Real Gradle: `SOCKET_PATCH_GRADLE_E2E_REQUIRED=1`, `--ignored`; cells: a copy of the suite (12-05 16:55Z).
 - Root failures that pass in CI: chmod tests in `tests/repair` (2), `in_process_redirect` (3), `vlt_heal` (an unremovable lock). chmod doesn't stop root: `setpriv` runs as uid 1000, `TMPDIR` under `target/`.
-- Real `mvn`: an empty `MAVEN_REPO_LOCAL` per cell; Central can 404 (retrying cache: 11-30 06:55Z); ask it what a module builds (`mvncp.sh`: 12-01 02:55Z).
+- Real `mvn`: an empty `MAVEN_REPO_LOCAL` per cell; Central can 404 (retrying cache: 11-30 06:55Z); ask it what a module builds (`mvncp.sh`).
 - Ask the tool what it reads and which release runs (#2441), then compare: `cargo metadata` (#2305), `uv run python` (#2308), `bundle exec ruby -e` (#2317), `java -XshowSettings` (#2312), `go list -m` (#2412), `mvn dependency:list` (#2536), `go mod edit -json` over generated files (#2527), at each release boundary the code names (pnpm 10.5.1: #2396). An agent-mode or `-g` run can write the OS Python or npm's packages: `--dry-run`, or roll back and `dpkg --verify`. After a rewire: the plain install over the old tree (#2353), each setting keyed by the package's id (#2372), a cache-warm build (#2339, #2340).
 - Put each wiring file back alone, change each lock pin alone, then run `vendor --check`, `vex` and `vendor --dry-run` (#2381, #2382; hosted: 11-30 14:55Z). A file one mode deletes may be what another's check reads: grep its name across modes (#2355).
-- Pick an area by a "not run" line (grep the entries first; #2504), an unnamed module (#2522, #2534), its header's claim (#2536), a run's last line (#2537), new merges (#2465) or a parser guessing what its caller holds (#2539); a repair's state, under each record (#2512); a success path twice (#2538). Probe each level of a rule in each store (#2498). Run a command's twin on one state, from each scope (#2466 to #2469). Compare a rule's contract verbs (#2380), an everyday command (#2450) and a refusal (L272) across backends.
+- Pick an area by a "not run" line (#2504), an unnamed module (#2522, #2534), its header's claim (#2536), a run's last line (#2537), new merges (#2465) or a parser guessing what its caller holds (#2539); a repair's state, under each record (#2512); a success path twice (#2538). Probe each level of a rule in each store (#2498). Run a command's twin on one state, from each scope (#2466 to #2469). Compare a rule's contract verbs (#2380), an everyday command (#2450) and a refusal (L272) across backends.
 - Go: a misread shows only in the mode that reads the field: try a `go.work` (#2527). Scan with a module cache other projects filled, then `apply` and `apply --check` on a clone with its own (#2413).
 - A narrower crawl is a prune hazard: run `scan --sync` and `apply --check` where only `main` finds a package (#2431), after a bump in each shared cache (#2472), over each unreadable lock (#2477), with one ecosystem absent (#2480).
-- Before filing lock-reader drift, read `docs/design/lock-model-divergences.md`. Give each rewriter every source its tool writes, generated files, then the tool's lock and regenerate, `--check` after each, in both modes (#2474, #2517, #2518, #2532). Follow a printed remedy to its end with the real tool, with and without a manifest, offline, verbatim after `--cwd`, in a checkout with a lock, in a tree whose projects read two stores (#2453, #2455, #2465, #2486, #2487, #2519). Declare a dependency as `add` writes it and by tag, in a member and a dependency (#2525, #2526).
+- Before filing lock-reader drift, read `docs/design/lock-model-divergences.md`. Give each rewriter every source its tool writes, generated files, then the tool's lock and regenerate, `--check` after each, in both modes (#2474, #2517, #2518, #2532). Follow a printed remedy to its end with the real tool, with and without a manifest, offline, verbatim after `--cwd`, in a checkout with a lock, in a tree whose projects read two stores, then the check again (#2453 to #2519, L303). Declare a dependency as `add` writes it and by tag, in a member and a dependency (#2525, #2526).
 - Nothing pushed names a model (`Assisted-by: Claude Code`). Re-check the PRs and the ledger mid-run; a push is a heartbeat.
