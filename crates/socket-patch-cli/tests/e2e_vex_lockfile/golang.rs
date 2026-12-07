@@ -160,6 +160,11 @@ impl Fx {
 
     /// [`Self::vex`] with `--cwd <dir>` (a workspace member, say).
     fn vex_in(&self, dir: &Path, extra: &[&str]) -> Run {
+        self.vex_with(dir, extra, None)
+    }
+
+    /// [`Self::vex_in`] under `GOWORK=<gowork>` when one is given.
+    fn vex_with(&self, dir: &Path, extra: &[&str], gowork: Option<&Path>) -> Run {
         let out_path = dir.join("out.vex.json");
         let _ = std::fs::remove_file(&out_path);
         let mut args: Vec<String> = [
@@ -176,7 +181,11 @@ impl Fx {
         .map(|s| s.to_string())
         .collect();
         args.extend(extra.iter().map(|s| s.to_string()));
-        let out = self.command().args(&args).output().expect("invoke vex");
+        let mut cmd = self.command();
+        if let Some(gowork) = gowork {
+            cmd.env("GOWORK", gowork);
+        }
+        let out = cmd.args(&args).output().expect("invoke vex");
         let env: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
             panic!(
                 "envelope JSON on stdout ({e}). stdout:\n{}\nstderr:\n{}",
@@ -1089,6 +1098,99 @@ fn golang_go_work_replace_pinned_by_root_go_sum_attests() {
     fx.put("go.sum", sums);
     let run = fx.vex(&["--proxy-url", &api.uri()]);
     assert_attested(&fx, &run, GO_PURL, U, "redirected", "go.work + go.sum pin");
+}
+
+/// Under a `GOWORK` that names another work file (`ci.work`) go keeps the
+/// workspace's checksums in that file's name with `.sum` appended
+/// (`ci.work.sum`), and neither reads nor writes a `go.work.sum` beside it
+/// (#2439). `vex` judges the hosted pin by the same file, with the work
+/// file in the project root and one directory above it:
+///
+/// - a `go.work.sum` go cannot parse is not read, so the pin in `go.sum`
+///   still attests;
+/// - a `ci.work.sum` go cannot parse stops the build, so nothing attests;
+/// - the zip line in `ci.work.sum` (where go writes it, and checks the
+///   download against it) is the pin;
+/// - the zip line in `go.work.sum` alone pins nothing (go builds whatever
+///   the proxy serves and records it in `ci.work.sum`): `go.sum` holds
+///   only the `/go.mod` line, which is never the basis in a workspace.
+#[test]
+fn golang_named_gowork_reads_its_own_sum_file() {
+    let m = go_socket_module(U);
+    let zip_line = format!("{m} {GO_SVER} {GO_H1_ZIP}\n");
+    let mod_line = format!("{m} {GO_SVER}/go.mod {GO_H1_MOD}\n");
+    let both = go_sum_lines(U);
+    let broken = "github.com/x/y v1.0.0\n";
+    // (case, go.sum, go.work.sum, ci.work.sum, the skip reason or attested)
+    let rows: [(&str, &str, Option<&str>, Option<&str>, Option<&str>); 5] = [
+        ("both lines in go.sum", &both, None, None, None),
+        (
+            "a go.work.sum go cannot parse",
+            &both,
+            Some(broken),
+            None,
+            None,
+        ),
+        (
+            "a ci.work.sum go cannot parse",
+            &both,
+            None,
+            Some(broken),
+            Some("package_not_found"),
+        ),
+        (
+            "the zip line in ci.work.sum",
+            &mod_line,
+            None,
+            Some(&zip_line),
+            None,
+        ),
+        (
+            "the zip line in go.work.sum",
+            &mod_line,
+            Some(&zip_line),
+            None,
+            Some("package_not_found"),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, go_sum, work_sum, ci_sum, omitted) in rows {
+        for (work, use_dir, dir) in [("ci.work", ".", ""), ("../ci.work", "./app", "../")] {
+            let what = format!("{case}, GOWORK={work}");
+            let fx = Fx::new();
+            // The project lies in a checkout at its parent, so a work file
+            // one directory up is inside the repository.
+            fx.put("../.git/HEAD", "ref: refs/heads/main\n");
+            write_go_hosted(&fx, U, GoFile::GoMod);
+            fx.put("go.sum", go_sum);
+            fx.put(work, format!("go 1.21\n\nuse {use_dir}\n"));
+            if let Some(text) = work_sum {
+                fx.put(&format!("{dir}go.work.sum"), text);
+            }
+            if let Some(text) = ci_sum {
+                fx.put(&format!("{dir}ci.work.sum"), text);
+            }
+            fx.cache_go_mod(GO_MODULE, GO_VERSION);
+            write_redirect_ledger(&fx, GO_PURL, go_record(U), GO_HOSTED_EDITS);
+            let gowork = fx.cwd.join(work);
+            let run = fx.vex_with(&fx.cwd, &["--offline"], Some(&gowork));
+            // Every row that goes the wrong way is named at once; a row
+            // that goes the right way is then held to its whole shape.
+            let attested = run.code == Some(0);
+            if attested != omitted.is_none() {
+                wrong.push(format!(
+                    "{what}: attested {attested}, want {}",
+                    omitted.is_none()
+                ));
+                continue;
+            }
+            match omitted {
+                None => assert_attested(&fx, &run, GO_PURL, U, "redirected", &what),
+                Some(reason) => assert_omitted(&run, GO_PURL, reason, &what),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// LIMITATION (documented, root-only discovery): a Socket replace in a
