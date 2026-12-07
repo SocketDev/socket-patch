@@ -28,6 +28,16 @@
 //! URL). Per RFC 3986 a raw `@` in the authority can only end the userinfo
 //! (it is percent-encoded everywhere else), so the authority's tail after
 //! its LAST `@` is exactly `host[:port]`.
+//!
+//! A message can quote a URL inside another, or several joined into a
+//! list, so every `://` is read as the start of a URL of its own: its
+//! userinfo, the path behind it (for a grant token) and the query behind
+//! that (`…/fetch?url=https://user:token@host/x?sig=…`), also when a `#`
+//! comes first. In free text the
+//! userinfo and an IPv6 host are found before the URL's end is, because
+//! both can hold a character that ends a quoted URL anywhere else: `'`
+//! and `)` are legal in a userinfo, and the messages wrap a URL in
+//! exactly those.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -38,14 +48,19 @@ pub const REDACTED: &str = "<redacted>";
 /// Path levels under which Socket serves grant-tokenized URLs.
 const SERVE_ROOTS: &[&str] = &["patch", "patch-registry"];
 
-/// Byte range of `url`'s authority: after `scheme://` (or from the start
-/// when there is no scheme) up to the first `/`, `?` or `#`.
-fn authority_span(url: &str) -> Range<usize> {
-    let start = url.find("://").map_or(0, |i| i + 3);
+/// Byte range of the authority of `url` that starts at `start`: up to
+/// the first `/`, `?` or `#`.
+fn authority_at(url: &str, start: usize) -> Range<usize> {
     let len = url[start..]
         .find(['/', '?', '#'])
         .unwrap_or(url.len() - start);
     start..start + len
+}
+
+/// Byte range of `url`'s authority: after `scheme://` (or from the start
+/// when there is no scheme) up to the first `/`, `?` or `#`.
+fn authority_span(url: &str) -> Range<usize> {
+    authority_at(url, url.find("://").map_or(0, |i| i + 3))
 }
 
 /// Byte range of `url`'s userinfo (without the `@`), when it has one.
@@ -121,50 +136,142 @@ fn is_secret_param(name: &str) -> bool {
     words.iter().any(|w| WORDS.contains(&w.as_str()))
 }
 
-/// Byte range of the grant-token path level of a Socket-served URL: the
-/// level right before the LAST uuid-shaped level, when a serve root
-/// (`patch`, `patch-registry`) precedes it. A URL without a serve root, or
-/// whose uuid level directly follows the root, has none.
-fn grant_token_span(url: &str) -> Option<Range<usize>> {
-    let authority = authority_span(url);
-    let path_start = authority.end;
-    let path_len = url[path_start..]
-        .find(['?', '#'])
-        .unwrap_or(url.len() - path_start);
-    let path = &url[path_start..path_start + path_len];
+/// The grant-token levels among the path levels of `url[path]`, added to
+/// `spans`.
+///
+/// The token is the level right before the LAST uuid-shaped level, when a
+/// serve root (`patch`, `patch-registry`) precedes it: a grant token can
+/// be uuid-shaped itself, so the first uuid is not the patch's. A path
+/// without a serve root, or whose uuid level directly follows the root,
+/// has none.
+///
+/// A registry URL also holds its token at a fixed place, right below the
+/// ecosystem (`patch-registry/<eco>/<token>/<uuid>/…`). What follows the
+/// uuid there is a package's own path, and a package can be named like a
+/// uuid. The first rule then takes the patch uuid for the token, so both
+/// levels are cut.
+fn grant_tokens_in(url: &str, path: Range<usize>, spans: &mut Vec<Range<usize>>) {
     let mut levels: Vec<Range<usize>> = Vec::new();
-    let mut offset = 0;
-    for level in path.split('/') {
-        levels.push(path_start + offset..path_start + offset + level.len());
+    let mut offset = path.start;
+    for level in url[path].split('/') {
+        levels.push(offset..offset + level.len());
         offset += level.len() + 1;
     }
-    let root = levels
+    let is_uuid = |r: &Range<usize>| is_uuid_shaped(&url[r.clone()]);
+    let last_uuid = levels
         .iter()
-        .position(|r| SERVE_ROOTS.contains(&&url[r.clone()]))?;
-    let uuid = levels
-        .iter()
-        .rposition(|r| is_uuid_shaped(&url[r.clone()]))?;
-    (uuid > root + 1)
-        .then(|| levels[uuid - 1].clone())
-        .filter(|r| !r.is_empty())
+        .position(|r| SERVE_ROOTS.contains(&&url[r.clone()]))
+        .zip(levels.iter().rposition(is_uuid))
+        .filter(|(root, uuid)| *uuid > root + 1)
+        .map(|(_, uuid)| uuid - 1);
+    let registry = (0..levels.len())
+        .filter(|&root| {
+            &url[levels[root].clone()] == "patch-registry"
+                && levels.get(root + 3).is_some_and(is_uuid)
+        })
+        .map(|root| root + 2);
+    spans.extend(
+        last_uuid
+            .into_iter()
+            .chain(registry)
+            .map(|token| levels[token].clone())
+            .filter(|r| !r.is_empty()),
+    );
 }
 
-/// Byte ranges of the secret query values of `url` (the query runs from
-/// the first `?`, when no `#` precedes it, to the next `#`).
+/// Byte ranges of the grant-token path levels of a Socket-served URL
+/// ([`grant_tokens_in`]). The path behind every `://` is read, so that a
+/// URL nested in another, or joined to it, is read for its own token:
+///
+/// * as a URL of its own, to the first `?` or `#`, whatever lies between
+///   (the reading of `url`'s own path; a `://` inside a path already
+///   read this way adds nothing to it);
+/// * as one of several, to where the next URL begins: before its scheme,
+///   and before the `,` or `;` that joins it to this one;
+/// * as a query value, to its first `&`.
+fn grant_token_spans(url: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let path_end = |start: usize, limit: usize| {
+        start + url[start..limit].find(['?', '#']).unwrap_or(limit - start)
+    };
+    let mut seps = url.match_indices("://").map(|(sep, _)| sep).peekable();
+    if seps.peek().is_none() {
+        let start = authority_span(url).end;
+        grant_tokens_in(url, start..path_end(start, url.len()), &mut spans);
+    }
+    let mut read_to = 0;
+    while let Some(sep) = seps.next() {
+        let start = authority_at(url, sep + 3).end;
+        let mut whole = None;
+        if start >= read_to {
+            read_to = path_end(start, url.len());
+            grant_tokens_in(url, start..read_to, &mut spans);
+            whole = Some(start..read_to);
+        }
+        let limit = seps.peek().map_or(url.len(), |&next| {
+            let scheme = scheme_start(url, sep + 3, next);
+            scheme - usize::from(scheme > sep + 3 && url[..scheme].ends_with([',', ';']))
+        });
+        let start = start.min(limit);
+        let path = start..path_end(start, limit);
+        if whole.as_ref() != Some(&path) {
+            grant_tokens_in(url, path.clone(), &mut spans);
+        }
+        if let Some(pair_end) = url[path.clone()].find('&') {
+            grant_tokens_in(url, path.start..path.start + pair_end, &mut spans);
+        }
+    }
+    spans
+}
+
+/// Byte ranges of the secret values among the `name=value` pairs of
+/// `url`: those of its query, which starts at the first `?` when no `#`
+/// precedes it, and those of each query behind that.
+///
+/// A `?` inside a pair starts the query of a URL nested in this one
+/// (`?url=https://h/x?token=…`): the name after it is read too, and a
+/// secret value runs to the end of the pair either way. A `#` ends a
+/// query. What follows it is a fragment, whose own pairs are not read
+/// (`#sha256=…`, a route), until a `?` in it starts the query of a URL
+/// nested in the fragment or joined to this one behind it.
 fn secret_query_spans(url: &str) -> Vec<Range<usize>> {
-    let Some(q) = url.find(['?', '#']).filter(|&i| url.as_bytes()[i] == b'?') else {
+    let Some(q) = url.find(['?', '#']) else {
         return Vec::new();
     };
-    let end = url[q..].find('#').map_or(url.len(), |i| q + i);
     let mut spans = Vec::new();
+    let mut in_query = url.as_bytes()[q] == b'?';
     let mut pos = q + 1;
-    for pair in url[q + 1..end].split('&') {
-        if let Some(eq) = pair.find('=') {
-            if eq + 1 < pair.len() && is_secret_param(&pair[..eq]) {
-                spans.push(pos + eq + 1..pos + pair.len());
+    for part in url[q + 1..].split('#') {
+        for pair in part.split('&') {
+            // Where the name that the next `=` ends starts. In a query it
+            // is the pair's start; after the pair's first `=`, and in a
+            // fragment, it is right after the first `?`.
+            let mut name = in_query.then_some(0);
+            let mut restarts = !in_query;
+            for (i, byte) in pair.bytes().enumerate() {
+                match byte {
+                    b'?' => {
+                        in_query = true;
+                        if restarts {
+                            name.get_or_insert(i + 1);
+                        }
+                    }
+                    b'=' => {
+                        restarts = true;
+                        let secret = name
+                            .take()
+                            .is_some_and(|start| is_secret_param(&pair[start..i]));
+                        if secret && i + 1 < pair.len() {
+                            spans.push(pos + i + 1..pos + pair.len());
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
             }
+            pos += pair.len() + 1;
         }
-        pos += pair.len() + 1;
+        in_query = false;
     }
     spans
 }
@@ -193,23 +300,40 @@ fn replace_spans<'a>(url: &'a str, mut spans: Vec<Range<usize>>, with: &str) -> 
     Cow::Owned(out)
 }
 
-/// Whether `userinfo` of `url` is a bare ssh login name (`git` in
-/// `ssh://git@github.com/…`): an ssh URL authenticates with a key, so a
-/// userinfo without a `:password` names the account, not a secret.
-fn is_ssh_login(url: &str, userinfo: &str) -> bool {
-    url.split_once("://")
-        .is_some_and(|(scheme, _)| scheme.to_ascii_lowercase().ends_with("ssh"))
+/// Whether `userinfo`, behind a scheme that ends where `before` does, is
+/// a bare ssh login name (`git` in `ssh://git@github.com/…`): an ssh URL
+/// authenticates with a key, so a userinfo without a `:password` names
+/// the account, not a secret.
+fn is_ssh_login(before: &str, userinfo: &str) -> bool {
+    let scheme = before.as_bytes();
+    scheme.len() >= 3
+        && scheme[scheme.len() - 3..].eq_ignore_ascii_case(b"ssh")
         && !userinfo.contains(':')
+}
+
+/// Byte ranges of the userinfo that is a credential, of every authority
+/// in `url`: one per `://` (a URL nested in the path or the query of
+/// another carries its own), or the leading one of a `url` with no
+/// scheme. An ssh login name ([`is_ssh_login`]) is not one.
+fn secret_userinfo_spans(url: &str) -> Vec<Range<usize>> {
+    let userinfo = |scheme_end: usize, start: usize| {
+        let at = url[authority_at(url, start)].rfind('@')?;
+        let span = start..start + at;
+        (!is_ssh_login(&url[..scheme_end], &url[span.clone()])).then_some(span)
+    };
+    if !url.contains("://") {
+        return userinfo(0, 0).into_iter().collect();
+    }
+    url.match_indices("://")
+        .filter_map(|(sep, _)| userinfo(sep, sep + 3))
+        .collect()
 }
 
 /// `url` safe to show: userinfo, the Socket grant token and secret query
 /// values each replaced with [`REDACTED`].
 pub fn redact_url(url: &str) -> Cow<'_, str> {
-    let mut spans: Vec<Range<usize>> = userinfo_span(url)
-        .filter(|r| !is_ssh_login(url, &url[r.clone()]))
-        .into_iter()
-        .collect();
-    spans.extend(grant_token_span(url));
+    let mut spans = secret_userinfo_spans(url);
+    spans.extend(grant_token_spans(url));
     spans.extend(secret_query_spans(url));
     replace_spans(url, spans, REDACTED)
 }
@@ -243,6 +367,37 @@ fn ends_url(c: char) -> bool {
     c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | '|')
 }
 
+/// A character that no userinfo holds, so the text after a `://` is not
+/// read for one past it: where the authority ends, and every [`ends_url`]
+/// character but `'` and `)`, which RFC 3986 lets a userinfo hold as they
+/// are.
+fn ends_userinfo(c: char) -> bool {
+    matches!(c, '/' | '?' | '#') || (ends_url(c) && !matches!(c, '\'' | ')'))
+}
+
+/// Length of the userinfo that `text` starts with, its `@` included; 0
+/// when the authority there has none.
+fn userinfo_len(text: &str) -> usize {
+    let authority = &text[..text.find(ends_userinfo).unwrap_or(text.len())];
+    authority.rfind('@').map_or(0, |at| at + 1)
+}
+
+/// Length of the bracketed IPv6 host that `text` starts with (`[::1]`,
+/// `[fe80::1%25eth0]`); 0 when it starts with none.
+fn ipv6_host_len(text: &str) -> usize {
+    let Some(inner) = text.strip_prefix('[') else {
+        return 0;
+    };
+    let len = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '%' | '-' | '_')))
+        .unwrap_or(inner.len());
+    if inner[len..].starts_with(']') && inner[..len].contains(':') {
+        len + 2
+    } else {
+        0
+    }
+}
+
 /// Start of the scheme that ends at `sep` (the byte offset of a `://`),
 /// scanning back no further than `floor`: right after the last character
 /// before `sep` that no scheme can hold, however many bytes it takes.
@@ -254,26 +409,49 @@ fn scheme_start(text: &str, floor: usize, sep: usize) -> usize {
         .map_or(floor, |(j, c)| floor + j + c.len_utf8())
 }
 
-/// Where a URL starting with the `://` at `sep` and running to at most
-/// `end` stops because the next element of a comma-joined list begins (a
-/// GOPROXY value: `https://a,https://u:p@b,direct`): the `,` before the
-/// next `scheme://`. A `scheme://` after anything else (`?next=https://…`)
-/// is part of the URL, so a query secret after it stays in its query.
-fn list_element_end(text: &str, sep: usize, end: usize) -> usize {
-    let mut from = sep + 3;
-    while let Some(j) = text[from..end].find("://").map(|j| from + j) {
-        let scheme = scheme_start(text, from, j);
-        if scheme > from && scheme < j && text[..scheme].ends_with(',') {
+/// Where the URL whose `://` is at `sep` ends in `text`.
+///
+/// A URL quoted in free text ends at the first [`ends_url`] character,
+/// but two parts of it can hold one and are stepped over first: a
+/// userinfo ([`ends_userinfo`]) and the brackets of an IPv6 host. A URL
+/// nested in this one (`…?url=https://user:token@host/…`) has its own.
+///
+/// It also ends where the next element of a comma-joined list begins (a
+/// GOPROXY value: `https://a,https://u:p@b,direct`): at the `,` before
+/// the next `scheme://`. A `scheme://` after anything else
+/// (`?next=https://…`, a `;`-joined list) is part of the URL, so a query
+/// secret after it stays in its query.
+fn url_end(text: &str, mut sep: usize) -> usize {
+    loop {
+        let start = sep + 3;
+        let host = start + userinfo_len(&text[start..]);
+        let from = host + ipv6_host_len(&text[host..]);
+        // The URL's end or the next `://`, whichever comes first.
+        let mut next = None;
+        for (i, c) in text[from..].char_indices() {
+            if ends_url(c) {
+                return from + i;
+            }
+            if c == ':' && text[from + i..].starts_with("://") {
+                next = Some(from + i);
+                break;
+            }
+        }
+        let Some(next) = next else {
+            return text.len();
+        };
+        let scheme = scheme_start(text, start, next);
+        if scheme > start && scheme < next && text[..scheme].ends_with(',') {
             return scheme - 1;
         }
-        from = j + 3;
+        sep = next;
     }
-    end
 }
 
 /// `text` with every `scheme://…` URL in it passed through [`redact_url`].
 /// Trailing sentence punctuation (`.`, `,`, `;`, `:`) is not taken as part
-/// of a URL, and each element of a comma-joined URL list is its own URL.
+/// of a URL, and each element of a comma-joined URL list is its own URL
+/// ([`url_end`]).
 pub fn redact_urls_in(text: &str) -> Cow<'_, str> {
     if !text.contains("://") {
         return Cow::Borrowed(text);
@@ -283,9 +461,7 @@ pub fn redact_urls_in(text: &str) -> Cow<'_, str> {
     let mut changed = false;
     while let Some(i) = text[at..].find("://").map(|i| at + i) {
         let start = scheme_start(text, at, i);
-        let tail = &text[i..];
-        let end = i + tail.find(ends_url).unwrap_or(tail.len());
-        let end = list_element_end(text, i, end);
+        let end = url_end(text, i);
         let end = start
             + text[start..end]
                 .trim_end_matches(['.', ',', ';', ':'])
@@ -507,6 +683,235 @@ mod tests {
         }
     }
 
+    /// RFC 3986 lets a userinfo hold `'` and `)` as they are, and the
+    /// messages wrap a quoted URL in exactly those. Past the host they
+    /// end the URL as before, and so does a character no userinfo holds.
+    #[test]
+    fn a_credential_that_holds_a_quote_or_a_bracket_is_redacted() {
+        for (text, redacted) in [
+            (
+                "refusing a Poetry source (legacy https://bot:pa)ss@pypi.corp.example/simple) for six",
+                "refusing a Poetry source (legacy https://<redacted>@pypi.corp.example/simple) for six",
+            ),
+            (
+                "lock block `\"left-pad@git+https://x-access-token:gh'p_tok@github.com/acme/left-pad.git\"` installs from git",
+                "lock block `\"left-pad@git+https://<redacted>@github.com/acme/left-pad.git\"` installs from git",
+            ),
+            (
+                "'https://u:(p')@h.example:8443' is not reachable",
+                "'https://<redacted>@h.example:8443' is not reachable",
+            ),
+            // The closing bracket of the text, not of a credential.
+            (
+                "(see https://h.example) or mail bob@corp.example",
+                "(see https://h.example) or mail bob@corp.example",
+            ),
+            (
+                "'https://a.example' and 'bob@b.example'",
+                "'https://a.example' and 'bob@b.example'",
+            ),
+            (
+                "{\"url\":\"https://h.example\",\"email\":\"bob@corp.example\"}",
+                "{\"url\":\"https://h.example\",\"email\":\"bob@corp.example\"}",
+            ),
+            // Past the host a `)` ends the URL, whatever follows it.
+            (
+                "(https://u:p@h.example/a)b@c?token=abc",
+                "(https://<redacted>@h.example/a)b@c?token=abc",
+            ),
+        ] {
+            assert_eq!(redact_urls_in(text), redacted, "{text}");
+        }
+    }
+
+    /// Every `://` has an authority of its own: a URL in the query or the
+    /// path of another, and each element of a list however it is joined.
+    #[test]
+    fn the_userinfo_of_every_url_in_a_run_is_redacted() {
+        for (text, redacted) in [
+            (
+                "six @ https://proxy.corp.example/fetch?url=https://bot:tok@pypi.corp.example/six.whl; refusing",
+                "six @ https://proxy.corp.example/fetch?url=https://<redacted>@pypi.corp.example/six.whl; refusing",
+            ),
+            (
+                "https://u:p@h/a/https://u2:p2@h2/x",
+                "https://<redacted>@h/a/https://<redacted>@h2/x",
+            ),
+            (
+                "RestoreSources=https://a.example/x;https://u:p@b.example",
+                "RestoreSources=https://a.example/x;https://<redacted>@b.example",
+            ),
+            (
+                "a@https://h/x,b@https://u:p@h/y",
+                "a@https://h/x,b@https://<redacted>@h/y",
+            ),
+            (
+                "https://a.example,é://u:p@b",
+                "https://a.example,é://<redacted>@b",
+            ),
+            (
+                "(https://proxy/fetch?url=https://bot:to)k@h.example/x)",
+                "(https://proxy/fetch?url=https://<redacted>@h.example/x)",
+            ),
+            // A nested ssh login name is no more a secret than a leading one.
+            (
+                "https://h/x?next=ssh://git@github.com/o/r.git",
+                "https://h/x?next=ssh://git@github.com/o/r.git",
+            ),
+            (
+                "https://h/x?next=ssh://git:hunter2@git.corp/r.git",
+                "https://h/x?next=ssh://<redacted>@git.corp/r.git",
+            ),
+        ] {
+            assert_eq!(redact_urls_in(text), redacted, "{text}");
+            assert_eq!(redact_url(text), redacted, "as one URL: {text}");
+        }
+    }
+
+    /// The brackets of an IPv6 host are part of the URL: what follows
+    /// them is still its path and query. A `]` anywhere else ends it.
+    #[test]
+    fn an_ipv6_host_does_not_end_its_url() {
+        for (text, redacted) in [
+            (
+                "GET http://[::1]:8080/x?token=abc: HTTP 404".to_string(),
+                "GET http://[::1]:8080/x?token=<redacted>: HTTP 404".to_string(),
+            ),
+            (
+                format!("GET http://[::1]:8080/patch-registry/npm/GSEC/{UUID}/left-pad: HTTP 404"),
+                format!("GET http://[::1]:8080/patch-registry/npm/<redacted>/{UUID}/left-pad: HTTP 404"),
+            ),
+            (
+                format!("(https://u:p@[fe80::1%25eth0]:8443/patch/npm/a/1.0.0/GSEC/{UUID}/a.tgz)"),
+                format!("(https://<redacted>@[fe80::1%25eth0]:8443/patch/npm/a/1.0.0/<redacted>/{UUID}/a.tgz)"),
+            ),
+            (
+                "[https://[::1]/x?token=abc]".to_string(),
+                "[https://[::1]/x?token=<redacted>]".to_string(),
+            ),
+            (
+                "[https://h.example/x]?token=abc".to_string(),
+                "[https://h.example/x]?token=abc".to_string(),
+            ),
+            (
+                "https://[docs]/x?token=abc".to_string(),
+                "https://[docs]/x?token=abc".to_string(),
+            ),
+        ] {
+            assert_eq!(redact_urls_in(&text), redacted, "{text}");
+        }
+    }
+
+    /// A URL nested in another has a query and a path of its own, also
+    /// behind a `#`. A fragment's own pairs are not read.
+    #[test]
+    fn the_query_and_the_grant_token_of_a_nested_url_are_redacted() {
+        for (url, redacted) in [
+            (
+                "https://proxy.corp.example/fetch?url=https://s3.example/b/six.whl?X-Amz-Signature=abc&v=1".to_string(),
+                "https://proxy.corp.example/fetch?url=https://s3.example/b/six.whl?X-Amz-Signature=<redacted>&v=1".to_string(),
+            ),
+            (
+                format!("https://proxy/fetch?v=1&url=https://patch.socket.dev/patch/npm/a/1.0.0/{TOKEN}/{UUID}/a.tgz&w=2"),
+                format!("https://proxy/fetch?v=1&url=https://patch.socket.dev/patch/npm/a/1.0.0/<redacted>/{UUID}/a.tgz&w=2"),
+            ),
+            (
+                "https://h/app#/callback?access_token=abc&state=1".to_string(),
+                "https://h/app#/callback?access_token=<redacted>&state=1".to_string(),
+            ),
+            (
+                "https://h/a.whl#sha256=0abc;https://h/b.whl?v=1&token=abc".to_string(),
+                "https://h/a.whl#sha256=0abc;https://h/b.whl?v=1&token=<redacted>".to_string(),
+            ),
+            // A registry URL that is a query value ends at the next pair.
+            (
+                format!("https://proxy/fetch?url=https://h/patch-registry/npm/GSEC/{UUID}&w=2"),
+                format!("https://proxy/fetch?url=https://h/patch-registry/npm/<redacted>/{UUID}&w=2"),
+            ),
+            // A package can hold an `&` in its name, so the path is read past it too.
+            (
+                format!("https://proxy/fetch?url=https://h/patch/npm/a&b/1.0.0/GSEC/{UUID}/a.tgz"),
+                format!("https://proxy/fetch?url=https://h/patch/npm/a&b/1.0.0/<redacted>/{UUID}/a.tgz"),
+            ),
+            // Read as a URL of its own, its path runs on through another.
+            (
+                format!("https://proxy/fetch?url=https://h/patch/npm/a/https://mirror/1.0.0/GSEC/{UUID}/a.tgz"),
+                format!("https://proxy/fetch?url=https://h/patch/npm/a/https://mirror/1.0.0/<redacted>/{UUID}/a.tgz"),
+            ),
+            // The name of a query pair is everything before its first `=`,
+            // and a secret value runs to the end of the pair.
+            (
+                "https://h/x?token?v=1".to_string(),
+                "https://h/x?token?v=<redacted>".to_string(),
+            ),
+            (
+                "https://h/x?token=a?b=c&v=1".to_string(),
+                "https://h/x?token=<redacted>&v=1".to_string(),
+            ),
+            // A fragment's own pairs and its route are not a query.
+            (
+                "https://h/x.whl#sha256=0abc&egg=six&subdirectory=src".to_string(),
+                "https://h/x.whl#sha256=0abc&egg=six&subdirectory=src".to_string(),
+            ),
+            (
+                "https://h/x?q=1#key=value&token=abc".to_string(),
+                "https://h/x?q=1#key=value&token=abc".to_string(),
+            ),
+            (
+                "https://h/app#/auth/callback?state=abc".to_string(),
+                "https://h/app#/auth/callback?state=abc".to_string(),
+            ),
+        ] {
+            assert_eq!(redact_url(&url), redacted, "{url}");
+            assert_eq!(redact_urls_in(&url), redacted, "in text: {url}");
+        }
+    }
+
+    /// A registry URL holds its token right below the ecosystem, whatever
+    /// path levels follow the uuid, and each URL of a list has one.
+    #[test]
+    fn a_registry_token_is_redacted_by_its_place() {
+        // A package named like a uuid: the patch uuid goes with the token,
+        // being the level before the last uuid-shaped one.
+        assert_eq!(
+            redact_urls_in(&format!(
+                "GET https://h/patch-registry/npm/GSEC/{UUID}/{TOKEN}/1.3.0: HTTP 404"
+            )),
+            format!(
+                "GET https://h/patch-registry/npm/<redacted>/<redacted>/{TOKEN}/1.3.0: HTTP 404"
+            )
+        );
+        let sources = format!(
+            "https://h/patch-registry/nuget/GSEC1/{UUID}/index.json;https://h/patch-registry/nuget/GSEC2/{TOKEN}/index.json"
+        );
+        let redacted = format!(
+            "https://h/patch-registry/nuget/<redacted>/{UUID}/index.json;https://h/patch-registry/nuget/<redacted>/{TOKEN}/index.json"
+        );
+        assert_eq!(
+            redact_urls_in(&format!("sources ({sources})")),
+            format!("sources ({redacted})")
+        );
+        assert_eq!(redact_url(&sources), redacted);
+        let artifacts = format!(
+            "https://h/patch/npm/a/1.0.0/GSEC1/{UUID}/a.tgz;https://h/patch/npm/b/1.0.0/GSEC2/{TOKEN}/b.tgz"
+        );
+        let redacted = format!(
+            "https://h/patch/npm/a/1.0.0/<redacted>/{UUID}/a.tgz;https://h/patch/npm/b/1.0.0/<redacted>/{TOKEN}/b.tgz"
+        );
+        assert_eq!(redact_urls_in(&artifacts), redacted);
+        assert_eq!(redact_url(&artifacts), redacted);
+        // A list element that ends at its uuid: the `;` that joins the
+        // next one is not part of the level.
+        assert_eq!(
+            redact_url(&format!(
+                "https://h/patch-registry/nuget/GSEC1/{UUID};https://h/patch-registry/nuget/GSEC2/{TOKEN}"
+            )),
+            format!(
+                "https://h/patch-registry/nuget/<redacted>/{UUID};https://h/patch-registry/nuget/<redacted>/{TOKEN}"
+            )
+        );
+    }
+
     /// A comma-joined URL list (GOPROXY) is redacted element by element;
     /// a URL nested in a query is still part of its URL.
     #[test]
@@ -522,6 +927,12 @@ mod tests {
         assert_eq!(
             redact_urls_in("https://h/x?next=https://n/y&token=SECRET"),
             "https://h/x?next=https://n/y&token=<redacted>"
+        );
+        // A `,` before a scheme starts the next element; a `;` does not,
+        // so what follows it is still the secret value.
+        assert_eq!(
+            redact_urls_in("https://a/x?token=S,https://b/y and https://a/x?token=S;https://b/y"),
+            "https://a/x?token=<redacted>,https://b/y and https://a/x?token=<redacted>"
         );
     }
 
