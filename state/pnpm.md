@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled pnpm bug-hunt routine (label pm:pnpm).
 
-Last run: 2026-12-06 (run 60), main `cd7c5c5` (v5.2.0 tagged at `d987721`; since then gem-only commits), release v5.2.0, newest pnpm 12.27.0 (`next-12`; `latest` 12.26.0; 11.29.0, 10.34.9, 9.15.9, 8.15.9, 7.33.7 latest per major).
+Last run: 2026-12-07 (run 61), main `cd7c5c5` (v5.2.0 tagged at `d987721`; since then gem-only commits), release v5.2.0, newest pnpm 12.27.0 (`next-12`; `latest` 12.26.0; 11.29.0, 10.34.9, 9.15.9, 8.15.9, 7.33.7 latest per major).
 
 Method (since run 51): agent = real npmjs packages + hand-staged `.socket/` + `apply --offline` (stage only the after blob, so offline rollback of an applied patch needs the before blob too); vendored = local uncommitted test that starts `prebuilt_common::Server::project` and exports `SOCKET_VENDOR_URL` (running the issue-embedded mock is blocked by the sandbox); hosted = `e2e_redirect_pnpm_build pnpm_pinned_matrix` with `SOCKET_PATCH_PNPM_E2E_BIN` (an npm-installed pnpm binary; corepack's pnpm 12 fetches itself from the mock registry and fails), or a local probe test reusing `mount_route_registry` / `mount_route_patch_server`. Vendored lock-off cells (run 58): vendor via the fixture server, copy the committable files, mutate the config, install from an empty store, then `vex --offline -O` (`-o` is `--org`). Earlier method: real pnpm installs on Linux against a local Python stand-in for the patch server and npm registry, modeled on the registry-route legs of `crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs` (packages `leaf`, `mid`→`leaf`, `host`, `peer-user` (peer `host`, dep `leaf`); patches A=`leaf` uuid `aaaaaaaa-…`, B=`peer-user` uuid `bbbbbbbb-…`, grants with `npmRegistryUrl`). The script is embedded in #2263. Set `SOCKET_PATCH_SERVER_URL` and `SOCKET_NPM_REGISTRY` to the mock, strip proxy env for pnpm 12, use `--store-dir` per step. Oracle: marker at the top of `index.js` after a fresh-clone `--frozen-lockfile` install from an empty store. Release focus: cells last tested before 2026-11-11 count as untested.
 
@@ -14,6 +14,8 @@ One row per workflow; "≤10-18" = last passed by 2026-10-18 on 5.0.x/main of th
 | Registry route: re-lock byte-identical, `update`, `dedupe` keep patch | n/a | n/a | pass 11.20.0 / 11.29.0 / 12.23.0 (11-26) |
 | Registry route: `remove` one patch, `repair --offline` after `pnpm remove` | n/a | n/a | pass 11.29.0 / 12.23.0 (11-26) |
 | Registry route: `packageManager` with `+sha512.` suffix | n/a | n/a | pass 12.23.0 (11-26) |
+| Registry route: scoped package (`@scope/name`, direct + transitive, with and without `@scope:registry=`) | n/a | n/a | pass 11.29.0 / 12.12.1 / 12.27.0: re-lock identical, frozen install patched, vex, byte-exact rollback (12-07); #1619 `tarball:` lock shape not reproduced with a standard tarball path |
+| Registry route: pin drops below 11.20 after scan, then re-scan | n/a | n/a | pass 10.34.9 / 11.0.2 (12-07): routed lock still installs; re-scan switches to trustLockfile, frozen install patched, vex |
 | Workspace + `catalog:` (CRLF / LF workspace file) | untested | untested | fallback to trustLockfile, misleading reason: #2264; install + rollback pass 11.29 / 12.23 |
 | Vendored with lockfile off (#2441): `.npmrc` / `package-lock=false` / ws `lockfile: false`, override in pkg / ws / both, own `resolutions` / `pnpm.overrides`, `{}` / `null` | n/a | pass 9.15.9 / 10.4.1 / 10.5.0 / 10.5.1 / 10.34.9 / 11.29.0 / 12.26.0: vex attests exactly when pnpm installs the patched bytes (12-04) | n/a |
 | Mixed modes per patch (hosted B + vendored A); git-hosted parent of vendored pkg | untested | hosted/vendored pair refused, pass 12.23.0 (#2263 fixed, 12-01); git parent fail #2391 on 12.23.0 / 12.25.1 (pass 12.22.0); registry tarball-URL parent pass | refusal pass 12.23.0 (12-01) |
@@ -30,14 +32,13 @@ One row per workflow; "≤10-18" = last passed by 2026-10-18 on 5.0.x/main of th
 
 ## Backlog
 
-1. Hosted scoped package (`@scope/name`) through the registry route on 11.29 / 12.27 (check how the patch service spells a scoped registry path first).
-2. Vendored lock-off with a `packageManager` pin that differs from `.modules.yaml` (10.4.1 pin, 10.34.9 installed, and a pnpm 11 pin), a contract case not run yet.
-3. Hosted route with a pin that drops below 11.20 after the scan (`packageManager` downgrade), then `pnpm install`.
-4. Re-verify #2264, #2298, #2352, #2391, #2495 once a fix lands (none merged as of `cd7c5c5`).
-5. Re-verify closed #1619 (hosted scoped `tarball:` rollback on 12.0–12.12) on main with real pnpm.
-6. Pinned matrix for pnpm 1–6 (needs Node 10 / 16) on main; pnpm 7/8 vendored moved checkout.
-7. Rush / subspace locks on 12.27, `--frozen-lockfile` / `--offline`.
-8. Agent `-g` global install on 12.27.
+1. Vendored lock-off with a `packageManager` pin that differs from `.modules.yaml` (10.4.1 pin, 10.34.9 installed, and a pnpm 11 pin), a contract case not run yet.
+2. Re-verify #2264, #2298, #2352, #2391, #2495 once a fix lands (none merged as of `cd7c5c5`).
+3. #1619 shape: scoped package whose registry tarball path is non-standard, so pnpm 12.0–12.12 records `tarball:`; hosted scan + rollback.
+4. Pinned matrix for pnpm 1–6 (needs Node 10 / 16) on main; pnpm 7/8 vendored moved checkout.
+5. Rush / subspace locks on 12.27, `--frozen-lockfile` / `--offline`.
+6. Agent `-g` global install on 12.27.
+7. Hosted route with a scoped package inside a workspace member and with `catalog:` (after #2264 is fixed).
 
 ## Known non-bugs
 
