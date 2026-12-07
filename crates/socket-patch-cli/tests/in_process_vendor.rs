@@ -3717,6 +3717,175 @@ async fn scan_vendor_gem_refuses_a_gitignored_ledger() {
     }
 }
 
+/// The demo gem locked for the ruby platform beside two platform gems,
+/// which vendored mode refuses (`platform_gem_unsupported`).
+const GEM_LOCK_RUBY_BESIDE_PLATFORMS: &str = "GEM\n  remote: https://rubygems.org/\n  specs:\n    demo-gem (1.0.0)\n    demo-gem (1.0.0-arm64-darwin)\n    demo-gem (1.0.0-x86_64-linux)\n\nPLATFORMS\n  arm64-darwin\n  ruby\n  x86_64-linux\n\nDEPENDENCIES\n  demo-gem (~> 1.0)\n\nBUNDLED WITH\n   4.1.1\n";
+
+/// Discovery for the demo gem with a patch for the ruby gem and one for
+/// each of two platform gems, as the patch service publishes them. No view
+/// is mounted: a gem the lock refuses is refused before any view is asked
+/// for.
+async fn mount_gem_platform_patches(mock: &wiremock::MockServer) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    const PLATFORM_PATCHES: [(&str, &str); 3] = [
+        ("ruby", GEM_UUID),
+        ("arm64-darwin", GEM_UUID2),
+        ("x86_64-linux", "37373737-3737-4737-8737-373737373737"),
+    ];
+    let patches: Vec<Value> = PLATFORM_PATCHES
+        .iter()
+        .map(|(platform, uuid)| {
+            json!({
+                "uuid": uuid,
+                "purl": format!("{GEM_PURL}?platform={platform}"),
+                "tier": "free",
+                "cveIds": ["CVE-2026-0002"],
+                "ghsaIds": [],
+                "severity": "high",
+                "title": "gem vendor target"
+            })
+        })
+        .collect();
+    Mock::given(method("POST"))
+        .and(path("/v0/orgs/test-org/patches/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "packages": [{ "purl": GEM_PURL, "patches": patches }],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(mock)
+        .await;
+    let listed: Vec<Value> = PLATFORM_PATCHES
+        .iter()
+        .map(|(platform, uuid)| {
+            json!({
+                "uuid": uuid,
+                "purl": format!("{GEM_PURL}?platform={platform}"),
+                "publishedAt": "2026-01-01T00:00:00Z",
+                "description": "gem vendor patch",
+                "license": "MIT",
+                "tier": "free",
+                "vulnerabilities": {}
+            })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path(
+            "/v0/orgs/test-org/patches/by-package/pkg%3Agem%2Fdemo-gem%401.0.0",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "patches": listed,
+            "canAccessPaidPatches": false,
+        })))
+        .mount(mock)
+        .await;
+}
+
+/// The arguments of a vendored scan of `root` against `mock_uri`, less
+/// `--json`.
+fn scan_vendor_argv<'a>(root: &'a Path, mock_uri: &'a str) -> Vec<&'a str> {
+    vec![
+        "scan",
+        "--mode",
+        "vendored",
+        "--yes",
+        "--api-url",
+        mock_uri,
+        "--api-token",
+        "fake-token",
+        "--org",
+        "test-org",
+        "--cwd",
+        root.to_str().unwrap(),
+    ]
+}
+
+/// A refusal `Gemfile.lock` gives for a gem is the gem's, whichever of its
+/// builds a patch is for: a gem with a patch per locked build is refused
+/// once, under the patch of its ruby gem, and counted as one failure
+/// (#2436). Nothing is written.
+#[tokio::test]
+async fn scan_vendor_gem_lock_refusal_is_reported_once_per_gem() {
+    let mock = wiremock::MockServer::start().await;
+    mount_gem_platform_patches(&mock).await;
+    let fx = gem_fixture();
+    std::fs::write(fx.lock_path(), GEM_LOCK_RUBY_BESIDE_PLATFORMS).unwrap();
+    let uri = mock.uri();
+
+    let (code, env) = run_scan_vendor(fx.root(), &uri, &[]);
+    assert_eq!(code, 1, "{env:#}");
+    let failed: Vec<&Value> = env["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "one refusal for the gem: {env:#}");
+    assert_eq!(failed[0]["purl"], GEM_PURL_QUALIFIED, "{env:#}");
+    assert_eq!(failed[0]["uuid"], GEM_UUID, "{env:#}");
+    assert_eq!(
+        failed[0]["errorCode"], "platform_gem_unsupported",
+        "{env:#}"
+    );
+    assert_eq!(env["summary"]["failed"], 1, "{env:#}");
+
+    let (code, stdout, stderr) = run_cli(fx.root(), &scan_vendor_argv(fx.root(), &uri), &[]);
+    assert_eq!(code, 1, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let refusals: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("platform_gem_unsupported"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        refusals[0].contains(&format!("[error] {GEM_PURL_QUALIFIED} (")),
+        "{refusals:?}"
+    );
+    let all = format!("{stdout}{stderr}");
+    assert!(
+        all.contains("Nothing was vendored: 1 patch failed (see above)."),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // The dry run previews the same single refusal.
+    let mut argv = scan_vendor_argv(fx.root(), &uri);
+    argv.push("--dry-run");
+    let (code, stdout, stderr) = run_cli(fx.root(), &argv, &[]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let previewed: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains("[would-refuse]"))
+        .collect();
+    assert_eq!(previewed.len(), 1, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        previewed[0].contains(&format!(
+            "[would-refuse] {GEM_PURL_QUALIFIED} (platform_gem_unsupported)"
+        )),
+        "{previewed:?}"
+    );
+    argv.push("--json");
+    let (code, stdout, stderr) = run_cli(fx.root(), &argv, &[]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let env: Value = serde_json::from_str(stdout.trim()).unwrap();
+    let skipped: Vec<&Value> = env["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["errorCode"] == "platform_gem_unsupported")
+        .collect();
+    assert_eq!(skipped.len(), 1, "{env:#}");
+    assert_eq!(skipped[0]["purl"], GEM_PURL_QUALIFIED, "{env:#}");
+
+    assert!(!fx.root().join(".socket/vendor").exists());
+    assert_eq!(
+        std::fs::read_to_string(fx.lock_path()).unwrap(),
+        GEM_LOCK_RUBY_BESIDE_PLATFORMS
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.gemfile_path()).unwrap(),
+        GEM_GEMFILE
+    );
+}
+
 /// A gem `scan --mode vendored` run at patch A, then the bytes of the
 /// files that wiring owns: Gemfile, lock, ledger and the vendored lib.
 async fn gem_vendored_at_a() -> (GemFixture, [Vec<u8>; 4]) {
