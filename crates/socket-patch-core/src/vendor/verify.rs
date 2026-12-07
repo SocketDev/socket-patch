@@ -902,6 +902,43 @@ impl ZipError {
     }
 }
 
+/// The general-purpose flag of a zip entry that says its name is UTF-8.
+const UTF8_NAME_FLAG: u16 = 1 << 11;
+
+/// The characters of the bytes `0x80..=0xff` in CP437.
+#[rustfmt::skip]
+const CP437_UPPER: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
+    'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
+    'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
+    '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
+    '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
+    '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
+    'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
+    '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
+];
+
+/// The name of a wheel's zip entry as pip reads it, from the name's raw
+/// bytes and the entry's general-purpose flags. Python's `zipfile` reads a
+/// name as UTF-8 when its entry sets the UTF-8 flag and as CP437 when it
+/// does not, and that is the path pip installs the member at. The zip
+/// reader's own `name()` goes by the bytes instead: UTF-8 when they are
+/// valid UTF-8, flag or no flag. For a non-ASCII name without the flag that
+/// is a path pip never writes, and a record's file key has to match the
+/// file that is installed, so a wheel's names are decoded here. (A flagged
+/// name that is not UTF-8 is one Python does not read at all.)
+fn pip_member_name(raw: &[u8], flags: u16) -> String {
+    if flags & UTF8_NAME_FLAG != 0 || raw.is_ascii() {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
+    raw.iter()
+        .map(|&byte| match byte.checked_sub(0x80) {
+            Some(upper) => CP437_UPPER[usize::from(upper)],
+            None => char::from(byte),
+        })
+        .collect()
+}
+
 /// The shared bounded zip decoder behind [`read_wheel_to_map`] and
 /// [`read_zip_bytes_to_map`] (plus the canonical-shape gate when `strict`),
 /// for an archive of `archive_len` bytes. The error is the routing tag;
@@ -935,9 +972,9 @@ fn read_zip_within<R: Read + std::io::Seek>(
     let mut actual: u64 = 0;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|_| ZipError::Unreadable)?;
+        let name = pip_member_name(entry.name_raw(), entry.flags().as_u16());
         if strict {
             let non_canonical = || ZipError::NonCanonical;
-            let name = entry.name().map_err(|_| ZipError::Unreadable)?;
             if entry.is_symlink() || name.starts_with('/') {
                 return Err(non_canonical());
             }
@@ -967,7 +1004,6 @@ fn read_zip_within<R: Read + std::io::Seek>(
             };
             return Err(ZipError::TooLarge(budget.exceeded(unpacked)));
         }
-        let name = entry.name().map_err(|_| ZipError::Unreadable)?.into_owned();
         let mut bytes = Vec::new();
         // +1 so an entry that would exceed the remaining budget reads one
         // byte past it and is rejected, rather than truncating silently.
@@ -1552,6 +1588,92 @@ mod tests {
         assert_eq!(
             read_zip_bytes_to_map(b"not a zip").unwrap_err(),
             "vendor_artifact_unreadable"
+        );
+    }
+
+    /// A wheel member is named as pip names it: UTF-8 with the UTF-8 flag,
+    /// CP437 without. The zip reader itself reads an unflagged name that is
+    /// valid UTF-8 as UTF-8, a path pip does not install the member at, so
+    /// a record key spelled that way does not find it.
+    #[test]
+    fn a_wheel_member_is_named_as_pip_names_it() {
+        use crate::patch::jar_members::testing::{rename_raw, without_utf8_flag};
+        // `pkg/ünï.py`, and the same bytes read as CP437.
+        const NAME: &str = "pkg/\u{fc}n\u{ef}.py";
+        const AS_CP437: &str = "pkg/\u{251c}\u{255d}n\u{251c}\u{bb}.py";
+        let rec = record(UUID, NAME);
+        let names = |zip: &[u8]| -> Vec<String> {
+            let mut names: Vec<String> = read_zip_bytes_to_map(zip).unwrap().into_keys().collect();
+            names.sort();
+            names
+        };
+
+        let flagged = zip_of(&[(NAME, PATCHED)]);
+        assert_eq!(names(&flagged), [NAME]);
+        assert_eq!(
+            verify_member_map(&read_zip_bytes_to_map(&flagged).unwrap(), &rec),
+            Ok(())
+        );
+
+        let unflagged = without_utf8_flag(flagged);
+        let theirs: Vec<String> = zip::ZipArchive::new(std::io::Cursor::new(&unflagged))
+            .unwrap()
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        assert_eq!(theirs, [NAME], "the zip reader goes by the bytes");
+        assert_eq!(names(&unflagged), [AS_CP437]);
+        assert_eq!(
+            verify_member_map(&read_zip_bytes_to_map(&unflagged).unwrap(), &rec),
+            Err("file_not_found".to_string())
+        );
+
+        // The CP437 spelling of the name, unflagged, is the member pip
+        // installs at `NAME`.
+        let cp437 = rename_raw(
+            zip_of(&[("pkg/LnL.py", PATCHED)]),
+            "pkg/LnL.py",
+            b"pkg/\x81n\x8b.py",
+        );
+        assert_eq!(names(&cp437), [NAME]);
+        assert_eq!(
+            verify_member_map(&read_zip_bytes_to_map(&cp437).unwrap(), &rec),
+            Ok(())
+        );
+
+        // The strict reader takes no non-ASCII name, however it is spelled.
+        for zip in [&unflagged, &cp437] {
+            assert_eq!(
+                read_zip_bytes_to_map_strict(zip).unwrap_err(),
+                "vendor_artifact_non_canonical"
+            );
+        }
+    }
+
+    /// The CP437 table is the zip reader's: a name that is not UTF-8 is one
+    /// the reader decodes as CP437 too, whatever byte it holds.
+    #[test]
+    fn the_cp437_table_is_the_zip_readers() {
+        use crate::patch::jar_members::testing::rename_raw;
+        let placeholder = format!("p/{}.py", "_".repeat(128));
+        let mut raw = b"p/".to_vec();
+        raw.extend(0x80..=0xffu8);
+        raw.extend_from_slice(b".py");
+        let zip = rename_raw(zip_of(&[(placeholder.as_str(), b"x")]), &placeholder, &raw);
+        let theirs = zip::ZipArchive::new(std::io::Cursor::new(&zip))
+            .unwrap()
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .next()
+            .unwrap();
+        assert_eq!(theirs.chars().count(), raw.len());
+        assert_eq!(pip_member_name(&raw, 0), theirs);
+        assert_eq!(
+            read_zip_bytes_to_map(&zip)
+                .unwrap()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            [theirs]
         );
     }
 

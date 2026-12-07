@@ -711,8 +711,8 @@ mod tests {
     }
 
     /// A member is found by the raw bytes of its name, in the manifest rule
-    /// as in the reader: a UTF-8 name written without the UTF-8 flag, which
-    /// the zip reader decodes as something else, still has its digest.
+    /// as in the reader: a UTF-8 name written without the UTF-8 flag still
+    /// has its digest.
     #[test]
     fn a_member_with_a_non_ascii_name_and_no_utf8_flag_is_verified() {
         use crate::patch::jar_members::testing::without_utf8_flag;
