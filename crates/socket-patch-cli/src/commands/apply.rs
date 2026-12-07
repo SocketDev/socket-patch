@@ -3587,11 +3587,10 @@ impl OtherProjectCopy {
     }
 }
 
-/// The gems of `unresolved` (the manifest keys with no copy to patch and
-/// none in the lock inventory) that are another project's: a Bundler lock
-/// was read, it does not name them as platform builds either, and
-/// `rollback`'s resolver finds
-/// a copy of them where this run's (`all_packages`, the copies `apply`
+/// The gems of `unresolved` (the manifest keys with no copy to patch that
+/// the project's locks do not resolve, [`lockfile_resolved`]) that are
+/// another project's: a Bundler lock was read, and `rollback`'s resolver
+/// finds a copy of them where this run's (`all_packages`, the copies `apply`
 /// writes) found none, so each sits in a `gem env` home Bundler does not
 /// load the project's gems from. The detail holds for a copy an earlier
 /// release patched and for one nothing ever touched.
@@ -3603,7 +3602,7 @@ async fn other_project_gem_copies(
     if common.is_global() {
         return Vec::new();
     }
-    let mut candidates: Vec<String> = unresolved
+    let candidates: Vec<String> = unresolved
         .iter()
         .filter(|purl| {
             Ecosystem::from_purl(purl) == Some(Ecosystem::Gem)
@@ -3620,19 +3619,6 @@ async fn other_project_gem_copies(
     // its path yet: it stays not installed.
     let ctx = crate::commands::context::ProjectContext::new(common);
     if !ctx.gem_lock_read().await {
-        return Vec::new();
-    }
-    // The lock names a gem it holds only as precompiled platform builds,
-    // though the lock inventory behind `unresolved` leaves it out: that
-    // gem is the project's, and stays not installed.
-    let platform_only: HashSet<PurlKey> = ctx
-        .gem_platform_only_purls()
-        .await
-        .iter()
-        .map(|purl| PurlKey::new(purl))
-        .collect();
-    candidates.retain(|purl| !platform_only.contains(&PurlKey::new(purl)));
-    if candidates.is_empty() {
         return Vec::new();
     }
     let mut found = crate::ecosystem_dispatch::find_all_packages_for_rollback(
@@ -5533,8 +5519,7 @@ async fn lockfile_resolved(common: &GlobalArgs, unmatched: &[String]) -> HashSet
         return HashSet::new();
     }
     let ctx = crate::commands::context::ProjectContext::new(common);
-    let entries = &ctx.locks().await.entries;
-    let lock_purls: HashSet<PurlKey> = entries.iter().map(|e| PurlKey::new(&e.purl)).collect();
+    let lock_purls = ctx.lock_resolved().await;
     unmatched
         .iter()
         .filter(|p| lock_resolution_is_calm(p) && lock_purls.contains(&PurlKey::new(p)))

@@ -390,12 +390,8 @@ async fn keep_project_entries(common: &GlobalArgs, prunable: &mut Vec<String>) {
         crate::ecosystem_dispatch::crawl_ecosystems_for_name(&project.crawler_options(), None)
             .await;
     let ctx = crate::commands::context::ProjectContext::new(&project);
-    let locked = &ctx.locks().await.entries;
-    let accounted: HashSet<PurlKey> = installed
-        .iter()
-        .map(|pkg| PurlKey::new(&pkg.purl))
-        .chain(locked.iter().map(|entry| PurlKey::new(&entry.purl)))
-        .collect();
+    let mut accounted = ctx.lock_resolved().await;
+    accounted.extend(installed.iter().map(|pkg| PurlKey::new(&pkg.purl)));
     prunable.retain(|purl| !accounted.contains(&PurlKey::new(purl)));
 }
 
