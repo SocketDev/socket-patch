@@ -1645,6 +1645,12 @@ async fn run_check(args: &VendorArgs) -> i32 {
                 failure = Some(unwired_check_failure(discovery, root, key, entry).await);
             }
         }
+        // Wired, and a NuGet lock pins other bytes: a restore takes those,
+        // whatever the config routes. The pin is read as the writer reads
+        // it, after the liveness rule, which names a wiring that is gone.
+        if failure.is_none() && entry.ecosystem == "nuget" {
+            failure = vendor::nuget_feed::lock_pin_mismatch(entry, root).await;
+        }
         // The committed copy and its `replace` can be intact while the
         // project no longer builds: vendor/modules.txt or the go.mod
         // requirements out of step with the `replace` (#343, #618).
@@ -4962,10 +4968,14 @@ pub(crate) async fn vendor_records_reusing(
                     // A dry run previews an in-sync package as `verified`
                     // (the backends cannot tell without writing); the
                     // ledger recording this exact patch is the tell.
+                    // NuGet's backend can tell: it reports an in-sync
+                    // package as `already_vendored` on a dry run too, lock
+                    // pin included, so its `verified` preview is always a
+                    // package the wet run writes.
                     let dry_previewed_in_sync = common.dry_run
                         && event.action == PatchAction::Verified
                         && lookup_entry(&state.entries, candidate)
-                            .is_some_and(|e| e.uuid == record.uuid);
+                            .is_some_and(|e| e.uuid == record.uuid && e.ecosystem != "nuget");
                     if dry_previewed_in_sync {
                         dry_in_sync += 1;
                     }

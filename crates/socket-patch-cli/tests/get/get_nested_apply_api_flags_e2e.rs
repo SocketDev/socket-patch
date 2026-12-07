@@ -327,3 +327,77 @@ async fn get_by_uuid_nested_apply_uses_proxy_url_flag_when_tokenless() {
             .collect::<Vec<_>>()
     );
 }
+
+/// The nested apply reads a blob the patch view did not embed from the
+/// legacy `.socket/blob/` folder (an older commit layout), like a direct
+/// `apply`: no blob request is made, the patch applies, and `get` carries
+/// the nested run's `legacy_blob_dir` warning (JSON: in `warnings[]`;
+/// human: a `Warning:` line on stderr).
+#[tokio::test]
+async fn get_nested_apply_reads_the_legacy_blob_folder() {
+    let before_hash = common::git_sha256(BEFORE);
+    let after_hash = common::git_sha256(AFTER);
+
+    for json in [true, false] {
+        let mock = MockServer::start().await;
+        mount_view_without_blob(&mock, &before_hash, &after_hash).await;
+        // No blob endpoint: a request for the blob would be a 404 and a
+        // failed run.
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        install_npm_package(tmp.path());
+        let legacy = tmp.path().join(".socket").join("blob");
+        std::fs::create_dir_all(&legacy).expect("create legacy folder");
+        std::fs::write(legacy.join(&after_hash), AFTER).expect("write legacy blob");
+
+        let uri = mock.uri();
+        let mut argv = vec![
+            "get",
+            UUID,
+            "--mode",
+            "agent",
+            "--yes",
+            "--api-url",
+            &uri,
+            "--api-token",
+            "flag-token",
+            "--org",
+            ORG,
+        ];
+        if json {
+            argv.push("--json");
+        }
+        let (code, stdout, stderr) = common::run_with_env(tmp.path(), &argv, &dead_env());
+        assert_eq!(code, 0, "json={json}\nstdout={stdout}\nstderr={stderr}");
+
+        let patched = tmp.path().join("node_modules").join(PKG).join("index.js");
+        assert_eq!(std::fs::read(&patched).expect("read patched file"), AFTER);
+        if json {
+            let v: serde_json::Value = serde_json::from_str(stdout.trim())
+                .unwrap_or_else(|e| panic!("valid JSON expected: {e}\nstdout={stdout}"));
+            assert_eq!(v["summary"]["applied"], 1, "stdout={stdout}");
+            assert!(
+                v["warnings"]
+                    .as_array()
+                    .is_some_and(|w| w.iter().any(|w| w["code"] == "legacy_blob_dir")),
+                "stdout={stdout}"
+            );
+        } else {
+            assert!(
+                stderr.contains("Warning: read 1 patch file from `.socket/blob/`"),
+                "stderr={stderr}"
+            );
+        }
+        let blob_requests = mock
+            .received_requests()
+            .await
+            .expect("wiremock records requests")
+            .iter()
+            .filter(|r| r.url.path().contains("/patches/blob/"))
+            .count();
+        assert_eq!(
+            blob_requests, 0,
+            "the legacy folder's blob is not a download"
+        );
+    }
+}

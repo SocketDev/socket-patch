@@ -14,9 +14,11 @@
 //! under that lock instead of trusting a pre-lock snapshot, and an embedded
 //! `--vex` after the writes loads its own inputs.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use socket_patch_core::ledgers::{Ledgers, LoadedLedgers};
+use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vendor::lock_inventory::{
     DiskSnapshot, LockfileEntry, ProjectView, ReadSet, UnsupportedNpmLayout,
 };
@@ -97,6 +99,23 @@ impl<'a> ProjectContext<'a> {
             &ProjectView::Snapshot(&self.snapshot),
         )
         .await
+    }
+
+    /// The releases the project's locks resolve: every entry of
+    /// [`Self::locks`], and the gems of
+    /// [`Self::gem_platform_only_purls`], which that inventory leaves out
+    /// though the lock names them. What is in here and not installed was
+    /// left out by the package manager on this host, not lost.
+    pub(crate) async fn lock_resolved(&self) -> HashSet<PurlKey> {
+        let locks = self.locks().await;
+        let platform_gems = self.gem_platform_only_purls().await;
+        locks
+            .entries
+            .iter()
+            .map(|entry| entry.purl.as_str())
+            .chain(platform_gems.iter().map(String::as_str))
+            .map(PurlKey::new)
+            .collect()
     }
 
     /// Whether bundler loads a lock in the project that socket-patch read

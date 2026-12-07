@@ -8,11 +8,16 @@ re-keys the lock entry `<name>@https://…/<name>-<v>.tgz`, see below) and
 vendored (`vendor` wires the root
 `package.json` `resolutions` plus the lock's `file:` entry). yarn 2 and 3
 (cacheKeys `7` / `8`) are refused by both modes. The node-modules and pnpm
-linkers are covered end to end; Plug'n'Play keeps packages inside
-`.yarn/cache` zips, so `vendor` refuses it (`vendor_yarn_berry_unsupported`)
-and so does `apply` (`yarn_pnp_unsupported`), while standalone `vex` still
+linkers are covered end to end. Plug'n'Play is not supported: no mode scans
+or patches it (set `nodeLinker: node-modules`, or use `yarn patch <pkg>`). It keeps
+packages inside
+`.yarn/cache` zips, so `scan`, in every mode, reads no npm dependency of a
+project with a PnP loader and patches none (`yarn_pnp_unsupported`, exit 0),
+`vendor` refuses it (`vendor_yarn_berry_unsupported`)
+and so does `apply` (`yarn_pnp_unsupported`). Standalone `vex` still
 attests a hosted lock's `checksum:` pin once the PnP loader (`.pnp.cjs`)
-resolves the package through the hosted url. A loader written before the lock
+resolves the package through the hosted url, a state socket-patch does not
+otherwise support. A loader written before the lock
 was rewired still runs the registry copy, so `vex` omits the package
 (`package_not_found`) until `yarn install` rewrites it (#519). Plug'n'Play is
 decided by the configured linker (`YARN_NODE_LINKER`, else the nearest rc file

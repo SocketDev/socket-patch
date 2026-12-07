@@ -376,6 +376,95 @@ fn a_skipped_prune_names_a_patch_still_installed_outside_the_projects_interprete
     );
 }
 
+/// A stale patch whose old copy is still patched in a tool's environment:
+/// the project moved to `dupkit 2.0.0`, which the interpreter on `PATH`
+/// holds, and a pipx environment still holds the patched 1.0.0. `apply`
+/// skips the record without failing, and names the one command that
+/// clears it: a global `rollback`, since `scan --prune` keeps the record
+/// and a plain `rollback` does not reach that copy. Run as printed, it
+/// restores the copy and removes the record.
+#[cfg(unix)]
+#[test]
+fn a_stale_patch_still_installed_in_a_tool_environment_names_the_global_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let home = root.join("home");
+    let project = root.join("work");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("requirements.txt"), "dupkit==2.0.0\n").unwrap();
+    stage_patch(&project);
+    // The interpreter on PATH holds the version the project uses now.
+    let system_site = root.join("usr/lib/python3/dist-packages");
+    let dist = system_site.join("dupkit-2.0.0.dist-info");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(
+        dist.join("METADATA"),
+        "Metadata-Version: 2.1\nName: dupkit\nVersion: 2.0.0\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(system_site.join("dupkit")).unwrap();
+    std::fs::write(system_site.join(FILE), ORIGINAL).unwrap();
+    let bin = root.join("bin");
+    stub_python(&bin, &[&system_site]);
+    // A pipx app's environment still holds the patched 1.0.0.
+    let tool_site = home.join(".local/pipx/venvs/sometool/lib/python3.12/site-packages");
+    let tool_copy = install_dupkit(&tool_site);
+    std::fs::write(&tool_copy, PATCHED).unwrap();
+
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let env = [("PATH", path.as_str()), ("HOME", home.to_str().unwrap())];
+    let remedy = "`socket-patch rollback pkg:pypi/dupkit@1.0.0 -g --ecosystems pypi`";
+
+    let (code, _stdout, stderr) = run(
+        &project,
+        &["apply", "--offline", "--ecosystems", "pypi"],
+        &env,
+    );
+    assert_eq!(code, 0, "a stale patch must not fail the run:\n{stderr}");
+    assert!(
+        stderr.contains("Warning: 1 manifest patch is stale")
+            && stderr.contains(&format!(
+                "A copy of pkg:pypi/dupkit@1.0.0 on this machine is still patched: run {remedy}"
+            ))
+            && !stderr.contains("scan --prune"),
+        "{stderr}"
+    );
+
+    let (code, stdout, stderr) = run(
+        &project,
+        &["apply", "--offline", "--ecosystems", "pypi", "--json"],
+        &env,
+    );
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let json = envelope(&stdout, &stderr);
+    let events = json["events"].as_array().cloned().unwrap_or_default();
+    assert!(
+        events.iter().any(|e| e["purl"] == PURL
+            && e["action"] == "skipped"
+            && e["errorCode"] == "patch_stale"
+            && e["reason"].as_str().is_some_and(|r| r.contains(remedy))),
+        "{json:#}"
+    );
+
+    // The remedy as printed.
+    let (code, stdout, stderr) = run(
+        &project,
+        &["rollback", PURL, "-g", "--ecosystems", "pypi", "--offline"],
+        &env,
+    );
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(std::fs::read(&tool_copy).unwrap(), ORIGINAL);
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(project.join(".socket/manifest.json")).unwrap())
+            .unwrap();
+    assert!(manifest["patches"].get(PURL).is_none(), "{manifest:#}");
+    assert_eq!(
+        std::fs::read(system_site.join(FILE)).unwrap(),
+        ORIGINAL,
+        "the version the project uses is never touched"
+    );
+}
+
 /// When a scan finds nothing because every package in the interpreter on
 /// `PATH` was left out as not the project's, it says so: "install first"
 /// alone would send the user to install what is already there.

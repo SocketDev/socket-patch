@@ -18,11 +18,11 @@ below is about what a package manager installs and builds.
 
 | Ecosystem | agent (`--mode agent`) | vendored (`--mode vendored`) | hosted (`--mode hosted`) |
 |-----------|------------------------|------------------------------|--------------------------|
-| npm (`npm`) — pnpm / yarn / berry / bun / vlt | ✅ any install layout, vlt's `node_modules/.vlt` store included (every store copy, copy-on-write) | ✅ seven lockfile flavors: package-lock, yarn classic, yarn berry (node-modules linker; PnP refused), pnpm v9, pnpm legacy v5.4/v6.0 (`pnpm 7/8` — frozen installs are path-bound because those majors absolutize `file:` override specifiers; moved checkouts run one `pnpm install --offline --no-frozen-lockfile`, surfaced as `vendor_pnpm_legacy_absolute_specifier`), bun text `bun.lock` lockfileVersion 0/1/2/3 and native binary `bun.lockb` revisions 1/2/3 (binary locks stay binary; text workspace vendoring requires lockfileVersion 2 — see [Bun compatibility](testing/bun-compatibility.md)), vlt `vlt-lock.json` lockfileVersion 0/1 (patched package directories for direct dependencies of the root or a workspace member; transitive targets refused — see [vlt notes](#npm-vlt-notes)). Rush monorepos on pnpm 9 and newer are wired through `pnpm-config.json` and each directly-depending project's `package.json` — see [Rush notes](#npm-rush-monorepos) | ✅ package-lock / npm-shrinkwrap, pnpm-lock.yaml and legacy shrinkwrap.yaml (pnpm majors 1–12; block and flow resolutions), yarn classic, yarn berry, bun, vlt (`vlt-lock.json` without `lockfileVersion`, 0 or 1) — pnpm, berry, bun and vlt carry constraints, see [npm hosted-mode notes](#npm-hosted-mode-notes) and [vlt notes](#npm-vlt-notes) |
-| PyPI (`pypi`) — uv / poetry / pdm / pipenv / pip | ✅ in place + `.dist-info/RECORD` rows rewritten (see [PyPI: `RECORD` after an agent-mode patch](#pypi-record-after-an-agent-mode-patch)) | ✅ uv project/script locks, PEP 751 `pylock.toml` / `pylock.<name>.toml`, poetry, pdm, pipenv (Pipenv 2018 or later — every `Pipfile.lock` category is rewired, lock-only checkouts included; Pipenv 2023+ does not hash-check local wheels — `vendor_integrity_unverified`; Pipenv 2023.7.9+ exports the vendored wheel without a hash, so `pipenv requirements --hash` output fails pip's hash-checking mode — `pypi_pipenv_hash_export_unsupported`; a venv still holding the upstream release is reported as `pypi_pipenv_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)), and requirements.txt. Native uv vendoring requires uv ≥ 0.2.35 (the `[[package]]` lock grammar); hosted mode covers native `uv.lock` from uv 0.1.45 (the first release whose `uv lock` writes one) and requirements from uv 0.0.5; see [uv compatibility](testing/uv-compatibility.md). Declined where a rules_python hub of a Bazel workspace reads the file, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ requirements.txt including hash continuations, uv project/script locks, and PEP 751 locks. Version/source ambiguity is refused; see [uv compatibility](testing/uv-compatibility.md). Poetry 1.x and 2.x locks are supported; Poetry 0.x ignores URL sources and is refused. See [Poetry compatibility](testing/poetry-compatibility.md). Pipenv `Pipfile.lock` (pipfile-spec 6 — Pipenv 7 and later; `path` references for 7–11, `file` from 2018; lock-only checkouts and Pipenv's out-of-tree venv are discovered; a warm venv that Pipenv will not reinstall over warns `redirect_pypi_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)). `pdm.lock` is supported for the lock formats PDM 0.12–1.4 and 2.8.1+ write (`lock_version` 2 / 4.3–4.5.1); the identity-losing 3.1 / 4.0–4.2 formats (PDM 1.8–2.7) are refused. PDM 2.8.0 writes an indistinguishable `4.3` lock but shares that identity-loss bug, so a rewritten 2.8.0 lock crashes `pdm sync` — upgrade to ≥ 2.8.1. See [PDM compatibility](testing/pdm-compatibility.md). |
+| npm (`npm`) — pnpm / yarn / berry / bun / vlt | ✅ any `node_modules` install layout, vlt's `node_modules/.vlt` store included (every store copy, copy-on-write); Yarn Plug'n'Play is not supported in any mode (`yarn_pnp_unsupported`, see yarn berry in the [npm hosted-mode notes](#npm-hosted-mode-notes)) | ✅ seven lockfile flavors: package-lock, yarn classic, yarn berry (node-modules linker; PnP refused), pnpm v9, pnpm legacy v5.4/v6.0 (`pnpm 7/8` — frozen installs are path-bound because those majors absolutize `file:` override specifiers; moved checkouts run one `pnpm install --offline --no-frozen-lockfile`, surfaced as `vendor_pnpm_legacy_absolute_specifier`), bun text `bun.lock` lockfileVersion 0/1/2/3 and native binary `bun.lockb` revisions 1/2/3 (binary locks stay binary; text workspace vendoring requires lockfileVersion 2 — see [Bun compatibility](testing/bun-compatibility.md)), vlt `vlt-lock.json` lockfileVersion 0/1 (patched package directories for direct dependencies of the root or a workspace member; transitive targets refused — see [vlt notes](#npm-vlt-notes)). Rush monorepos on pnpm 9 and newer are wired through `pnpm-config.json` and each directly-depending project's `package.json` — see [Rush notes](#npm-rush-monorepos) | ✅ package-lock / npm-shrinkwrap, pnpm-lock.yaml and legacy shrinkwrap.yaml (pnpm majors 1–12; block and flow resolutions), yarn classic, yarn berry, bun, vlt (`vlt-lock.json` without `lockfileVersion`, 0 or 1) — pnpm, berry, bun and vlt carry constraints, see [npm hosted-mode notes](#npm-hosted-mode-notes) and [vlt notes](#npm-vlt-notes) |
+| PyPI (`pypi`) — uv / poetry / pdm / pipenv / pip | ✅ in place + `.dist-info/RECORD` rows rewritten (see [PyPI: `RECORD` after an agent-mode patch](#pypi-record-after-an-agent-mode-patch)) | ✅ uv project/script locks, PEP 751 `pylock.toml` / `pylock.<name>.toml`, poetry, pdm (the `lock_version`s hosted mode accepts; the `4.6.0` lock of PDM 2.29.8 and later is refused), pipenv (Pipenv 2018 or later — every `Pipfile.lock` category is rewired, lock-only checkouts included; Pipenv 2023+ does not hash-check local wheels — `vendor_integrity_unverified`; Pipenv 2023.7.9+ exports the vendored wheel without a hash, so `pipenv requirements --hash` output fails pip's hash-checking mode — `pypi_pipenv_hash_export_unsupported`; a venv still holding the upstream release is reported as `pypi_pipenv_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)), and requirements.txt. Native uv vendoring requires uv ≥ 0.2.35 (the `[[package]]` lock grammar); hosted mode covers native `uv.lock` from uv 0.1.45 (the first release whose `uv lock` writes one) and requirements from uv 0.0.5; see [uv compatibility](testing/uv-compatibility.md). Declined where a rules_python hub of a Bazel workspace reads the file, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ requirements.txt including hash continuations, uv project/script locks, and PEP 751 locks. An environment that already holds the upstream release is left as it is and reported as `redirect_pypi_stale_install` (the same run's `--vex` leaves the package out): install into a fresh virtualenv, or uninstall the package before installing again. Version/source ambiguity is refused; see [uv compatibility](testing/uv-compatibility.md). Poetry 1.x and 2.x locks are supported; Poetry 0.x ignores URL sources and is refused. See [Poetry compatibility](testing/poetry-compatibility.md). Pipenv `Pipfile.lock` (pipfile-spec 6 — Pipenv 7 and later; `path` references for 7–11, `file` from 2018; lock-only checkouts and Pipenv's out-of-tree venv are discovered; a warm venv that Pipenv will not reinstall over warns `redirect_pypi_stale_install`; see [Pipenv compatibility](testing/pipenv-compatibility.md)). `pdm.lock` is supported for the lock formats PDM 0.12–1.4 and 2.8.1–2.29.7 write (`lock_version` 2 / 4.3–4.5.1); the identity-losing 3.1 / 4.0–4.2 formats (PDM 1.8–2.7) are refused, and so is the `4.6.0` format PDM 2.29.8 and later write (`redirect_pdm_refused`; vendored mode refuses it with `pypi_pdm_lock_version_unsupported`), which is why both modes are Experimental for PDM, see [v5 support tiers](#v5-support-tiers). PDM 2.8.0 writes an indistinguishable `4.3` lock but shares that identity-loss bug, so a rewritten 2.8.0 lock crashes `pdm sync` — upgrade to ≥ 2.8.1. See [PDM compatibility](testing/pdm-compatibility.md). |
 | pixi (`pypi`) — the Python packages of a pixi project, from conda channels or PyPI | ✅ in place, in every environment under `.pixi/envs`: PyPI wheels and pure-Python conda packages (compiled conda packages are not supported yet and are skipped) — see [PyPI: pixi projects](#pypi-pixi-projects) | ❌ refused (`pypi_no_requirements` / `pypi_pyproject_only`, which name agent mode) | ❌ nothing rewritten (`redirect_pypi_pixi_project` names agent mode) |
 | Cargo (`cargo`) | ✅ in-place + `.cargo-checksum.json` rewrite (shared registry-cache caveat — see [Cargo: shared registry cache](#cargo-shared-registry-cache)) | ✅ `[patch.crates-io]` path entry in the root `Cargo.toml` (v5; per-version Socket keys; pre-v5 `.cargo/config*` wiring migrates on re-run) | ✅ per-patch sparse registry (`[registries.socket-patch-<uuid>]` + Cargo.lock source/checksum); needs cargo 1.68+ (sparse registries) — a project whose `rust-version` or `rust-toolchain[.toml]` declares an older cargo is refused (`redirect_cargo_old_cargo`), use `--mode vendored`; direct dependencies only — a crate another dependency also pulls in is refused, use `--mode vendored`; a crate the user overrides with `[patch]` (path, git or another registry) is refused too, the override is left alone; a `cargo vendor` or `cargo local-registry` project (crates.io replaced by an on-disk source in the project's, a parent directory's or `$CARGO_HOME`'s `.cargo/config*`) is refused, use agent mode; with no `Cargo.lock` the graph is unknown, so only a project whose sole dependency is the patched crate is redirected; in a Bazel workspace a crate is not pinned while a rules_rust hub reads the project's Cargo files without its cargo config (`redirect_cargo_bazel_config_unread`), see [Bazel workspaces: Cargo](#bazel-workspaces-cargo) |
-| RubyGems (`gem`) | ✅ in place | ✅ Gemfile + Gemfile.lock path pair (a CRLF `Gemfile.lock`, as a `core.autocrlf` checkout leaves it, is edited and reverted in its own line ending, and a lock mixing CRLF and LF fails closed; a gem locked as precompiled platform gems is vendored from the patched platform gems of its fix, one patch per platform, see [Ruby gems: native extensions](#ruby-gems-native-extensions); `Gemfile` spelling only — a `gems.rb` twin, which bundler ≥ 2 loads instead, or a `BUNDLE_GEMFILE`-configured manifest makes vendoring refuse with `gemfile_not_loaded` before any write); declined where a rules_ruby hub of a Bazel workspace reads the pair, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ a `source:` option on the gem's own declaration, the lock converged to match (see [Ruby gems: hosted mode](#ruby-gems-hosted-mode)) — edits `gems.rb` + `gems.locked` or `Gemfile` + `Gemfile.lock`, whichever the project holds (a `Gemfile` + `gems.rb` twin is refused with `redirect_gem_twin_manifest_ambiguous`: bundler 1.x loads the `Gemfile`, bundler ≥ 2 loads `gems.rb`, and nothing in the project says which bundler installs it; bundler 4's `BUNDLE_LOCKFILE` (environment, app config or global config) naming any other lock is refused with `redirect_gem_bundle_lockfile_unsupported`, as is vendoring with `gemfile_not_loaded`; spellings that diverge beyond Socket's own edits fail closed with `redirect_gem_gemfile_spellings_diverge`; `BUNDLE_GEMFILE` from `.bundle/config` (which outranks the environment, as in bundler), the environment, or the global `~/.bundle/config` / `$BUNDLE_USER_CONFIG` (lowest, as in bundler) is followed when it names the project's `Gemfile` / `gems.rb`, and any other configured manifest is refused with `redirect_gem_bundle_gemfile_unsupported`); a Bundler all-source, exact-source or hostname mirror in app config or the scan environment can capture the patch registry, so the redirect is refused with `redirect_gem_mirror_overrides_source` without printing mirror URLs (scope mirrors to `mirror.https://rubygems.org`; user-global config and mirrors set only in a later install environment are not inspected); the `CHECKSUMS` pin needs bundler ≥ 2.6 (an older lock is still pinned by source and installs frozen; the run says once, with `redirect_gem_no_checksums_section`, that it cannot record the checksums); a stale pre-redirect materialization that `bundle install` would reuse instead of refetching is replaced with the verified patched gem when it is the project's own, else flagged `redirect_gem_stale_install` with the remedy (see "Ruby gems: gems already installed" below and CLI_CONTRACT.md's "Gem stale-install guard"). In a Bazel workspace whose rules_ruby call holds the gem to another sha256 in `gem_checksums`, or has a `gem_checksums` that is not written out in the call, nothing is written for it (`redirect_bazel_gem_checksums_pinned`); see [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems) |
+| RubyGems (`gem`) | ✅ in place | ✅ Gemfile + Gemfile.lock path pair (a CRLF `Gemfile.lock`, as a `core.autocrlf` checkout leaves it, is edited and reverted in its own line ending, and a lock mixing CRLF and LF fails closed; a gem locked as precompiled platform gems is vendored from the patched platform gems of its fix, one patch per platform, when that fix has a patch for every platform the lock names, and is skipped with `vendor_prebuilt_platform_pending` otherwise, see [Ruby gems: native extensions](#ruby-gems-native-extensions); `Gemfile` spelling only — a `gems.rb` twin, which bundler ≥ 2 loads instead, or a `BUNDLE_GEMFILE`-configured manifest makes vendoring refuse with `gemfile_not_loaded` before any write); declined where a rules_ruby hub of a Bazel workspace reads the pair, see [Bazel workspaces: PyPI and RubyGems vendored mode](#bazel-workspaces-pypi-and-rubygems-vendored-mode) | ✅ a `source:` option on the gem's own declaration, the lock converged to match (see [Ruby gems: hosted mode](#ruby-gems-hosted-mode)) — edits `gems.rb` + `gems.locked` or `Gemfile` + `Gemfile.lock`, whichever the project holds (a `Gemfile` + `gems.rb` twin is refused with `redirect_gem_twin_manifest_ambiguous`: bundler 1.x loads the `Gemfile`, bundler ≥ 2 loads `gems.rb`, and nothing in the project says which bundler installs it; bundler 4's `BUNDLE_LOCKFILE` (environment, app config or global config) naming any other lock is refused with `redirect_gem_bundle_lockfile_unsupported`, as is vendoring with `gemfile_not_loaded`; spellings that diverge beyond Socket's own edits fail closed with `redirect_gem_gemfile_spellings_diverge`; `BUNDLE_GEMFILE` from `.bundle/config` (which outranks the environment, as in bundler), the environment, or the global `~/.bundle/config` / `$BUNDLE_USER_CONFIG` (lowest, as in bundler) is followed when it names the project's `Gemfile` / `gems.rb`, and any other configured manifest is refused with `redirect_gem_bundle_gemfile_unsupported`); a Bundler all-source, exact-source or hostname mirror in app config or the scan environment can capture the patch registry, so the redirect is refused with `redirect_gem_mirror_overrides_source` without printing mirror URLs (scope mirrors to `mirror.https://rubygems.org`; user-global config and mirrors set only in a later install environment are not inspected); the `CHECKSUMS` pin needs bundler ≥ 2.6 (an older lock is still pinned by source and installs frozen; the run says once, with `redirect_gem_no_checksums_section`, that it cannot record the checksums); a stale pre-redirect materialization that `bundle install` would reuse instead of refetching is replaced with the verified patched gem when it is the project's own, else flagged `redirect_gem_stale_install` with the remedy (see "Ruby gems: gems already installed" below and CLI_CONTRACT.md's "Gem stale-install guard"). In a Bazel workspace whose rules_ruby call holds the gem to another sha256 in `gem_checksums`, or has a `gem_checksums` that is not written out in the call, nothing is written for it (`redirect_bazel_gem_checksums_pinned`); see [Bazel workspaces: RubyGems](#bazel-workspaces-rubygems) |
 | Go (`golang`) | ✅ `go.mod` `replace` → `.socket/go-patches/` — see [Go: directory replaces and go.sum](#go-directory-replaces-and-gosum) | ✅ `replace` → the committed vendor tree | ✅ (free tier) fork-style `replace` → `patch.socket.dev/gopatch/<uuid>` + committed `go.sum` pin; see [Go notes](#go-directory-replaces-and-gosum). Paid hosted patches are unsupported; `redirect_golang_unsupported` names the vendored remedy |
 | Maven (`maven`) — Maven and Gradle | ✅ in place in every copy the build consumes: each `~/.m2` copy it reads and each Gradle `files-2.1` copy; `~/.m2` `.sha1`/`.md5` sidecars are rewritten, Gradle copies get advisories; jar-member records swap in the patch service's whole jar — prefer vendored / hosted, see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) | ✅ suffixed Maven repository (`<version>-socket.<hex8>` pin + `.mvn/maven.config` + fallback file repository) for every pom root, single-module or reactor, or Gradle 6.8+ same-GAV repository with settings wiring and SHA-256 checks (a root with both `pom.xml` and a Gradle build wires both); see [JVM vendoring](design/maven-vendoring.md) and [Gradle](#gradle) | ✅ fail-closed by a Socket-only `<version>-socket.<hex8>` suffix: pom projects get a pinned `<version>` (`${property}` versions are refused); Gradle 6.8+ builds get an owned settings script, lock-entry rewrites and a resolution tripwire — see [Maven & NuGet caveats](#maven--nuget-caveats) and [Gradle](#gradle) |
 | sbt / Mill / scala-cli (`maven`) | ✅ Coursier caches (sbt 1.3+, sbt 2, Mill, scala-cli) and Ivy caches (sbt 0.13–1.2, `useCoursier := false`) patched in place, Coursier checksum sidecars resynced — see [Scala build tools](#scala-build-tools-sbt-mill-scala-cli) | ✅ sbt 0.13.18+: generated `socket-patch-vendor.sbt` over the committed suffixed `.socket/vendor/maven2` tree; scala-cli directory builds: owned `socket-patch.scala` + same-GAV `.socket/vendor/coursier` tree (Linux / macOS); Mill: not wired (agent or hosted guidance) | ✅ sbt 0.13.18+: one generated `socket-patch.sbt`, gated on sbt's own `sbt update` records; Mill / scala-cli: paste-able snippets only (`redirect_mill_manual_snippet`, `redirect_scala_cli_manual_snippet`) |
@@ -47,24 +47,26 @@ below is about what a package manager installs and builds.
 The matrix above lists what each mode handles. This table says how much that support
 is worth for v5.x. v5 removes no format or mode: everything in the matrix works in v5.0
 and keeps working through v5.x. The Experimental tier is the exception: what it covers is
-new in v5.x and can change.
+new in v5.x, or was moved down to it (see the PDM note under the table), and can change.
 
 | Tier | Meaning |
 |---|---|
 | **Supported** | The default. Covered by CI. A regression is a release blocker. |
 | **Beta** | Works for the build shapes documented on this page and is tested in CI. Some shapes outside them are refused, and the open issues for that ecosystem describe shapes that are patched incompletely. Preview with `--dry-run` and confirm with a real build before you commit the result. |
 | **Legacy** | A format that the package manager itself has retired. socket-patch keeps reading and writing it in v5 and still fixes its bugs, but adds no new features for it. Prefer the upgrade path in the table below. |
-| **Experimental** | New, and tested in CI only on the build shapes its section lists. What a command does, what it writes and how it words a refusal can change in any v5.x release, and a regression is not a release blocker. Preview with `--dry-run` and confirm with a real build before you commit the result. |
+| **Experimental** | New, or moved down from a higher tier, and tested in CI only on the build shapes its section lists. What a command does, what it writes and how it words a refusal can change in any v5.x release, and a regression is not a release blocker. Preview with `--dry-run` and confirm with a real build before you commit the result. |
 | **Not supported** | Refused with an error code that names the remedy. |
 
 | Ecosystem / format | agent | vendored | hosted |
 |---|---|---|---|
-| npm: package-lock / npm-shrinkwrap, yarn classic, yarn berry, pnpm lock v9, text `bun.lock`, vlt lock eras C–F | Supported | Supported | Supported |
+| npm: package-lock / npm-shrinkwrap, yarn classic, yarn berry (Plug'n'Play is the next row), pnpm lock v9, text `bun.lock`, vlt lock eras C–F | Supported | Supported | Supported |
+| npm: Yarn Plug'n'Play (use `nodeLinker: node-modules`, or `yarn patch <pkg>`) | Not supported | Not supported | Not supported (a checkout with no PnP loader on disk is not refused: its lock is rewritten, see yarn berry in the [npm hosted-mode notes](#npm-hosted-mode-notes)) |
 | npm: binary `bun.lockb` | Supported (agent mode patches `node_modules`, not the lock) | Legacy | Legacy |
 | npm: pnpm 7/8 locks (lockfileVersion 5.4 / 6.0) | Supported | Legacy | Supported |
 | npm: older pnpm locks (pnpm 1–6, `shrinkwrap.yaml`) | Supported | Not supported | Supported (see [npm hosted-mode notes](#npm-hosted-mode-notes) for the version floors) |
 | npm: vlt lock eras A0–B (before 1.0.0-rc.15) | Supported | Legacy (A0 is refused) | Legacy |
-| PyPI, Cargo, RubyGems, Go, NuGet, Composer | Supported | Supported | Supported, with the per-ecosystem limits in the matrix |
+| PyPI (PDM is the next row), Cargo, RubyGems, Go, NuGet, Composer | Supported | Supported | Supported, with the per-ecosystem limits in the matrix |
+| PyPI: PDM (`pdm.lock`) | Supported | Experimental: the lock of PDM 2.29.8 and later is refused | Experimental, the same |
 | Maven (`pom.xml` builds) | Supported, with the [sidecar caveats](#maven--nuget-caveats) | Beta | Beta |
 | Gradle | Supported, with the [`files-2.1` advisories](#gradle) | Beta (Gradle 6.8+) | Beta (Gradle 6.8+) |
 | sbt / Mill / scala-cli | Beta | Beta (sbt and scala-cli directory builds; Mill is not wired) | Beta (Mill and scala-cli get manual snippets only) |
@@ -83,6 +85,14 @@ and [`pm:gradle`](https://github.com/SocketDev/socket-patch/issues?q=is%3Aissue+
 issues track them. Before you rely on a JVM `--vex` attestation, run the build and check
 that it resolves the patched artifact of each patched dependency.
 
+**Hosted and vendored PDM are Experimental from v5.2.0**, a move down from Supported.
+PDM 2.29.8 and later write `pdm.lock` with `lock_version = "4.6.0"`, which both modes
+refuse and leave unchanged (`redirect_pdm_refused` in hosted mode,
+`pypi_pdm_lock_version_unsupported` in vendored mode), so neither patches a lock the
+current PDM writes. The locks of PDM 0.12–1.4 and 2.8.1–2.29.7 (`lock_version` 2 and
+4.3–4.5.1) are rewritten as before, and agent mode does not depend on the lock format.
+See [PDM compatibility](testing/pdm-compatibility.md).
+
 ### Legacy formats: upgrade and undo
 
 Each Legacy format has an upgrade path and an undo path. Both work in v5:
@@ -99,7 +109,8 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   and do not make a format refuse that v5.0 accepts. Bug fixes can still refuse a
   specific input that would otherwise produce a wrong result. Each refusal has an error
   code and a remedy.
-- **The Experimental tier is outside that rule.** What it covers was not in v5.0. A v5.x
+- **The Experimental tier is outside that rule.** What it covers was not in v5.0, or was
+  moved down to the tier. A v5.x
   release can change what its commands do, write, refuse and report there, and says so in
   the release notes.
 - **A tier can move up** (Experimental to Beta, Beta to Supported) in any release. A move down, or a new
@@ -182,7 +193,9 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   node with no `resolved` but the patched `integrity` (what npm 7–12
   `npm install` leaves on a vendored v2 lock, since npm never writes a
   `file:` `resolved` there) still counts as wired for `vex` and
-  `vendor --check`: npm 6 fails closed on that pin. Vendoring
+  `vendor --check`: npm 6 fails closed on that pin. After a vendored scan
+  on a machine that already has `node_modules`, run `npm ci`: `npm install`
+  can report `up to date` and keep the upstream package. Vendoring
   needs a lockfileVersion 2/3 lock (npm 6 still installs a vendored v2 lock
   from its legacy mirror, alias nodes included) and rewires both locks in npm
   12's dual-lock state. Majors 6–12 are measured in
@@ -328,7 +341,14 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   patched tarball. pnpm writes an overridden release under its own key
   (`picomatch@socket-58f14d5a:2.3.1`) and records the overrides in the lock,
   so the CLI rewrites `pnpm-lock.yaml` to exactly that shape; a real pnpm
-  re-locks it without changing a byte. Commit both files.
+  re-locks it without changing a byte. Commit both files. pnpm installs that
+  lock only while the workspace file declares both entries: with the override
+  gone a frozen install fails (`ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`) and a plain
+  install takes the upstream release back, and with the registry gone nothing
+  installs (`ERR_PNPM_MISSING_NAMED_REGISTRY`). `vex` then reports the pin as
+  `patched_ref_invalid`, naming what the file lacks, and attests the package
+  only from an installed tree whose every copy verifies; a hosted re-scan
+  declares the route again.
 
   A registry is named after its patch: `socket-` and the first eight hex
   digits of the patch UUID. If two patches of the project start with the same
@@ -483,7 +503,9 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   packages that have no address (one is enough), pnpm pins that do not prove
   11.20, a Bazel hub that reads the lock in a shape that is not routed
   ([Bazel workspaces: npm](#bazel-workspaces-npm)), an override of yours for a
-  patched package, a workspace file or a lock entry the edit cannot follow. A project with no pnpm pin is told that
+  patched package, a workspace file or a lock entry the edit cannot follow (an importer
+  that takes the patched release through `catalog:`, for one).
+  A project with no pnpm pin is told that
   pinning pnpm 11.20 or later (for example with `packageManager`) and
   re-running the scan switches it to the registry route (not under
   `--no-trust-lockfile-config`, which writes neither setting). The key goes in
@@ -496,7 +518,9 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   not); any other value (empty, `null`, `undefined`, `0`) is ignored for the
   file, so the CLI ignores it too and writes the key.
   This skips registry re-verification for the whole lock; tarball integrity
-  remains enforced. pnpm <=10 needs neither setting. For both, an existing
+  remains enforced. pnpm <=10 needs neither setting. On pnpm 9 and 10,
+  `pnpm update` and `pnpm dedupe` resolve a hosted entry from the registry
+  again and drop the pin; re-run the scan afterwards. For both, an existing
   `pnpm-workspace.yaml` with no keys (empty or only comments) gets the
   root-only `packages:` list with the key, because pnpm 8–10.4 refuse a
   workspace file that has keys but no `packages`. When the lock lists
@@ -602,9 +626,17 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   the restored registry entry into such an entry (or into an `npm:` alias entry
   of the package), as yarn writes two entries with one resolution, so
   `--immutable` installs keep passing; `vendor --revert` does the same for a
-  vendored package. The node-modules linker
-  is e2e-covered; PnP is untested for hosted — the lock rewrite fires, but PnP's
-  `.yarn/cache` resolution isn't exercised. CRLF locks — what yarn writes on Windows,
+  vendored package. The node-modules linker (`nodeLinker: node-modules` in
+  `.yarnrc.yml`) is e2e-covered. Yarn Plug'n'Play is not supported in any
+  mode: switch to the node-modules linker, or keep Plug'n'Play and patch
+  with `yarn patch <pkg>`, as the warning says. In a project that holds a PnP loader (`.pnp.cjs`,
+  `.pnp.js`, `.pnp.loader.mjs`) while `nodeLinker` is `pnp` or unset, `scan` in
+  every mode reads no npm dependency, patches none, warns
+  `yarn_pnp_unsupported` and exits 0; `apply` exits 1 with the same code; and
+  `vendor` refuses with `vendor_yarn_berry_unsupported`, as it does on a PnP
+  checkout with no loader yet. A hosted scan of such a loader-less checkout
+  still rewrites the lock, and that state is not supported either.
+  CRLF locks — what yarn writes on Windows,
   and what a `core.autocrlf` checkout produces anywhere — are rewritten in their own
   line ending (a BOM is kept); a lock or root `package.json` mixing CRLF and LF is
   refused (`redirect_yarn_berry_mixed_line_endings`, the same decision vendored mode
@@ -891,11 +923,25 @@ For pnpm the rule is narrow:
 - For a version in two entries, every symbolic link below one directory
   is read: the scanned directory, or the project that holds the store's
   `node_modules` when the scan started inside it (a run from a workspace
-  member reads the whole project). No directory is skipped by name, so a
-  link in `vendor/`, `dist/`, a hidden directory, a package's own
-  `node_modules` or a directory that left the workspace counts. A link is
-  resolved, never followed. Nothing above that directory is read: pnpm
-  writes no link there into a store below it.
+  member reads the whole project). On Windows a junction is read as
+  well: pnpm links a directory with a symbolic link where it may make
+  one, and with a junction where it may not. No directory is skipped by
+  name, so a link in `vendor/`, `dist/`, a hidden directory, a package's
+  own `node_modules` or a directory that left the workspace counts.
+  Nothing above that directory is read for its own sake: pnpm writes no
+  link there into a store below it.
+- A link to a directory outside that directory is followed, since node
+  loads what is behind it from where it really is. The directory is read
+  the same way, and so is each `node_modules` in a directory above it (a
+  member that left the workspace keeps the links pnpm wrote for it). So
+  a `link:` dependency on another checkout and the `bazel-*` links into
+  Bazel's output tree are read. A directory is read once, however many
+  links lead into it. The home directory and what lies above it are not
+  read. A directory above the project is read only this way: when a
+  link leads to it, or its `node_modules` sits above what a link leads
+  to. Only links are read there, as in the project: a path out of such
+  a directory that a file spells out (`require('../util')`) is not. On
+  Windows such a link is not followed, and keeps every entry (below).
 - An entry is judged when a link that sits outside the store's entries
   resolves into it (into its package, a file of it, or the entry itself),
   or when a link inside a judged entry does. The store's hoist directory,
@@ -930,15 +976,15 @@ dependent).
 Wherever a link into an entry may have gone unread, every entry is
 judged, as before:
 
-- on Windows, where pnpm links directories with junctions;
 - when the scanned directory neither holds the store's project nor lies
   inside it: a `--global` run, or a `node_modules` that is a link to
   another checkout's (a git worktree that shares an install);
 - when the project that holds the store lies above the git checkout the
-  run started in: a project run reads no project file outside its
-  checkout;
-- when the install record (`node_modules/.modules.yaml`) is missing or
-  unreadable, or records `node-linker=hoisted` or `pnp`, `shamefully-hoist`
+  run started in, or above the scanned directory at or above the home
+  directory: a project run reads no project file outside its checkout,
+  nor the home directory or above when the run started below it;
+- when the install record (`.modules.yaml`) is missing or unreadable, or
+  records `node-linker=hoisted` or `pnp`, `shamefully-hoist`
   (a `publicHoistPattern` of `*`), a store layout other than the one pnpm
   6 to 12 write, or another virtual store (`virtualStoreDir`);
 - when the lockfile pnpm writes in the store
@@ -947,29 +993,34 @@ judged, as before:
   importers the way pnpm writes them (a merge conflict left in the file,
   for one);
 - when an importer that either lockfile names is not a directory inside
-  the project that holds the store: one outside it (`../shared`, an
-  absolute path, a link that leads out), one that is not on disk (a
-  checkout of part of a workspace), or a file. pnpm links each importer's
-  dependencies below the importer, so such links would not be read. A
-  `modulesDir` of more than one level falls under this too: pnpm 10.12
-  and later put the store in `<modulesDir>/.pnpm` and each member's links
-  in `<member>/<modulesDir>`, so no member is below the directory that
-  holds the store;
-- when a directory below the one that is read, the type of one of its
-  children or the target of a link cannot be read, or it holds more than
-  500,000 directories and links. A link that leads nowhere is left out:
-  its target is not there, it loops, or its path passes through a file;
-- when a link resolves to a directory outside the one that is read: what
-  the `node_modules` of that directory links is not read. A `link:`
-  dependency on another checkout is such a link, and so is a
-  convenience link to a build tool's output elsewhere on the disk. A
-  link to a file outside counts the same way when a directory above the
-  file holds a `node_modules`: node loads the file from where it is,
-  with the packages it finds there, and a member that left the
-  workspace keeps the links pnpm wrote for it. The home directory and
-  what lies above it are not looked at for this, so a link to an
-  interpreter under the home directory (a virtualenv's `python`) and a
-  stray `~/node_modules` change nothing;
+  the workspace's root: one outside it (`../shared`, an absolute path, a
+  link that leads out), one that is not on disk (a checkout of part of a
+  workspace), or a file. pnpm links each importer's dependencies below
+  the importer, so such links would not be read. The root is the
+  directory that holds the store's `node_modules`. Under a `modulesDir`
+  of more than one level it is the nearest directory above that one
+  whose `modulesDir` setting (`pnpm-workspace.yaml`, or `modules-dir` in
+  `.npmrc`) names the store's `node_modules`: pnpm 10.12 and later put
+  the store in `<modulesDir>/.pnpm` and each member's links in
+  `<member>/<modulesDir>`. Where the setting comes from somewhere the
+  project's files do not show, the root is not known;
+- when a directory that is read (below the scanned one, or behind a
+  link that leads out of it), the type of one of its children or the
+  target of a link cannot be read, or all that is read comes to more
+  than 500,000 directories and links. A link that leads nowhere is left
+  out: its target is not there, it loops, or its path passes through a
+  file. On Windows a link into a drive that is not there, or to a
+  network path that cannot be reached, is not such a link: the drive may
+  be there for another session, so what it leads to cannot be told;
+- when a link leads to the home directory or to a directory above it;
+- on Windows, when a link leads to a directory outside the one that is
+  read: what lies behind it is not read there;
+- when a link leads to a file outside what is read and a directory above
+  that file holds a `node_modules`: what the file loads by paths of its
+  own is not read. The home directory and what lies above it are not
+  looked at for this, so a link to an interpreter under the home
+  directory (a virtualenv's `python`) and a stray `~/node_modules`
+  change nothing;
 - when a link resolves to the store itself, or into it by a path that
   names none of its entries: the store's own path spelled another way (macOS reaches a
   volume under `/System/Volumes/Data` as well, and a file system that
@@ -5309,6 +5360,14 @@ real Bazel, written by hand and written by the command.
 `scan --mode hosted` makes Bundler install a patched gem from that patch's own gem source on
 the patch registry. It edits the `Gemfile` (or `gems.rb`) and its lock, and nothing else.
 
+Hosted mode is the recommended mode for a Ruby project. One limit to know, which vendored
+mode shares: a gem the lock pins only as precompiled platform gems (nokogiri under a
+default Bundler lock) is patched only when one fix has a published patch for every platform
+the lock names. Otherwise the run changes nothing for that gem, warns and still exits 0 (see
+"Precompiled platform gems" below); `--mode agent` patches such a gem where it is installed,
+rebuilding its extension from source (see
+[Ruby gems: native extensions](#ruby-gems-native-extensions)).
+
 **The Gemfile.** The gem's declaration gains one option, `source:`, after its last argument.
 The rest of the declaration stays byte for byte: the version requirement, the other options,
 the quoting, the comment, the indentation and the `group` block around it.
@@ -5434,9 +5493,11 @@ such gem) and moves the gem only when the registry serves every locked build wit
 the lock is about to pin. `bundle install` then fetches the one patched platform gem of the
 machine it runs on and compiles nothing, in frozen and deployment mode too. The run reports each
 locked build under its own patch: `--json` has one `applied` event per build, and the run's
-`--vex` attests each build by its own patch UUID. A later `socket-patch vex` reads the lock,
-which holds the one registry: it attests the gem by the patch that registry belongs to, the
-ruby gem's.
+`--vex` attests each build by its own patch UUID. A later `socket-patch vex` does the same. The
+lock holds the one registry, so the command asks the patch service which patch each locked build
+belongs to (it needs the network for such a gem). It checks the build this machine installed
+against that build's own patch, and attests the builds this machine does not install from the
+lock's pin. While the installed build fails its check, it attests no build of the gem.
 
 When the patch of the ruby gem is not available to the run (it is not offered to the
 organisation, say) while every locked build has its own, the gem is moved all the same: any
@@ -5718,19 +5779,62 @@ a Dockerfile in another directory or under another name. A `.dockerignore` that 
 Hosted mode needs only the two files in that step (the patched gems come from the patch
 registry), and agent mode changes neither file.
 
+## Ruby gems: vendored gems and `.gitignore`
+
+A vendored gem is only portable when git commits every file of its directory. Two kinds of
+ignore rule can keep a file out: a rule of the project (GitHub's `Rails.gitignore` has
+`.rspec`, which gems such as `rest-client` ship), and a `.gitignore` the gem ships inside
+itself. The checkout that vendored the gem holds every file either way, so the loss shows
+only in a fresh clone, where `vendor --check` and `vex` report `vendor_inventory_mismatch`.
+
+Vendored mode therefore writes a `.gitignore` (`!*`) and a `.gitattributes` beside the gem,
+in `.socket/vendor/gem/<patch-uuid>/`, so that the project's rules and filters do not apply
+below it, and it empties each `.gitignore` the gem ships whose rules match a file of the gem
+(`vendor_gem_gitignore_neutralized` names them). One that matches none of the gem's files,
+such as a template the gem copies into new projects, and one the patch itself changes are
+kept as they are. The vendor ledger records the copy as vendored. A rule that ignores `.socket/`, `.socket/vendor/` or the gem's directory as a whole
+cannot be overridden from inside it: the gem is refused with `vendor_artifact_gitignored`
+before anything is downloaded, and so is a gem with a file git would still leave out once
+the copy is written.
+
+A gem that an earlier release vendored has neither file. The next vendored run, or
+`repair`, writes them; commit them with the rest of `.socket/vendor/`. Such a copy also
+keeps the gem's own `.gitignore` as shipped. When that still hides a file, the run that
+writes the two files says so (`vendor_gem_copy_gitignored`); `git add -f` on the directory
+it names commits the whole copy.
+
+A `.gitattributes` the gem ships inside itself works the same way: for the files below it,
+its rules win over the one written beside the gem. `solargraph` ships `*.rb text eol=lf`
+together with `.rb` files that have CRLF line endings, so git would commit those files with
+LF and every clone would hold other bytes than the vendor ledger records. Vendored mode
+empties each such file whose rules turn a conversion on for a file of the gem
+(`vendor_gem_gitattributes_neutralized` names them): `text` in any form but `-text`, a
+`filter` with a value, a `working-tree-encoding` that is set (a bare one makes `git add`
+fail), and `ident`. One that converts nothing (`merge=ours`, `eol` without `text`, a
+pattern that matches no file of the gem) and one the patch itself changes are kept as they
+are. Where git's answer depends on the checkout,
+the rule counts as a conversion: letter case is ignored when a pattern is matched, as git
+does on macOS and Windows.
+
+A gem that 5.2.0 or earlier vendored keeps such a `.gitattributes` as shipped, and `repair`
+restores it that way. Each vendored run over the copy says so
+(`vendor_gem_copy_gitattributes`). To fix it, delete the directory the warning names, run
+`socket-patch scan --mode vendored` again and commit the result: the copy is vendored afresh
+with the file emptied.
+
 ## Ruby gems: gems vendored mode refuses
 
 Vendored mode rewrites one top-level `gem` line to a `path:` source, and Bundler builds nothing
 for a path-sourced gem. It refuses a gem that doesn't fit and changes nothing for it; the other
 gems of the run are still vendored, and the run exits 1. These four refusals name another mode
-that can patch the gem:
+that can patch the gem, or the change that lets vendored mode take it:
 
 | Code | The gem | What the error offers |
 |---|---|---|
 | `gemfile_declaration_not_editable` ("is indented") | is declared inside a block: `group :test do`, `platforms … do`, a conditional. Every Rails Gemfile declares its development and test gems this way. | Move the declaration to the top level (for a plain `group` block the error spells the option that replaces it, `group: :test`), or patch the gem with `--mode hosted`, which edits a declaration where it is. Inside a `source`, `git`, `github` or `path` block hosted mode refuses the gem too, and the error names `--mode agent`. |
 | `gemfile_declaration_not_editable` ("as a direct dependency") | is a direct dependency the Gemfile declares out of sight: in a gemspec (a gem library's development dependency), an `eval_gemfile`d file, a loop. | Declare it with one literal `gem "<name>"` line in the Gemfile (above `gemspec`, where the Gemfile has that directive), in place of any other `gem` call that declares it, or patch the gem with `--mode agent`. Hosted mode refuses a gem declared in those places too. |
 | `native_extensions_unsupported` | builds a native extension (puma, bootsnap). | `--mode hosted` or `--mode agent`. Both build the extension. Only `--mode agent` when the declaration picks the gem's source (a `source`, `git`, `github` or `path` block or option), which hosted mode refuses. |
-| `platform_gem_unsupported` | is installed as a precompiled platform build (`nokogiri-1.18.3-x86_64-linux-gnu`). | `--mode agent`. Hosted mode refuses a precompiled build too. |
+| `platform_gem_unsupported` | is locked for the `ruby` platform alone while the installed copy is a precompiled platform build (`nokogiri-1.18.3-x86_64-linux-gnu`); or is locked as precompiled platform gems in a lock that also holds the gem's plain `nokogiri (1.18.10)` entry, or that a Bundler older than 2.3 wrote. A gem with a patch for each of its locked platform gems is refused once, under the patch of its ruby gem (under the patch of its first platform gem where the run has none for the ruby gem), and counts as one failed patch. | For the installed build, `--mode agent`. For the plain entry, the `bundle lock --remove-platform <platform>` that drops it; for the old lock, a re-lock with Bundler 2.3 or later (`bundle update --bundler`). A gem the lock pins only as platform gems is not refused: it is vendored when one fix has a patch for every platform the lock names, and skipped otherwise (`vendor_prebuilt_platform_pending`, the run does not fail), see [Ruby gems: native extensions](#ruby-gems-native-extensions). |
 
 To patch one gem in another mode, name it: `socket-patch get <gem> --mode hosted`. A whole-project
 `scan --mode hosted` leaves vendored gems as they are, but it moves the vendored patches of the
@@ -5769,7 +5873,7 @@ How each mode gets the patched code running:
 |---|---|
 | Hosted | Bundler installs the patched `.gem` from the patch registry, and RubyGems compiles it like any registry gem. A gem the lock pins as precompiled platform gems (`x86_64-linux-gnu`) is installed from the patched platform gem the registry serves for that platform, with nothing to compile; it is skipped with `redirect_gem_platform_unsupported` only while no one fix has a patch for every locked platform. |
 | Vendored | A gem `Gemfile.lock` pins as precompiled platform gems (one entry per platform, such as `nokogiri (1.18.10-x86_64-linux-gnu)`) is vendored from the patched platform gems of one fix. Each platform gem has a patch of its own, built from the patch of the ruby gem, and the vendored directory (named after that patch, so it does not move when the lock's platforms change; where that patch is not available to the run, after the patch of the first locked platform, and a gem already vendored stays in the directory it has while the lock still names that platform; once it does not, the next run moves the gem to the directory of the patch it is then vendored through, and removes the old directory and its ledger entry) holds each of them unpacked (`<name>-<version>/<platform>/`), so Bundler loads the one for the platform it runs on and builds nothing. The vendor ledger records each platform's tree with its own patch UUID and the checksums of the gem and gemspec it came from, `--json` reports one event per platform gem under its own patch (the summary lines count the gem as one package), and `vex` attests each platform gem by its own patch. Every platform in the lock needs a patch of that fix. While one of them has none the gem is skipped with `vendor_prebuilt_platform_pending`, which names each such platform and why (no patch on offer, a patched gem that is still being built, a patch of another fix): the run does not fail, nothing is written, a patch that is already vendored stays in place, and a later run vendors the gem once every platform has one. A gem that is already vendored this way and whose platforms no longer all have a patch is kept as committed (`vendor_gem_builds_kept`) while its trees still match the ledger. A lock that also holds the plain `nokogiri (1.18.10)` entry of the `ruby` platform is refused with `platform_gem_unsupported`, and so is a lock written by a Bundler older than 2.3 (its `BUNDLED WITH`), the oldest version the layout is verified on. The vendored directory carries its own `.gitignore` and `.gitattributes`, so a project rule such as `*.so` or a Git LFS filter does not keep the prebuilt binaries out of the commit or change their bytes. Bundler cannot add a platform the vendored directory has no gem for: to add one later, revert the gem (`vendor --revert`), run `bundle lock --add-platform <platform>` and vendor again, which puts the gem back in the same directory (in the directory of the first locked platform's patch, which the new platform can be, where the ruby gem's patch is not available to the run). A gem with a native extension that is locked for the `ruby` platform alone is refused (`native_extensions_unsupported`, or `platform_gem_unsupported` when the installed copy is a precompiled one): Bundler builds no extensions for path-sourced gems. Use hosted or agent mode for that gem. |
-| Agent (`apply`) | The extension is rebuilt from the gem's source archive with the patch laid over it, using RubyGems' builder and the Ruby that owns the install, and the build is put where Ruby loads it: the extension directory of a gem RubyGems built, the prebuilt binary of a precompiled gem. |
+| Agent (`apply`) | The extension is rebuilt from the gem's source archive with the patch laid over it, using RubyGems' builder and the Ruby that owns the install, and the build is put where Ruby loads it: the extension directory of a gem RubyGems built, the prebuilt binary of a precompiled gem. A patch made for the installed platform gem itself (`?platform=x86_64-linux-gnu`) that brings its compiled binaries, one for every Ruby the gem ships one for, is written as it is, with no build: the copy then holds the files of the patched platform gem. |
 
 `apply` takes the source gem (`<name>-<version>.gem`) from the gem home's `cache/` directory,
 where RubyGems and Bundler keep it for a gem they built. For a precompiled gem, or a pruned cache,

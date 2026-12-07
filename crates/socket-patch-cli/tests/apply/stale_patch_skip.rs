@@ -1,0 +1,486 @@
+//! `apply` on a manifest that still records a patch for a version of a
+//! package the project no longer uses: the project moved to another
+//! version, and nothing pruned the record.
+//!
+//! The installed tree is in its correct end state, so the record is a
+//! stale patch: a `skipped` event coded `patch_stale` that never fails the
+//! run, a warning that names the version the project uses and the command
+//! that removes the record, and a bucket of its own in the summary. A
+//! record for a package the project shows no sign of still fails the
+//! all-miss run (the wrong-`--cwd` guard).
+
+use std::path::Path;
+
+use serde_json::json;
+
+use super::apply_fixture::{
+    index_js_patches, install_npm_pkg, one_file, patch_record, run_apply, stage_blob,
+    write_manifest, MM_AFTER, MM_BEFORE,
+};
+use crate::common::envelope::{event_for, events};
+use crate::common::{git_sha256, parse_json_envelope, run_with_env};
+
+const STALE: &str = "pkg:npm/widget@1.0.0";
+const LIVE: &str = "pkg:npm/gadget@1.0.0";
+const PRUNE: &str = "`socket-patch scan --prune`";
+
+/// `.socket/manifest.json` holding one record per purl, with the after
+/// blob staged so the offline source guard is never what fires.
+fn write_patches(root: &Path, purls: &[&str]) {
+    write_manifest(
+        root,
+        index_js_patches(purls, "57a1e000", MM_BEFORE, MM_AFTER),
+    );
+    stage_blob(root, &git_sha256(MM_AFTER), MM_AFTER);
+}
+
+/// A project that moved `widget` from 1.0.0 to 2.0.0: the lock resolves
+/// 2.0.0 and 2.0.0 is installed. `gadget@1.0.0` is installed beside it.
+fn write_moved_project(root: &Path, with_lock: bool) {
+    std::fs::write(
+        root.join("package.json"),
+        r#"{ "name": "app", "version": "1.0.0",
+             "dependencies": { "widget": "2.0.0", "gadget": "1.0.0" } }"#,
+    )
+    .unwrap();
+    if with_lock {
+        std::fs::write(
+            root.join("package-lock.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": "app",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "app", "version": "1.0.0",
+                        "dependencies": { "widget": "2.0.0", "gadget": "1.0.0" }
+                    },
+                    "node_modules/gadget": {
+                        "version": "1.0.0",
+                        "resolved": "https://registry.npmjs.org/gadget/-/gadget-1.0.0.tgz"
+                    },
+                    "node_modules/widget": {
+                        "version": "2.0.0",
+                        "resolved": "https://registry.npmjs.org/widget/-/widget-2.0.0.tgz"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    install_npm_pkg(root, "widget", "2.0.0", Some(MM_BEFORE));
+    install_npm_pkg(root, "gadget", "1.0.0", Some(MM_BEFORE));
+}
+
+fn assert_stale_event(v: &serde_json::Value, found: &str) {
+    let ev = event_for(v, STALE);
+    assert_eq!(ev["action"], "skipped", "{ev}");
+    assert_eq!(ev["errorCode"], "patch_stale", "{ev}");
+    let reason = ev["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("The patch is for 1.0.0") && reason.contains(found),
+        "the reason names both versions; {ev}"
+    );
+    assert!(reason.contains(PRUNE), "the reason names the remedy; {ev}");
+}
+
+/// The only manifest patch is stale and the lockfile says so. `apply`
+/// exits 0 with a `patch_stale` skip: the run that used to fail every
+/// install.
+#[test]
+fn a_stale_patch_alone_is_a_skip_and_the_run_succeeds() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), true);
+    write_patches(tmp.path(), &[STALE]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "a stale patch must not fail; {v}\n{stderr}");
+    assert_eq!(v["status"], "success", "{v}");
+    assert_eq!(events(&v).len(), 1, "{v}");
+    assert_stale_event(&v, "the project lockfile resolves 2.0.0");
+    assert!(
+        stderr.trim().is_empty(),
+        "--json keeps the notice in the envelope; {stderr}"
+    );
+
+    // Human path: a warning that names the patch, the version in use and
+    // the remedy, and never the exit-flipping error.
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stderr.contains("Error:"), "{stderr}");
+    assert_eq!(
+        stderr.trim(),
+        "Warning: 1 manifest patch is stale (the project uses another version of the package; \
+         skipped):\n  - pkg:npm/widget@1.0.0 (the project lockfile resolves 2.0.0)\n\
+         Run `socket-patch scan --prune` to remove it from the manifest.",
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains(
+            "Summary: 0 of 1 targeted patch applied, 0 already patched, 1 stale, 0 not found on \
+             disk"
+        ),
+        "a stale patch is not counted as not found on disk; {stdout}"
+    );
+}
+
+/// The hook shape, `apply --silent`: exit 0 and nothing printed.
+#[test]
+fn silent_apply_on_a_stale_patch_exits_zero_and_prints_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), true);
+    write_patches(tmp.path(), &[STALE]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--silent"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.trim().is_empty(), "{stdout}");
+    assert!(
+        stderr.trim().is_empty(),
+        "--silent prints errors only; {stderr}"
+    );
+}
+
+/// A project with no lockfile: the installed tree is the evidence.
+#[test]
+fn an_installed_other_version_makes_the_patch_stale_without_a_lockfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), false);
+    write_patches(tmp.path(), &[STALE]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(v["status"], "success", "{v}");
+    assert_stale_event(&v, "2.0.0 is installed");
+
+    let (code, _stdout, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("  - pkg:npm/widget@1.0.0 (2.0.0 is installed)"),
+        "{stderr}"
+    );
+}
+
+/// A stale patch beside a live one: the live patch is applied, the stale
+/// one is its own skip, and the run succeeds.
+#[test]
+fn a_stale_patch_beside_a_live_one_does_not_change_the_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), true);
+    write_patches(tmp.path(), &[STALE, LIVE]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(v["status"], "success", "{v}");
+    assert_eq!(event_for(&v, LIVE)["action"], "applied", "{v}");
+    assert_stale_event(&v, "the project lockfile resolves 2.0.0");
+    assert_eq!(
+        std::fs::read(tmp.path().join("node_modules/gadget/index.js")).unwrap(),
+        MM_AFTER
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("node_modules/widget/index.js")).unwrap(),
+        MM_BEFORE,
+        "the version the project uses is not the record's and stays as it is"
+    );
+
+    // A second, human run: the live patch is in place, the stale one is
+    // still named, and the summary counts it apart.
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("Warning: 1 manifest patch is stale") && stderr.contains(PRUNE),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("had no matching installed package"),
+        "a stale patch is not the not-installed warning; {stderr}"
+    );
+    assert!(
+        stdout.contains(
+            "Summary: 0 of 2 targeted patches applied, 1 already patched, 1 stale, 0 not found \
+             on disk"
+        ),
+        "{stdout}"
+    );
+
+    // The dry run counts it apart too.
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--dry-run"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("  1 patch stale"), "{stdout}");
+    assert!(!stdout.contains("not found on disk"), "{stdout}");
+}
+
+/// Control: a stale patch does not excuse a record the project shows no
+/// sign of. The all-miss run still fails, and the error names only that
+/// record.
+#[test]
+fn a_record_with_no_evidence_still_fails_beside_a_stale_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), true);
+    write_patches(tmp.path(), &[STALE, "pkg:npm/ghost@1.0.0"]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 1, "{v}\n{stderr}");
+    assert_eq!(v["status"], "partialFailure", "{v}");
+    assert_eq!(
+        event_for(&v, "pkg:npm/ghost@1.0.0")["errorCode"],
+        "package_not_installed",
+        "{v}"
+    );
+    assert_stale_event(&v, "the project lockfile resolves 2.0.0");
+
+    let (code, _stdout, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 1, "{stderr}");
+    let error_block: String = stderr
+        .lines()
+        .skip_while(|l| !l.starts_with("Error:"))
+        .take_while(|l| !l.starts_with("Check that"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        error_block.contains("  - pkg:npm/ghost@1.0.0") && !error_block.contains("widget"),
+        "the error names the record with no evidence only; {stderr}"
+    );
+    assert!(
+        stderr.contains("Warning: 1 manifest patch is stale"),
+        "the stale patch is still named; {stderr}"
+    );
+}
+
+/// The remedy repeats the flags that pick the tree, so running it as
+/// printed prunes the manifest this run read.
+#[test]
+fn the_remedy_is_scoped_to_the_project_the_run_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    write_moved_project(&project, true);
+    write_patches(&project, &[STALE]);
+
+    let (code, _stdout, stderr) = run_apply(
+        tmp.path(),
+        &["--offline", "--cwd", "app", "--ecosystems", "npm"],
+        &[],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains(
+            "Run `socket-patch scan --prune --cwd app --ecosystems npm` to remove it from the \
+             manifest."
+        ),
+        "{stderr}"
+    );
+}
+
+/// `apply --check` names a stale patch as stale, not as "not installed,
+/// skipped" (which reads as a patch the next install brings back), and
+/// still exits 0: `apply` skips it too, so it is no drift.
+#[test]
+fn check_reports_a_stale_patch_and_stays_in_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), true);
+    write_patches(tmp.path(), &[STALE]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--check"], &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "Patches are in sync (0 patches checked; 1 patch stale, skipped)."
+    );
+    assert!(
+        stderr.contains("  - pkg:npm/widget@1.0.0 (the project lockfile resolves 2.0.0)")
+            && stderr.contains(PRUNE),
+        "{stderr}"
+    );
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--check", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(v["status"], "success", "{v}");
+    assert_stale_event(&v, "the project lockfile resolves 2.0.0");
+
+    // `--silent`: nothing, and still exit 0.
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--check", "--silent"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.trim().is_empty() && stderr.trim().is_empty());
+}
+
+const CRATE_STALE: &str = "pkg:cargo/gadget@1.0.0";
+const CRATE_BEFORE: &[u8] = b"pub fn fmt() {}\n";
+const CRATE_AFTER: &[u8] = b"pub fn fmt() {}\npub fn socket_patched() {}\n";
+
+/// A Cargo project that moved `gadget` from 1.0.0 to 1.1.0, with a
+/// project-local `CARGO_HOME` under `.cargo`. `old_copy` is what the
+/// registry cache still holds of 1.0.0 (`None`: nothing). The manifest
+/// still records the 1.0.0 patch. Returns the `CARGO_HOME` path.
+fn write_moved_cargo_project(root: &Path, old_copy: Option<&[u8]>) -> String {
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ngadget = \"=1.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n          \"gadget\",\n]\n\n[[package]]\nname = \"gadget\"\nversion = \"1.1.0\"\nsource =          \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let cargo_home = root.join(".cargo");
+    let registry = cargo_home.join("registry/src/index.crates.io-test");
+    let unpack = |version: &str, lib: &[u8]| {
+        let dir = registry.join(format!("gadget-{version}"));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"gadget\"\nversion = \"{version}\"\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
+    };
+    unpack("1.1.0", CRATE_BEFORE);
+    if let Some(lib) = old_copy {
+        unpack("1.0.0", lib);
+    }
+
+    write_manifest(
+        root,
+        json!({ CRATE_STALE: patch_record(
+            "57a1e001-0000-4000-8000-000000000000",
+            one_file("src/lib.rs", CRATE_BEFORE, CRATE_AFTER),
+        ) }),
+    );
+    stage_blob(root, &git_sha256(CRATE_BEFORE), CRATE_BEFORE);
+    stage_blob(root, &git_sha256(CRATE_AFTER), CRATE_AFTER);
+    cargo_home.to_string_lossy().into_owned()
+}
+
+/// The registry cache is shared, so `scan --prune` keeps a record whose
+/// old-version copy there is still patched. The notice names the command
+/// that does clear it, `rollback`, and running it as printed restores the
+/// copy and removes the record.
+#[test]
+fn a_stale_cargo_patch_whose_cache_copy_is_still_patched_names_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cargo_home = write_moved_cargo_project(tmp.path(), Some(CRATE_AFTER));
+    let env = [("CARGO_HOME", cargo_home.as_str())];
+
+    let (code, _stdout, stderr) =
+        run_apply(tmp.path(), &["--offline", "--ecosystems", "cargo"], &env);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stderr.trim(),
+        "Warning: 1 manifest patch is stale (the project uses another version of the package; \
+         skipped):\n  - pkg:cargo/gadget@1.0.0 (the project lockfile resolves 1.1.0)\n\
+         A copy of pkg:cargo/gadget@1.0.0 on this machine is still patched: run `socket-patch \
+         rollback pkg:cargo/gadget@1.0.0 --ecosystems cargo` to restore it and remove the patch \
+         from the manifest.",
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("scan --prune"),
+        "prune keeps this record, so it is not the remedy; {stderr}"
+    );
+
+    let (code, stdout, stderr) = run_apply(
+        tmp.path(),
+        &["--offline", "--ecosystems", "cargo", "--json"],
+        &env,
+    );
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    let ev = event_for(&v, CRATE_STALE);
+    assert_eq!(ev["errorCode"], "patch_stale", "{ev}");
+    let reason = ev["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("`socket-patch rollback pkg:cargo/gadget@1.0.0 --ecosystems cargo`")
+            && !reason.contains("scan --prune"),
+        "{ev}"
+    );
+
+    // The remedy as printed.
+    let (code, stdout, stderr) = run_with_env(
+        tmp.path(),
+        &[
+            "rollback",
+            CRATE_STALE,
+            "--ecosystems",
+            "cargo",
+            "--offline",
+        ],
+        &env,
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read(
+            tmp.path()
+                .join(".cargo/registry/src/index.crates.io-test/gadget-1.0.0/src/lib.rs")
+        )
+        .unwrap(),
+        CRATE_BEFORE,
+        "rollback restores the cache copy"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(tmp.path().join(".socket/manifest.json")).unwrap())
+            .unwrap();
+    assert!(
+        manifest["patches"].get(CRATE_STALE).is_none(),
+        "rollback removes the record; {manifest}"
+    );
+}
+
+/// The old copy in the cache is pristine, or gone: prune removes the
+/// record, so prune is the remedy named.
+#[test]
+fn a_stale_cargo_patch_with_no_patched_copy_names_prune() {
+    for old_copy in [Some(CRATE_BEFORE), None] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_home = write_moved_cargo_project(tmp.path(), old_copy);
+        let env = [("CARGO_HOME", cargo_home.as_str())];
+
+        let (code, _stdout, stderr) =
+            run_apply(tmp.path(), &["--offline", "--ecosystems", "cargo"], &env);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            stderr.contains("  - pkg:cargo/gadget@1.0.0 (the project lockfile resolves 1.1.0)")
+                && stderr.contains(
+                    "Run `socket-patch scan --prune --ecosystems cargo` to remove it from the \
+                     manifest."
+                )
+                && !stderr.contains("rollback"),
+            "old copy {old_copy:?}: {stderr}"
+        );
+    }
+}
+
+/// The Cargo registry cache is shared by every project on the machine,
+/// so another version of the crate in it is not evidence that this
+/// project moved: with no lockfile to say so, the record stays not
+/// installed and the all-miss run still fails.
+#[test]
+fn another_version_in_a_shared_cache_is_not_evidence_without_a_lockfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cargo_home = write_moved_cargo_project(tmp.path(), None);
+    std::fs::remove_file(tmp.path().join("Cargo.lock")).unwrap();
+    let env = [("CARGO_HOME", cargo_home.as_str())];
+
+    let (code, stdout, stderr) = run_apply(
+        tmp.path(),
+        &["--offline", "--ecosystems", "cargo", "--json"],
+        &env,
+    );
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 1, "{v}\n{stderr}");
+    assert_eq!(
+        event_for(&v, CRATE_STALE)["errorCode"],
+        "package_not_installed",
+        "{v}"
+    );
+}

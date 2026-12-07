@@ -182,6 +182,8 @@ mature each one is.
 - **Experimental:** what socket-patch does for a project in a Bazel workspace. It is new
   in v5.x and can change in any v5.x release; see
   [Bazel workspaces: what is supported](ecosystems.md#bazel-workspaces-what-is-supported).
+  Hosted and vendored mode for PDM (`pdm.lock`) are in this tier from v5.2.0: both
+  refuse the lock that PDM 2.29.8 and later write. Agent mode for PDM is unaffected.
 - **Beta:** Maven and Gradle in hosted and vendored mode, and sbt / Mill / scala-cli.
   They work for the documented build shapes. Run the build before you rely on the
   result or on a `--vex` document.

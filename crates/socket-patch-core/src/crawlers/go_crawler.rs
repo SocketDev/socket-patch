@@ -369,9 +369,7 @@ async fn go_sum_scope(cwd: &Path) -> Option<Vec<(String, String)>> {
         }
         replaces.extend(go_mod_edit::parse_replace_entries(go_mod));
     }
-    let mut work_sum = ws.work_file.clone().into_os_string();
-    work_sum.push(".sum");
-    match read_sum(Path::new(&work_sum)).await {
+    match read_sum(&go_workspace::sum_file(&ws.work_file)).await {
         SumFile::Text(text) => scope.extend(zip_lines(&text)),
         SumFile::Absent => listed = false,
         SumFile::Unreadable => return None,

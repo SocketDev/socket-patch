@@ -1047,6 +1047,7 @@ fn download_params(args: &ScanArgs, save_only: bool, json: bool, silent: bool) -
         strict: args.common.strict,
         allow_patch_conflicts: args.common.allow_patch_conflicts,
         user_patch_skips_reported: true,
+        prune_follows: args.prune || args.sync,
         ecosystems: args.common.ecosystems.clone(),
         persist_blobs: args.mode != Some(ScanMode::Vendored),
         patch_server_url: args.common.patch_server_url.clone(),
@@ -2742,6 +2743,24 @@ async fn scan_project(
 
     // Read existing manifest once for update detection.
     let existing_manifest = ctx.ledgers().await.manifest;
+    // Records for a version of a package the project no longer uses. A
+    // pruning run removes them in its GC; every other run names them and
+    // the command that does (hosted mode runs no GC, whatever it was told).
+    let stale_records = match existing_manifest {
+        Some(manifest) if !prune || hosted => {
+            boxed(|| {
+                gc::stale_records(
+                    &args.common,
+                    manifest,
+                    &socket_dir,
+                    &scanned_purls,
+                    &vendored_purls,
+                )
+            })
+            .await
+        }
+        _ => Vec::new(),
+    };
     // A manifest that exists but cannot be loaded (rule shared by every
     // command: `manifest_invalid` / `manifest_unreadable`). Agent mode
     // reads and rewrites it (its dry run previews against it), so it fails
@@ -3787,6 +3806,7 @@ async fn scan_project(
         // Hosted mode: the redirect engine records its events into this
         // envelope and prints it.
         if hosted {
+            crate::commands::stale_patch::warn_once(&mut env, &stale_records, &args.common);
             if let Some(sweep) = withdrawn_sweep {
                 sweep.record_into(&mut env);
             }
@@ -3976,6 +3996,9 @@ async fn scan_project(
             }
         // --- Vendor path (if requested; --sync selects agent instead) ---
         } else if vendor {
+            // The vendor step prints the envelope: it runs no apply, so
+            // nothing else names the stale records.
+            crate::commands::stale_patch::warn_once(&mut env, &stale_records, &args.common);
             // Must STAY a boxed fn: this branch's temporaries would otherwise
             // live in the enclosing poll frame in debug builds, which has to
             // fit Windows' 1 MiB main-thread stack.
@@ -4015,6 +4038,10 @@ async fn scan_project(
             .await;
         }
 
+        // A nested apply names the stale records it skipped; the ones it
+        // did not (a run that applied nothing, a record out of the
+        // apply's reach) are named here.
+        crate::commands::stale_patch::warn_once(&mut env, &stale_records, &args.common);
         finish_rollout_json(&stage, &mut env);
         let final_code = embed_vex_into_json(
             &args.common,
@@ -4044,8 +4071,16 @@ async fn scan_project(
     let client_ref: &ApiClient = &api_client;
     let (scanned_ref, vendored_ref) = (&scanned_purls, &vendored_purls);
     let policy_ref: &ScanPolicy = &policy;
+    let stale_ref = &stale_records;
     let finish_human = move |code: i32| async move {
         policy_ref.print_human(silent, verbose);
+        // No apply ran on any exit that ends here, so nothing has named
+        // the stale records yet (a nested apply warns of its own).
+        if !silent && code == 0 {
+            for line in crate::commands::stale_patch::notice_lines(stale_ref, &args_ref.common) {
+                eprintln!("{line}");
+            }
+        }
         if prune && !hosted && code == 0 {
             gc::run_human_gc(
                 &args_ref.common,
@@ -4230,6 +4265,13 @@ async fn scan_project(
     // engine (the same entry as `get --mode hosted`) — it must NOT fall
     // through to the apply/vendor branches.
     if hosted {
+        // No apply runs on this path, so nothing else names the stale
+        // records.
+        if !silent {
+            for line in crate::commands::stale_patch::notice_lines(&stale_records, &args.common) {
+                eprintln!("{line}");
+            }
+        }
         let pairs: Vec<(String, String)> = rows
             .iter()
             .map(|r| (r.writer.purl.clone(), r.writer.uuid.clone()))
@@ -4468,6 +4510,9 @@ async fn scan_project(
             for line in render::report_only_hint(&args.common) {
                 println!("{line}");
             }
+            for line in crate::commands::stale_patch::notice_lines(&stale_records, &args.common) {
+                eprintln!("{line}");
+            }
         }
         if prune {
             gc::run_human_gc(
@@ -4574,6 +4619,13 @@ async fn scan_project(
 
     let mut agent_steps: Vec<String> = Vec::new();
     let code = if vendor {
+        // No apply runs on this path, so nothing else names the stale
+        // records.
+        if !silent {
+            for line in crate::commands::stale_patch::notice_lines(&stale_records, &args.common) {
+                eprintln!("{line}");
+            }
+        }
         // Boxed for the same Windows 1 MiB frame reason as the JSON path.
         boxed_vendor_interactive_path(
             &args,
