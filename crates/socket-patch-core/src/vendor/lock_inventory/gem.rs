@@ -125,6 +125,22 @@ pub async fn gem_resolved_builds_in(
     }
 }
 
+/// The gems the Bundler lock bundler loads takes from a `GIT` or `PATH`
+/// section, by name
+/// ([`checkout_sources`](crate::formats::gem::checkout_sources)). Empty
+/// when bundler loads no lock here, or it cannot be read: nothing then
+/// says where the project takes a gem from.
+pub async fn gem_checkout_sources_in(
+    view: &ProjectView<'_>,
+) -> std::collections::HashMap<String, crate::formats::gem::CheckoutSource> {
+    let text = match bundler_loaded_lock_in(view).await {
+        Some(lock) => view.read_text(lock).await.ok(),
+        None => None,
+    };
+    text.map(|text| crate::formats::gem::checkout_sources(&text))
+        .unwrap_or_default()
+}
+
 /// Why the project's Bundler lock was not inventoried, when it holds gem
 /// files ([`GEM_FILES`]) but bundler loads no lock socket-patch reads
 /// ([`bundler_loaded_lock_diagnosed_in`]): an unsupported `BUNDLE_GEMFILE`

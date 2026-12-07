@@ -449,6 +449,44 @@ pub fn resolved_gem_builds(lock: &str, purls: &[String]) -> Vec<Vec<GemBuild>> {
         .collect()
 }
 
+/// The `GIT` or `PATH` section a Bundler lock takes a gem from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutSource {
+    /// The section's header: `GIT` or `PATH`.
+    pub section: &'static str,
+    /// The section's first `remote:` as written: a repository, or for
+    /// `PATH` a directory, relative to the lock's own when not absolute.
+    pub remote: String,
+}
+
+/// Each gem the Bundler lock text `lock` takes from a `GIT` or `PATH`
+/// section, by name ([`GemfileLock::non_registry_sources`], the reader
+/// hosted mode refuses such a gem by). Bundler loads that gem from the
+/// checkout or the directory, whatever version the section names. An
+/// installed copy of a registry release of it is not one the project
+/// runs: `bundle install` leaves the old copy behind when the Gemfile
+/// moves a gem to such a source, and a shared gem home holds other
+/// projects' copies. A `PLUGIN SOURCE` gem is left out: its plugin decides
+/// where it is installed.
+pub fn checkout_sources(lock: &str) -> HashMap<String, CheckoutSource> {
+    parse(lock)
+        .non_registry_sources()
+        .into_iter()
+        .filter_map(|(name, section)| {
+            let header = match section.header {
+                "GIT" => "GIT",
+                "PATH" => "PATH",
+                _ => return None,
+            };
+            let source = CheckoutSource {
+                section: header,
+                remote: section.remotes.first().copied().unwrap_or("").to_string(),
+            };
+            Some((name.to_string(), source))
+        })
+        .collect()
+}
+
 impl<'t> GemfileLock<'t> {
     /// Parse a lock text ([`parse`]).
     pub fn parse(text: &'t str) -> Self {
@@ -887,6 +925,56 @@ mod tests {
         let lock = parse("DEPENDENCIES\n  rack");
         let deps = lock.dependencies.expect("DEPENDENCIES");
         assert_eq!((deps.line_no, deps.end, deps.entries.len()), (1, 2, 1));
+    }
+
+    /// The gems a lock takes from a `GIT` or `PATH` section, each with the
+    /// section and its remote as written. A gem of a `GEM` section or of a
+    /// `PLUGIN SOURCE` section is not one, and neither is a dependency
+    /// line under a spec.
+    #[test]
+    fn checkout_sources_are_the_gems_of_the_git_and_path_sections() {
+        let lf = "GIT\n  remote: https://example.com/forks/rack.git\n  revision: 0123abc\n  \
+                  branch: main\n  specs:\n    rack (3.1.0)\n      webrick (~> 1.8)\n\n\
+                  PATH\n  remote: engines/billing\n  specs:\n    billing (0.1.0)\n      \
+                  rack\n    billing-ext (0.1.0-x86_64-linux)\n\n\
+                  PLUGIN SOURCE\n  remote: s3://gems.example.com/\n  type: aws-s3\n  \
+                  specs:\n    private (1.0.0)\n\n\
+                  GEM\n  remote: https://rubygems.org/\n  specs:\n    webrick (1.8.1)\n\n\
+                  DEPENDENCIES\n  billing!\n  private!\n  rack!\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            let mut sources: Vec<(String, &str, String)> = checkout_sources(&text)
+                .into_iter()
+                .map(|(name, source)| (name, source.section, source.remote))
+                .collect();
+            sources.sort();
+            assert_eq!(
+                sources,
+                [
+                    ("billing".to_string(), "PATH", "engines/billing".to_string()),
+                    (
+                        "billing-ext".to_string(),
+                        "PATH",
+                        "engines/billing".to_string()
+                    ),
+                    (
+                        "rack".to_string(),
+                        "GIT",
+                        "https://example.com/forks/rack.git".to_string()
+                    ),
+                ]
+            );
+        }
+        let registry_only = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.1.0)\n";
+        assert!(checkout_sources(registry_only).is_empty());
+        assert!(checkout_sources("").is_empty());
+        // A section with no `remote:` line still names its gems.
+        assert_eq!(
+            checkout_sources("PATH\n  specs:\n    app (0.1.0)\n")["app"],
+            CheckoutSource {
+                section: "PATH",
+                remote: String::new()
+            }
+        );
     }
 
     #[test]
