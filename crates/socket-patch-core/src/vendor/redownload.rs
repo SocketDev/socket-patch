@@ -301,6 +301,7 @@ pub async fn restore(
                             &stage,
                             uuid_dir,
                             true,
+                            entry.artifact.file_inventory.as_ref(),
                             &mut warnings,
                         )
                         .await
