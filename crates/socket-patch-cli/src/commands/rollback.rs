@@ -4098,23 +4098,31 @@ pub(crate) async fn rollback_patches_inner(
                 None => {
                     use socket_patch_core::patch::gem_ext;
                     let is_gem = Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
-                    // A build input `apply` added to a gem copy that did not
-                    // hold it (a precompiled gem never shipped it; a build
-                    // removed it) is removed, not restored.
-                    let gem_files = if is_gem {
-                        Some(gem_ext::rollback_files(pkg_path, purl, &patch.files).await)
+                    // A gem's files go back through `rollback_gem_patch`,
+                    // which first puts back a build an earlier release made
+                    // over a binary the record itself brings, and removes a
+                    // build input `apply` added rather than restoring it.
+                    let mut result = if is_gem {
+                        gem_ext::rollback_gem_patch(
+                            common.read_scope(),
+                            purl,
+                            pkg_path,
+                            &patch.files,
+                            &blobs_path,
+                            common.dry_run,
+                        )
+                        .await
                     } else {
-                        None
+                        rollback_package_patch(
+                            common.read_scope(),
+                            purl,
+                            pkg_path,
+                            &patch.files,
+                            &blobs_path,
+                            common.dry_run,
+                        )
+                        .await
                     };
-                    let mut result = rollback_package_patch(
-                        common.read_scope(),
-                        purl,
-                        pkg_path,
-                        gem_files.as_ref().unwrap_or(&patch.files),
-                        &blobs_path,
-                        common.dry_run,
-                    )
-                    .await;
                     // A gem whose native extension `apply` rebuilt gets its
                     // original compiled extension back with its sources
                     // (#1996).

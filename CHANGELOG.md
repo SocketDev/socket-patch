@@ -23,6 +23,1033 @@ a version without a non-empty section in this file.
 
 ## [Unreleased]
 
+## [5.2.0] — 2026-12-02
+
+5.2.0 adds experimental support for projects in Bazel workspaces, the `show`
+and `report` commands, and hosted and vendored patching of gems locked as
+precompiled platform builds. Known limitations of this release:
+
+- **RubyGems: hosted mode is the recommended mode, and a gem locked as
+  precompiled platform builds needs a published patch for every locked
+  platform.** A `Gemfile.lock` that pins a gem only as platform builds
+  (nokogiri under a default Bundler lock) is patched in hosted and vendored
+  mode only when the patch service has published a patch of one fix for every
+  platform the lock names. Until then the run exits 0, changes nothing for
+  that gem and warns (`redirect_gem_platform_unsupported` in hosted mode,
+  `vendor_prebuilt_platform_pending` in vendored mode). At the time of this
+  release nokogiri's patches cover its `ruby` platform gem only, so a default
+  nokogiri lock is not patched in either mode yet. In the meantime agent mode
+  patches such a gem by rebuilding it from its source gem, which needs a C
+  toolchain and about a minute on each fresh install, and hosted mode patches
+  a lock that pins only the gem's `ruby` platform build (the plain
+  `nokogiri (1.18.10)` entry), which Bundler compiles at install.
+- **PDM support in hosted and vendored mode is experimental.** PDM 2.29.8
+  writes `lock_version = "4.6.0"`, which hosted and vendored mode refuse, and
+  a project patched earlier cannot be rolled back once PDM has rewritten its
+  lock in that format. Locks written by PDM 0.12 to 1.4 and 2.8.1 to 2.29.7
+  work, and agent mode is not affected.
+- **Yarn Plug'n'Play is not supported.** A Yarn project installed with the
+  Plug'n'Play linker is not scanned or patched in any mode
+  (`yarn_pnp_unsupported`; vendored mode refuses it). Set
+  `nodeLinker: node-modules` to patch a Yarn berry project, or use
+  `yarn patch <pkg>` to keep Plug'n'Play.
+
+### Added
+
+- **Bazel workspaces (experimental).**
+  - **Support for projects in a Bazel workspace is new and experimental.** A
+    project is in a Bazel workspace when its directory, or one above it up to
+    the root of its git checkout, holds `MODULE.bazel`, `REPO.bazel`,
+    `WORKSPACE` or `WORKSPACE.bazel`. There socket-patch now reads the
+    workspace's module files (never running Bazel) so that a patch does not
+    leave a Bazel build broken or silently unpatched. Everything in this group
+    is experimental: it is tested in CI only on the build shapes the docs
+    list, and what a command does, writes or says in a Bazel workspace can
+    change in any 5.x release. Agent mode is not supported for a project that
+    Bazel builds. `docs/ecosystems.md` ("Bazel workspaces: what is supported")
+    has a table by ecosystem and mode, and lists the known cases where a
+    command exits 0 and the next Bazel build still fails or takes the
+    unpatched package; build with Bazel before you commit a result. Nothing
+    changes for a project outside a Bazel workspace (#2188, #2205, #2222).
+  - **Maven under rules_jvm_external.** Hosted `get` and `scan` run at the
+    Bazel root patch a Maven artifact that a pinned hub (`maven_install.json`)
+    builds: one managed block in `MODULE.bazel` (`override_repo`, Bazel 7.4.0
+    or later) makes the hub build the patched jar at its sha256, and
+    `rollback` / `remove` take the block out byte for byte. A hosted scan
+    finds the jars a pinned hub builds, also in a tree with no `pom.xml`, and
+    takes out an entry the hub's lock has moved past (`rolledBack`, reason
+    `maven_bazel_entry_stale`). Vendored mode (`vendor`, `scan --mode
+    vendored`, `get --mode vendored`) commits the patched jar under
+    `.socket/vendor/maven/<uuid>/` as a local repository and adds one entry to
+    `MODULE.bazel`, so the build needs no patch host. Where a hub still builds
+    an artifact that a patch of the run does not reach, `get`, `scan`,
+    `vendor` and `apply` warn `maven_bazel_hub_unpatched` (or
+    `maven_bazel_unreadable` when a file cannot be read) (#2157, #2163, #2191,
+    #2207).
+  - **Go.** Vendored mode names socket-patch's module copies in the Bazel
+    root's `.bazelignore` (creating the file when it is missing), under a
+    `# socket-patch:` comment line, so the build stays patched after
+    `bazel run //:gazelle` and `bazel build //...` passes. Commenting the
+    line out declines it. The module copies of agent mode get the same line
+    so that they cannot break the workspace, though agent mode is not
+    supported for a Bazel build (#2123).
+  - **Hosted pins a ruleset would reject are withheld.** Where hosted `scan`
+    and `get` used to exit 0 and leave a `bazel build` that fails, they now
+    write nothing for the package, report it `skipped` (exit 0), and warn with
+    the call's file and line and what to change: a Cargo crate while a
+    rules_rust `crate_universe` hub reads the project's Cargo files without
+    the cargo config hosted mode writes
+    (`redirect_cargo_bazel_config_unread`); a NuGet package while a
+    rules_csharp `nuget.from_lock` hub does not take its sources from the
+    project's `nuget.config` (`redirect_bazel_nuget_config_undeclared`); a gem
+    while a rules_ruby `ruby.bundle_fetch` call holds it to another sha256 in
+    `gem_checksums` (`redirect_bazel_gem_checksums_pinned`); and a pnpm lock
+    that an `npm.npm_translate_lock` call has pnpm 11 or later keep up to date
+    (`update_pnpm_lock`) without listing `pnpm-workspace.yaml` in its `data`,
+    or with the file listed while `--no-trust-lockfile-config` keeps hosted
+    mode from writing `trustLockfile: true` to it
+    (`redirect_pnpm_bazel_workspace_hidden`) (#2189, #2192, #2210, #2213,
+    #2232).
+  - **Composer.** Vendored mode declines a Composer package it would newly
+    vendor in a Bazel workspace (`vendor_composer_bazel_workspace`, exit 1,
+    nothing written), because a ruleset that installs from the lock fails on
+    the vendored path. The new `--allow-vendored-in-bazel` flag (env
+    `SOCKET_ALLOW_VENDORED_IN_BAZEL`) lifts this refusal and the PyPI,
+    RubyGems and NuGet ones below: the package is then vendored by its path,
+    as outside Bazel, for a project whose lock a hub names and which Bazel
+    does not build. A package that an earlier release or a run with the flag
+    vendored is not declined on later runs, and `vendor --revert` never is.
+    Hosted mode is not affected (#2186, #2208, #2223).
+  - **PyPI vendored mode under rules_python.** Where a `pip.parse` hub reads
+    the project's `requirements.txt`, the path line that vendored mode
+    writes fails the build of everything the hub serves. Vendored mode
+    (`vendor`, `scan --mode vendored`, `get --mode vendored`) now commits
+    the patched wheel there as a download cache of Bazel: the line of
+    `requirements.txt` is the one hosted mode writes (the wheel's URL and
+    sha256), the wheel lies under `.socket/vendor/pypi/<uuid>/`, and one
+    `common --distdir=` line in the `.bazelrc` at the Bazel root, under a
+    `# socket-patch:` comment, makes the build take the committed copy and
+    ask no host. The run warns `vendor_pypi_bazel_download_cache` with what
+    the form does not do (pip outside Bazel asks the patch host; run
+    `vendor --check` in CI), and `vendor --revert`, `rollback` and `remove`
+    take the line out again (`bazelrc_not_updated` when the file cannot be
+    written). The form is written only where the checkout shows that it
+    works: a hashed `requirements.txt` and no tool lock, one exact pin, a
+    `pip.parse` that names that file by `requirements_lock` and no other
+    file of the project, rules_python 2.5.0 in `MODULE.bazel.lock`, and no
+    downloader config in an rc file. Elsewhere under such a hub the package
+    is declined with `vendor_pypi_bazel_hub` (exit 1, nothing written), and
+    the message names the call and the condition that failed (#2208, #2212).
+  - **RubyGems vendored mode under rules_ruby.** Where a `ruby.bundle_fetch`
+    call reads the project's `Gemfile` and `Gemfile.lock`, the `path:`
+    source of vendored mode fails the hub's `bundle install`. Vendored mode
+    now commits the patched gem as the archive the patch service serves,
+    `.socket/vendor/gem/<uuid>/gems/<name>-<version>.gem`, and names it in
+    both files by the relative source `file:.socket/vendor/gem/<uuid>/`,
+    with the patched sha256 in the lock's `CHECKSUMS`; the hub builds it
+    with no patch host. The run warns `vendor_gem_bazel_file_source`:
+    Bundler outside Bazel does not install from that source, so such a
+    checkout builds its gems through Bazel only (hosted mode serves both).
+    The form is written only where the checkout shows that it builds: the
+    project is the Bazel root, `.bazelversion` (or `.bazeliskrc`) names a
+    release of Bazel 7, 8 or 9 other than 9.1.0, the lock has a `CHECKSUMS`
+    section or the call's `gem_checksums` hold the gem, Bundler 2.6 or
+    later wrote the lock, and the gem is locked as its ruby-platform entry.
+    Elsewhere under such a hub the gem is declined with
+    `vendor_gem_bazel_hub` (exit 1, nothing written). A `gem_checksums`
+    entry for the gem has to hold the patched sha256, which you write; an
+    undo leaves it and warns `vendor_gem_bazel_checksum_left` (#2208,
+    #2211).
+  - **NuGet vendored mode under rules_csharp.** A `nuget.from_lock` hub
+    reads the folder that vendored mode names in `nuget.config` as a URL,
+    and the build failed (`Bad URL`) or crashed Bazel. At the root of a
+    workspace whose tag reads the project's `packages.lock.json`, vendored
+    mode now lays the package out as a feed
+    (`.socket/vendor/nuget/<uuid>/<id>/<version>/<id>.<version>.nupkg`) and
+    keeps one managed block in the root `MODULE.bazel`: a second
+    `nuget.from_lock` of the hub whose `feeds` list each vendored patch's
+    folder before the hub's own sources. The build takes the committed
+    package and asks no host for it, `dotnet restore` outside Bazel takes
+    the same file, and `vendor --revert`, `rollback` and `remove` take the
+    block out byte for byte. Where the checkout does not show that the
+    block works (the project is not the Bazel root, more than one tag, a
+    tag with `local_package_dirs`, `netrc` or `auth_patterns`, a
+    rules_csharp other than 0.5.0 in `MODULE.bazel.lock`, a `.bazelversion`
+    other than 9.3.2, 8.8.2 or 7.7.2, a vendor directory or a remote
+    downloader) the package is declined with `vendor_nuget_bazel_workspace`
+    (exit 1, nothing written) (#2223).
+  - **Hosted pnpm under aspect_rules_js goes through a named registry.** A
+    pnpm lock that an `npm.npm_translate_lock` hub reads is routed as it is
+    outside Bazel (see Changed) in the two hub shapes a routed lock was
+    built with: a hub that runs no pnpm (no `update_pnpm_lock`), and one
+    with `update_pnpm_lock = True` that lists `pnpm-workspace.yaml` in its
+    `data` and states a pnpm of 11.20.0 or later. The project has to be at
+    the Bazel root with one pnpm lock, and the call may pass only `name`,
+    `pnpm_lock`, `data`, `update_pnpm_lock` and `use_pnpm`. Every other hub
+    keeps the pin with `trustLockfile: true`, and the
+    `redirect_pnpm_trust_lockfile` warning names the call and what kept it
+    off the route (#2232).
+  - **Cargo vendored mode.** Under a rules_rust crate hub, a vendored crate no
+    longer breaks `bazel cquery //...` and `bazel query 'deps(//...)'`, and
+    `vendor --check`, `vex`, `repair` and a repeated `scan --mode vendored`
+    accept the `BUILD.bazel` that cargo-bazel writes into the copy instead of
+    taking the crate for a changed one (#2190).
+  - **VEX.** `vex` and `--vex` attest a package as `affected`, with what to
+    run, where a Bazel module hub builds it from a lock that does not carry
+    the patch: aspect_rules_js (`npm.npm_translate_lock`), rules_python
+    (`pip.parse`), rules_ruby (`ruby.bundle_fetch`), rules_rust
+    (`crate.from_cargo`), rules_csharp (`nuget.from_lock`) and
+    rules_jvm_external (`maven.install` with a `lock_file`). Before, a patch
+    that was only in the installed copy was attested `not_affected`. A
+    Maven patch is judged in every mode, because a pinned hub reads no
+    `pom.xml`, Gradle file or vendored tree: the statement is `affected`
+    while the hub fetches the artifact's jar and the block in the root
+    `MODULE.bazel` holds no entry of that patch that reaches the hub, also
+    after a hosted or vendored command that wrote no entry for the hub (a
+    `maven_bazel_*` warning). It names the `get <purl> --mode hosted` (or
+    `--mode vendored`) command to run at the Bazel root, or says why no
+    mode writes an entry. The run warns `vex_bazel_not_in_build` and `vex
+    --json` reports the package as skipped, not verified. A repository
+    that ships the installed tree rather than what Bazel builds passes
+    `--no-bazel` (`--vex-no-bazel` on `scan`, `apply` and `vendor`; env
+    `SOCKET_VEX_NO_BAZEL`) (#2159, #2224, #2236).
+  - **Projects that Bazel does not build are left as they were.** In a
+    checkout that holds a Bazel workspace file, a Composer project that is
+    already vendored is not declined, a workspace with no rules_jvm_external
+    hub adds no Maven warnings, and `SOCKET_NO_BAZEL=1` switches the Bazel
+    support off for the run, so every command does what it does in the same
+    checkout without the workspace file (#2228).
+- **RubyGems.**
+  - **Gems locked as precompiled platform gems (such as nokogiri) in hosted
+    and vendored mode, on MRI and JRuby.** A `Gemfile.lock` that pins a gem
+    only as platform builds (`nokogiri (1.18.10-x86_64-linux-gnu)`, …, or
+    `java` on JRuby) can now be patched with nothing to compile. A fix for
+    such a gem is one patch per gem: the patch of the `ruby` gem, and for
+    each platform gem a patch with its own UUID and record
+    (`pkg:gem/nokogiri@1.18.10?platform=arm64-darwin`). The gem is moved
+    only when the patch service has a published patch of one fix for every
+    build the lock names; a lock is never patched for some of its platforms.
+    Hosted mode then adds `source:` to the gem's `Gemfile` declaration,
+    naming the patch registry of the `ruby` gem's patch, moves every
+    platform entry to that registry's `GEM` section and writes each
+    platform's sha256 into `CHECKSUMS`, after checking that the registry
+    serves every locked build at that sha256. `bundle install`, frozen or
+    not, fetches the patched platform gem of its machine, and `bundle lock
+    --add-platform` adds another from the same registry. Where the `ruby`
+    gem's patch is not available to the run, the registry of the first
+    locked platform's patch is used and the run warns
+    `redirect_gem_member_registry`. When a locked platform has no usable
+    patch (none published, one still being built, one withdrawn), which
+    includes a fix that has the `ruby` gem's patch alone, or when the
+    platforms are covered only by different fixes, neither file changes:
+    the gem is skipped with `redirect_gem_platform_unsupported`, as every
+    such lock was in 5.1.0, the warning names the builds with and without a
+    patch, the gem's advisories count as left to patch, and the run exits
+    0. Vendored mode unpacks each platform's patched gem, verified against
+    the digest the service states, under
+    `.socket/vendor/gem/<uuid>/<name>-<version>/<platform>/` behind one
+    Bundler `path:` source, also in a checkout with nothing installed. The
+    directory is named after the `ruby` gem's patch, or after the first
+    locked platform's where that one is not available; the gem then moves
+    once when that platform leaves the lock. While a locked platform has no
+    usable patch of the fix, nothing is downloaded or written, the gem is
+    skipped with `vendor_prebuilt_platform_pending` and the run exits 0,
+    where 5.1.0 refused such a gem with `platform_gem_unsupported`; a gem
+    that is already vendored is kept as committed
+    (`vendor_gem_builds_kept`). A lock that also holds the plain `nokogiri
+    (1.18.10)` entry, or one written by a Bundler older than 2.3, is still
+    refused with `platform_gem_unsupported` (exit 1), and the message names
+    the platforms to take out with `bundle lock --remove-platform`. Both
+    modes report one event per platform gem under its own patch UUID and
+    count the gem as one package in the summary, the run's `--vex` attests
+    each build by its own patch, and `get <uuid>` for one patch of such a
+    gem takes the fix's patch for every locked build. `rollback` and
+    `remove` restore the `Gemfile` and the lock byte for byte, with every
+    platform entry back on its upstream sha256, and put the upstream
+    platform gem back in an installed copy; `vendor --revert` does the same
+    for a vendored gem, also after `bundle lock --remove-platform` dropped
+    a platform. When the patch of one locked platform is withdrawn after a
+    hosted scan moved the gem, the next scan leaves the pair as it is and
+    names the `rollback` command (#2150, #2154, #2187, #2291, #2300, #2422,
+    #2442, #2447).
+  - **Agent mode rebuilds native extensions from the source gem, precompiled
+    gems included.** A patch to a native build input of a gem (`ext/**`,
+    `patches/**`, `ports/**`, build scripts) now takes effect by a real
+    rebuild. `apply` takes the gem's ruby-platform source gem from the gem
+    home's `cache/`, or downloads it from rubygems.org (or
+    `SOCKET_RUBYGEMS_URL`) over https and only at the sha256 the registry's
+    compact index records, checks that it is the installed gem's own source,
+    patches and builds it with RubyGems' builder in a stage directory, and
+    installs the result. For a precompiled platform gem the rebuilt binary is
+    grafted over the one Ruby loads. Before, such a patch was refused, or
+    reported applied while Ruby kept loading the old binary. A gem from a
+    private source is never downloaded, `rollback` restores the original
+    binaries byte for byte, and `--dry-run`, `apply --check` and `vex` still
+    start no Ruby. A rebuild needs a C toolchain and the libraries the gem
+    builds against, and can take a minute (#2098, #2112).
+  - **Agent mode applies gem patches on JRuby.** For the `java` build of a
+    gem, `apply` writes the files of a ruby-platform patch that the copy holds
+    and skips the C build inputs the java gem does not ship, the same tree
+    hosted mode installs. A patch that only changes such inputs is `skipped`
+    with `not_in_platform_build` and counts as in sync. A patch that changes
+    Java sources (`.java`, `pom.xml`, `build.gradle`, …) cannot rebuild the
+    gem's jars and is reported incomplete (see Changed) (#2155).
+- **npm family.**
+  - **Vendored mode works in Rush monorepos** on pnpm 9 or later, subspaces
+    included; every Rush repository used to be refused with
+    `vendor_rush_unsupported`. Locks get paths relative to the folder Rush
+    installs from, transitive dependents get parent-scoped `globalOverrides`
+    in `pnpm-config.json`, and a direct dependent's `package.json` spec moves
+    to `file:` (named by `vendor_rush_package_json_edited`), so the patch
+    survives `rush install`, `rush update` and `rush update --full`. `vendor
+    --revert`, `remove`, `vex`, `vendor --check` and takeover to and from
+    hosted mode work on the result. A Rush repo on npm or yarn, pnpm 8 and
+    older locks, and shapes Rush would reject are refused before anything is
+    written (#2134).
+- **PyPI.**
+  - **pixi projects.** The environments pixi installs under `.pixi/envs/` are
+    found without activation, so `scan --mode agent`, `apply` and `vex` patch
+    and attest them; `scan --global` reads `pixi global` tool environments. A
+    conda-built copy takes a PyPI patch only when it is a pure-Python build
+    whose replaced files all have the PyPI release's bytes; a compiled conda
+    package is never patched, whatever the flags, and is skipped with a
+    `conda_build_not_pypi_release` warning (`N not supported` in the summary)
+    without failing the run. Hosted mode still changes nothing in a pixi
+    project, and now says how to patch it in agent mode
+    (`redirect_pypi_pixi_project`) (#2166, #2183).
+- **JVM.**
+  - **Hosted mode patches Maven reactors and `${property}` versions.** `scan
+    --mode hosted` used to read only the root `pom.xml`, and refused a
+    multi-module reactor and any declaration whose version is a `${property}`.
+    It now plans them as vendored mode does: a module's declaration of the
+    base version is rewritten where it stands, a module that reaches it
+    transitively gets a `<dependencyManagement>` pin in the highest pom whose
+    modules all select it, a property only the patched artifact reads takes
+    the patched version, and a shared property is left alone while the one
+    declaration takes the literal version. `list`, `vex` and `rollback` read
+    every pom involved. A reactor that cannot be planned is still refused,
+    with the reason, and nothing written (#2114).
+- **General.**
+  - **`socket-patch report`** tells Socket that a patch broke something:
+    `socket-patch report <purl|name|uuid> [--reason build|tests|runtime|other]
+    [--message <text>]`. It sends one `patch_reported` event with each
+    selected patch's UUID, ecosystem and mode, the reason and the message (on
+    one line, with URL credentials and the home directory redacted, at most
+    1,000 characters), and no package name, path or file content. A report the
+    endpoint does not take fails the run (`report_not_sent`, exit 1), and
+    `--dry-run` prints the report and sends nothing. A targeted `rollback` of
+    one to three patches at a terminal ends with the command to report them
+    (#2193).
+  - **`socket-patch show <patch>`** prints a patch: the advisories it fixes,
+    what Socket measured about it, the files it changes and each file's diff
+    (`--file` to pick files, `--json` for the metadata). On a terminal it
+    opens full-screen, and a row of `list` opens the same page. On a terminal
+    `list` is now a full-screen table that fills in advisories, severity and
+    measurements from the patch service; pipes, `--yes` and `--verbose` keep
+    the printed listing (#2153).
+  - **A merged patch that is not published yet is named.** When a package
+    version has several advisories and the merged patch that fixes them
+    together is not ready, `scan` counts the advisories it leaves as `await a
+    merged patch` instead of `need a package upgrade` and says to run `scan`
+    again later; `get` prints the same. `scan --json` lists them in the new
+    `packages[].mergePendingIds` key, and `get --json` carries one
+    `merged_patch_pending` warning per package (#2220).
+  - **Experimental: a patch mirror for hosted mode behind an internal artifact
+    host.** `SOCKET_PATCH_MIRROR_URL` (or `--patch-mirror-url`, hidden from
+    `--help`) names a caching proxy of Socket's patch server, such as an
+    Artifactory generic remote repository, and hosted mode then writes its
+    pins under that base with the same path and integrity. Each new mirrored
+    pin is checked with one `HEAD` first (`SOCKET_PATCH_MIRROR_AUTHORIZATION`
+    authenticates it); Cargo and NuGet are skipped with
+    `redirect_mirror_unsupported`. A project already pinned on the patch
+    server is re-pinned onto the mirror by the same run for npm, pnpm, yarn
+    classic, vlt, `requirements.txt`, uv and Pipenv; a yarn berry, Bun,
+    Bundler, Poetry or PDM pin is left where it is with
+    `redirect_mirror_pin_not_moved` and the remedy. A Go pin names no host, so
+    a Go build lists the mirror's base first in `GOPROXY`. A package the
+    project installs from another repository of the mirror's host stays the
+    project's own source. It is tested against an Artifactory generic remote
+    repository with npm, pnpm, yarn classic, yarn berry, Bun, vlt, pip, uv,
+    PDM, Pipenv, Bundler and Go. `list`, `vex`, `rollback`, `remove`, `vendor`
+    and `repair` read a pin under the mirror as a hosted patch. The setting,
+    its variables and its `redirect_mirror_*` codes are experimental and
+    outside the semver policy, and `socket.yml` cannot set it. For every
+    hosted run, mirror or not, a pin of the same patch on a host the run was
+    not given is left alone (`redirect_pin_on_unconfigured_host`) (#2180,
+    #2255, #2256, #2282).
+  - **`scan --selection-filter <FILE>`** (env `SOCKET_SELECTION_FILTER`),
+    hidden from `--help`: a versioned JSON file (`"version": 1`) that tells
+    one scan which paths, packages and advisories it need not patch, and which
+    advisories are reachable, for tools that drive socket-patch. Its format is
+    described in `docs/selection-filter.md` and versioned on its own rather
+    than by the CLI's semver policy (#2062).
+  - **`vex --grype-config [<path>]`** (env `SOCKET_VEX_GRYPE_CONFIG`) keeps
+    the `vex-documents` list of a Grype config naming the `--output`
+    document, so a plain `grype dir:.` run from the config's directory reads
+    it without `--vex`. The default is `.grype.yaml`. A missing config is
+    created; an existing one gains one list item and keeps every other byte.
+    Grype fails a scan whose listed document is missing, so a run that
+    leaves no document at `--output` takes the entry out again. A config the
+    editor cannot read with certainty (a flow list, a key named twice,
+    nested content) is left as it is, with a `grype_config_not_updated`
+    warning that names the line to add. `vex --json` reports `grypeConfig:
+    { path, entry, change }`, `--dry-run` writes nothing, and the flag
+    without `--output` is a usage error (`grype_config_requires_output`,
+    exit 2) (#2252).
+  - **A patch can fix a package's file permissions in agent mode.** A file
+    entry of a patch record may carry a `mode` (`"0644"`, `"0755"`), also
+    when the patch leaves the file's content as it is, for a release that
+    shipped its files group- or world-writable. The mode is an upper bound
+    on write bits: `apply` (and the apply step of agent-mode `get` and
+    `scan`) clears the group-write and other-write bits the mode lacks,
+    through the usual stage and rename, and reports the file with
+    `appliedVia: "permissions"`. No other bit is read or changed.
+    `apply --check` and `vex` judge a copy patched in place by the same
+    rule. Hosted and vendored copies are judged by their content alone, as
+    before. `rollback` and `remove` restore content only and keep the
+    tightened mode. A `mode` this release cannot read fails only its own
+    patch (`unreadable_file_mode`; `apply` reports `errorCode:
+    apply_failed` with `cause: unreadable_file_mode` before it writes any
+    file). Patch requests now carry `capabilities=file-modes`. Records
+    without a `mode` behave and serialize exactly as before, and off Unix a
+    `mode` changes nothing. A release that predates `mode` ignores it, reads
+    an entry with unchanged content as already patched, and saves the
+    manifest without it, so a manifest that holds a `mode` must not be
+    driven by an older release (#2433).
+  - **Hosted `scan` and `get` say which pins a run changed.** Under
+    `--json`, the event of each confirmed hosted pin (`applied`, or
+    `verified` on a dry run) carries `details.pinChanged`: `true` when the
+    project's dependency files show a new or updated hosted reference for
+    that package and patch UUID, `false` when its references stayed the
+    same or the run rewrote nothing, and `null` when the CLI could not tell
+    (for example when the final reference cannot be attributed to a package
+    version). A change to another package in the same lockfile does not
+    count (#2307).
+  - A `failed` apply event in `--json` output (`apply`, and the apply step
+    of agent-mode `get` and `scan`) keeps `errorCode: apply_failed` and adds
+    `cause`: `hash_mismatch`, `file_not_found`, `unsafe_path`,
+    `shared_store`, `conda_build`, `blob_missing`, `blob_corrupt`,
+    `write_failed`, `sidecar_failed`, `no_matching_variant`, a refusal's own
+    code, or `unclassified`. Error codes and exit codes are unchanged
+    (#2247).
+
+### Changed
+
+- **General.**
+  - **`vex` names each patched package as a product of its own,** after the
+    project, so Trivy and Grype match a statement by the package's PURL and
+    the document suppresses their findings. A platform gem is also named the
+    way each scanner reports it (`pkg:gem/<name>@<version>` and, unless the
+    platform is `ruby`, `pkg:gem/<name>@<version>-<platform>`); a name that
+    would stand for packages with different statuses is left out. The
+    project's `subcomponents` are unchanged (#2243).
+  - **Reworked terminal output for `scan`, `get`, `rollback`, `list` and
+    `vex`.** `scan` prints one row per patched package (severity, advisories,
+    what Socket measured about the patch, advisories left unpatched) and then
+    the run's totals once, including what is left to patch and why and an
+    estimate of the upgrade work the patches stand in for. The packages a
+    project patches itself are one note instead of a warning each (`--verbose`
+    lists them). Status lines carry an activity mark on a terminal. `get`
+    shows the measurements of the patches it lists, `rollback` lists what it
+    restored once, and `vex` groups the patches it leaves out by reason and
+    says how to get them installed. `--json` envelopes, warnings and events
+    are unchanged (#2153).
+  - **Plain output in an AI coding agent's terminal.** A command run by an AI
+    coding agent (recognized by a variable it sets, such as `AI_AGENT`,
+    `CLAUDECODE`, `CURSOR_AGENT`, `CODEX_SANDBOX` or `GEMINI_CLI`) gets the
+    output a pipe gets, on a pseudo-terminal too: no status line, color,
+    full-screen `list` or `show`, or arrow-key menu. `SOCKET_PLAIN=0` keeps
+    the terminal output, and `SOCKET_PLAIN=1` asks for the plain output
+    anywhere. Typed yes/no confirmations are still asked (#2153).
+  - **Telemetry names the patches a run acted on.** Events about patches
+    (`patch_applied`, `patch_vendored`, `patch_fetched`, `patch_removed`,
+    `patch_rolled_back` and their failures) now carry up to 50 `{uuid,
+    ecosystem, mode, outcome, code}` entries in `metadata.patches`, with
+    `patches_truncated`, per-outcome counts and the distinct ecosystems and
+    modes; a patch UUID identifies the package version it is for, and no
+    package name, path or file list is sent. Every failure event carries an
+    `error_code`, a failed patch's `code` is the cause of its failure, and
+    `metadata.failure_codes` counts the failed patches per code. Every event's
+    `context` carries `channel` (`npm`, `cargo`, `homebrew`, `pypi`,
+    `launcher_cache` or `standalone`), the install channel and never the path,
+    and `ci`, whether the run is in CI (`CI` or `GITHUB_ACTIONS` is set) and
+    never which provider, repository or job. Counts that were wrong or missing
+    are fixed: `scan` and `get` report agent-mode downloads, `vendor --revert`
+    reports what it takes out, vendor events carry `mode` and the command the
+    user ran, rollback events carry `dry_run` and `targeted`, `remove` sends
+    one event per run, and `removed_count` counts patches taken out rather
+    than manifest records (#2178, #2247).
+  - **The free tier is defined, and paid-only advisories are counted as
+    such.** The README and docs now say what the free tier is: every patch for
+    a critical vulnerability, merged patches included. An advisory on a
+    patched package that only a paid patch fixes now counts as `needs a paid
+    Socket plan` instead of `needs a package upgrade` (#2220).
+  - The CLI contract's semver policy now says that a subcommand or flag which
+    `--help` does not show and the contract does not describe can change or be
+    removed in any release (#2095).
+- **RubyGems.**
+  - **A gem patch that is written but not in effect fails the run.** When a
+    native build exits cleanly without compiling anything the patch changes (a
+    gem built against the system's libxml2, a build script that downloads its
+    binary, a library the build finds and keeps), or a JRuby patch changes
+    Java sources, `apply` writes the patch's files, never attests the copy,
+    and exits 1 with one `Error:` line that names the sources missing from the
+    compiled code (`native_extension_not_rebuilt`). Before, such a build was
+    taken for a build of the patch, attested by `vex`, and the run exited 0
+    (#2108, #2136, #2155).
+  - Hosted `scan` and `get` say that a newly wired gem is held at the patched
+    version (its only source serves no other, so `bundle outdated` drops it
+    and `bundle update` cannot move it), and how to move it to a newer release
+    (#2074).
+  - **Agent mode patches only the gem copies Bundler loads for the
+    project.** With a Bundler `path` (`bundle config set path`,
+    `BUNDLE_PATH`) or deployment mode, `apply`, and the apply step of `scan
+    --mode agent` and `get`, used to patch every copy of the gem version
+    they found, including copies in the shared gem homes (the system gems,
+    `~/.gem`, an rbenv or asdf home) that Bundler never loads for the
+    project and that other projects use. On a fresh clone they reported the
+    patch as applied while the project had no patched gem. They now write
+    only the copies in the project's path, plus default gems (`json`,
+    `uri`) and Bundler itself, which are loaded from the gem home they are
+    installed in. A gem that only a shared gem home holds counts as not
+    installed: an agent-mode scan, and `get` by name or advisory, record
+    nothing for it (`get --save-only` still does), and `apply` on a fresh
+    clone reports the gems `Gemfile.lock` lists as not found on disk and
+    exits 0, so run `bundle install` first. A recorded patch for a gem that
+    only a shared gem home holds and the lock does not list is skipped with
+    `gem_other_project_copy_skipped` (`not applicable` in the summary, exit
+    0), and the warning names `socket-patch rollback <purl>`. `rollback`
+    and `remove` still restore a shared copy that holds the patch, such as
+    one an earlier release patched, and leave out a shared copy that holds
+    nothing of it instead of failing on it. A shared copy that an earlier
+    release patched beside the project's own copy stays patched until
+    `rollback <purl> --preserve-state` followed by `apply`. A project with
+    no Bundler `path`, one whose `vendor/bundle` holds its gems, and
+    `--global` runs are unchanged (#2402).
+- **npm family.**
+  - **Hosted pnpm pins go through one named registry per patch.** On pnpm
+    11.20 and later, a hosted scan routes each patched release to the patch
+    server through a `namedRegistries` entry (`socket-<8 hex digits of the
+    patch UUID>`) and an override in `pnpm-workspace.yaml`, and writes the
+    lock as pnpm does for that configuration. pnpm verifies those entries
+    itself, so no `trustLockfile: true` is written, and the patch survives
+    `pnpm add`, `pnpm update` and `pnpm dedupe`; as with any pnpm override, a
+    dependency whose range admits the patched version stays at it until the
+    next scan. pnpm 12 matches an `allowBuilds` approval against the id a
+    routed release installs under, so where `package.json` pins pnpm 12 or
+    later the scan repeats the approval of a routed package's install script
+    under that id, on a line marked `# socket-patch:`; a project pinned to
+    pnpm 11 needs nothing. Older pnpm, Rush projects, mirrored pins, a lock
+    that a Bazel hub reads in a shape no routed build was run for (see Added),
+    lock shapes the route cannot write, and a project that approves a routed
+    package's install script without pinning pnpm to one of the two majors
+    stay on `trustLockfile`, with a warning that names the reason. `vex`
+    attests a routed pin from the lock only while `pnpm-workspace.yaml` still
+    declares its registry and override (`patched_ref_invalid` otherwise; a
+    hosted re-scan declares them again), and after an install over an existing
+    `node_modules` it judges the store entry the project links, not the
+    upstream entry pnpm leaves behind. Every hosted scan, `repair`, `scan
+    --prune`, `rollback`, `remove` and a switch to vendored mode take out the
+    entries of a patch that is gone (`registry_entry_unused`,
+    `gc.removedRegistryEntries`), the repeated approval included, and a
+    registry or approval the user wrote is never touched (#2167, #2232, #2420,
+    #2427, #2430).
+- **PyPI.**
+  - **A project with no environment of its own scans only its own packages.**
+    A project with a Python marker and no venv fell back to every interpreter
+    on the machine and to tool environments (`uv tool`, pipx, the Poetry
+    installer), and offered their packages as the project's. It now reads only
+    the interpreter on `PATH` (asked from the project directory, so a version
+    manager's shim follows `.python-version`) and, from a shared interpreter,
+    keeps the packages the project declares and what they require. An
+    interpreter on `PATH` inside a venv or a non-base conda environment is
+    read as the project's environment. `--global` is unchanged. A package only
+    pre-installed in a system Python (`pip`, `setuptools`), or installed with
+    an interpreter other than the one on `PATH`, is no longer offered by a
+    project scan (#2170).
+  - **Agent mode keeps `.dist-info/RECORD` in line with the files it
+    patches.** `apply` used to leave a distribution's `RECORD` describing
+    the unpatched files, and a file a patch adds had no row: tools that
+    verify an environment reported the files as modified, and `pip
+    uninstall` / `uv pip uninstall` left an added file behind. `apply` now
+    writes the new sha256 and size into the row of each file it replaces
+    and appends a row for a file it adds; `rollback` and `remove` put the
+    rows back, and apply then rollback leaves `RECORD` byte for byte as the
+    installer wrote it. Only a row that describes the file as it was before
+    the patch is rewritten. A `RECORD` that cannot be brought in line (an
+    `.egg-info` install, a symbolic link, a row somebody else changed, a
+    copy conda built) never fails the patch: the run keeps the
+    `pypi_record_stale` warning, which now ends with the reason, names the
+    packages (`Warning: <purl>: …`) and no longer says to run `pip check`.
+    `rollback` and `remove` print it too, and `remove --json` carries it in
+    `warnings[]`. `--json` reports the rewrite in `sidecars[]` (`action:
+    "rewritten"`). With `RECORD` in line, the warning that 5.1.0 printed
+    after every apply that wrote files is gone; a wheel in a pixi or conda
+    environment keeps a note that a reinstall reverts the patch
+    (`pypi_reinstall_reverts`). **After upgrading:** an environment that
+    5.1.0 or earlier patched still has the old rows, and `apply` cannot
+    tell them from rows somebody else wrote. Every `apply` there, also the
+    one an agent-mode `scan` or `get` runs, warns `pypi_record_stale`
+    ("RECORD rows of files an earlier run patched do not describe them, and
+    were left as they are …") until you run `socket-patch rollback
+    --preserve-state` followed by `socket-patch apply`, or reinstall the
+    package and apply again. The exit code does not change (#2417).
+- **JVM.**
+  - **A Maven patch is pinned only where Maven already selects its base
+    version.** Hosted and vendored scans could change which version of a
+    dependency a build resolves (a downgrade, a forced upgrade, a version only
+    an excluded path or another project's cache held) and exit 0. socket-patch
+    now models Maven 3's dependency mediation per module from the poms and the
+    local repository, without running Maven. A version no module selects is
+    not pinned (`redirect_maven_version_not_selected`; vendored
+    `vendor_maven_version_not_selected`, a `skipped` event, exit 0) and the
+    run names the version Maven selects instead; when the selection cannot be
+    told for certain (a missing pom, a profile, a Maven 4 build) no new pin is
+    written (`redirect_maven_selection_undetermined`). A declaration that
+    already names the base version is still rewritten, and agent mode is
+    unchanged (#2100).
+  - **Hosted Maven does not wire a pin behind a mirror that would take its
+    repository.** Before writing anything, a hosted scan reads the Maven
+    settings that machine's builds use (user and global `settings.xml`, `-s` /
+    `-gs` from `MAVEN_ARGS` or `.mvn/maven.config`, a project
+    `.mvn/settings.xml`) and applies Maven's `<mirrorOf>` rule to the
+    repository the pin would add. When a mirror would take it over, nothing is
+    written for the dependency and `redirect_maven_mirror_captures_repository`
+    names the mirror, its settings file and the ways forward; when an earlier
+    run's wiring is already there, it says how to take it out. A refused or
+    skipped Maven dependency now touches no file, and the warnings say what
+    the run wrote (#2135, #2165).
+  - **An unpatched versioned copy of a patched class in a multi-release jar
+    is reported.** A jar whose manifest says `Multi-Release: true` can hold
+    a class again under `META-INF/versions/<n>/`, which Java `<n>` and
+    later load in place of the base class. Where a patch changes the base
+    class and not that copy, the patch was reported applied and `vex`
+    attested it. Now agent-mode `apply` leaves the jar patched, reports the
+    patch as incomplete and exits 1 (`multi_release_unpatched_copy`;
+    `apply --check` reports drift), vendored mode vendors the jar with a
+    `vendor_jvm_degraded` warning of that reason and exits 0, and `vex`
+    writes no statement for the package wherever it reads the jar. For a
+    hosted pin that is only where a build has left the suffixed jar in a
+    local cache; a pin whose jar no cache holds is attested from the pin,
+    as before. Running the command again does not clear it: it takes a
+    patch that lists the versioned copy. Jars nested in a Spring Boot or
+    war archive, and shaded copies, are not read (#2411).
+  - **Hosted Maven asks the Socket repository only for the patched
+    version.** Maven asks a `<repository>` a pom declares, before Maven
+    Central, for every artifact its local repository does not hold, so
+    each hosted pin sent the patch server a request for every dependency
+    of a cold build. With each pin that lands, a hosted scan now also
+    writes `.mvn/socket-patch/prefixes-socket-patch-<uuid>.txt`, which
+    lists the one path that repository serves, and two lines in
+    `.mvn/maven.config` that switch on Maven Resolver's `prefixes`
+    repository filter and point it at `.mvn/socket-patch`; commit them
+    with the poms. Maven 3.9.2 and later, and Maven 4 in a project that
+    declares it, then ask the Socket repository for the patched jar and
+    pom only; an older Maven builds as before, unfiltered. The run that
+    adds the lines warns `redirect_maven_repository_filter_enabled` once,
+    because every build of the project then reads prefix files from that
+    directory only. A project that already configures the filter keeps its
+    configuration (`redirect_maven_repository_filter_conflict`), a filter
+    that cannot be written never keeps a pin from landing
+    (`redirect_maven_repository_filter_skipped`), and `rollback` and
+    `remove` take the files and the lines out again
+    (`maven_repository_filter_left` where they cannot). A pin that 5.1.0
+    wrote is left as it is: a re-scan writes no file for it and its
+    repository stays unfiltered until `rollback`, then `scan` (#2133).
+
+### Fixed
+
+- **RubyGems.**
+  - Installed copies after an unwind: `rollback`, `remove` and `vendor
+    --revert` of a vendored gem now put the upstream gem back in an installed
+    copy that a hosted scan or agent mode had patched, also for platform gems,
+    and name a copy they may not replace with `upstream_gem_stale_install`
+    (#2113, #2122, #2175). A hosted unwind judges a copy in a gem home with no
+    `cache/` by its patch record instead of skipping it silently (#2130), and
+    works behind a private gem server named by `SOCKET_RUBYGEMS_URL` (#2233),
+    also one whose index writes the sha256 in base64, as a static index built
+    with `gem generate_index` does (#2288). Hosted rollback checks and
+    downloads the upstream gem over https only (#2112).
+  - A hosted scan over a gem that agent mode had patched in place replaces the
+    upstream `.gem` left in the gem home's `cache/`, which `bundle pristine`
+    and `bundle install --redownload` would have reinstalled from (#2103).
+  - Vendored mode: a gem the `Gemfile` does not declare is added with
+    `require: false`, so `Bundler.require` no longer loads it at boot; blocks
+    written by 5.1 gain the option when the gem is re-vendored (#2097). A gem
+    version the lock does not resolve (one Ruby ships, or another project
+    installed in a shared gem home) is skipped with
+    `vendor_gem_version_not_locked` instead of failing the run (#2079).
+    Un-vendoring a gem beside a hosted one puts its spec back in the right
+    `GEM` section of `Gemfile.lock` (#2102). A hosted gem whose patch was
+    superseded is vendored at the newer patch instead of failing as not
+    installed (#2143).
+  - In-place native rebuilds: `rollback` restores the libraries a gem builds
+    into its own tree (scrypt, digest-crc), `apply --check` and `vex` stop
+    attesting once one changes, and a failed build puts the whole tree back
+    (#2108). A gem whose build script uses up a file it ships (argon2) can be
+    rebuilt (#2161). A failed build shows its cause (the last 30 lines,
+    without mkmf's option list) and names what a precompiled gem's rebuild
+    needs, printed once (#2128). `scan --mode agent` and `get --mode agent`
+    honour `--no-gem-native-rebuild` (#2073).
+  - `apply` finds an installed gem that ships no `lib/` directory and no
+    gemspec of its own (cassandra-web) (#2185). `vex` and `apply --check` no
+    longer count the leftover directory of an uninstalled gem build (#2124).
+    An installed gem that matches no variant of its patch is reported as
+    `no_matching_variant` with `bundle pristine <gem>` as the remedy, instead
+    of "not installed" (#2237).
+  - Messages and remedies: vendored refusals name their way out (#2127); a
+    gemspec-only gem's remedy no longer suggests `--mode vendored`, which
+    refuses it too (#2160); a Gemfile with several top-level `source` lines
+    gets a warning that names that cause and a remedy that works (#2164); an
+    unwind's warning for a shared gem home names the files to remove instead
+    of a re-run that cannot work (#2156); a native gem rollback's progress
+    line says it builds "from its upstream gem" (#2172); `rollback` of a gem
+    that was only vendored no longer says installed trees keep patched bytes
+    (#2215); `vex` names a remedy that works for a hosted gem whose installed
+    copy is still upstream (#2221); and `vex` describes how to clear a
+    vendored gem's leftover registry copy (#2081).
+  - `scan --mode vendored` no longer fails on every run over a gem that
+    vendored mode refuses and that was then patched in the mode the refusal
+    names. A gem refused for its native extension
+    (`native_extensions_unsupported`) or for a declaration inside a block
+    (`gemfile_declaration_not_editable`) that holds the selected patch in
+    hosted or agent mode, in every installed copy, is skipped with
+    `vendor_gem_patched_in_other_mode` and counted as patched, and the run
+    exits 0 instead of 1 (#2274, #2397).
+  - A hosted scan no longer reports a gem as patched, and its `--vex` no
+    longer attests it, when the `Gemfile` lost the gem's `source:` option
+    while `Gemfile.lock` kept the patch registry's section; Bundler
+    installs the upstream gem from such a pair. The gem is a `skipped`
+    event (`redirect_unconfirmed`), and the `redirect_gem_source_option`
+    warning names the way back: `bundle install` once without frozen mode,
+    then the scan again (#2408).
+  - `apply` updates a gem copy that holds an earlier Socket patch to a
+    newer patch whose record names the copy's platform
+    (`pkg:gem/<name>@<version>?platform=ruby`), instead of failing with
+    `no_matching_variant`. A copy of another platform, a copy with no
+    gemspec and a local edit are still not overwritten, and `--strict`
+    still refuses (#2392).
+  - `rollback`, `remove`, `vendor --revert` and `scan --prune` clean up a
+    vendored gem the project dropped (`bundle remove`, or a move to another
+    release). When neither the `Gemfile` nor `Gemfile.lock` names the
+    vendored copy, the copy and its ledger entry are removed with a
+    `vendor_lock_entry_removed` warning and both files stay as they are.
+    Before, the entry was kept as drift on every run and `vendor --check`
+    kept failing (#2418).
+  - A vendored gem's directory is committed whole. A project ignore rule
+    (the `.rspec` line of GitHub's `Rails.gitignore`) or a `.gitignore` the
+    gem ships could keep files of the copy out of the commit, so a fresh
+    clone failed `vendor --check` and `vex` with
+    `vendor_inventory_mismatch`. Every vendored gem now gets a `.gitignore`
+    and a `.gitattributes` in `.socket/vendor/gem/<uuid>/`, a shipped
+    `.gitignore` that hides a file of the copy is emptied
+    (`vendor_gem_gitignore_neutralized`), and a gem git would still not
+    commit in full is refused with `vendor_artifact_gitignored`. For a copy
+    an earlier release vendored, the next vendored run or `repair` writes
+    the two files and warns `vendor_gem_copy_gitignored`, naming `git add
+    -f`, when a file is still hidden (#2451).
+  - A vendored run names the `COPY .socket/vendor ./.socket/vendor` line a
+    Docker build needs when a `Dockerfile` or `Containerfile` in the
+    project root runs `bundle install` after copying only the `Gemfile` and
+    its lock. That layer fails with "The path … does not exist" once a gem
+    is vendored, and nothing said so. The note is part of the human next
+    steps only (#2425).
+  - The remedy a hosted scan prints for a stale installed gem also removes
+    the gem directory (`rm -rf <gem directory> <gemspec> <archive> &&
+    bundle install`) where `rm -f` of the gemspec and archive left an
+    unpatched directory behind: a copy in the tree of another Ruby
+    (`vendor/bundle/ruby/3.2.0` beside `ruby/3.3.0`), and a gem directory
+    that already lost its gemspec, for which no re-run is named any more
+    (#2251, #2258).
+- **npm family.**
+  - Bun: `bun.lock` version 3 (Bun 1.4.0 and later) is read; the dependencies
+    of a `bundleDependencies` copy are no longer rewired, vendored or
+    attested, since Bun installs them from the parent's tarball; a
+    `package.json` with comments or trailing commas is read as Bun reads it; a
+    package Bun trusts by default (`sqlite3`, `sharp`) with no
+    `trustedDependencies` is left unpatched with the way to patch it
+    (`redirect_bun_default_trust_skipped`, `vendor_bun_default_trust_refused`)
+    instead of breaking its install script; a revert with both `bun.lock` and
+    `bun.lockb` restores the lock Bun installs from; and `vendor --check` and
+    `vex` check the lock's integrity pin and the tarball's layout (#2120).
+  - A project whose pnpm workspace pattern names only the root (`'.'`) no
+    longer has every npm package skipped as project-patched when a symlink at
+    the root leads to a directory with a `package.json` (such as Bazel's
+    `bazel-<dir>` link) (#2121).
+  - A pnpm package that depends on a project-patched package is no longer
+    itself treated as patched by the project, so it gets Socket patches again
+    (#2153).
+  - pnpm 12.23 and later refuse a lock in which a package fetched from a
+    hosted patch depends on a vendored one
+    (`ERR_PNPM_LOCAL_SUBDEP_NOT_ALLOWED`, on every install). The run that
+    created that pair used to exit 0. It is now refused before anything is
+    written, on every pnpm: hosted mode leaves the package unpinned,
+    reports it `skipped` and warns `redirect_pnpm_local_dependency`, and
+    vendored mode refuses the dependency with
+    `vendor_lock_entry_unsupported` (exit 1). Patch both in one mode: `scan
+    --mode hosted` takes a vendored dependency over, and `vendor` moves
+    every hosted patch to vendored mode in one run (#2266).
+  - Vendored pnpm packages that pnpm would not install are no longer
+    verified. `vendor --check` exited 0 and `vex` attested a package whose
+    override is missing from the file the project's pnpm reads
+    (`package.json` before pnpm 10.5.1; from 10.5.1 through 10.x
+    `package.json` when it declares any override, else
+    `pnpm-workspace.yaml`; the workspace file alone on pnpm 11 and later),
+    though a frozen install fails and a plain install takes the registry
+    release. `vendor --check` now fails it (`wiring incomplete`, naming the
+    file, exit 1) and `vex` omits it (`patched_ref_invalid`,
+    `vendor_unwired`); re-running `vendor` declares the override again, or
+    the message gives the entry to add (#2396). With pnpm's `lockfile`
+    setting off, `vex` applies the same rule per pnpm release instead of
+    accepting either file for pnpm 10 (`vex_lock_not_read`, naming the map
+    pnpm reads) (#2441). A lock entry that pnpm 11.0.0 to 11.0.2 rewrote
+    without its tarball is read as the vendored entry it is: `scan --mode
+    vendored --prune` no longer reverts the patch, the next vendored scan
+    writes the entry back with or without an installed tree, and `vendor
+    --check` reports `wiring incomplete` with the lock and the pnpm
+    releases named; `vex` omits it (`vendor_unwired`) as before (#2434).
+  - After the `pnpm install` that a vendored scan asks for, run over an
+    existing `node_modules`, pnpm links the project to the patched store
+    entry and keeps the upstream `<name>@<version>` entry with nothing
+    linking to it. `vex` warned `vendored_tree_out_of_sync` for that
+    leftover, `apply --check` counted it as an installed copy, and the
+    reinstall the warning asked for changed nothing. An entry that no link
+    in the project leads into is no longer judged, also on Windows
+    (junctions included), under a nested `modulesDir` and where links lead
+    out of the project (a Bazel workspace's `bazel-*` links, a `link:`
+    dependency). A copy that a link reaches is still judged. Where the
+    links cannot all be read (`node-linker=hoisted`, `shamefully-hoist`, a
+    moved virtual store, a `--global` run, on Windows a link that leads out
+    of the project) every entry is judged as before; `pnpm prune` removes
+    the leftover (#2430, #2437, #2443, #2446).
+  - vlt: after `rollback`, `remove` or a hosted to vendored takeover, an
+    installed copy that could not be checked (`node_modules` is a link, or
+    `node_modules/.vlt-lock.json` is missing or unreadable) is reported as
+    that run: "restored registry pins for N packages … run `vlt ci` to be
+    sure the registry packages are installed", or "vendored N hosted-pinned
+    packages …". Both used the hosted scan's text, "vlt-lock.json pins
+    Socket-patched packages". The warning code and the exit codes are
+    unchanged (#2265).
+- **PyPI.**
+  - A Poetry or PDM project whose lock resolves no packages and that installs
+    from `requirements.txt` is vendored through `requirements.txt` instead of
+    being refused with a remedy that rewrites the same empty lock (#2229).
+  - `rollback` undoes the vendoring of a PDM 0.x dependency declared with
+    extras (#2060).
+  - Agent mode no longer fails on a release whose patch has one record made
+    from the wheel and one from the sdist (such as urllib3 2.2.2, 2.3.0
+    and 1.26.20). A wheel's install was also matched to the sdist's
+    record, whose files sit under `src/`, so every `scan --mode agent` and
+    `apply` exited 1 with "File already exists, but the patch adds it as a
+    new file", and a vendored scan failed on the same record. An installed
+    copy now takes the record of the wheel its `WHEEL` metadata names; a
+    record made from another artifact is used only when every file it
+    lists matches the copy, whatever flags are passed. This also stops
+    `apply` from writing another platform's compiled module over the
+    installed one, with exit 0, when a release has records for several
+    platform wheels. A copy no record matches is reported as
+    `no_matching_variant` and names the file (#2409).
+- **Go.**
+  - A project scan looks up only the modules the project builds, instead
+    of walking the machine's module cache, in two more cases. A module
+    with no `go.sum` is scanned for its `go.mod` requires. A Go workspace
+    is scanned for what its `use` members' `go.sum` files and the
+    workspace's sum file record, what the members require and what the
+    workspace's module graph selects; a module under a `go.work` that does
+    not `use` it is scanned as the module it is. Before, such a scan
+    reported every module any project had left in `GOMODCACHE`, sent their
+    names to the patch service and offered each a patch. Without a
+    `go.sum`, the ones the build does not link were then refused: a
+    warning each in hosted mode, exit 1 in vendored mode. In a workspace
+    they failed at apply time, the scan exited 1, and their records stayed
+    in the manifest. A module that a Socket `replace` serves and only a
+    dependency requires stays in the scan after `go mod tidy` drops its
+    `go.sum` line, so a pruning scan no longer drops the record of a patch
+    the build still links. `--global` and `--global-prefix` still walk the
+    cache, and so does a project whose files do not describe the build (a
+    `-modfile`, a workspace go refuses, a sum file or member `go.mod` that
+    cannot be read) (#2169, #2431).
+  - `rollback <purl>` and `remove <purl>` of the record that a version
+    bump left behind no longer take the `replace` of the version in use. A
+    module has one Socket `replace`, which after a bump serves the newer
+    version; undoing the stale record dropped it and exited 0, so the next
+    build linked the unpatched module while the manifest still recorded
+    its patch. The undo (agent mode and `vendor --revert`) and the cleanup
+    of a failed apply now drop only the directives of the record's own
+    version or copy (#2428).
+- **Cargo.**
+  - A lock source whose URL only contains crates.io's host
+    (`sparse+https://index.crates.io.evil.example/`) is no longer taken for
+    crates.io, and crates.io spelled the way cargo treats as the same source
+    (a trailing `/`, `.git`, host case) is accepted. `vex` remedies name a
+    lock entry by its source so the `cargo update -p` / `cargo tree -i`
+    commands run, and a stale entry from another registry is recognised
+    (#2131).
+  - Workspace `exclude` is read the way cargo reads it (a literal path
+    prefix), so a member that is also listed in `exclude` is still a member
+    for `vex` and hosted mode, and a run from an excluded directory under a
+    `.` member is not treated as its own root (#2077).
+  - Hosted `remove` gives back a `.cargo/config.toml` that had no final
+    newline byte for byte (#2078).
+- **JVM.**
+  - The Maven Trusted Checksums line that hosted mode writes into
+    `.mvn/maven.config` no longer stops Maven 3.9.2 to 3.9.8 from starting a
+    build run with `-f` from outside the project. It uses
+    `${maven.multiModuleProjectDirectory}` unless the project declares Maven
+    4, and any hosted scan rewrites a line an earlier release wrote (#2145).
+  - Agent and vendored mode read jars within the limits every package archive
+    now has (200,000 entries, 1 GiB inflated per pass; see General), so large
+    jars such as `hive-exec` can be patched, and compare a patched jar with
+    the original member by member, every member the JVM would load included.
+    `-Dmaven.repo.local` in `.mvn/maven.config` is honoured, a mismatch
+    refusal carries `jvm_agent_service_jar_mismatch`, and `rollback` of an
+    already-patched `~/.m2` copy can fetch the original from the registry
+    (#2132).
+  - A signed provider jar (such as Bouncy Castle's `bcprov`) that the patch
+    service patched and signed again is accepted in agent and vendored mode
+    (#2137).
+  - `vex` no longer attests a Maven patch for a reactor in which a module
+    keeps the unpatched jar through a version of its own. Maven reads the
+    version a module declares before any `<dependencyManagement>`, so a
+    pin does not reach a module that requires the base version as a hard
+    range (`[1.0]`). Vendored mode pinned the root all the same, with only
+    a `vendor_jvm_degraded` warning (`range`), and `vex` wrote
+    `not_affected`. Now `vex` writes no statement and `vendor --check`
+    names the declaration (`vendor_jvm_unattested`); a reactor with
+    nothing else to wire is refused by vendored mode
+    (`vendor_jvm_shape_unsupported`, `nothing_wired`, exit 1) and left
+    alone by hosted mode. A range added under a pinned root later is
+    judged the same way, in vendored and hosted mode (#2393).
+- **NuGet.**
+  - Agent mode says when a build still runs the unpatched assembly. A .NET
+    application loads the copy a build put in the project's output, so a
+    project built before `apply` kept running the old file with no signal.
+    `apply`, also the one an agent-mode `scan` or `get` runs, now warns
+    `nuget_stale_output_copies`, naming each copy under the project's
+    `bin` and `publish` directories that still holds the unpatched file,
+    until each output is rebuilt; `rollback` and `remove` warn the same
+    way for copies that still hold the patched file. The search is bounded
+    and says when it stops at a limit; a `--global` run and a dry run
+    search nothing, and output written elsewhere (`OutputPath`, `dotnet
+    publish -o`) is not seen. When a patch replaces an assembly that was
+    strong-name or Authenticode signed and the patched file carries no
+    valid signature of that kind, `apply` prints a note per package
+    (`nuget_assembly_signature_invalidated`, a `sidecars[]` record under
+    `--json`). Neither changes a status, an exit code or what `vex`
+    attests (#2416).
+- **General.**
+  - A bare agent-mode `scan` from a monorepo root now warns
+    `projects_not_scanned`, naming the project directories below it that keep
+    their own install directory, instead of reporting success or "No packages
+    found" (#2126).
+  - In agent mode, a `scan` or `get` that replaces a recorded patch with one
+    that does not change every file of the old one rolls the old patch back
+    first, so no file stays patched without a record; when it cannot, the
+    replacement is refused (`replaced_patch_not_restored`, exit 1) (#2119).
+  - Commands that messages print (`rollback <purl>` remedies, prune notes, the
+    stale-pin note) name a purl that works in a shell: quoted where needed,
+    and the base purl where `rollback` selects a pin by it (#2204).
+  - When socket-patch is a container's PID 1, a stop signal (`docker stop`)
+    now ends it at once with exit status 128 plus the signal number, instead
+    of waiting out the grace period; the CLI contract lists it under exit
+    codes (#2095).
+  - `--update` recognizes a `cargo install` binary on Windows or under a
+    symlinked home directory and refuses to replace it in place, as documented
+    (#2178).
+  - An unreadable vendor ledger (`.socket/vendor/state.json`, such as one
+    with a merge conflict left in it) is reported instead of being read as
+    an empty one. `remove <target>` and `rollback <target>` fail with
+    `vendor_state_unreadable` (exit 1, as before) where they answered "No
+    patch found" (`not_found`, `patch_not_found`, `path_glob_no_match`),
+    and `remove` refuses before it restores any installed file. `scan
+    --prune` warns `vendor_state_unreadable` and reverts and sweeps nothing
+    vendored, where it reported a clean pass, and `vendor --json` with no
+    manifest carries the same warning. A ledger that cannot be stat'd is no
+    longer taken for a missing one by `remove`, `rollback` and `repair`
+    (#2250, #2261).
+  - `scan --prune` reports what its vendored pass kept. A revert that
+    restored the lock but kept the artifact because another project file
+    still installs from it was reported as lock drift; it now carries
+    `vendor_revert_residual_reference` and names the file. A revert the
+    backend refused gives its reason in the human line and in the
+    `vendor_revert_failed` event. A vendored directory that no ledger entry
+    owns and a project file still installs from is reported as
+    `vendor_orphan_still_wired` instead of being kept without a word. Event
+    codes, counts and the exit code are unchanged (#2246, #2261).
+  - With a manifest outside a `.socket/` directory (`--manifest-path
+    state/patches.json`, or a bare file name), the cleanup of `repair`,
+    `scan --prune`, `rollback` and `remove` took `blobs/`, `diffs/` and
+    `packages/` beside it for socket-patch's stores and deleted the
+    project's own files there (a monorepo's `packages/README.md`) as unused
+    archives, exiting 0. Beside such a manifest the cleanup now removes
+    only an unreferenced file in `blobs/` named by 64 hex digits whose
+    bytes hash to that name, and leaves `diffs/` and `packages/` alone; a
+    pre-v5 archive left there is deleted by hand. Under `.socket/` nothing
+    changes (#2390).
+  - **One set of size limits for every package archive, and a limit is an
+    error.** npm tarballs, wheels, source distributions and `.nupkg` files
+    were read within limits sized for patch archives (64 MiB unpacked,
+    10,000 entries, 16 MiB for one tarball member), so a wheel with a 60
+    MiB extension or an npm package of 31,858 files could not be vendored
+    or checked, and `vendor` said the service's archive "does not carry the
+    patched files". Every path that reads, unpacks or downloads a package
+    now uses one set: 200,000 entries, 1 GiB unpacked and at most 100 times
+    the archive's own size once past 64 MiB, 256 MiB for a download (a
+    registry download was 128 MiB) and 512 MiB for a committed file. The
+    registry extractors of vendored mode had 60,000 entries, 512 MiB and
+    128 MiB for one entry, and the inventory of a committed directory
+    10,000 files. No limit is lowered. What is unpacked is held in memory.
+    An archive past a limit is `vendor_artifact_too_large` with the limit
+    named (a committed one was `vendor_artifact_unreadable`): `vendor` does
+    not vendor the package, `vendor --check` fails it, `vex` omits it, and
+    `repair` fails a download past a limit. Before, the tarball readers
+    took a limit for the end of the archive: `vendor --check`, `vex` and
+    `repair` did not see an entry past 64 MiB, and a registry tarball that
+    unpacks past its cap was extracted short and taken as complete (#2410).
+  - **Credentials in URLs that these messages quote from project files
+    are redacted.** A token in a URL that a message quotes from a lockfile
+    or a setting went to the terminal, the CI log and `--json` output. It
+    now reads `<redacted>` in: vendored refusals (the `Cannot vendor` line, the
+    `[would-refuse]` preview and the event's `error`), which quote a
+    `Cargo.lock` source, a `yarn.lock` key or a registry; the `Cannot
+    restore` refusals of `rollback`, `remove` and a vendored takeover (the
+    sources of a `nuget.config`, the registry of a `uv.lock` or
+    `pylock.toml`, the URL of a failed request); the warnings of a hosted
+    `scan` or `get` that name a lock entry they leave alone (a `yarn.lock`
+    git block, a Poetry source, a requirements direct reference), on stderr
+    and in `warnings[].detail`; the `gradle_maven_local_undetermined` note,
+    which quotes the wrapper's `distributionUrl`; the notes of `vex` about
+    a lock entry it cannot attribute; and the messages that name the
+    `patchedDependencies` key of a `bun patch` made over a hosted tarball,
+    which holds the grant token. A message with a non-ASCII character
+    directly before a URL no longer crashes the run (#2445).
+
+### Maintenance
+
+- Tests on real Bazel in CI for hosted and vendored flows of every ecosystem
+  (#2107, #2109, #2110, #2111, #2139, #2140, #2146, #2147, #2227), Maven flows
+  against the live patch service and the undo of a shared pin (#2118, #2171),
+  and hermetic unit and integration tests kept off the host's npm, yarn,
+  Python, Bundler, Go, Composer and Hatch environment (#2054, #2055, #2056,
+  #2057, #2063, #2064, #2065, #2066, #2067).
+- Other CI, test, docs and refactor work with no change in behavior: #2058,
+  #2061, #2071, #2094, #2099, #2116, #2141, #2142, #2148, #2173, #2176, #2179,
+  #2206, #2209, #2217, #2218, #2225, #2234, #2239, #2241, #2245, #2260, #2267,
+  #2278, #2280, #2388, #2405, #2432.
+
+### Performance
+
+- **General.**
+  - Scans start and finish sooner: a hosted scan paints its first line at
+    once, a scan of several project directories crawls them together and asks
+    the patch service about each package once for the run, and `vex` fetches
+    patch records without their file contents. On a 17-directory pnpm monorepo
+    a hosted scan of all directories drops from about 20 s to about 12 s and
+    `vex` from 12.7 s to about 5 s (#2153).
+- **Cargo.**
+  - A hosted Cargo scan parses `Cargo.lock` once instead of several times per
+    patched crate (#2138).
+
 ## [5.1.0] — 2026-11-06
 
 ### Added

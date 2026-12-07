@@ -74,7 +74,8 @@ names several packages (`core` for `@angular/core` and `@babel/core`) is refused
 use the full name or a purl. Near names are only suggestions, and `--ecosystems`
 scopes both `get` searches and UUID selection. See the
 [v5 targeting changes](migrating-to-v5.md#package-targeting) for target forms,
-ambiguity rules, and no-match statuses. `get` defaults to hosted mode; `--save-only`
+ambiguity rules, and no-match statuses. `get` defaults to the project's existing
+mode, hosted for a project with no patches yet; `--save-only`
 and global targeting default to agent mode instead. Hosted and vendored `get` do
 not prompt. Agent-mode searches can offer an interactive choice.
 
@@ -378,6 +379,35 @@ Once the required patch data is committed, `socket-patch apply --offline` works
 without downloading it again. `get <identifier> --save-only` records a patch without
 applying it. `apply` skips packages owned by the vendor ledger.
 
+A recorded patch is for one version of a package. When the project moves to another
+version, the record is left with nothing to patch: a stale patch. `apply` skips it
+with a warning and still exits 0, so the hook that runs after every install doesn't
+fail. The warning names the version the project uses now and the command that
+removes the record:
+
+```sh
+socket-patch scan --prune
+```
+
+`scan --prune` keeps a Cargo or PyPI record while a copy of the old version on the
+machine is still patched, such as one in Cargo's shared registry cache. For such a
+record the warning names the command that restores the copy and removes the record:
+
+```sh
+socket-patch rollback <purl>
+```
+
+The command printed adds `-g` when the copy is outside the project, such as a Python
+package in another interpreter or a tool's environment.
+
+`apply --check` and `scan` name stale patches too, and `--silent` hides the warning.
+A record is stale only when the project's lockfiles or its installed packages hold the
+same package at another version. Packages in a store that other projects share (a gem
+home, the Cargo, Go, Maven, Gradle or NuGet caches) don't count, only a lockfile does
+there, and a `--global` run reports no stale patches. A record for a package the project doesn't have at
+all still fails a run in which no patch matched, since that usually means the wrong
+directory.
+
 Deno uses agent mode. Cargo agent patches can affect a shared registry cache; so
 do Maven ones in `~/.m2` and the Coursier and Ivy caches sbt, Mill and
 scala-cli resolve into (restart a running sbt server, Bloop or Metals after
@@ -403,7 +433,7 @@ lists it.
 | `report <UUID\|PURL\|NAME>...` | Tell Socket that a patch broke the build, the tests or the application |
 | `vendor --revert` | Undo vendoring from its recorded edits and remove the vendored artifacts |
 | `repair` | Restore missing or corrupt agent patch data and vendored artifacts using existing records, and clean unused data, including the pnpm registry entries of hosted patches that no lockfile uses any more |
-| `scan --mode agent --prune` | Patch discovered packages and remove records for dependencies that left the project |
+| `scan --mode agent --prune` | Patch discovered packages and remove records for dependencies that left the project, or moved to another version (stale patches) |
 | `scan` (hosted mode) | Also removes, on every run, the pnpm registry entries of hosted patches that are no longer needed |
 
 `show` reads the patch from the patch service and changes nothing. In a terminal it

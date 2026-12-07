@@ -1005,21 +1005,24 @@ pub(crate) async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<
 }
 
 async fn download_unredacted(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    // Named as one URL: quoted in a message and cut out of it again, it
+    // would end at a `)` that a secret query value holds.
+    let shown = crate::utils::redact::redact_url(url);
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(format!("refusing non-http(s) artifact URL `{url}`"));
+        return Err(format!("refusing non-http(s) artifact URL `{shown}`"));
     }
     let resp = client
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("GET {url}: {}", network_error_detail(&e)))?;
+        .map_err(|e| format!("GET {shown}: {}", network_error_detail(&e)))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("GET {url}: HTTP {status}"));
+        return Err(format!("GET {shown}: HTTP {status}"));
     }
     crate::utils::http::read_capped(resp, MAX_DOWNLOAD_BYTES, "registry artifact")
         .await
-        .map_err(|e| format!("{url}: {e}"))
+        .map_err(|e| format!("{shown}: {e}"))
 }
 
 /// The registry client for bytes that socket-patch itself builds or
@@ -2979,6 +2982,10 @@ mod tests {
             format!("ftp://u:pw@h.example/patch/npm/a/1.0.0/GRANTTOKEN/{UUID}/a.tgz"),
             format!("{served}/patch/npm/a/1.0.0/GRANTTOKEN/{UUID}/a.tgz?token=QSECRET"),
             format!("http://u:pw@{dead}/patch/npm/a/1.0.0/GRANTTOKEN/{UUID}/a.tgz"),
+            // A secret value that holds a `)`, which ends a URL in text.
+            format!("ftp://h.example/patch/npm/a/1.0.0/GRANTTOKEN/{UUID}/a.tgz?token=ab)QSECRET"),
+            format!("{served}/patch/npm/a/1.0.0/GRANTTOKEN/{UUID}/a.tgz?token=ab)QSECRET"),
+            format!("http://{dead}/patch/npm/a/1.0.0/GRANTTOKEN/{UUID}/a.tgz?token=ab)QSECRET"),
         ] {
             let err = download(&build_registry_client(), &url).await.unwrap_err();
             for needle in ["GRANTTOKEN", "u:pw", "QSECRET"] {

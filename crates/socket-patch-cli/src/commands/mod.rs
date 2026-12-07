@@ -20,6 +20,7 @@ pub mod report;
 pub mod rollback;
 pub mod scan;
 pub mod show;
+pub(crate) mod stale_patch;
 pub mod update;
 pub(crate) mod user_patches;
 pub mod vendor;
