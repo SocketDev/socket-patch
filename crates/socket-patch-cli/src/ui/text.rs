@@ -139,6 +139,19 @@ pub(crate) fn next_steps_installed(commit: &str, installed: &str, extra: &[Strin
     numbered_next_steps(&steps)
 }
 
+/// What a run commits when it restored files under `.socket/vendor/` and
+/// changed nothing else: a copy `vendor` or `repair` downloaded again, or
+/// the `.gitignore` / `.gitattributes` beside one (#2471).
+pub(crate) const COMMIT_RESTORED_VENDOR_FILES: &str =
+    "Commit .socket/vendor/: the files this run restored there are not in the repository yet.";
+
+/// The "Next steps:" block of a vendored run that vendored nothing new
+/// but restored files under `.socket/vendor/`: the commit alone, since
+/// the lockfiles and the installed packages are as they were.
+pub(crate) fn next_steps_restored() -> Vec<String> {
+    numbered_next_steps(&[COMMIT_RESTORED_VENDOR_FILES.to_string()])
+}
+
 /// `Next steps:` over `steps`, numbered from 1.
 fn numbered_next_steps(steps: &[String]) -> Vec<String> {
     let mut out = vec!["Next steps:".to_string()];

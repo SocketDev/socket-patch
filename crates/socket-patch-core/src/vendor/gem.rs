@@ -1324,16 +1324,32 @@ pub async fn vendor_gem_builds<'a>(
             let mut warnings: Vec<VendorWarning> = Vec::new();
             if !dry_run {
                 match restore_uuid_metadata(uuid_dir).await {
-                    // The pair was missing: a copy of the gem's own tree
-                    // that an earlier release vendored may still hold a
-                    // `.gitignore` the gem ships, which the pair does not
-                    // override. Said once, with the run that writes it.
-                    Ok(true) if platforms.is_empty() => {
-                        if let Some(warning) = shipped_rules_warning(project_root, copy_rel).await {
-                            warnings.push(warning);
+                    // The pair was missing or changed, and the project has
+                    // two files to commit from a run that vendored nothing:
+                    // the run says so (#2471).
+                    Ok(true) => {
+                        let uuid_dir_rel =
+                            copy_rel.rsplit_once('/').map_or(copy_rel, |(dir, _)| dir);
+                        warnings.push(VendorWarning::new(
+                            super::GIT_METADATA_WRITTEN,
+                            super::git_metadata_written_detail(
+                                uuid_dir_rel,
+                                &format!("{name}@{version}"),
+                            ),
+                        ));
+                        // A copy of the gem's own tree that an earlier
+                        // release vendored may still hold a `.gitignore`
+                        // the gem ships, which the pair does not override.
+                        // Said once, with the run that writes the pair.
+                        if platforms.is_empty() {
+                            if let Some(warning) =
+                                shipped_rules_warning(project_root, copy_rel).await
+                            {
+                                warnings.push(warning);
+                            }
                         }
                     }
-                    Ok(_) => {}
+                    Ok(false) => {}
                     Err(e) => warnings.push(VendorWarning::new(
                         super::npm_dir::GITIGNORE_UNCHECKED,
                         super::npm_dir::gitignore_unchecked_detail(
@@ -14383,9 +14399,11 @@ mod tests {
 
             let (again, entry, warnings) = unwrap_done(vendor(&root, &record, &cfg, false).await);
             assert!(again.success && entry.is_none(), "{:?}", again.error);
-            let [warning] = warnings.as_slice() else {
-                panic!("one advisory: {warnings:?}");
+            // The pair the run wrote (#2471), then the file still hidden.
+            let [written, warning] = warnings.as_slice() else {
+                panic!("two advisories: {warnings:?}");
             };
+            assert_eq!(written.code, crate::vendor::GIT_METADATA_WRITTEN);
             assert_eq!(warning.code, "vendor_gem_copy_gitignored");
             let hidden = format!("{}/Gemfile.lock", copy_rel());
             assert!(warning.detail.contains(&hidden), "{warning:?}");
@@ -14464,7 +14482,19 @@ mod tests {
             let (again, rerun_entry, warnings) =
                 unwrap_done(vendor(&root, &record, &cfg, false).await);
             assert!(again.success, "{:?}", again.error);
-            assert!(rerun_entry.is_none() && warnings.is_empty(), "{warnings:?}");
+            // The run that writes the pair names both files and the commit
+            // (#2471); the in-sync run after it has nothing to say.
+            assert!(rerun_entry.is_none(), "the ledger entry stays as it is");
+            let codes: Vec<&str> = warnings.iter().map(|w| w.code).collect();
+            assert_eq!(codes, [crate::vendor::GIT_METADATA_WRITTEN]);
+            let uuid_rel = format!(".socket/vendor/gem/{}", record.uuid);
+            for want in [
+                format!("{uuid_rel}/.gitignore"),
+                format!("{uuid_rel}/.gitattributes"),
+                "Commit them with the rest of .socket/vendor/".to_string(),
+            ] {
+                assert!(warnings[0].detail.contains(&want), "{}", warnings[0].detail);
+            }
             for (file, want) in metadata() {
                 assert_eq!(
                     text(uuid_dir(&root).join(file)).await,
@@ -14473,6 +14503,9 @@ mod tests {
                 );
             }
             assert_eq!(ts::request_count(&server).await, requests);
+            let (_, in_sync_entry, in_sync) =
+                unwrap_done(vendor(&root, &record, &cfg, false).await);
+            assert!(in_sync_entry.is_none() && in_sync.is_empty(), "{in_sync:?}");
 
             drop_metadata();
             tokio::fs::remove_dir_all(copy(&root)).await.unwrap();
@@ -15938,7 +15971,10 @@ mod tests {
             let (again, entry_again, warnings) =
                 unwrap_done(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
             assert!(again.success, "{:?}", again.error);
-            assert!(entry_again.is_none() && warnings.is_empty(), "{warnings:?}");
+            // Platform gems name the pair they wrote too (#2471).
+            assert!(entry_again.is_none(), "the ledger entry stays as it is");
+            let codes: Vec<&str> = warnings.iter().map(|w| w.code).collect();
+            assert_eq!(codes, [crate::vendor::GIT_METADATA_WRITTEN]);
             for (file, text_of) in metadata {
                 assert_eq!(text(uuid_dir.join(file)).await, text_of, "re-run: {file}");
             }
