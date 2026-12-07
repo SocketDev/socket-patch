@@ -79,3 +79,5 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - After the hosted "use agent mode" hint for a named-registry dep, every agent run warns `hosted_wiring_retained` for the hosted packages; documented in docs/ecosystems.md (2026-12-03).
 - A SIGKILLed vendored scan's leftover `.socket-stage-*` temp files after journal replay are #2337 (open, cross-PM); `vendor --check` not replaying a pending journal is #809 (closed not_planned). Don't re-file (2026-12-05).
 - `vlt build` right after a hosted scan reports "No packages needed building" and leaves node_modules incomplete; the scan already warns to run `vlt install` / `vlt ci` (2026-12-05).
+- A SIGKILL mid-purl in vendored `rollback` / `vendor --revert` can leave package.json and vlt-lock.json out of sync (`vlt ci` fails) with no commit journal; documented as per-purl crash-consistent, and a re-run (or `vlt install` then `rollback`) always recovers (2026-12-07).
+- Mixing mocks: re-sourcing an env that points `SOCKET_PATCH_SERVER_URL` at another port makes `rollback` say "No patches in this project" for a hosted pin on the first port (expected; 2026-12-07).
