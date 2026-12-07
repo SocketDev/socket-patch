@@ -113,6 +113,11 @@ pub(crate) struct PreviewRow {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VendorPreview {
     pub(crate) rows: Vec<PreviewRow>,
+    /// The patches refused with another patch of their gem, whose row
+    /// reports the refusal for the gem
+    /// ([`socket_patch_core::vendor::refusals::repeated_gem_refusals`]):
+    /// refused, with no row of their own.
+    refused_with_their_gem: HashSet<String>,
 }
 
 impl VendorPreview {
@@ -141,13 +146,16 @@ impl VendorPreview {
             .iter()
             .filter(|r| matches!(r.verdict, PreviewVerdict::WouldRefuse { .. }))
             .map(|r| r.purl.clone())
+            .chain(self.refused_with_their_gem.iter().cloned())
             .collect()
     }
 
     /// Keep only the rows of `selected` (the patches the rollout plan left
     /// in the run), so a preview computed before planning renders exactly
     /// what this run would vendor. Every verdict is per patch, so a row
-    /// does not depend on which other patches were previewed with it.
+    /// does not depend on which other patches were previewed with it (but
+    /// for a gem's refusal, which has one row for the patches refused
+    /// alike; the plan never takes a refused patch out of the run).
     pub(crate) fn retain_selected(&mut self, selected: &[PatchSearchResult]) {
         let keep: HashSet<(&str, &str)> = selected
             .iter()
@@ -399,7 +407,21 @@ async fn preview_vendor_with(
         })
         .collect();
     rows.sort_by(|a, b| a.purl.cmp(&b.purl));
-    VendorPreview { rows }
+    // As the wet run reports it: a gem's refusal has one row.
+    let refused_with_their_gem =
+        socket_patch_core::vendor::refusals::repeated_gem_refusals(rows.iter().filter_map(|row| {
+            match &row.verdict {
+                PreviewVerdict::WouldRefuse { code, detail } => {
+                    Some((row.purl.as_str(), code.as_str(), detail.as_str()))
+                }
+                _ => None,
+            }
+        }));
+    rows.retain(|row| !refused_with_their_gem.contains(&row.purl));
+    VendorPreview {
+        rows,
+        refused_with_their_gem,
+    }
 }
 
 /// The PyPI purls of `selected` the vendor backend's prelude refuses
@@ -1643,6 +1665,38 @@ mod preview_tests {
         assert_eq!(
             plain.dry_run_line(),
             "[dry-run] Would download and vendor 1 patch. No changes made."
+        );
+    }
+
+    /// #2436: a gem refused alike under each of its builds' patches has
+    /// one would-refuse row, under the ruby gem's patch. The others stay
+    /// refused for the rollout plan, so none of them takes a slot.
+    #[tokio::test]
+    async fn preview_reports_a_gems_refusal_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let purls = [
+            "pkg:gem/preview-gem@1.0.0?platform=arm64-darwin",
+            "pkg:gem/preview-gem@1.0.0?platform=ruby",
+            "pkg:gem/preview-gem@1.0.0?platform=x86_64-linux",
+        ];
+        let selected: Vec<PatchSearchResult> = purls.iter().map(|purl| sel(UUID, purl)).collect();
+        let refusals: HashMap<String, (&'static str, String)> = purls
+            .iter()
+            .map(|purl| (purl.to_string(), ("vendor_test_refusal", "why".to_string())))
+            .collect();
+        let preview = preview_vendor_with(tmp.path(), &selected, &[], &refusals).await;
+        let rows: Vec<&str> = preview.rows.iter().map(|r| r.purl.as_str()).collect();
+        assert_eq!(rows, [purls[1]]);
+        assert_eq!(preview.refused_count(), 1);
+        assert_eq!(
+            preview.dry_run_line(),
+            "[dry-run] Would download and vendor 0 of 1 patch (1 would be refused). \
+             No changes made."
+        );
+        let refused = preview.refused_purls();
+        assert!(
+            purls.iter().all(|purl| refused.contains(*purl)),
+            "{refused:?}"
         );
     }
 

@@ -494,9 +494,10 @@ struct Workspace {
     /// is a member).
     sum_files: Vec<String>,
     /// The other sum files go verifies against, as the loader read them:
-    /// the governing `go.work.sum` and out-of-root members' `go.sum`, when
-    /// they lie inside the repository. `(text, whether its zip lines show
-    /// the selection)`.
+    /// the governing work file's sum file ([`go_workspace::sum_file`]: an
+    /// ancestor's `go.work.sum`, or `ci.work.sum` for a `GOWORK` naming
+    /// `ci.work`) and out-of-root members' `go.sum`, when they lie inside
+    /// the repository. `(text, whether its zip lines show the selection)`.
     outside_sums: Vec<(String, bool)>,
     /// The project root the model's paths are matched against (empty in
     /// memory, where the model's paths are root-relative).
@@ -630,8 +631,8 @@ async fn read_workspace(
 /// The workspace go resolves for the project at `root` on disk
 /// ([`go_workspace::load_with`]), with every member wherever it lies.
 ///
-/// The loader already read go.work, go.work.sum and every member's go.mod
-/// and go.sum; of those, only the in-root members' go.mod is read again,
+/// The loader already read the work file, its sum file and every member's
+/// go.mod and go.sum; of those, only the in-root members' go.mod is read again,
 /// through the view: its Socket identities must be recognized (rule 11)
 /// and a go.mod go cannot parse diagnosed, and a member's replaces become
 /// refs when the root has no go.mod. The project's sum files are read
@@ -665,9 +666,11 @@ async fn read_loaded_workspace(
             sum_files.push(sum);
         }
     }
-    // Sum files outside the project but inside the repository: the
-    // governing go.work.sum when the go.work is not the root's, and each
-    // out-of-root member's go.sum. Nothing outside the repository counts.
+    // Sum files the view's list above does not name, inside the
+    // repository: the governing work file's sum file when that file is not
+    // the root's go.work (an ancestor's go.work.sum, or `ci.work.sum` for a
+    // `GOWORK` naming `ci.work`, in the root or not), and each out-of-root
+    // member's go.sum. Nothing outside the repository counts.
     let repo = crate::utils::repo_root::find_git_repo(root).map_or_else(|| root.into(), |r| r.root);
     let repo = same_dir_key(&repo);
     let inside = |path: &Path| same_dir_key(path).starts_with(&repo);
@@ -3040,5 +3043,79 @@ mod tests {
         super::extract_gowork(&ctx, &mut out, Some(&gowork)).await;
         assert_overridden(&out, Some("never this directory's go.work"), "malformed");
         assert_eq!(out.refs[0].source_file, std::path::PathBuf::from("go.work"));
+    }
+
+    /// Under a `GOWORK` that names `ci.work` the workspace's sum file is
+    /// `ci.work.sum`, as for go: it decides the pin, and a `go.work.sum`
+    /// beside it is not read.
+    #[tokio::test]
+    async fn a_named_gowork_reads_its_own_sum_file() {
+        let m = gopatch(UUID_A);
+        let sver = "v1.4.2-socketpatch.1";
+        let broken = "github.com/x/y v1.0.0\n";
+        let zip_line = format!("{m} {sver} {ZIP_H1}\n");
+        let mod_line = format!("{m} {sver}/go.mod {MOD_H1}\n");
+        let both = go_sum_for(UUID_A, sver);
+        let mut wrong = Vec::new();
+        // (case, go.sum, go.work.sum, ci.work.sum, pinned)
+        for (case, sum, work_sum, ci_sum, pinned) in [
+            ("both lines in go.sum", &both, None, None, true),
+            (
+                "a go.work.sum go cannot parse",
+                &both,
+                Some(broken),
+                None,
+                true,
+            ),
+            (
+                "a ci.work.sum go cannot parse",
+                &both,
+                None,
+                Some(broken),
+                false,
+            ),
+            (
+                "the zip line in ci.work.sum",
+                &mod_line,
+                None,
+                Some(zip_line.as_str()),
+                true,
+            ),
+            (
+                "the zip line in go.work.sum",
+                &mod_line,
+                Some(zip_line.as_str()),
+                None,
+                false,
+            ),
+        ] {
+            for (work, use_dir, dir) in [("ci.work", ".", ""), ("../ci.work", "./app", "../")] {
+                let p = project_in_repo();
+                p.write(
+                    "go.mod",
+                    format!("{BASE_GO_MOD}\nreplace {MODULE} {VERSION} => {m} {sver}\n"),
+                )
+                .write("go.sum", sum)
+                .write(work, format!("go 1.21\n\nuse {use_dir}\n"));
+                if let Some(text) = work_sum {
+                    p.write(&format!("{dir}go.work.sum"), text);
+                }
+                if let Some(text) = ci_sum {
+                    p.write(&format!("{dir}ci.work.sum"), text);
+                }
+                let gowork = p.root().join(work).to_string_lossy().into_owned();
+                let ctx = p.ctx();
+                let mut out = Discovery::default();
+                super::extract_gowork(&ctx, &mut out, Some(&gowork)).await;
+                assert_eq!(out.refs.len(), 1, "{case}, GOWORK={work}");
+                let got = out.refs[0].locked_integrity.is_some();
+                if got != pinned {
+                    wrong.push(format!(
+                        "{case}, GOWORK={work}: pinned {got}, go says {pinned}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

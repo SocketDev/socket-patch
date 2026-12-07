@@ -9,8 +9,10 @@
 use std::collections::HashMap;
 
 use socket_patch_core::telemetry::{
-    PatchOutcome, MODE_AGENT, MODE_HOSTED, MODE_VENDORED, OUTCOME_FAILED,
+    PatchOutcome, MODE_AGENT, MODE_HOSTED, MODE_VENDORED, OUTCOME_FAILED, OUTCOME_STALE,
 };
+
+use crate::commands::stale_patch::PATCH_STALE;
 
 use crate::json_envelope::{PatchAction, PatchEvent};
 
@@ -92,6 +94,8 @@ fn mode_of(event: &PatchEvent, default: &'static str) -> &'static str {
 ///   [`outcome_of`]. The `code` is that event's `errorCode`, and only a
 ///   failure or a skip has one; a failure with a `cause` (an apply's,
 ///   under the generic `apply_failed`) reports the cause instead.
+/// * A skip coded `patch_stale` is reported as the outcome `stale`, not
+///   `skipped`: a record for a version the project no longer uses.
 pub(crate) fn patch_outcomes<'a>(
     events: impl IntoIterator<Item = &'a PatchEvent>,
     default_mode: &'static str,
@@ -103,6 +107,11 @@ pub(crate) fn patch_outcomes<'a>(
         let Some((outcome, rank)) = outcome_of(event.action) else {
             continue;
         };
+        // A stale patch is a skip with an outcome of its own: the run did
+        // not fail for it, and it is not one of the ordinary skips either.
+        let stale = event.action == PatchAction::Skipped
+            && event.error_code.as_deref() == Some(PATCH_STALE);
+        let outcome = if stale { OUTCOME_STALE } else { outcome };
         let purl = event.purl.as_deref();
         let Some(uuid) = event.uuid.clone().or_else(|| purl.and_then(&uuid_of)) else {
             continue;
@@ -236,6 +245,36 @@ mod tests {
             [
                 entry(A, "npm", MODE_AGENT, "applied", None),
                 entry(B, "pypi", MODE_AGENT, "rolled_back", None),
+            ]
+        );
+    }
+
+    /// A stale patch has its own outcome word, with its code beside it;
+    /// every other skip stays `skipped`.
+    #[test]
+    fn a_stale_skip_is_reported_as_stale() {
+        let events = [
+            PatchEvent::new(PatchAction::Skipped, "pkg:npm/a@1.0.0")
+                .with_uuid(A)
+                .with_reason(
+                    PATCH_STALE,
+                    "The patch is for 1.0.0, but 2.0.0 is installed",
+                ),
+            PatchEvent::new(PatchAction::Skipped, "pkg:npm/b@1.0.0")
+                .with_uuid(B)
+                .with_reason("package_not_installed", "No installed package matches"),
+        ];
+        assert_eq!(
+            patch_outcomes_of(&events, MODE_AGENT),
+            [
+                entry(A, "npm", MODE_AGENT, "stale", Some("patch_stale")),
+                entry(
+                    B,
+                    "npm",
+                    MODE_AGENT,
+                    "skipped",
+                    Some("package_not_installed")
+                ),
             ]
         );
     }

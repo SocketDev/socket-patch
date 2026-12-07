@@ -310,7 +310,9 @@ File.write(ARGV[2] + ".tmp", srv.addr[1].to_s)
 File.rename(ARGV[2] + ".tmp", ARGV[2])
 loop do
   c = srv.accept
-  path = c.gets.to_s.split(" ")[1].to_s
+  # The request target without its query string: the CLI sends its
+  # capabilities there (`?capabilities=...`), and the route is the path.
+  path = c.gets.to_s.split(" ")[1].to_s.split("?", 2)[0].to_s
   while (h = c.gets) && h != "\r\n"; end
   File.open(ARGV[1], "a") { |f| f.puts path }
   if path.end_with?("/view/#{ARGV[3]}")

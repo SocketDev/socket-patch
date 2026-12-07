@@ -80,15 +80,29 @@ pub async fn pypi_copies_still_patched<'a>(
     options: &CrawlerOptions,
     blobs_path: &std::path::Path,
 ) -> Vec<String> {
+    pypi_copies_still_patched_within(manifest, purls, options, blobs_path, true).await
+}
+
+/// [`pypi_copies_still_patched`], with `machine: false` leaving out the
+/// copies only `rollback --global` restores: what is left is what a plain
+/// `rollback <purl>` reaches.
+pub async fn pypi_copies_still_patched_within<'a>(
+    manifest: &socket_patch_core::manifest::schema::PatchManifest,
+    purls: impl IntoIterator<Item = &'a String>,
+    options: &CrawlerOptions,
+    blobs_path: &std::path::Path,
+    machine: bool,
+) -> Vec<String> {
     let pypi = manifest_purls_of(manifest, purls, Ecosystem::Pypi);
     if pypi.is_empty() {
         return Vec::new();
     }
     let partitioned = HashMap::from([(Ecosystem::Pypi, pypi)]);
     let mut found = find_all_packages_for_rollback(&partitioned, options, true).await;
-    if PythonCrawler::new()
-        .installs_into_a_shared_interpreter(options)
-        .await
+    if machine
+        && PythonCrawler::new()
+            .installs_into_a_shared_interpreter(options)
+            .await
     {
         let machine = CrawlerOptions {
             cwd: options.cwd.clone(),
