@@ -1351,3 +1351,108 @@ fn mismatched_home_copy_warns_on_human_stderr() {
     );
     assert_eq!(std::fs::read(&fx.home_file).unwrap(), foreign);
 }
+
+// ── A gemrc that moves the `gem` command's directories (#2317) ──────────
+
+/// A `gem` that answers as the real command does under a gemrc that sets
+/// `gemhome`: `env gemdir` and `env gempath` name `gemrc_home`, and only
+/// with `--norc` the home Ruby itself loads from, `ruby_home`.
+fn install_fake_gem_with_gemrc(bin_dir: &Path, gemrc_home: &Path, ruby_home: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = format!(
+        "#!/bin/sh\n\
+         [ \"$1\" = env ] || exit 1\n\
+         case \"$2\" in gemdir|gempath) ;; *) exit 1 ;; esac\n\
+         for arg in \"$@\"; do\n\
+         if [ \"$arg\" = --norc ]; then printf '%s\\n' \"{ruby}\"; exit 0; fi\n\
+         done\n\
+         printf '%s\\n' \"{gemrc}\"\n",
+        ruby = ruby_home.display(),
+        gemrc = gemrc_home.display(),
+    );
+    let bin = bin_dir.join("gem");
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The system-gems fixture under such a gemrc: `gem-home` is the home
+/// Ruby loads the project's gem from. Returns the copy in the gemrc's
+/// directory, staged when `gemrc_copy` is given.
+fn under_a_gemrc(fx: &Fixture, gemrc_copy: Option<&[u8]>) -> PathBuf {
+    let gemrc_home = fx.project.path().join("gemrc-home");
+    std::fs::create_dir_all(gemrc_home.join("gems")).unwrap();
+    install_fake_gem_with_gemrc(&fx.bin_dir, &gemrc_home, &home_dir(fx));
+    match gemrc_copy {
+        Some(bytes) => stage_copy(&gemrc_home, bytes),
+        None => gemrc_home.join("gems/rack-3.1.0/lib/rack.rb"),
+    }
+}
+
+/// `gemhome` in a gemrc, and the gem installed where Bundler put it
+/// (Ruby's own gem home): the gem is installed, so `apply` patches it and
+/// the check judges it. On `main` both exited 0 with the patch "not
+/// installed, skipped", and the copy Ruby loads stayed unpatched.
+#[test]
+fn a_gemrc_gemhome_does_not_hide_the_copy_ruby_loads() {
+    let fx = build_fixture(Store::SystemGems, Home::Installed, ORIGINAL, BASE_PURL);
+    write_lock(&fx);
+    let gemrc_file = under_a_gemrc(&fx, None);
+
+    let (code, stdout, stderr) = run_command(&fx, &["apply", "--check"], &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(
+        code, 1,
+        "the unpatched copy Ruby loads is drift.\nenvelope: {env}\nstderr:\n{stderr}"
+    );
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    assert_eq!(
+        std::fs::read(&fx.home_file).unwrap(),
+        patched_bytes(),
+        "the copy Ruby loads must be patched"
+    );
+    assert!(!gemrc_file.exists(), "nothing is written for the gemrc");
+
+    let (code, stdout, stderr) = run_command(&fx, &["apply", "--check"], &["--json"]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+/// The gemrc's directory holds the same gem version (it is where
+/// `gem install` puts gems on that machine). The project loads nothing
+/// from it: the copy Ruby loads is the one patched and checked, and the
+/// gemrc's copy is not written. On `main` the gemrc's copy was patched
+/// and attested while the application kept loading unpatched code.
+#[test]
+fn a_copy_in_the_gemrc_gemhome_is_not_patched_in_place_of_rubys() {
+    let fx = build_fixture(Store::SystemGems, Home::Installed, ORIGINAL, BASE_PURL);
+    write_lock(&fx);
+    let gemrc_file = under_a_gemrc(&fx, Some(ORIGINAL));
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    assert_eq!(
+        std::fs::read(&fx.home_file).unwrap(),
+        patched_bytes(),
+        "the copy Ruby loads must be patched"
+    );
+    assert_eq!(
+        std::fs::read(&gemrc_file).unwrap(),
+        ORIGINAL,
+        "the gemrc's copy is not one the project loads"
+    );
+
+    // The check reads the copy Ruby loads: put the upstream bytes back
+    // there, leave patched bytes in the gemrc's copy, and it is drift.
+    std::fs::write(&fx.home_file, ORIGINAL).unwrap();
+    std::fs::write(&gemrc_file, patched_bytes()).unwrap();
+    let (code, stdout, stderr) = run_command(&fx, &["apply", "--check"], &["--json"]);
+    assert_eq!(
+        code, 1,
+        "a patched copy in the gemrc's directory proves nothing.\n{stdout}\n{stderr}"
+    );
+}
