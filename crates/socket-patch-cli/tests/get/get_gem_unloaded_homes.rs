@@ -182,9 +182,10 @@ async fn name_of_bundler_resolves_to_the_gem_home_copy() {
 /// The lock takes `rack` from a `GIT` section, and the registry release of
 /// the same version is still in the project's Bundler path (left by the
 /// install from before the Gemfile changed). Bundler loads the checkout.
-/// `get rack` finds no installed package of that name, and an exact purl
-/// is recorded with the skip that names the lock section: neither writes
-/// the leftover copy. On `main` both patched it and reported success.
+/// `get rack` finds no installed package of that name, an advisory skips
+/// the version as not installed, and an exact purl is recorded with the
+/// skip that names the lock section: none writes the leftover copy. On
+/// `main` each patched it and reported success.
 #[tokio::test]
 async fn leftover_registry_copy_of_a_git_gem_is_not_patched() {
     let project = GemProject::new(&["colorize (1.1.0)"]);
@@ -207,6 +208,19 @@ async fn leftover_registry_copy_of_a_git_gem_is_not_patched() {
     assert!(
         stdout.contains("No packages matching \"rack\" found."),
         "stdout={stdout}"
+    );
+    assert_eq!(view_gets(&mock, RACK.uuid).await, 0);
+    assert_eq!(project.manifest_purls(), Vec::<String>::new());
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
+
+    // An advisory is narrowed to the versions installed here, and this
+    // one is not: the calm skip, with no download and no record.
+    let (code, stdout, stderr) = get(&project, &mock.uri(), RACK.ghsa, &["--json"]);
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert!(
+        has_event(&env, "skipped", "package_not_installed", &RACK.record()),
+        "envelope: {env}"
     );
     assert_eq!(view_gets(&mock, RACK.uuid).await, 0);
     assert_eq!(project.manifest_purls(), Vec::<String>::new());
