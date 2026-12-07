@@ -176,3 +176,59 @@ async fn name_of_bundler_resolves_to_the_gem_home_copy() {
     assert_eq!(project.manifest_purls(), vec![BUNDLER.record()]);
     assert_eq!(std::fs::read(&home_file).unwrap(), BUNDLER.after());
 }
+
+// ── A gem the lock takes from a `GIT` or `PATH` source (#2560) ──────────
+
+/// The lock takes `rack` from a `GIT` section, and the registry release of
+/// the same version is still in the project's Bundler path (left by the
+/// install from before the Gemfile changed). Bundler loads the checkout.
+/// `get rack` finds no installed package of that name, and an exact purl
+/// is recorded with the skip that names the lock section: neither writes
+/// the leftover copy. On `main` both patched it and reported success.
+#[tokio::test]
+async fn leftover_registry_copy_of_a_git_gem_is_not_patched() {
+    let project = GemProject::new(&["colorize (1.1.0)"]);
+    project.prepend_lock_section(
+        "GIT\n  remote: https://example.com/forks/rack.git\n  \
+         revision: 0123456789abcdef0123456789abcdef01234567\n  specs:\n    rack (3.1.0)\n",
+    );
+    stage_gem(
+        &project.store(),
+        "colorize",
+        "1.1.0",
+        b"module Colorize\nend\n",
+    );
+    let leftover = stage_gem(&project.store(), RACK.name, RACK.version, &RACK.before());
+    let mock = MockServer::start().await;
+    RACK.mount(&mock).await;
+
+    let (code, stdout, stderr) = get(&project, &mock.uri(), "rack", &[]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("No packages matching \"rack\" found."),
+        "stdout={stdout}"
+    );
+    assert_eq!(view_gets(&mock, RACK.uuid).await, 0);
+    assert_eq!(project.manifest_purls(), Vec::<String>::new());
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
+
+    let (code, stdout, stderr) = get(&project, &mock.uri(), &RACK.purl(), &["--json"]);
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert!(event_purls(&env, "applied").is_empty(), "envelope: {env}");
+    assert!(
+        has_event(
+            &env,
+            "skipped",
+            "gem_other_project_copy_skipped",
+            &RACK.record()
+        ),
+        "envelope: {env}"
+    );
+    assert!(
+        stdout.contains("the project's lock takes rack from its `GIT` section"),
+        "the skip must name the lock section.\nenvelope: {env}"
+    );
+    assert_eq!(project.manifest_purls(), vec![RACK.record()]);
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
+}

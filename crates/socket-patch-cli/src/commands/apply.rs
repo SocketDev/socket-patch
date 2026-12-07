@@ -3565,10 +3565,12 @@ const FALLBACK_HOME_SKIPPED: &str = "gem_fallback_home_skipped";
 /// ([`OtherProjectCopy`]): nothing was applied. Keyed by the manifest key.
 const OTHER_PROJECT_COPY_SKIPPED: &str = "gem_other_project_copy_skipped";
 
-/// One gem `apply` left as it was because its every copy sits in a
-/// `gem env` home Bundler does not load the project's gems from, and the
-/// Bundler lock the project has does not list it: another project's gem
-/// (#2313). A record
+/// One gem `apply` left as it was because Bundler loads none of its
+/// copies for the project. Either its every copy sits in a `gem env` home
+/// Bundler does not load the project's gems from, and the Bundler lock
+/// the project has does not list it: another project's gem (#2313). Or
+/// the lock takes the gem from a `GIT` or `PATH` section, and the copy is
+/// a registry release of it (#2560). A record
 /// for it is one an earlier release wrote when it patched such a copy, or
 /// one a `get` of its purl wrote. It is a `Skipped` event of the patch,
 /// not an apply result, and never fails the run.
@@ -3592,8 +3594,11 @@ impl OtherProjectCopy {
 /// another project's: a Bundler lock was read, and `rollback`'s resolver
 /// finds a copy of them where this run's (`all_packages`, the copies `apply`
 /// writes) found none, so each sits in a `gem env` home Bundler does not
-/// load the project's gems from. The detail holds for a copy an earlier
-/// release patched and for one nothing ever touched.
+/// load the project's gems from. A registry copy of a gem the lock takes
+/// from a `GIT` or `PATH` section is reported here too, with a detail that
+/// names the section: Bundler does not load that copy either. The detail
+/// holds for a copy an earlier release patched and for one nothing ever
+/// touched.
 async fn other_project_gem_copies(
     common: &GlobalArgs,
     unresolved: &[String],
@@ -3627,6 +3632,7 @@ async fn other_project_gem_copies(
         true,
     )
     .await;
+    let checkouts = crate::ecosystem_dispatch::gem_checkout_sources(&common.cwd).await;
     candidates
         .into_iter()
         .filter_map(|purl| {
@@ -3641,14 +3647,31 @@ async fn other_project_gem_copies(
                     crate::ui::shell_word(&common.cwd.to_string_lossy())
                 ));
             }
-            let detail = format!(
-                "gem-env home copy at {} was not patched: Bundler does not load this \
-                 project's gems from that gem home, and the project's lock does not list \
-                 the gem, so it belongs to another project. Run `{command}` to remove the \
-                 patch from the manifest; it also restores the copy if an earlier release \
-                 patched it",
-                path.display()
+            let remedy = format!(
+                "Run `{command}` to remove the patch from the manifest; it also restores \
+                 the copy if an earlier release patched it"
             );
+            let checkout = crate::ecosystem_dispatch::gem_name(&purl)
+                .and_then(|name| checkouts.get(name).map(|source| (name, source)));
+            let detail = match checkout {
+                // The lock lists the gem, from a source no registry copy
+                // stands for (#2560).
+                Some((name, source)) => format!(
+                    "the copy at {} was not patched: the project's lock takes {name} from \
+                     its `{}` section ({}), so Bundler loads that source and never this \
+                     copy. The patch is for the registry release of the gem, and nothing \
+                     the project runs holds it. {remedy}",
+                    path.display(),
+                    source.section,
+                    source.remote,
+                ),
+                None => format!(
+                    "gem-env home copy at {} was not patched: Bundler does not load this \
+                     project's gems from that gem home, and the project's lock does not \
+                     list the gem, so it belongs to another project. {remedy}",
+                    path.display()
+                ),
+            };
             Some(OtherProjectCopy { purl, detail })
         })
         .collect()
