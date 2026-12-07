@@ -2614,12 +2614,12 @@ mod tests {
             if file.is_dir() {
                 continue;
             }
-            let name = file.name().unwrap().into_owned();
+            let name = zip_entry::name(&file);
             // `tree_of` reads no mode off a non-Unix disk (it reports 0),
             // so the oracle expects none there either.
             let mode = if !cfg!(unix) {
                 0
-            } else if file.unix_mode().is_some_and(|m| m & 0o111 != 0) {
+            } else if zip_entry::is_executable(&file) {
                 0o755
             } else {
                 0o644

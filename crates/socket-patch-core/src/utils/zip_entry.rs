@@ -16,6 +16,11 @@
 //! existing vendor ledgers were recorded with, so a copy vendored by an
 //! earlier release still verifies and restores.
 //!
+//! Composer, NuGet and Go archives are read the same way, for the ledgers'
+//! sake, though their own tools are not pip: for a non-ASCII name without
+//! the UTF-8 flag, `go` hashes the name's bytes as stored, so the dirhash
+//! computed here differs from its `h1:`. Go's own writer sets the flag.
+//!
 //! A reader that only tests a name's ASCII structure (a `.dist-info/RECORD`
 //! suffix, a `META-INF/` prefix) can take the zip reader's `name()`: every
 //! decoding agrees on ASCII bytes, and none turns another byte into an
