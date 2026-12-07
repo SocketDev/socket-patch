@@ -22,10 +22,15 @@ mod redirect_npm_allow_remote;
 mod vendor_failure_paths;
 mod vendor_gem_docker_layer;
 mod vendor_gem_lockfile_only_e2e;
+mod vendor_nuget_lock_pin;
 mod vendor_render;
 mod vendor_rerun_no_network_e2e;
 mod vendor_silent_errors;
 
+// It loads `prebuilt_common` for itself.
+#[allow(clippy::duplicate_mod)]
+#[path = "../vendor_ecosystem_fixtures/mod.rs"]
+mod fx;
 #[path = "../prebuilt_common/mod.rs"]
 mod prebuilt_common;
 #[path = "../vlt_hosted_common/mod.rs"]
