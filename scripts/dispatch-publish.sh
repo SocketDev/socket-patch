@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Dispatches one registry publish workflow (publish-*.yml) at the release tag
 # and waits for the dispatched run to finish, propagating its conclusion.
-# Used by release.yml's cargo-publish job — see that file's header for why
-# the crates.io leg runs as a separate workflow_dispatch run rather than a
-# reusable-workflow call (registry trusted publishers match the TOP-LEVEL
-# workflow filename).
+# Used by release.yml's cargo-publish and pypi-publish jobs — see that
+# file's header for why those legs run as separate workflow_dispatch runs
+# rather than reusable-workflow calls (registry trusted publishers match
+# the TOP-LEVEL workflow filename).
 #
 # Usage: dispatch-publish.sh <workflow-file> <version> [key=value]...
 #   <workflow-file>  e.g. publish-cargo.yml (must have a workflow_dispatch

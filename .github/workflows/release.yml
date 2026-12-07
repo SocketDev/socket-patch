@@ -1,17 +1,19 @@
 name: Release
 
 # One-dispatch release orchestrator: version gate, build matrix, tag, GitHub
-# release, and the npm publish all live here; the crates.io publish lives in
-# its own independently-runnable workflow (publish-cargo.yml). The
-# cargo-publish job below dispatches it at the release tag via `gh workflow
-# run` (scripts/dispatch-publish.sh) and watches the dispatched run to
-# completion, so this run's job graph still reflects its real outcome and
-# "Re-run failed jobs" re-dispatches it. A failed cargo leg can also be
-# retried without this run: fix the cause and dispatch publish-cargo.yml
-# manually with the release version — no rebuild happens either way.
+# release, and the npm publish all live here; the crates.io and PyPI
+# publishes each live in their own independently-runnable workflow
+# (publish-cargo.yml, publish-pypi.yml). The cargo-publish and pypi-publish
+# jobs below dispatch them at the release tag via `gh workflow run`
+# (scripts/dispatch-publish.sh) and watch the dispatched run to completion,
+# so this run's job graph still reflects its real outcome and "Re-run failed
+# jobs" re-dispatches the leg. A failed leg can also be retried without this
+# run: fix the cause and dispatch its workflow manually with the release
+# version — no rebuild happens either way.
 #
-# Why npm is inline but crates.io is dispatched — registries' OIDC trusted
-# publishers match the TOP-LEVEL workflow filename (`workflow_ref` claim):
+# Why npm is inline but crates.io and PyPI are dispatched — registries' OIDC
+# trusted publishers match the TOP-LEVEL workflow filename (`workflow_ref`
+# claim):
 #   - npm allows only ONE trusted publisher per package, and every
 #     socket-patch package's publisher is registered against release.yml.
 #     Publishing from a job of this file keeps that registration valid.
@@ -24,6 +26,8 @@ name: Release
 #   - crates.io allows several publishers per crate, and publish-cargo.yml
 #     is registered for both crates; dispatching keeps it the top-level
 #     workflow of its own run, whether this run or a maintainer started it.
+#   - PyPI allows several publishers per project too, and publish-pypi.yml
+#     is the one registered for `socket-patch`, for the same reason.
 # GitHub suppresses events caused by this workflow's own GITHUB_TOKEN — a
 # `release: published` (or `push: tags:`) trigger in another file would never
 # fire — but workflow_dispatch events are a documented exception, so `gh
@@ -35,6 +39,8 @@ name: Release
 #   - npm:           OIDC via `npm stage publish`, publisher = release.yml;
 #                    staged versions require manual 2FA approval (see the
 #                    npm-publish job's step summary).
+#   - PyPI:          OIDC trusted publishing, publisher = publish-pypi.yml,
+#                    environment `pypi`; no secret.
 
 on:
   workflow_dispatch:
@@ -44,7 +50,7 @@ on:
         type: boolean
         default: false
       npm-retry-version:
-        description: 'Retry ONLY the npm publish of an existing release (X.Y.Z; the v<version> GitHub release must exist with binaries + SHA256SUMS). Skips build, tag, GitHub release and crates.io. Leave blank for a normal release.'
+        description: 'Retry ONLY the npm publish of an existing release (X.Y.Z; the v<version> GitHub release must exist with binaries + SHA256SUMS). Skips build, tag, GitHub release, crates.io and PyPI. Leave blank for a normal release.'
         required: false
         default: ''
         type: string
@@ -299,6 +305,8 @@ jobs:
   # dispatches a second run — safe, because publish-cargo.yml serializes
   # same-version runs with a concurrency group, so the duplicate queues
   # behind the live run and then no-ops on the already-published probes.
+  # pypi-publish does the same with publish-pypi.yml, whose upload skips
+  # files PyPI already holds.
   # npm-publish runs inline — see this file's header for why.
 
   cargo-publish:
@@ -320,6 +328,32 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
         run: bash scripts/dispatch-publish.sh publish-cargo.yml "$VERSION"
+
+  # pypi-publish dispatches publish-pypi.yml the same way. That workflow
+  # builds the wheels from the GitHub release's assets, so this job waits on
+  # `github-release` and passes on the digest of its SHA256SUMS, which pins
+  # the wheels' binaries to what THIS run built. An npm-only retry skips it
+  # with `version`.
+  pypi-publish:
+    needs: [version, github-release]
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Dispatch and watch Publish PyPI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+          SUMS_DIGEST: ${{ needs.github-release.outputs.sums-digest }}
+        run: bash scripts/dispatch-publish.sh publish-pypi.yml "$VERSION" "sums-digest=${SUMS_DIGEST}"
 
   # npm takes the prebuilt binaries from the GitHub release's assets, so it
   # waits on `github-release`. With `npm-retry-version` set, every other job

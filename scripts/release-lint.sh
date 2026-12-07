@@ -11,7 +11,8 @@
 #      With --stable-only an rc version is refused.
 #   2. Version coherence: the offline stamp (`scripts/release.py stamp
 #      <version> --check`, what `scripts/version-sync.sh` runs) is a no-op —
-#      every stamped site (Cargo.toml, Cargo.lock, npm manifests and lock)
+#      every stamped site (Cargo.toml, Cargo.lock, npm manifests and lock,
+#      the PyPI pyproject.toml)
 #      already carries the version, byte for byte. Catches hand-edited drift
 #      in any single site. Plus `scripts/release.py npm-lock-check`: the npm
 #      wrapper's package-lock.json agrees with its package.json beyond the

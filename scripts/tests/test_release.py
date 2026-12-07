@@ -49,7 +49,8 @@ LEGACY_TAGS = ["1.1.0", "1.2.0", "2.1.4", "3.1.0", "3.2.0", "3.3.0", "4.0.0"]
 
 
 def packaging_files():
-    files = ["Cargo.toml", "Cargo.lock", "CHANGELOG.md", "npm/socket-patch/package-lock.json"]
+    files = ["Cargo.toml", "Cargo.lock", "CHANGELOG.md", "npm/socket-patch/package-lock.json",
+             "pypi/socket-patch/pyproject.toml"]
     files += [p.relative_to(ROOT).as_posix() for p in ROOT.glob("crates/*/Cargo.toml")]
     files += [p.relative_to(ROOT).as_posix() for p in ROOT.glob("npm/*/package.json")]
     return files
@@ -298,6 +299,22 @@ class StampTests(unittest.TestCase):
         self.assertFalse([k for k in npm_lock["packages"] if "@socketsecurity/socket-patch-" in k])
         self.assertIn("node_modules/zod", npm_lock["packages"])
         self.assertEqual(rel.npm_lock_drift(self.root), [])
+        pyproject = rel._read(self.root / "pypi/socket-patch/pyproject.toml")
+        self.assertIn(f'[project]\nname = "socket-patch"\nversion = "{self.TARGET}"\n', pyproject)
+        self.assertEqual(pyproject.count(self.TARGET), 1)
+
+    def test_a_pyproject_without_one_project_version_is_refused(self):
+        path = self.root / "pypi/socket-patch/pyproject.toml"
+        text = rel._read(path)
+        for broken in (text.replace(f'version = "{self.current}"\n', ""),
+                       text.replace(f'version = "{self.current}"\n', f'version = "{self.current}"\n' * 2)):
+            rel._write(path, broken)
+            with self.assertRaisesRegex(rel.ReleaseError, "pyproject.toml: expected exactly one"):
+                rel.stamp_files(self.root, self.TARGET)
+        # A `version` key of another table is not the project's.
+        rel._write(path, text + '\n[tool.example]\nversion = "0.0.1"\n')
+        rel.stamp(self.root, self.TARGET)
+        self.assertIn('[tool.example]\nversion = "0.0.1"\n', rel._read(path))
 
     def test_platform_lock_entries_at_the_target_version_are_kept(self):
         self.assertIn(PLATFORM_PKG, json.loads(
