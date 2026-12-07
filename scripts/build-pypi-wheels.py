@@ -231,23 +231,30 @@ def read_pyproject_metadata(pyproject_dir: Path) -> dict:
     pyproject_path = pyproject_dir / "pyproject.toml"
     text = pyproject_path.read_text()
 
-    def extract_field(name: str) -> str:
-        m = re.search(rf'^{name}\s*=\s*"(.*?)"', text, re.MULTILINE)
-        if not m:
-            raise ValueError(f"Could not find {name} in {pyproject_path}")
-        return m.group(1)
-
-    def extract_list(name: str) -> list:
-        m = re.search(rf"^{name}\s*=\s*\[(.*?)\]", text, re.MULTILINE | re.DOTALL)
-        if not m:
-            raise ValueError(f"Could not find {name} in {pyproject_path}")
-        return re.findall(r'"(.*?)"', m.group(1))
-
-    def extract_table(name: str) -> list:
+    def table_body(name: str) -> str:
         m = re.search(rf"^\[{re.escape(name)}\]\n(.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
         if not m:
             raise ValueError(f"Could not find [{name}] in {pyproject_path}")
-        return re.findall(r'^([A-Za-z][\w-]*)\s*=\s*"(.*?)"', m.group(1), re.MULTILINE)
+        return m.group(1)
+
+    # Fields are read from [project] only, the table release.py stamps: a
+    # `version` or `name` key of another table is not the package's.
+    project = table_body("project")
+
+    def extract_field(name: str) -> str:
+        m = re.search(rf'^{name}\s*=\s*"(.*?)"', project, re.MULTILINE)
+        if not m:
+            raise ValueError(f"Could not find {name} in [project] of {pyproject_path}")
+        return m.group(1)
+
+    def extract_list(name: str) -> list:
+        m = re.search(rf"^{name}\s*=\s*\[(.*?)\]", project, re.MULTILINE | re.DOTALL)
+        if not m:
+            raise ValueError(f"Could not find {name} in [project] of {pyproject_path}")
+        return re.findall(r'"(.*?)"', m.group(1))
+
+    def extract_table(name: str) -> list:
+        return re.findall(r'^([A-Za-z][\w-]*)\s*=\s*"(.*?)"', table_body(name), re.MULTILINE)
 
     readme_path = pyproject_dir / "README.md"
     readme = readme_path.read_text() if readme_path.exists() else ""
@@ -351,11 +358,10 @@ def build_wheel(
     with zipfile.ZipFile(wheel_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, data, is_exec in files:
             info_obj = zipfile.ZipInfo(name)
-            # Set external_attr for executable files (unix permissions)
-            if is_exec:
-                info_obj.external_attr = (stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH) << 16
-            else:
-                info_obj.external_attr = (stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH) << 16
+            # Unix mode in the high half of external_attr. The file-type
+            # bits matter: pip keeps a member's execute bits only when the
+            # mode says it is a regular file, and installs it 0644 otherwise.
+            info_obj.external_attr = (stat.S_IFREG | (0o755 if is_exec else 0o644)) << 16
             info_obj.compress_type = zipfile.ZIP_DEFLATED
             zf.writestr(info_obj, data)
 

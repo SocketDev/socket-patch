@@ -2,10 +2,10 @@
 # reads this file and writes the wheels itself, one per platform, each around
 # that platform's release binary; `version` is stamped by scripts/release.py
 # with the rest of the release's version fields.
-[build-system]
-requires = ["setuptools>=64"]
-build-backend = "setuptools.build_meta"
-
+#
+# Nothing else builds this package, so there is no [build-system] table:
+# the binary and README.md are not in the source tree, and a wheel from
+# `pip install .` or `python -m build` would carry neither.
 [project]
 name = "socket-patch"
 version = "5.2.0"
@@ -31,6 +31,3 @@ Repository = "https://github.com/SocketDev/socket-patch"
 
 [project.scripts]
 socket-patch = "socket_patch:main"
-
-[tool.setuptools.package-data]
-socket_patch = ["bin/*"]

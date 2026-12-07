@@ -353,7 +353,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
           SUMS_DIGEST: ${{ needs.github-release.outputs.sums-digest }}
-        run: bash scripts/dispatch-publish.sh publish-pypi.yml "$VERSION" "sums-digest=${SUMS_DIGEST}"
+        run: |
+          # A blank digest means "manual retry, integrity only" to
+          # publish-pypi.yml. A release run must pin the assets to what it
+          # built, so refuse to dispatch without one (npm-publish does the
+          # same for its own download).
+          if [ -z "$SUMS_DIGEST" ]; then
+            echo "::error::github-release produced no SHA256SUMS digest — refusing to publish wheels from unpinned assets"
+            exit 1
+          fi
+          bash scripts/dispatch-publish.sh publish-pypi.yml "$VERSION" "sums-digest=${SUMS_DIGEST}"
 
   # npm takes the prebuilt binaries from the GitHub release's assets, so it
   # waits on `github-release`. With `npm-retry-version` set, every other job

@@ -9,6 +9,7 @@ import importlib.util
 import io
 import os
 import re
+import signal
 import stat
 import struct
 import subprocess
@@ -212,9 +213,16 @@ class WheelBuilderTests(unittest.TestCase):
                 self.assertEqual(zf.read("socket_patch/__init__.py"),
                                  (PYPI_DIR / "socket_patch" / "__init__.py").read_bytes())
                 self.assertTrue(zf.read(f"socket_patch/bin/{binary}").endswith(f"binary of {target}\n".encode()))
-                # pip keeps the mode: the binary must arrive executable.
+                # pip keeps the execute bits only for a member whose mode
+                # says "regular file"; without them it installs 0644.
                 mode = zf.getinfo(f"socket_patch/bin/{binary}").external_attr >> 16
-                self.assertTrue(mode & stat.S_IXUSR and mode & stat.S_IXOTH)
+                self.assertTrue(stat.S_ISREG(mode), oct(mode))
+                self.assertEqual(stat.S_IMODE(mode), 0o755)
+                for name in zf.namelist():
+                    other = zf.getinfo(name).external_attr >> 16
+                    self.assertTrue(stat.S_ISREG(other), name)
+                    if name != f"socket_patch/bin/{binary}":
+                        self.assertEqual(stat.S_IMODE(other), 0o644, name)
                 self.assertIn(f"Tag: py3-none-{tag}\n", zf.read(f"{info}/WHEEL").decode())
                 self.assertIn("Root-Is-Purelib: false\n", zf.read(f"{info}/WHEEL").decode())
                 self.assertEqual(zf.read(f"{info}/entry_points.txt").decode(),
@@ -284,6 +292,16 @@ class WheelBuilderTests(unittest.TestCase):
         self.assertIn("--version 0.0.1 is not the version in", proc.stderr)
         self.assertFalse(self.dist.exists())
 
+    def test_only_the_project_table_names_the_package_and_its_version(self):
+        # release.py stamps the version under [project]; a key of the same
+        # name in a table above it is not the package's.
+        pyproject = self.project / "pyproject.toml"
+        pyproject.write_text('[tool.other]\nname = "decoy"\nversion = "0.0.1"\n\n' + pyproject.read_text())
+        metadata = wheels.read_pyproject_metadata(self.project)
+        self.assertEqual((metadata["name"], metadata["version"]), ("socket-patch", VERSION))
+        release_archives(self.artifacts)
+        self.assertEqual(self.build().returncode, 0)
+
     def test_a_version_that_is_not_a_stable_release_is_refused(self):
         release_archives(self.artifacts)
         self.project = Path(self.tmp.name) / "rc"
@@ -304,6 +322,12 @@ class PackagingTests(unittest.TestCase):
         text = (PYPI_DIR / "pyproject.toml").read_text()
         self.assertIsNone(re.search(r"(?m)^\[project\.optional-dependencies\]|^dependencies\s*=", text))
         self.assertNotIn("socket-patch-hook", text)
+
+    def test_the_package_definition_names_no_build_backend(self):
+        # Only scripts/build-pypi-wheels.py can build the package: the
+        # binary and README.md are not in the source tree.
+        text = (PYPI_DIR / "pyproject.toml").read_text()
+        self.assertIsNone(re.search(r"(?m)^\[(build-system|tool\.)", text))
 
 
 class LauncherTests(unittest.TestCase):
@@ -360,12 +384,40 @@ class LauncherTests(unittest.TestCase):
         call.assert_called_once_with([path, "list", "--json"])
         execv.assert_not_called()
 
-    def test_windows_ctrl_c_exits_130_without_a_traceback(self):
+    def test_windows_ignores_ctrl_c_while_the_child_runs_and_keeps_its_exit_code(self):
         self.binary("socket-patch.exe")
+        before = signal.getsignal(signal.SIGINT)
+        during = []
+
+        def child(argv):
+            during.append(signal.getsignal(signal.SIGINT))
+            return 7
+
         with mock.patch.object(launcher.os, "name", "nt"), \
-                mock.patch.object(launcher.subprocess, "call", side_effect=KeyboardInterrupt):
+                mock.patch.object(launcher.subprocess, "call", side_effect=child):
             code, _ = self.main()
-        self.assertEqual(code, 130)
+        self.assertEqual(code, 7)
+        self.assertEqual(during, [signal.SIG_IGN])
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_windows_restores_the_interrupt_handler_when_the_child_cannot_start(self):
+        self.binary("socket-patch.exe")
+        before = signal.getsignal(signal.SIGINT)
+        with mock.patch.object(launcher.os, "name", "nt"), \
+                mock.patch.object(launcher.subprocess, "call", side_effect=OSError(193, "not a valid application")):
+            with self.assertRaises(OSError):
+                self.main()
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    @unittest.skipUnless(os.name == "posix", "Windows has no execute bit to restore")
+    def test_a_binary_that_cannot_be_made_executable_says_so(self):
+        path = self.binary(mode=0o644)
+        with mock.patch.object(launcher.os, "chmod", side_effect=PermissionError(1, "Operation not permitted")):
+            code, stderr = self.main()
+        self.assertEqual(code, 1)
+        self.assertIn(f"{path} is not executable and could not be made so:", stderr)
+        self.assertIn("Operation not permitted", stderr)
+        self.assertNotIn("Expected exactly one", stderr)
 
     def test_a_binary_that_lost_its_execute_bit_gets_it_back(self):
         path = self.binary(mode=0o644)
