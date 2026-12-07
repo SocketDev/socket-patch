@@ -466,8 +466,14 @@ pub struct CheckoutSource {
 /// installed copy of a registry release of it is not one the project
 /// runs: `bundle install` leaves the old copy behind when the Gemfile
 /// moves a gem to such a source, and a shared gem home holds other
-/// projects' copies. A `PLUGIN SOURCE` gem is left out: its plugin decides
-/// where it is installed.
+/// projects' copies.
+///
+/// Two kinds of section are left out. A `PLUGIN SOURCE` gem: its plugin
+/// decides where it is installed. And a `PATH` section that is this
+/// project's own vendored wiring (`.socket/vendor/gem/<uuid>/<leaf>`,
+/// [`parse_vendor_path`](crate::vendor::path::parse_vendor_path)): vendored
+/// mode owns that gem, `apply` skips it as vendored, and `vex` attests the
+/// committed artifact and discloses a copy an earlier install left (#2076).
 pub fn checkout_sources(lock: &str) -> HashMap<String, CheckoutSource> {
     parse(lock)
         .non_registry_sources()
@@ -478,6 +484,14 @@ pub fn checkout_sources(lock: &str) -> HashMap<String, CheckoutSource> {
                 "PATH" => "PATH",
                 _ => return None,
             };
+            let vendored = header == "PATH"
+                && section
+                    .remotes
+                    .iter()
+                    .any(|remote| crate::vendor::path::parse_vendor_path(remote).is_some());
+            if vendored {
+                return None;
+            }
             let source = CheckoutSource {
                 section: header,
                 remote: section.remotes.first().copied().unwrap_or("").to_string(),
@@ -975,6 +989,20 @@ mod tests {
                 remote: String::new()
             }
         );
+        // The project's own vendored wiring is not one: vendored mode owns
+        // that gem. A path into another checkout's `.socket/vendor`, or a
+        // `GIT` remote that merely contains the words, is an ordinary
+        // source.
+        let uuid = "9a1c3e5f-0000-4000-8000-000000002560";
+        let vendored = format!(
+            "PATH\n  remote: .socket/vendor/gem/{uuid}/rack-3.1.0\n  specs:\n    rack (3.1.0)\n\n\
+             PATH\n  remote: ../.socket/vendor/gem/{uuid}/puma-6.4.2\n  specs:\n    puma (6.4.2)\n\n\
+             GIT\n  remote: https://example.com/.socket/vendor/gem/{uuid}/thor-1.3.0\n  \
+             specs:\n    thor (1.3.0)\n"
+        );
+        let mut names: Vec<String> = checkout_sources(&vendored).into_keys().collect();
+        names.sort();
+        assert_eq!(names, ["puma", "thor"]);
     }
 
     #[test]

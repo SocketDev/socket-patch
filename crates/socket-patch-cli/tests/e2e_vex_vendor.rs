@@ -1324,6 +1324,105 @@ fn vendored_live_tree_out_of_sync_warns_but_attests() {
     );
 }
 
+/// The gem twin (#2076), with no Ruby toolchain: the lock takes rack from
+/// the vendored `PATH` section, and the registry copy an earlier
+/// `bundle install` put in the project's bundle path is still there,
+/// unpatched. Bundler loads the vendored directory, so the patch is
+/// attested `(vendored)`, and the leftover copy is disclosed with the
+/// remedy that removes it. `vex` must keep seeing that copy: the rule that
+/// leaves a registry copy of a `PATH` gem out of the agent-mode lookup
+/// (#2560) does not apply to socket-patch's own vendored wiring.
+#[test]
+fn vendored_gem_leftover_registry_copy_is_disclosed_and_the_patch_attested() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let cwd = tmp.path();
+    let purl = "pkg:gem/rack@3.2.6";
+    let uuid = "4e4e4e4e-1111-4111-8111-4e4e4e4e4e4e";
+
+    let patched = b"patched gem bytes\n";
+    let rel = format!(".socket/vendor/gem/{uuid}/rack-3.2.6");
+    write_dir_artifact(cwd, &rel, "lib/rack.rb", patched);
+    let record = make_record(
+        uuid,
+        "lib/rack.rb",
+        &compute_git_sha256_from_bytes(patched),
+        "GHSA-sync-gemm",
+        &["CVE-2026-11"],
+    );
+    let wiring = write_matrix_wiring(cwd, "gem", uuid, &rel);
+    let mut state = VendorState::new();
+    state.entries.insert(
+        purl.to_string(),
+        detached_matrix_entry("gem", purl, uuid, &rel, String::new(), record, wiring),
+    );
+    let dir = cwd.join(".socket/vendor");
+    std::fs::write(
+        dir.join("state.json"),
+        serde_json::to_string_pretty(&state).expect("serialize vendor state"),
+    )
+    .expect("write vendor state.json");
+
+    // The leftover: `bundle install` neither replaces nor removes it.
+    let home = cwd.join("vendor/bundle/ruby/3.3.0");
+    let leftover = home.join("gems/rack-3.2.6");
+    std::fs::create_dir_all(leftover.join("lib")).expect("create the leftover copy");
+    std::fs::write(leftover.join("lib/rack.rb"), b"original unpatched bytes\n").unwrap();
+    std::fs::create_dir_all(home.join("specifications")).unwrap();
+    std::fs::write(home.join("specifications/rack-3.2.6.gemspec"), b"").unwrap();
+
+    let vex_path = cwd.join("out.vex.json");
+    let run = || {
+        cli()
+            .args([
+                "vex",
+                "--cwd",
+                cwd.to_str().unwrap(),
+                "--json",
+                "--output",
+                vex_path.to_str().unwrap(),
+                "--product",
+                "pkg:gem/app@1.0.0",
+            ])
+            .output()
+            .expect("invoke vex")
+    };
+    let out = run();
+    let env: Value = serde_json::from_slice(&out.stdout).expect("envelope JSON on stdout");
+    assert!(out.status.success(), "{env}");
+    let warning = env["warnings"]
+        .as_array()
+        .and_then(|warnings| {
+            warnings
+                .iter()
+                .find(|w| w["code"] == "vendored_tree_out_of_sync")
+        })
+        .unwrap_or_else(|| panic!("expected a vendored_tree_out_of_sync warning: {env}"));
+    let detail = warning["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with(&format!("{purl}: "))
+            && detail.contains(&format!("({})", leftover.display()))
+            && detail.contains("`bundle clean` prunes it"),
+        "the leftover copy is named, with the remedy that clears it: {detail}"
+    );
+    let doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&vex_path).expect("read emitted VEX doc"))
+            .expect("parse emitted VEX doc");
+    let stmts = doc["statements"].as_array().unwrap();
+    assert_eq!(stmts.len(), 1, "{doc}");
+    assert_eq!(stmts[0]["status"], "not_affected");
+    assert_eq!(
+        stmts[0]["impact_statement"].as_str().unwrap(),
+        format!("Patched via Socket patch {uuid} (vendored)")
+    );
+
+    // With the leftover pruned the warning goes and the attestation stays.
+    std::fs::remove_dir_all(cwd.join("vendor")).expect("prune the leftover");
+    let out = run();
+    let env: Value = serde_json::from_slice(&out.stdout).expect("envelope JSON on stdout");
+    assert!(out.status.success(), "{env}");
+    assert!(env["warnings"].is_null(), "{env}");
+}
+
 /// REGRESSION (#599, with #635): Bun never prunes `node_modules/.bun`.
 /// After the in-place `bun install` that consumes a vendored tarball, the
 /// pre-vendor `lodash@4.17.21` registry entry stays on disk, pristine, while
