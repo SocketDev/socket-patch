@@ -41,3 +41,4 @@ mod lockfile_only_skip;
 mod nuget_output_and_signing;
 mod pnpm_global_virtual_store;
 mod pypi_release_variants;
+mod stale_patch_skip;

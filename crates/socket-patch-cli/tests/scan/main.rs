@@ -45,6 +45,7 @@ mod scan_project_discovery_e2e;
 mod scan_proxy_fallback_e2e;
 mod scan_prune_corrupt_vendor_ledger;
 mod scan_render;
+mod scan_stale_patches;
 mod scan_sync_e2e;
 #[cfg(unix)]
 mod scan_tty;

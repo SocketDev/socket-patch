@@ -1734,6 +1734,150 @@ async fn a_patch_whose_package_is_not_installed_is_named() {
     );
 }
 
+/// A patch for a version of a package the project moved off is stale: the
+/// run succeeds (it failed as `package_not_installed` before), and its
+/// `patch_applied` event names the patch as `stale` under `patch_stale`,
+/// counted on its own and never among the failure codes.
+#[tokio::test]
+async fn a_stale_patch_is_reported_as_stale_and_never_as_a_failure() {
+    let mock = telemetry_only_mock().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_agent_project(tmp.path(), ORIGINAL);
+    // The project moved to another version; nothing pruned the record.
+    write_npm_package(tmp.path(), "tpkg", "2.0.0");
+
+    let (code, stdout, stderr) = run_cmd(tmp.path(), &mock.uri(), "apply", &[], &[]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let bodies = telemetry_bodies(&mock).await;
+    let types: Vec<&str> = bodies
+        .iter()
+        .map(|b| b["event_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["patch_applied"], "{bodies:#?}");
+    let event = &bodies[0];
+    assert_eq!(event["context"]["command"], "apply");
+    assert_eq!(event["metadata"]["patches_count"], 0, "{event:#}");
+    assert_eq!(
+        only_patch(event),
+        &serde_json::json!({
+            "uuid": PATCHED_UUID,
+            "ecosystem": "npm",
+            "mode": "agent",
+            "outcome": "stale",
+            "code": "patch_stale",
+        })
+    );
+    assert_eq!(
+        event["metadata"]["outcomes"],
+        serde_json::json!({ "stale": 1 }),
+        "{event:#}"
+    );
+    assert!(
+        event["metadata"].get("failure_codes").is_none(),
+        "{event:#}"
+    );
+    assert!(!event.to_string().contains("tpkg"), "{event:#}");
+}
+
+/// A stale record in the manifest of an agent-mode `scan`: the apply the
+/// scan runs reports it once, under `scan`, beside the patch the scan
+/// applied. The scan does not fail, and reports no second apply event.
+#[tokio::test]
+async fn an_agent_mode_scan_reports_a_stale_record_once() {
+    const PURL: &str = "pkg:npm/gadget@1.0.0";
+    const UUID: &str = "12345678-1234-4123-8123-123456789abc";
+    let batch = serde_json::json!({
+        "packages": [{
+            "purl": PURL,
+            "patches": [{
+                "uuid": UUID, "purl": PURL, "tier": "free",
+                "cveIds": [], "ghsaIds": [], "severity": "high",
+                "title": "telemetry agent fixture"
+            }]
+        }],
+        "canAccessPaidPatches": false,
+    });
+    // A new-file patch: afterHash is the git-blob sha256 of "patched\n".
+    let view = serde_json::json!({
+        "uuid": UUID,
+        "purl": PURL,
+        "tier": "free",
+        "publishedAt": "2024-06-01T00:00:00Z",
+        "license": "MIT",
+        "description": "test patch",
+        "files": {
+            "package/index.js": {
+                "afterHash": "d2802877eb1c2f442d30d18abcb281cb2830875571624544f2f1acb36480997e",
+                "blobContent": "cGF0Y2hlZAo=",
+            }
+        },
+        "vulnerabilities": {},
+    });
+    let mock = setup_mock(batch, Some(view)).await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(format!(
+            "^/v0/orgs/{ORG_SLUG}/patches/by-package/.+$"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "patches": [{
+                "uuid": UUID, "purl": PURL,
+                "publishedAt": "2024-06-01T00:00:00Z",
+                "description": "test patch", "license": "MIT", "tier": "free",
+                "vulnerabilities": {}
+            }],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(&mock)
+        .await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // `tpkg@1.0.0` is recorded, and the project now installs 2.0.0.
+    write_agent_project(tmp.path(), ORIGINAL);
+    write_npm_package(tmp.path(), "tpkg", "2.0.0");
+    write_npm_package(tmp.path(), "gadget", "1.0.0");
+
+    let (code, stdout, stderr) = run_cmd(
+        tmp.path(),
+        &mock.uri(),
+        "scan",
+        &["--mode", "agent", "--yes"],
+        &[],
+    );
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+
+    let bodies = telemetry_bodies(&mock).await;
+    let types: Vec<&str> = bodies
+        .iter()
+        .map(|b| b["event_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        ["patch_scanned", "patch_fetched", "patch_applied"],
+        "{bodies:#?}"
+    );
+    let applied = &bodies[2];
+    assert_eq!(applied["context"]["command"], "scan");
+    assert_eq!(applied["metadata"]["patches_count"], 1, "{applied:#}");
+    assert_eq!(
+        applied["metadata"]["outcomes"],
+        serde_json::json!({ "applied": 1, "stale": 1 }),
+        "{applied:#}"
+    );
+    assert!(
+        applied["metadata"].get("failure_codes").is_none(),
+        "{applied:#}"
+    );
+    let stale: Vec<&serde_json::Value> = applied["metadata"]["patches"]
+        .as_array()
+        .expect("patches[]")
+        .iter()
+        .filter(|p| p["outcome"] == "stale")
+        .collect();
+    assert_eq!(stale.len(), 1, "{applied:#}");
+    assert_eq!(stale[0]["uuid"], PATCHED_UUID);
+    assert_eq!(stale[0]["code"], "patch_stale");
+}
+
 /// A run that could not get the patched content (the blob is gone and the
 /// download fails) reports the stage that stopped it as its `error_code`.
 #[tokio::test]

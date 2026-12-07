@@ -32,5 +32,6 @@ mod get_modes_e2e;
 mod get_nested_apply_api_flags_e2e;
 mod get_render;
 mod get_single_json_document;
+mod get_stale_patches;
 mod get_update_summary_e2e;
 mod global_packages_e2e;
