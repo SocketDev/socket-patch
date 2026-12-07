@@ -10,6 +10,7 @@ use crate::api::client::network_error_detail;
 use crate::api::retry::ApiTimeouts;
 use crate::constants::USER_AGENT;
 use crate::patch::apply::is_safe_relative_subpath;
+use crate::utils::zip_entry;
 
 use super::lock_inventory::LockIntegrity;
 
@@ -451,13 +452,7 @@ fn plan_zip(
         if file.is_dir() {
             continue;
         }
-        let raw = match file.name() {
-            Ok(name) => PathBuf::from(name.as_ref()),
-            Err(e) => {
-                plan.header_refusal = Some((i, format!("unreadable zip entry name: {e}")));
-                break;
-            }
-        };
+        let raw = PathBuf::from(zip_entry::name(&file));
         let rel = if strip_first {
             match strip_first_component(&raw) {
                 Some(rel) => rel,
@@ -499,7 +494,7 @@ fn plan_zip(
             index: i,
             rel_str,
             declared,
-            exec: file.unix_mode().is_some_and(|m| m & 0o111 != 0),
+            exec: zip_entry::is_executable(&file),
             target: Some(dest.join(&rel)),
             parent: None,
         });
@@ -843,10 +838,7 @@ pub(crate) fn go_h1_of_zip(bytes: &[u8]) -> Result<String, String> {
         if file.is_dir() {
             continue; // go module zips carry files only
         }
-        let name = file
-            .name()
-            .map_err(|e| format!("unreadable module zip entry name: {e}"))?
-            .into_owned();
+        let name = zip_entry::name(&file);
         if name.contains('\n') {
             return Err("module zip entry name contains a newline".to_string());
         }
@@ -956,10 +948,7 @@ pub(crate) fn extract_zip_with_prefix_skipping(
         if file.is_dir() {
             continue;
         }
-        let name = file
-            .name()
-            .map_err(|e| format!("unreadable module zip entry name: {e}"))?
-            .into_owned();
+        let name = zip_entry::name(&file);
         let Some(rel) = name.strip_prefix(prefix) else {
             return Err(format!(
                 "module zip entry `{name}` lies outside `{prefix}` — refusing the artifact"
@@ -997,10 +986,7 @@ pub(crate) fn extract_zip_with_prefix_skipping(
                  {declared} — refusing the artifact"
             ));
         }
-        set_entry_mode(
-            target.as_ref(),
-            file.unix_mode().is_some_and(|m| m & 0o111 != 0),
-        );
+        set_entry_mode(target.as_ref(), zip_entry::is_executable(&file));
     }
     Ok(())
 }
@@ -2065,6 +2051,79 @@ mod tests {
         extract_zip_with_prefix(&bytes, tmp.path(), "m@v1/").unwrap();
         assert!(tmp.path().join("go.mod").is_file());
         assert!(!tmp.path().join("d").exists());
+    }
+
+    /// An entry's name is read by its UTF-8 flag, as `utils::zip_entry`
+    /// has it, in the extraction, the prefixed extraction and the dirhash
+    /// alike: a UTF-8 name written without the flag is extracted, and
+    /// hashed, at its CP437 spelling. That is the path an earlier release
+    /// recorded in a ledger's file inventory.
+    #[test]
+    fn an_unflagged_entry_name_is_read_as_cp437() {
+        use crate::patch::jar_members::testing::without_utf8_flag;
+        // `m@v1/ünï.go`, and the name's bytes read as CP437.
+        const NAME: &str = "m@v1/\u{fc}n\u{ef}.go";
+        const AS_CP437: &str = "\u{251c}\u{255d}n\u{251c}\u{bb}.go";
+        let flagged = make_zip(&[(NAME, b"package m\n")]);
+        let unflagged = without_utf8_flag(flagged.clone());
+        let names = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        extract_zip(&unflagged, tmp.path(), /*strip_first=*/ true).unwrap();
+        assert_eq!(names(tmp.path()), [AS_CP437]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        extract_zip_with_prefix(&unflagged, tmp.path(), "m@v1/").unwrap();
+        assert_eq!(names(tmp.path()), [AS_CP437]);
+
+        assert_eq!(
+            go_h1_of_zip(&unflagged).unwrap(),
+            spec_h1(&[(AS_CP437, b"package m\n")], "m@v1/")
+        );
+        // With the flag the name is the UTF-8 one.
+        assert_eq!(
+            go_h1_of_zip(&flagged).unwrap(),
+            spec_h1(&[("\u{fc}n\u{ef}.go", b"package m\n")], "m@v1/")
+        );
+    }
+
+    /// An entry's exec bit is read from the mode its external attributes
+    /// carry whatever host the archive says wrote it, in the planned
+    /// extraction and in the prefixed one.
+    #[test]
+    fn an_exec_bit_is_read_from_an_archive_written_on_dos() {
+        use crate::utils::zip_entry::testing::written_on_dos;
+        let unix = make_zip_with_modes(&[
+            ("m@v1/tool.sh", b"#!/bin/sh\n", 0o755),
+            ("m@v1/doc.txt", b"doc", 0o644),
+        ]);
+        for archive in [written_on_dos(unix.clone()), unix] {
+            let dest = tempfile::tempdir().unwrap();
+            let plan = plan_zip(&archive, dest.path(), /*strip_first=*/ true, None).unwrap();
+            let exec: Vec<(&str, bool)> = plan
+                .entries
+                .iter()
+                .map(|entry| (entry.rel_str.as_str(), entry.exec))
+                .collect();
+            assert_eq!(exec, [("tool.sh", true), ("doc.txt", false)]);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let dest = tempfile::tempdir().unwrap();
+                extract_zip_with_prefix(&archive, dest.path(), "m@v1/").unwrap();
+                let mode = |name: &str| {
+                    let meta = std::fs::metadata(dest.path().join(name)).unwrap();
+                    meta.permissions().mode() & 0o111
+                };
+                assert_eq!((mode("tool.sh"), mode("doc.txt")), (0o111, 0));
+            }
+        }
     }
 
     #[test]

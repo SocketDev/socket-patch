@@ -902,43 +902,6 @@ impl ZipError {
     }
 }
 
-/// The general-purpose flag of a zip entry that says its name is UTF-8.
-const UTF8_NAME_FLAG: u16 = 1 << 11;
-
-/// The characters of the bytes `0x80..=0xff` in CP437.
-#[rustfmt::skip]
-const CP437_UPPER: [char; 128] = [
-    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å',
-    'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ',
-    'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»',
-    '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕', '╣', '║', '╗', '╝', '╜', '╛', '┐',
-    '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦', '╠', '═', '╬', '╧',
-    '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐', '▀',
-    'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩',
-    '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
-];
-
-/// The name of a wheel's zip entry as pip reads it, from the name's raw
-/// bytes and the entry's general-purpose flags. Python's `zipfile` reads a
-/// name as UTF-8 when its entry sets the UTF-8 flag and as CP437 when it
-/// does not, and that is the path pip installs the member at. The zip
-/// reader's own `name()` goes by the bytes instead: UTF-8 when they are
-/// valid UTF-8, flag or no flag. For a non-ASCII name without the flag that
-/// is a path pip never writes, and a record's file key has to match the
-/// file that is installed, so a wheel's names are decoded here. (A flagged
-/// name that is not UTF-8 is one Python does not read at all.)
-fn pip_member_name(raw: &[u8], flags: u16) -> String {
-    if flags & UTF8_NAME_FLAG != 0 || raw.is_ascii() {
-        return String::from_utf8_lossy(raw).into_owned();
-    }
-    raw.iter()
-        .map(|&byte| match byte.checked_sub(0x80) {
-            Some(upper) => CP437_UPPER[usize::from(upper)],
-            None => char::from(byte),
-        })
-        .collect()
-}
-
 /// The shared bounded zip decoder behind [`read_wheel_to_map`] and
 /// [`read_zip_bytes_to_map`] (plus the canonical-shape gate when `strict`),
 /// for an archive of `archive_len` bytes. The error is the routing tag;
@@ -972,10 +935,13 @@ fn read_zip_within<R: Read + std::io::Seek>(
     let mut actual: u64 = 0;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|_| ZipError::Unreadable)?;
-        let name = pip_member_name(entry.name_raw(), entry.flags().as_u16());
+        // Names and modes as `utils::zip_entry` reads them (a wheel member
+        // is at the path pip installs it at), not as the zip reader does.
+        let name = crate::utils::zip_entry::name(&entry);
+        let is_symlink = crate::utils::zip_entry::is_symlink(&entry);
         if strict {
             let non_canonical = || ZipError::NonCanonical;
-            if entry.is_symlink() || name.starts_with('/') {
+            if is_symlink || name.starts_with('/') {
                 return Err(non_canonical());
             }
             let key =
@@ -986,7 +952,7 @@ fn read_zip_within<R: Read + std::io::Seek>(
                 return Err(non_canonical());
             }
         }
-        if !entry.is_file() {
+        if entry.is_dir() || is_symlink {
             continue;
         }
         // SECURITY: bound the cumulative decompressed size — a
@@ -1603,9 +1569,7 @@ mod tests {
         const AS_CP437: &str = "pkg/\u{251c}\u{255d}n\u{251c}\u{bb}.py";
         let rec = record(UUID, NAME);
         let names = |zip: &[u8]| -> Vec<String> {
-            let mut names: Vec<String> = read_zip_bytes_to_map(zip).unwrap().into_keys().collect();
-            names.sort();
-            names
+            read_zip_bytes_to_map(zip).unwrap().into_keys().collect()
         };
 
         let flagged = zip_of(&[(NAME, PATCHED)]);
@@ -1616,12 +1580,6 @@ mod tests {
         );
 
         let unflagged = without_utf8_flag(flagged);
-        let theirs: Vec<String> = zip::ZipArchive::new(std::io::Cursor::new(&unflagged))
-            .unwrap()
-            .file_names()
-            .map(|name| name.unwrap().into_owned())
-            .collect();
-        assert_eq!(theirs, [NAME], "the zip reader goes by the bytes");
         assert_eq!(names(&unflagged), [AS_CP437]);
         assert_eq!(
             verify_member_map(&read_zip_bytes_to_map(&unflagged).unwrap(), &rec),
@@ -1650,31 +1608,26 @@ mod tests {
         }
     }
 
-    /// The CP437 table is the zip reader's: a name that is not UTF-8 is one
-    /// the reader decodes as CP437 too, whatever byte it holds.
+    /// A symlink entry is one whatever host the archive says wrote it: the
+    /// plain reader passes it over and the strict one refuses the archive.
+    /// The zip reader does not see the link in an archive written on DOS.
     #[test]
-    fn the_cp437_table_is_the_zip_readers() {
-        use crate::patch::jar_members::testing::rename_raw;
-        let placeholder = format!("p/{}.py", "_".repeat(128));
-        let mut raw = b"p/".to_vec();
-        raw.extend(0x80..=0xffu8);
-        raw.extend_from_slice(b".py");
-        let zip = rename_raw(zip_of(&[(placeholder.as_str(), b"x")]), &placeholder, &raw);
-        let theirs = zip::ZipArchive::new(std::io::Cursor::new(&zip))
-            .unwrap()
-            .file_names()
-            .map(|name| name.unwrap().into_owned())
-            .next()
-            .unwrap();
-        assert_eq!(theirs.chars().count(), raw.len());
-        assert_eq!(pip_member_name(&raw, 0), theirs);
-        assert_eq!(
-            read_zip_bytes_to_map(&zip)
-                .unwrap()
-                .into_keys()
-                .collect::<Vec<_>>(),
-            [theirs]
-        );
+    fn a_symlink_entry_written_on_dos_is_still_a_symlink() {
+        use crate::utils::zip_entry::testing::written_on_dos;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("x/__init__.py", opts).unwrap();
+        zip.write_all(PATCHED).unwrap();
+        zip.add_symlink("x/link.py", "__init__.py", opts).unwrap();
+        let unix = zip.finish().unwrap().into_inner();
+        for whl in [written_on_dos(unix.clone()), unix] {
+            let members: Vec<String> = read_zip_bytes_to_map(&whl).unwrap().into_keys().collect();
+            assert_eq!(members, ["x/__init__.py"]);
+            assert_eq!(
+                read_zip_bytes_to_map_strict(&whl).unwrap_err(),
+                "vendor_artifact_non_canonical"
+            );
+        }
     }
 
     #[tokio::test]

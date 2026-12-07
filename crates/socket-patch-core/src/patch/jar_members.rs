@@ -1100,7 +1100,6 @@ mod tests {
             ("org/y/LnL.class", b"latin"),
         ]));
         let mut bytes = testing::rename_raw(bytes, "org/y/LnL.class", LATIN1);
-        assert!(std::str::from_utf8(LATIN1).is_err());
         testing::break_local_header(&mut bytes, "META-INF/versions/9/a/B.class");
         let mut jar = Jar::of_bytes(&bytes).unwrap();
         let mut names = Vec::new();
