@@ -1,18 +1,16 @@
 [agent] Progress ledger for the scheduled Bun bug-hunt routine (label pm:bun).
 
-Last run: 2026-12-06 (run 59), main `cd7c5c5` (v5.2.0 + 2 gem-only commits, unchanged since run 58), latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261205.1, reports 1.4.6).
-
-Per-run narrative and old matrices: branch history and `entries/bun/`.
+Last run: 2026-12-07 (run 60), main `cd7c5c5` (v5.2.0 + 2 gem-only commits, unchanged since run 58), latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261206.1, reports 1.4.6).
 
 ## Method (Linux sandbox)
 
 - `unset BUN_OPTIONS` (the sandbox exports `--smol`). Bun binaries: `npm i --no-save --ignore-scripts @oven/bun-linux-x64@<v>` in a scratch dir. On Bun ≥ 1.2, `bunfig [install] saveTextLockfile = false` writes `bun.lockb`; Bun 1.1.x writes `bun.lockb` only.
 - The patch API is mocked locally (patch.socket.dev and patches-api are blocked). Use the authenticated routes: `--api-url http://127.0.0.1:A --org o --api-token fake`, serving `POST /v0/orgs/o/patches/batch` (answer only for the requested purls), `GET …/by-package/<purl>`, `POST …/package` (grants: `{"results":{uuid:{"status":"granted","url","purl","artifacts":[{"kind":"tarball","url","integrity":{"sha512":"sha512-…"}}]}}}`), `GET …/view/<uuid>` (with `files` before/after git-sha256 + blob contents) and the tarball at `/patch/npm/<name>/<ver>/<tok>/<uuid>/<name>-<ver>.tgz`. Set `SOCKET_PATCH_SERVER_URL`, `SOCKET_PROXY_URL` and `SOCKET_VENDOR_URL` to the mock's origin. Hosted rollback needs `SOCKET_NPM_REGISTRY` if the CLI can't reach npmjs. A ~100-line Python `http.server` mock that builds each patched tarball from the registry tarball (marker prepended to `index.js`) covers all three modes; agent mode needs `blobContent` (base64) in `view`. Also serve the public routes: `GET /patch/view/<uuid>` (hosted-only `vex` without `--api-url` reads it) and `GET /patch/blob/<git-sha256>` or `/v0/orgs/o/patches/blob/<hash>` (agent `rollback` downloads before-blobs).
-- The repo's real-Bun e2e suites run with `PATH=<bun dir>:$PATH SOCKET_PATCH_BUN_E2E_REQUIRED=1 SOCKET_PATCH_BUN_E2E_VERSION=<v> SOCKET_PATCH_BUN_LOCKB_REQUIRED=1 cargo test --release -p socket-patch-cli --test …`. `<v>` must equal `bun --version` (a canary prints e.g. `1.4.6`, not `1.4.6-canary.1`). Quote every path in cell scripts: an unquoted dir with a space made `cd` fail and the script ran in the repo checkout (run 59).
-- Patch mirror: a second port serving the same tarball paths under `/artifactory/socket-patch` (HEAD and GET). Pass `--patch-mirror-url http://127.0.0.1:B/artifactory/socket-patch`, or set `SOCKET_PATCH_MIRROR_URL` for later commands.
+- The repo's real-Bun e2e suites run with `PATH=<bun dir>:$PATH SOCKET_PATCH_BUN_E2E_REQUIRED=1 SOCKET_PATCH_BUN_E2E_VERSION=<v> SOCKET_PATCH_BUN_LOCKB_REQUIRED=1 cargo test --release -p socket-patch-cli --test …`. `<v>` must equal `bun --version` (a canary prints e.g. `1.4.6`, not `1.4.6-canary.1`). Quote every path in cell scripts.
+- Patch mirror: a second port serving the tarball paths under `/artifactory/socket-patch` (HEAD + GET); `--patch-mirror-url` or `SOCKET_PATCH_MIRROR_URL`.
 - Oracle: a fresh-checkout `bun install --frozen-lockfile` with an empty `BUN_INSTALL_CACHE_DIR`, then the marker bytes in `node_modules`, the mock's request log (which host served the tarball), byte compares of the lock, and `vex -O`. Test repos need `node_modules/` in `.gitignore`.
 - A local registry for a made-up package must serve the packument, `/<name>/<version>` (hosted rollback reads it) and the tarball. Keep one mock process alive for the whole cell: a restart re-gzips tarballs with new integrity.
-- The repo's own matrix (`scripts/backtest-bun.py`, `bun-compatibility.yml`) covers plain hosted / vendored across Bun 0.8.1–1.4.2 with `--ignore-scripts`, without agent mode and without `vex` on isolated trees. The patch-mirror live test covers only a fresh single-project `bun.lock`.
+- Repo matrix (`backtest-bun.py`): plain hosted / vendored, Bun 0.8.1–1.4.2, no agent, no isolated `vex`.
 
 ## Coverage matrix
 
@@ -20,7 +18,7 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 101 tests) | pass canary 20261205.1 102/102 (`cd7c5c5`, 2026-12-06); 1.1.39 / 1.4.5 (v5.2.0, 2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
+| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 101 tests) | pass canary 20261206.1 102/102 (`cd7c5c5`, 2026-12-07); 1.1.39 / 1.4.5 (v5.2.0, 2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
 | Common path, single project, `bun.lock` v0/v1/v2 (scan → frozen fresh install → `vex` → rollback → install) | pass canary 20261205.1 (2026-12-06); 1.2.23 v1 / 1.3.9 / 1.3.10 v1 / 1.4.5 v2 (`cd7c5c5`, 2026-12-05); 1.1.39 v0 (2026-12-03). Path with space + `ü`: scan, frozen, `vex`, re-run no-op, rollback byte-exact (1.4.5, 2026-12-06) | pass same; path with space + `ü`, relative tarball path, `vendor --revert` byte-exact (2026-12-06) | pass same; path with space + `ü` (2026-12-06); credentialed bunfig registry + unreachable-registry fallback (v5.2.0, 2026-12-03) |
 | Common path, single project, `bun.lockb` (1.1.39 → 1.4.5) | pass canary 20261205.1 (2026-12-06); 1.1.39 / 1.2.23 / 1.3.9 / 1.3.10 / 1.4.5 (2026-12-05); space + `ü` path (2026-12-06) | pass same | pass same; rollback refuses (documented), but its `git checkout -- bun.lockb` remedy is a no-op on a committed pin: fail #2540 (1.4.5 / canary, 2026-12-06) |
 | Workspaces (text v0/v1/v2 + lockb, hoisted + isolated) | pass 1.1.39 lockb / 1.2.23 / 1.3.9 / 1.3.10 / 1.4.5 / canary 20261204.1 text + lockb, frozen + `apply` + `vex` (`cd7c5c5`, 2026-12-05); rollback byte-exact 1.4.5 + canary (2026-12-05); npm alias in an isolated ws: scan, `vex`, frozen + `apply`, `rollback` byte-exact (1.4.5, 2026-12-01) | pass 1.1.39 / 1.2.23 / 1.3.9 / 1.3.10 lockb, 1.4.5 + canary text + lockb, `vendor --revert` byte-exact (`cd7c5c5`, 2026-12-05); v1 refusal remedy works (2026-12-05); npm alias, member-nested copy, scoped alias (2026-11-30); text v0/v1 refused `vendor_bun_workspace_unsupported` (documented); lockb survives unfrozen install + member `bun add` (2026-11-27) | pass 1.1.39 lockb / 1.2.23 / 1.3.9 / 1.3.10 / 1.4.5 / canary text + lockb (`cd7c5c5`, 2026-12-05); hosted text rollback byte-exact; v0 refused `redirect_bun_workspace_unsupported` (documented) (2026-11-27). Catalogs (`catalog:` / named), `!` negation, dot-dir members: pass all three modes, text + lockb 1.4.5 (2026-11-28) |
@@ -37,13 +35,17 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 | Global `-g` | pass scan / bin / `vex -g` / `rollback -g` (1.4.5, 2026-11-29) | n/a | refuses `--global` with hosted (documented, 2026-11-29) |
 | `bun patch` interplay (#367 / #1019) | n/a | URL-keyed user patch skipped on takeover, rollback warns dropped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped / refused with `--allow-patch-conflicts` (1.4.5, 2026-11-30) | URL-keyed survives superseding; registry-keyed lockb skipped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped (1.4.5, 2026-11-30) |
 | Lifecycle scripts / `trustedDependencies` / default trust | n/a | default-trust refusal incl. alias pass; explicit trust by real name on an npm alias: fail #2335 (1.4.0+ lockb, 1.4.4+ text; hosted still fails on `6280589`, 2026-12-02) | same: skip pass, alias trust fail #2335 (2026-11-28) |
-| `.gitignore` / LFS on vendored artifacts | n/a | `*.tgz` rule: still committed; `.socket/` / `vendor/` rules: clear refusal, nothing written (1.4.5, 2026-11-28). `git lfs track '*.tgz'`: fresh vendored run keeps tarballs out of LFS, clone installs frozen, `vendor --check` green (1.4.5 text single + lockb ws, 2026-12-05); pre-#1541 legacy `* -text` uuid `.gitattributes` + LFS pointer: LFS-less clone → `vendor --check` exit 1 `vendor_artifact_unreadable` → `repair` upgrades the root `.gitattributes`, commit stores a real tarball, next clone installs frozen patched (#1581 fix holds, 1.4.5 text, 2026-12-06) | n/a |
-| Self-update of a Bun-installed CLI (#1621) | pass: `--update` refuses `managed_install` with a working `bun add [-g] …@latest` remedy (1.4.5, v5.2.0, 2026-12-04) | — | — |
-| Canary lock bytes vs stable | canary 20261205.1 = 1.4.5 for text + lockb after the hosted and vendored rewrites (2026-12-06) | | |
-| Agent-mode file `mode` (#2433, new) | pass 1.4.5 hoisted + isolated, umask 000: tightens to 0644 via rename, cache copy untouched, `apply --check` / `vex` catch a reinstall (2026-12-02) | n/a (content only) | `mode` in `view` doesn't disturb hosted (2026-12-02) |
+| `.gitignore` / LFS on vendored artifacts | n/a | `*.tgz` rule: still committed; `.socket/` / `vendor/` rules: clear refusal (1.4.5, 2026-11-28). `git lfs track '*.tgz'`: tarballs kept out of LFS, clone installs frozen (2026-12-05); legacy `* -text` + LFS pointer: `vendor --check` `vendor_artifact_unreadable` → `repair` heals (#1581 holds, 2026-12-06) | n/a |
+| Self-update of a Bun-installed CLI (#1621) | pass: `managed_install` refusal, remedy works (1.4.5, 2026-12-04) | — | — |
+| Canary lock bytes vs stable | canary 20261206.1 = 1.4.5 for text + lockb after the hosted and vendored rewrites; common path all modes pass (2026-12-07) | | |
+| Agent-mode file `mode` (#2433) | pass 1.4.5 hoisted + isolated, umask 000 (2026-12-02) | n/a | pass (2026-12-02) |
 | `file:` folder copy of the patched version in a member (text + lockb ws) | pass: both copies patched, `vex` attests (1.4.5, 2026-12-05) | registry copy wired, folder copy unpatched, no scan warning, `vex` omits it (known non-bug) (2026-12-05) | `redirect_unattributable` veto (known non-bug) (2026-12-05) |
 | Vendored dry run / `--max-new-patches` on a URL-tarball dep (text + lockb) | n/a | fail #2479: preview `verified`, rollout "Next up" then exit 1 every run (1.2.23 / 1.4.5, v5.2.0, 2026-12-03); hosted dry run warns correctly | pass: dry run and wet run warn `redirect_bun_non_registry_entry_skipped`; a credential in the dep URL is never printed (#2445) (1.4.5, 2026-12-03) |
 | Independent project in `packages/.tools` under `packages/*` (#1631) | pass text + lockb: scan, frozen, `vex`, root ws untouched and installs frozen (1.4.5, 2026-12-06) | pass same | pass same |
+| CRLF / BOM / CRLF+BOM `package.json` + `bunfig.toml` (single + ws hoisted/isolated, text + lockb) | pass 1.4.5: scan, frozen clone install patched, `vex`, manifests untouched, rollback (2026-12-07) | pass same, `vendor --revert` byte-exact text + lockb (2026-12-07) | pass same, text rollback byte-exact (2026-12-07) |
+| Symlinked project dir (scan / install / `vex` via the link) | pass 1.4.5 text + lockb (2026-12-07) | pass, lock keeps a relative tarball path (2026-12-07) | pass (2026-12-07) |
+| `--json` scan / re-run / rollback | n/a | n/a | pass 1.4.5 text + lockb; re-run `applied` with `pinChanged:false` (documented), lockb rollback `hosted_restore_refused` (#2540) (2026-12-07) |
+| SIGKILLed hosted scan (text + lockb, 20 kill points) | n/a | n/a | pass 1.4.5: lock always pre or post bytes, frozen install works, re-run converges; stray `.socket/apply.lock` (known non-bug) (2026-12-07) |
 | macOS / Windows | untested on main: probe workflows are off, Linux only | | |
 
 ## Backlog
@@ -53,7 +55,7 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 3. #2406 / #2384 (likely one root cause: `read.files` lacks `bun.lockb`): re-test both when fixed (lockb reverse case on 1.1.39 / 1.2.23 / 1.4.5; lockb re-run with the mirror at 200 / 401 / 5xx sends no HEAD; a lockb ws with one existing and one new pin).
 4. #2335: re-test when fixed (alias trusted by real name, hosted + vendored, text 1.4.4+ / lockb 1.4.0+; also trusted by alias name only).
 5. Each new main SHA: common path + workspaces, and the repo real-Bun e2e suites when main touches npm/bun code. Patch mirror outside the repo suites not re-run since v5.2.0.
-6. Untested shapes: CRLF / BOM `package.json` + `bunfig.toml` in hosted and vendored; symlinked project dir; `--json` output of scan / rollback on Bun; an interrupted (killed) hosted run on lockb.
+6. Untested shapes: `--json` of vendored / agent scan on Bun; an interrupted vendored run on a lockb workspace (member mirrors); BOM `bun.lock` written by another tool; `bun ci` on a symlinked checkout.
 7. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites.
 8. macOS / Windows (path quoting, junctions, `bun.cmd`): can't be probed now. Note likely platform differences in issues.
 
@@ -68,6 +70,3 @@ Full list: `known-non-bugs/bun.md`. Search it with `git grep -n <term> origin/bu
 - `apply` / `apply --check` / `vex` / `rollback` run from a Bun workspace member report no manifest / no patches (exit 0 for `apply`); `.socket/` lives at the root (`--cwd` scoping, npm known-non-bugs too). `scan` from a member refuses with `redirect_workspace_lockfile_elsewhere` naming the root.
 - `vex --json` with no `--output` is the `json_requires_output` usage error (exit 2).
 - A mode-less `scan` is hosted by default on a Bun project and re-pins, so use `--mode agent` for agent cells and `--dry-run` / `list` as read-only checks.
-- A patch that edits `package.json` (new dependency or `bin`) installs patched bytes, but Bun's frozen install uses the lock's metadata.
-- A hosted rollback without the original `BUN_CONFIG_REGISTRY` restores `""` in the registry slot, which is what Bun itself writes.
-- Lifecycle `prepare` doesn't run for registry or tarball dependencies on any Bun version.
