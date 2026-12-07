@@ -93,6 +93,7 @@ fn params(root: &Path) -> DownloadParams {
         strict: false,
         allow_patch_conflicts: false,
         user_patch_skips_reported: false,
+        prune_follows: false,
         ecosystems: None,
         persist_blobs: true,
         patch_server_url: None,

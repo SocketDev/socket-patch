@@ -4,12 +4,20 @@
 //! persistent `.socket/blobs` cache is only ever read; downloads are
 //! discarded when the overlay drops (filling the cache is `repair`'s job,
 //! so `apply` leaves `.socket/` as it found it).
+//!
+//! A blob `.socket/blobs` lacks is looked for in `.socket/blob` before it
+//! is downloaded: an older commit layout kept a project's patch files
+//! there, and such a project has them in its repository but nowhere the
+//! cache looks. Each is read into memory, verified against its name, and
+//! handed to the pipeline as an in-memory source, so nothing is written
+//! and a run that finds them all needs no network.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use socket_patch_core::api::blob_fetcher::{
-    fetch_missing_blobs, get_missing_blobs, FetchMissingBlobsResult,
+    fetch_blobs_replacing, get_missing_blobs, legacy_dir_exists, read_legacy_blob,
+    FetchMissingBlobsResult, LEGACY_BLOBS_DIR,
 };
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::apply::PatchSources;
@@ -22,6 +30,9 @@ use crate::ui::{plural, StatusLine};
 /// `TempDir` alive — sources become invalid when this is dropped.
 pub(crate) struct StagedSources {
     blobs: PathBuf,
+    /// Blobs read from the legacy `.socket/blob` folder ([`legacy_blobs`]),
+    /// by hash: verified bytes the pipeline reads before `blobs`.
+    legacy: HashMap<String, Vec<u8>>,
     _stage: Option<TempDir>,
 }
 
@@ -30,9 +41,62 @@ impl StagedSources {
     pub(crate) fn as_patch_sources(&self) -> PatchSources<'_> {
         PatchSources {
             blobs_path: &self.blobs,
-            mem_blobs: None,
+            mem_blobs: (!self.legacy.is_empty()).then_some(&self.legacy),
         }
     }
+
+    /// The advisory for a run that read patch files from the legacy
+    /// `.socket/blob` folder, `None` when it read none.
+    ///
+    /// `scan` is the first remedy: a project in that layout was set up long
+    /// ago and often holds a patch that has since been replaced, and now
+    /// that its `apply` runs offline this line is the only notice it gets.
+    /// `scan` moves the manifest to the current patches and stores their
+    /// files in `.socket/blobs`; `repair` only copies the files as they
+    /// are.
+    pub(crate) fn legacy_blob_dir_warning(&self) -> Option<(&'static str, String)> {
+        let n = self.legacy.len();
+        (n > 0).then(|| {
+            (
+                LEGACY_BLOB_DIR,
+                format!(
+                    "read {} from `.socket/{LEGACY_BLOBS_DIR}/`; socket-patch keeps patch \
+                     files in `.socket/blobs/`. Run `socket-patch scan` to update the patches \
+                     and store their files there (or `socket-patch repair` to copy them as \
+                     they are), then commit `.socket/`",
+                    plural(n, "patch file", "patch files")
+                ),
+            )
+        })
+    }
+}
+
+/// Run-warning code: the run read patch files from the legacy
+/// `.socket/blob` folder.
+pub(crate) const LEGACY_BLOB_DIR: &str = "legacy_blob_dir";
+
+/// The blobs of `missing` (hashes `.socket/blobs` lacks) that the legacy
+/// folder `socket_dir/blob` holds, verified ([`read_legacy_blob`]). Empty,
+/// after one `lstat`, for a project with no such folder.
+///
+/// All of them are read up front, on every run, a no-op run included: the
+/// offline gate and the download plan need to know now which hashes have a
+/// usable source, and only a read can tell (a file is one only when its
+/// bytes hash to its name). Holding the verified bytes is also what makes
+/// the bytes checked the bytes written. It replaces a download of the same
+/// blobs on every run; `repair` ends it.
+async fn legacy_blobs(socket_dir: &Path, missing: &HashSet<String>) -> HashMap<String, Vec<u8>> {
+    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
+    let mut found = HashMap::new();
+    if !legacy_dir_exists(&legacy_dir).await {
+        return found;
+    }
+    for hash in missing {
+        if let Some(bytes) = read_legacy_blob(&legacy_dir, hash).await {
+            found.insert(hash.clone(), bytes);
+        }
+    }
+    found
 }
 
 /// The staging outcome.
@@ -159,7 +223,11 @@ pub(crate) async fn stage_patch_sources(
     let quiet = common.silent || common.json;
     let socket_blobs_path = socket_dir.join("blobs");
 
-    let missing_blobs = get_missing_blobs(manifest, &socket_blobs_path).await;
+    let mut missing_blobs = get_missing_blobs(manifest, &socket_blobs_path).await;
+    // What the cache lacks and the legacy folder holds is not missing: it
+    // is neither an offline failure nor a download.
+    let legacy = legacy_blobs(socket_dir, &missing_blobs).await;
+    missing_blobs.retain(|hash| !legacy.contains_key(hash));
 
     if common.offline {
         let no_source_purls = patches_without_source(manifest, &missing_blobs);
@@ -186,6 +254,7 @@ pub(crate) async fn stage_patch_sources(
     if common.offline || missing_blobs.is_empty() {
         return Ok(StageOutcome::Ready(StagedSources {
             blobs: socket_blobs_path,
+            legacy,
             _stage: None,
         }));
     }
@@ -207,6 +276,7 @@ pub(crate) async fn stage_patch_sources(
         .map_err(|e| e.to_string())?;
     let staged = StagedSources {
         blobs: stage.path().join("blobs"),
+        legacy,
         _stage: Some(stage),
     };
     tokio::fs::create_dir_all(&staged.blobs)
@@ -220,7 +290,12 @@ pub(crate) async fn stage_patch_sources(
     let client = common.api_client(client).await;
     let mut status = StatusLine::stderr(common.json, common.silent);
     status.set("Downloading missing patch artifacts...");
-    let fetch_result = fetch_missing_blobs(manifest, &staged.blobs, client, None).await;
+    // What the overlay lacks, less the legacy folder's blobs: those are
+    // absent from the overlay too, and are not downloads.
+    let mut to_fetch = get_missing_blobs(manifest, &staged.blobs).await;
+    to_fetch.retain(|hash| !staged.legacy.contains_key(hash));
+    let to_fetch: Vec<String> = to_fetch.into_iter().collect();
+    let fetch_result = fetch_blobs_replacing(&to_fetch, &staged.blobs, client, None).await;
     status.finish();
     if !quiet {
         for line in format_fetch_summary(&fetch_result) {
@@ -232,7 +307,8 @@ pub(crate) async fn stage_patch_sources(
     // with no usable source at the staged path — the same coverage rule as
     // the offline gate.
     if fetch_result.failed > 0 {
-        let missing_blobs = get_missing_blobs(manifest, &staged.blobs).await;
+        let mut missing_blobs = get_missing_blobs(manifest, &staged.blobs).await;
+        missing_blobs.retain(|hash| !staged.legacy.contains_key(hash));
         if !patches_without_source(manifest, &missing_blobs).is_empty() {
             // An error, so it prints even under --silent, with the per-blob
             // reasons the quiet summary above held back.
@@ -356,6 +432,128 @@ mod tests {
             !socket_dir.exists(),
             "the stager is read-only against .socket/ — it must not create it"
         );
+    }
+
+    /// A manifest with one patch of one file whose patched bytes are
+    /// `after`, and that blob's hash.
+    fn manifest_for(after: &[u8]) -> (PatchManifest, String) {
+        let hash = socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes(after);
+        let mut manifest = manifest_with_one_patch();
+        for record in manifest.patches.values_mut() {
+            for file in record.files.values_mut() {
+                file.after_hash = hash.clone();
+            }
+        }
+        (manifest, hash)
+    }
+
+    /// A blob `.socket/blobs` lacks and `.socket/blob` holds is a source:
+    /// offline or online, the run is Ready with the bytes in memory, no
+    /// overlay, no API client, and nothing written under `.socket/`.
+    #[tokio::test]
+    async fn stage_reads_a_missing_blob_from_the_legacy_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_dir = tmp.path().join(".socket");
+        let legacy = socket_dir.join("blob");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let (manifest, hash) = manifest_for(b"patched");
+        std::fs::write(legacy.join(&hash), b"patched").unwrap();
+
+        for offline in [true, false] {
+            let args = GlobalArgs {
+                offline,
+                ..offline_args()
+            };
+            let client = RunApiClient::new();
+            let outcome = stage_patch_sources(&args, &manifest, &socket_dir, &client)
+                .await
+                .expect("no hard failure");
+            let StageOutcome::Ready(staged) = outcome else {
+                panic!("a legacy blob is a source (offline: {offline})");
+            };
+            assert!(staged._stage.is_none(), "nothing to download, no overlay");
+            assert!(!client.initialized(), "nothing to download, no client");
+            let sources = staged.as_patch_sources();
+            assert_eq!(
+                sources
+                    .mem_blobs
+                    .and_then(|m| m.get(&hash))
+                    .map(Vec::as_slice),
+                Some(&b"patched"[..])
+            );
+            let (code, detail) = staged.legacy_blob_dir_warning().expect("advisory");
+            assert_eq!(code, "legacy_blob_dir");
+            assert_eq!(
+                detail,
+                "read 1 patch file from `.socket/blob/`; socket-patch keeps patch files in \
+                 `.socket/blobs/`. Run `socket-patch scan` to update the patches and store \
+                 their files there (or `socket-patch repair` to copy them as they are), then \
+                 commit `.socket/`"
+            );
+            assert!(!socket_dir.join("blobs").exists(), "apply writes no cache");
+        }
+    }
+
+    /// A legacy file that does not hash to its name is no source: offline
+    /// the run is Unavailable, as without the folder. And a run with every
+    /// blob cached never reads the folder (no advisory).
+    #[tokio::test]
+    async fn stage_ignores_a_corrupt_legacy_blob_and_an_unneeded_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_dir = tmp.path().join(".socket");
+        let legacy = socket_dir.join("blob");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let (manifest, hash) = manifest_for(b"patched");
+        std::fs::write(legacy.join(&hash), b"patched\r\n").unwrap();
+
+        let client = RunApiClient::new();
+        let outcome = stage_patch_sources(&offline_args(), &manifest, &socket_dir, &client)
+            .await
+            .expect("no hard failure");
+        assert!(matches!(outcome, StageOutcome::Unavailable));
+
+        std::fs::write(legacy.join(&hash), b"patched").unwrap();
+        std::fs::create_dir_all(socket_dir.join("blobs")).unwrap();
+        std::fs::write(socket_dir.join("blobs").join(&hash), b"patched").unwrap();
+        let outcome = stage_patch_sources(&offline_args(), &manifest, &socket_dir, &client)
+            .await
+            .expect("no hard failure");
+        let StageOutcome::Ready(staged) = outcome else {
+            panic!("cached");
+        };
+        assert!(staged.as_patch_sources().mem_blobs.is_none());
+        assert!(staged.legacy_blob_dir_warning().is_none());
+    }
+
+    /// The legacy folder covers one of a patch's two files: only the other
+    /// is asked of the server, and when that fails the patch still has no
+    /// whole source.
+    #[tokio::test]
+    async fn stage_downloads_only_what_the_legacy_folder_lacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket_dir = tmp.path().join(".socket");
+        let legacy = socket_dir.join("blob");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let (mut manifest, hash) = manifest_for(b"patched");
+        std::fs::write(legacy.join(&hash), b"patched").unwrap();
+        for record in manifest.patches.values_mut() {
+            record.files.insert(
+                "other.js".to_string(),
+                PatchFileInfo {
+                    before_hash: "b".repeat(64),
+                    after_hash: "c".repeat(64),
+                    mode: None,
+                },
+            );
+        }
+
+        let args = dead_endpoint_args();
+        let client = RunApiClient::new();
+        let outcome = stage_patch_sources(&args, &manifest, &socket_dir, &client)
+            .await
+            .expect("no hard failure");
+        assert!(matches!(outcome, StageOutcome::Unavailable));
+        assert!(client.initialized(), "the uncovered blob is a download");
     }
 
     /// GlobalArgs wired to a guaranteed-unreachable API endpoint: explicit

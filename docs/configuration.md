@@ -158,7 +158,7 @@ patch fails to apply, or is rolled back, far more often than the others:
 
 | Field | Value |
 | --- | --- |
-| `patches` | Up to 50 entries, failed ones first. Each is `{uuid, ecosystem, mode, outcome}`: the patch UUID, the ecosystem name (`npm`, `pypi`, …), the mode it was patched in (`agent`, `hosted`, `vendored`), and what the run did (`applied`, `downloaded`, `rolled_back`, `removed`, `rebuilt`, `verified` on a dry run, `skipped`, `failed`). A `skipped` or `failed` entry adds `code`, the reason code `--json` reports (for example `already_patched`) |
+| `patches` | Up to 50 entries, failed ones first. Each is `{uuid, ecosystem, mode, outcome}`: the patch UUID, the ecosystem name (`npm`, `pypi`, …), the mode it was patched in (`agent`, `hosted`, `vendored`), and what the run did (`applied`, `downloaded`, `rolled_back`, `removed`, `rebuilt`, `verified` on a dry run, `skipped`, `stale`, `failed`). A `skipped`, `stale` or `failed` entry adds `code`, the reason code `--json` reports (for example `already_patched`). `stale` is a patch for a version of a package the project no longer uses (`patch_stale`): the run skipped it and didn't fail |
 | `patches_truncated` | `true` when the run acted on more than 50 patches |
 | `outcomes` | How many patches ended each way, over the whole run |
 | `failure_codes` | How many failed patches had each `code`, over the whole run; left out when none failed |

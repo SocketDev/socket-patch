@@ -616,6 +616,12 @@ pub const MODE_VENDORED: &str = "vendored";
 /// The [`PatchOutcome::outcome`] of a patch the run could not act on.
 pub const OUTCOME_FAILED: &str = "failed";
 
+/// The [`PatchOutcome::outcome`] of a stale patch: a record for a version
+/// of a package the project no longer uses. The run skipped it and did not
+/// fail for it, so it is counted under `outcomes.stale` and never under
+/// `failure_codes`.
+pub const OUTCOME_STALE: &str = "stale";
+
 /// How many patches one event names. A run over more names this many,
 /// the failed ones first, and says so (`patches_truncated`); the counts
 /// beside the list are of the whole run.
@@ -646,10 +652,10 @@ pub struct PatchOutcome {
     /// patch the project does not hold has [`MODE_UNKNOWN`].
     pub mode: &'static str,
     /// What happened: `applied`, `rolled_back`, `removed`, `downloaded`,
-    /// `failed`, `skipped`, … (the command's own vocabulary).
+    /// `failed`, `skipped`, `stale`, … (the command's own vocabulary).
     pub outcome: &'static str,
-    /// The stable code of a `failed` or `skipped` outcome
-    /// (`hash_mismatch`, `already_patched`, …).
+    /// The stable code of a `failed`, `skipped` or `stale` outcome
+    /// (`hash_mismatch`, `already_patched`, `patch_stale`, …).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }
@@ -2929,6 +2935,41 @@ mod tests {
         assert_eq!(
             bodies[3]["metadata"]["outcomes"],
             serde_json::json!({ "downloaded": 1, "skipped": 1 })
+        );
+    }
+
+    /// A stale patch is counted as its own outcome: it is no failure, so
+    /// it adds no `failure_codes`, alone or beside one.
+    #[test]
+    fn a_stale_patch_is_counted_apart_from_failures() {
+        let stale = outcome(
+            UUID_A,
+            "npm",
+            MODE_AGENT,
+            OUTCOME_STALE,
+            Some("patch_stale"),
+        );
+        let alone = with_patches(serde_json::json!({}), std::slice::from_ref(&stale));
+        assert_eq!(alone["outcomes"], serde_json::json!({ "stale": 1 }));
+        assert!(alone.get("failure_codes").is_none(), "{alone}");
+        assert_eq!(alone["patches"][0]["outcome"], "stale");
+        assert_eq!(alone["patches"][0]["code"], "patch_stale");
+
+        let failed = outcome(
+            UUID_B,
+            "npm",
+            MODE_AGENT,
+            OUTCOME_FAILED,
+            Some("hash_mismatch"),
+        );
+        let mixed = with_patches(serde_json::json!({}), &[stale, failed]);
+        assert_eq!(
+            mixed["outcomes"],
+            serde_json::json!({ "failed": 1, "stale": 1 })
+        );
+        assert_eq!(
+            mixed["failure_codes"],
+            serde_json::json!({ "hash_mismatch": 1 })
         );
     }
 

@@ -104,6 +104,93 @@ pub(crate) async fn blob_file_is_intact(path: &Path, hash: &str) -> bool {
     }
 }
 
+/// The `.socket/` folder an older commit layout kept patch blobs in. Some
+/// projects still have their patch's files committed there by an
+/// integration, and nothing under `.socket/blobs/`. The CLI writes only
+/// `blobs/`; this folder is read as a fallback and never written.
+pub const LEGACY_BLOBS_DIR: &str = "blob";
+
+/// The bytes of blob `hash` as the legacy folder `legacy_dir`
+/// (`.socket/blob/`) holds them, or `None` when it has no usable entry.
+///
+/// Usable means what [`crate::patch::apply`] asks of a `.socket/blobs/`
+/// entry, checked before a byte is trusted: `hash` is a blob hash (never a
+/// path), neither the folder nor the entry is a link (lstat, so a planted
+/// link cannot carry the read out of `.socket/`), the entry is a regular
+/// file, and its bytes hash to the git-sha256 it is named for. The bytes
+/// returned are the ones that were hashed, so a caller that stores them
+/// stores verified content. Anything else is `None`, and the caller falls
+/// back to what it did before this folder was read (a download).
+pub async fn read_legacy_blob(legacy_dir: &Path, hash: &str) -> Option<Vec<u8>> {
+    if !is_valid_blob_hash(hash) {
+        return None;
+    }
+    let entry = legacy_dir.join(hash);
+    let root = legacy_dir.parent().unwrap_or(legacy_dir);
+    // Fail closed on a level that cannot be probed, as on a linked one.
+    if !matches!(
+        crate::utils::containment::try_linked_level(root, &entry),
+        Ok(None)
+    ) {
+        return None;
+    }
+    let bytes = crate::patch::apply::read_blob_entry(&entry).await.ok()?;
+    blob_hash_matches(hash, &compute_git_sha256_from_bytes(&bytes)).then_some(bytes)
+}
+
+/// Copy each blob of `hashes` that the legacy folder holds
+/// ([`read_legacy_blob`]) into `blobs_dir`, through the one verified
+/// writer ([`store_verified_blob`]): an entry that is missing is created,
+/// one that is corrupt is replaced whole, one that already verifies is
+/// left alone. Returns the hashes `blobs_dir` now holds because of it, in
+/// the order given. A blob the legacy folder does not hold, or that could
+/// not be written, is left out: the caller downloads it as before.
+///
+/// One `lstat` when the legacy folder does not exist, which is every
+/// project that never had one.
+pub async fn restore_from_legacy_dir(
+    hashes: &[String],
+    legacy_dir: &Path,
+    blobs_dir: &Path,
+) -> Vec<String> {
+    if !legacy_dir_exists(legacy_dir).await {
+        return Vec::new();
+    }
+    let mut restored = Vec::new();
+    for hash in hashes {
+        let Some(bytes) = read_legacy_blob(legacy_dir, hash).await else {
+            continue;
+        };
+        if store_verified_blob(blobs_dir, hash, &bytes).await.is_ok() {
+            restored.push(hash.clone());
+        }
+    }
+    restored
+}
+
+/// The blobs of `hashes` the legacy folder holds intact
+/// ([`read_legacy_blob`]), in the order given: what
+/// [`restore_from_legacy_dir`] would copy, without writing anything.
+pub async fn legacy_blobs_available(hashes: &[String], legacy_dir: &Path) -> Vec<String> {
+    if !legacy_dir_exists(legacy_dir).await {
+        return Vec::new();
+    }
+    let mut available = Vec::new();
+    for hash in hashes {
+        if read_legacy_blob(legacy_dir, hash).await.is_some() {
+            available.push(hash.clone());
+        }
+    }
+    available
+}
+
+/// Whether `legacy_dir` is a real directory (lstat: a link is not).
+pub async fn legacy_dir_exists(legacy_dir: &Path) -> bool {
+    tokio::fs::symlink_metadata(legacy_dir)
+        .await
+        .is_ok_and(|meta| meta.is_dir())
+}
+
 /// Download all missing `afterHash` blobs referenced in the manifest.
 /// `on_progress` is called before each download with
 /// `(hash, 1-based index, total)`.
@@ -1082,5 +1169,121 @@ mod tests {
             concise_fetch_error("Network error fetching ", "abc"),
             "Network error fetching "
         );
+    }
+
+    /// A blob named for the git-sha256 of `bytes`, written into `dir`.
+    async fn write_named_blob(dir: &Path, bytes: &[u8]) -> String {
+        tokio::fs::create_dir_all(dir).await.unwrap();
+        let hash = compute_git_sha256_from_bytes(bytes);
+        tokio::fs::write(dir.join(&hash), bytes).await.unwrap();
+        hash
+    }
+
+    #[tokio::test]
+    async fn legacy_blob_is_read_only_when_it_hashes_to_its_name() {
+        let socket = tempfile::tempdir().unwrap();
+        let legacy = socket.path().join(LEGACY_BLOBS_DIR);
+        let good = write_named_blob(&legacy, b"patched bytes").await;
+        assert_eq!(
+            read_legacy_blob(&legacy, &good).await.as_deref(),
+            Some(&b"patched bytes"[..])
+        );
+
+        // Rewritten content (a line-ending-converting checkout, a truncated
+        // file) is not the blob its name says.
+        let torn = "c".repeat(64);
+        tokio::fs::write(legacy.join(&torn), b"not that content")
+            .await
+            .unwrap();
+        assert_eq!(read_legacy_blob(&legacy, &torn).await, None);
+
+        // Absent, a directory, and a name that is not a blob hash.
+        assert_eq!(read_legacy_blob(&legacy, &"d".repeat(64)).await, None);
+        let dir_entry = "e".repeat(64);
+        tokio::fs::create_dir(legacy.join(&dir_entry))
+            .await
+            .unwrap();
+        assert_eq!(read_legacy_blob(&legacy, &dir_entry).await, None);
+        assert_eq!(read_legacy_blob(&legacy, "../manifest.json").await, None);
+        assert_eq!(read_legacy_blob(&legacy, "").await, None);
+    }
+
+    /// Neither a linked entry nor a linked folder is followed: the read
+    /// must not leave `.socket/`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_blob_read_never_follows_a_link() {
+        let outside = tempfile::tempdir().unwrap();
+        let hash = write_named_blob(outside.path(), b"elsewhere").await;
+
+        let socket = tempfile::tempdir().unwrap();
+        let legacy = socket.path().join(LEGACY_BLOBS_DIR);
+        tokio::fs::create_dir_all(&legacy).await.unwrap();
+        std::os::unix::fs::symlink(outside.path().join(&hash), legacy.join(&hash)).unwrap();
+        assert_eq!(read_legacy_blob(&legacy, &hash).await, None);
+
+        let socket = tempfile::tempdir().unwrap();
+        let legacy = socket.path().join(LEGACY_BLOBS_DIR);
+        std::os::unix::fs::symlink(outside.path(), &legacy).unwrap();
+        assert_eq!(read_legacy_blob(&legacy, &hash).await, None);
+        assert!(legacy_blobs_available(std::slice::from_ref(&hash), &legacy)
+            .await
+            .is_empty());
+        let blobs = socket.path().join("blobs");
+        assert!(restore_from_legacy_dir(&[hash], &legacy, &blobs)
+            .await
+            .is_empty());
+        assert!(!blobs.exists());
+    }
+
+    #[tokio::test]
+    async fn restore_from_legacy_dir_copies_what_verifies_and_nothing_else() {
+        let socket = tempfile::tempdir().unwrap();
+        let legacy = socket.path().join(LEGACY_BLOBS_DIR);
+        let blobs = socket.path().join("blobs");
+        let missing = write_named_blob(&legacy, b"one").await;
+        let corrupt = write_named_blob(&legacy, b"two").await;
+        // `blobs/` holds a torn copy of the second one.
+        tokio::fs::create_dir_all(&blobs).await.unwrap();
+        tokio::fs::write(blobs.join(&corrupt), b"t").await.unwrap();
+        let torn_legacy = "c".repeat(64);
+        tokio::fs::write(legacy.join(&torn_legacy), b"wrong")
+            .await
+            .unwrap();
+        let absent = "d".repeat(64);
+        let wanted = vec![
+            missing.clone(),
+            corrupt.clone(),
+            torn_legacy.clone(),
+            absent.clone(),
+        ];
+
+        assert_eq!(
+            legacy_blobs_available(&wanted, &legacy).await,
+            vec![missing.clone(), corrupt.clone()]
+        );
+        assert_eq!(
+            restore_from_legacy_dir(&wanted, &legacy, &blobs).await,
+            vec![missing.clone(), corrupt.clone()]
+        );
+        assert_eq!(tokio::fs::read(blobs.join(&missing)).await.unwrap(), b"one");
+        assert_eq!(tokio::fs::read(blobs.join(&corrupt)).await.unwrap(), b"two");
+        assert!(!blobs.join(&torn_legacy).exists());
+        assert!(!blobs.join(&absent).exists());
+        // The legacy folder is read, never changed.
+        assert_eq!(
+            tokio::fs::read(legacy.join(&missing)).await.unwrap(),
+            b"one"
+        );
+
+        // No legacy folder: nothing to copy, and `blobs/` is not created.
+        let bare = tempfile::tempdir().unwrap();
+        let bare_blobs = bare.path().join("blobs");
+        assert!(
+            restore_from_legacy_dir(&wanted, &bare.path().join(LEGACY_BLOBS_DIR), &bare_blobs)
+                .await
+                .is_empty()
+        );
+        assert!(!bare_blobs.exists());
     }
 }
