@@ -574,7 +574,7 @@ The rewriter reads a fixed set of candidate files from the project root: the npm
 - When several confirmed variant purls resolve to one installed dir, ANY of them judging it patched keeps it quiet.
 - Staleness needs **positive evidence** — bytes actually read that are not the patched state — so missing or unreadable files never mark a copy stale.
 - A committed cache-dir archive whose sha256 is readable and differs from the patched artifact's is stale by itself, even with no installed dir at all (a fresh checkout with a committed stale cache). That covers the ruby gem's `<name>-<version>.gem` and each platform build's `<name>-<version>-<platform>.gem`.
-- Standalone `vex` and `apply --check` judge gem copies by the same rule (#1098): when Bundler doesn't use system gems, a copy in a `gem env` home is not one the project loads and is not verified, unless it is a default gem (its spec under `specifications/default/`) or Bundler itself, which Bundler loads from the system home under any path. Agent `apply` writes by that rule too (#2313): it leaves such a copy alone (see "Copy classes").
+- Standalone `vex` and `apply --check` judge gem copies by the same rule (#1098): when Bundler doesn't use system gems, a copy in a `gem env` home is not one the project loads and is not verified, unless it is a default gem (its spec under `specifications/default/`) or Bundler itself, which Bundler loads from the system home under any path. Agent `apply` writes by that rule too (#2313): it leaves such a copy alone (see "Copy classes"). In any gem home, a copy of a gem the project's lock takes from a `GIT` or `PATH` section is not one the project loads either (#2560): it is not verified and not written.
 
 *The refresh* (default; `--no-gem-install-refresh`, env `SOCKET_NO_GEM_INSTALL_REFRESH`, turns it off).
 
@@ -1802,7 +1802,20 @@ the model is **not uniform** today:
     like every other gem, into the path, so a copy of it in a `gem env` home belongs to other
     projects on the machine and is never written.
 
-  A gem with no copy `apply` writes is one of three things:
+  In any store or gem home, a copy of a gem the project's Bundler lock takes from a `GIT` or
+  `PATH` section is not a write target (#2560, the gem twin of #506). Bundler loads that gem from
+  the checkout or the directory. The copy is a registry release that an earlier `bundle install`
+  left behind (it does not remove one when the Gemfile moves the gem to such a source), or another
+  project's. The lock is the one Bundler loads, and the rule goes by the gem's name: a section at
+  another version takes the gem all the same. A vendored gem's `PATH` section is one of them:
+  Bundler loads the `.socket/vendor` directory, `apply` skips a gem the vendor ledger lists as
+  `vendored` before it looks at copies, and `vex` still discloses the copy an earlier install left
+  (`vendored_tree_out_of_sync`). Not covered: a copy that is the `PATH` source itself (the
+  section's directory, or one directly below it, where Bundler looks for a gemspec) is the gem
+  and is patched; a `PLUGIN SOURCE` gem follows the rules above; a project with no lock that was
+  read and a `-g` / `--global-prefix` run have no lock to ask.
+
+  A gem with no copy `apply` writes is one of four things:
 
   - **in the project's lock**: not installed yet (a fresh clone before `bundle install`). It is
     `package_not_installed` with the lockfile-only detail, a calm skip, exit 0;
@@ -1810,9 +1823,15 @@ the model is **not uniform** today:
     record (one an earlier release wrote when it patched that copy, or one a `get` of the exact
     purl wrote) is a `skipped` event with `errorCode: gem_other_project_copy_skipped`, keyed by
     the manifest key, whose detail names the copy, says why it was left, and gives the command
-    that drops the record (`socket-patch rollback <purl>`, with `--cwd` when the run had one); the
-    human run prints it as a `Warning:`, and the summary counts the patch as `not applicable`. It
-    never fails the run and is not counted as an all-miss;
+    that drops the record (`socket-patch rollback <purl>`, with `--cwd` and `--manifest-path`
+    when the run had them); the human run prints it as a `Warning:`, and the summary counts the
+    patch as `not applicable`. It never fails the run and is not counted as an all-miss;
+  - **in a `GIT` or `PATH` section of a lock that was read, with a registry copy installed**:
+    that copy is not the gem the project runs. Its record (one an earlier release wrote when it
+    patched the copy, or one a `get` of the exact purl wrote) is the same `skipped` event with
+    the same code, command, `Warning:` and count. Its detail names the copy, the lock section and
+    the section's remote, shown without control characters and with a URL's credential redacted.
+    With no copy installed the record is `package_not_installed`, as below;
   - **anything else**: `package_not_installed`, with the result a package that is not installed
     has (the all-miss error, exit 1, when no targeted patch matched). That covers a gem with no
     copy anywhere, a gem the lock holds only as precompiled platform builds (the lock names it,
@@ -1825,17 +1844,18 @@ the model is **not uniform** today:
   `scan --mode agent` and `get` in agent mode select by the same rule, so that neither records a
   patch its apply step has no copy to write. A gem whose every copy is one `apply` does not write
   is not installed for the project, whether or not a lock was read. The scan leaves it out of the
-  crawl: one the lock lists is then lockfile-only, exactly as when no gem home holds it
-  (`notInstalled`, skipped as `package_not_installed` before any download, nothing recorded), and
-  any other is no candidate at all (not counted in `scannedPackages`, not queried, not shown),
-  like a gem that is installed nowhere. A gem the lock holds only as precompiled platform
+  crawl: one a `GEM` section of the lock lists is then lockfile-only, exactly as when no gem home
+  holds it (`notInstalled`, skipped as `package_not_installed` before any download, nothing
+  recorded), and any other, a gem of a `GIT` or `PATH` section included, is no candidate at all
+  (not counted in `scannedPackages`, not queried, not shown), like a gem that is installed
+  nowhere. A gem the lock holds only as precompiled platform
   builds is one the lock lists: the lockfile supplement names it in every mode, so it is
   lockfile-only too, with or without a copy in a `gem env` home. `get <name>`
   resolves a name among the installed packages, so such a gem's name matches nothing, and
   `get <CVE|GHSA>` narrows it away as `package_not_installed`. `--save-only` applies nothing and
   is not narrowed: by name, advisory or purl it records the patch. An exact purl is never
   narrowed, for any package: `get pkg:gem/<name>@<version>` records the patch, and the apply
-  step reports one of the three cases above. The prune pass (`--prune` / `--sync`) still counts
+  step reports one of the four cases above. The prune pass (`--prune` / `--sync`) still counts
   such a copy as installed, so a record an earlier release wrote for it is kept until `rollback`
   or `remove` drops it.
 
@@ -2804,7 +2824,7 @@ command's integration tests check its output.
 | `already_patched`         | `skipped`        | apply: every file's hash already matches `afterHash`. |
 | `not_in_platform_build`   | `skipped`        | apply (gem): the installed copy is the JRuby (`java`) build of the gem and no file of the patch is part of that build (a patch to the C extension or a library it packs). Nothing was written and nothing is left to do: the code the patch changes is not in that build, `apply --check` is in sync and `vex` attests the package (`vulnerable_code_not_present`), and a nested `scan --mode agent` counts the patch among those in place, as it counts `already_patched`. `reason` says so in plain words. rollback (gem): the same copy; nothing of the patch was applied to it, so nothing was restored. See "The JRuby build of a gem". |
 | `gem_fallback_home_skipped` | `skipped` | apply (gem), and the apply that `get` / `scan --mode agent` run: a best-effort copy in a `gem env` home (the system gems, `~/.gem`, an rbenv or asdf home) was left unpatched, because it matched no variant or could not be written, while a bundle-path copy of the gem applied. The patch IS in effect on the copy bundler loads. Keyed by the base purl; the detail names the copy's path and the reason. Never flips status or exit. See "Copy classes". |
-| `gem_other_project_copy_skipped` | `skipped` | apply (gem), and the apply that `get` / `scan --mode agent` run: the record is for another project's gem. Its every copy sits in a `gem env` home Bundler does not load the project's gems from, and the project's Bundler lock, which was read, does not list it. Nothing was applied. Keyed by the manifest key; the detail names the copy and gives `socket-patch rollback <purl>`, which drops the record and restores the copy if an earlier release patched it. Never flips status or exit; the human summary counts the patch as `not applicable`. With no lock read the gem is `package_not_installed` instead. See "Copy classes". |
+| `gem_other_project_copy_skipped` | `skipped` | apply (gem), and the apply that `get` / `scan --mode agent` run: the record is for a gem whose every installed copy is one Bundler does not load for the project. Either the copies sit in a `gem env` home Bundler does not load the project's gems from, and the project's Bundler lock, which was read, does not list the gem (another project's gem); or that lock takes the gem from a `GIT` or `PATH` section, and the copy is a registry release of it (#2560). Nothing was applied. Keyed by the manifest key; the detail names the copy (for the second kind, the lock section and its remote too) and gives `socket-patch rollback <purl>`, which drops the record and restores the copy if an earlier release patched it. Never flips status or exit; the human summary counts the patch as `not applicable`. With no lock read the gem is `package_not_installed` instead. See "Copy classes". |
 | `patch_stale` | `skipped` | apply, `apply --check`, and the apply that `get` / `scan --mode agent` run: a stale patch. The manifest entry has no installed copy, no lockfile resolves its version, and the project's lockfiles or its installed tree hold the same package at another version (compared as canonical purls, so a name's spelling, a qualifier or an equal PEP 440 spelling is not another version): the project moved off the version the record patches, and nothing pruned the record. The lockfiles are asked first; the installed tree is crawled only for the entries no lockfile names, and only for npm, PyPI and Composer, whose packages are installed in a tree of the project's own. A gem home, the Cargo registry, the Go module cache, a Maven or Gradle repository and the NuGet packages folder are shared by every project on the machine, so another version found there is no evidence: such a record is stale only when a lockfile says so (Maven and NuGet have no lockfile view, so their records are never stale). A `-g` / `--global-prefix` run has no project to ask and reports no stale patch: its unmatched entries stay `package_not_installed`. The `reason` names the record's version, the version in use and where it was found (`the project lockfile resolves 2.0.0` / `2.0.0 is installed`), and the remedy ``socket-patch scan --prune <scope>``, where `<scope>` repeats the run's `--cwd`, `--manifest-path`, `-g` / `--global-prefix` and `--ecosystems`. A Cargo or PyPI record whose copy of the old version is still patched on this machine (the shared registry cache, an environment that still holds the old release) is one `scan --prune` keeps, so its `reason` and its line in the warning name ``socket-patch rollback <purl> <scope>`` instead, which restores that copy and removes the record; `<scope>` gains `-g` when the copy is one only a global rollback reaches (a Python package in another interpreter or a tool's environment, a crate in the registry cache that a `cargo vendor` directory hides). In the warning those lines come first, and the `scan --prune` line then covers the rest. **Never a failure**: the status stays `success` and the exit 0 (one exception, as for any run that applied nothing: `apply --vex <path>` still fails as `no_applicable_patches` when no patch was applied), even when it is the only manifest entry or no other entry matched (such a run exited 1 as `package_not_installed` before); a `package_not_installed` entry with no such evidence beside it still fails an all-miss run. Human path: one `Warning: N manifest patch(es) … stale (the project uses another version of the package; skipped):` block on stderr that lists each purl with the version in use and ends with the remedy (hidden by `--silent`; under `--json` the events are the channel), and an `S stale` bucket in the summary line, shown only when non-zero, in place of counting the entry as `not found on disk`. `scan` names the same entries when it does not prune (see the `patch_stale` warning). Telemetry reports the patch with the outcome `stale`, not `skipped` or `failed`. |
 | `package_not_installed`   | `skipped`        | apply: manifest entry has no matching installed package (a record whose package the project uses at another version is `patch_stale` instead; an installed gem or PyPI copy that holds a patched file with content no record of its release was made for is `no_matching_variant` instead). When the project's lockfiles resolve the purl (a platform-gated optional dependency, a devDependency under `--omit=dev`), the detail says it is lockfile-only and the entry never fails the run, even when no other patch matched; only an all-miss run with an unmatched purl that no lock resolves exits 1 (`partialFailure`). **Cargo is never lockfile-only (v5.0, #616)**: `cargo fetch` unpacks every `Cargo.lock` entry (target-gated ones included), so a locked crate missing from `$CARGO_HOME/registry/src` was simply not fetched yet (a cold CI cache, a pruned `registry/src`) and the next `cargo build` would compile it unpatched; it counts as an unresolved purl (an all-miss run exits 1, as in 4.x) and its detail, the human error and the human warning say to run `cargo fetch` first. A crate `Cargo.lock` takes from a path, git, `[patch]` or `[replace]` source is never looked up in the registry cache (#506): cargo does not build that copy, so the same detail also names that case. |
 | `apply_failed`            | `failed`         | apply: hash mismatch, write error, archive read error. Also a manifest key that is not a purl (see `invalid_purl`). The copy is left as it was: every file is staged (its blob read and hash-checked, with the file's final mode and owner) before the first is renamed into place, and a rename that fails puts the files already replaced back. The `error` names the file (`Cannot apply patch: <file> - <cause>`); a blob that does not hold its hash's bytes is named with the remedy (`blob <path> is corrupt … Run \`socket-patch repair\``). Only when putting a file back fails too does the `error` end with the files left changed; the original of such a file is kept beside it as `.socket-kept-<file>-<uuid>`, a name no later run removes. A run killed between two renames can still leave some files patched; the next `apply` finishes it. A killed run also leaves `.socket-stage-<file>-<uuid>` / `.socket-orig-<file>-<uuid>` files beside the patch's files (staged content and the second names of the files being replaced, never the package's own content); an `apply` or `rollback` of that package removes them once they are ten minutes old. For a PyPI distribution it may also leave `.socket-optional-stage-RECORD-<uuid>` / `.socket-optional-orig-RECORD-<uuid>` in the `.dist-info`, from the rewrite of its `RECORD` rows; the next `apply`, `rollback` or `remove` of the package removes those at once (see "PyPI `.dist-info/RECORD` in agent mode"). |
