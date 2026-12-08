@@ -1981,3 +1981,50 @@ fn the_rollback_the_skip_names_repeats_the_manifest_path() {
         ORIGINAL
     );
 }
+
+/// A lock with a byte that is not UTF-8 in it (a `remote:` whose path
+/// carries a Latin-1 name) is still a lock: its sections say which gems
+/// come from a `GIT` or `PATH` source, and gem names are plain ASCII. The
+/// rule must not switch off because one line does not decode. The copy is
+/// left alone and the record is the calm skip, as under a clean lock.
+#[test]
+fn a_lock_with_a_byte_that_is_not_utf8_still_names_its_git_gems() {
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    let mut lock = b"GIT\n  remote: https://example.com/caf".to_vec();
+    lock.push(0xe9);
+    lock.extend_from_slice(
+        b"/rack.git\n  revision: 0123456789abcdef0123456789abcdef01234567\n  specs:\n    \
+          rack (3.1.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n\n\
+          PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack!\n\nBUNDLED WITH\n   2.5.22\n",
+    );
+    std::fs::write(fx.project.path().join("Gemfile.lock"), lock).unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(
+        std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+        ORIGINAL,
+        "the lock takes rack from its GIT section; apply wrote the registry copy.\
+         \nenvelope: {env}\nstderr:\n{stderr}"
+    );
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 0, "envelope: {env}");
+    let skip = find_other_project_skip(&env)
+        .unwrap_or_else(|| panic!("the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}"));
+    assert!(
+        skip["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("its `GIT` section (https://example.com/caf"),
+        "envelope: {env}"
+    );
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("0 patches checked"), "stdout={stdout}");
+}

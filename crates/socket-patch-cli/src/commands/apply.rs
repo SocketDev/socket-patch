@@ -3621,9 +3621,12 @@ async fn other_project_gem_copies(
     // Only a Bundler lock that was read can say the project does not use
     // a gem. With none (a gem library that commits no lock, a layout whose
     // lock is not read) the gem may be the project's own, not installed in
-    // its path yet: it stays not installed.
+    // its path yet: it stays not installed. A gem a `GIT` or `PATH`
+    // section names was read from the lock, whatever else of it decodes.
     let ctx = crate::commands::context::ProjectContext::new(common);
-    if !ctx.gem_lock_read().await {
+    let lock_read = ctx.gem_lock_read().await;
+    let checkouts = crate::ecosystem_dispatch::gem_checkout_sources(&common.cwd).await;
+    if !lock_read && checkouts.is_empty() {
         return Vec::new();
     }
     let mut found = crate::ecosystem_dispatch::find_all_packages_for_rollback(
@@ -3632,10 +3635,14 @@ async fn other_project_gem_copies(
         true,
     )
     .await;
-    let checkouts = crate::ecosystem_dispatch::gem_checkout_sources(&common.cwd).await;
     candidates
         .into_iter()
         .filter_map(|purl| {
+            let checkout = crate::ecosystem_dispatch::gem_name(&purl)
+                .and_then(|name| checkouts.get(name).map(|source| (name, source)));
+            if checkout.is_none() && !lock_read {
+                return None;
+            }
             let path = found.remove(&purl)?.into_iter().next()?;
             let mut command = format!(
                 "socket-patch rollback {}",
@@ -3659,8 +3666,6 @@ async fn other_project_gem_copies(
                 "Run `{command}` to remove the patch from the manifest; it also restores \
                  the copy if an earlier release patched it"
             );
-            let checkout = crate::ecosystem_dispatch::gem_name(&purl)
-                .and_then(|name| checkouts.get(name).map(|source| (name, source)));
             let detail = match checkout {
                 // The lock lists the gem, from a source no registry copy
                 // stands for (#2560).

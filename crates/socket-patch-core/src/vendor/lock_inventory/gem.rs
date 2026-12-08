@@ -128,16 +128,22 @@ pub async fn gem_resolved_builds_in(
 /// The gems the Bundler lock bundler loads takes from a `GIT` or `PATH`
 /// section, by name
 /// ([`checkout_sources`](crate::formats::gem::checkout_sources)). Empty
-/// when bundler loads no lock here, or it cannot be read: nothing then
-/// says where the project takes a gem from.
+/// when bundler loads no lock here, or the file cannot be read: nothing
+/// then says where the project takes a gem from.
+///
+/// The lock is decoded leniently. A byte that is not UTF-8 (a `remote:`
+/// whose path carries a Latin-1 name) must not make the lock look as if it
+/// named no such gem: the headers and the gem names are ASCII, so the
+/// sections read the same, and only that line's text is approximate.
 pub async fn gem_checkout_sources_in(
     view: &ProjectView<'_>,
 ) -> std::collections::HashMap<String, crate::formats::gem::CheckoutSource> {
-    let text = match bundler_loaded_lock_in(view).await {
-        Some(lock) => view.read_text(lock).await.ok(),
+    let bytes = match bundler_loaded_lock_in(view).await {
+        Some(lock) => view.read_bytes(lock).await.ok(),
         None => None,
     };
-    text.map(|text| crate::formats::gem::checkout_sources(&text))
+    bytes
+        .map(|bytes| crate::formats::gem::checkout_sources(&String::from_utf8_lossy(&bytes)))
         .unwrap_or_default()
 }
 
