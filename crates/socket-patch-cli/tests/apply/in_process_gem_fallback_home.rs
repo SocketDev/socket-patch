@@ -1853,46 +1853,57 @@ fn a_registry_copy_under_an_out_of_tree_bundle_path_is_not_judged_for_a_git_gem(
 /// remote as the Gemfile gives it, so a URL with a token in it lands in
 /// the lock, and any line of a lock can carry control characters. The
 /// skip names the remote without the credential and without them, on
-/// stderr and in the `--json` event alike.
+/// stderr and in the `--json` event alike. The second remote hides its
+/// `://` behind a control character: the URL is only one once that is
+/// gone, so the characters are removed before the credential is looked
+/// for.
 #[test]
 fn the_skip_names_the_remote_without_its_credential_or_control_characters() {
-    let section = "GIT\n  remote: https://ci-bot:ghp_SECRETTOKEN123@git.example.com/forks/rack.git\
-        \u{1b}[2K\u{1b}[1A\n  revision: 0123456789abcdef0123456789abcdef01234567\n  specs:\n    \
-        rack (3.1.0)\n\n";
-    let fx = build_fixture(
-        Store::VendorBundle,
-        Home::Installed,
-        ORIGINAL,
-        QUALIFIED_PURL,
-    );
-    write_lock_with(&fx, section, &[]);
-
-    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
-    let env = parse_env(&stdout);
-    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
-    let skip = find_other_project_skip(&env)
-        .unwrap_or_else(|| panic!("the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}"));
-    let reason = skip["reason"].as_str().unwrap_or_default();
-    assert!(
-        reason.contains("@git.example.com/forks/rack.git[2K[1A)"),
-        "the remote is named, as text: {reason}"
-    );
-
-    let (code, human_out, human_err) = run_apply(&fx, &[]);
-    assert_eq!(code, 0, "stdout={human_out}\nstderr={human_err}");
-    assert!(
-        human_err.contains("its `GIT` section"),
-        "stderr={human_err}"
-    );
-    for output in [&stdout, &stderr, &human_out, &human_err] {
-        assert!(
-            !output.contains("ghp_SECRETTOKEN123") && !output.contains("ci-bot"),
-            "the credential must not be printed: {output}"
+    for remote in [
+        "https://ci-bot:ghp_SECRETTOKEN123@git.example.com/forks/rack.git\u{1b}[2K\u{1b}[1A",
+        "https:\u{1}//ci-bot:ghp_SECRETTOKEN123@git.example.com/forks/rack.git",
+    ] {
+        let section = format!(
+            "GIT\n  remote: {remote}\n  revision: 0123456789abcdef0123456789abcdef01234567\n  \
+             specs:\n    rack (3.1.0)\n\n"
         );
-        assert!(
-            !output.contains('\u{1b}'),
-            "no escape sequence may reach the terminal: {output:?}"
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
         );
+        write_lock_with(&fx, &section, &[]);
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+        let skip = find_other_project_skip(&env).unwrap_or_else(|| {
+            panic!("the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}")
+        });
+        let reason = skip["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("its `GIT` section (https://")
+                && reason.contains("@git.example.com/forks/rack.git"),
+            "the remote is named, as text: {reason}"
+        );
+
+        let (code, human_out, human_err) = run_apply(&fx, &[]);
+        assert_eq!(code, 0, "stdout={human_out}\nstderr={human_err}");
+        assert!(
+            human_err.contains("its `GIT` section"),
+            "stderr={human_err}"
+        );
+        for output in [&stdout, &stderr, &human_out, &human_err] {
+            assert!(
+                !output.contains("ghp_SECRETTOKEN123") && !output.contains("ci-bot"),
+                "the credential must not be printed: {output}"
+            );
+            assert!(
+                !output.chars().any(|c| c.is_control() && c != '\n'),
+                "no control character may reach the terminal: {output:?}"
+            );
+        }
     }
 }
 

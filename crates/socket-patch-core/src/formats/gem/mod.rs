@@ -471,8 +471,7 @@ pub struct CheckoutSource {
 ///
 /// The project's own vendored wiring (`PATH` with a
 /// `.socket/vendor/gem/<uuid>/<leaf>` remote) is a `PATH` section like any
-/// other here. Whether vendored mode owns the gem is the vendor ledger's
-/// to say, not the remote's spelling, and the callers ask it.
+/// other here: Bundler loads that directory, and no installed copy.
 pub fn checkout_sources(lock: &str) -> HashMap<String, CheckoutSource> {
     parse(lock)
         .non_registry_sources()
@@ -981,7 +980,7 @@ mod tests {
             }
         );
         // The project's own vendored wiring is a `PATH` section like any
-        // other: the vendor ledger says who owns the gem, not the spelling.
+        // other.
         let uuid = "9a1c3e5f-0000-4000-8000-000000002560";
         let remote = format!(".socket/vendor/gem/{uuid}/rack-3.1.0");
         let vendored = format!("PATH\n  remote: {remote}\n  specs:\n    rack (3.1.0)\n");
