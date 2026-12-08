@@ -1930,3 +1930,54 @@ fn a_global_run_does_not_ask_the_projects_lock() {
     assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
     assert_eq!(std::fs::read(copy).unwrap(), patched_bytes());
 }
+
+/// The record can sit in another project's manifest (`--manifest-path`).
+/// The remedy the skip names repeats the flag, so the `rollback` acts on
+/// the manifest the run read: it drops the record there. Without the flag
+/// it would look for the record in the manifest of `--cwd`.
+#[test]
+fn the_rollback_the_skip_names_repeats_the_manifest_path() {
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_with(&fx, GIT_SECTION, &[]);
+    // The manifest and its blobs live in another directory.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let socket = elsewhere.path().join(".socket");
+    std::fs::rename(fx.project.path().join(".socket"), &socket).unwrap();
+    let manifest = socket.join("manifest.json");
+    let manifest = manifest.to_str().unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--manifest-path", manifest, "--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    let skip = find_other_project_skip(&env)
+        .unwrap_or_else(|| panic!("the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}"));
+    let reason = skip["reason"].as_str().unwrap_or_default();
+    let rollback = format!(
+        "socket-patch rollback {BASE_PURL} --cwd {} --manifest-path {manifest}`",
+        fx.project.path().display()
+    );
+    assert!(reason.contains(&rollback), "got: {reason}");
+
+    let (code, stdout, stderr) = run_command(
+        &fx,
+        &["rollback", BASE_PURL],
+        &["--manifest-path", manifest, "--json"],
+    );
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let left: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(socket.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        left["patches"].as_object().map(|patches| patches.len()),
+        Some(0),
+        "the record must be gone from the manifest the run read: {left}"
+    );
+    assert_eq!(
+        std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+        ORIGINAL
+    );
+}

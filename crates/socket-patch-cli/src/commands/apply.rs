@@ -3647,6 +3647,14 @@ async fn other_project_gem_copies(
                     crate::ui::shell_word(&common.cwd.to_string_lossy())
                 ));
             }
+            // The record is in the manifest the run read: without the flag
+            // the command would act on the manifest of `--cwd`.
+            if common.manifest_path != socket_patch_core::constants::DEFAULT_PATCH_MANIFEST_PATH {
+                command.push_str(&format!(
+                    " --manifest-path {}",
+                    crate::ui::shell_word(&common.manifest_path)
+                ));
+            }
             let remedy = format!(
                 "Run `{command}` to remove the patch from the manifest; it also restores \
                  the copy if an earlier release patched it"
