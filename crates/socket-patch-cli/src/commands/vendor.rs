@@ -840,7 +840,8 @@ fn advisory_tier(code: &str) -> AdvisoryTier {
         | "vendor_would_revert_redirect"
         | "vendor_takeover_reverted_redirect"
         | "cargo_wiring_migrated"
-        | "cargo_version_tagged" => AdvisoryTier::Note,
+        | "cargo_version_tagged"
+        | vendor::GIT_METADATA_WRITTEN => AdvisoryTier::Note,
         _ => AdvisoryTier::Warning,
     }
 }
@@ -928,6 +929,26 @@ fn vendored_packages(env: &Envelope) -> u32 {
         }))
 }
 
+/// The packages whose files under `.socket/vendor/` a wet run restored
+/// without vendoring them anew: a copy the run downloaded again (the
+/// `rebuilt` event), or the uuid dir's `.gitignore` / `.gitattributes`
+/// (the `vendor_git_metadata_written` advisory). Both leave files to
+/// commit behind a package the run reports as already vendored (#2471).
+/// The events of one package carry one purl, so each counts once.
+fn restored_packages(env: &Envelope) -> u32 {
+    let restored = |e: &&PatchEvent| {
+        e.action == PatchAction::Rebuilt
+            || e.error_code.as_deref() == Some(vendor::GIT_METADATA_WRITTEN)
+    };
+    let purls: HashSet<&str> = env
+        .events
+        .iter()
+        .filter(restored)
+        .filter_map(|e| e.purl.as_deref())
+        .collect();
+    purls.len() as u32
+}
+
 /// Per-outcome counts behind the human vendor summary line.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct VendorTally {
@@ -940,6 +961,11 @@ struct VendorTally {
     /// Every other skip.
     skipped: u32,
     failed: u32,
+    /// Packages whose files under `.socket/vendor/` this run restored
+    /// without vendoring them anew ([`restored_packages`]). They are
+    /// counted by their outcome as well (as a rule, already vendored), and
+    /// the summary must not call the run a no-op.
+    restored: u32,
 }
 
 impl VendorTally {
@@ -977,6 +1003,7 @@ impl VendorTally {
                 .summary
                 .failed
                 .saturating_sub(repeats(PatchAction::Failed)),
+            restored: restored_packages(env),
         }
     }
 }
@@ -991,7 +1018,15 @@ fn format_vendor_summary(dry_run: bool, t: &VendorTally) -> String {
         } else {
             format!("All {} packages are", t.already)
         };
-        return format!("{all} already vendored; nothing to do.");
+        // A run that restored files of a vendored copy did something,
+        // and left files to commit.
+        return match t.restored {
+            0 => format!("{all} already vendored; nothing to do."),
+            _ if t.already == 1 => {
+                format!("{all} already vendored; restored its files under .socket/vendor/.")
+            }
+            n => format!("{all} already vendored; restored files of {n} under .socket/vendor/."),
+        };
     }
     let verb = if dry_run { "Would vendor" } else { "Vendored" };
     let mut line = format!(
@@ -1007,6 +1042,13 @@ fn format_vendor_summary(dry_run: bool, t: &VendorTally) -> String {
         if n > 0 {
             line.push_str(&format!("; {n} {what}"));
         }
+    }
+    // A clause of its own: the package may be one the run then failed.
+    if t.restored > 0 {
+        line.push_str(&format!(
+            "; restored files of {} under .socket/vendor/",
+            t.restored
+        ));
     }
     line.push('.');
     line
@@ -3532,51 +3574,82 @@ impl StagedSource {
     }
 }
 
-/// Whether an installed copy that fails `candidate`'s variant probe is
-/// still `candidate` itself, superseded: the ledger vendored exactly this
-/// package at an OLDER patch uuid (#769), so the venv most likely holds
-/// that patch's bytes (`pipenv sync` from the vendored wheel), which are
-/// neither the pristine release nor this patch's output. The re-vendor
-/// then takes the pristine artifact from the lock / registry / service, as
-/// a lock-only checkout does, instead of reporting it not installed.
+/// Where a candidate goes on from after its installed copy failed the
+/// variant probe: the copy holds the probed file with content that is
+/// neither side of the record, or does not hold it.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeMiss {
+    /// Not judged to be this candidate: one of several records of the
+    /// release, and nothing says the copy is this one's.
+    NotThisVariant,
+    /// Vendored with the installed dir as its source.
+    InstalledDir,
+    /// Vendored with the [`UNINSTALLED_REL`] stand-in as its source.
+    StandIn,
+}
+
+/// What a failed variant probe means for `candidate`. The probe exists to
+/// choose among several records of one release, and vendoring commits the
+/// patch service's artifact without reading a file of the installed copy.
+/// So a miss only drops a candidate when something has to choose and
+/// nothing else does.
 ///
-/// A PyPI install under a live hosted pin (`hosted_pinned`) is the same
-/// story after a hosted scan (#1105): `uv sync` / `poetry install` from
-/// the hosted lock installs a hosted patch's bytes, whichever generation
-/// the pin names now. The pin names no release variant, so it only answers
-/// for a sole candidate. A gem in that state is not superseded but
-/// [`hosted_gem_install`]: it keeps its installed dir.
-fn superseded_install(
+/// - **The copy's record** (`copys_record`: the only record of the
+///   package, or the one the copy's own metadata names) is vendored,
+///   whatever the copy holds: an earlier patch that agent mode applied in
+///   place (#2289), a hosted patch's bytes (#1105, #2129), an older
+///   vendored wheel's (#769), an edited file or another build. A gem keeps
+///   its installed dir, since the gem backend reads that dir's name and
+///   gemspec to refuse a platform gem or a native extension. A PyPI
+///   package takes the stand-in, so its backend takes the pristine
+///   artifact from the lock, the registry or the service, as on a
+///   lock-only checkout.
+/// - **Any other record** is vendored only when the ledger says the copy
+///   is this one's: it records exactly this purl at an OLDER patch uuid
+///   (#769), so the copy most likely holds that patch's bytes.
+///
+/// A package the ledger vendored at an older uuid takes the stand-in in
+/// either case, except the gem's record under a live hosted pin
+/// (`hosted_pinned`, #2129), which keeps its installed dir.
+fn probe_miss(
     ledger: &VendorState,
     candidate: &str,
     record: &PatchRecord,
-    sole_candidate: bool,
+    copys_record: bool,
     hosted_pinned: bool,
-) -> bool {
-    lookup_entry_kv(&ledger.entries, candidate).is_some_and(|(key, entry)| {
-        entry.uuid != record.uuid && (sole_candidate || key == candidate)
-    }) || (sole_candidate
-        && hosted_pinned
-        && matches!(Ecosystem::from_purl(candidate), Some(Ecosystem::Pypi)))
+) -> ProbeMiss {
+    let gem = matches!(Ecosystem::from_purl(candidate), Some(Ecosystem::Gem));
+    if copys_record && gem && hosted_pinned {
+        return ProbeMiss::InstalledDir;
+    }
+    let revendored = lookup_entry_kv(&ledger.entries, candidate).is_some_and(|(key, entry)| {
+        entry.uuid != record.uuid && (copys_record || key == candidate)
+    });
+    if revendored {
+        return ProbeMiss::StandIn;
+    }
+    match (copys_record, gem) {
+        (false, _) => ProbeMiss::NotThisVariant,
+        (true, true) => ProbeMiss::InstalledDir,
+        (true, false) => ProbeMiss::StandIn,
+    }
 }
 
-/// Whether an installed gem that fails `candidate`'s variant probe is still
-/// `candidate` itself, under a live hosted pin (#2129): a hosted scan or a
-/// `bundle install` from the hosted lock put a hosted patch's bytes there,
-/// and the patch has since been superseded, so they match neither side of
-/// this record. The gem backend takes no file of the installed copy (the
-/// vendored copy is the service's build), so the candidate goes on with
-/// its installed dir as the source: the backend still reads that dir's
-/// name and gemspec to refuse a platform gem or a native extension. As for
-/// PyPI, the pin names no release variant, so it only answers for a sole
-/// candidate.
-fn hosted_gem_install(candidate: &str, sole_candidate: bool, hosted_pinned: bool) -> bool {
-    sole_candidate
-        && hosted_pinned
-        && matches!(Ecosystem::from_purl(candidate), Some(Ecosystem::Gem))
+/// Why none of the several records of a release was vendored over an
+/// installed copy that matches none of them (see
+/// [`CandidateVerdict::OtherBytes`]): `dir` is the copy and `file` the
+/// patched file probed there.
+fn other_bytes_detail(cwd: &Path, dir: &Path, file: &str) -> String {
+    let shown = dir.strip_prefix(cwd).unwrap_or(dir);
+    format!(
+        "the copy in {} is installed, but nothing says which of the patches recorded for \
+         this version is its own: {file} there has neither the original nor the patched \
+         content. Nothing was vendored for it",
+        shown.display()
+    )
 }
 
-/// The stand-in source of a superseded install (see [`superseded_install`]),
+/// The stand-in source of a superseded install (see [`probe_miss`]),
 /// relative to the project root: a path that never exists, so the backend
 /// takes the pristine artifact from the lock, the registry or the service
 /// instead of the installed copy.
@@ -3632,8 +3705,17 @@ fn candidate_groups<'p>(
 /// backend call.
 enum CandidateVerdict<'a> {
     /// Not this run's: no record, refused earlier, a variant the installed
-    /// copy is not, or a sibling variant the ledger records covers it.
+    /// copy's own metadata says it is not, or a sibling variant the ledger
+    /// records covers it.
     Skip,
+    /// One of several records of a release whose installed copy, in `dir`,
+    /// holds `file` with content that is neither side of this record.
+    /// Skipped like [`Self::Skip`] when a sibling record is the copy's; when
+    /// none is, the run reports the copy by these.
+    OtherBytes {
+        dir: std::path::PathBuf,
+        file: String,
+    },
     /// Several variants match a package with nothing installed to probe
     /// and none recorded: `vendor_variant_ambiguous`.
     Ambiguous,
@@ -3860,31 +3942,40 @@ impl<'a> CandidateGates<'a> {
                 // sdist's or another wheel's beside it is not vendored.
                 // Part of the probe, so `--force` vendors every record.
                 let candidates = group.candidates.iter().map(String::as_str);
-                if socket_patch_core::patch::pypi_wheel::own_wheel_record(dir, candidates)
-                    .await
-                    .is_some_and(|own| own != candidate)
-                {
+                let own_wheel =
+                    socket_patch_core::patch::pypi_wheel::own_wheel_record(dir, candidates).await;
+                if own_wheel.is_some_and(|own| own != candidate) {
                     return CandidateVerdict::Skip;
                 }
                 if let Some((file, info)) = representative_file(&record.files) {
-                    if !variant_matches_installed(Some(
-                        &verify_file_content(dir, file, info).await.status,
-                    )) {
-                        let sole_candidate = group.candidates.len() == 1;
+                    let status = verify_file_content(dir, file, info).await.status;
+                    if !variant_matches_installed(Some(&status)) {
+                        // The copy's record without asking its files: the
+                        // only one there is, or the one its own metadata
+                        // names (the wheel it was installed from, the
+                        // platform in its gemspec).
+                        let copys_record = group.candidates.len() == 1
+                            || own_wheel.is_some()
+                            || socket_patch_core::patch::gem_ext::copy_is_of_record_platform(
+                                dir, candidate,
+                            )
+                            .await;
                         let hosted_pinned = (self.hosted_pinned)(candidate);
-                        // The hosted gem is asked first: it goes on from
-                        // its installed dir, whatever the ledger records.
-                        if !hosted_gem_install(candidate, sole_candidate, hosted_pinned) {
-                            if !superseded_install(
-                                ledger,
-                                candidate,
-                                record,
-                                sole_candidate,
-                                hosted_pinned,
-                            ) {
-                                return CandidateVerdict::Skip;
+                        match probe_miss(ledger, candidate, record, copys_record, hosted_pinned) {
+                            // A file the copy does not have is no part of
+                            // its distribution: the record is another's.
+                            ProbeMiss::NotThisVariant
+                                if status
+                                    == socket_patch_core::patch::apply::VerifyStatus::HashMismatch =>
+                            {
+                                return CandidateVerdict::OtherBytes {
+                                    dir: dir.clone(),
+                                    file: file.to_string(),
+                                }
                             }
-                            superseded = true;
+                            ProbeMiss::NotThisVariant => return CandidateVerdict::Skip,
+                            ProbeMiss::InstalledDir => {}
+                            ProbeMiss::StandIn => superseded = true,
                         }
                     }
                 }
@@ -4372,6 +4463,11 @@ pub(crate) async fn vendor_records_reusing(
     // Candidates the loop refuses as `vendor_variant_ambiguous`, joined to
     // `fetch_failed` once the loop is done.
     let mut ambiguous: Vec<String> = Vec::new();
+    // The releases with several records whose installed copy holds other
+    // bytes than a record probed for it: that record's purl, the copy's
+    // dir and the file probed there, by the release (its records' common
+    // base).
+    let mut other_bytes: HashMap<PurlKey, (String, std::path::PathBuf, String)> = HashMap::new();
 
     // Service downloads, fetched ahead of this serial loop (the wiring and
     // every write stay here, in order). The plan is EXACT — only the
@@ -4416,7 +4512,7 @@ pub(crate) async fn vendor_records_reusing(
             .then(|| GroupCommit::begin(&common.cwd))
     });
     let mut stale_artifacts: Vec<StaleArtifact> = Vec::new();
-    // The source of a superseded install (see [`superseded_install`]).
+    // The source of a superseded install (see [`probe_miss`]).
     let uninstalled = common.cwd.join(UNINSTALLED_REL);
     for package in candidate_groups(&all_packages, &variant_groups) {
         let index = package.index;
@@ -4424,6 +4520,17 @@ pub(crate) async fn vendor_records_reusing(
         for candidate in &package.candidates {
             let (record, superseded) = match gates.judge(&state, &package, candidate).await {
                 CandidateVerdict::Skip => continue,
+                CandidateVerdict::OtherBytes { dir, file } => {
+                    // One report for the release, the same on every run:
+                    // the first record by purl (the map's order is not).
+                    let seen = other_bytes
+                        .entry(PurlKey::new(candidate))
+                        .or_insert_with(|| (candidate.clone(), dir.clone(), file.clone()));
+                    if *candidate < seen.0 {
+                        *seen = (candidate.clone(), dir, file);
+                    }
+                    continue;
+                }
                 CandidateVerdict::Ambiguous => {
                     let detail = "multiple patch variants match an uninstalled package; select one release variant";
                     env.record(
@@ -4819,6 +4926,16 @@ pub(crate) async fn vendor_records_reusing(
                         Ok(warnings) => {
                             for warning in &warnings {
                                 record_warning(env, candidate, warning, common);
+                            }
+                            // Said as `repair` says it: the package is
+                            // reported as already vendored below, and the
+                            // files this put back are to be committed (#2471).
+                            if !common.json && !common.silent {
+                                println!(
+                                    "Redownloaded {} ({})",
+                                    normalize_purl(candidate),
+                                    entry.artifact.path
+                                );
                             }
                             env.record(PatchEvent::new(PatchAction::Rebuilt, candidate.clone()).with_details(serde_json::json!({"redownloaded": true, "path": entry.artifact.path})));
                         }
@@ -5316,8 +5433,23 @@ pub(crate) async fn vendor_records_reusing(
                     }
                 }
             }
-            // Honesty order: every purl here is first and foremost a crawler
-            // miss — nothing on disk matched — so the on-disk cause leads.
+            // A release with several records, none of which was made for
+            // what its installed copy holds: the copy is there. Said of
+            // every record of the release, the ones the copy's own
+            // metadata set aside included; none is a package that is not
+            // installed.
+            if let Some((_, dir, file)) = other_bytes.get(&PurlKey::new(purl)) {
+                let detail = other_bytes_detail(&common.cwd, dir, file);
+                report_vendor_failure(common, purl, &detail);
+                env.record(
+                    PatchEvent::new(PatchAction::Skipped, purl.clone())
+                        .with_reason("package_not_installed", detail),
+                );
+                continue;
+            }
+            // Honesty order: every other purl here is first and foremost a
+            // crawler miss — nothing on disk matched — so the on-disk cause
+            // leads.
             // The --offline note is strictly secondary and only stated when
             // it is actually what blocked the fallback (the lockfile resolves
             // the package, so a non-offline run would have auto-fetched it).
@@ -5416,6 +5548,16 @@ fn print_vendor_closing(
             .filter_map(|e| e.purl.as_deref())
             .collect();
         for line in lines(&vendored) {
+            println!("{line}");
+        }
+    }
+    // Nothing was vendored anew, but files of a vendored copy were
+    // restored: the lockfiles and the installed packages are as they were,
+    // and the restored files still have to be committed (#2471). A run
+    // that vendored something names `.socket/vendor/` in its own commit
+    // step below.
+    if env.summary.applied == 0 && tally.restored > 0 && !common.dry_run && next_steps {
+        for line in crate::ui::next_steps_restored() {
             println!("{line}");
         }
     }
@@ -6577,47 +6719,94 @@ mod plan_gate_tests {
         }
     }
 
-    /// #1105: a live hosted pin marks a PyPI install superseded (a hosted
-    /// sync installed a hosted patch's bytes), so the takeover vendors the
-    /// record instead of reporting it not installed. The pin names no
-    /// variant, so only a sole candidate counts, and gems keep their
-    /// installed dir for the platform-gem refusal.
+    /// What a failed variant probe means, case by case. The copy's record
+    /// (the only one of the package, or the one its metadata names) is
+    /// vendored whatever the installed copy holds (#2289): a gem from its
+    /// installed dir, a PyPI package from the stand-in. Any other record
+    /// is not, unless the ledger records exactly that purl at an older
+    /// patch (#769).
     #[test]
-    fn hosted_pin_marks_a_pypi_install_superseded() {
-        let ledger = VendorState::default();
-        let pypi = "pkg:pypi/six@1.16.0";
+    fn probe_miss_only_drops_a_record_with_siblings() {
+        use ProbeMiss::{InstalledDir, NotThisVariant, StandIn};
+        let fresh = VendorState::default();
         let b = record(UUID_B);
-        assert!(superseded_install(&ledger, pypi, &b, true, true));
-        assert!(!superseded_install(&ledger, pypi, &b, false, true));
-        assert!(!superseded_install(&ledger, pypi, &b, true, false));
-        assert!(!superseded_install(
-            &ledger,
-            "pkg:gem/nokogiri@1.16.0",
-            &b,
-            true,
-            true
-        ));
-    }
-
-    /// #2129: a live hosted pin lets a sole gem candidate past a failed
-    /// variant probe with its installed dir as the source. Other ecosystems
-    /// and a gem with several variant records are not its business.
-    #[test]
-    fn hosted_pin_keeps_a_gem_install_as_the_source() {
+        let pypi = "pkg:pypi/six@1.16.0";
         let gem = "pkg:gem/rack@3.2.8";
-        assert!(hosted_gem_install(gem, true, true));
-        assert!(!hosted_gem_install(gem, false, true));
-        assert!(!hosted_gem_install(gem, true, false));
-        assert!(!hosted_gem_install("pkg:pypi/six@1.16.0", true, true));
+        let wheel = "pkg:pypi/six@1.16.0?artifact_id=py3-none-any-whl";
+        let ruby = "pkg:gem/rack@3.2.8?platform=ruby";
+        // (candidate, the copy's record, hosted pin) with nothing vendored.
+        for (candidate, sole, pinned, expected) in [
+            (pypi, true, false, StandIn),
+            (pypi, true, true, StandIn),
+            (wheel, true, false, StandIn),
+            (gem, true, false, InstalledDir),
+            (gem, true, true, InstalledDir),
+            (ruby, true, false, InstalledDir),
+            (wheel, false, false, NotThisVariant),
+            (wheel, false, true, NotThisVariant),
+            (ruby, false, false, NotThisVariant),
+            (ruby, false, true, NotThisVariant),
+        ] {
+            assert_eq!(
+                probe_miss(&fresh, candidate, &b, sole, pinned),
+                expected,
+                "{candidate} own={sole} pinned={pinned}"
+            );
+        }
+
+        // Vendored at an older patch: the stand-in, for a sibling too when
+        // the ledger names exactly its purl; a sole hosted gem keeps its
+        // dir. The same uuid is not an older patch.
+        let vendored = |purl: &str, uuid: &str| {
+            let mut ledger = VendorState::default();
+            ledger.entries.insert(
+                purl.to_string(),
+                VendorEntry::new(
+                    vendor::ecosystem_dir_for_purl(purl).unwrap().to_string(),
+                    strip_purl_qualifiers(purl).to_string(),
+                    uuid.to_string(),
+                    socket_patch_core::vendor::state::VendorArtifact {
+                        yarn_berry10c0: None,
+                        path: format!(".socket/vendor/x/{uuid}/x"),
+                        sha256: String::new(),
+                        size: None,
+                        platform_locked: None,
+                        file_inventory: None,
+                    },
+                    Vec::new(),
+                ),
+            );
+            ledger
+        };
+        for (candidate, sole, pinned, expected) in [
+            (wheel, false, false, StandIn),
+            (ruby, false, false, StandIn),
+            (gem, true, false, StandIn),
+            (gem, true, true, InstalledDir),
+            (pypi, true, false, StandIn),
+        ] {
+            assert_eq!(
+                probe_miss(&vendored(candidate, UUID_A), candidate, &b, sole, pinned),
+                expected,
+                "{candidate} own={sole} pinned={pinned}, vendored at an older patch"
+            );
+        }
+        assert_eq!(
+            probe_miss(&vendored(wheel, UUID_B), wheel, &b, false, false),
+            NotThisVariant
+        );
     }
 
-    /// #2129 at the gate: an installed gem that matches neither side of
-    /// the record is skipped, unless the lockfiles pin it hosted. Then it
-    /// is vendored from its installed dir (never the stand-in a superseded
-    /// install gets), even when the ledger also records it at an older
-    /// uuid, so the backend still sees the dir's name and gemspec.
+    /// #2129 and #2289 at the gate: an installed gem that matches neither
+    /// side of its only record is vendored from its installed dir, so the
+    /// backend still sees the dir's name and gemspec. Under a hosted pin
+    /// that holds even when the ledger also records the gem at an older
+    /// uuid; without the pin, such a gem takes the stand-in a superseded
+    /// install gets. With a second record for the release and nothing to
+    /// say which is the copy's, both are set aside with the copy and the
+    /// file named.
     #[tokio::test]
-    async fn judge_sends_a_hosted_gem_on_from_its_installed_dir() {
+    async fn judge_sends_a_sole_gem_record_on_from_its_installed_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let purl = "pkg:gem/rack@3.2.8";
@@ -6653,19 +6842,80 @@ mod plan_gate_tests {
         );
         let fresh = VendorState::default();
 
-        assert!(matches!(
-            unpinned.judge(&fresh, &groups[0], purl).await,
-            CandidateVerdict::Skip
-        ));
-        for ledger in [&fresh, &older] {
+        for (gates, ledger, stand_in) in [
+            (&unpinned, &fresh, false),
+            (&unpinned, &older, true),
+            (&pinned, &fresh, false),
+            (&pinned, &older, false),
+        ] {
             assert!(matches!(
-                pinned.judge(ledger, &groups[0], purl).await,
-                CandidateVerdict::Vendor {
-                    superseded: false,
-                    ..
-                }
+                gates.judge(ledger, &groups[0], purl).await,
+                CandidateVerdict::Vendor { superseded, .. } if superseded == stand_in
             ));
         }
+
+        let (ruby, linux) = (
+            "pkg:gem/rack@3.2.8?platform=ruby",
+            "pkg:gem/rack@3.2.8?platform=x86_64-linux",
+        );
+        let records = HashMap::from([
+            (ruby.to_string(), record(UUID_B)),
+            (linux.to_string(), record(UUID_C)),
+        ]);
+        let variants =
+            HashMap::from([(purl.to_string(), vec![ruby.to_string(), linux.to_string()])]);
+        let groups = candidate_groups(&all_packages, &variants);
+        let several = gates(root, &records, &none);
+        for candidate in [ruby, linux] {
+            assert!(matches!(
+                several.judge(&fresh, &groups[0], candidate).await,
+                CandidateVerdict::OtherBytes { ref dir, ref file }
+                    if dir.ends_with("gems/rack-3.2.8") && file == "index.php"
+            ));
+        }
+
+        // Once the copy's gemspec says it is the ruby gem, the ruby
+        // record is its own and goes on; the platform's stays set aside.
+        std::fs::create_dir_all(root.join("specifications")).unwrap();
+        std::fs::write(
+            root.join("specifications/rack-3.2.8.gemspec"),
+            "Gem::Specification.new do |s|\n  s.name = \"rack\".freeze\n  \
+             s.version = \"3.2.8\".freeze\nend\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            several.judge(&fresh, &groups[0], ruby).await,
+            CandidateVerdict::Vendor {
+                superseded: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            several.judge(&fresh, &groups[0], linux).await,
+            CandidateVerdict::OtherBytes { .. }
+        ));
+
+        // A record for a file the copy does not have is another
+        // distribution's, with nothing to report about the copy.
+        std::fs::remove_file(root.join("gems/rack-3.2.8/index.php")).unwrap();
+        assert!(matches!(
+            several.judge(&fresh, &groups[0], linux).await,
+            CandidateVerdict::Skip
+        ));
+    }
+
+    #[test]
+    fn other_bytes_detail_names_the_copy_and_the_file() {
+        let cwd = Path::new("/proj");
+        let dir = cwd.join("vendor/bundle/ruby/3.4.0/gems/rack-3.2.8");
+        let detail = other_bytes_detail(cwd, &dir, "lib/rack.rb");
+        let shown = Path::new("vendor/bundle/ruby/3.4.0/gems/rack-3.2.8");
+        assert!(
+            detail.starts_with(&format!("the copy in {} is installed", shown.display()))
+                && detail.contains("lib/rack.rb there has neither")
+                && !detail.contains("no installed package"),
+            "{detail}"
+        );
     }
 
     /// Gates with no vendored refusals, no hosted pins and no `--force`.
@@ -9567,7 +9817,104 @@ mod ui_format_tests {
             not_installed,
             skipped,
             failed,
+            restored: 0,
         }
+    }
+
+    /// #2471: a run that restored files of a copy that was already vendored
+    /// (its uuid dir's git metadata, or the copy downloaded again) is not
+    /// a no-op: the summary says what it restored, in every shape of the
+    /// line.
+    #[test]
+    fn vendor_summary_names_restored_files_instead_of_nothing_to_do() {
+        let restored = |already, restored| VendorTally {
+            restored,
+            ..tally(0, already, 0, 0, 0)
+        };
+        assert_eq!(
+            format_vendor_summary(false, &restored(3, 3)),
+            "All 3 packages are already vendored; restored files of 3 under .socket/vendor/."
+        );
+        assert_eq!(
+            format_vendor_summary(false, &restored(3, 1)),
+            "All 3 packages are already vendored; restored files of 1 under .socket/vendor/."
+        );
+        assert_eq!(
+            format_vendor_summary(false, &restored(1, 1)),
+            "1 package is already vendored; restored its files under .socket/vendor/."
+        );
+        let mixed = VendorTally {
+            restored: 1,
+            ..tally(1, 2, 0, 0, 1)
+        };
+        assert_eq!(
+            format_vendor_summary(false, &mixed),
+            "Vendored 1 package; 2 already vendored; 1 failed; restored files of 1 under \
+             .socket/vendor/."
+        );
+        // Restored, then refused: no package is in sync, and the restore
+        // is still said.
+        let failed = VendorTally {
+            restored: 1,
+            ..tally(0, 0, 0, 0, 1)
+        };
+        assert_eq!(
+            format_vendor_summary(false, &failed),
+            "Vendored 0 packages; 1 failed; restored files of 1 under .socket/vendor/."
+        );
+    }
+
+    /// The tally counts a package once however many of its events say
+    /// files were restored: the `rebuilt` event of a copy downloaded again
+    /// and the advisory for the uuid dir's git metadata. A gem vendored as
+    /// platform gems carries both under the patch it was vendored through.
+    #[test]
+    fn tally_counts_each_package_with_restored_files_once() {
+        let written = |env: &mut Envelope, purl: &str| {
+            let detail = vendor::git_metadata_written_detail(".socket/vendor/gem/u", "x@1");
+            push_advisory_event(
+                env,
+                purl,
+                &VendorWarning::new(vendor::GIT_METADATA_WRITTEN, detail),
+            );
+        };
+        let in_sync = |env: &mut Envelope, purl: &str| {
+            env.record(
+                PatchEvent::new(PatchAction::Skipped, purl)
+                    .with_reason("already_vendored", "in sync"),
+            );
+        };
+        let mut env = Envelope::new(Command::Vendor);
+        // Downloaded again and given its metadata: one package.
+        env.record(PatchEvent::new(PatchAction::Rebuilt, "pkg:gem/a@1"));
+        written(&mut env, "pkg:gem/a@1");
+        in_sync(&mut env, "pkg:gem/a@1");
+        // Metadata alone.
+        written(&mut env, "pkg:gem/b@1");
+        in_sync(&mut env, "pkg:gem/b@1");
+        // Untouched.
+        in_sync(&mut env, "pkg:gem/c@1");
+        let counted = VendorTally::from_envelope(&env, false, 0);
+        assert_eq!(
+            counted,
+            VendorTally {
+                restored: 2,
+                ..tally(0, 3, 0, 0, 0)
+            }
+        );
+        assert_eq!(
+            format_vendor_summary(false, &counted),
+            "All 3 packages are already vendored; restored files of 2 under .socket/vendor/."
+        );
+    }
+
+    /// The advisory is a note (the run did its job), not a warning.
+    #[test]
+    fn git_metadata_written_prints_as_a_note() {
+        let detail = vendor::git_metadata_written_detail(".socket/vendor/gem/u", "rack@3.2.9");
+        let line = format_advisory(vendor::GIT_METADATA_WRITTEN, &detail, false).unwrap();
+        assert!(line.starts_with("Note: restored .socket/vendor/gem/u/.gitignore and "));
+        assert!(line.ends_with("Commit them with the rest of .socket/vendor/"));
     }
 
     #[test]

@@ -156,7 +156,10 @@ pub async fn vendored_jar_versioned_copies(
 }
 
 /// `Ok(())` iff every `record.files` entry hashes to its `afterHash` inside
-/// the vendored artifact named by `entry`. The error is a stable routing tag
+/// the vendored artifact named by `entry`. One entry is left out for a
+/// vendored tree of a gem: the gem's own `<name>.gemspec`, where the tree
+/// carries the stub gemspec (`gem::files_beside_stub`); the ledger's
+/// inventory covers that file. The error is a stable routing tag
 /// (see module docs) compatible with `vex::verify::FailedPatch.reason`.
 pub async fn verify_vendored_patch_record(
     project_root: &Path,
@@ -221,6 +224,14 @@ pub async fn verify_vendored_patch_record(
     let is_zip = path_str.ends_with(".whl") || path_str.ends_with(".nupkg");
     if !is_tarball && !is_zip {
         let cargo_uuid = (entry.ecosystem == "cargo").then_some(entry.uuid.as_str());
+        // A vendored tree of a gem carries the stub gemspec in place of a
+        // `<name>.gemspec` the gem ships: a patch that names that file is
+        // not held to it there (see `gem::files_beside_stub`).
+        let gem_name = match entry.ecosystem.as_str() {
+            "gem" => crate::utils::purl::parse_gem_purl(&entry.base_purl).map(|(name, _)| name),
+            _ => None,
+        };
+        let held = |files| held_files(files, gem_name.as_deref());
         match gem_platform_trees(&artifact, entry).await? {
             // A gem vendored as precompiled platform gems: bundler loads
             // the tree of whichever platform it runs on, so every one of
@@ -246,10 +257,18 @@ pub async fn verify_vendored_patch_record(
                         },
                         None => &record.files,
                     };
-                    verify_platform_tree(tree, files, voucher).await?;
+                    verify_platform_tree(tree, &held(files), voucher).await?;
                 }
             }
-            None => verify_dir_members(&artifact, record, cargo_uuid).await?,
+            None => {
+                let files = held(&record.files);
+                // Nothing left to hash and no inventory to vouch for the
+                // tree: never attested, like a record with no files.
+                if files.is_empty() && entry.artifact.file_inventory.is_none() {
+                    return Err("no_files".to_string());
+                }
+                verify_dir_members(&artifact, &files, cargo_uuid).await?
+            }
         }
         // Whole-tree cross-check: a dir-shaped artifact's bytes are covered
         // by NO lockfile integrity (bundler path sources, cargo path deps,
@@ -317,6 +336,19 @@ pub async fn verify_vendored_patch_record(
     super::bun_workspace::verify(project_root, entry).await
 }
 
+/// The files of a patch a dir-shaped artifact is held to: all of `files`,
+/// or for a vendored tree of the gem `gem_name` those beside its stub
+/// gemspec.
+fn held_files<'f>(
+    files: &'f HashMap<String, PatchFileInfo>,
+    gem_name: Option<&str>,
+) -> std::borrow::Cow<'f, HashMap<String, PatchFileInfo>> {
+    match gem_name {
+        Some(name) => super::gem::files_beside_stub(files, name),
+        None => std::borrow::Cow::Borrowed(files),
+    }
+}
+
 /// Dir-shaped ecosystems (cargo/golang/composer/gem): hash files in place,
 /// reusing the hardened per-file verifier (it normalizes manifest keys and
 /// fail-closes on path-escaping keys). A cargo copy's `Cargo.toml` carries
@@ -329,10 +361,10 @@ pub async fn verify_vendored_patch_record(
 /// refuses it.
 async fn verify_dir_members(
     dir: &Path,
-    record: &PatchRecord,
+    files: &HashMap<String, PatchFileInfo>,
     cargo_uuid: Option<&str>,
 ) -> Result<(), String> {
-    for (file_name, info) in &record.files {
+    for (file_name, info) in files {
         let result = verify_file_content(dir, file_name, info).await;
         match result.status {
             VerifyStatus::AlreadyPatched => continue,
@@ -1162,8 +1194,9 @@ async fn untagged_manifest_sha256(dir: &Path, uuid: &str) -> Option<String> {
 /// routing tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactHealth {
-    /// Exists and every record file hashes to its afterHash (and, for
-    /// file-shaped artifacts, the whole file matches the ledger sha256).
+    /// Exists and every record file hashes to its afterHash, as
+    /// [`verify_vendored_patch_record`] holds the artifact to them (and,
+    /// for file-shaped artifacts, the whole file matches the ledger sha256).
     Healthy,
     /// Nothing at the artifact path: rebuildable.
     Missing,

@@ -518,21 +518,38 @@ impl VendoredBackend<'_> {
                 && (health == ArtifactHealth::Healthy || health.is_workspace_copy_issue())
             {
                 let metadata = async {
-                    vendor::redownload::restore_npm_uuid_metadata(&entry, &common.cwd).await?;
-                    vendor::redownload::restore_gem_uuid_metadata(&entry, &common.cwd).await
+                    let npm =
+                        vendor::redownload::restore_npm_uuid_metadata(&entry, &common.cwd).await?;
+                    let gem =
+                        vendor::redownload::restore_gem_uuid_metadata(&entry, &common.cwd).await?;
+                    Ok::<bool, std::io::Error>(npm || gem)
                 };
-                if let Err(e) = metadata.await {
-                    fail(
-                        env,
-                        common.json,
-                        purl,
-                        "vendor_artifact_unrepairable",
-                        format!("cannot restore the vendored dir's git metadata: {e}"),
-                    );
-                    continue;
-                }
+                let written = match metadata.await {
+                    Ok(written) => written,
+                    Err(e) => {
+                        fail(
+                            env,
+                            common.json,
+                            purl,
+                            "vendor_artifact_unrepairable",
+                            format!("cannot restore the vendored dir's git metadata: {e}"),
+                        );
+                        continue;
+                    }
+                };
                 if !npm_artifact_committable(common, env, purl, &entry).await {
                     continue;
+                }
+                // Two files the project has yet to commit, behind an
+                // artifact that is otherwise healthy: named, or the run
+                // reads as one that changed nothing (#2471). Said once git
+                // is known to commit them.
+                let uuid_dir = vendor::path::vendor_uuid_dir_rel(&entry.ecosystem, &entry.uuid);
+                if let (true, Some(uuid_dir)) = (written, uuid_dir) {
+                    let detail =
+                        vendor::git_metadata_written_detail(&uuid_dir, &normalize_purl(purl));
+                    let written = VendorWarning::new(vendor::GIT_METADATA_WRITTEN, detail);
+                    record_warning(env, purl, &written, common);
                 }
             }
             if health == ArtifactHealth::Healthy || health.is_workspace_copy_issue() {
