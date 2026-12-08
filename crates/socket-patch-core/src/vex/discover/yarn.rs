@@ -1542,7 +1542,10 @@ mod tests {
             ("pad", "1.3.1-0", "left-pad-1.3.1-0.tgz"),
             ("@scope/pkg", "2.0.0-beta-3", "pkg-2.0.0-beta-3.tgz"),
             ("pkg", "2.0.0-beta-3", "@scope/pkg-2.0.0-beta-3.tgz"),
+            // Not a tarball: no extension, and the directory a vlt project
+            // vendors, which no yarn.lock is wired to.
             ("left-pad", "1.3.1-0", "left-pad-1.3.1-0"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0/node_modules/left-pad"),
         ] {
             let case = format!("{name}@{version} wired to {leaf}");
             let rel = format!(".socket/vendor/npm/{UUID_A}/{leaf}");

@@ -4015,9 +4015,11 @@ mod tests {
             // The scope is part of the name.
             ("@scope/pkg", "2.0.0-beta-3", "pkg-2.0.0-beta-3.tgz"),
             ("pkg", "2.0.0-beta-3", "@scope/pkg-2.0.0-beta-3.tgz"),
-            // Not a tarball.
+            // Not a tarball. The last row is the directory a vlt project
+            // vendors, which no npm or pnpm lock is wired to.
             ("left-pad", "1.3.1-0", "left-pad-1.3.1-0"),
             ("left-pad", "1.3.1-0", "left-pad-1.3.1-0.tgz/package"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0/node_modules/left-pad"),
         ] {
             let case = format!("{name}@{version} wired to {leaf}");
             let rel = format!(".socket/vendor/npm/{UUID_B}/{leaf}");
