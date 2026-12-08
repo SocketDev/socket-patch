@@ -744,8 +744,11 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
             for event in not_supported {
                 env.record(event);
             }
+            // Not beside the record's own drift on another copy.
             for record in &superseded_records {
-                env.record(record.event());
+                if !drifts.iter().any(|(id, _, _)| *id == record.purl) {
+                    env.record(record.event());
+                }
             }
             for event in unchecked_events {
                 env.record(event);
@@ -901,21 +904,19 @@ async fn verify_installed_tree(
                 kept.entry(variants[idx].0).or_default().push(path.clone());
             }
         }
-        // A copy no variant matches that holds a file of the patch with
-        // other content, under records a hosted patch superseded, is that
+        // A copy no variant matches that is another build of one of the
+        // records, under records a hosted patch superseded, is that
         // patch's build: `apply` skips every record of the base on it.
         let mut any_left = false;
         let mut failing: Vec<PathBuf> = Vec::new();
         for path in stray {
-            let skipped = if no_variant_reason(&base, &path, &variants)
-                .await
-                .other_content
-            {
-                let names: Vec<&str> = variants.iter().map(|(key, _)| *key).collect();
-                superseded.records_of(tree, &names, &path).await
-            } else {
-                Vec::new()
-            };
+            let skipped =
+                if superseded_record::unmatched_copy_holds_another_build(&path, &variants).await {
+                    let names: Vec<&str> = variants.iter().map(|(key, _)| *key).collect();
+                    superseded.records_of(tree, &names, &path).await
+                } else {
+                    Vec::new()
+                };
             if skipped.is_empty() {
                 failing.push(path);
             } else {
@@ -2641,8 +2642,24 @@ pub(crate) async fn run_locked(
                 }
                 // Records a lockfile-wired hosted patch superseded: one
                 // Skipped event per record and copy, naming that patch.
+                // Not beside another copy's applied or failed event,
+                // which is the record's outcome (as a nested caller reads
+                // it, see `collect_apply_outcomes`).
+                let decided: HashSet<&str> = results
+                    .iter()
+                    .filter(|r| {
+                        caveats.event_of(r, args.common.dry_run).action != PatchAction::Skipped
+                    })
+                    .map(|r| r.package_key.as_str())
+                    .collect();
                 for event in superseded_events(&caveats.superseded) {
-                    env.record(event);
+                    if event
+                        .purl
+                        .as_deref()
+                        .is_none_or(|purl| !decided.contains(purl))
+                    {
+                        env.record(event);
+                    }
                 }
                 // Best-effort gem-env fallback-home copies left unpatched:
                 // one non-fatal Skipped event each, with the copy's path
@@ -4762,10 +4779,15 @@ async fn apply_patches_inner(
                         reason,
                         other_content,
                     } = no_variant_reason(&base_purl, pkg_path, &records).await;
-                    // A copy with other content under records a hosted
-                    // patch superseded holds that patch's build: a skip of
-                    // each record, never a failure.
-                    let skipped = if other_content {
+                    // A copy that is another build of one of the records,
+                    // under records a hosted patch superseded, holds that
+                    // patch's build: a skip of each record, never a
+                    // failure. A copy that lacks a file is not one.
+                    let skipped = if superseded_record::unmatched_copy_holds_another_build(
+                        pkg_path, &records,
+                    )
+                    .await
+                    {
                         let keys: Vec<&str> = records.iter().map(|(key, _)| *key).collect();
                         superseded.records_of(&manifest, &keys, pkg_path).await
                     } else {

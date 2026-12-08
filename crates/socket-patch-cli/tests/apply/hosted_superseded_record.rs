@@ -259,6 +259,34 @@ fn a_superseded_gem_copy_without_the_patched_file_still_fails() {
     assert!(!stdout.contains(SUPERSEDED), "{stdout}");
 }
 
+/// A gem copy whose one file differs but which lacks another file of the
+/// record is not the superseding patch's build either: a patched file is
+/// missing, and both commands still fail.
+#[test]
+fn a_superseded_gem_copy_that_lacks_one_file_of_two_still_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    hosted_gem_project(tmp.path(), WIRED_UUID, &gem_b_patched());
+    let patched = gem_a_patched();
+    let mut files = one_file("lib/rack.rb", GEM_PRISTINE, &patched);
+    files["lib/rack/extra.rb"] = one_file("x", b"# extra\n", b"# extra, patched\n")["x"].clone();
+    write_manifest(
+        tmp.path(),
+        json!({ GEM_QUALIFIED_PURL: patch_record(RECORD_UUID, files) }),
+    );
+    stage_blob(
+        tmp.path(),
+        &git_sha256(b"# extra, patched\n"),
+        b"# extra, patched\n",
+    );
+
+    let (code, stdout, stderr) = run_gem_apply(tmp.path(), &["--json"]);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(!stdout.contains(SUPERSEDED), "{stdout}");
+    let (code, stdout, stderr) = run_gem_apply(tmp.path(), &["--check", "--json"]);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(!stdout.contains(SUPERSEDED), "{stdout}");
+}
+
 const NPM_NAME: &str = "left-pad";
 const NPM_PURL: &str = "pkg:npm/left-pad@1.3.0";
 const NPM_ORIGINAL: &[u8] = b"module.exports = 'original';\n";
@@ -422,6 +450,10 @@ fn an_original_copy_beside_a_superseded_one_is_drift_until_applied() {
     let v = parse_json_envelope(&stdout);
     assert_eq!(code, 1, "the nested copy is unpatched: {v:#}\n{stderr}");
     assert_eq!(failed_events(&v).len(), 1, "{v:#}");
+    assert!(
+        !stdout.contains(SUPERSEDED),
+        "the drift is the record's outcome: {v:#}"
+    );
     assert_eq!(failed_events(&v)[0]["errorCode"], "not_applied", "{v:#}");
 
     let (code, stdout, stderr) = run_npm_apply(tmp.path(), &["--json"]);
@@ -432,6 +464,10 @@ fn an_original_copy_beside_a_superseded_one_is_drift_until_applied() {
             .iter()
             .any(|e| e["action"] == "applied" && e["purl"] == NPM_PURL),
         "{v:#}"
+    );
+    assert!(
+        !stdout.contains(SUPERSEDED),
+        "the applied event is the record's outcome: {v:#}"
     );
     assert_eq!(std::fs::read(&nested).unwrap(), NPM_A_PATCHED);
     assert_eq!(std::fs::read(&top).unwrap(), NPM_B_PATCHED);

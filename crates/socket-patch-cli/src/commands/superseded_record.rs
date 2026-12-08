@@ -13,9 +13,9 @@
 //! the run.
 //!
 //! Only a copy the superseding patch explains is skipped: it holds
-//! another build of the release ([`holds_another_build`], or for a release
-//! with variant records a copy no variant matches that holds a file of the
-//! patch with other content), and nothing was written to it. A copy the
+//! another build of the release ([`holds_another_build`]; for a release
+//! with variant records, a copy no variant matches that is another build
+//! of one of them), and nothing was written to it. A copy the
 //! record still applies to (its original bytes, where the install has not
 //! caught up with the lockfile) is patched as before, and every other
 //! failure stands. `apply` and `apply --check` judge each copy by the same
@@ -104,6 +104,23 @@ pub(crate) async fn holds_another_build(
         }
     }
     other
+}
+
+/// [`holds_another_build`] for a copy that matches no release variant of
+/// its base: whether it is another build of some record of `records` (the
+/// base's variants, key and files). A copy that lacks a file of every
+/// record, or differs from none, is not: the first is some other
+/// distribution of the release or a damaged copy, and its failure stands.
+pub(crate) async fn unmatched_copy_holds_another_build(
+    dir: &Path,
+    records: &[(&str, &HashMap<String, PatchFileInfo>)],
+) -> bool {
+    for (_, files) in records {
+        if holds_another_build(dir, files).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `result` failed in verification, before anything was written.
