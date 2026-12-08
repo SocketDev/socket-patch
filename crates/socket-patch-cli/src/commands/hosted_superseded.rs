@@ -42,6 +42,9 @@ pub(crate) struct Superseded {
     pub(crate) hosted_uuid: String,
     /// The root-relative files that pin it: sorted, never empty.
     pub(crate) files: Vec<String>,
+    /// The manifest that holds the record, as the run named it
+    /// (`--manifest-path`): where the remedy says to delete the entry.
+    pub(crate) manifest: String,
 }
 
 impl Superseded {
@@ -51,10 +54,11 @@ impl Superseded {
         format!(
             "The hosted patch {} pinned in {} replaces the patch {} this record names, and an \
              install brings the hosted patch's files; the record is skipped. Delete its entry \
-             from the patch manifest (.socket/manifest.json)",
+             from the patch manifest ({})",
             crate::ui::short_uuid(&self.hosted_uuid),
             self.files.join(", "),
             crate::ui::short_uuid(&self.uuid),
+            self.manifest,
         )
     }
 
@@ -95,6 +99,7 @@ pub(crate) fn classify(
                 uuid: manifest.patches.get(&purl)?.uuid.clone(),
                 hosted_uuid,
                 files: pin.files.clone(),
+                manifest: common.manifest_path.clone(),
                 purl,
             })
         })
@@ -122,30 +127,57 @@ pub(crate) async fn detect(common: &GlobalArgs, manifest: &PatchManifest) -> Vec
     {
         return Vec::new();
     }
-    let root = common.project_root();
-    let named = names_a_patch_server(&root, &patch_server_hosts(common));
+    // The lockfiles of the tree this run patches: `--cwd`, also when
+    // `--manifest-path` reads another project's manifest. That project's
+    // lockfiles do not decide what is installed here.
+    let root = common.cwd.clone();
+    let hosts = patch_server_hosts(common);
+    let searched = root.clone();
+    let named = tokio::task::spawn_blocking(move || names_a_patch_server(&searched, &hosts))
+        .await
+        .unwrap_or(false);
     if !named {
         return Vec::new();
     }
-    let inventory = super::hosted_inventory(common, &root).await;
-    classify(common, manifest, &inventory.pins)
+    // Only the pins that decide the install: not one with an unpatched
+    // copy of the release installed beside it, nor a lock entry the
+    // package manager's next resolve drops (`Discovery::shadowed`). A
+    // record beside such a pin may still have a copy to patch.
+    let discovery = super::discover_wiring(common, &root).await;
+    classify(common, manifest, &HostedPin::from_refs(&discovery.refs))
 }
 
 /// A file larger than this is not searched: no lockfile is this large.
 const SEARCHED_FILE_LIMIT: u64 = 64 * 1024 * 1024;
 
+/// How much of a file is held at a time while it is searched.
+const SEARCH_CHUNK: usize = 64 * 1024;
+
 /// The hosts whose URLs count as hosted patch references in this run:
 /// Socket's patch server and the operator's (`--patch-server-url`,
-/// `--patch-mirror-url`), each as `host[:port]`.
+/// `--patch-mirror-url`), each as the lowercase host of the parsed URL.
+/// The port and the credentials are left out, as the lockfile walk
+/// compares parsed URLs and a lockfile may spell either differently.
 fn patch_server_hosts(common: &GlobalArgs) -> Vec<String> {
-    let mut hosts = vec![socket_patch_core::origin::SOCKET_PATCH_SERVER_HOST.to_string()];
+    let mut hosts = vec![socket_patch_core::origin::SOCKET_PATCH_SERVER_HOST.to_ascii_lowercase()];
     for origin in super::hosted_unwind::patch_server_origins(common) {
-        let rest = origin
-            .split_once("://")
-            .map_or(origin.as_str(), |(_, rest)| rest);
-        let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if !host.is_empty() && !hosts.iter().any(|have| have == host) {
-            hosts.push(host.to_string());
+        // A mirror's entry is its base URL behind a `mirror+` marker.
+        let url = origin
+            .trim()
+            .strip_prefix("mirror+")
+            .unwrap_or(origin.trim());
+        // `scheme://host[:port]` of the parsed URL, host in lowercase.
+        let Some(parsed) = socket_patch_core::origin::bare_origin(url) else {
+            continue;
+        };
+        let authority = parsed.split_once("://").map_or("", |(_, rest)| rest);
+        let host = match authority.rsplit_once(':') {
+            Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+            _ => authority,
+        }
+        .to_ascii_lowercase();
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host);
         }
     }
     hosts
@@ -154,8 +186,9 @@ fn patch_server_hosts(common: &GlobalArgs) -> Vec<String> {
 /// Whether a file directly in `root` names one of `hosts`. A hosted pin is
 /// a URL on a patch server, written in the project's lockfile or beside it
 /// (`.npmrc`, `Gemfile`, `pyproject.toml`), so a project none of whose own
-/// files names one is taken to have no pin. The bytes are only searched: no
-/// file is parsed, and nothing outside `root` or below it is opened. A pin
+/// files names one is taken to have no pin. The bytes are only searched,
+/// a chunk at a time and without regard to letter case: no file is parsed
+/// or held whole, and nothing outside `root` or below it is opened. A pin
 /// written only in a file below `root` (a Rush `common/config/rush/` lock,
 /// a workspace member's own lockfile) is therefore not seen, and its record
 /// applies as it did before this module existed.
@@ -168,10 +201,33 @@ fn names_a_patch_server(root: &std::path::Path, hosts: &[String]) -> bool {
         // Through a link, as the lockfile readers read it.
         let searched = std::fs::metadata(&path)
             .is_ok_and(|meta| meta.is_file() && meta.len() <= SEARCHED_FILE_LIMIT);
-        searched
-            && std::fs::read(&path)
-                .is_ok_and(|bytes| hosts.iter().any(|host| contains(&bytes, host.as_bytes())))
+        searched && std::fs::File::open(&path).is_ok_and(|file| names_a_host(file, hosts))
     })
+}
+
+/// Whether what `file` yields names one of `hosts` (each lowercase).
+/// Read [`SEARCH_CHUNK`] bytes at a time; the tail of each chunk is kept
+/// in front of the next, so a host that straddles two chunks is found.
+fn names_a_host(mut file: impl std::io::Read, hosts: &[String]) -> bool {
+    let keep = hosts.iter().map(String::len).max().unwrap_or(1).max(1) - 1;
+    let mut window = vec![0u8; keep + SEARCH_CHUNK];
+    let mut held = 0;
+    loop {
+        let read = match file.read(&mut window[held..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(read) => read,
+        };
+        let filled = held + read;
+        window[held..filled].make_ascii_lowercase();
+        if hosts
+            .iter()
+            .any(|host| contains(&window[..filled], host.as_bytes()))
+        {
+            return true;
+        }
+        held = filled.min(keep);
+        window.copy_within(filled - held..filled, 0);
+    }
 }
 
 /// Whether `haystack` holds `needle` (never empty here).
@@ -266,6 +322,7 @@ mod tests {
                 uuid: RECORDED.to_string(),
                 hosted_uuid: HOSTED.to_string(),
                 files: vec!["package-lock.json".to_string()],
+                manifest: ".socket/manifest.json".to_string(),
             }]
         );
     }
@@ -312,6 +369,7 @@ mod tests {
             uuid: RECORDED.to_string(),
             hosted_uuid: HOSTED.to_string(),
             files: vec!["package-lock.json".to_string()],
+            manifest: "config/patches.json".to_string(),
         };
         let event = superseded.event();
         assert_eq!(event.action, PatchAction::Skipped);
@@ -321,6 +379,8 @@ mod tests {
         assert!(reason.starts_with(
             "The hosted patch 22222222 pinned in package-lock.json replaces the patch 11111111"
         ));
+        // The manifest the run read, not always the default one.
+        assert!(reason.ends_with("from the patch manifest (config/patches.json)"));
         assert!(superseded
             .warning()
             .detail
@@ -357,7 +417,58 @@ mod tests {
             "--patch-server-url",
             "http://127.0.0.1:8123/base",
         ]));
-        assert_eq!(hosts, ["patch.socket.dev", "127.0.0.1:8123"]);
+        assert_eq!(hosts, ["patch.socket.dev", "127.0.0.1"]);
+    }
+
+    /// The host is the parsed URL's, as the lockfile walk compares it:
+    /// lowercase, without the port or the credentials, a mirror's too.
+    #[test]
+    fn an_operators_host_is_searched_for_as_the_walk_compares_it() {
+        let hosts = patch_server_hosts(&common(&[
+            "--patch-server-url",
+            "https://user:secret@Patches.Corp.Example:443/",
+            "--patch-mirror-url",
+            "https://Mirror.Corp.Example/artifactory/api/npm/socket/",
+        ]));
+        assert_eq!(
+            hosts,
+            [
+                "patch.socket.dev",
+                "patches.corp.example",
+                "mirror.corp.example"
+            ]
+        );
+    }
+
+    /// A host is found in any letter case, and where it straddles two of
+    /// the chunks a file is read in.
+    #[test]
+    fn a_host_is_found_in_any_case_and_across_a_chunk_boundary() {
+        let hosts = ["patch.socket.dev".to_string()];
+        assert!(names_a_host(&b"https://Patch.Socket.DEV/patch"[..], &hosts));
+        assert!(!names_a_host(&b"https://patch.socket.de/patch"[..], &hosts));
+        assert!(!names_a_host(&b""[..], &hosts));
+        for split in 1..hosts[0].len() {
+            let mut text = vec![b' '; SEARCH_CHUNK - split];
+            text.extend_from_slice(b"patch.socket.dev");
+            text.extend(vec![b' '; SEARCH_CHUNK]);
+            // One byte at a time, then whole chunks.
+            assert!(names_a_host(OneByte(&text), &hosts), "split {split}");
+            assert!(names_a_host(&text[..], &hosts), "split {split}");
+        }
+    }
+
+    /// A reader that yields one byte per read.
+    struct OneByte<'a>(&'a [u8]);
+    impl std::io::Read for OneByte<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some((&first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            buf[0] = first;
+            self.0 = rest;
+            Ok(1)
+        }
     }
 
     #[test]

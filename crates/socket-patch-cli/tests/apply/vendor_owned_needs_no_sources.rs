@@ -167,3 +167,21 @@ async fn an_online_apply_asks_for_no_file_of_a_vendored_record() {
         "no file of the vendored record is asked for"
     );
 }
+
+/// Staging goes by the ledger, so a ledger that cannot be read is said
+/// beside the staging failure it may have caused: every record then reads
+/// as applied in place and wants its files.
+#[test]
+fn an_unreadable_ledger_is_named_beside_the_missing_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    project(tmp.path(), false);
+    std::fs::write(tmp.path().join(".socket/vendor/state.json"), "{ not json").unwrap();
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    let env = parse_json_envelope(&stdout);
+    let codes = warning_codes(&env);
+    assert!(
+        codes.contains(&"vendor_state_unreadable".to_string()),
+        "{env:#}"
+    );
+}

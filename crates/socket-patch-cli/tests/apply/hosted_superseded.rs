@@ -345,3 +345,117 @@ fn a_superseded_record_outside_the_ecosystem_scope_is_not_named() {
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(!stdout.contains("superseded_by_hosted"), "{stdout}");
 }
+
+/// The lockfiles that count are those of the tree the run patches. With
+/// `--manifest-path` into another project, that project's pin supersedes
+/// nothing here, and a pin here supersedes a record read from there; the
+/// notice then names the manifest the run read.
+#[test]
+fn the_pin_is_read_from_the_tree_the_run_patches() {
+    // The manifest's project pins the hosted patch; this tree does not.
+    let theirs = tempfile::tempdir().unwrap();
+    project(theirs.path(), &hosted_url(HOSTED), HOSTED_AFTER, true);
+    stage_blob(theirs.path(), &git_sha256(RECORDED_AFTER), RECORDED_AFTER);
+    let here = tempfile::tempdir().unwrap();
+    let (left_pad, _) = project(here.path(), REGISTRY_URL, MM_BEFORE, false);
+    std::fs::remove_dir_all(here.path().join(".socket")).unwrap();
+    let manifest = theirs.path().join(".socket/manifest.json");
+    let manifest = manifest.to_str().unwrap();
+    let (code, stdout, stderr) = run_apply(
+        here.path(),
+        &["--offline", "--json", "--manifest-path", manifest],
+        &[],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(event_for(&env, PURL)["action"], "applied", "{env:#}");
+    assert!(!stdout.contains("superseded_by_hosted"), "{env:#}");
+    assert_eq!(std::fs::read(&left_pad).unwrap(), RECORDED_AFTER);
+
+    // The other way round: this tree pins it, the manifest's does not.
+    let theirs = tempfile::tempdir().unwrap();
+    project(theirs.path(), REGISTRY_URL, MM_BEFORE, true);
+    let here = tempfile::tempdir().unwrap();
+    let (left_pad, _) = project(here.path(), &hosted_url(HOSTED), HOSTED_AFTER, false);
+    std::fs::remove_dir_all(here.path().join(".socket")).unwrap();
+    let manifest = theirs.path().join(".socket/manifest.json");
+    let manifest = manifest.to_str().unwrap();
+    let (code, stdout, stderr) = run_apply(
+        here.path(),
+        &["--offline", "--json", "--manifest-path", manifest],
+        &[],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let env = parse_json_envelope(&stdout);
+    assert_superseded_event(&env);
+    let reason = event_for(&env, PURL)["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        reason.ends_with(&format!("from the patch manifest ({manifest})")),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read(&left_pad).unwrap(), HOSTED_AFTER);
+}
+
+/// A pin that does not decide every installed copy supersedes nothing: a
+/// parent that bundles its own copy of the release installs it beside
+/// the pinned one, and the record still has that copy to patch.
+#[test]
+fn a_pin_beside_a_bundled_copy_of_the_release_supersedes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    project(tmp.path(), &hosted_url(HOSTED), HOSTED_AFTER, true);
+    stage_blob(tmp.path(), &git_sha256(RECORDED_AFTER), RECORDED_AFTER);
+    let lock_path = tmp.path().join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&lock_path).unwrap()).unwrap();
+    lock["packages"]["node_modules/parent"] = serde_json::json!({
+        "version": "2.0.0",
+        "resolved": "https://registry.npmjs.org/parent/-/parent-2.0.0.tgz",
+        "integrity": "sha512-parent==",
+        "bundleDependencies": ["left-pad"],
+        "dependencies": { "left-pad": "1.3.0" }
+    });
+    lock["packages"]["node_modules/parent/node_modules/left-pad"] =
+        serde_json::json!({ "version": "1.3.0", "inBundle": true });
+    std::fs::write(&lock_path, serde_json::to_vec_pretty(&lock).unwrap()).unwrap();
+    let bundled = install_npm_pkg(
+        &tmp.path().join("node_modules/parent"),
+        "left-pad",
+        "1.3.0",
+        Some(MM_BEFORE),
+    );
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    assert!(
+        !stdout.contains("superseded_by_hosted"),
+        "exit {code}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&bundled).unwrap(),
+        RECORDED_AFTER,
+        "exit {code}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+/// A refused run names the superseded record as well, `--check` included:
+/// the record beside it is why the run is refused, not this one.
+#[test]
+fn a_refused_run_still_names_the_superseded_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    project(tmp.path(), &hosted_url(HOSTED), HOSTED_AFTER, true);
+    std::fs::write(tmp.path().join(".pnp.cjs"), "// pnp loader stub\n").unwrap();
+    for extra in [None, Some("--check")] {
+        let mut args = vec!["--offline", "--json"];
+        args.extend(extra);
+        let (code, stdout, stderr) = run_apply(tmp.path(), &args, &[]);
+        assert_eq!(code, 1, "{args:?}: stdout: {stdout}\nstderr: {stderr}");
+        let env = parse_json_envelope(&stdout);
+        assert_eq!(env["error"]["code"], "yarn_pnp_unsupported", "{env:#}");
+        let event = event_for(&env, PURL);
+        assert_eq!(
+            event["errorCode"], "superseded_by_hosted",
+            "{args:?}: {env:#}"
+        );
+    }
+}

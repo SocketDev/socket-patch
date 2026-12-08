@@ -452,6 +452,17 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     let mut manifest = manifest;
     hosted_superseded::without(&mut manifest, &superseded);
     let manifest = manifest;
+    // A refusal below names them too, as `apply` does.
+    let superseded_events: Vec<PatchEvent> = superseded.iter().map(Superseded::event).collect();
+    // The modules of the superseded Go records: `apply` leaves a redirect
+    // of one in place, so it is not an orphan here either.
+    let superseded_go_modules: HashSet<String> = superseded
+        .iter()
+        .filter_map(|record| {
+            socket_patch_core::utils::purl::parse_golang_purl(&record.purl)
+                .map(|(module, _)| module.into_owned())
+        })
+        .collect();
 
     // (purl_or_name, reason_code, detail) for each drift.
     let mut drifts: Vec<(String, String, String)> = Vec::new();
@@ -510,7 +521,11 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                 .collect();
             checked += desired.len();
             if let Err(ds) = verify_go_redirect_state(&args.common.cwd, &manifest, &desired).await {
-                for d in &ds {
+                let kept = |d: &&GoDrift| {
+                    !matches!(d, GoDrift::OrphanReplace { module }
+                        if superseded_go_modules.contains(module))
+                };
+                for d in ds.iter().filter(kept) {
                     let id = match d {
                         GoDrift::MissingCopy { purl }
                         | GoDrift::StaleCopy { purl, .. }
@@ -592,11 +607,11 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     ) && eco_in_local_scope(&args.common, Ecosystem::Npm)
         && manifest_targets_npm(&tree)
     {
-        return refuse_yarn_pnp(args);
+        return refuse_yarn_pnp_with_skips(args, &superseded_events);
     }
     // The same cargo gate `apply` runs (see [`cargo_config_outside_root`]).
     if let Some(why) = cargo_config_outside_root(args, &tree) {
-        return refuse_cargo_config_outside_root(args, &why, &[]);
+        return refuse_cargo_config_outside_root(args, &why, &superseded_events);
     }
     let mut in_sync: Vec<String> = Vec::new();
     let mut not_installed: Vec<String> = Vec::new();
@@ -3805,14 +3820,18 @@ async fn apply_patches_inner(
                 unmatched: Vec::new(),
                 lockfile_only: HashSet::new(),
                 stale: Vec::new(),
-                run_warnings: vec![stage_failure_warning(args.common.offline)],
+                // Beside it, a ledger that could not be read: staging went
+                // by it, so it may be why a record's files were wanted.
+                run_warnings: std::iter::once(stage_failure_warning(args.common.offline))
+                    .chain(ledger_warning)
+                    .collect(),
                 fallback_skips: Vec::new(),
                 unreported: Vec::new(),
                 caveats: GemCaveats::default(),
                 targeted: target_manifest_purls.len(),
                 show_summary: false,
                 nuget: NugetNotes::default(),
-            })
+            });
         }
     };
 
@@ -6225,6 +6244,7 @@ mod tests {
             uuid: "u-recorded".to_string(),
             hosted_uuid: "u-hosted".to_string(),
             files: vec!["package-lock.json".to_string()],
+            manifest: ".socket/manifest.json".to_string(),
         };
         let reported = reported_patches(
             &[sample_applied(VerifyStatus::Ready)],
