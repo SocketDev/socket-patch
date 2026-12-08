@@ -377,7 +377,8 @@ socket-patch apply
 
 Once the required patch data is committed, `socket-patch apply --offline` works
 without downloading it again. `get <identifier> --save-only` records a patch without
-applying it. `apply` skips packages owned by the vendor ledger.
+applying it. `apply` skips packages owned by the vendor ledger, and needs none of
+their patch files.
 
 A recorded patch is for one version of a package. When the project moves to another
 version, the record is left with nothing to patch: a stale patch. `apply` skips it
@@ -407,6 +408,16 @@ home, the Cargo, Go, Maven, Gradle or NuGet caches) don't count, only a lockfile
 there, and a `--global` run reports no stale patches. A record for a package the project doesn't have at
 all still fails a run in which no patch matched, since that usually means the wrong
 directory.
+
+A record can also be left behind when a package moves to a hosted patch. When a
+lockfile pins a hosted patch for a package and `.socket/manifest.json` still records
+another patch for the same version, an install brings the hosted patch's files and
+the record has nothing to apply to. `apply` skips it with a warning and still exits
+0, downloads none of its files, and `apply --check` doesn't report it as out of
+sync. The warning names both patches and the lockfile. To clear it, delete the
+record's entry from `.socket/manifest.json`; `rollback` and `remove` would take the
+hosted patch out of the lockfile as well. A record whose own patch is the one the
+lockfile pins applies as before.
 
 Deno uses agent mode. Cargo agent patches can affect a shared registry cache; so
 do Maven ones in `~/.m2` and the Coursier and Ivy caches sbt, Mill and

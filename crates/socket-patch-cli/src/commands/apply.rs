@@ -31,6 +31,7 @@ use std::time::Duration;
 
 use crate::args::{apply_env_toggles, is_local_go, GlobalArgs, RunApiClient};
 use crate::commands::fetch_stage::{stage_patch_sources, StageOutcome};
+use crate::commands::hosted_superseded::{self, Superseded};
 use crate::commands::lock_cli::acquire_or_emit;
 use crate::commands::stale_patch::{self, StalePatch};
 use crate::commands::vex::{
@@ -443,6 +444,14 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
         }
         Err(e) => return refuse_unreadable_manifest(args, manifest_path, &e),
     };
+    // A record a hosted pin of the lockfiles superseded is not drift:
+    // `apply` leaves it out too (see `hosted_superseded`), so nothing below
+    // judges it. It is named, as a warning and a `skipped` event.
+    let superseded: Vec<Superseded> =
+        boxed(|| hosted_superseded::detect(&args.common, &manifest)).await;
+    let mut manifest = manifest;
+    hosted_superseded::without(&mut manifest, &superseded);
+    let manifest = manifest;
 
     // (purl_or_name, reason_code, detail) for each drift.
     let mut drifts: Vec<(String, String, String)> = Vec::new();
@@ -463,6 +472,7 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     // Advisories that never decide the exit: stderr here, the envelope's
     // `warnings[]` under --json.
     let mut check_warnings: Vec<RunWarning> = ledger_warning.into_iter().collect();
+    check_warnings.extend(superseded.iter().map(Superseded::warning));
 
     // Records no crawler here can look for are verified by nothing below.
     // One of an ecosystem this CLI does not support is reported unchecked
@@ -682,6 +692,9 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
             for patch in &stale {
                 env.record(patch.event(&args.common));
             }
+            for record in &superseded {
+                env.record(record.event());
+            }
             for event in not_supported {
                 env.record(event);
             }
@@ -715,6 +728,9 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
             record_check_skips(&mut env, &in_sync, &not_installed, &skipped_copies);
             for patch in &stale {
                 env.record(patch.event(&args.common));
+            }
+            for record in &superseded {
+                env.record(record.event());
             }
             for event in not_supported {
                 env.record(event);
@@ -1998,7 +2014,7 @@ pub(crate) async fn run_locked(
     } else {
         super::user_patches::skip_protected(&args.common, &mut manifest.patches).await
     };
-    let user_patched = user_patch_skips
+    let mut user_patched: HashSet<String> = user_patch_skips
         .iter()
         .filter_map(|e| e.purl.clone())
         .collect();
@@ -2017,6 +2033,17 @@ pub(crate) async fn run_locked(
         user_patch_skips.extend(events);
         warning
     });
+    // So does a record whose package release a lockfile pins to another
+    // hosted patch: the install brings that patch's files, which are
+    // neither side of the record, so the record has nothing to apply to
+    // and none of its files is staged (see `hosted_superseded`). It is
+    // still recorded: its Go redirect, if any, is no orphan.
+    // Boxed: the lockfile discovery's frame is not this run's to carry.
+    let superseded: Vec<Superseded> =
+        boxed(|| hosted_superseded::detect(&args.common, &manifest)).await;
+    hosted_superseded::without(&mut manifest, &superseded);
+    user_patch_skips.extend(superseded.iter().map(Superseded::event));
+    user_patched.extend(superseded.iter().map(|record| record.purl.clone()));
 
     // Package-manager layout detection. yarn-berry PnP keeps packages
     // inside `.yarn/cache/*.zip` and resolves them via `.pnp.cjs` —
@@ -2166,6 +2193,7 @@ pub(crate) async fn run_locked(
                 .collect();
             run_warnings.extend(user_patch_warnings.iter().cloned());
             run_warnings.extend(unsupported_warning);
+            run_warnings.extend(superseded.iter().map(Superseded::warning));
             let patched = results.iter().map(|r| r.package_key.as_str());
             run_warnings
                 .extend(super::bazel_maven_notices(&args.common, patched, false, false).await);
@@ -2614,12 +2642,19 @@ pub(crate) async fn run_locked(
             } else {
                 collect_apply_failures(&results, &caveats, &unmatched, &lockfile_only)
             };
+            // A record a hosted pin superseded is reported as the skip it
+            // is, beside the records no installed copy matched.
+            let unapplied: Vec<PatchEvent> = absent
+                .iter()
+                .cloned()
+                .chain(superseded.iter().map(Superseded::event))
+                .collect();
             let reported = reported_patches(
                 &results,
                 &caveats,
                 &failures,
                 &unreported,
-                &absent,
+                &unapplied,
                 args.common.dry_run,
                 &patch_uuids,
             );
@@ -3711,7 +3746,57 @@ async fn apply_patches_inner(
         .patches
         .retain(|purl, _| target_manifest_purls.contains(purl));
 
-    let staged = match stage_patch_sources(&args.common, &manifest, &socket_dir, client).await? {
+    // Vendor ownership wins for EVERY ecosystem: a purl recorded in
+    // `.socket/vendor/state.json` is managed by the explicit `vendor`
+    // action — apply must not re-patch its installed tree (or repoint a
+    // vendor-owned go `replace` back at `.socket/go-patches/`). Matchable
+    // by ledger key, resolved base purl, or qualifier-stripped key so
+    // release-variant manifest keys (pypi `?artifact_id=`…) hit too;
+    // unreadable state degrades to "nothing vendored" (fail-open), with
+    // the `vendor_state_unreadable` run warning (see `vendor_ownership`).
+    // The ledger owns the PROJECT's copies only: a global apply restores
+    // and patches the global copy even when the cwd project vendors the
+    // same purl (see `project_state_in_scope`), unless that copy is the
+    // project's own NuGet install (#489).
+    // Read before the staging, which must not ask for a vendor-owned
+    // record's files, and not at all for an empty scope.
+    let (vendored_purls, ledger_warning) = if partitioned.is_empty() {
+        (HashSet::new(), None)
+    } else {
+        vendor_ownership(&args.common).await
+    };
+    let (vendor_results, vendor_matched, vendored_bases) =
+        synthesize_vendor_owned_results(&target_manifest_purls, &vendored_purls);
+
+    // A record this run does not apply in place needs none of its patch
+    // files: the vendor-owned ones and, for an ecosystem with release
+    // variants, the siblings their base accounts for (see the loop). A
+    // vendored project commits its artifact, not `.socket/blobs/`, so
+    // staging them failed an `--offline` run that had nothing to apply and
+    // asked the server for them on every other. (A record a hosted pin
+    // superseded was taken out of `manifest` before this, see `run_locked`.)
+    let not_applied_in_place = |purl: &str| {
+        vendor_matched.contains(purl)
+            || (Ecosystem::from_purl(purl).is_some_and(|e| e.supports_release_variants())
+                && vendored_bases.contains(strip_purl_qualifiers(purl)))
+    };
+    let applied_in_place = (!vendor_matched.is_empty()).then(|| PatchManifest {
+        patches: manifest
+            .patches
+            .iter()
+            .filter(|(purl, _)| !not_applied_in_place(purl))
+            .map(|(purl, record)| (purl.clone(), record.clone()))
+            .collect(),
+        setup: manifest.setup.clone(),
+    });
+    let staged = match stage_patch_sources(
+        &args.common,
+        applied_in_place.as_ref().unwrap_or(&manifest),
+        &socket_dir,
+        client,
+    )
+    .await?
+    {
         StageOutcome::Ready(s) => s,
         StageOutcome::Unavailable => {
             return Ok(ApplyOutcome {
@@ -3775,22 +3860,10 @@ async fn apply_patches_inner(
         });
     }
 
-    // Vendor ownership wins for EVERY ecosystem: a purl recorded in
-    // `.socket/vendor/state.json` is managed by the explicit `vendor`
-    // action — apply must not re-patch its installed tree (or repoint a
-    // vendor-owned go `replace` back at `.socket/go-patches/`). Matchable
-    // by ledger key, resolved base purl, or qualifier-stripped key so
-    // release-variant manifest keys (pypi `?artifact_id=`…) hit too;
-    // unreadable state degrades to "nothing vendored" (fail-open), with
-    // the `vendor_state_unreadable` run warning (see `vendor_ownership`).
-    // The ledger owns the PROJECT's copies only: a global apply restores
-    // and patches the global copy even when the cwd project vendors the
-    // same purl (see `project_state_in_scope`), unless that copy is the
-    // project's own NuGet install (#489).
-    let (vendored_purls, ledger_warning) = vendor_ownership(&args.common).await;
+    // The vendor-owned records (read before the staging above) are
+    // reported first, never attempted.
     let is_vendored = |p: &str| purl_keys_cover(&vendored_purls, p);
-    let (mut results, mut matched_manifest_purls, vendored_bases) =
-        synthesize_vendor_owned_results(&target_manifest_purls, &vendored_purls);
+    let (mut results, mut matched_manifest_purls) = (vendor_results, vendor_matched);
     results.extend(reconcile_failures);
 
     let crawler_options = args.common.crawler_options();
@@ -6137,6 +6210,45 @@ mod tests {
                 ("u-wheel", "failed", Some("no_matching_variant")),
                 ("u-maven", "failed", Some("gradle_ro_cache_shadows")),
                 ("u-gone", "failed", Some("package_not_installed")),
+            ]
+        );
+    }
+
+    /// A record a hosted pin superseded is reported under the patch it
+    /// names as a skip with its own code, beside a patch that applied:
+    /// never as a failure, and the run that skipped it succeeded.
+    #[test]
+    fn a_superseded_record_is_reported_as_a_skip_under_its_own_code() {
+        let uuids = HashMap::from([("pkg:npm/minimist@1.2.2".to_string(), "u-live".to_string())]);
+        let superseded = Superseded {
+            purl: "pkg:npm/left-pad@1.3.0".to_string(),
+            uuid: "u-recorded".to_string(),
+            hosted_uuid: "u-hosted".to_string(),
+            files: vec!["package-lock.json".to_string()],
+        };
+        let reported = reported_patches(
+            &[sample_applied(VerifyStatus::Ready)],
+            &GemCaveats::default(),
+            &[],
+            &[],
+            &[superseded.event()],
+            false,
+            &uuids,
+        );
+        let named: Vec<(&str, &str, &str, Option<&str>)> = reported
+            .iter()
+            .map(|p| (p.uuid.as_str(), p.mode, p.outcome, p.code.as_deref()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("u-live", "agent", "applied", None),
+                (
+                    "u-recorded",
+                    "agent",
+                    "skipped",
+                    Some(hosted_superseded::SUPERSEDED_BY_HOSTED)
+                ),
             ]
         );
     }
