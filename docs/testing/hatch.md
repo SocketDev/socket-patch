@@ -71,7 +71,10 @@ Existing environments: Hatch keeps a project's environments out of tree
 (`<data dir>/env/virtual/<project>/<id>/<env>`, or `HATCH_DATA_DIR`,
 `[dirs.env] virtual`, an env's `path`; Hatch 1.0-1.2 use
 `<project>-<id>/<env>`), and on the next `hatch run` its pip installer (and
-uv before Hatch 1.16) keeps the release already installed there. Socket
+uv before Hatch 1.16) keeps the release already installed there. A project
+with no `[project]` table (a `hatch.toml` alone, or a `pyproject.toml` that
+only configures environments) is stored under its directory's name, or
+under `<id>-unmanaged` by Hatch 1.8 and 1.9 for the `pyproject.toml`. Socket
 Patch finds those environments itself: a hosted scan warns
 `redirect_pypi_stale_install`, a vendored one `pypi_hatch_stale_install`,
 both naming `hatch env remove <env>` / `hatch env prune`; hosted `vex`
