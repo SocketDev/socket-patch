@@ -3497,9 +3497,9 @@ struct GemCaveats {
     /// Installed copies whose files match no record of their release
     /// (gem or PyPI). Each has a failed result, keyed by the base purl.
     no_variant: Vec<NoVariantCopy>,
-    /// Gems installed only where Bundler does not load the project's gems
-    /// from, and not in the Bundler lock the project has: skipped. They
-    /// have no result and do not fail the run.
+    /// Gems whose every installed copy is one Bundler does not load for
+    /// the project ([`OtherProjectCopy`]): skipped. They have no result
+    /// and do not fail the run.
     other_project: Vec<OtherProjectCopy>,
 }
 
@@ -3656,6 +3656,9 @@ async fn other_project_gem_copies(
             let detail = match checkout {
                 // The lock lists the gem, from a source no registry copy
                 // stands for (#2560).
+                // The remote is text from the lock: any line of a lock
+                // can carry control characters, and a git remote can
+                // carry a credential (looked for once those are gone).
                 Some((name, source)) => format!(
                     "the copy at {} was not patched: the project's lock takes {name} from \
                      its `{}` section ({}), so Bundler loads that source and never this \
@@ -3663,7 +3666,9 @@ async fn other_project_gem_copies(
                      the project runs holds it. {remedy}",
                     path.display(),
                     source.section,
-                    source.remote,
+                    socket_patch_core::utils::redact::redact_url(&crate::ui::printable(
+                        &source.remote
+                    )),
                 ),
                 None => format!(
                     "gem-env home copy at {} was not patched: Bundler does not load this \

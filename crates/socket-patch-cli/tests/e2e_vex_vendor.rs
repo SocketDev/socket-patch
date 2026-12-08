@@ -1331,7 +1331,7 @@ fn vendored_live_tree_out_of_sync_warns_but_attests() {
 /// attested `(vendored)`, and the leftover copy is disclosed with the
 /// remedy that removes it. `vex` must keep seeing that copy: the rule that
 /// leaves a registry copy of a `PATH` gem out of the agent-mode lookup
-/// (#2560) does not apply to socket-patch's own vendored wiring.
+/// (#2560) does not apply to a gem the vendor ledger owns.
 #[test]
 fn vendored_gem_leftover_registry_copy_is_disclosed_and_the_patch_attested() {
     let tmp = tempfile::tempdir().expect("create tempdir");

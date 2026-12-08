@@ -1494,9 +1494,21 @@ fn registry_copy(fx: &Fixture) -> &Path {
 /// the check said "Patches are in sync (1 patch checked)".
 #[test]
 fn a_registry_copy_of_a_gem_the_lock_takes_from_git_or_path_is_not_written() {
+    // The rule goes by the gem's name: a section at another version takes
+    // the gem all the same. A `PATH` remote spelled like vendored wiring,
+    // with no vendor ledger behind it, is a `PATH` section like any other.
+    let other_version = GIT_SECTION.replace("rack (3.1.0)", "rack (3.2.0)");
+    let unowned = ".socket/vendor/gem/9a1c3e5f-0000-4000-8000-000000002560/rack-3.1.0";
+    let spelled_vendored = format!("PATH\n  remote: {unowned}\n  specs:\n    rack (3.1.0)\n\n");
     for (label, section, remote) in [
         ("GIT", GIT_SECTION, "https://example.com/forks/rack.git"),
         ("PATH", PATH_SECTION, "forks/rack"),
+        (
+            "GIT",
+            other_version.as_str(),
+            "https://example.com/forks/rack.git",
+        ),
+        ("PATH", spelled_vendored.as_str(), unowned),
     ] {
         for store in [Store::VendorBundle, Store::Explicit, Store::SystemGems] {
             let fx = build_fixture(store, Home::Installed, ORIGINAL, QUALIFIED_PURL);
@@ -1633,16 +1645,20 @@ fn a_gem_the_lock_takes_from_a_registry_or_a_plugin_source_is_still_patched() {
 }
 
 /// A `PATH` section that names the installed copy itself, or the directory
-/// one or two levels above it (where Bundler's path source looks for the
-/// gemspec), is the copy Bundler loads: it is still patched. One level
-/// further up, the copy is no gem of that source.
+/// that holds it, is the copy Bundler loads: it is still patched.
+/// Bundler's path source globs `{,*,*/*}.gemspec`, so a gem's root is the
+/// section's directory or one directly below it (run with Bundler 4.0.18:
+/// a gemspec two directories down is "Could not find gem"). Further up,
+/// the copy is no gem of that source. The gem home itself is one such
+/// directory: Bundler finds `specifications/rack-3.1.0.gemspec` there and
+/// takes `specifications/` for the gem's root, never `gems/rack-3.1.0`.
 #[test]
 fn a_copy_that_is_the_path_source_itself_is_still_patched() {
     for (remote, loaded) in [
         ("vendor/bundle/gems/rack-3.1.0", true),
         ("./vendor/bundle/gems/rack-3.1.0/", true),
         ("vendor/bundle/gems", true),
-        ("vendor/bundle", true),
+        ("vendor/bundle", false),
         ("vendor", false),
         (".", false),
     ] {
@@ -1831,4 +1847,75 @@ fn a_registry_copy_under_an_out_of_tree_bundle_path_is_not_judged_for_a_git_gem(
         stderr.contains(&format!("omitting {QUALIFIED_PURL} from VEX")),
         "stderr:\n{stderr}"
     );
+}
+
+/// The lock's `remote:` is text from a project file. Bundler writes a git
+/// remote as the Gemfile gives it, so a URL with a token in it lands in
+/// the lock, and any line of a lock can carry control characters. The
+/// skip names the remote without the credential and without them, on
+/// stderr and in the `--json` event alike.
+#[test]
+fn the_skip_names_the_remote_without_its_credential_or_control_characters() {
+    let section = "GIT\n  remote: https://ci-bot:ghp_SECRETTOKEN123@git.example.com/forks/rack.git\
+        \u{1b}[2K\u{1b}[1A\n  revision: 0123456789abcdef0123456789abcdef01234567\n  specs:\n    \
+        rack (3.1.0)\n\n";
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_with(&fx, section, &[]);
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    let skip = find_other_project_skip(&env)
+        .unwrap_or_else(|| panic!("the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}"));
+    let reason = skip["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("@git.example.com/forks/rack.git[2K[1A)"),
+        "the remote is named, as text: {reason}"
+    );
+
+    let (code, human_out, human_err) = run_apply(&fx, &[]);
+    assert_eq!(code, 0, "stdout={human_out}\nstderr={human_err}");
+    assert!(
+        human_err.contains("its `GIT` section"),
+        "stderr={human_err}"
+    );
+    for output in [&stdout, &stderr, &human_out, &human_err] {
+        assert!(
+            !output.contains("ghp_SECRETTOKEN123") && !output.contains("ci-bot"),
+            "the credential must not be printed: {output}"
+        );
+        assert!(
+            !output.contains('\u{1b}'),
+            "no escape sequence may reach the terminal: {output:?}"
+        );
+    }
+}
+
+/// A `--global` run has no project: the lock in `--cwd` says nothing about
+/// the copies under `--global-prefix`, and they are patched as before.
+#[test]
+fn a_global_run_does_not_ask_the_projects_lock() {
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_with(&fx, GIT_SECTION, &[]);
+    let copy = fx.store_file.as_ref().unwrap();
+    let gems = copy.parent().unwrap().parent().unwrap().parent().unwrap();
+
+    let (code, stdout, stderr) = run_apply(
+        &fx,
+        &["-g", "--global-prefix", gems.to_str().unwrap(), "--json"],
+    );
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    assert_eq!(std::fs::read(copy).unwrap(), patched_bytes());
 }

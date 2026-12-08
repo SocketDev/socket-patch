@@ -936,9 +936,10 @@ pub(crate) async fn gem_checkout_sources(
 }
 
 /// Whether `copy` is the gem a `PATH` section with `remote` loads for the
-/// project at `cwd`: the directory itself, or one of the two levels below
-/// it where Bundler's path source looks for a gemspec
-/// (`{,*,*/*}.gemspec`). Compared as resolved paths.
+/// project at `cwd`: the directory itself, or a directory directly below
+/// it. Bundler's path source globs `{,*,*/*}.gemspec` under the remote,
+/// and a gem's root is the directory of its gemspec. Compared as resolved
+/// paths.
 async fn is_path_source_copy(cwd: &Path, remote: &str, copy: &Path) -> bool {
     if remote.is_empty() {
         return false;
@@ -950,7 +951,7 @@ async fn is_path_source_copy(cwd: &Path, remote: &str, copy: &Path) -> bool {
     ) else {
         return false;
     };
-    copy.ancestors().take(3).any(|dir| dir == source)
+    copy.ancestors().take(2).any(|dir| dir == source)
 }
 
 /// Drop the installed copies of each gem the Bundler lock of the project
@@ -958,21 +959,32 @@ async fn is_path_source_copy(cwd: &Path, remote: &str, copy: &Path) -> bool {
 /// Bundler loads the checkout or the directory instead. A copy that is the
 /// `PATH` source itself stays ([`is_path_source_copy`]). A purl left with
 /// no copy is dropped.
+///
+/// A gem the project's vendor ledger lists is left as it was found.
+/// Vendored mode owns it: `apply` skips it as vendored whatever copies it
+/// has, and `vex` attests the committed artifact and discloses a copy an
+/// earlier install left in a gem home (#2076), which it must still see.
+/// The ledger decides, not a remote that is spelled like vendored wiring.
 async fn drop_registry_copies_of_checkout_gems(
     copies: &mut HashMap<String, Vec<PathBuf>>,
     cwd: &Path,
 ) {
-    if !copies.keys().any(|purl| gem_name(purl).is_some()) {
-        return;
-    }
     let checkouts = gem_checkout_sources(cwd).await;
-    if checkouts.is_empty() {
+    let from_checkout = |purl: &str| gem_name(purl).and_then(|name| checkouts.get(name));
+    if !copies.keys().any(|purl| from_checkout(purl).is_some()) {
         return;
     }
+    let vendor_owned = match socket_patch_core::vendor::load_state(cwd).await {
+        Ok(state) => state.purl_keys(),
+        Err(_) => HashSet::new(),
+    };
     for (purl, paths) in copies.iter_mut() {
-        let Some(source) = gem_name(purl).and_then(|name| checkouts.get(name)) else {
+        let Some(source) = from_checkout(purl) else {
             continue;
         };
+        if socket_patch_core::vendor::state::purl_keys_cover(&vendor_owned, purl) {
+            continue;
+        }
         let mut loaded = Vec::new();
         if source.section == "PATH" {
             for path in paths.drain(..) {
