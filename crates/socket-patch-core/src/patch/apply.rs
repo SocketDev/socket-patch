@@ -665,8 +665,9 @@ async fn verify_content(
 /// with other content says the record is not the copy's, so a record of
 /// new files alone is not always a match.
 ///
-/// The same for a gem record that names another platform than the copy's
-/// gemspec does
+/// And a gem record that names another platform than the copy's gemspec
+/// does is not the copy's when it lists a file only the other build
+/// holds as recorded
 /// ([`another_builds_record`](crate::patch::gem_ext::another_builds_record)):
 /// the builds of a version share their sources, and a record written for
 /// one of them lists its binaries too.

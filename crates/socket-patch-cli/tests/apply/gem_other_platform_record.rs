@@ -14,15 +14,17 @@
 //! Behaviors pinned (all offline, the real binary over a synthetic
 //! `vendor/bundle` tree whose copies have their gemspecs):
 //!   * a record written for another platform than the copy's gemspec
-//!     names is the copy's only when every file it lists is: one that
-//!     brings a binary of its own build is not, so the copy is refused as
-//!     `no_matching_variant` with nothing written;
+//!     names is not the copy's when it lists a file only the other build
+//!     holds as recorded (a replaced file the copy lacks, compiled code
+//!     the copy holds as another build or that the record adds), so the
+//!     copy is refused as `no_matching_variant` with nothing written;
 //!   * the failure names both builds, the file that tells them apart and
 //!     `scan --all-releases`, in place of the engine's "File not found" or
 //!     "File hash does not match";
 //!   * `apply --check` reports the same drift and does not offer `apply`;
 //!   * a record of another build that lists Ruby files alone is still
-//!     applied by content;
+//!     applied by content, over an earlier Socket patch too, and an
+//!     edited copy under it keeps the edited-copy report;
 //!   * with the copy's own platform's record in the manifest too (what
 //!     `scan --all-releases` writes), that record is applied and the
 //!     other build's is skipped as not installed.
@@ -203,7 +205,7 @@ fn musl_record_on_a_glibc_copy_is_refused_as_another_build() {
         &stdout,
         &copy,
         "x86_64-linux-musl",
-        "lib/nokogiri/3.4/nokogiri.so there holds other content",
+        "lib/nokogiri/3.4/nokogiri.so there is another build's",
     );
 }
 
@@ -325,6 +327,132 @@ fn ruby_only_record_of_another_build_is_still_applied() {
         patched(NOKOGIRI_LINUX_PRISTINE)
     );
     assert_eq!(std::fs::read(&so).unwrap(), GLIBC_SO);
+}
+
+/// The mismatch policy still reaches a Ruby-only record of another build:
+/// a file that holds an earlier Socket patch is overwritten with the
+/// warning, as before the every-build check existed.
+#[test]
+fn ruby_only_record_of_another_build_replaces_an_earlier_patch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // The file the record is matched by already holds this patch; a
+    // second file still holds the earlier patch's output.
+    let (ruby, _) = linux_copy(root);
+    std::fs::write(&ruby, patched(NOKOGIRI_LINUX_PRISTINE)).unwrap();
+    let version_before: &[u8] = b"VERSION = '1.16.5'\n";
+    let earlier = [version_before, b"# an earlier patch\n"].concat();
+    let version = ruby.parent().unwrap().join("nokogiri/version.rb");
+    std::fs::write(&version, &earlier).unwrap();
+    let purl = nokogiri_purl("arm64-darwin");
+    let mut patches = serde_json::Map::new();
+    record(
+        root,
+        &mut patches,
+        &purl,
+        &[
+            (SHARED, NOKOGIRI_LINUX_PRISTINE),
+            ("lib/nokogiri/version.rb", version_before),
+        ],
+    );
+    write_manifest(root, Value::Object(patches));
+    stage_blob(root, &git_sha256(&earlier), &earlier);
+
+    let (code, stdout, _) = run_gem_apply(root, &["--json"]);
+    assert_eq!(code, 0, "stdout={stdout}");
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(event_purls(&v, "applied"), [purl.clone()], "{v:#}");
+    assert!(
+        has_event(&v, "skipped", "content_mismatch_overwritten", &purl),
+        "{v:#}"
+    );
+    assert_eq!(std::fs::read(&version).unwrap(), patched(version_before));
+}
+
+/// An edited copy under a Ruby-only record of another build is an edited
+/// copy: the report names `bundle pristine`, not a scan that would
+/// change nothing.
+#[test]
+fn edited_copy_under_another_builds_ruby_only_record_keeps_its_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (ruby, _) = linux_copy(root);
+    let edited = [NOKOGIRI_LINUX_PRISTINE, b"# local tweak\n"].concat();
+    std::fs::write(&ruby, &edited).unwrap();
+    let mut patches = serde_json::Map::new();
+    record(
+        root,
+        &mut patches,
+        &nokogiri_purl("arm64-darwin"),
+        &[(SHARED, NOKOGIRI_LINUX_PRISTINE)],
+    );
+    write_manifest(root, Value::Object(patches));
+
+    let (code, stdout, _) = run_gem_apply(root, &["--json"]);
+    assert_eq!(code, 1, "stdout={stdout}");
+    assert_eq!(std::fs::read(&ruby).unwrap(), edited);
+    let text = no_variant_text(&parse_json_envelope(&stdout));
+    assert!(text.contains("`bundle pristine nokogiri`"), "{text}");
+    assert!(!text.contains("--all-releases"), "{text}");
+}
+
+/// Compiled code is one build's alone: a binary another build's record
+/// ADDS is not written into this build's copy, and the shared file of
+/// that record is not patched without it.
+#[test]
+fn a_binary_another_builds_record_adds_is_not_written() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let copy = linux_copy(root);
+    let after = patched(DARWIN_BUNDLE);
+    let mut patches = serde_json::Map::new();
+    record(
+        root,
+        &mut patches,
+        &nokogiri_purl("arm64-darwin"),
+        &[(SHARED, NOKOGIRI_LINUX_PRISTINE)],
+    );
+    patches["pkg:gem/nokogiri@1.16.5?platform=arm64-darwin"]["files"]
+        ["lib/nokogiri/3.5/nokogiri.bundle"] =
+        json!({ "beforeHash": "", "afterHash": git_sha256(&after) });
+    stage_blob(root, &git_sha256(&after), &after);
+    write_manifest(root, Value::Object(patches));
+
+    let (code, stdout, _) = run_gem_apply(root, &["--json"]);
+    assert_refused_as_another_build(
+        code,
+        &stdout,
+        &copy,
+        "arm64-darwin",
+        "the copy does not hold lib/nokogiri/3.5/nokogiri.bundle",
+    );
+    assert!(!copy.0.parent().unwrap().join("nokogiri/3.5").exists());
+}
+
+/// Two builds of the version in one gem home, neither with a record:
+/// `apply --check` names both.
+#[test]
+fn check_names_every_installed_build_without_a_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    linux_copy(root);
+    install_copy(
+        root,
+        "nokogiri",
+        "nokogiri-1.16.5",
+        NOKOGIRI_LINUX_PRISTINE,
+        true,
+    );
+    darwin_manifest(root);
+
+    let argv = ["apply", "--check", "--offline", "--ecosystems", "gem"];
+    let (code, stdout, stderr) = run_gem(root, &argv, &[]);
+    let out = format!("{stdout}{stderr}");
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("the ruby and x86_64-linux builds of this version"),
+        "{out}"
+    );
 }
 
 /// What `scan --all-releases` writes: a record per build. The copy takes
