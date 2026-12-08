@@ -5585,13 +5585,6 @@ already the patched ones, but the archive RubyGems kept beside it is still the u
 brings the unpatched gem back. So that archive is replaced with the patched one. The installed
 files are left as they are.
 
-The agent-mode record of that gem stays in `.socket/manifest.json`. When the hosted scan wired
-the same patch, a later `socket-patch apply` reports the gem as already patched. When it wired a
-newer patch of the same version, the installed files are the newer patch's and match neither
-side of the record: `apply` and `apply --check` skip the record (`patch_superseded`), name the
-patch the lockfile wires, leave the copy as it is and exit 0, so an `apply` step that agent mode
-added to CI keeps passing after the switch.
-
 They are replaced with the patched `.gem` the lock pins, checked against that sha256 first. A gem
 with a native extension is installed into a staging directory by RubyGems, with the Ruby that
 owns the installed copy, and swapped in once it has compiled; with no such Ruby, or with
@@ -5602,6 +5595,13 @@ that deletes it, `gem cleanup`): with no archive to compare, the installed files
 against the patch itself, in both directions. If the patch can't be looked up during a `rollback`
 or `remove`, the copy is left alone and the run warns (`upstream_gem_stale_install`), naming the
 files to remove before `bundle install`.
+
+The agent-mode record of a gem that agent mode patched stays in `.socket/manifest.json`. When the hosted scan wired
+the same patch, a later `socket-patch apply` reports the gem as already patched. When it wired a
+newer patch of the same version, the installed files are the newer patch's and match neither
+side of the record: `apply` and `apply --check` skip the record (`patch_superseded`), name the
+patch the lockfile wires, leave the copy as it is and exit 0, so an `apply` step that agent mode
+added to CI keeps passing after the switch.
 
 A project whose `Gemfile` names a private gem server as its source (`source
 "https://gems.example.com"`) locks its gems under that server, not rubygems.org. `rollback` and
