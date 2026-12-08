@@ -3445,16 +3445,11 @@ fn plan_gemfile_edit(
         }
         // The block goes at the end of the file, and is a declaration only
         // if Ruby runs what stands there (#2582).
-        let last_line = if text.is_empty() || text.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        if gem_call_lines(&format!("{text}{last_line}gem")).last() != Some(&true) {
+        if GemfileLines::of(text).ends_in_data {
             return Err(format!(
-                "the Gemfile ends in text that Ruby does not run (an `__END__` data section, \
-                 or a `=begin` block or heredoc that is not closed), so a declaration of \
-                 \"{name}\" appended to it would not be read; patch {name} with `--mode agent`"
+                "the Gemfile ends in an `__END__` data section, which Ruby does not run, so a \
+                 declaration of \"{name}\" appended to it would not be read; patch {name} \
+                 with `--mode agent`"
             ));
         }
         // The block takes the file's line endings: an LF block in a CRLF
@@ -3648,12 +3643,10 @@ fn gem_call_mentions_name(trimmed: &str, name: &str) -> bool {
     rest.contains(&format!("\"{name}\"")) || rest.contains(&format!("'{name}'"))
 }
 
-/// For each line of the Gemfile `text`, split at `\n`, whether it opens
-/// with the word `gem` in code. A line inside a `=begin` … `=end` block, a
-/// heredoc body or the `__END__` section is text, as is a comment. Every
-/// reader here that looks for a `gem` call line by line asks this first,
-/// so that the plan, the edit and the revert agree on which lines declare
-/// a gem (#2582).
+/// Which lines of a Gemfile are text and which open with a `gem` call,
+/// one answer per line of the file split at `\n`. Every reader here that
+/// looks for a `gem` call line by line asks this first, so that the plan,
+/// the edit and the revert agree on which lines declare a gem (#2582).
 ///
 /// The lines come from [`code_lines`], the reader the gemspec merge check
 /// finds the declaration with ([`gemspec_merge_refusal`]), so the two
@@ -3662,30 +3655,79 @@ fn gem_call_mentions_name(trimmed: &str, name: &str) -> bool {
 /// lines still counts as code here, where one stray quote the reader took
 /// for an open string would hide every declaration below it.
 ///
+/// A heredoc or `=begin` block that runs to the end of the file is not
+/// believed. Ruby does not load such a file, so the bundler that wrote
+/// the lock read something else there: a `<<` that opens no heredoc
+/// (`list <<item`, one inside a `%w[…]` or a regexp). Those lines are
+/// read as before #2582, each one code unless it is a `#` comment, so a
+/// declaration below them is still seen.
+///
 /// [`code_lines`]: crate::formats::gem::manifest::code_lines
-/// For each line of the Gemfile `text`, split at `\n`, whether it is text:
-/// inside a `=begin` … `=end` block, a heredoc body or the `__END__`
-/// section, by the reader [`gem_call_lines`] uses.
-fn text_lines(text: &str) -> Vec<bool> {
-    let mut is_text = vec![true; text.split('\n').count()];
-    for (i, _, _) in crate::formats::gem::manifest::code_lines(text) {
-        is_text[i] = false;
-    }
-    // `code_lines` yields no line for the empty piece after a last `\n`.
-    if text.is_empty() || text.ends_with('\n') {
-        if let Some(last) = is_text.last_mut() {
-            *last = false;
-        }
-    }
-    is_text
+struct GemfileLines {
+    /// The line is inside a `=begin` … `=end` block, a heredoc body or
+    /// the `__END__` section.
+    is_text: Vec<bool>,
+    /// The line opens with the word `gem`, in code.
+    is_gem_call: Vec<bool>,
+    /// A line appended to the file would be in its `__END__` section.
+    ends_in_data: bool,
 }
 
-fn gem_call_lines(text: &str) -> Vec<bool> {
-    let mut is_gem_call = vec![false; text.split('\n').count()];
-    for (i, _, code) in crate::formats::gem::manifest::code_lines(text) {
-        is_gem_call[i] = code.trim_start().starts_with("gem");
+impl GemfileLines {
+    fn of(text: &str) -> Self {
+        // One line more than the file has: whether the reader takes it
+        // for code says how the file ends.
+        const END: &str = "socket-patch: end of file";
+        let last_line = if text.is_empty() || text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let probe = format!("{text}{last_line}{END}");
+        let lines: Vec<&str> = probe.split('\n').collect();
+        let end = lines.len() - 1;
+        let mut is_text = vec![true; lines.len()];
+        let mut is_gem_call = vec![false; lines.len()];
+        for (i, _, code) in crate::formats::gem::manifest::code_lines(&probe) {
+            is_text[i] = false;
+            is_gem_call[i] = code.trim_start().starts_with("gem");
+        }
+        let mut ends_in_data = false;
+        if is_text[end] {
+            let start = is_text.iter().rposition(|text| !text).map_or(0, |i| i + 1);
+            ends_in_data = lines[start].trim_end() == "__END__";
+            if !ends_in_data {
+                for i in start..=end {
+                    is_text[i] = false;
+                    is_gem_call[i] = lines[i].trim_start().starts_with("gem");
+                }
+            }
+        }
+        // The answers for the file's own lines. Its last piece is empty
+        // when it ends in a line break, and stands where the probe is.
+        let own = text.split('\n').count();
+        is_text.truncate(own);
+        is_gem_call.truncate(own);
+        if own == lines.len() {
+            is_text[end] = false;
+            is_gem_call[end] = false;
+        }
+        GemfileLines {
+            is_text,
+            is_gem_call,
+            ends_in_data,
+        }
     }
-    is_gem_call
+}
+
+/// [`GemfileLines::is_text`] of the Gemfile `text`.
+fn text_lines(text: &str) -> Vec<bool> {
+    GemfileLines::of(text).is_text
+}
+
+/// [`GemfileLines::is_gem_call`] of the Gemfile `text`.
+fn gem_call_lines(text: &str) -> Vec<bool> {
+    GemfileLines::of(text).is_gem_call
 }
 
 /// A leading Ruby string literal `"…"` / `'…'` (no escape handling):
@@ -17617,6 +17659,53 @@ mod tests {
             );
         }
 
+        /// A `<<` that opens no heredoc (a shovel call, one inside a `%w`
+        /// literal or a regexp) reads as a heredoc that never ends. Ruby
+        /// loads no file with one, so the reader does not believe it: the
+        /// declaration below is still the one rewritten, and the managed
+        /// block is still appended, as before #2582.
+        #[test]
+        fn a_heredoc_that_never_ends_hides_no_declaration() {
+            for above in [
+                "plugins <<extra",
+                "NAMES = %w[a <<b c]",
+                "ok = name =~ /<<x/",
+                "=begin",
+            ] {
+                for nl in ["\n", "\r\n"] {
+                    let text = format!("source \"https://rubygems.org\"\n{above}\n{RACK}\n")
+                        .replace('\n', nl);
+                    let plan = plan_gemfile_edit(&text, "rack", "3.2.6", "p")
+                        .unwrap_or_else(|why| panic!("{above}: {why}"));
+                    assert_eq!(
+                        apply_gemfile_plan(&text, &plan),
+                        text.replace(RACK, "gem \"rack\", \"3.2.6\", path: \"p\""),
+                        "{above}"
+                    );
+                    assert!(
+                        matches!(
+                            plan_gemfile_edit(&text, "base64", "0.2.0", "p"),
+                            Ok(GemfilePlan::Append { .. })
+                        ),
+                        "{above}"
+                    );
+                }
+            }
+            // One that ends is a heredoc, to its last line or the file's.
+            for text in [
+                format!("NOTE = <<TEXT\n{RACK}\nTEXT\n"),
+                format!("NOTE = <<TEXT\n{RACK}\nTEXT"),
+            ] {
+                assert!(
+                    matches!(
+                        plan_gemfile_edit(&text, "rack", "3.2.6", "p"),
+                        Ok(GemfilePlan::Append { .. })
+                    ),
+                    "{text:?}"
+                );
+            }
+        }
+
         /// A source option on a line that is text does not make the gem one
         /// that picks its source.
         #[test]
@@ -17673,18 +17762,12 @@ mod tests {
             }
         }
 
-        /// The managed block goes at the end of the Gemfile. Where that is
-        /// not code (behind `__END__`, in a `=begin` block or a heredoc
-        /// left open), the block would declare nothing while the lock
-        /// names the gem: refused before any write.
+        /// The managed block goes at the end of the Gemfile. Behind
+        /// `__END__` it would declare nothing while the lock names the
+        /// gem: refused before any write.
         #[tokio::test]
         async fn a_block_that_would_land_in_text_is_refused() {
-            for tail in [
-                "__END__\nnotes\n",
-                "__END__",
-                "=begin\nnotes\n",
-                "NOTE = <<~TEXT\n  notes\n",
-            ] {
+            for tail in ["__END__\nnotes\n", "__END__", "__END__  \n\n"] {
                 for nl in ["\n", "\r\n"] {
                     let gemfile = format!("{GEMFILE_TRANSITIVE}{tail}").replace('\n', nl);
                     let (_tmp, root, installed, blobs, record) =
@@ -17693,7 +17776,8 @@ mod tests {
                         unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
                     assert_eq!(code, GEMFILE_DECLARATION_NOT_EDITABLE, "{tail:?}");
                     assert!(
-                        detail.contains("would not be read") && detail.contains("`--mode agent`"),
+                        detail.contains("`__END__` data section")
+                            && detail.contains("`--mode agent`"),
                         "{tail:?}: {detail}"
                     );
                     assert_eq!(
