@@ -12,17 +12,26 @@
 //! skip under a code of its own ([`PATCH_SUPERSEDED`]) that never fails
 //! the run.
 //!
-//! Only a failure the superseding patch explains is skipped: the copy
-//! holds content that is neither side of the record, and nothing was
-//! written to it. A copy the record still applies to (its original bytes,
-//! where the install has not caught up with the lockfile) is patched as
-//! before, and every other failure stands.
+//! Only a copy the superseding patch explains is skipped: it holds
+//! another build of the release ([`holds_another_build`], or for a release
+//! with variant records a copy no variant matches that holds a file of the
+//! patch with other content), and nothing was written to it. A copy the
+//! record still applies to (its original bytes, where the install has not
+//! caught up with the lockfile) is patched as before, and every other
+//! failure stands. `apply` and `apply --check` judge each copy by the same
+//! rule, so the check never calls a copy in sync that `apply` would patch
+//! or fail.
+//!
+//! Maven records are left out: their copies are patched and checked by
+//! rules of their own.
 
 use std::collections::HashMap;
+use std::path::Path;
 
-use socket_patch_core::manifest::schema::PatchManifest;
-use socket_patch_core::patch::apply::{ApplyFailureCause, ApplyResult};
-use socket_patch_core::utils::purl::{normalize_purl, strip_purl_qualifiers};
+use socket_patch_core::crawlers::Ecosystem;
+use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest};
+use socket_patch_core::patch::apply::{verify_file_patch, ApplyResult, VerifyStatus};
+use socket_patch_core::utils::purl::normalize_purl;
 
 use crate::args::GlobalArgs;
 use crate::json_envelope::{PatchAction, PatchEvent, RunWarning};
@@ -40,20 +49,17 @@ pub(crate) struct SupersededRecord {
     pub(crate) purl: String,
     /// The uuid of the hosted patch the lockfiles wire for the release.
     pub(crate) wired: String,
-    /// The installed copy that was left as it is, where the run knows it.
-    pub(crate) path: Option<String>,
+    /// The installed copy that was left as it is.
+    pub(crate) path: String,
 }
 
 impl SupersededRecord {
     /// What happened, without the purl.
     fn reason(&self) -> String {
-        let left = match &self.path {
-            Some(path) => format!("left the installed copy at {path} as the lockfile installs it"),
-            None => "the installed copy is the lockfile's to install".to_string(),
-        };
         format!(
-            "the recorded patch is superseded by the lockfile-wired hosted patch {}; {left}",
-            self.wired
+            "the recorded patch is superseded by the lockfile-wired hosted patch {}; left the \
+             installed copy at {} as the lockfile installs it",
+            self.wired, self.path
         )
     }
 
@@ -65,7 +71,7 @@ impl SupersededRecord {
 
     /// `<purl>: <reason>`, the text of the warning.
     pub(crate) fn detail(&self) -> String {
-        format!("{}: {}", normalize_purl(&self.purl), self.reason())
+        warning_detail(&self.purl, &self.reason())
     }
 
     pub(crate) fn warning(&self) -> RunWarning {
@@ -73,13 +79,36 @@ impl SupersededRecord {
     }
 }
 
-/// Whether `result` is a failure a superseding patch's build explains:
-/// verification stopped at a file whose content is neither side of the
-/// record, before anything was written.
-pub(crate) fn explained_failure(result: &ApplyResult) -> bool {
-    !result.success
-        && result.files_patched.is_empty()
-        && result.failure_cause() == Some(ApplyFailureCause::HashMismatch)
+/// The text of the warning of the record `purl` skipped for `reason` (its
+/// event's): a caller that has the event can tell the warning repeats it.
+pub(crate) fn warning_detail(purl: &str, reason: &str) -> String {
+    format!("{}: {reason}", normalize_purl(purl))
+}
+
+/// Whether the copy at `dir` holds another build of the release than the
+/// two `files` describe: every file of the record is there and readable,
+/// and at least one holds content that is neither its original nor its
+/// patched bytes. A copy that lacks a file is not such a build (the
+/// failure names the file), and neither is one whose files are all at
+/// their original or patched bytes.
+pub(crate) async fn holds_another_build(
+    dir: &Path,
+    files: &HashMap<String, PatchFileInfo>,
+) -> bool {
+    let mut other = false;
+    for (name, info) in files {
+        match verify_file_patch(dir, name, info).await.status {
+            VerifyStatus::Ready | VerifyStatus::AlreadyPatched => {}
+            VerifyStatus::HashMismatch => other = true,
+            VerifyStatus::NotFound | VerifyStatus::UnreadableMode => return false,
+        }
+    }
+    other
+}
+
+/// Whether `result` failed in verification, before anything was written.
+pub(crate) fn failed_unwritten(result: &ApplyResult) -> bool {
+    !result.success && result.files_patched.is_empty()
 }
 
 /// The manifest's superseded records, read from the project's lockfiles
@@ -108,7 +137,9 @@ impl<'a> Superseded<'a> {
                     &self.common.project_root(),
                 ))
                 .await
-                .unwindable();
+                // Only what a lock installs: leftover wiring that no lock
+                // installs any more (`stale`) supersedes nothing.
+                .pins;
                 super::rollback::superseded_by_hosted(manifest, &pins)
             } else {
                 HashMap::new()
@@ -121,14 +152,16 @@ impl<'a> Superseded<'a> {
     /// The skip of each of `keys` (records of `manifest`, one release's)
     /// when a hosted pin superseded all of them, with the copy at `path`
     /// they were left on. Empty when some record is not superseded, so a
-    /// copy no superseding patch fully explains keeps its failure.
+    /// copy no superseding patch fully explains keeps its failure. Always
+    /// empty for a Maven record.
     pub(crate) async fn records_of(
         &mut self,
         manifest: &PatchManifest,
         keys: &[&str],
-        path: Option<&str>,
+        path: &Path,
     ) -> Vec<SupersededRecord> {
-        if keys.is_empty() {
+        let maven = |key: &&str| Ecosystem::from_purl(key) == Some(Ecosystem::Maven);
+        if keys.is_empty() || keys.iter().any(maven) {
             return Vec::new();
         }
         let wired = self.wired(manifest).await;
@@ -140,51 +173,27 @@ impl<'a> Superseded<'a> {
             .map(|key| SupersededRecord {
                 purl: (*key).to_string(),
                 wired: wired[*key].clone(),
-                path: path.map(str::to_string),
+                path: path.display().to_string(),
             })
             .collect();
         records.sort_by(|a, b| a.purl.cmp(&b.purl));
         records.dedup();
         records
     }
-
-    /// [`Superseded::records_of`] for the purl an `apply --check` failure
-    /// names: a manifest key, or the base purl that stands for every
-    /// release variant the manifest records of it.
-    pub(crate) async fn records_of_purl(
-        &mut self,
-        manifest: &PatchManifest,
-        purl: &str,
-    ) -> Vec<SupersededRecord> {
-        let keys: Vec<&str> = if manifest.patches.contains_key(purl) {
-            vec![purl]
-        } else {
-            manifest
-                .patches
-                .keys()
-                .filter(|key| strip_purl_qualifiers(key) == purl)
-                .map(String::as_str)
-                .collect()
-        };
-        self.records_of(manifest, &keys, None).await
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn record(path: Option<&str>) -> SupersededRecord {
-        SupersededRecord {
-            purl: "pkg:gem/rack@3.1.0?platform=ruby".to_string(),
-            wired: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
-            path: path.map(str::to_string),
-        }
-    }
+    use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
 
     #[test]
     fn the_event_and_warning_name_the_wired_patch_and_the_copy() {
-        let record = record(Some("vendor/bundle/ruby/3.4.0/gems/rack-3.1.0"));
+        let record = SupersededRecord {
+            purl: "pkg:gem/rack@3.1.0?platform=ruby".to_string(),
+            wired: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
+            path: "vendor/bundle/ruby/3.4.0/gems/rack-3.1.0".to_string(),
+        };
         let event = serde_json::to_value(record.event()).unwrap();
         assert_eq!(event["action"], "skipped");
         assert_eq!(event["errorCode"], PATCH_SUPERSEDED);
@@ -201,51 +210,50 @@ mod tests {
             .starts_with("pkg:gem/rack@3.1.0?platform=ruby: the recorded patch is superseded"));
     }
 
-    #[test]
-    fn a_check_names_no_copy() {
-        assert_eq!(
-            record(None).detail(),
-            "pkg:gem/rack@3.1.0?platform=ruby: the recorded patch is superseded by the \
-             lockfile-wired hosted patch bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb; the installed \
-             copy is the lockfile's to install"
+    fn info(before: &[u8], after: &[u8]) -> PatchFileInfo {
+        PatchFileInfo {
+            before_hash: hash(before),
+            after_hash: hash(after),
+            mode: None,
+        }
+    }
+
+    /// Another build: every file present, one of them neither side. Not
+    /// one: all files at a side of the record, or a file missing.
+    #[tokio::test]
+    async fn another_build_has_every_file_and_one_with_other_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: HashMap<String, PatchFileInfo> = [
+            ("package/a.js".to_string(), info(b"a0\n", b"a1\n")),
+            ("package/b.js".to_string(), info(b"b0\n", b"b1\n")),
+        ]
+        .into();
+        let write = |a: Option<&[u8]>, b: Option<&[u8]>| {
+            for (name, bytes) in [("a.js", a), ("b.js", b)] {
+                let path = dir.path().join(name);
+                match bytes {
+                    Some(bytes) => std::fs::write(path, bytes).unwrap(),
+                    None => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        };
+
+        // The other patch changed one file of the two.
+        write(Some(b"a0\n"), Some(b"other\n"));
+        assert!(holds_another_build(dir.path(), &files).await);
+        write(Some(b"other\n"), Some(b"other\n"));
+        assert!(holds_another_build(dir.path(), &files).await);
+
+        write(Some(b"a0\n"), Some(b"b0\n"));
+        assert!(!holds_another_build(dir.path(), &files).await, "original");
+        write(Some(b"a1\n"), Some(b"b1\n"));
+        assert!(!holds_another_build(dir.path(), &files).await, "patched");
+        write(Some(b"other\n"), None);
+        assert!(
+            !holds_another_build(dir.path(), &files).await,
+            "a file is missing"
         );
-    }
-
-    fn failed(cause: ApplyFailureCause, patched: &[&str]) -> ApplyResult {
-        ApplyResult {
-            package_key: "pkg:npm/left-pad@1.3.0".to_string(),
-            package_path: "node_modules/left-pad".to_string(),
-            success: false,
-            files_verified: Vec::new(),
-            files_patched: patched.iter().map(|f| f.to_string()).collect(),
-            applied_via: HashMap::new(),
-            error: Some("Cannot apply patch".to_string()),
-            sidecar: None,
-            cause: Some(cause),
-        }
-    }
-
-    #[test]
-    fn only_an_unwritten_hash_mismatch_is_explained() {
-        assert!(explained_failure(&failed(
-            ApplyFailureCause::HashMismatch,
-            &[]
-        )));
-        assert!(!explained_failure(&failed(
-            ApplyFailureCause::HashMismatch,
-            &["package/index.js"]
-        )));
-        for cause in [
-            ApplyFailureCause::FileNotFound,
-            ApplyFailureCause::BlobMissing,
-            ApplyFailureCause::WriteFailed,
-            ApplyFailureCause::Unclassified,
-        ] {
-            assert!(!explained_failure(&failed(cause, &[])), "{cause:?}");
-        }
-        let mut applied = failed(ApplyFailureCause::HashMismatch, &[]);
-        applied.success = true;
-        applied.cause = None;
-        assert!(!explained_failure(&applied));
     }
 }

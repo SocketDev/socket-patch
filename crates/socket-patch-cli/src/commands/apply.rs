@@ -599,12 +599,13 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     let mut skipped_copies: HashSet<String> = HashSet::new();
     let mut skipped_events: HashSet<(String, String)> = HashSet::new();
     let mut only_skipped_copies = 0usize;
-    // Records whose drift is the build of a hosted patch the lockfile
-    // wires in their place: `apply` skips them, so they are no drift.
-    let mut superseded = Superseded::new(&args.common);
+    // Records with a copy that holds the build of a hosted patch the
+    // lockfile wires in their place: `apply` skips them there, so those
+    // copies are no drift.
     let mut superseded_records: Vec<SupersededRecord> = Vec::new();
     if !tree.patches.is_empty() {
-        let (outcome, compiled_conda) = verify_installed_tree(&args.common, &tree).await;
+        let (outcome, compiled_conda, left) = verify_installed_tree(&args.common, &tree).await;
+        superseded_records = left;
         // A copy `apply` skips as not supported yet (a compiled conda
         // build) is not drift: a warning, once per copy, as `apply` gives
         // it, and a `skipped` event per record under `--json`.
@@ -635,16 +636,6 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                 // A zero-file record (`no_files`) is drift, not in sync:
                 // nothing was hashed, and `apply` / `get` count such a
                 // record as failed, so `--check` must not attest it.
-                // The copy is neither side of a record the lockfile's
-                // hosted patch superseded: that patch's build, which
-                // `apply` leaves as it is.
-                "hash_mismatch" | NO_MATCHING_VARIANT
-                    if {
-                        let skipped = superseded.records_of_purl(&tree, &failed.purl).await;
-                        let any = !skipped.is_empty();
-                        superseded_records.extend(skipped);
-                        any
-                    } => {}
                 reason => {
                     let mut detail = format!("{}: {}", failed.purl, describe_check_failure(reason));
                     if reason == NO_MATCHING_VARIANT {
@@ -666,8 +657,16 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
         checked += in_sync.len();
     }
     drifts.sort();
-    superseded_records.sort_by(|a, b| a.purl.cmp(&b.purl));
-    superseded_records.dedup();
+    // The superseded records with no other copy: neither checked nor
+    // drift, so the result line counts them on their own.
+    let only_superseded = superseded_records
+        .iter()
+        .map(|record| record.purl.as_str())
+        .filter(|purl| {
+            !in_sync.iter().any(|key| key == purl) && !drifts.iter().any(|(id, _, _)| id == purl)
+        })
+        .collect::<HashSet<&str>>()
+        .len();
     if !args.common.json && !args.common.silent {
         for record in &superseded_records {
             eprintln!("Warning: {}", record.detail());
@@ -723,7 +722,7 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                     not_installed.len(),
                     stale.len(),
                     only_skipped_copies,
-                    superseded_records.len(),
+                    only_superseded,
                     unchecked_events.len()
                 )
             );
@@ -805,7 +804,11 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
 async fn verify_installed_tree(
     common: &GlobalArgs,
     tree: &PatchManifest,
-) -> (socket_patch_core::vex::VerifyOutcome, CompiledCondaCopies) {
+) -> (
+    socket_patch_core::vex::VerifyOutcome,
+    CompiledCondaCopies,
+    Vec<SupersededRecord>,
+) {
     use socket_patch_core::crawlers::gradle_cache::expands;
     use socket_patch_core::patch::apply::select_installed_variants;
     use socket_patch_core::vex::FailedPatch;
@@ -855,6 +858,10 @@ async fn verify_installed_tree(
     }
     let mut unmatched: Vec<FailedPatch> = Vec::new();
     let mut mismatched_keys: std::collections::BTreeSet<String> = Default::default();
+    // The copies `apply` leaves to a hosted patch the lockfile wires in
+    // place of their records, judged by `apply`'s own rule.
+    let mut superseded = Superseded::new(common);
+    let mut left: Vec<SupersededRecord> = Vec::new();
     for (base, mut keys) in groups {
         if keys.len() == 1 && keys[0] == base {
             // An unqualified singleton names no distribution: `apply`
@@ -894,9 +901,32 @@ async fn verify_installed_tree(
                 kept.entry(variants[idx].0).or_default().push(path.clone());
             }
         }
+        // A copy no variant matches that holds a file of the patch with
+        // other content, under records a hosted patch superseded, is that
+        // patch's build: `apply` skips every record of the base on it.
+        let mut any_left = false;
+        let mut failing: Vec<PathBuf> = Vec::new();
+        for path in stray {
+            let skipped = if no_variant_reason(&base, &path, &variants)
+                .await
+                .other_content
+            {
+                let names: Vec<&str> = variants.iter().map(|(key, _)| *key).collect();
+                superseded.records_of(tree, &names, &path).await
+            } else {
+                Vec::new()
+            };
+            if skipped.is_empty() {
+                failing.push(path);
+            } else {
+                any_left = true;
+                left.extend(skipped);
+            }
+        }
+        let stray = failing;
         for key in &keys {
             let paths = kept.remove(key.as_str()).unwrap_or_default();
-            if !stray.is_empty() && paths.is_empty() {
+            if (!stray.is_empty() || any_left) && paths.is_empty() {
                 mismatched_keys.insert(key.clone());
             }
             copies.insert(key.clone(), paths);
@@ -918,6 +948,56 @@ async fn verify_installed_tree(
         .failed
         .retain(|f| !(f.reason == "package_not_found" && mismatched_keys.contains(&f.purl)));
     outcome.failed.extend(unmatched);
+
+    // A record that failed on its own copies: the ones that hold another
+    // build under a superseding hosted pin are `apply`'s skip, and the
+    // record is judged again on the rest, which `apply` patches or fails
+    // as ever. With none left it is no drift.
+    let failed_keys: Vec<String> = outcome
+        .failed
+        .iter()
+        .filter(|f| tree.patches.contains_key(&f.purl))
+        .map(|f| f.purl.clone())
+        .collect();
+    for key in failed_keys {
+        let Some(record) = tree.patches.get(&key) else {
+            continue;
+        };
+        let mut rest: Vec<PathBuf> = Vec::new();
+        let mut skipped: Vec<SupersededRecord> = Vec::new();
+        for path in copies.get(&key).cloned().unwrap_or_default() {
+            let on_copy = if superseded_record::holds_another_build(&path, &record.files).await {
+                superseded.records_of(tree, &[key.as_str()], &path).await
+            } else {
+                Vec::new()
+            };
+            if on_copy.is_empty() {
+                rest.push(path);
+            } else {
+                skipped.extend(on_copy);
+            }
+        }
+        if skipped.is_empty() {
+            continue;
+        }
+        left.extend(skipped);
+        outcome.failed.retain(|f| f.purl != key);
+        if !rest.is_empty() {
+            let mut one = PatchManifest::new();
+            one.patches.insert(key.clone(), record.clone());
+            let rest_copies = HashMap::from([(key.clone(), rest.clone())]);
+            let again =
+                socket_patch_core::vex::applied_patches_with_copies(&one, &rest_copies, None).await;
+            outcome.applied.extend(again.applied);
+            outcome.failed.extend(again.failed);
+            outcome
+                .multi_release_copies
+                .extend(again.multi_release_copies);
+        }
+        copies.insert(key, rest);
+    }
+    left.sort_by(|a, b| (&a.purl, &a.path).cmp(&(&b.purl, &b.path)));
+    left.dedup();
 
     // An npm bin holding the patched bytes with a CRLF shebang `env`
     // can't run (written by a release before #1756) is one `apply`
@@ -945,7 +1025,7 @@ async fn verify_installed_tree(
             purl,
             reason: "not_applied".to_string(),
         }));
-    (outcome, compiled_conda)
+    (outcome, compiled_conda, left)
 }
 
 /// How `apply --check` judges the compiled conda builds among a tree's
@@ -1941,6 +2021,10 @@ fn collect_apply_outcomes(
         }
     }
     skipped.extend(absent.iter().cloned());
+    // A record left to the hosted patch the lockfile wires in its place,
+    // on some copy. Like the skips above it gives way to another copy's
+    // applied or failed outcome, which says more of the record.
+    skipped.extend(superseded_events(&caveats.superseded));
     let applied_keys: HashSet<&str> = applied.iter().map(String::as_str).collect();
     let failed_keys: HashSet<&str> = results
         .iter()
@@ -1965,9 +2049,6 @@ fn collect_apply_outcomes(
             skipped.push(copy.event());
         }
     }
-    // A record a lockfile-wired hosted patch superseded: one event per
-    // record and copy, as above.
-    skipped.extend(superseded_events(&caveats.superseded));
     (applied, skipped)
 }
 
@@ -2850,6 +2931,9 @@ fn reported_patches(
                 })
                 .cloned(),
         )
+        // A superseded record has no result: its skip is its outcome,
+        // unless another copy of it was patched or failed.
+        .chain(superseded_events(&caveats.superseded))
         .collect();
     crate::telemetry_outcomes::patch_outcomes(
         &events,
@@ -4568,13 +4652,9 @@ async fn apply_patches_inner(
                                 .clone()
                                 .unwrap_or_else(|| "unknown error".to_string()),
                         });
-                    } else if let Some(skipped) = superseded_skip(
-                        &mut superseded,
-                        &manifest,
-                        &[variant_purl.as_str()],
-                        &result,
-                    )
-                    .await
+                    } else if let Some(skipped) =
+                        superseded_skip(&mut superseded, &manifest, variant_purl, pkg_path, &result)
+                            .await
                     {
                         // The copy holds the build of the hosted patch the
                         // lockfile wires in place of this record: a skip,
@@ -4687,8 +4767,7 @@ async fn apply_patches_inner(
                     // each record, never a failure.
                     let skipped = if other_content {
                         let keys: Vec<&str> = records.iter().map(|(key, _)| *key).collect();
-                        let path = pkg_path.display().to_string();
-                        superseded.records_of(&manifest, &keys, Some(&path)).await
+                        superseded.records_of(&manifest, &keys, pkg_path).await
                     } else {
                         Vec::new()
                     };
@@ -4831,7 +4910,7 @@ async fn apply_patches_inner(
 
                 warn_mismatch_overwrites(&result, &args.common);
                 if let Some(skipped) =
-                    superseded_skip(&mut superseded, &manifest, &[purl.as_str()], &result).await
+                    superseded_skip(&mut superseded, &manifest, purl, pkg_path, &result).await
                 {
                     // The copy holds the build of the hosted patch the
                     // lockfile wires in place of this record: a skip,
@@ -4946,22 +5025,26 @@ async fn apply_patches_inner(
     })
 }
 
-/// The skip of each of `keys` (the records `result` failed for) when
-/// `result` is a failure a superseding hosted patch's build explains
-/// ([`superseded_record::explained_failure`]) and the lockfiles wire such
-/// a patch in place of every one of them. `None` for any other result.
+/// The skip of the record `key` on the copy at `pkg_path` when `result`,
+/// its apply there, failed before writing anything, the copy holds another
+/// build of the release ([`superseded_record::holds_another_build`]) and
+/// the lockfiles wire a hosted patch in place of the record. `None` for
+/// any other result.
 async fn superseded_skip(
     superseded: &mut Superseded<'_>,
     manifest: &PatchManifest,
-    keys: &[&str],
+    key: &str,
+    pkg_path: &Path,
     result: &ApplyResult,
 ) -> Option<Vec<SupersededRecord>> {
-    if !superseded_record::explained_failure(result) {
+    if !superseded_record::failed_unwritten(result) {
         return None;
     }
-    let skipped = superseded
-        .records_of(manifest, keys, Some(&result.package_path))
-        .await;
+    let record = manifest.patches.get(key)?;
+    if !superseded_record::holds_another_build(pkg_path, &record.files).await {
+        return None;
+    }
+    let skipped = superseded.records_of(manifest, &[key], pkg_path).await;
     (!skipped.is_empty()).then_some(skipped)
 }
 
@@ -7216,7 +7299,7 @@ mod tests {
         let record = |path: &str| SupersededRecord {
             purl: purl.to_string(),
             wired: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
-            path: Some(path.to_string()),
+            path: path.to_string(),
         };
         let caveats = GemCaveats {
             superseded: vec![

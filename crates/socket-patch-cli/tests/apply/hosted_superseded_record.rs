@@ -242,6 +242,23 @@ fn a_global_run_asks_no_lockfile() {
     assert!(!stdout.contains(SUPERSEDED), "{stdout}{stderr}");
 }
 
+/// A gem copy that lacks the patch's file is not the superseding patch's
+/// build: `apply` fails it as before, and so does `apply --check`.
+#[test]
+fn a_superseded_gem_copy_without_the_patched_file_still_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = hosted_gem_project(tmp.path(), WIRED_UUID, &gem_b_patched());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(file.with_file_name("other.rb"), b"# another file\n").unwrap();
+
+    let (code, stdout, stderr) = run_gem_apply(tmp.path(), &["--json"]);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(!stdout.contains(SUPERSEDED), "{stdout}");
+    let (code, stdout, stderr) = run_gem_apply(tmp.path(), &["--check", "--json"]);
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(!stdout.contains(SUPERSEDED), "{stdout}");
+}
+
 const NPM_NAME: &str = "left-pad";
 const NPM_PURL: &str = "pkg:npm/left-pad@1.3.0";
 const NPM_ORIGINAL: &[u8] = b"module.exports = 'original';\n";
@@ -345,4 +362,83 @@ fn an_edited_npm_copy_no_other_patch_explains_still_fails() {
     assert!(!stdout.contains(SUPERSEDED), "{stdout}");
     let (code, stdout, stderr) = run_npm_apply(plain.path(), &["--check"]);
     assert_eq!(code, 1, "{stdout}{stderr}");
+}
+
+const NPM_OTHER: &[u8] = b"exports.helper = 1;\n";
+const NPM_OTHER_A: &[u8] = b"exports.helper = 2;\n";
+
+/// Record A patches two files and patch B changed only one of them: the
+/// copy holds one file at A's original bytes and one with B's content.
+/// `apply` and `apply --check` agree that it is B's build, whichever file
+/// they read first.
+#[test]
+fn a_build_that_differs_in_one_file_of_two_is_skipped_by_both() {
+    let tmp = tempfile::tempdir().unwrap();
+    let index = hosted_npm_project(tmp.path(), WIRED_UUID, NPM_B_PATCHED);
+    let helper = index.with_file_name("helper.js");
+    std::fs::write(&helper, NPM_OTHER).unwrap();
+    let mut files = one_file("package/index.js", NPM_ORIGINAL, NPM_A_PATCHED);
+    files["package/helper.js"] = one_file("x", NPM_OTHER, NPM_OTHER_A)["x"].clone();
+    write_manifest(
+        tmp.path(),
+        json!({ NPM_PURL: patch_record(RECORD_UUID, files) }),
+    );
+    stage_blob(tmp.path(), &git_sha256(NPM_OTHER_A), NPM_OTHER_A);
+
+    for _ in 0..4 {
+        let (code, stdout, stderr) = run_npm_apply(tmp.path(), &["--json"]);
+        let v = parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{v:#}\n{stderr}");
+        superseded_event(&v, NPM_PURL);
+        let (code, stdout, stderr) = run_npm_apply(tmp.path(), &["--check"]);
+        assert_eq!(code, 0, "{stdout}{stderr}");
+    }
+    assert_eq!(std::fs::read(&index).unwrap(), NPM_B_PATCHED);
+    assert_eq!(
+        std::fs::read(&helper).unwrap(),
+        NPM_OTHER,
+        "nothing is written"
+    );
+}
+
+/// Two copies of the package: one holds B's build, a nested one still
+/// holds the original bytes. The check must not call that in sync, since
+/// `apply` patches the nested copy; after it, the record is applied (its
+/// skip on the other copy gives way) and the check passes.
+#[test]
+fn an_original_copy_beside_a_superseded_one_is_drift_until_applied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let top = hosted_npm_project(tmp.path(), WIRED_UUID, NPM_B_PATCHED);
+    let nested_root = tmp.path().join("node_modules/consumer-dep");
+    std::fs::create_dir_all(&nested_root).unwrap();
+    std::fs::write(
+        nested_root.join("package.json"),
+        r#"{ "name": "consumer-dep", "version": "1.0.0" }"#,
+    )
+    .unwrap();
+    let nested = install_npm_pkg(&nested_root, NPM_NAME, "1.3.0", Some(NPM_ORIGINAL));
+
+    let (code, stdout, stderr) = run_npm_apply(tmp.path(), &["--check", "--json"]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 1, "the nested copy is unpatched: {v:#}\n{stderr}");
+    assert_eq!(failed_events(&v).len(), 1, "{v:#}");
+    assert_eq!(failed_events(&v)[0]["errorCode"], "not_applied", "{v:#}");
+
+    let (code, stdout, stderr) = run_npm_apply(tmp.path(), &["--json"]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v:#}\n{stderr}");
+    assert!(
+        events(&v)
+            .iter()
+            .any(|e| e["action"] == "applied" && e["purl"] == NPM_PURL),
+        "{v:#}"
+    );
+    assert_eq!(std::fs::read(&nested).unwrap(), NPM_A_PATCHED);
+    assert_eq!(std::fs::read(&top).unwrap(), NPM_B_PATCHED);
+
+    let (code, stdout, stderr) = run_npm_apply(tmp.path(), &["--check"]);
+    let out = format!("{stdout}{stderr}");
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("1 patch checked"), "{out}");
+    assert!(!out.contains("superseded, skipped"), "{out}");
 }
