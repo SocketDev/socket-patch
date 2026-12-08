@@ -5878,12 +5878,15 @@ releases before 1.5 wrote. bootsnap writes it again on the next boot. The compil
 caches beside it stay: they go by each file's mtime and size. The run reports a
 `gem_bootsnap_cache_stale` warning that names what it removed.
 
+A later `apply` does the same for a cache that is older than a file the patch added: one a
+CI job restored after the patch, or one left by a release of socket-patch that did not
+remove it. A cache bootsnap wrote after the patch lists the file and stays.
+
 A cache `apply` cannot see is yours to delete: a directory the app passes to
-`Bootsnap.setup(cache_dir:)`, a CI cache of `tmp/cache` restored after the patch, a
-deploy's shared `tmp/cache` on another host. Moving bootsnap to 1.17.1 or later removes
-the problem. A lock with bootsnap 1.17.1 or later, or without bootsnap, is left alone, and
-so is a patch that only changes files. When the lock cannot be read, a cache that is there
-is removed and reported the same way.
+`Bootsnap.setup(cache_dir:)`, a deploy's shared `tmp/cache` on another host. Moving bootsnap
+to 1.17.1 or later removes the problem. A lock with bootsnap 1.17.1 or later, or without
+bootsnap, is left alone, and so is a patch that only changes files. When the lock cannot be
+read, a cache that is there is removed and reported the same way.
 
 ## Ruby gems: native extensions
 

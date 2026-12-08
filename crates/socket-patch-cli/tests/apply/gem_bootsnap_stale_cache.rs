@@ -213,3 +213,33 @@ fn apply_leaves_the_cache_when_no_file_is_added() {
     assert!(cache.exists(), "a dry run removes nothing");
     assert!(!guard_file(tmp.path()).exists());
 }
+
+/// A cache from before the patch that is there on a later run (a CI job
+/// restored `tmp/cache`, a release without this fix applied the patch):
+/// the run writes nothing, and still removes a cache older than the file
+/// the patch added.
+#[test]
+fn a_later_apply_removes_a_cache_older_than_the_added_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = build_project(tmp.path(), Some("1.16.0"), true);
+    let env = apply_json(tmp.path(), &[]);
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    assert!(!cache.exists());
+
+    std::fs::write(&cache, b"restored").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&cache)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400))
+        .unwrap();
+    let env = apply_json(tmp.path(), &[]);
+    assert_eq!(env["summary"]["applied"], 0, "envelope: {env}");
+    assert!(!cache.exists(), "the restored cache must go");
+    let detail = stale_cache_warning(&env)
+        .unwrap_or_else(|| panic!("warnings[] must carry {CODE}.\nenvelope: {env}"));
+    assert!(
+        detail.contains(&cache.display().to_string()),
+        "detail names the removed cache: {detail}"
+    );
+}

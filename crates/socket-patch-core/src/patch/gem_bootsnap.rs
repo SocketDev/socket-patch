@@ -32,38 +32,81 @@ pub const STALE_CACHE_CODE: &str = "gem_bootsnap_cache_stale";
 /// lookup, in every mode, for a feature its cache does not hold.
 const FIRST_SAFE: [u64; 3] = [1, 17, 1];
 
-/// Whether a write of `written` (the patch-file keys a run wrote) under the
-/// gem record `purl` put a file where there was none: an entry of `files`
-/// with no `beforeHash`. Only such a write leaves bootsnap's list of the
-/// gem's files short; a changed file is found by its path as before.
-pub fn adds_a_gem_file(
-    purl: &str,
-    files: &HashMap<String, PatchFileInfo>,
-    written: &[String],
-) -> bool {
-    Ecosystem::from_purl(purl) == Some(Ecosystem::Gem)
-        && written
-            .iter()
-            .any(|key| files.get(key).is_some_and(|f| f.before_hash.is_empty()))
+/// A file a gem patch adds, which the installed gem holds now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedFile {
+    pub path: PathBuf,
+    /// Written by this run. Otherwise an earlier run put it there.
+    pub written: bool,
 }
 
-/// After an in-place gem patch added a file: remove the bootsnap load path
-/// cache of the project at `root` when its bootsnap is one that fails over
-/// a stale cache, and return the run warning `(code, detail)` that says so.
+/// The files the gem record `purl` adds to its copy at `pkg_path` (the
+/// entries of `files` with no `beforeHash`) among `written`, the keys this
+/// run wrote, and `already_patched`, the keys it found holding the patch.
+/// Only an added file leaves bootsnap's list of the gem's files short; a
+/// changed file is found by its path as before. Empty for any other
+/// ecosystem.
+pub fn added_gem_files<'a>(
+    purl: &str,
+    pkg_path: &Path,
+    files: &HashMap<String, PatchFileInfo>,
+    written: &[String],
+    already_patched: impl IntoIterator<Item = &'a str>,
+) -> Vec<AddedFile> {
+    if Ecosystem::from_purl(purl) != Some(Ecosystem::Gem) {
+        return Vec::new();
+    }
+    let adds = |key: &str| files.get(key).is_some_and(|f| f.before_hash.is_empty());
+    let file = |key: &str, written| AddedFile {
+        path: pkg_path.join(key),
+        written,
+    };
+    written
+        .iter()
+        .filter(|key| adds(key))
+        .map(|key| file(key, true))
+        .chain(
+            already_patched
+                .into_iter()
+                .filter(|key| adds(key))
+                .map(|key| file(key, false)),
+        )
+        .collect()
+}
+
+/// With `added`, the files gem patches added to installed gems: remove the
+/// bootsnap load path cache of the project at `root` when it is from before
+/// one of them and the project's bootsnap is one that fails over such a
+/// cache, and return the run warning `(code, detail)` that says so.
 ///
-/// `None` when the lock bundler loads holds bootsnap 1.17.1 or later, or no
-/// bootsnap; and when that lock cannot be read and no cache is there.
-pub async fn clear_stale_load_path_cache(root: &Path) -> Option<(&'static str, String)> {
+/// A cache is from before a file this run wrote, and from before a file an
+/// earlier run added that is newer than the cache (a cache a CI job
+/// restored, a patch applied by a release that left the cache). bootsnap
+/// lists a gem directory once, so a cache it wrote before the file never
+/// gains it.
+///
+/// `None` when `added` is empty; when the lock bundler loads holds bootsnap
+/// 1.17.1 or later, or no bootsnap; and when there is nothing to say: no
+/// cache was removed and either no file was written by this run or the
+/// bootsnap release is not known.
+pub async fn clear_stale_load_path_cache(
+    root: &Path,
+    added: &[AddedFile],
+) -> Option<(&'static str, String)> {
     let cache_dir = std::env::var_os("BOOTSNAP_CACHE_DIR");
-    clear_stale_load_path_cache_with_env(root, cache_dir.as_deref()).await
+    clear_stale_load_path_cache_with_env(root, added, cache_dir.as_deref()).await
 }
 
 /// [`clear_stale_load_path_cache`] with `BOOTSNAP_CACHE_DIR` passed
 /// explicitly (hermetic tests).
 pub(crate) async fn clear_stale_load_path_cache_with_env(
     root: &Path,
+    added: &[AddedFile],
     cache_dir_env: Option<&OsStr>,
 ) -> Option<(&'static str, String)> {
+    if added.is_empty() {
+        return None;
+    }
     let locked = locked_bootsnap(root).await;
     let version = match &locked {
         Locked::Version(version) if is_safe(version) => return None,
@@ -72,14 +115,33 @@ pub(crate) async fn clear_stale_load_path_cache_with_env(
         Locked::Unknown => None,
     };
 
+    let wrote = added.iter().any(|file| file.written);
+    // The newest file an earlier run added.
+    let mut newest_held = None;
+    for file in added.iter().filter(|file| !file.written) {
+        let modified = tokio::fs::metadata(&file.path)
+            .await
+            .and_then(|m| m.modified())
+            .ok();
+        newest_held = newest_held.max(modified);
+    }
+
     let mut removed = Vec::new();
     let mut failed = Vec::new();
     for path in load_path_caches(root, cache_dir_env) {
         // bootsnap writes a regular file. Anything else is not its cache.
-        let is_file = tokio::fs::symlink_metadata(&path)
+        let Some(meta) = tokio::fs::symlink_metadata(&path)
             .await
-            .is_ok_and(|m| m.is_file());
-        if !is_file {
+            .ok()
+            .filter(|m| m.is_file())
+        else {
+            continue;
+        };
+        let stale = wrote
+            || newest_held
+                .zip(meta.modified().ok())
+                .is_some_and(|(file, cache)| file > cache);
+        if !stale {
             continue;
         }
         match tokio::fs::remove_file(&path).await {
@@ -88,7 +150,10 @@ pub(crate) async fn clear_stale_load_path_cache_with_env(
             Err(e) => failed.push(format!("{} ({e})", path.display())),
         }
     }
-    if version.is_none() && removed.is_empty() && failed.is_empty() {
+    // A cache elsewhere is worth naming only for a file this run wrote
+    // into a project whose bootsnap is known to fail over one.
+    let elsewhere = wrote && version.is_some();
+    if removed.is_empty() && failed.is_empty() && !elsewhere {
         return None;
     }
 
@@ -122,7 +187,7 @@ enum Locked {
     Version(String),
     /// The lock was read and does not hold bootsnap.
     Absent,
-    /// No lock socket-patch reads, or one it could not read.
+    /// No lock socket-patch reads, or one that lists no gem.
     Unknown,
 }
 
@@ -134,9 +199,16 @@ async fn locked_bootsnap(root: &Path) -> Locked {
     let Ok(text) = view.read_text(lock).await else {
         return Locked::Unknown;
     };
-    // A lock can hold one release of a gem; were it to list two, the
-    // older decides.
-    crate::formats::gem::locked_specs(&text)
+    // Every source section: a bootsnap taken from git or a path is loaded
+    // all the same.
+    let specs = crate::formats::gem::listed_specs(&text);
+    if specs.is_empty() {
+        // Not a lock this can read anything from (empty, cut short).
+        return Locked::Unknown;
+    }
+    // A lock holds one release of a gem; were it to list two, the older
+    // decides.
+    specs
         .into_iter()
         .filter(|(name, _)| *name == "bootsnap")
         .map(|(_, version)| version)
@@ -193,6 +265,8 @@ fn load_path_caches(root: &Path, cache_dir_env: Option<&OsStr>) -> Vec<PathBuf> 
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, SystemTime};
+
     use super::*;
 
     fn lock(bootsnap: Option<&str>) -> String {
@@ -206,6 +280,16 @@ mod tests {
         format!(
             "GEM\n  remote: https://rubygems.org/\n  specs:\n{specs}\nPLATFORMS\n  ruby\n\n\
              DEPENDENCIES\n{deps}\nBUNDLED WITH\n   2.5.22\n"
+        )
+    }
+
+    /// A lock that takes bootsnap from a git source.
+    fn git_lock(version: &str) -> String {
+        format!(
+            "GIT\n  remote: https://github.com/Shopify/bootsnap.git\n  revision: \
+             0123456789abcdef0123456789abcdef01234567\n  tag: v{version}\n  specs:\n    \
+             bootsnap ({version})\n      msgpack (~> 1.2)\n\n{}",
+            lock(None).replace("DEPENDENCIES\n", "DEPENDENCIES\n  bootsnap!\n")
         )
     }
 
@@ -226,8 +310,38 @@ mod tests {
         cache
     }
 
+    /// A file this run wrote. Its path is never read.
+    fn written() -> Vec<AddedFile> {
+        vec![AddedFile {
+            path: PathBuf::from("lib/a/guard.rb"),
+            written: true,
+        }]
+    }
+
+    /// A file on disk that an earlier run added, last modified `age` ago.
+    fn held(root: &Path, age: Duration) -> Vec<AddedFile> {
+        let path = root.join("guard.rb");
+        std::fs::write(&path, b"# added").unwrap();
+        set_age(&path, age);
+        vec![AddedFile {
+            path,
+            written: false,
+        }]
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
     #[test]
-    fn only_a_gem_write_of_a_new_file_counts() {
+    fn only_a_new_file_of_a_gem_counts() {
         let files: HashMap<String, PatchFileInfo> = [("lib/a.rb", "aa"), ("lib/a/guard.rb", "")]
             .into_iter()
             .map(|(key, before)| {
@@ -242,17 +356,32 @@ mod tests {
             })
             .collect();
         let both = ["lib/a.rb".to_string(), "lib/a/guard.rb".to_string()];
-        assert!(adds_a_gem_file("pkg:gem/a@1.0.0", &files, &both));
-        assert!(adds_a_gem_file(
-            "pkg:gem/a@1.0.0?platform=ruby",
-            &files,
-            &both[1..]
-        ));
-        // The changed file alone, a run that wrote nothing, another
+        let dir = Path::new("gems/a-1.0.0");
+        let guard = |written| AddedFile {
+            path: dir.join("lib/a/guard.rb"),
+            written,
+        };
+        assert_eq!(
+            added_gem_files("pkg:gem/a@1.0.0", dir, &files, &both, []),
+            [guard(true)]
+        );
+        assert_eq!(
+            added_gem_files(
+                "pkg:gem/a@1.0.0?platform=ruby",
+                dir,
+                &files,
+                &[],
+                ["lib/a.rb", "lib/a/guard.rb"]
+            ),
+            [guard(false)]
+        );
+        // The changed file alone, a run that met nothing, another
         // ecosystem.
-        assert!(!adds_a_gem_file("pkg:gem/a@1.0.0", &files, &both[..1]));
-        assert!(!adds_a_gem_file("pkg:gem/a@1.0.0", &files, &[]));
-        assert!(!adds_a_gem_file("pkg:npm/a@1.0.0", &files, &both));
+        assert!(
+            added_gem_files("pkg:gem/a@1.0.0", dir, &files, &both[..1], ["lib/a.rb"]).is_empty()
+        );
+        assert!(added_gem_files("pkg:gem/a@1.0.0", dir, &files, &[], []).is_empty());
+        assert!(added_gem_files("pkg:npm/a@1.0.0", dir, &files, &both, []).is_empty());
     }
 
     #[test]
@@ -269,19 +398,24 @@ mod tests {
 
     #[tokio::test]
     async fn removes_the_cache_of_an_old_bootsnap_and_says_so() {
-        for version in ["1.9.4", "1.16.0", "1.17.0"] {
+        for lock_text in [
+            lock(Some("1.9.4")),
+            lock(Some("1.16.0")),
+            lock(Some("1.17.0")),
+            git_lock("1.16.0"),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
-            let cache = project(tmp.path(), Some(&lock(Some(version))));
-            let (code, detail) = clear_stale_load_path_cache_with_env(tmp.path(), None)
+            let cache = project(tmp.path(), Some(&lock_text));
+            let (code, detail) = clear_stale_load_path_cache_with_env(tmp.path(), &written(), None)
                 .await
                 .expect("a warning");
             assert_eq!(code, STALE_CACHE_CODE);
-            assert!(!cache.exists(), "{version}: the stale cache is removed");
+            assert!(!cache.exists(), "the stale cache is removed:\n{lock_text}");
             assert!(
                 cache.parent().unwrap().join("compile-cache-iseq").is_dir(),
                 "the compiled-code cache stays"
             );
-            assert!(detail.contains(&format!("bootsnap {version}")), "{detail}");
+            assert!(detail.contains("the project's bootsnap 1."), "{detail}");
             assert!(
                 detail.contains(&format!("Removed {}", cache.display())),
                 "{detail}"
@@ -291,49 +425,104 @@ mod tests {
     }
 
     /// No cache in the project: the copies elsewhere (a CI cache, another
-    /// host) are still named.
+    /// host) are still named for a file this run wrote.
     #[tokio::test]
-    async fn an_old_bootsnap_with_no_cache_here_still_warns() {
+    async fn an_old_bootsnap_with_no_cache_here_still_warns_of_a_write() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = project(tmp.path(), Some(&lock(Some("1.16.0"))));
         std::fs::remove_file(&cache).unwrap();
-        let (_, detail) = clear_stale_load_path_cache_with_env(tmp.path(), None)
+        let (_, detail) = clear_stale_load_path_cache_with_env(tmp.path(), &written(), None)
             .await
             .expect("a warning");
         assert!(!detail.contains("Removed"), "{detail}");
         assert!(detail.contains("Delete any other copy"), "{detail}");
+        // A run that wrote nothing has nothing to say there.
+        let held = held(tmp.path(), HOUR);
+        assert_eq!(
+            clear_stale_load_path_cache_with_env(tmp.path(), &held, None).await,
+            None
+        );
+    }
+
+    /// A file an earlier run added: a cache older than it is from before
+    /// the patch (a CI job restored it, an older release left it), and one
+    /// bootsnap wrote since lists the file.
+    #[tokio::test]
+    async fn a_file_added_earlier_decides_by_the_age_of_the_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = project(tmp.path(), Some(&lock(Some("1.16.0"))));
+        let held = held(tmp.path(), HOUR);
+
+        set_age(&cache, HOUR / 2);
+        assert_eq!(
+            clear_stale_load_path_cache_with_env(tmp.path(), &held, None).await,
+            None,
+            "a cache written after the file is kept"
+        );
+        assert!(cache.exists());
+
+        set_age(&cache, HOUR * 2);
+        let (_, detail) = clear_stale_load_path_cache_with_env(tmp.path(), &held, None)
+            .await
+            .expect("a warning");
+        assert!(!cache.exists(), "a cache from before the file is removed");
+        assert!(detail.contains("Removed"), "{detail}");
     }
 
     #[tokio::test]
     async fn a_bootsnap_that_falls_back_keeps_its_cache() {
-        for locked in [Some("1.17.1"), Some("1.26.2"), None] {
+        for lock_text in [
+            lock(Some("1.17.1")),
+            lock(Some("1.26.2")),
+            git_lock("1.18.0"),
+            lock(None),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
-            let cache = project(tmp.path(), Some(&lock(locked)));
+            let cache = project(tmp.path(), Some(&lock_text));
             assert_eq!(
-                clear_stale_load_path_cache_with_env(tmp.path(), None).await,
+                clear_stale_load_path_cache_with_env(tmp.path(), &written(), None).await,
                 None,
-                "{locked:?}"
+                "{lock_text}"
             );
-            assert!(cache.exists(), "{locked:?}: the cache is left alone");
+            assert!(cache.exists(), "the cache is left alone:\n{lock_text}");
         }
     }
 
-    /// No lock to read the version from: a cache that is there is removed,
-    /// and a project without one hears nothing.
     #[tokio::test]
-    async fn without_a_lock_the_cache_decides() {
+    async fn no_added_file_touches_nothing() {
         let tmp = tempfile::tempdir().unwrap();
-        let cache = project(tmp.path(), None);
-        let (_, detail) = clear_stale_load_path_cache_with_env(tmp.path(), None)
-            .await
-            .expect("a warning");
-        assert!(!cache.exists());
-        assert!(detail.contains("Removed"), "{detail}");
+        let cache = project(tmp.path(), Some(&lock(Some("1.16.0"))));
         assert_eq!(
-            clear_stale_load_path_cache_with_env(tmp.path(), None).await,
-            None,
-            "nothing left to remove"
+            clear_stale_load_path_cache_with_env(tmp.path(), &[], None).await,
+            None
         );
+        assert!(cache.exists());
+    }
+
+    /// No lock to read the release from, or one that lists nothing: a
+    /// cache that is there is removed, and a project without one hears
+    /// nothing.
+    #[tokio::test]
+    async fn without_a_readable_lock_the_cache_decides() {
+        for lock_text in [
+            None,
+            Some(""),
+            Some("GEM\n  remote: https://rubygems.org/\n"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = project(tmp.path(), lock_text);
+            let (_, detail) = clear_stale_load_path_cache_with_env(tmp.path(), &written(), None)
+                .await
+                .expect("a warning");
+            assert!(!cache.exists(), "{lock_text:?}");
+            assert!(detail.contains("Removed"), "{detail}");
+            assert!(!detail.contains("the project's bootsnap"), "{detail}");
+            assert_eq!(
+                clear_stale_load_path_cache_with_env(tmp.path(), &written(), None).await,
+                None,
+                "nothing left to remove"
+            );
+        }
     }
 
     #[tokio::test]
@@ -347,10 +536,13 @@ mod tests {
         std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
         std::fs::write(&moved, b"stale").unwrap();
 
-        let (_, detail) =
-            clear_stale_load_path_cache_with_env(tmp.path(), Some(elsewhere.path().as_os_str()))
-                .await
-                .expect("a warning");
+        let (_, detail) = clear_stale_load_path_cache_with_env(
+            tmp.path(),
+            &written(),
+            Some(elsewhere.path().as_os_str()),
+        )
+        .await
+        .expect("a warning");
         for cache in [&default, &old_layout, &moved] {
             assert!(!cache.exists(), "{} is removed", cache.display());
             assert!(detail.contains(&cache.display().to_string()), "{detail}");
@@ -364,7 +556,7 @@ mod tests {
         let cache = project(tmp.path(), Some(&lock(Some("1.16.0"))));
         std::fs::remove_file(&cache).unwrap();
         std::fs::create_dir(&cache).unwrap();
-        let (_, detail) = clear_stale_load_path_cache_with_env(tmp.path(), None)
+        let (_, detail) = clear_stale_load_path_cache_with_env(tmp.path(), &written(), None)
             .await
             .expect("a warning");
         assert!(cache.is_dir());
