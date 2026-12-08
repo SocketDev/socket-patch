@@ -261,18 +261,7 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
                 if !(paren || depth > 0 || matches!(last, b',' | b'\\')) {
                     // A line ending on an operator or a label goes on too,
                     // but where it ends is not followed here.
-                    let code = masked[..i].trim_end();
-                    let label = code.ends_with(':')
-                        && !code.ends_with("::")
-                        && code[..code.len() - 1]
-                            .bytes()
-                            .next_back()
-                            .is_some_and(|c| is_ident_byte(c) || matches!(c, b'"' | b'\''));
-                    if label
-                        || ["=>", "||", "&&", "+", "-", "*", "=", "."]
-                            .iter()
-                            .any(|op| code.ends_with(op))
-                    {
+                    if leaves_expression_open(&masked[..i]) {
                         problem.get_or_insert_with(|| {
                             "its last line ends in the middle of an expression".into()
                         });
@@ -335,6 +324,16 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
                     _ => true,
                 };
             if bare && depth == 0 && !paren {
+                // After a label or an operator the word starts a value
+                // (`require: if x then "a" else "b" end`): it is an
+                // expression among the arguments, and where it ends is not
+                // followed here.
+                if MODIFIERS.contains(&word) && complete && leaves_expression_open(&masked[..i]) {
+                    problem.get_or_insert_with(|| {
+                        format!("an `{word}` expression is among its arguments")
+                    });
+                    break;
+                }
                 if MODIFIERS.contains(&word) && complete {
                     break;
                 }
@@ -428,6 +427,26 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
         args,
         problem,
     }))
+}
+
+/// Whether the masked code `code` stops in the middle of an expression: on
+/// a hash label (`require:`, `"require":`), on an operator that takes a
+/// right-hand side (`=>`, `||`, `+`, …) or on the `?` or `:` of a ternary.
+/// What follows is the rest of that expression, not a new statement and
+/// not a statement modifier.
+fn leaves_expression_open(code: &str) -> bool {
+    let code = code.trim_end();
+    let before = |n: usize| code[..code.len() - n].bytes().next_back();
+    let label = code.ends_with(':')
+        && !code.ends_with("::")
+        && before(1).is_some_and(|c| is_ident_byte(c) || matches!(c, b'"' | b'\''));
+    let ternary = (code.ends_with('?') || code.ends_with(':'))
+        && before(1).is_some_and(|c| matches!(c, b' ' | b'\t'));
+    label
+        || ternary
+        || ["=>", "||", "&&", "+", "-", "*", "=", "."]
+            .iter()
+            .any(|op| code.ends_with(op))
 }
 
 /// Whether a literal of `text` (the `x` runs of `masked`) holds an
@@ -1035,6 +1054,10 @@ mod tests {
             "gem \"rack\", \"2.2.3\", require: until ENV[\"X\"] do break false end\n",
             "gem \"rack\", \"2.2.3\", require: ENV[\"X\"] || if ENV[\"Y\"] then \"rack/y\" end\n",
             "gem \"rack\", \"2.\" + if ENV[\"X\"] then \"2.3\" else \"2.4\" end\n",
+            "gem \"rack\", require: ENV[\"X\"] ? \"rack/x\" : if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", require: ENV[\"X\"] ? if ENV[\"Y\"] then \"rack/y\" end : false\n",
+            "gem \"rack\", require: ENV[\"X\"] ?\n  \"rack/x\" : false\n",
+            "gem \"rack\", require: ENV[\"X\"] ? \"rack/x\" :\n  false\n",
         ] {
             let decl = one(text);
             if decl.problem.is_none() {
