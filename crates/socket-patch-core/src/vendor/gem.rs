@@ -12772,6 +12772,163 @@ mod tests {
         assert!(matches!(plan, GemfilePlan::Append { .. }));
     }
 
+    /// #2518: bundler takes a trailing Hash as the call's options, however
+    /// it is written. The rewrite keeps `key: value` arguments and drops the
+    /// rest as version requirements, so a `{ … }` literal or a name that
+    /// holds the options would lose `require: false`, `group:` and
+    /// `platforms:` while `vendor` reports success. Each is refused before
+    /// any write, and the refusal names the spelling that works.
+    #[tokio::test]
+    async fn a_trailing_options_hash_is_refused_not_dropped() {
+        for decl in [
+            "gem \"rack\", \"~> 3.1\", { require: false }",
+            "gem \"rack\", \"~> 3.1\", { :require => false }",
+            "gem \"rack\", \"~> 3.1\", { \"require\" => false }",
+            "gem \"rack\", \"~> 3.1\", { platforms: :jruby }",
+            "gem \"rack\", \"~> 3.1\", { require: false } # web",
+            "gem \"rack\", \"~> 3.1\", OPTS",
+            "gem \"rack\", \"~> 3.1\", OPTS # web",
+            "gem \"rack\", \"~> 3.1\", opts;",
+        ] {
+            for nl in ["\n", "\r\n"] {
+                let gemfile = format!(
+                    "source \"https://rubygems.org\"{nl}{nl}OPTS = {{ require: false, group: :web }}{nl}opts = OPTS{nl}{decl}{nl}"
+                );
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+                let (code, detail) =
+                    unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+                assert_eq!(code, "gemfile_declaration_not_editable", "{decl}");
+                assert!(detail.contains("options"), "{decl}: {detail}");
+                assert!(
+                    detail.contains("`key: value` arguments"),
+                    "{decl}: names the spelling that is kept: {detail}"
+                );
+                // Hosted mode refuses the same line, so it is not named.
+                assert_names_other_modes(&detail, &["agent"]);
+                assert!(!root.join(".socket").exists(), "{decl}");
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    gemfile,
+                    "{decl}: the Gemfile is untouched"
+                );
+            }
+        }
+
+        // A hash as the only argument: the lock's entry has no requirement.
+        let lock = LOCK_DIRECT.replace("  rack (~> 3.1)\n", "  rack\n");
+        for decl in [
+            "gem \"rack\", { require: false, group: :test }",
+            "gem \"rack\", OPTS",
+        ] {
+            let gemfile =
+                format!("source \"https://rubygems.org\"\n\nOPTS = {{ group: :test }}\n{decl}\n");
+            let (_tmp, root, installed, blobs, record) = fixture(&gemfile, &lock).await;
+            let (code, detail) =
+                unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert_eq!(code, "gemfile_declaration_not_editable", "{decl}");
+            assert!(detail.contains("options"), "{decl}: {detail}");
+            assert!(!root.join(".socket").exists(), "{decl}");
+        }
+    }
+
+    /// #2518 (and #847): a last argument that is not a literal is still a
+    /// version requirement, dropped for the exact pin, when the lock shows
+    /// one requirement for each positional argument; and options written
+    /// as `key: value` or `**opts` are kept, as before.
+    #[tokio::test]
+    async fn a_trailing_requirement_the_lock_shows_is_still_rewritten() {
+        let rel = copy_rel();
+        let two = LOCK_DIRECT.replace("  rack (~> 3.1)\n", "  rack (~> 3.1, >= 3.1.2)\n");
+        for (decl, lock, want) in [
+            (
+                "gem \"rack\", RACK_VERSION",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\""),
+            ),
+            (
+                "gem \"rack\", ENV.fetch(\"RACK\", \"~> 3.1\") # pinned",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\" # pinned"),
+            ),
+            (
+                "gem \"rack\", \">= 3.1.2\", RACK_VERSION",
+                two.as_str(),
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\""),
+            ),
+            (
+                "gem \"rack\", RACK_VERSION, require: false",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\", require: false"),
+            ),
+            (
+                "gem \"rack\", \"~> 3.1\", **OPTS",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\", **OPTS"),
+            ),
+            (
+                "gem \"rack\", \"~> 3.1\", :require => false",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\", :require => false"),
+            ),
+        ] {
+            let gemfile = format!(
+                "source \"https://rubygems.org\"\n\nRACK_VERSION = \"~> 3.1\"\nOPTS = {{ require: false }}\n{decl}\n"
+            );
+            let (_tmp, root, installed, blobs, record) = fixture(&gemfile, lock).await;
+            let (result, _entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{decl}: {:?}", result.error);
+            let after = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+            assert!(
+                after.lines().any(|line| line == want),
+                "{decl}: want {want:?} in\n{after}"
+            );
+        }
+
+        // The same last argument with a lock that does not account for it
+        // (two positional arguments, one requirement): it may be the
+        // options, so the line is refused.
+        let gemfile =
+            "source \"https://rubygems.org\"\n\nV = \"~> 3.1\"\ngem \"rack\", \">= 3.1.2\", V\n";
+        let (_tmp, root, installed, blobs, record) = fixture(gemfile, LOCK_DIRECT).await;
+        let (code, detail) =
+            unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert_eq!(code, "gemfile_declaration_not_editable");
+        assert!(detail.contains("`V`"), "{detail}");
+    }
+
+    /// #2518: a `gem` line inside a `=begin` block, a heredoc body or the
+    /// `__END__` section is not a declaration. Rewriting it edits a comment
+    /// and leaves the lock naming a dependency the Gemfile does not have,
+    /// so a frozen install fails. Such a line is not read: the gem is one
+    /// the Gemfile does not declare, and the managed block is appended.
+    #[test]
+    fn plan_gemfile_edit_reads_only_code() {
+        let rel = copy_rel();
+        for gemfile in [
+            "source \"https://rubygems.org\"\n\n=begin\ngem \"rack\", \"~> 3.1\"\n=end\ngem \"rack-test\"\n",
+            "source \"https://rubygems.org\"\r\n\r\n=begin\r\ngem \"rack\", \"~> 3.1\"\r\n=end\r\ngem \"rack-test\"\r\n",
+            "NOTE = <<~TEXT\ngem \"rack\", \"~> 3.1\"\nTEXT\ngem \"rack-test\"\n",
+            "gem \"rack-test\"\n__END__\ngem \"rack\", \"~> 3.1\"\n",
+            // A form the line grammar cannot parse, in a comment block.
+            "=begin\ngem(\"rack\")\ngem\"rack\"\n=end\ngem \"rack-test\"\n",
+        ] {
+            match plan_gemfile_edit(gemfile, "rack", "3.2.6", &rel) {
+                Ok(GemfilePlan::Append { .. }) => {}
+                Ok(_) => panic!("{gemfile:?}: a line that is not code was edited"),
+                Err(e) => panic!("{gemfile:?}: {e}"),
+            }
+        }
+        // The declaration next to such a line is still the one rewritten.
+        let gemfile = "=begin\ngem \"rack\", \"~> 2.0\"\n=end\ngem \"rack\", \"~> 3.1\"\n";
+        let Ok(GemfilePlan::Rewrite { original_line, .. }) =
+            plan_gemfile_edit(gemfile, "rack", "3.2.6", &rel)
+        else {
+            panic!("the one declaration that is code must rewrite");
+        };
+        assert_eq!(original_line, "gem \"rack\", \"~> 3.1\"");
+    }
+
     /// The Append splice on a Gemfile with NO trailing newline must insert
     /// one before the managed block — never concatenate onto the last line.
     #[tokio::test]
