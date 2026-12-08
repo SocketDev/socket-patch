@@ -25462,13 +25462,13 @@ mod tests {
                 "gem \"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end",
                 "rack",
                 "redirect_gem_unrecognized_declaration",
-                "an `if` expression is among its arguments",
+                "the keyword `if` starts an expression among its arguments",
             ),
             (
                 "gem \"rack\", \"2.2.3\", :require => unless ENV[\"X\"] then false end",
                 "rack (= 2.2.3)",
                 "redirect_gem_unrecognized_declaration",
-                "an `unless` expression is among its arguments",
+                "the keyword `unless` starts an expression among its arguments",
             ),
             (
                 "%w[rack].each { |name| gem name }",

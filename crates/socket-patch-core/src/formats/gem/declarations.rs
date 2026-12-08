@@ -330,7 +330,7 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
                 // followed here.
                 if MODIFIERS.contains(&word) && complete && leaves_expression_open(&masked[..i]) {
                     problem.get_or_insert_with(|| {
-                        format!("an `{word}` expression is among its arguments")
+                        format!("the keyword `{word}` starts an expression among its arguments")
                     });
                     break;
                 }
@@ -431,22 +431,38 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
 
 /// Whether the masked code `code` stops in the middle of an expression: on
 /// a hash label (`require:`, `"require":`), on an operator that takes a
-/// right-hand side (`=>`, `||`, `+`, …) or on the `?` or `:` of a ternary.
-/// What follows is the rest of that expression, not a new statement and
-/// not a statement modifier.
+/// right-hand side (`=>`, `||`, `+`, `!`, …) or on the `?` or `:` of a
+/// ternary. What follows is the rest of that expression, not a new
+/// statement and not a statement modifier. A `\` that carries the line on
+/// is looked through.
 fn leaves_expression_open(code: &str) -> bool {
-    let code = code.trim_end();
-    let before = |n: usize| code[..code.len() - n].bytes().next_back();
-    let label = code.ends_with(':')
-        && !code.ends_with("::")
-        && before(1).is_some_and(|c| is_ident_byte(c) || matches!(c, b'"' | b'\''));
-    let ternary = (code.ends_with('?') || code.ends_with(':'))
-        && before(1).is_some_and(|c| matches!(c, b' ' | b'\t'));
-    label
-        || ternary
-        || ["=>", "||", "&&", "+", "-", "*", "=", "."]
-            .iter()
-            .any(|op| code.ends_with(op))
+    let mut code = code.trim_end();
+    while let Some(carried) = code.strip_suffix('\\') {
+        code = carried.trim_end();
+    }
+    let Some(last) = code.bytes().next_back() else {
+        return false;
+    };
+    let before = code[..code.len() - 1].bytes().next_back();
+    let apart = matches!(before, Some(b' ' | b'\t'));
+    let closer = matches!(before, Some(b']' | b')'));
+    let quote = matches!(before, Some(b'"' | b'\''));
+    match last {
+        b'+' | b'-' | b'*' | b'=' | b'.' => true,
+        // `||` and `&&`.
+        b'|' | b'&' if before == Some(last) => true,
+        b'>' if before == Some(b'=') => true,
+        // A label, or a ternary's `:` (`x ? a : b`, `x ? [a]: b`); not `Foo::`.
+        b':' if !code.ends_with("::") => {
+            apart || closer || quote || before.is_some_and(is_ident_byte)
+        }
+        // A ternary's `?`; a predicate's (`x.empty?`) follows an identifier.
+        b'?' => apart || closer || quote,
+        // The same byte closes a `%w<…>`, `%w|…|` or `/…/` literal, right
+        // after its body: only one that stands apart is an operator.
+        b'!' | b'|' | b'&' | b'<' | b'>' | b'%' | b'/' | b'^' | b'~' => apart,
+        _ => false,
+    }
 }
 
 /// Whether a literal of `text` (the `x` runs of `masked`) holds an
@@ -1057,6 +1073,19 @@ mod tests {
             "gem \"rack\", require: ENV[\"X\"] ? \"rack/x\" : if ENV[\"Y\"] then \"rack/y\" end\n",
             "gem \"rack\", require: ENV[\"X\"] ? if ENV[\"Y\"] then \"rack/y\" end : false\n",
             "gem \"rack\", require: ENV[\"X\"] ?\n  \"rack/x\" : false\n",
+            "gem \"rack\", require: ENV[\"X\"]?\n  \"rack/x\" : false\n",
+            "gem \"rack\", require: ENV[\"X\"]? if ENV[\"Y\"] then \"rack/y\" end : false\n",
+            "gem \"rack\", require: ENV[\"X\"] ? [\"a\"]: if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", require: !if ENV[\"X\"] then true end\n",
+            "gem \"rack\", require: ENV[\"A\"] | if ENV[\"X\"] then true end\n",
+            "gem \"rack\", require: ENV[\"A\"] & if ENV[\"X\"] then true end\n",
+            "gem \"rack\", require: RUBY_VERSION > if ENV[\"X\"] then \"3\" else \"4\" end\n",
+            "gem \"rack\", require: RUBY_VERSION < if ENV[\"X\"] then \"3\" else \"4\" end\n",
+            "gem \"rack\", require: ENV[\"A\"] % if ENV[\"X\"] then 1 else 2 end\n",
+            "gem \"rack\", require: ENV[\"A\"] ^ if ENV[\"X\"] then true end\n",
+            "gem \"rack\", require: \\\n  if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", require: \\\r\n  if ENV[\"X\"] then \"rack/x\" else \"rack\" end\r\n",
+            "gem \"rack\", require: ENV[\"X\"] || \\\n  if ENV[\"Y\"] then \"rack/y\" end\n",
             "gem \"rack\", require: ENV[\"X\"] ? \"rack/x\" :\n  false\n",
         ] {
             let decl = one(text);
@@ -1073,7 +1102,7 @@ mod tests {
             one("gem \"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n")
                 .problem
                 .as_deref(),
-            Some("an `if` expression is among its arguments")
+            Some("the keyword `if` starts an expression among its arguments")
         );
 
         // A real modifier after a complete argument still ends the call,
@@ -1090,6 +1119,30 @@ mod tests {
             (
                 "gem \"rack\", require: ENV[\"X\"] ? \"a\" : \"b\" if true\n",
                 "gem \"rack\", require: ENV[\"X\"] ? \"a\" : \"b\", source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w<rack rack/lint> if true\n",
+                "gem \"rack\", require: %w<rack rack/lint>, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w|rack rack/lint| if true\n",
+                "gem \"rack\", require: %w|rack rack/lint|, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w! rack ! if true\n",
+                "gem \"rack\", require: %w! rack !, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: defined?(JRUBY_VERSION) if true\n",
+                "gem \"rack\", require: defined?(JRUBY_VERSION), source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: !ENV[\"X\"].nil? if true\n",
+                "gem \"rack\", require: !ENV[\"X\"].nil?, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", \"2.2.3\" \\\n  if ENV[\"X\"]\n",
+                "gem \"rack\", \"2.2.3\", source: \"URL\" \\\n  if ENV[\"X\"]\n",
             ),
             (
                 "gem \"rack\", platforms: :ruby if RUBY_ENGINE == \"ruby\"\n",
