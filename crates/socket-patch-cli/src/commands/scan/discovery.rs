@@ -1675,7 +1675,7 @@ mod tests {
                 "ecosystem": "npm",
                 "basePurl": "pkg:npm/left-pad@1.3.0",
                 "uuid": VENDORED_UUID,
-                "artifact": {"path": format!(".socket/vendor/npm/{VENDORED_UUID}/left-pad-1.3.0/node_modules/left-pad"), "sha256": ""},
+                "artifact": {"path": format!(".socket/vendor/npm/{VENDORED_UUID}/left-pad-1.3.0.tgz"), "sha256": ""},
                 "wiring": [],
             }))
             .unwrap();
@@ -1809,7 +1809,7 @@ mod tests {
     async fn ledger_supplement_keeps_wired_and_undecidable_entries() {
         for lock in [
             Some(npm_lock_resolving(&format!(
-                "file:.socket/vendor/npm/{VENDORED_UUID}/left-pad-1.3.0/node_modules/left-pad"
+                "file:.socket/vendor/npm/{VENDORED_UUID}/left-pad-1.3.0.tgz"
             ))),
             None,
         ] {
