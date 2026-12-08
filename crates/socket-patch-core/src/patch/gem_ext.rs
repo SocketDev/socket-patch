@@ -5429,7 +5429,9 @@ pub struct AnotherBuild<'f> {
 /// asked for more when the copy's gemspec names another one. It is not
 /// the copy's when
 ///
-/// - it replaces a file the copy does not hold, or
+/// - it replaces a file the copy does not hold (an entry that fixes a
+///   file's permissions alone does not count: the engine leaves it out
+///   where the file is absent), or
 /// - it brings compiled code (a shared library, a jar or a class file)
 ///   the copy does not hold as recorded: a replaced one with neither
 ///   side's content, an added one that is absent or has other content.
@@ -5474,10 +5476,27 @@ pub async fn another_builds_record<'f>(
         let compiled = is_library_name(leaf_of(path), None) || is_compiled_jvm_code(path);
         let verify = verify_file_patch(pkg_path, name, info).await;
         let absent = match verify.status {
-            VerifyStatus::NotFound => true,
+            // The verifier says so of a file it could not read and of an
+            // unsafe key as well: those are the engine's to report. So
+            // is an entry that fixes the permissions alone of a file the
+            // copy does not hold, which the engine leaves out.
+            VerifyStatus::NotFound => {
+                let missing = is_safe_relative_subpath(path)
+                    && matches!(
+                        tokio::fs::symlink_metadata(copy.gem_dir.join(path)).await,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    );
+                if !missing || info.is_permissions_only() {
+                    continue;
+                }
+                true
+            }
             // A file the record adds, which the verifier calls writable
-            // whether it is there or not.
-            VerifyStatus::Ready if compiled && info.before_hash.is_empty() => {
+            // whether it is there or not. One that holds the patch with
+            // other permission bits is held as recorded.
+            VerifyStatus::Ready
+                if compiled && info.before_hash.is_empty() && !verify.permissions_only =>
+            {
                 verify.current_hash.is_none()
             }
             VerifyStatus::HashMismatch if compiled => false,
@@ -9117,6 +9136,42 @@ mod tests {
             another_builds_record(&copy.gem_dir, linux, &edited).await,
             None
         );
+
+        // Nor is what the engine reports itself or leaves out: a path
+        // that cannot be read as a file, an unsafe key, and an entry that
+        // fixes the permissions alone of a file the copy does not hold.
+        use crate::manifest::schema::FileMode;
+        let mode_only = PatchFileInfo {
+            before_hash: "a".repeat(64),
+            after_hash: "a".repeat(64),
+            mode: Some(FileMode::parse("0755").unwrap()),
+        };
+        for (path, info) in [
+            ("lib/a", replaces(b"a directory there")),
+            ("../../outside.rb", replaces(b"x")),
+            ("script/absent", mode_only),
+        ] {
+            let record = with(path, info);
+            assert_eq!(
+                another_builds_record(&copy.gem_dir, linux, &record).await,
+                None,
+                "{path}"
+            );
+        }
+        // An added binary that holds the patch with a write bit its
+        // entry does not grant is held as recorded.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let held = copy.gem_dir.join("lib/a/3.4/a.bundle");
+            std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o775)).unwrap();
+            let loose = PatchFileInfo {
+                before_hash: String::new(),
+                after_hash: compute_git_sha256_from_bytes(PREBUILT),
+                mode: Some(FileMode::parse("0755").unwrap()),
+            };
+            assert_eq!(told(with("lib/a/3.4/a.bundle", loose)).await, None);
+        }
 
         // Not asked: the copy's own record (`-gnu` or not is one
         // platform), the ruby-platform record, a dir with no gemspec to

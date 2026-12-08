@@ -1382,9 +1382,12 @@ lists that gem's own binaries; compiled code is one build's alone, so not even a
 adds is written into another build's copy. Other content in a file both builds hold (an edit, an
 earlier patch) is no such sign: that copy is matched and reported as before, by the first
 replaced file and the mismatch policy. A record of another build that lists shared files alone
-says the same of the copy as of its own, and is applied by content as before. `apply`,
-`apply --check`, `vex`, `rollback` and the download narrowing of `scan` and `get` (without
-`--all-releases`) share the rule; `apply --force` asks no file, here as elsewhere. A copy with no
+says the same of the copy as of its own, and is applied by content as before. A file the copy
+holds but that cannot be read, and an entry that fixes the permissions alone of a file the copy
+does not hold, are no such sign either. `apply`, `apply --check`, `vex` and the download narrowing
+of `scan` and `get` (without `--all-releases`) share the rule; `apply --force` asks no file, here
+as elsewhere. `rollback` selects records by it too, but a copy no record matches is still tried
+against every record of its release, as before, so that a copy it cannot restore is reported. A copy with no
 gemspec to name its build is matched by the first replaced file, as before. A record the rule
 keeps from a copy is reported as any record with no matching copy is: `package_not_installed`
 when another record was applied to the copy (what a manifest written with `scan --all-releases`
