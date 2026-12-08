@@ -1529,9 +1529,10 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// The other side of the same rule: a Yarn 1 or berry entry wired to a
-    /// tarball named after another package, or another version of its own,
-    /// is still diagnosed and wires nothing.
+    /// The other side of the same rule: a Yarn 1 or berry entry wired to
+    /// anything but the file the writer names after it is diagnosed and
+    /// wires nothing. The last five rows are names the guessing parser read
+    /// as the entry's own.
     #[tokio::test]
     async fn vendored_tarball_named_after_another_release_is_not_a_ref() {
         for (name, version, leaf) in [
@@ -1542,10 +1543,15 @@ mod tests {
             ("pad", "1.3.1-0", "left-pad-1.3.1-0.tgz"),
             ("@scope/pkg", "2.0.0-beta-3", "pkg-2.0.0-beta-3.tgz"),
             ("pkg", "2.0.0-beta-3", "@scope/pkg-2.0.0-beta-3.tgz"),
+            // Another spelling of the name.
+            ("left-pad", "1.3.0", "Left-Pad-1.3.0.tgz"),
             // Not a tarball: no extension, and the directory a vlt project
             // vendors, which no yarn.lock is wired to.
             ("left-pad", "1.3.1-0", "left-pad-1.3.1-0"),
             ("left-pad", "1.3.0", "left-pad-1.3.0/node_modules/left-pad"),
+            // A file of another name beside the artifact.
+            ("left-pad", "1.3.0", "left-pad-1.3.0?x.tgz"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0 .tgz"),
         ] {
             let case = format!("{name}@{version} wired to {leaf}");
             let rel = format!(".socket/vendor/npm/{UUID_A}/{leaf}");

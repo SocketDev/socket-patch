@@ -637,8 +637,9 @@ fn vendor_ref_with(s: &str, decorated: bool) -> Option<VendorRef> {
     let leaf = leaf.trim_end_matches('/');
     // A `%` in the leaf names two files: npm, yarn 1 and pnpm open the
     // literal one, pip's `file:` references the percent-decoded one, and
-    // the leaf-name checks decode it too (`%66oo-1.0.0.tgz` reads as
-    // `foo`). No vendor backend writes one, so it is no artifact of ours.
+    // a leaf-name check that parses the leaf ([`vendored_leaf_purl`])
+    // decodes it too. No vendor backend writes one, so it is no artifact
+    // of ours.
     if leaf.is_empty() || leaf.contains('%') || !is_safe_multi_segment(leaf) {
         return None;
     }
@@ -1165,10 +1166,11 @@ mod tests {
     /// A `%` in a vendored leaf names two files: the literal one for npm,
     /// yarn 1 and pnpm, and the percent-decoded one for pip's `file:`
     /// references (measured on npm 11.19.1, yarn 1.22.19, pnpm 10.34.1 and
-    /// pip 26.2.1). The leaf-name checks decode it, so `%66oo-1.0.0.tgz`
-    /// would pass for `foo` while the file hashed is the literal one. No
-    /// vendor backend writes such a leaf, so it is no vendored reference in
-    /// either leaf grammar.
+    /// pip 26.2.1). A leaf-name check that parses the leaf
+    /// ([`vendored_leaf_purl`]) decodes it, so a `%66oo-…` leaf would pass
+    /// for `foo` while the file hashed is the literal one. No vendor backend
+    /// writes such a leaf, so it is no vendored reference in either leaf
+    /// grammar.
     #[test]
     fn vendor_ref_rejects_a_percent_encoded_leaf() {
         let a = UUID;
@@ -1237,6 +1239,51 @@ mod tests {
             Some("pkg:cargo/serde@1.0.0")
         );
         assert_eq!(vendored_leaf_purl("npm", "not-a-tarball"), None);
+    }
+
+    /// The npm, pnpm and yarn readers' leaf rule: the artifact is the file
+    /// the npm backends name after the package, compared whole. A version
+    /// whose prerelease holds a `-` before a digit is that package's (the
+    /// split by guess read `left-pad-1.3.1-0.tgz` as `left-pad-1.3.1` at
+    /// `0`, #2539), and nothing else is: another ecosystem's dir, another
+    /// spelling, a directory, or a name the guess folded into this one.
+    #[test]
+    fn npm_vendored_tarball_names_only_the_writers_file() {
+        let vref = |eco: &str, leaf: &str| {
+            vendor_ref(&format!("file:.socket/vendor/{eco}/{UUID}/{leaf}")).expect(leaf)
+        };
+        for (name, version) in [
+            ("left-pad", "1.3.0"),
+            ("left-pad", "1.3.1-0"),
+            ("react", "19.0.0-rc-66855b96-20241106"),
+            ("@scope/pkg", "2.0.0-beta-3"),
+            ("pkg", "1.0.0+build-5"),
+        ] {
+            let leaf = tgz_rel_leaf(name, version);
+            assert!(
+                npm_vendored_tarball_names(&vref("npm", &leaf), name, version),
+                "{leaf}"
+            );
+            assert!(
+                !npm_vendored_tarball_names(&vref("cargo", &leaf), name, version),
+                "a cargo dir is no npm tarball: {leaf}"
+            );
+        }
+        for (name, version, leaf) in [
+            ("left-pad", "1.3.0", "Left-Pad-1.3.0.tgz"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0.TGZ"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0/node_modules/left-pad"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0?x.tgz"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0 .tgz"),
+            ("left-pad-1.3.1", "0", "left-pad-1.3.1-1.tgz"),
+            ("left-pad", "1.3.1", "left-pad-1.3.1-0.tgz"),
+            ("pkg", "2.0.0", "@scope/pkg-2.0.0.tgz"),
+        ] {
+            assert!(
+                !npm_vendored_tarball_names(&vref("npm", leaf), name, version),
+                "{name}@{version}: {leaf}"
+            );
+        }
     }
 
     #[test]

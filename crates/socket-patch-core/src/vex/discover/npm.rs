@@ -2352,11 +2352,10 @@ mod tests {
     }
 
     /// A vendored `resolved` whose tarball name carries a `%` is not a
-    /// reference: the leaf-name check would decode it (`%6ceft-pad` reads
-    /// as `left-pad`), and whether the file a package manager opens is the
-    /// literal or the decoded one differs by package manager, so one rule
-    /// refuses it for all (`vendor_ref`). The uuid stays recognized, so a
-    /// ledger entry for it is dead.
+    /// reference: whether the file a package manager opens is the literal
+    /// or the decoded one differs by package manager, so one rule refuses
+    /// it for all (`vendor_ref`). The uuid stays recognized, so a ledger
+    /// entry for it is dead.
     #[tokio::test]
     async fn percent_encoded_vendored_tarball_is_not_a_reference() {
         for (leaf, attested) in [
@@ -3995,10 +3994,11 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// The other side of the same rule: an entry wired to a tarball named
-    /// after another package, or after another version of its own, is still
-    /// diagnosed and wires nothing. Each row is a file name that differs
-    /// from the entry's own only around the prerelease.
+    /// The other side of the same rule: an entry wired to anything but the
+    /// file the writer names after it is diagnosed and wires nothing. The
+    /// last five rows are names the guessing parser read as the entry's
+    /// own: it took a directory, cut a `?…` off as a purl qualifier and
+    /// trimmed a space.
     #[tokio::test]
     async fn vendored_tarball_named_after_another_release_is_not_a_ref() {
         for (name, version, leaf) in [
@@ -4015,11 +4015,16 @@ mod tests {
             // The scope is part of the name.
             ("@scope/pkg", "2.0.0-beta-3", "pkg-2.0.0-beta-3.tgz"),
             ("pkg", "2.0.0-beta-3", "@scope/pkg-2.0.0-beta-3.tgz"),
-            // Not a tarball. The last row is the directory a vlt project
+            // Another spelling of the name.
+            ("left-pad", "1.3.0", "Left-Pad-1.3.0.tgz"),
+            // Not a tarball. The third row is the directory a vlt project
             // vendors, which no npm or pnpm lock is wired to.
             ("left-pad", "1.3.1-0", "left-pad-1.3.1-0"),
             ("left-pad", "1.3.1-0", "left-pad-1.3.1-0.tgz/package"),
             ("left-pad", "1.3.0", "left-pad-1.3.0/node_modules/left-pad"),
+            // A file of another name beside the artifact.
+            ("left-pad", "1.3.0", "left-pad-1.3.0?x.tgz"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0 .tgz"),
         ] {
             let case = format!("{name}@{version} wired to {leaf}");
             let rel = format!(".socket/vendor/npm/{UUID_B}/{leaf}");
@@ -4052,9 +4057,8 @@ mod tests {
                 let out = run(p).await;
                 assert!(out.refs.is_empty(), "{lock}, {case}: {:#?}", out.refs);
                 assert!(
-                    out.diagnostics
-                        .iter()
-                        .any(|d| d.code == DIAG_REF_INVALID && d.detail.contains("tarball")),
+                    out.diagnostics.iter().any(|d| d.code == DIAG_REF_INVALID
+                        && d.detail.contains("not that package's vendored npm tarball")),
                     "{lock}, {case}: {:#?}",
                     out.diagnostics
                 );
