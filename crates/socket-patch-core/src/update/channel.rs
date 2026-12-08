@@ -408,9 +408,10 @@ fn python_env_root(site_packages: &Path) -> Option<&Path> {
 }
 
 /// Whether uv made the virtualenv at `root`: its `pyvenv.cfg` has a `uv`
-/// key. An unreadable or absent file means no.
+/// key. An unreadable or absent file means no, and so does one that is
+/// not a regular file: a FIFO there must not hang the upgrade hint.
 fn made_by_uv(root: &Path) -> bool {
-    std::fs::read_to_string(root.join("pyvenv.cfg")).is_ok_and(|cfg| {
+    crate::utils::fs::read_regular_to_string_sync(&root.join("pyvenv.cfg")).is_ok_and(|cfg| {
         cfg.lines()
             .filter_map(|line| line.split_once('='))
             .any(|(key, _)| key.trim() == "uv")
@@ -1284,6 +1285,34 @@ mod tests {
         // made inside a tool's environment directory is still pip's.
         let nested = wheel_binary(&tool_env.join("sub"));
         assert_eq!(pypi(&nested), ("pip install --upgrade socket-patch", "pip"));
+    }
+
+    /// A FIFO planted as `pyvenv.cfg` reads as no uv marker instead of
+    /// blocking in `open` for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn pypi_hint_does_not_hang_on_a_fifo_pyvenv_cfg() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let env_root = tmp.path().join(".venv");
+        let binary = wheel_binary(&env_root);
+        let cfg = env_root.join("pyvenv.cfg");
+        let c_path = std::ffi::CString::new(cfg.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
+        assert_eq!(
+            rc,
+            0,
+            "mkfifo(2) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert!(!made_by_uv(&env_root));
+        let env = ChannelEnv::default();
+        assert_eq!(detect_channel(&binary, &env), InstallChannel::Pypi);
+        assert_eq!(
+            upgrade_hint_for(InstallChannel::Pypi, &binary, &env),
+            "pip install --upgrade socket-patch"
+        );
     }
 
     /// The Windows layout has no `python<X.Y>` level: the environment is
