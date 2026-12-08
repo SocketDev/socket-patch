@@ -968,6 +968,22 @@ run-level `warnings[]` entry under `--json` (detail names the registered path, t
 the remedy), and as one stderr `Warning: …` line otherwise (`apply` gates it on `!--silent`). A
 registration whose directory still exists is a working v4 setup and is not reported.
 
+An agent-mode `apply` (project mode, not `--dry-run`) that adds a file to an installed gem (a
+patch file with an empty `beforeHash`, written by this run) removes bootsnap's load path cache
+when the lock Bundler loads holds bootsnap older than 1.17.1, or when that lock cannot be read
+and a cache is there: `tmp/cache/bootsnap/load-path-cache` and the pre-1.5
+`tmp/cache/bootsnap-load-path-cache` under `--cwd`, and the same two under `BOOTSNAP_CACHE_DIR`
+when it is set. bootsnap lists an installed gem's files once, and up to 1.17.0 it fails to boot
+the app outside development mode (`cannot load such file`) for a file that list does not hold;
+it writes the cache again on the next boot. The run reports a `gem_bootsnap_cache_stale`
+run-level `warnings[]` entry under `--json` (detail names the locked bootsnap release, each
+removed file, a file it could not remove, and the two remedies for a cache it cannot see: delete
+it, or move bootsnap to 1.17.1 or later), and one stderr `Warning: …` line otherwise, gated on
+`!--silent`; the cache is removed under `--silent` too. The warning never changes the status or
+the exit code. A lock with bootsnap 1.17.1 or later, or with no bootsnap, is left alone; so are a
+patch that only changes files, a run that finds the files already patched, and a cache path that
+is not a regular file.
+
 Prefer hosted or vendored mode: their lockfile (and `.socket/vendor/`) edits are the persistence, so
 no Socket Patch install hook is needed. Agent mode (`scan --mode agent`, `get --mode agent`, `apply`) patches the installed tree
 in place, which the next package-manager install reverts; wire it into CI yourself:
