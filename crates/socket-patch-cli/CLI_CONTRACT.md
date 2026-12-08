@@ -2014,7 +2014,7 @@ writes nothing) and `gc.removedRegistryEntries` counts them; in a hosted-only pr
 has zeros for the `.socket/` sweeps, which did not run, and is absent when the project holds
 nothing of a route. A hosted-only project takes the apply lock only when there is an entry to
 remove on a wet run, so `.socket/` is never left behind. A file a routed scan created is deleted
-once it holds nothing else; a file of the user's keeps their bytes. Agent blob acquisition skips vendored records and lockfile-referenced UUIDs, so repairing a vendored project does not populate `.socket/blobs`. The one exception is a project that has such blobs committed under `.socket/blob/`: `repair` copies them (nothing is downloaded), see `legacy_blob_dir`.
+once it holds nothing else; a file of the user's keeps their bytes. Agent blob acquisition skips vendored records and lockfile-referenced UUIDs, so repairing a vendored project does not populate `.socket/blobs`. The one exception is a project that has such blobs committed under `.socket/blob/`: `repair` copies them (nothing is downloaded, and `--offline` copies too), see `legacy_blob_dir`. `apply` stages a vendored record's blobs like any other record's and so reads them from that folder with its advisory on every run; the copy is what ends the advisory. Pinned by `tests/repair/repair_vendor_failure_paths.rs` (`repair_copies_legacy_folder_blobs_of_a_vendored_record`), which also pins that the same project without the folder gets no `.socket/blobs`.
 
 ### Path convention + patch-UUID recovery (stable)
 

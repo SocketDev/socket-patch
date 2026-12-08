@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::envelope::{events, parse_json_envelope};
+use crate::common::envelope::{events, parse_json_envelope, warning_codes};
 use crate::common::{binary, git_sha256, hermetic_command};
 
 use wiremock::matchers::{method, path};
@@ -1292,6 +1292,122 @@ async fn repair_ecosystems_scope_skips_out_of_scope_entries() {
         "envelope={v}"
     );
     assert!(tgz.is_file(), "in-scope repair rebuilds the artifact");
+}
+
+// ───────────────────── legacy `.socket/blob/` folder ─────────────────────
+
+/// A legacy manifest-mode vendored project (its record is in the manifest,
+/// its ledger entry in sync with it) that also has the patch's files
+/// committed under `.socket/blob/`, the older folder name.
+///
+/// `repair` downloads nothing into `.socket/blobs/` for a vendored record:
+/// the committed artifact is the patch. The files under `.socket/blob/`
+/// are the one exception. `apply` stages a vendored record's files like
+/// any other, so it reads them from that folder and says so on every run;
+/// `repair` copies them (by the whole manifest, not the one it downloads
+/// by), which is what ends that advisory. Nothing is fetched, with
+/// `--offline` too, and the folder itself is left as it is.
+#[tokio::test]
+async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
+    let mock = MockServer::start().await;
+    mount_patch_api(&mock).await;
+    let tmp = tempfile::tempdir().unwrap();
+    write_fixture(
+        tmp.path(),
+        "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+        "sha512-orig==",
+    );
+    let tgz = vendor_project(tmp.path(), &mock.uri());
+    let tgz_bytes = std::fs::read(&tgz).unwrap();
+    to_legacy_manifest_mode(tmp.path());
+
+    let hash = git_sha256(AFTER);
+    let cached = tmp.path().join(".socket/blobs").join(&hash);
+    let apply_warns = |root: &Path| {
+        let (code, stdout, stderr) = run_cli(
+            root,
+            &mock.uri(),
+            &["apply", "--offline", "--ecosystems", "npm"],
+        );
+        assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+        warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string())
+    };
+
+    // Control: with no legacy folder the vendored record's files are not
+    // fetched, so `.socket/blobs/` stays out of the project.
+    let (code, stdout, stderr) = run_cli(tmp.path(), &mock.uri(), &["repair"]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    assert!(
+        !cached.exists(),
+        "repair must not download a vendored record's files: {stdout}"
+    );
+    assert!(
+        !warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string()),
+        "{stdout}"
+    );
+
+    let legacy = tmp.path().join(".socket/blob").join(&hash);
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, AFTER).unwrap();
+    assert!(
+        apply_warns(tmp.path()),
+        "apply reads a vendored record's files from the legacy folder and says so"
+    );
+
+    let requests_before = mock.received_requests().await.unwrap().len();
+
+    // A dry run reports the copy and makes none.
+    let (code, stdout, stderr) = run_cli(
+        tmp.path(),
+        &mock.uri(),
+        &["repair", "--offline", "--dry-run"],
+    );
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    assert!(
+        warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string()),
+        "{stdout}"
+    );
+    assert!(!cached.exists(), "a dry run copies nothing");
+
+    let (code, stdout, stderr) = run_cli(tmp.path(), &mock.uri(), &["repair", "--offline"]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let v = parse_json_envelope(&stdout);
+    assert!(
+        warning_codes(&v).contains(&"legacy_blob_dir".to_string()),
+        "the copy is reported: {v}"
+    );
+    assert_eq!(
+        std::fs::read(&cached).unwrap(),
+        AFTER,
+        "the vendored record's file is copied to `.socket/blobs/`"
+    );
+    assert_eq!(
+        std::fs::read(&legacy).unwrap(),
+        AFTER,
+        "the legacy folder is the user's: repair copies, it does not move"
+    );
+    assert_eq!(
+        std::fs::read(&tgz).unwrap(),
+        tgz_bytes,
+        "the vendored artifact is untouched"
+    );
+    assert_eq!(
+        mock.received_requests().await.unwrap().len(),
+        requests_before,
+        "the copy is not a download"
+    );
+
+    assert!(
+        !apply_warns(tmp.path()),
+        "once copied, apply has nothing to say about the legacy folder"
+    );
+    // A second repair has nothing left to copy.
+    let (code, stdout, stderr) = run_cli(tmp.path(), &mock.uri(), &["repair", "--offline"]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    assert!(
+        !warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string()),
+        "{stdout}"
+    );
 }
 
 // ───────────────────────── human output ─────────────────────────
