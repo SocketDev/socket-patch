@@ -137,6 +137,34 @@ impl Declaration {
             .filter(|arg| arg.kind == ArgKind::Opaque)
             .map(|arg| &text[arg.start..arg.end])
     }
+
+    /// [`Self::opaque_last`] unless the lock shows it to be a version
+    /// requirement: `lock_entry` is the gem's `DEPENDENCIES` entry (`rack
+    /// (~> 3.1)`, empty when the lock has none), bundler's own reading of
+    /// the declaration, and the argument is a requirement only when the
+    /// entry shows one for every positional argument. That count holds
+    /// only while each other argument is an option or ONE requirement (a
+    /// plain string, not an array of them, and no splat) and no `gemspec`
+    /// directive of `text` can have added a requirement of its own to the
+    /// entry.
+    pub(crate) fn unaccounted_last<'t>(&self, text: &'t str, lock_entry: &str) -> Option<&'t str> {
+        let opaque = self.opaque_last(text)?;
+        let positionals = self.positionals().count();
+        let literals = self
+            .positionals()
+            .filter(|arg| {
+                arg.kind == ArgKind::Version && matches!(text.as_bytes()[arg.start], b'"' | b'\'')
+            })
+            .count();
+        let requirements = lock_entry
+            .split_once(" (")
+            .map_or(0, |(_, list)| list.split(", ").count());
+        let gemspec = super::gemspec::gemspec_directives(text)
+            .map_or(true, |directives| !directives.is_empty());
+        let splat = self.args.iter().any(|arg| arg.kind == ArgKind::Dynamic);
+        (literals + 1 != positionals || requirements != positionals || gemspec || splat)
+            .then_some(opaque)
+    }
 }
 
 /// Every `gem` call of a manifest.

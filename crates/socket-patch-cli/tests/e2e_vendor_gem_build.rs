@@ -2376,6 +2376,119 @@ fn gem_vendor_drops_positional_constraints() {
     }
 }
 
+/// What the application sees of rack: whether `Bundler.require` loads it,
+/// and the groups and `require:` setting of its declaration.
+fn rack_declaration_probe(proj: &Path) -> String {
+    let probe = bundle(
+        proj,
+        &[
+            "exec",
+            "ruby",
+            "-e",
+            "require \"bundler/setup\"; Bundler.require; \
+             dep = Bundler.definition.dependencies.find { |d| d.name == \"rack\" }; \
+             print [defined?(Rack) ? \"loaded\" : \"not loaded\", dep.groups.inspect, \
+             dep.autorequire.inspect].join(\" | \")",
+        ],
+        false,
+    );
+    assert!(
+        probe.status.success(),
+        "the declaration probe failed:\n{}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    String::from_utf8_lossy(&probe.stdout).into_owned()
+}
+
+/// #2518: bundler takes a trailing Hash as a `gem` call's options. The
+/// vendored rewrite used to drop a `{ … }` literal or a constant holding
+/// the options as a version requirement: `vendor` said `success`, the
+/// frozen install passed, and from then on `Bundler.require` loaded a gem
+/// declared `require: false`, in the default group. It refuses before any
+/// write instead, and the application loads what it did before.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_refuses_a_trailing_options_hash() {
+    for (gemfile, seen) in [
+        (
+            "source \"https://rubygems.org\"\n\ngem \"rack\", \"~> 3.1\", { require: false }\n",
+            "not loaded | [:default] | []",
+        ),
+        (
+            "source \"https://rubygems.org\"\n\nOPTS = { require: false, group: :web }\ngem \"rack\", \"~> 3.1\", OPTS\n",
+            "not loaded | [:web] | []",
+        ),
+    ] {
+        let Some((_tmp, proj, _bundler, purl)) = staged_rack_project("options hash") else {
+            return;
+        };
+        std::fs::write(proj.join("Gemfile"), gemfile).unwrap();
+        let relock = bundle(&proj, &["install"], false);
+        assert!(
+            relock.status.success(),
+            "{gemfile:?} installs before vendor (test premise):\n{}",
+            String::from_utf8_lossy(&relock.stderr)
+        );
+        let lock_before = std::fs::read(proj.join("Gemfile.lock")).unwrap();
+        assert_eq!(
+            rack_declaration_probe(&proj),
+            seen,
+            "{gemfile:?}: bundler reads the hash as the options (test premise)"
+        );
+
+        let (code, stdout, stderr) = run_socket(
+            &proj,
+            &[
+                "vendor",
+                "--json",
+                "--offline",
+                "--cwd",
+                proj.to_str().unwrap(),
+            ],
+        );
+        assert_ne!(
+            code, 0,
+            "{gemfile:?}: vendor must not succeed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let env = parse_json_envelope(&stdout);
+        assert_eq!(env["summary"]["applied"], 0, "{gemfile:?}: {env}");
+        let event = env["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["purl"] == purl.as_str())
+            .unwrap_or_else(|| panic!("an event for {purl}: {env}"));
+        assert_eq!(
+            event["errorCode"], "gemfile_declaration_not_editable",
+            "{gemfile:?}: {event}"
+        );
+        assert!(
+            event.to_string().contains("`key: value` arguments"),
+            "{gemfile:?}: the refusal names the spelling that is kept: {event}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            gemfile,
+            "the Gemfile is byte-untouched"
+        );
+        assert_eq!(
+            std::fs::read(proj.join("Gemfile.lock")).unwrap(),
+            lock_before,
+            "Gemfile.lock is byte-untouched"
+        );
+        assert!(
+            !proj.join(".socket/vendor/gem").exists(),
+            "no vendored copy is written"
+        );
+        assert_eq!(
+            rack_declaration_probe(&proj),
+            seen,
+            "{gemfile:?}: the application loads what it did before"
+        );
+    }
+}
+
 /// #2325: after the project drops a vendored gem (`bundle remove`) or moves
 /// it to another release, nothing bundler reads names the vendored copy any
 /// more. `vendor --check` reports the dead entry, and each undo command

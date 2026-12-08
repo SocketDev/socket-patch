@@ -119,7 +119,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::formats::gem::gemfile;
+use crate::formats::gem::{declarations, gemfile};
 use crate::manifest::schema::{PatchFileInfo, PatchRecord};
 use crate::patch::apply::{normalize_file_path, ApplyResult, PatchSources};
 use crate::patch::copy_tree::remove_tree;
@@ -465,8 +465,7 @@ pub async fn gem_version_not_locked_refusals(
 }
 
 /// The per-gem twin of [`gem_manifest_refusal`] for the hosted→vendored
-/// takeover: the backend's Gemfile declaration gate ([`plan_gemfile_edit`]
-/// and [`refuse_append_of_direct_dependency`], refused as
+/// takeover: the backend's Gemfile declaration gate ([`plan_gemfile_wiring`], refused as
 /// `gemfile_declaration_not_editable`, with [`gemspec_merge_refusal`]) for
 /// `purl`. Evaluated on the files
 /// as the takeover's restore of `pin` will leave them: a dry-run
@@ -516,8 +515,7 @@ pub async fn gem_vendor_target_preflight(
             .await
             .ok()?,
     };
-    plan_gemfile_edit(&gemfile_text, &name, &version, &copy_rel)
-        .and_then(|plan| refuse_append_of_direct_dependency(plan, &gemfile_text, &lock_text, &name))
+    plan_gemfile_wiring(&gemfile_text, &lock_text, &name, &version, &copy_rel)
         .and_then(|plan| {
             let after = apply_gemfile_plan(&gemfile_text, &plan);
             gemspec_merge_refusal(project_root, &after, &lock_text, &name, &version)
@@ -1165,15 +1163,13 @@ fn gem_edits(
         )));
     }
     // ── Gemfile edit plan (refusals before any write) ────────────────────
-    let plan = match plan_gemfile_edit(&prelude.gemfile_text, name, version, &prelude.copy_rel)
-        .and_then(|plan| {
-            refuse_append_of_direct_dependency(
-                plan,
-                &prelude.gemfile_text,
-                &prelude.lock_text,
-                name,
-            )
-        }) {
+    let plan = match plan_gemfile_wiring(
+        &prelude.gemfile_text,
+        &prelude.lock_text,
+        name,
+        version,
+        &prelude.copy_rel,
+    ) {
         Ok(p) => p,
         Err(detail) => return Err(Box::new(refused(GEMFILE_DECLARATION_NOT_EDITABLE, detail))),
     };
@@ -3565,6 +3561,100 @@ fn plan_gemfile_edit(
     })
 }
 
+/// [`plan_gemfile_edit`] with the refusals that read the lock:
+/// [`options_hash_refusal`] and [`refuse_append_of_direct_dependency`].
+fn plan_gemfile_wiring(
+    gemfile_text: &str,
+    lock_text: &str,
+    name: &str,
+    version: &str,
+    rel: &str,
+) -> Result<GemfilePlan, String> {
+    let plan = plan_gemfile_edit(gemfile_text, name, version, rel)?;
+    if matches!(plan, GemfilePlan::Rewrite { .. }) {
+        if let Some(detail) = options_hash_refusal(gemfile_text, lock_text, name) {
+            return Err(detail);
+        }
+    }
+    refuse_append_of_direct_dependency(plan, gemfile_text, lock_text, name)
+}
+
+/// Why the in-place rewrite of the `gem "<name>"` declaration would drop
+/// its options (#2518); `None` when it drops version requirements only.
+///
+/// The rewrite keeps the arguments written as options (`key: v`,
+/// `key => v`, `**opts`) and drops every other one as a version
+/// requirement the exact pin supersedes ([`split_kept_tail`]). Bundler
+/// takes a trailing Hash as the call's options, so two last arguments are
+/// not requirements:
+///
+/// - a `{ … }` hash literal;
+/// - a constant, a local variable or a lookup that the lock does not show
+///   to be a requirement ([`Declaration::unaccounted_last`], the rule
+///   hosted mode refuses the same declaration by).
+///
+/// Dropped, `require: false` would load the gem at boot, `group:` would
+/// move it to the default group and `platforms:` would make it a
+/// dependency where it was none, all behind a `success`. Hosted mode
+/// refuses both shapes too, so the way out names agent mode alone.
+///
+/// Not covered: a hash inside a splatted array (`ARGS = ["~> 3.1",
+/// { require: false }]`, `gem "rack", *ARGS`). A last `*splat` is dropped
+/// as requirements, as before (#847).
+///
+/// [`Declaration::unaccounted_last`]: declarations::Declaration::unaccounted_last
+fn options_hash_refusal(gemfile_text: &str, lock_text: &str, name: &str) -> Option<String> {
+    use declarations::ArgKind;
+    let lock = crate::formats::gem::parse(lock_text);
+    let entry = lock
+        .dependencies
+        .as_ref()
+        .and_then(|deps| deps.entries.iter().find(|entry| entry.name == name))
+        .and_then(|entry| lock_text.split('\n').nth(entry.line_no - 1))
+        .map_or("", str::trim);
+    // The plan rewrites the one declaration the line grammar reads. Every
+    // call the reader lists for the gem is checked, so that which of them
+    // the grammar took never decides whether options are dropped.
+    let decls = declarations::declarations(gemfile_text);
+    let (why, literal) = decls.of(name).find_map(|decl| {
+        let last = decl.args.last()?;
+        let arg = &gemfile_text[last.start..last.end];
+        if last.kind == ArgKind::Dynamic && arg.starts_with('{') {
+            return Some((
+                format!(
+                    "its last argument `{arg}` is a hash, which bundler reads as its options \
+                     and the rewrite would drop"
+                ),
+                "spell its options out as literal `key: value` arguments",
+            ));
+        }
+        let opaque = decl.unaccounted_last(gemfile_text, entry)?;
+        // Why the lock's entry does not settle what the argument is.
+        let unsettled = if decl.args.iter().any(|arg| arg.kind == ArgKind::Dynamic) {
+            "a splat before it hides how many version requirements the call has"
+        } else if crate::formats::gem::gemspec::gemspec_directives(gemfile_text)
+            .map_or(true, |directives| !directives.is_empty())
+        {
+            "the Gemfile's `gemspec` directive can add requirements to the entry \
+             Gemfile.lock has for the gem"
+        } else {
+            "Gemfile.lock does not show one version requirement for each positional argument"
+        };
+        Some((
+            format!(
+                "its last argument `{opaque}` is not a literal and may be an options hash, \
+                 which the rewrite would drop ({unsettled})"
+            ),
+            "write it as a literal (a version requirement as a string, options as literal \
+             `key: value` arguments)",
+        ))
+    })?;
+    Some(format!(
+        "the `gem \"{name}\"` declaration is not editable: {why}; {literal}, or patch {name} \
+         with `--mode agent`"
+    ))
+}
+
 /// Refuse an [`GemfilePlan::Append`] for a gem the lock lists under
 /// `DEPENDENCIES`: bundler resolved it as a DIRECT dependency, so the Gemfile
 /// declares it somewhere the line grammar cannot see (`eval_gemfile`, a
@@ -3905,8 +3995,9 @@ fn rest_blocks_edit(rest: &str) -> Option<String> {
                 .to_string(),
         );
     }
-    // A `**opts` splat or hash literal is kept after `path:` (#847): a
-    // source hidden in it makes bundler refuse the Gemfile loudly.
+    // A `**opts` splat is kept after `path:` (#847): a source hidden in it
+    // makes bundler refuse the Gemfile loudly. (A trailing hash literal is
+    // refused by [`options_hash_refusal`].)
     gemfile::source_option(rest)
         .filter(|opt| !opt.dynamic)
         .map(|opt| {
@@ -12936,6 +13027,155 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(plan, GemfilePlan::Append { .. }));
+    }
+
+    /// #2518: bundler takes a trailing Hash as the call's options, however
+    /// it is written. The rewrite keeps `key: value` arguments and drops the
+    /// rest as version requirements, so a `{ … }` literal or a name that
+    /// holds the options would lose `require: false`, `group:` and
+    /// `platforms:` while `vendor` reports success. Each is refused before
+    /// any write, and the refusal names the spelling that works.
+    #[tokio::test]
+    async fn a_trailing_options_hash_is_refused_not_dropped() {
+        for decl in [
+            "gem \"rack\", \"~> 3.1\", { require: false }",
+            "gem \"rack\", \"~> 3.1\", { :require => false }",
+            "gem \"rack\", \"~> 3.1\", { \"require\" => false }",
+            "gem \"rack\", \"~> 3.1\", { platforms: :jruby }",
+            "gem \"rack\", \"~> 3.1\", { require: false } # web",
+            "gem \"rack\", \"~> 3.1\", OPTS",
+            "gem \"rack\", \"~> 3.1\", OPTS # web",
+            "gem \"rack\", \"~> 3.1\", opts;",
+            // A splat hides how many requirements precede the last argument.
+            "gem \"rack\", *RV, OPTS",
+        ] {
+            for nl in ["\n", "\r\n"] {
+                let gemfile = format!(
+                    "source \"https://rubygems.org\"{nl}{nl}OPTS = {{ require: false, group: :web }}{nl}opts = OPTS{nl}RV = [\"~> 3.1\"]{nl}{decl}{nl}"
+                );
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+                let (code, detail) =
+                    unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+                assert_eq!(code, "gemfile_declaration_not_editable", "{decl}");
+                assert!(detail.contains("options"), "{decl}: {detail}");
+                assert!(
+                    detail.contains("`key: value` arguments"),
+                    "{decl}: names the spelling that is kept: {detail}"
+                );
+                // Hosted mode refuses the same line, so it is not named.
+                assert_names_other_modes(&detail, &["agent"]);
+                assert!(!root.join(".socket").exists(), "{decl}");
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    gemfile,
+                    "{decl}: the Gemfile is untouched"
+                );
+            }
+        }
+
+        // A hash as the only argument: the lock's entry has no requirement.
+        let lock = LOCK_DIRECT.replace("  rack (~> 3.1)\n", "  rack\n");
+        for decl in [
+            "gem \"rack\", { require: false, group: :test }",
+            "gem \"rack\", OPTS",
+        ] {
+            let gemfile =
+                format!("source \"https://rubygems.org\"\n\nOPTS = {{ group: :test }}\n{decl}\n");
+            let (_tmp, root, installed, blobs, record) = fixture(&gemfile, &lock).await;
+            let (code, detail) =
+                unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert_eq!(code, "gemfile_declaration_not_editable", "{decl}");
+            assert!(detail.contains("options"), "{decl}: {detail}");
+            assert!(!root.join(".socket").exists(), "{decl}");
+        }
+    }
+
+    /// #2518 (and #847): a last argument that is not a literal is still a
+    /// version requirement, dropped for the exact pin, when the lock shows
+    /// one requirement for each positional argument; and options written
+    /// as `key: value` or `**opts` are kept, as before.
+    #[tokio::test]
+    async fn a_trailing_requirement_the_lock_shows_is_still_rewritten() {
+        let rel = copy_rel();
+        let two = LOCK_DIRECT.replace("  rack (~> 3.1)\n", "  rack (~> 3.1, >= 3.1.2)\n");
+        for (decl, lock, want) in [
+            (
+                "gem \"rack\", RACK_VERSION",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\""),
+            ),
+            (
+                "gem \"rack\", ENV.fetch(\"RACK\", \"~> 3.1\") # pinned",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\" # pinned"),
+            ),
+            (
+                "gem \"rack\", \">= 3.1.2\", RACK_VERSION",
+                two.as_str(),
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\""),
+            ),
+            (
+                "gem \"rack\", RACK_VERSION, require: false",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\", require: false"),
+            ),
+            (
+                "gem \"rack\", \"~> 3.1\", **OPTS",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\", **OPTS"),
+            ),
+            (
+                "gem \"rack\", \"~> 3.1\", :require => false",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\", :require => false"),
+            ),
+        ] {
+            let gemfile = format!(
+                "source \"https://rubygems.org\"\n\nRACK_VERSION = \"~> 3.1\"\nOPTS = {{ require: false }}\n{decl}\n"
+            );
+            let (_tmp, root, installed, blobs, record) = fixture(&gemfile, lock).await;
+            let (result, _entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{decl}: {:?}", result.error);
+            let after = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+            assert!(
+                after.lines().any(|line| line == want),
+                "{decl}: want {want:?} in\n{after}"
+            );
+        }
+
+        // The same last argument with a lock that does not account for it
+        // (two positional arguments, one requirement): it may be the
+        // options, so the line is refused.
+        let gemfile =
+            "source \"https://rubygems.org\"\n\nV = \"~> 3.1\"\ngem \"rack\", \">= 3.1.2\", V\n";
+        let (_tmp, root, installed, blobs, record) = fixture(gemfile, LOCK_DIRECT).await;
+        let (code, detail) =
+            unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert_eq!(code, "gemfile_declaration_not_editable");
+        assert!(detail.contains("`V`"), "{detail}");
+        assert!(
+            detail.contains("does not show one version requirement for each positional"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("a version requirement as a string"),
+            "the way out covers a requirement too: {detail}"
+        );
+
+        // A `gemspec` directive can add a requirement of its own to the
+        // lock's entry, so the count proves nothing; the refusal says so.
+        let gemfile =
+            "source \"https://rubygems.org\"\n\ngemspec\nV = \"~> 3.1\"\ngem \"rack\", V\n";
+        let (_tmp, root, installed, blobs, record) = fixture(gemfile, LOCK_DIRECT).await;
+        let (code, detail) =
+            unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert_eq!(code, "gemfile_declaration_not_editable");
+        assert!(detail.contains("`gemspec` directive"), "{detail}");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+            gemfile
+        );
     }
 
     /// The Append splice on a Gemfile with NO trailing newline must insert
