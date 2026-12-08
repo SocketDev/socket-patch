@@ -33,6 +33,7 @@ use crate::args::{apply_env_toggles, is_local_go, GlobalArgs, RunApiClient};
 use crate::commands::fetch_stage::{stage_patch_sources, StageOutcome};
 use crate::commands::lock_cli::acquire_or_emit;
 use crate::commands::stale_patch::{self, StalePatch};
+use crate::commands::superseded_record::{self, Superseded, SupersededRecord};
 use crate::commands::vex::{
     generate_vex_from_manifest_path, generate_vex_without_manifest, ManifestlessVex, VexEmbedArgs,
 };
@@ -598,6 +599,10 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     let mut skipped_copies: HashSet<String> = HashSet::new();
     let mut skipped_events: HashSet<(String, String)> = HashSet::new();
     let mut only_skipped_copies = 0usize;
+    // Records whose drift is the build of a hosted patch the lockfile
+    // wires in their place: `apply` skips them, so they are no drift.
+    let mut superseded = Superseded::new(&args.common);
+    let mut superseded_records: Vec<SupersededRecord> = Vec::new();
     if !tree.patches.is_empty() {
         let (outcome, compiled_conda) = verify_installed_tree(&args.common, &tree).await;
         // A copy `apply` skips as not supported yet (a compiled conda
@@ -630,6 +635,16 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                 // A zero-file record (`no_files`) is drift, not in sync:
                 // nothing was hashed, and `apply` / `get` count such a
                 // record as failed, so `--check` must not attest it.
+                // The copy is neither side of a record the lockfile's
+                // hosted patch superseded: that patch's build, which
+                // `apply` leaves as it is.
+                "hash_mismatch" | NO_MATCHING_VARIANT
+                    if {
+                        let skipped = superseded.records_of_purl(&tree, &failed.purl).await;
+                        let any = !skipped.is_empty();
+                        superseded_records.extend(skipped);
+                        any
+                    } => {}
                 reason => {
                     let mut detail = format!("{}: {}", failed.purl, describe_check_failure(reason));
                     if reason == NO_MATCHING_VARIANT {
@@ -651,6 +666,13 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
         checked += in_sync.len();
     }
     drifts.sort();
+    superseded_records.sort_by(|a, b| a.purl.cmp(&b.purl));
+    superseded_records.dedup();
+    if !args.common.json && !args.common.silent {
+        for record in &superseded_records {
+            eprintln!("Warning: {}", record.detail());
+        }
+    }
     // A record with no installed copy whose package the project uses at
     // another version is stale, which is said in so many words: a patch
     // "not installed, skipped" reads as one the next install brings back.
@@ -685,6 +707,9 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
             for event in not_supported {
                 env.record(event);
             }
+            for record in &superseded_records {
+                env.record(record.event());
+            }
             for event in unchecked_events {
                 env.record(event);
             }
@@ -698,6 +723,7 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                     not_installed.len(),
                     stale.len(),
                     only_skipped_copies,
+                    superseded_records.len(),
                     unchecked_events.len()
                 )
             );
@@ -718,6 +744,9 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
             }
             for event in not_supported {
                 env.record(event);
+            }
+            for record in &superseded_records {
+                env.record(record.event());
             }
             for event in unchecked_events {
                 env.record(event);
@@ -1148,6 +1177,7 @@ fn format_check_in_sync(
     not_installed: usize,
     stale: usize,
     not_supported: usize,
+    superseded: usize,
     unchecked: usize,
 ) -> String {
     let mut skipped = String::new();
@@ -1170,7 +1200,15 @@ fn format_check_in_sync(
             plural(not_supported, "patch", "patches")
         ));
     }
-    let nothing_checked = checked == 0 && not_installed == 0 && stale == 0 && not_supported == 0;
+    // Installed from the hosted patch the lockfile wires in its place.
+    if superseded > 0 {
+        skipped.push_str(&format!(
+            "; {} superseded, skipped",
+            plural(superseded, "patch", "patches")
+        ));
+    }
+    let nothing_checked =
+        checked == 0 && not_installed == 0 && stale == 0 && not_supported == 0 && superseded == 0;
     if unchecked == 0 {
         return if nothing_checked {
             "No patches to check.".to_string()
@@ -1927,6 +1965,9 @@ fn collect_apply_outcomes(
             skipped.push(copy.event());
         }
     }
+    // A record a lockfile-wired hosted patch superseded: one event per
+    // record and copy, as above.
+    skipped.extend(superseded_events(&caveats.superseded));
     (applied, skipped)
 }
 
@@ -2286,6 +2327,14 @@ pub(crate) async fn run_locked(
                         eprintln!("Warning: {warning}");
                     }
                 }
+                // A record left to the hosted patch the lockfile wires in
+                // its place: a warning, once per record and copy.
+                for record in &caveats.superseded {
+                    let warning = record.detail();
+                    if warned.insert(warning.clone()) {
+                        eprintln!("Warning: {warning}");
+                    }
+                }
                 // A package's sidecar advisory (the PyPI `RECORD`, a gem
                 // `--redownload`, `go mod verify`, a signed NuGet package,
                 // a Gradle cache copy) is `sidecars[]` under `--json`; a
@@ -2509,6 +2558,11 @@ pub(crate) async fn run_locked(
                         env.record(copy.event());
                     }
                 }
+                // Records a lockfile-wired hosted patch superseded: one
+                // Skipped event per record and copy, naming that patch.
+                for event in superseded_events(&caveats.superseded) {
+                    env.record(event);
+                }
                 // Best-effort gem-env fallback-home copies left unpatched:
                 // one non-fatal Skipped event each, with the copy's path
                 // and reason. Never a Failed event — the bundle-store copy
@@ -2660,6 +2714,14 @@ pub(crate) async fn run_locked(
             // caller prunes it next.
             if args.announces_stale() {
                 warnings.extend(stale.iter().map(|patch| patch.warning(&args.common)));
+            }
+            // Nor is a record the lockfile's hosted patch superseded.
+            let mut said = HashSet::new();
+            for record in &caveats.superseded {
+                let warning = record.warning();
+                if said.insert(warning.detail.clone()) {
+                    warnings.push(warning);
+                }
             }
             let (applied, skipped) = collect_apply_outcomes(
                 &results,
@@ -3093,6 +3155,10 @@ struct ApplyTally {
     /// Every copy was skipped because patching it is not supported yet (a
     /// compiled conda build). The package is not patched.
     unsupported: usize,
+    /// Every copy was left to the hosted patch the lockfile wires in place
+    /// of the record ([`SupersededRecord`]). The record's patch is not
+    /// applied; the lockfile's is what the package manager installed.
+    superseded: usize,
     /// The record is for a version of the package the project no longer
     /// uses ([`StalePatch`]): nothing to patch, and never "not found on
     /// disk". Set by `run`, which knows the run's stale patches;
@@ -3140,6 +3206,16 @@ fn tally_results(results: &[ApplyResult], caveats: &GemCaveats) -> ApplyTally {
             !by_purl.contains_key(purl) && !vendored.contains(purl) && !not_in_effect.contains(purl)
         })
         .collect();
+    // A superseded record counts for itself only when no copy of the
+    // package says more.
+    let superseded: std::collections::BTreeSet<&str> = caveats
+        .superseded
+        .iter()
+        .map(|record| record.purl.as_str())
+        .filter(|purl| {
+            !by_purl.contains_key(purl) && !vendored.contains(purl) && !not_in_effect.contains(purl)
+        })
+        .collect();
     let mut tally = ApplyTally {
         vendored: vendored
             .iter()
@@ -3148,6 +3224,7 @@ fn tally_results(results: &[ApplyResult], caveats: &GemCaveats) -> ApplyTally {
         not_applicable: not_applicable.len(),
         not_in_effect: not_in_effect.len(),
         unsupported: unsupported.len(),
+        superseded: superseded.len(),
         ..ApplyTally::default()
     };
     for copies in by_purl.values() {
@@ -3197,6 +3274,9 @@ fn format_summary_line(tally: &ApplyTally, targeted: usize, not_found: usize) ->
     if tally.unsupported > 0 {
         parts.push(format!("{} not supported", tally.unsupported));
     }
+    if tally.superseded > 0 {
+        parts.push(format!("{} superseded", tally.superseded));
+    }
     if tally.failed > 0 {
         parts.push(format!("{} failed", tally.failed));
     }
@@ -3218,6 +3298,7 @@ fn format_compact_summary(tally: &ApplyTally, targeted: usize, not_found: usize)
         (tally.not_applicable, "not applicable"),
         (tally.not_in_effect, "not in effect"),
         (tally.unsupported, "not supported"),
+        (tally.superseded, "superseded"),
         (tally.failed, "failed"),
         (tally.stale, "stale"),
         (not_found, "not found on disk"),
@@ -3269,6 +3350,12 @@ fn format_dry_run_summary(tally: &ApplyTally, not_found: usize) -> Vec<String> {
         lines.push(format!(
             "  {} not supported",
             plural(tally.unsupported, "package", "packages")
+        ));
+    }
+    if tally.superseded > 0 {
+        lines.push(format!(
+            "  {} superseded",
+            plural(tally.superseded, "patch", "patches")
         ));
     }
     if tally.failed > 0 {
@@ -3501,6 +3588,10 @@ struct GemCaveats {
     /// from, and not in the Bundler lock the project has: skipped. They
     /// have no result and do not fail the run.
     other_project: Vec<OtherProjectCopy>,
+    /// Records of any ecosystem whose copy holds the build of a hosted
+    /// patch the lockfile wires in their place ([`SupersededRecord`]):
+    /// skipped. They have no result and do not fail the run.
+    superseded: Vec<SupersededRecord>,
 }
 
 impl GemCaveats {
@@ -3850,6 +3941,9 @@ async fn apply_patches_inner(
     let mut fallback_skips: Vec<FallbackHomeSkip> = Vec::new();
     let mut unreported: Vec<(String, ApplyFailureCause)> = Vec::new();
     let mut caveats = GemCaveats::default();
+    // The records a lockfile-wired hosted patch superseded, read on the
+    // first failure that such a patch's build would explain.
+    let mut superseded = Superseded::new(&args.common);
     let mut nuget = NugetNotes::default();
     let mut go_pristine_mods: HashMap<String, PathBuf> = HashMap::new();
 
@@ -4135,6 +4229,10 @@ async fn apply_patches_inner(
             // A copy was skipped as not supported yet (a compiled conda
             // build). The package was dealt with, and not applied.
             let mut any_copy_unsupported = false;
+            // A copy was left to the hosted patch the lockfile wires in
+            // place of the package's records. The package was dealt with,
+            // and not applied.
+            let mut any_copy_superseded = false;
             for (pkg_path, is_store_copy) in store_copies
                 .into_iter()
                 .map(|p| (p, true))
@@ -4142,6 +4240,10 @@ async fn apply_patches_inner(
             {
                 let best_effort = !is_store_copy && any_store_copy_applied;
                 let mut applied = false;
+                // A variant failed on this copy only because the copy holds
+                // the build of the hosted patch the lockfile wires in its
+                // place ([`superseded_skip`]).
+                let mut copy_superseded = false;
                 // Did at least one variant reach `apply_package_patch`? A
                 // variant reaches it only after passing the first-file
                 // installed-distribution check (or under `--force`), so an
@@ -4466,6 +4568,19 @@ async fn apply_patches_inner(
                                 .clone()
                                 .unwrap_or_else(|| "unknown error".to_string()),
                         });
+                    } else if let Some(skipped) = superseded_skip(
+                        &mut superseded,
+                        &manifest,
+                        &[variant_purl.as_str()],
+                        &result,
+                    )
+                    .await
+                    {
+                        // The copy holds the build of the hosted patch the
+                        // lockfile wires in place of this record: a skip,
+                        // never a failure, and nothing was written.
+                        caveats.superseded.extend(skipped);
+                        copy_superseded = true;
                     } else {
                         // A variant that reached apply IS the installed
                         // distribution, so a failure here is a real apply
@@ -4540,29 +4655,52 @@ async fn apply_patches_inner(
                             why: "no release variant in the manifest matches this copy".to_string(),
                         });
                     }
+                } else if attempted {
+                    // Nothing applied for this PRIMARY copy, and a variant
+                    // was attempted. `has_errors` was already set
+                    // per-variant above for each one that failed; a copy
+                    // whose only failures were left to the hosted patch
+                    // the lockfile wires is not an error.
+                    if copy_superseded {
+                        any_copy_superseded = true;
+                    } else {
+                        has_errors = true;
+                    }
                 } else {
-                    // Nothing applied for this PRIMARY copy. `has_errors` was
-                    // already set per-variant above when a variant was
-                    // attempted-but-failed; set it here too for the
-                    // no-variant-attempted case so both paths fail the command
-                    // — per copy, so a second store copy that matches no
-                    // variant fails loudly instead of silently staying
-                    // vulnerable behind a sibling copy's success.
-                    has_errors = true;
-                    if !attempted {
-                        // No variant matched the installed distribution at all —
-                        // the package on disk isn't any known release variant.
-                        // (Attempted-but-failed variants already printed their own
-                        // per-variant failure line above.) Errors print even
-                        // under --silent.
-                        let records: Vec<(&str, &HashMap<String, PatchFileInfo>)> = variants
-                            .iter()
-                            .filter_map(|v| manifest.patches.get(v).map(|p| (v.as_str(), &p.files)))
-                            .collect();
-                        let NoVariant {
-                            reason,
-                            other_content,
-                        } = no_variant_reason(&base_purl, pkg_path, &records).await;
+                    // Nothing applied for this PRIMARY copy, and no variant
+                    // matched the installed distribution at all — the
+                    // package on disk isn't any known release variant. This
+                    // fails the command — per copy, so a second store copy
+                    // that matches no variant fails loudly instead of
+                    // silently staying vulnerable behind a sibling copy's
+                    // success.
+                    let records: Vec<(&str, &HashMap<String, PatchFileInfo>)> = variants
+                        .iter()
+                        .filter_map(|v| manifest.patches.get(v).map(|p| (v.as_str(), &p.files)))
+                        .collect();
+                    let NoVariant {
+                        reason,
+                        other_content,
+                    } = no_variant_reason(&base_purl, pkg_path, &records).await;
+                    // A copy with other content under records a hosted
+                    // patch superseded holds that patch's build: a skip of
+                    // each record, never a failure.
+                    let skipped = if other_content {
+                        let keys: Vec<&str> = records.iter().map(|(key, _)| *key).collect();
+                        let path = pkg_path.display().to_string();
+                        superseded.records_of(&manifest, &keys, Some(&path)).await
+                    } else {
+                        Vec::new()
+                    };
+                    if !skipped.is_empty() {
+                        for record in &skipped {
+                            matched_manifest_purls.insert(record.purl.clone());
+                        }
+                        caveats.superseded.extend(skipped);
+                        any_copy_superseded = true;
+                    } else {
+                        has_errors = true;
+                        // Errors print even under --silent.
                         if args.prints_errors() {
                             eprintln!("{}", format_patch_failure(&base_purl, &reason));
                         }
@@ -4603,7 +4741,11 @@ async fn apply_patches_inner(
                 }
             }
 
-            if any_copy_applied || any_copy_incomplete || any_copy_unsupported {
+            if any_copy_applied
+                || any_copy_incomplete
+                || any_copy_unsupported
+                || any_copy_superseded
+            {
                 applied_base_purls.insert(base_purl.clone());
             }
         } else {
@@ -4688,6 +4830,15 @@ async fn apply_patches_inner(
                     };
 
                 warn_mismatch_overwrites(&result, &args.common);
+                if let Some(skipped) =
+                    superseded_skip(&mut superseded, &manifest, &[purl.as_str()], &result).await
+                {
+                    // The copy holds the build of the hosted patch the
+                    // lockfile wires in place of this record: a skip,
+                    // never a failure, and nothing was written.
+                    caveats.superseded.extend(skipped);
+                    continue;
+                }
                 if !result.success {
                     has_errors = true;
                     // Errors print even under --silent.
@@ -4793,6 +4944,35 @@ async fn apply_patches_inner(
         show_summary: true,
         nuget,
     })
+}
+
+/// The skip of each of `keys` (the records `result` failed for) when
+/// `result` is a failure a superseding hosted patch's build explains
+/// ([`superseded_record::explained_failure`]) and the lockfiles wire such
+/// a patch in place of every one of them. `None` for any other result.
+async fn superseded_skip(
+    superseded: &mut Superseded<'_>,
+    manifest: &PatchManifest,
+    keys: &[&str],
+    result: &ApplyResult,
+) -> Option<Vec<SupersededRecord>> {
+    if !superseded_record::explained_failure(result) {
+        return None;
+    }
+    let skipped = superseded
+        .records_of(manifest, keys, Some(&result.package_path))
+        .await;
+    (!skipped.is_empty()).then_some(skipped)
+}
+
+/// The `skipped` event of each distinct record and copy of `records`.
+fn superseded_events(records: &[SupersededRecord]) -> Vec<PatchEvent> {
+    let mut said = HashSet::new();
+    records
+        .iter()
+        .filter(|record| said.insert(*record))
+        .map(SupersededRecord::event)
+        .collect()
 }
 
 /// The Go consumer-sync advisories after a run that wired or reused local Go
@@ -6730,6 +6910,7 @@ mod tests {
                 not_applicable: 0,
                 not_in_effect: 0,
                 unsupported: 0,
+                superseded: 0,
                 stale: 0,
             }
         );
@@ -7025,6 +7206,84 @@ mod tests {
         assert!(!format_results_block(&[other], &caveats, false, Path::new("/p")).is_empty());
     }
 
+    /// A record a lockfile-wired hosted patch superseded has its own
+    /// bucket in every summary and one `skipped` event per record and
+    /// copy; beside an applied copy of the same record it counts as
+    /// applied.
+    #[test]
+    fn a_superseded_record_has_its_own_bucket_and_event() {
+        let purl = "pkg:npm/left-pad@1.3.0";
+        let record = |path: &str| SupersededRecord {
+            purl: purl.to_string(),
+            wired: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
+            path: Some(path.to_string()),
+        };
+        let caveats = GemCaveats {
+            superseded: vec![
+                record("node_modules/left-pad"),
+                record("node_modules/left-pad"),
+            ],
+            ..GemCaveats::default()
+        };
+
+        let t = tally_results(&[], &caveats);
+        assert_eq!(
+            t,
+            ApplyTally {
+                superseded: 1,
+                ..ApplyTally::default()
+            }
+        );
+        assert_eq!(
+            format_summary_line(&t, 1, 0),
+            "Summary: 0 of 1 targeted patch applied, 0 already patched, 1 superseded, 0 not \
+             found on disk"
+        );
+        assert_eq!(
+            format_compact_summary(&t, 1, 0),
+            "Applied 0 of 1 patch: 1 superseded."
+        );
+        assert_eq!(
+            format_dry_run_summary(&t, 0),
+            [
+                "Patch verification complete:",
+                "  0 packages can be patched",
+                "  1 patch superseded",
+            ]
+        );
+        assert_eq!(
+            format_check_in_sync(2, 0, 0, 0, 1, 0),
+            "Patches are in sync (2 patches checked; 1 patch superseded, skipped)."
+        );
+        assert_eq!(
+            format_check_in_sync(0, 0, 0, 0, 2, 0),
+            "Patches are in sync (0 patches checked; 2 patches superseded, skipped)."
+        );
+
+        let (applied, skipped) = collect_apply_outcomes(&[], &caveats, &[], Vec::new(), false);
+        assert!(applied.is_empty());
+        assert_eq!(skipped.len(), 1, "one event per record and copy");
+        assert_eq!(
+            skipped[0].error_code.as_deref(),
+            Some(superseded_record::PATCH_SUPERSEDED)
+        );
+
+        // Another copy of the record was patched: the package is applied.
+        let patched = ApplyResult {
+            package_key: purl.to_string(),
+            package_path: "packages/a/node_modules/left-pad".to_string(),
+            success: true,
+            files_verified: Vec::new(),
+            files_patched: vec!["package/index.js".to_string()],
+            applied_via: HashMap::new(),
+            error: None,
+            sidecar: None,
+            cause: None,
+        };
+        let t = tally_results(&[patched], &caveats);
+        assert_eq!((t.applied, t.superseded), (1, 0));
+    }
+
     /// A copy skipped as not supported yet (a compiled conda build) counts
     /// for its package once, under its own heading, and only when no other
     /// copy of the package has a result. It is a `skipped` event with the
@@ -7115,12 +7374,12 @@ mod tests {
         // `apply --check` names it apart from a package that is not
         // installed.
         assert_eq!(
-            format_check_in_sync(1, 1, 0, 2, 0),
+            format_check_in_sync(1, 1, 0, 2, 0, 0),
             "Patches are in sync (1 patch checked; 1 patch not installed, skipped; \
              2 patches not supported, skipped)."
         );
         assert_eq!(
-            format_check_in_sync(0, 0, 0, 1, 0),
+            format_check_in_sync(0, 0, 0, 1, 0, 0),
             "Patches are in sync (0 patches checked; 1 patch not supported, skipped)."
         );
     }
@@ -7136,6 +7395,7 @@ mod tests {
             not_applicable: 1,
             not_in_effect: 2,
             unsupported: 1,
+            superseded: 0,
             stale: 2,
         };
         assert_eq!(
@@ -7260,44 +7520,47 @@ mod tests {
 
     #[test]
     fn check_in_sync_line() {
-        assert_eq!(format_check_in_sync(0, 0, 0, 0, 0), "No patches to check.");
         assert_eq!(
-            format_check_in_sync(1, 0, 0, 0, 0),
+            format_check_in_sync(0, 0, 0, 0, 0, 0),
+            "No patches to check."
+        );
+        assert_eq!(
+            format_check_in_sync(1, 0, 0, 0, 0, 0),
             "Patches are in sync (1 patch checked)."
         );
         assert_eq!(
-            format_check_in_sync(3, 0, 0, 0, 0),
+            format_check_in_sync(3, 0, 0, 0, 0, 0),
             "Patches are in sync (3 patches checked)."
         );
         // A check that skipped uninstalled packages says so, never a bare
         // vacuous "in sync".
         assert_eq!(
-            format_check_in_sync(0, 2, 0, 0, 0),
+            format_check_in_sync(0, 2, 0, 0, 0, 0),
             "Patches are in sync (0 patches checked; 2 patches not installed, skipped)."
         );
         // A stale patch is counted as stale, never as not installed, and a
         // check of nothing else still says what it skipped.
         assert_eq!(
-            format_check_in_sync(0, 0, 1, 0, 0),
+            format_check_in_sync(0, 0, 1, 0, 0, 0),
             "Patches are in sync (0 patches checked; 1 patch stale, skipped)."
         );
         assert_eq!(
-            format_check_in_sync(2, 1, 2, 0, 0),
+            format_check_in_sync(2, 1, 2, 0, 0, 0),
             "Patches are in sync (2 patches checked; 1 patch not installed, skipped; 2 patches \
              stale, skipped)."
         );
         // Records of an unsupported ecosystem were not checked: "in sync"
         // is claimed only for the ones that were.
         assert_eq!(
-            format_check_in_sync(0, 0, 0, 0, 3),
+            format_check_in_sync(0, 0, 0, 0, 0, 3),
             "No patches checked: 3 patches not checked (unsupported ecosystem)."
         );
         assert_eq!(
-            format_check_in_sync(1, 0, 0, 0, 1),
+            format_check_in_sync(1, 0, 0, 0, 0, 1),
             "1 checked patch is in sync; 1 patch not checked (unsupported ecosystem)."
         );
         assert_eq!(
-            format_check_in_sync(2, 1, 0, 0, 2),
+            format_check_in_sync(2, 1, 0, 0, 0, 2),
             "2 checked patches are in sync; 1 patch not installed, skipped; 2 patches not \
              checked (unsupported ecosystem)."
         );
