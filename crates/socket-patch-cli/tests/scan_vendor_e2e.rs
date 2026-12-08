@@ -88,7 +88,7 @@ fn write_fixture_at(root: &Path, version: &str) {
             "": {
                 "name": "scan-vendor-test",
                 "version": "0.0.0",
-                "dependencies": { "left-pad": "^1.3.0" }
+                "dependencies": { "left-pad": format!("^{version}") }
             },
             "node_modules/left-pad": {
                 "version": version,

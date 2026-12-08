@@ -1246,7 +1246,8 @@ mod tests {
     /// whose prerelease holds a `-` before a digit is that package's (the
     /// split by guess read `left-pad-1.3.1-0.tgz` as `left-pad-1.3.1` at
     /// `0`, #2539), and nothing else is: another ecosystem's dir, another
-    /// spelling, a directory, or a name the guess folded into this one.
+    /// spelling, a directory, a name the guess folded into this one,
+    /// another release, or the name without its scope.
     #[test]
     fn npm_vendored_tarball_names_only_the_writers_file() {
         let vref = |eco: &str, leaf: &str| {

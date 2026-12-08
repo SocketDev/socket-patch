@@ -1531,8 +1531,8 @@ mod tests {
 
     /// The other side of the same rule: a Yarn 1 or berry entry wired to
     /// anything but the file the writer names after it is diagnosed and
-    /// wires nothing. The last five rows are names the guessing parser read
-    /// as the entry's own.
+    /// wires nothing. The last three rows are names the guessing parser
+    /// read as the entry's own.
     #[tokio::test]
     async fn vendored_tarball_named_after_another_release_is_not_a_ref() {
         for (name, version, leaf) in [

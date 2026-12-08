@@ -3996,7 +3996,7 @@ mod tests {
 
     /// The other side of the same rule: an entry wired to anything but the
     /// file the writer names after it is diagnosed and wires nothing. The
-    /// last five rows are names the guessing parser read as the entry's
+    /// last three rows are names the guessing parser read as the entry's
     /// own: it took a directory, cut a `?…` off as a purl qualifier and
     /// trimmed a space.
     #[tokio::test]
