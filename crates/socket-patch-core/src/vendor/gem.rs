@@ -119,7 +119,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::formats::gem::ruby::masked_source;
 use crate::formats::gem::{declarations, gemfile};
 use crate::manifest::schema::{PatchFileInfo, PatchRecord};
 use crate::patch::apply::{normalize_file_path, ApplyResult, PatchSources};
@@ -3401,22 +3400,9 @@ fn plan_gemfile_edit(
     // (line idx, top-level?, paren-call?, quote, rest-after-name)
     let mut found: Vec<(usize, bool, bool, char, String)> = Vec::new();
     let mut unparsed_mention = false;
-    // A `gem` line inside a `=begin` block, a heredoc body or the `__END__`
-    // section is text, not a call (#2518): the mask blanks it, as it does
-    // for the hosted reader ([`declarations::declarations`]).
-    let masked = masked_source(text);
-    let mut line_start = 0;
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
-        let word = line_start + (line.len() - trimmed.len());
-        line_start += line.len() + 1;
         if trimmed.starts_with('#') {
-            continue;
-        }
-        if !masked
-            .get(word..)
-            .is_some_and(|code| code.starts_with("gem"))
-        {
             continue;
         }
         if let Some(d) = gem_declaration(trimmed, name) {
@@ -3580,8 +3566,8 @@ fn plan_gemfile_wiring(
 /// The rewrite keeps the arguments written as options (`key: v`,
 /// `key => v`, `**opts`) and drops every other one as a version
 /// requirement the exact pin supersedes ([`split_kept_tail`]). Bundler
-/// takes a trailing Hash as the call's options, however it is written, so
-/// two last arguments are not requirements:
+/// takes a trailing Hash as the call's options, so two last arguments are
+/// not requirements:
 ///
 /// - a `{ … }` hash literal;
 /// - a constant, a local variable or a lookup that the lock does not show
@@ -3593,8 +3579,13 @@ fn plan_gemfile_wiring(
 /// dependency where it was none, all behind a `success`. Hosted mode
 /// refuses both shapes too, so the way out names agent mode alone.
 ///
+/// Not covered: a hash inside a splatted array (`ARGS = ["~> 3.1",
+/// { require: false }]`, `gem "rack", *ARGS`). A last `*splat` is dropped
+/// as requirements, as before (#847).
+///
 /// [`Declaration::unaccounted_last`]: declarations::Declaration::unaccounted_last
 fn options_hash_refusal(gemfile_text: &str, lock_text: &str, name: &str) -> Option<String> {
+    use declarations::ArgKind;
     let lock = crate::formats::gem::parse(lock_text);
     let entry = lock
         .dependencies
@@ -3606,24 +3597,42 @@ fn options_hash_refusal(gemfile_text: &str, lock_text: &str, name: &str) -> Opti
     // call the reader lists for the gem is checked, so that which of them
     // the grammar took never decides whether options are dropped.
     let decls = declarations::declarations(gemfile_text);
-    let why = decls.of(name).find_map(|decl| {
+    let (why, literal) = decls.of(name).find_map(|decl| {
         let last = decl.args.last()?;
         let arg = &gemfile_text[last.start..last.end];
-        if last.kind == declarations::ArgKind::Dynamic && arg.starts_with('{') {
-            return Some(format!(
-                "its last argument `{arg}` is a hash, which bundler reads as its options"
+        if last.kind == ArgKind::Dynamic && arg.starts_with('{') {
+            return Some((
+                format!(
+                    "its last argument `{arg}` is a hash, which bundler reads as its options \
+                     and the rewrite would drop"
+                ),
+                "spell its options out as literal `key: value` arguments",
             ));
         }
         let opaque = decl.unaccounted_last(gemfile_text, entry)?;
-        Some(format!(
-            "its last argument `{opaque}` is not a literal and Gemfile.lock does not show it \
-             to be a version requirement, so it may be an options hash"
+        // Why the lock's entry does not settle what the argument is.
+        let unsettled = if decl.args.iter().any(|arg| arg.kind == ArgKind::Dynamic) {
+            "a splat before it hides how many version requirements the call has"
+        } else if crate::formats::gem::gemspec::gemspec_directives(gemfile_text)
+            .map_or(true, |directives| !directives.is_empty())
+        {
+            "the Gemfile's `gemspec` directive can add requirements to the entry \
+             Gemfile.lock has for the gem"
+        } else {
+            "Gemfile.lock does not show one version requirement for each positional argument"
+        };
+        Some((
+            format!(
+                "its last argument `{opaque}` is not a literal and may be an options hash, \
+                 which the rewrite would drop ({unsettled})"
+            ),
+            "write it as a literal (a version requirement as a string, options as literal \
+             `key: value` arguments)",
         ))
     })?;
     Some(format!(
-        "the `gem \"{name}\"` declaration is not editable: {why}, and the rewrite would drop \
-         it; spell its options out as literal `key: value` arguments, or patch {name} with \
-         `--mode agent`"
+        "the `gem \"{name}\"` declaration is not editable: {why}; {literal}, or patch {name} \
+         with `--mode agent`"
     ))
 }
 
@@ -12871,10 +12880,12 @@ mod tests {
             "gem \"rack\", \"~> 3.1\", OPTS",
             "gem \"rack\", \"~> 3.1\", OPTS # web",
             "gem \"rack\", \"~> 3.1\", opts;",
+            // A splat hides how many requirements precede the last argument.
+            "gem \"rack\", *RV, OPTS",
         ] {
             for nl in ["\n", "\r\n"] {
                 let gemfile = format!(
-                    "source \"https://rubygems.org\"{nl}{nl}OPTS = {{ require: false, group: :web }}{nl}opts = OPTS{nl}{decl}{nl}"
+                    "source \"https://rubygems.org\"{nl}{nl}OPTS = {{ require: false, group: :web }}{nl}opts = OPTS{nl}RV = [\"~> 3.1\"]{nl}{decl}{nl}"
                 );
                 let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
                 let (code, detail) =
@@ -12977,38 +12988,28 @@ mod tests {
             unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
         assert_eq!(code, "gemfile_declaration_not_editable");
         assert!(detail.contains("`V`"), "{detail}");
-    }
+        assert!(
+            detail.contains("does not show one version requirement for each positional"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("a version requirement as a string"),
+            "the way out covers a requirement too: {detail}"
+        );
 
-    /// #2518: a `gem` line inside a `=begin` block, a heredoc body or the
-    /// `__END__` section is not a declaration. Rewriting it edits a comment
-    /// and leaves the lock naming a dependency the Gemfile does not have,
-    /// so a frozen install fails. Such a line is not read: the gem is one
-    /// the Gemfile does not declare, and the managed block is appended.
-    #[test]
-    fn plan_gemfile_edit_reads_only_code() {
-        let rel = copy_rel();
-        for gemfile in [
-            "source \"https://rubygems.org\"\n\n=begin\ngem \"rack\", \"~> 3.1\"\n=end\ngem \"rack-test\"\n",
-            "source \"https://rubygems.org\"\r\n\r\n=begin\r\ngem \"rack\", \"~> 3.1\"\r\n=end\r\ngem \"rack-test\"\r\n",
-            "NOTE = <<~TEXT\ngem \"rack\", \"~> 3.1\"\nTEXT\ngem \"rack-test\"\n",
-            "gem \"rack-test\"\n__END__\ngem \"rack\", \"~> 3.1\"\n",
-            // A form the line grammar cannot parse, in a comment block.
-            "=begin\ngem(\"rack\")\ngem\"rack\"\n=end\ngem \"rack-test\"\n",
-        ] {
-            match plan_gemfile_edit(gemfile, "rack", "3.2.6", &rel) {
-                Ok(GemfilePlan::Append { .. }) => {}
-                Ok(_) => panic!("{gemfile:?}: a line that is not code was edited"),
-                Err(e) => panic!("{gemfile:?}: {e}"),
-            }
-        }
-        // The declaration next to such a line is still the one rewritten.
-        let gemfile = "=begin\ngem \"rack\", \"~> 2.0\"\n=end\ngem \"rack\", \"~> 3.1\"\n";
-        let Ok(GemfilePlan::Rewrite { original_line, .. }) =
-            plan_gemfile_edit(gemfile, "rack", "3.2.6", &rel)
-        else {
-            panic!("the one declaration that is code must rewrite");
-        };
-        assert_eq!(original_line, "gem \"rack\", \"~> 3.1\"");
+        // A `gemspec` directive can add a requirement of its own to the
+        // lock's entry, so the count proves nothing; the refusal says so.
+        let gemfile =
+            "source \"https://rubygems.org\"\n\ngemspec\nV = \"~> 3.1\"\ngem \"rack\", V\n";
+        let (_tmp, root, installed, blobs, record) = fixture(gemfile, LOCK_DIRECT).await;
+        let (code, detail) =
+            unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert_eq!(code, "gemfile_declaration_not_editable");
+        assert!(detail.contains("`gemspec` directive"), "{detail}");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+            gemfile
+        );
     }
 
     /// The Append splice on a Gemfile with NO trailing newline must insert

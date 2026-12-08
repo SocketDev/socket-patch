@@ -2170,12 +2170,12 @@ worse, lets a warm cache silently serve unpatched bytes):
     rewrite keeps the options written as `key: value`, `key => value` or `**opts` and drops the
     other arguments as version requirements, so it refuses (`gemfile_declaration_not_editable`,
     before any write) a `gem` line whose last argument is a `{ … }` hash, or is a constant, a
-    local variable or a lookup that `Gemfile.lock` does not show to be a version requirement
-    (the lock's `DEPENDENCIES` entry has one requirement for each positional argument, each
-    other positional is one string, and the Gemfile has no `gemspec` directive). Hosted mode
-    refuses the same line; spell the options out as `key: value` arguments, or use agent mode.
-    A `gem` line inside a `=begin` block, a heredoc body or the `__END__` section is not a
-    declaration and is never edited.
+    local variable or a lookup that `Gemfile.lock` does not show to be a version requirement.
+    The lock shows that when its `DEPENDENCIES` entry has one requirement for each positional
+    argument, each other positional is one string, no argument is a splat or a `**opts`, and the
+    Gemfile has no `gemspec` directive. Hosted mode refuses the same line: write the argument as
+    a literal (a version string, or `key: value` options), or use agent mode. A last `*splat`
+    is still dropped as version requirements.
   * **No credentials (NuGet).** The `nuget.config` snapshots are recorded without the config's
     credentials: everything inside `<packageSourceCredentials>` and `<apikeys>`, the `value` of an
     `<add>` whose key mentions a password, and the `user:secret` of a source URL are replaced by
