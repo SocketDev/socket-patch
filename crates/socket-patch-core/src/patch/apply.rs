@@ -664,6 +664,12 @@ async fn verify_content(
 /// such a record a file it adds does count: one the copy already holds
 /// with other content says the record is not the copy's, so a record of
 /// new files alone is not always a match.
+///
+/// The same for a gem record that names another platform than the copy's
+/// gemspec does
+/// ([`another_builds_record`](crate::patch::gem_ext::another_builds_record)):
+/// the builds of a version share their sources, and a record written for
+/// one of them lists its binaries too.
 pub async fn select_installed_variants(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
@@ -672,6 +678,12 @@ pub async fn select_installed_variants(
     for (idx, (key, files)) in variants.iter().enumerate() {
         let release = variants.iter().map(|(key, _)| *key);
         if crate::patch::pypi_wheel::anothers_record(pkg_path, key, release, files)
+            .await
+            .is_some()
+        {
+            continue;
+        }
+        if crate::patch::gem_ext::another_builds_record(pkg_path, key, files)
             .await
             .is_some()
         {

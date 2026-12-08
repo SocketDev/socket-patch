@@ -6008,6 +6008,15 @@ restores it byte for byte without recompiling, and records what it built in
 `.socket-patch-native-build.json`. `vex` attests the patch only while that record matches the
 installed binary: after `gem pristine` or a reinstall, run `apply` again.
 
+A patch made for a platform gem is that build's own: the manifest of a scan on a Mac holds the
+record of the `arm64-darwin` gem, and a Linux runner installs `x86_64-linux-gnu`. `apply` takes
+such a record for another build's copy only when every file it lists matches the copy, so a
+record that brings the other build's binaries is never written there. With no record for the
+installed build, `apply` leaves the gem as it is, exits 1 and says which build is installed and
+which builds the manifest has a patch for. When developers and CI install different builds, write
+the manifest with `socket-patch scan --mode agent --all-releases`: it records the patch of every
+build, and each machine applies its own.
+
 A precompiled gem ships one binary for each Ruby version it supports, and `apply` rebuilds the one
 for the Ruby it runs with, the way `gem install` builds a gem for the Ruby that installs it.
 `vex` attests the patch from then on. If a second Ruby version uses the same gem home, run

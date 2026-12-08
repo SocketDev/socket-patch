@@ -17,8 +17,9 @@
 //!     names is the copy's only when every file it lists is: one that
 //!     brings a binary of its own build is not, so the copy is refused as
 //!     `no_matching_variant` with nothing written;
-//!   * the failure names both builds and `scan --all-releases`, and says
-//!     nothing of a missing file or a file hash;
+//!   * the failure names both builds, the file that tells them apart and
+//!     `scan --all-releases`, in place of the engine's "File not found" or
+//!     "File hash does not match";
 //!   * `apply --check` reports the same drift and does not offer `apply`;
 //!   * a record of another build that lists Ruby files alone is still
 //!     applied by content;
@@ -129,6 +130,7 @@ fn assert_refused_as_another_build(
     stdout: &str,
     (ruby, so): &(PathBuf, PathBuf),
     recorded: &str,
+    telling: &str,
 ) {
     assert_eq!(code, 1, "the copy must be refused; stdout={stdout}");
     assert_eq!(std::fs::read(ruby).unwrap(), NOKOGIRI_LINUX_PRISTINE);
@@ -139,7 +141,13 @@ fn assert_refused_as_another_build(
     assert!(event_purls(&v, "applied").is_empty(), "{v:#}");
     assert_eq!(event_codes(&v), [NO_VARIANT], "{v:#}");
     let text = no_variant_text(&v);
-    for needed in [recorded, "x86_64-linux", "--all-releases", LINUX_LEAF] {
+    for needed in [
+        recorded,
+        "x86_64-linux",
+        "--all-releases",
+        LINUX_LEAF,
+        telling,
+    ] {
         assert!(text.contains(needed), "must name {needed:?}: {text}");
     }
     for wrong in [
@@ -161,7 +169,13 @@ fn darwin_record_on_a_linux_copy_is_refused_as_another_build() {
     darwin_manifest(root);
 
     let (code, stdout, _) = run_gem_apply(root, &["--json"]);
-    assert_refused_as_another_build(code, &stdout, &copy, "arm64-darwin");
+    assert_refused_as_another_build(
+        code,
+        &stdout,
+        &copy,
+        "arm64-darwin",
+        "the copy does not hold lib/nokogiri/3.4/nokogiri.bundle",
+    );
 }
 
 /// The glibc / musl pair: the record's binary is at the copy's own path,
@@ -184,7 +198,13 @@ fn musl_record_on_a_glibc_copy_is_refused_as_another_build() {
     write_manifest(root, Value::Object(patches));
 
     let (code, stdout, _) = run_gem_apply(root, &["--json"]);
-    assert_refused_as_another_build(code, &stdout, &copy, "x86_64-linux-musl");
+    assert_refused_as_another_build(
+        code,
+        &stdout,
+        &copy,
+        "x86_64-linux-musl",
+        "lib/nokogiri/3.4/nokogiri.so there holds other content",
+    );
 }
 
 /// A gem built from source (the `ruby` platform gem) under a platform
@@ -275,14 +295,8 @@ fn check_does_not_offer_apply_for_another_builds_record() {
     let (code, stdout, _) = run_gem(root, &[&argv[..], &["--json"]].concat(), &[]);
     assert_eq!(code, 1, "stdout={stdout}");
     let v = parse_json_envelope(&stdout);
-    assert!(
-        has_event(&v, "failed", NO_VARIANT, NOKOGIRI_BASE),
-        "{v:#}"
-    );
-    assert!(
-        !event_codes(&v).iter().any(|c| c == "not_applied"),
-        "{v:#}"
-    );
+    assert!(has_event(&v, "failed", NO_VARIANT, NOKOGIRI_BASE), "{v:#}");
+    assert!(!event_codes(&v).iter().any(|c| c == "not_applied"), "{v:#}");
 }
 
 /// A record of another build that lists Ruby files alone says the same

@@ -599,7 +599,8 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     let mut skipped_events: HashSet<(String, String)> = HashSet::new();
     let mut only_skipped_copies = 0usize;
     if !tree.patches.is_empty() {
-        let (outcome, compiled_conda) = verify_installed_tree(&args.common, &tree).await;
+        let (outcome, compiled_conda, other_builds) =
+            verify_installed_tree(&args.common, &tree).await;
         // A copy `apply` skips as not supported yet (a compiled conda
         // build) is not drift: a warning, once per copy, as `apply` gives
         // it, and a `skipped` event per record under `--json`.
@@ -633,7 +634,11 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                 reason => {
                     let mut detail = format!("{}: {}", failed.purl, describe_check_failure(reason));
                     if reason == NO_MATCHING_VARIANT {
-                        detail.push_str(&no_variant_check_remedy(&args.common, &failed.purl));
+                        detail.push_str(&no_variant_check_remedy(
+                            &args.common,
+                            &failed.purl,
+                            other_builds.get(&failed.purl),
+                        ));
                     }
                     if reason == MULTI_RELEASE_UNPATCHED_COPY {
                         // Which jar, which class, which copy.
@@ -776,7 +781,11 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
 async fn verify_installed_tree(
     common: &GlobalArgs,
     tree: &PatchManifest,
-) -> (socket_patch_core::vex::VerifyOutcome, CompiledCondaCopies) {
+) -> (
+    socket_patch_core::vex::VerifyOutcome,
+    CompiledCondaCopies,
+    HashMap<String, OtherBuilds>,
+) {
     use socket_patch_core::crawlers::gradle_cache::expands;
     use socket_patch_core::patch::apply::select_installed_variants;
     use socket_patch_core::vex::FailedPatch;
@@ -825,6 +834,9 @@ async fn verify_installed_tree(
             .push(purl.clone());
     }
     let mut unmatched: Vec<FailedPatch> = Vec::new();
+    // By base purl: a gem whose stray copies are all as published, under
+    // the records of other builds alone.
+    let mut other_builds: HashMap<String, OtherBuilds> = HashMap::new();
     let mut mismatched_keys: std::collections::BTreeSet<String> = Default::default();
     for (base, mut keys) in groups {
         if keys.len() == 1 && keys[0] == base {
@@ -873,6 +885,16 @@ async fn verify_installed_tree(
             copies.insert(key.clone(), paths);
         }
         if !stray.is_empty() {
+            let mut builds = None;
+            for path in &stray {
+                builds = OtherBuilds::of(path, &variants).await;
+                if builds.is_none() {
+                    break;
+                }
+            }
+            if let Some(builds) = builds {
+                other_builds.insert(base.clone(), builds);
+            }
             unmatched.push(FailedPatch {
                 purl: base,
                 reason: NO_MATCHING_VARIANT.to_string(),
@@ -916,7 +938,7 @@ async fn verify_installed_tree(
             purl,
             reason: "not_applied".to_string(),
         }));
-    (outcome, compiled_conda)
+    (outcome, compiled_conda, other_builds)
 }
 
 /// How `apply --check` judges the compiled conda builds among a tree's
@@ -1070,8 +1092,22 @@ const MULTI_RELEASE_UNPATCHED_COPY: &str = socket_patch_core::vex::MULTI_RELEASE
 /// `apply --check` report: `apply` leaves such a copy as it is, so the
 /// report's closing `apply` remedy is not for it. A gem names the command
 /// that reinstalls the published gem, and the `apply` (with the check's
-/// own scope) to run after it.
-fn no_variant_check_remedy(common: &GlobalArgs, base_purl: &str) -> String {
+/// own scope) to run after it. A gem copy under the records of
+/// `other_builds` alone names the scan that records its own build's.
+fn no_variant_check_remedy(
+    common: &GlobalArgs,
+    base_purl: &str,
+    other_builds: Option<&OtherBuilds>,
+) -> String {
+    // A gem copy under the records of other builds alone is as published:
+    // what helps is its own build's record.
+    if let Some(builds) = other_builds {
+        return format!(
+            "; `apply` leaves such a copy as it is. It is {}. {}",
+            builds.sentence(),
+            OtherBuilds::REMEDY
+        );
+    }
     let command = format!("socket-patch apply{}", crate::ui::scope_args(common));
     match gem_pristine_remedy(base_purl, &format!("run `{command}`")) {
         Some(remedy) => format!("; `apply` leaves such a copy as it is. {remedy}"),
@@ -4237,6 +4273,20 @@ async fn apply_patches_inner(
                         continue;
                     }
 
+                    // A gem record that names another platform than the
+                    // copy's gemspec does is the copy's only when every
+                    // file it lists is: the builds of a version share
+                    // their sources, and a record written for one of them
+                    // lists its binaries too (#2520). `--force` asks no
+                    // file, as for the gate below.
+                    if !args.force
+                        && gem_ext::another_builds_record(pkg_path, variant_purl, &patch.files)
+                            .await
+                            .is_some()
+                    {
+                        continue;
+                    }
+
                     // Check the representative file's status (skip when
                     // --force). A mismatch *or* a missing file means this
                     // variant's distribution isn't the one on disk, so skip it —
@@ -5725,6 +5775,19 @@ async fn no_variant_reason(
     pkg_path: &Path,
     records: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> NoVariant {
+    // A gem copy under the records of other builds alone: nothing is
+    // wrong with the copy, the manifest lacks its build's record.
+    if let Some(builds) = OtherBuilds::of(pkg_path, records).await {
+        return NoVariant {
+            reason: format!(
+                "no matching variant found: the copy in {} is {}, so it was left as it is. {}",
+                pkg_path.display(),
+                builds.sentence(),
+                OtherBuilds::REMEDY
+            ),
+            other_content: true,
+        };
+    }
     // The file each record is matched by, as the apply loop judged it,
     // where the copy holds it with other content.
     let mut differs: std::collections::BTreeSet<&str> = Default::default();
@@ -5816,6 +5879,76 @@ async fn no_variant_reason(
     NoVariant {
         reason,
         other_content,
+    }
+}
+
+/// A gem copy whose release has records in the manifest for other builds
+/// of the version alone
+/// ([`another_builds_record`](gem_ext::another_builds_record)): a manifest
+/// written on a Mac, say, read on a Linux runner. The copy is installed
+/// and as published; what is missing is the record of its own build.
+struct OtherBuilds {
+    /// The platform the copy's gemspec names (`ruby` for the source gem).
+    installed: String,
+    /// The platforms the release's records name, sorted.
+    recorded: Vec<String>,
+    /// What tells the copy from the first of those builds: the file of
+    /// its record the copy does not hold, or holds with other content.
+    evidence: String,
+}
+
+impl OtherBuilds {
+    /// What gives the manifest the copy's own record. The scan runs where
+    /// the manifest is written, so it carries no scope of this run.
+    const REMEDY: &'static str =
+        "Run `socket-patch scan --mode agent --all-releases` where the manifest is \
+         written and commit `.socket/`: the manifest then holds the patch of every build \
+         of the gem.";
+
+    /// `Some` when every one of `records` is another build's than the
+    /// copy at `pkg_path`, and there is one.
+    async fn of(
+        pkg_path: &Path,
+        records: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Option<Self> {
+        let mut installed = None;
+        // By platform, so the evidence is the first build's whatever
+        // order the manifest holds the records in.
+        let mut recorded = BTreeMap::new();
+        for (key, files) in records {
+            let another = gem_ext::another_builds_record(pkg_path, key, files).await?;
+            let file = another
+                .file
+                .strip_prefix("package/")
+                .unwrap_or(another.file);
+            let evidence = match another.status {
+                VerifyStatus::NotFound => format!("the copy does not hold {file}"),
+                _ => format!("{file} there holds other content"),
+            };
+            recorded.insert(another.recorded, evidence);
+            installed = Some(another.installed);
+        }
+        Some(Self {
+            installed: installed?,
+            evidence: recorded.values().next()?.clone(),
+            recorded: recorded.into_keys().collect(),
+        })
+    }
+
+    /// "the x86_64-linux build of this version, and the manifest holds
+    /// the patch of the arm64-darwin build only (the copy does not hold
+    /// lib/nokogiri/3.4/nokogiri.bundle)".
+    fn sentence(&self) -> String {
+        let (builds, noun) = match self.recorded.as_slice() {
+            [one] => (one.clone(), "build"),
+            [init @ .., last] => (format!("{} and {last}", init.join(", ")), "builds"),
+            [] => (String::new(), "builds"),
+        };
+        format!(
+            "the {} build of this version, and the manifest holds the patch of the {builds} \
+             {noun} only ({})",
+            self.installed, self.evidence
+        )
     }
 }
 
