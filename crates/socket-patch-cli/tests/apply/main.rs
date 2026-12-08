@@ -31,6 +31,7 @@ mod gem_patch_update_qualified;
 mod gem_stale_bundler_plugin;
 mod gem_unmatched_copy_reporting;
 mod gem_without_lib_dir;
+mod hosted_superseded_record;
 mod in_process_gem_config_warning;
 mod in_process_gem_fallback_home;
 mod in_process_gem_multicopy;
