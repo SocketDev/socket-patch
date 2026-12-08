@@ -3650,18 +3650,25 @@ fn gem_call_mentions_name(trimmed: &str, name: &str) -> bool {
 
 /// For each line of the Gemfile `text`, split at `\n`, whether it opens
 /// with the word `gem` in code. A line inside a `=begin` … `=end` block, a
-/// heredoc body, the `__END__` section or a string that spans lines is
-/// text, as is a comment ([`masked_source`], which hosted mode reads
-/// declarations through as well). Every reader here that looks for a
-/// `gem` call line by line asks this first, so that the plan, the edit,
-/// the check and the revert agree on which lines declare a gem (#2582).
+/// heredoc body or the `__END__` section is text, as is a comment. Every
+/// reader here that looks for a `gem` call line by line asks this first,
+/// so that the plan, the edit and the revert agree on which lines declare
+/// a gem (#2582).
 ///
-/// [`masked_source`]: crate::formats::gem::ruby::masked_source
+/// The lines come from [`code_lines`], the reader the gemspec merge check
+/// finds the declaration with ([`gemspec_merge_refusal`]), so the two
+/// cannot pick different lines. It reads each line on its own and carries
+/// no string over a line break: a `gem` line inside a string that spans
+/// lines still counts as code here, where one stray quote the reader took
+/// for an open string would hide every declaration below it.
+///
+/// [`code_lines`]: crate::formats::gem::manifest::code_lines
 fn gem_call_lines(text: &str) -> Vec<bool> {
-    crate::formats::gem::ruby::masked_source(text)
-        .split('\n')
-        .map(|line| line.trim_start().starts_with("gem"))
-        .collect()
+    let mut is_gem_call = vec![false; text.split('\n').count()];
+    for (i, _, code) in crate::formats::gem::manifest::code_lines(text) {
+        is_gem_call[i] = code.trim_start().starts_with("gem");
+    }
+    is_gem_call
 }
 
 /// A leading Ruby string literal `"…"` / `'…'` (no escape handling):
@@ -4911,7 +4918,10 @@ async fn revert_gemfile_record(
             };
             let mut lines: Vec<&str> = text.split('\n').collect();
             let code = gem_call_lines(text);
-            let wired = find_wired_gemfile_line(&lines, &code, written);
+            // WIRED AS TEXT: a release before #2582 rewrote the line where
+            // it stood, which was not code. Still restored.
+            let wired = find_wired_gemfile_line(&lines, &code, written)
+                .or_else(|| wired_text_line(&lines, &code, written, own));
             let (i, line) = match wired {
                 Some(i) => {
                     if let Some(why) = own.rewrite_refusal(written, original) {
@@ -5001,6 +5011,39 @@ fn find_wired_gemfile_line(lines: &[&str], is_code: &[bool], written: &str) -> O
     let mut hits = code_lines
         .by_ref()
         .filter(|(_, l)| split_line_comment(l).0.trim_end() == code);
+    let (i, _) = hits.next()?;
+    hits.next().is_none().then_some(i)
+}
+
+/// The index of the Gemfile line that holds the `written` wiring as text:
+/// inside a `=begin` block, a heredoc body or the `__END__` section.
+/// Releases before #2582 took such a line for the gem's declaration and
+/// rewrote it, and gave the lock the gem's `PATH` section. The revert
+/// still undoes that pair, or the project would be left with a lock
+/// nothing here can restore. `None` when the line is not there exactly
+/// once as written, or when a line of code names the gem: that one is
+/// the declaration, and the text is the user's.
+fn wired_text_line(
+    lines: &[&str],
+    is_code: &[bool],
+    written: &str,
+    own: &OwnGem<'_>,
+) -> Option<usize> {
+    let names_gem = |(i, l): (usize, &&str)| {
+        let trimmed = l.trim_start();
+        is_code[i]
+            && match gem_declaration_any(trimmed) {
+                Some(decl) => decl.name == own.name,
+                None => gem_call_mentions_name(trimmed, &own.name),
+            }
+    };
+    if lines.iter().enumerate().any(names_gem) {
+        return None;
+    }
+    let mut hits = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, l)| !is_code[*i] && **l == written);
     let (i, _) = hits.next()?;
     hits.next().is_none().then_some(i)
 }
@@ -17464,6 +17507,92 @@ mod tests {
                     assert_eq!(wired, want, "{what} {nl:?}");
                 }
             }
+        }
+
+        /// A stray quote on a line above does not hide the declaration: the
+        /// reader carries no string from one line to the next.
+        #[test]
+        fn a_quote_left_open_on_a_line_hides_no_declaration() {
+            for above in [
+                "puts %(Don't forget bin/setup)",
+                "warn %q(it's)",
+                "puts %w[a' b]",
+                "x = 6 / 2 # it's half",
+            ] {
+                let text = format!("source \"https://rubygems.org\"\n{above}\n{RACK}\n");
+                let plan = plan_gemfile_edit(&text, "rack", "3.2.6", "p")
+                    .unwrap_or_else(|why| panic!("{above}: {why}"));
+                assert_eq!(
+                    apply_gemfile_plan(&text, &plan),
+                    text.replace(RACK, "gem \"rack\", \"3.2.6\", path: \"p\""),
+                    "{above}"
+                );
+                // Nor the end of the file, where the managed block goes.
+                assert!(
+                    matches!(
+                        plan_gemfile_edit(&text, "base64", "0.2.0", "p"),
+                        Ok(GemfilePlan::Append { .. })
+                    ),
+                    "{above}"
+                );
+            }
+        }
+
+        /// A release before #2582 wired the line where it stood as text
+        /// and gave the lock the `PATH` section. The revert still undoes
+        /// that pair. With a declaration of the gem in code beside it,
+        /// the text is the user's and stays.
+        #[tokio::test]
+        async fn revert_undoes_a_line_an_older_release_wired_as_text() {
+            let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+            let (result, entry, _) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{:?}", result.error);
+            let entry = entry.unwrap();
+            let wired_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+            let wired_lock = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap();
+
+            // The text copy beside a declaration in code is not touched.
+            let beside = wired.replace(
+                &wired_line,
+                &format!("=begin\n{wired_line}\n=end\ngem \"rack\", \"3.2.7\""),
+            );
+            tokio::fs::write(root.join(GEMFILE), &beside).await.unwrap();
+            let outcome = revert_gem(&entry, &root, false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            assert!(outcome.drift_skipped(), "{:?}", outcome.warnings);
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                beside
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                    .await
+                    .unwrap(),
+                wired_lock
+            );
+
+            // What the older release left: the wired line is text.
+            let as_text = wired.replace(&wired_line, &format!("=begin\n{wired_line}\n=end"));
+            tokio::fs::write(root.join(GEMFILE), &as_text)
+                .await
+                .unwrap();
+            let outcome = revert_gem(&entry, &root, false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            assert!(!outcome.drift_skipped(), "{:?}", outcome.warnings);
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                GEMFILE_DIRECT.replace(RACK, &format!("=begin\n{RACK}\n=end"))
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                    .await
+                    .unwrap(),
+                LOCK_DIRECT
+            );
         }
 
         /// A source option on a line that is text does not make the gem one
