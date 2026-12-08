@@ -605,12 +605,14 @@ impl Shape {
         }
     }
 
-    /// The first Hatch release that loads such a project.
+    /// The first Hatch release the case runs on.
     fn since(self) -> (u32, u32) {
         match self {
             Shape::Project => (1, 0),
+            // Hatch 1.0 - 1.2 need a `pyproject.toml`.
             Shape::HatchTomlAlone => (1, 3),
-            Shape::NoProjectTable => (1, 8),
+            // The oldest release this was run on is 1.9.7.
+            Shape::NoProjectTable => (1, 9),
         }
     }
 
@@ -636,8 +638,8 @@ impl Shape {
                 "[envs.default]\ndependencies = [\"six==1.16.0\"]\n",
             )
             .unwrap(),
-            // Hatch 1.8 and 1.9 refuse to install a project with no
-            // `[project]` table into its environment.
+            // Hatch 1.9 refuses to install a project with no `[project]`
+            // table into its environment.
             Shape::NoProjectTable => std::fs::write(
                 project.join("pyproject.toml"),
                 "[tool.hatch.envs.default]\nskip-install = true\n\
