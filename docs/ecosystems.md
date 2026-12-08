@@ -5455,7 +5455,7 @@ wire is skipped, neither file changes for it, and the warning says why and what 
 
 | Warning | The gem is skipped when |
 |---|---|
-| `redirect_gem_unrecognized_declaration` | its declaration cannot be edited in place: a heredoc or a `do` block among its arguments, other code before it on its line, a last argument that may be an options hash (`gem "rack", OPTS`). Write it as one `gem "<name>", …` call with literal arguments on a line of its own. |
+| `redirect_gem_unrecognized_declaration` | its declaration cannot be edited in place: a heredoc or a `do` block among its arguments, an option whose value is an `if` or `unless` expression (`require: if … end`), other code before it on its line, a last argument that may be an options hash (`gem "rack", OPTS`). Write it as one `gem "<name>", …` call with literal arguments on a line of its own. |
 | `redirect_gem_source_option` | the declaration already selects a source (`source:`, `git:`, `github:`, `path:`, a `**opts` splat that may hold one), sits inside a `source` / `git` / `github` / `path` block, or the lock resolves the gem from a `GIT` / `PATH` section. Bundler allows one source per gem. Also a lock entry still pinned to the patch registry after the declaration lost its `source:` option: the gem is not patched then, see "Keep the Gemfile and the lock together" below. |
 | `redirect_gem_declared_more_than_once` | the Gemfile declares it more than once. Merge the declarations into one. |
 | `redirect_gem_declaration_not_visible` | the lock lists it as a direct dependency, but it is declared where the scan cannot edit: an `eval_gemfile`d file, a loop, a gemspec. Declare it with a literal `gem "<name>"` line in the Gemfile, in place of any other `gem` call that declares it (a gemspec's development dependency stays), or patch it with `--mode agent`. Vendored mode refuses it for the same reason. Over a lock that still resolves the gem from the patch registry, the warning also names `bundle install` without frozen mode, for a declaration that was removed. |
@@ -5708,9 +5708,18 @@ no other:
   them, so `apply` patches them there. Another project that uses the same gem version then runs
   the patched code too. Set a `path` (the `bundle config` line above) to keep the patch inside the
   project.
+- A gem that `Gemfile.lock` takes from a git or path source (`gem "rack", git: "…"` or
+  `path: "…"` in the Gemfile, a `GIT` or `PATH` section in the lock) is loaded from that checkout
+  or directory, under either setting. A copy of a rubygems.org release of the gem in a gem home is
+  not: `bundle install` leaves the old copy there when the Gemfile moves a gem to such a source
+  (`bundle clean` removes it), and a shared gem home can hold another project's. `apply` leaves
+  such a copy alone, and `apply --check` and `vex` don't count it. A patch is for the registry
+  release, so the code the project runs from the fork or the directory is not patched.
 
 An agent-mode scan, and `get` by package name or by advisory, select patches by the same rule. A
-gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
+gem whose only copy is a registry release of a git or path gem is not installed for this
+project: the scan doesn't report it, a name finds no package, and an advisory skips that version
+as not installed. A gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
 it, the scan reports it as not installed yet and records nothing, as it does when no gem home
 holds it. Otherwise the scan doesn't report it, a name finds no package, and an advisory skips
 that version as not installed. (`get --save-only` only records a patch, so it still finds the gem
@@ -5737,6 +5746,12 @@ project that patched the same copy with the same patch, with no `path` of its ow
 apart: its copy is restored too, and its own `apply` patches it again. A project with no
 `Gemfile.lock` can't tell `apply` that the gem is not its own, so there the record is reported
 as not installed, like any other, and the same command removes it.
+
+Earlier releases also patched the leftover registry copy of a gem the lock takes from a git or
+path source, and reported the vulnerability fixed. `apply` skips such a record with a warning
+that names the copy, the lock section and the same `socket-patch rollback <purl>` command (`1 not
+applicable`, exit 0). The command restores the copy if it still holds the patch and removes the
+patch from the manifest.
 
 A shared copy that such a release patched beside the project's own copy of the same gem stays
 patched after the upgrade, and `apply` doesn't mention it. To restore it, run
@@ -5862,6 +5877,32 @@ as the refusal says, and the next vendored scan skips it. The gem must be instal
 on a checkout with no copy of it (before `bundle install`), the scan refuses it as before. A
 `--dry-run` doesn't read the installed copies: it still lists a hosted gem declared inside a block
 as `would-refuse`.
+
+## Ruby gems: bootsnap's load path cache
+
+bootsnap keeps a list of the files of every directory on the load path in
+`tmp/cache/bootsnap/load-path-cache`, and lists an installed gem once. An agent-mode patch
+that adds a file to a gem (`socket-patch apply`, `scan --mode agent`) leaves that list
+without the new file. bootsnap 1.17.0 and older then fail to boot the app outside
+development mode, with `cannot load such file` for a file that is on disk. bootsnap 1.17.1
+and later hand the `require` to Ruby and boot.
+
+When the project's lock holds bootsnap 1.17.0 or older, an `apply` that adds a file to a
+gem removes the load path cache: `tmp/cache/bootsnap/load-path-cache`, the same file under
+`BOOTSNAP_CACHE_DIR` when the variable is set, and the `bootsnap-load-path-cache` that
+releases before 1.5 wrote. bootsnap writes it again on the next boot. The compiled-code
+caches beside it stay: they go by each file's mtime and size. The run reports a
+`gem_bootsnap_cache_stale` warning that names what it removed.
+
+A later `apply` does the same for a cache that is older than a file the patch added: one a
+CI job restored after the patch, or one left by a release of socket-patch that did not
+remove it. A cache bootsnap wrote after the patch lists the file and stays.
+
+A cache `apply` cannot see is yours to delete: a directory the app passes to
+`Bootsnap.setup(cache_dir:)`, a deploy's shared `tmp/cache` on another host. Moving bootsnap
+to 1.17.1 or later removes the problem. A lock with bootsnap 1.17.1 or later, or without
+bootsnap, is left alone, and so is a patch that only changes files. When the lock cannot be
+read, a cache that is there is removed and reported the same way.
 
 ## Ruby gems: native extensions
 

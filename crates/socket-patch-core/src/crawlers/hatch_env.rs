@@ -16,14 +16,30 @@
 //!   lives exactly there;
 //! - when the env type directory is `~/.virtualenvs` or inside the project,
 //!   envs sit flat in it (`<dir>/<env name>`);
-//! - Hatch 1.0 - 1.2 keep every env at `<dir>/<project name>-<project
+//! - Hatch 1.0 - 1.5 keep every env at `<dir>/<project name>-<project
 //!   id>/<env name>`;
 //! - otherwise `<dir>/<project name>/<project id>/<env name>`, where the
-//!   project name is the PEP 503-normalized `[project] name` (or
-//!   `<id>-unmanaged` without a `[project]` table), the id is the first 8
-//!   chars of the URL-safe base64 sha256 of the project root (casefolded on
-//!   Windows, and on macOS from Hatch 1.10), and the `default` env is named
-//!   after the project.
+//!   project name is the PEP 503-normalized `[project] name`, the id is the
+//!   first 8 chars of the URL-safe base64 sha256 of the project root
+//!   (casefolded on Windows, and on macOS from Hatch 1.10), and the
+//!   `default` env is named after the project;
+//! - a project with no `[project]` table is named after its directory,
+//!   PEP 503-normalized (`hatch/project/core.py`: Hatch 1.10 and newer, and
+//!   every release from 1.3 when there is no `pyproject.toml`), or
+//!   `<id>-unmanaged` (Hatch 1.8 and 1.9 with a `pyproject.toml`). With no
+//!   `pyproject.toml` the directory is only the project when no directory
+//!   above it holds a `pyproject.toml` or `setup.py`
+//!   (`Project.find_project_root` walks up to the nearest one).
+//!
+//! What `hatch env find` prints for a project in a directory named
+//! `Svc.Tools_Demo`, by release (run through `e2e_vex_build`):
+//!
+//! | Hatch | `hatch.toml` alone | `pyproject.toml`, no `[project]` table |
+//! |---|---|---|
+//! | 1.3.1, 1.4.2, 1.5.0 | `svc-tools-demo-<id>/svc-tools-demo` | |
+//! | 1.6.3, 1.7.0 | `svc-tools-demo/<id>/svc-tools-demo` | |
+//! | 1.9.7 | `svc-tools-demo/<id>/svc-tools-demo` | `<id>-unmanaged/<id>/<id>-unmanaged` |
+//! | 1.12.0 - 1.18.1 | `svc-tools-demo/<id>/svc-tools-demo` | `svc-tools-demo/<id>/svc-tools-demo` |
 
 use std::path::{Path, PathBuf};
 
@@ -85,6 +101,17 @@ pub(crate) async fn hatch_environments_with(
     cwd: &Path,
     var: &impl Fn(&str) -> Option<String>,
 ) -> Vec<HatchEnvironment> {
+    hatch_environments_below(cwd, var, None).await
+}
+
+/// [`hatch_environments_with`], with the walk for a project above `cwd`
+/// ([`is_project_root`]) going no higher than `ceiling`. Tests name their
+/// temp directory, so that a stray `setup.py` above it decides nothing.
+async fn hatch_environments_below(
+    cwd: &Path,
+    var: &impl Fn(&str) -> Option<String>,
+    ceiling: Option<&Path>,
+) -> Vec<HatchEnvironment> {
     let pyproject = read_toml(&cwd.join("pyproject.toml")).await;
     let hatch_toml = read_toml(&cwd.join("hatch.toml")).await;
     if pyproject.is_none() && hatch_toml.is_none() {
@@ -94,6 +121,25 @@ pub(crate) async fn hatch_environments_with(
     let config = read_config(var).await;
     let (configured, matrix_cut) = configured_envs(pyproject.as_ref(), hatch_toml.as_ref());
     let project_name = pyproject.as_ref().and_then(project_name);
+    // Hatch's own conditions for naming a project after its directory: the
+    // loaded config has no `project` key, and the directory is the project.
+    let has_project_table = pyproject
+        .as_ref()
+        .is_some_and(|doc| doc.get("project").is_some());
+    let directory_name = if has_project_table || !is_project_root(&root, ceiling) {
+        None
+    } else {
+        root.file_name().and_then(|n| n.to_str()).map(pep503)
+    };
+    // `~/.virtualenvs` holds other tools' virtualenvs too, and a directory
+    // name (`api`, `app`) is no project's own the way a `[project] name`
+    // is. So the env stored there under the directory's name is taken only
+    // for a project that configures Hatch.
+    let configures_hatch = hatch_toml.is_some()
+        || pyproject
+            .as_ref()
+            .and_then(|doc| doc.get("tool"))
+            .is_some_and(|tool| tool.get("hatch").is_some());
 
     let mut found: Vec<HatchEnvironment> = Vec::new();
     let mut push = |name: String, prefix: PathBuf| {
@@ -125,60 +171,98 @@ pub(crate) async fn hatch_environments_with(
     let in_project = resolved_env_dir != root && resolved_env_dir.starts_with(&root);
     let shared_flat = home_dir(var).is_some_and(|h| same_path(&env_dir, &h.join(".virtualenvs")));
 
-    for id in project_ids(&root) {
-        // Hatch 1.0 - 1.2: `<dir>/<project name>-<id>/<env name>`, whatever
-        // the directory (no flat or unmanaged layouts yet).
-        if let Some(name) = &project_name {
-            for (dir_name, prefix) in subdirs(&env_dir.join(format!("{name}-{id}"))) {
-                push(env_name_for(&dir_name, name), prefix);
-            }
-        }
-        let name = project_name
-            .clone()
-            .unwrap_or_else(|| format!("{id}-unmanaged"));
-        if in_project {
-            // A directory inside the project holds only this project's envs.
-            for (dir_name, prefix) in subdirs(&env_dir) {
-                push(env_name_for(&dir_name, &name), prefix);
-            }
-            break;
-        }
-        if shared_flat {
-            // `~/.virtualenvs` is shared, so only the names this project
-            // configures are taken from it, matrix variants included.
-            push("default".to_string(), env_dir.join(&name));
-            for env in &configured {
-                for generated in env.generated_names() {
-                    if generated != "default" {
-                        push(generated.clone(), env_dir.join(&generated));
-                    }
-                }
-            }
-            // The matrix names are the only way into this directory, so
-            // the ones not read are environments not looked at.
-            if let Some(file) = matrix_cut {
-                warn_matrix_cut(&cwd.join(file), &env_dir);
-            }
-            // `hatch test` (Hatch 1.10+) installs the project into the
-            // internal `hatch-test.<python>` matrix, whose default Python
-            // list varies by Hatch release. A project's
-            // `[tool.hatch.envs.hatch-test]` is layered over that default,
-            // so the default matrix stays unless the project sets its own.
-            let own_test_matrix = configured
+    let ids = project_ids(&root);
+    // The names Hatch stores the project under for one id: its
+    // `[project] name`, else both names of a project with none (which one
+    // depends on the Hatch release that made the env; see the module docs).
+    let names_for = |id: &str| -> Vec<String> {
+        match &project_name {
+            Some(name) => vec![name.clone()],
+            None => directory_name
                 .iter()
-                .any(|e| e.name == "hatch-test" && e.has_matrix);
-            if !own_test_matrix {
-                for (dir_name, prefix) in subdirs(&env_dir) {
-                    if dir_name.starts_with("hatch-test.") {
-                        push(dir_name, prefix);
-                    }
+                .cloned()
+                .chain([format!("{id}-unmanaged")])
+                .collect(),
+        }
+    };
+    // The flat layouts carry no id, so every id's names apply there. An
+    // env the project configures under the directory's own name keeps that
+    // name: `hatch env remove` takes it on every release, and Hatch 1.8
+    // and 1.9 store the default env beside it, not in it.
+    let directory_is_env = directory_name.as_ref().is_some_and(|dir| {
+        configured
+            .iter()
+            .flat_map(|env| env.generated_names())
+            .any(|name| name != "default" && &name == dir)
+    });
+    let mut flat_names: Vec<String> = Vec::new();
+    for name in ids.iter().flat_map(|id| names_for(id)) {
+        let own = !directory_is_env || directory_name.as_ref() != Some(&name);
+        if own && !flat_names.contains(&name) {
+            flat_names.push(name);
+        }
+    }
+
+    // Hatch 1.0 - 1.5: `<dir>/<project name>-<id>/<env name>`, whatever
+    // the directory (no flat or unmanaged layouts yet). Under every id:
+    // those releases hash the path as written.
+    if let Some(name) = project_name.as_ref().or(directory_name.as_ref()) {
+        for id in &ids {
+            for (dir_name, prefix) in subdirs(&env_dir.join(format!("{name}-{id}"))) {
+                push(env_name_for(&dir_name, std::slice::from_ref(name)), prefix);
+            }
+        }
+    }
+    if in_project {
+        // A directory inside the project holds only this project's envs.
+        for (dir_name, prefix) in subdirs(&env_dir) {
+            push(env_name_for(&dir_name, &flat_names), prefix);
+        }
+        return found;
+    }
+    if shared_flat {
+        // `~/.virtualenvs` is shared, so only the names this project
+        // configures are taken from it, matrix variants included.
+        for name in &flat_names {
+            if configures_hatch || directory_name.as_ref() != Some(name) {
+                push("default".to_string(), env_dir.join(name));
+            }
+        }
+        for env in &configured {
+            for generated in env.generated_names() {
+                if generated != "default" {
+                    push(generated.clone(), env_dir.join(&generated));
                 }
             }
-            break;
         }
-        let storage = env_dir.join(&name).join(&id);
-        for (dir_name, prefix) in subdirs(&storage) {
-            push(env_name_for(&dir_name, &name), prefix);
+        // The matrix names are the only way into this directory, so
+        // the ones not read are environments not looked at.
+        if let Some(file) = matrix_cut {
+            warn_matrix_cut(&cwd.join(file), &env_dir);
+        }
+        // `hatch test` (Hatch 1.10+) installs the project into the
+        // internal `hatch-test.<python>` matrix, whose default Python
+        // list varies by Hatch release. A project's
+        // `[tool.hatch.envs.hatch-test]` is layered over that default,
+        // so the default matrix stays unless the project sets its own.
+        let own_test_matrix = configured
+            .iter()
+            .any(|e| e.name == "hatch-test" && e.has_matrix);
+        if !own_test_matrix {
+            for (dir_name, prefix) in subdirs(&env_dir) {
+                if dir_name.starts_with("hatch-test.") {
+                    push(dir_name, prefix);
+                }
+            }
+        }
+        return found;
+    }
+    for id in &ids {
+        for name in names_for(id) {
+            let storage = env_dir.join(&name).join(id);
+            for (dir_name, prefix) in subdirs(&storage) {
+                push(env_name_for(&dir_name, std::slice::from_ref(&name)), prefix);
+            }
         }
     }
     found
@@ -200,10 +284,25 @@ fn warn_matrix_cut(file: &Path, env_dir: &Path) {
     });
 }
 
-/// `default` is stored under the project's name; every other env under its
-/// own.
-fn env_name_for(dir_name: &str, project_name: &str) -> String {
-    if dir_name == project_name {
+/// Whether Hatch takes `root` itself for the project
+/// (`hatch/project/core.py::find_project_root`). It walks up from the
+/// working directory to the nearest `pyproject.toml` or `setup.py`, and
+/// manages the working directory only when it finds neither. So a
+/// `hatch.toml` below another project is not a project of its own.
+fn is_project_root(root: &Path, ceiling: Option<&Path>) -> bool {
+    let marks = |dir: &Path| dir.join("pyproject.toml").is_file() || dir.join("setup.py").is_file();
+    marks(root)
+        || !root
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| ceiling.is_none_or(|top| dir.starts_with(top)))
+            .any(marks)
+}
+
+/// `default` is stored under the project's name (one of `project_names`);
+/// every other env under its own.
+fn env_name_for(dir_name: &str, project_names: &[String]) -> String {
+    if project_names.iter().any(|name| name == dir_name) {
         "default".to_string()
     } else {
         dir_name.to_string()
@@ -470,6 +569,14 @@ fn replace_within(text: &str, from: &str, to: &str, max: usize) -> Option<String
 /// without a name is not a project Hatch can load, so `None` too.
 fn project_name(pyproject: &DocumentMut) -> Option<String> {
     let name = pyproject.get("project")?.get("name")?.as_str()?;
+    Some(pep503(name))
+}
+
+/// A project name as Hatch stores it (PEP 503: runs of `-`, `_` and `.`
+/// become one `-`, lowercased). In Hatch's order and whole, as
+/// `re.sub(r'[-_.]+', '-', name).lower()`: a directory name need not be
+/// ASCII, and a letter's lowercase form can depend on what follows it.
+fn pep503(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut in_run = false;
     for c in name.chars() {
@@ -479,11 +586,11 @@ fn project_name(pyproject: &DocumentMut) -> Option<String> {
             }
             in_run = true;
         } else {
-            out.extend(c.to_lowercase());
+            out.push(c);
             in_run = false;
         }
     }
-    Some(out)
+    out.to_lowercase()
 }
 
 /// The project ids Hatch may have used for `root`: the hash of the path as
@@ -770,6 +877,19 @@ mod tests {
         std::fs::write(prefix.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
     }
 
+    /// The envs of `project`, a directory under the test's temp directory
+    /// `tmp`. Nothing above `tmp` decides whether `project` is a project
+    /// of its own, so a `setup.py` left in the system's temp directory
+    /// cannot fail a test.
+    async fn envs_under(
+        tmp: &Path,
+        project: &Path,
+        var: &impl Fn(&str) -> Option<String>,
+    ) -> Vec<HatchEnvironment> {
+        let ceiling = std::fs::canonicalize(tmp).unwrap();
+        hatch_environments_below(project, var, Some(&ceiling)).await
+    }
+
     const PYPROJECT: &str = "[project]\nname = \"My_App.Core\"\nversion = \"0.1.0\"\n";
 
     /// Hatch 1.18.1 computes `Path("/home/user/app").id` as `zrSR0Z2A`
@@ -783,6 +903,12 @@ mod tests {
     fn project_name_is_pep503_normalized() {
         let doc: DocumentMut = PYPROJECT.parse().unwrap();
         assert_eq!(project_name(&doc).as_deref(), Some("my-app-core"));
+        assert_eq!(pep503("a--b__c..d"), "a-b-c-d");
+        assert_eq!(pep503("_tools"), "-tools");
+        // Python lowercases a sigma that ends a word to its final form,
+        // and the `-` a run becomes ends a word where a `.` does not.
+        assert_eq!(pep503("ΟΔΟΣ"), "οδος");
+        assert_eq!(pep503("ΑΣ.Β"), "ας-β");
     }
 
     #[tokio::test]
@@ -820,7 +946,7 @@ mod tests {
         );
     }
 
-    /// Hatch 1.0 - 1.2 (`hatch/env/virtual.py` there): `<name>-<id>`.
+    /// Hatch 1.0 - 1.5 (`hatch/env/virtual.py` there): `<name>-<id>`.
     #[tokio::test]
     async fn legacy_hatch_layout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -842,6 +968,39 @@ mod tests {
                 name: "default".into(),
                 prefix
             }]
+        );
+    }
+
+    /// Hatch 1.3 - 1.5 keep the `<name>-<id>` layout for a project they
+    /// name after its directory (1.4.2: `hatch env find` prints
+    /// `<data>/env/virtual/svc-tools-demo-<id>/svc-tools-demo`).
+    #[tokio::test]
+    async fn legacy_hatch_layout_of_a_project_named_after_its_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("Svc.Tools_Demo");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("hatch.toml"), "[envs.docs]\n").unwrap();
+        let data = tmp.path().join("data");
+        let root = std::fs::canonicalize(&project).unwrap();
+        let id = project_ids(&root).pop().unwrap();
+        let storage = data
+            .join("env/virtual")
+            .join(format!("svc-tools-demo-{id}"));
+        make_venv(&storage.join("docs"));
+        make_venv(&storage.join("svc-tools-demo"));
+        let var = env_of(&[("HATCH_DATA_DIR", data.display().to_string())]);
+        assert_eq!(
+            envs_under(tmp.path(), &project, &var).await,
+            vec![
+                HatchEnvironment {
+                    name: "docs".into(),
+                    prefix: storage.join("docs")
+                },
+                HatchEnvironment {
+                    name: "default".into(),
+                    prefix: storage.join("svc-tools-demo")
+                },
+            ]
         );
     }
 
@@ -1205,6 +1364,9 @@ mod tests {
         );
     }
 
+    /// Hatch 1.8 and 1.9 store the envs of a `pyproject.toml` with no
+    /// `[project]` table under `<id>-unmanaged` (1.9.7: `hatch env find`
+    /// prints `<data>/env/virtual/<id>-unmanaged/<id>/<id>-unmanaged`).
     #[tokio::test]
     async fn unmanaged_project_and_no_project_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1214,7 +1376,11 @@ mod tests {
         let var = env_of(&[("HATCH_DATA_DIR", data.display().to_string())]);
         assert!(hatch_environments_with(&project, &var).await.is_empty());
 
-        std::fs::write(project.join("hatch.toml"), "[envs.default]\n").unwrap();
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[tool.hatch.envs.default]\nskip-install = true\n",
+        )
+        .unwrap();
         let root = std::fs::canonicalize(&project).unwrap();
         let id = project_ids(&root).pop().unwrap();
         let name = format!("{id}-unmanaged");
@@ -1228,6 +1394,291 @@ mod tests {
                 prefix
             }]
         );
+    }
+
+    /// What `hatch env find` prints for a project with no `[project]`
+    /// table, in a directory named `My.App_Demo` (Hatch 1.18.2; for
+    /// `hatch.toml` alone, every release from 1.3): the environments are
+    /// stored under the directory's PEP 503 name.
+    #[tokio::test]
+    async fn a_project_with_no_project_table_is_named_after_its_directory() {
+        for (file, text) in [
+            (
+                "pyproject.toml",
+                "[tool.hatch.envs.default]\ndependencies = [\"six==1.16.0\"]\n",
+            ),
+            (
+                "hatch.toml",
+                "[envs.default]\ndependencies = [\"six==1.16.0\"]\n",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let project = tmp.path().join("My.App_Demo");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join(file), text).unwrap();
+            let data = tmp.path().join("data");
+            let var = env_of(&[("HATCH_DATA_DIR", data.display().to_string())]);
+            let root = std::fs::canonicalize(&project).unwrap();
+            let id = project_ids(&root).pop().unwrap();
+            let prefix = data
+                .join("env/virtual/my-app-demo")
+                .join(&id)
+                .join("my-app-demo");
+            make_venv(&prefix);
+            let found = envs_under(tmp.path(), &project, &var).await;
+            assert_eq!(
+                found,
+                vec![HatchEnvironment {
+                    name: "default".into(),
+                    prefix
+                }],
+                "{file}"
+            );
+        }
+    }
+
+    /// The flat layouts take the same names. In a directory inside the
+    /// project every env is the project's, and the one stored under either
+    /// name is `default`; from the shared `~/.virtualenvs` only those names
+    /// are taken.
+    #[tokio::test]
+    async fn flat_layouts_name_a_project_with_no_project_table_after_its_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("Svc.Tools");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("hatch.toml"), "[envs.docs]\n").unwrap();
+        let root = std::fs::canonicalize(&project).unwrap();
+        // The id of the path as written, which is what the releases that
+        // write `-unmanaged` hash on every platform.
+        let unmanaged = format!("{}-unmanaged", project_ids(&root).pop().unwrap());
+        let config = tmp.path().join("hatch-config.toml");
+        let home = tmp.path().join("home");
+
+        std::fs::write(&config, "[dirs.env]\nvirtual = \".hatch\"\n").unwrap();
+        for dir in ["svc-tools", "docs", unmanaged.as_str()] {
+            make_venv(&project.join(".hatch").join(dir));
+        }
+        let var = env_of(&[
+            ("HATCH_CONFIG", config.display().to_string()),
+            ("HOME", home.display().to_string()),
+        ]);
+        let mut found: Vec<(String, PathBuf)> = envs_under(tmp.path(), &project, &var)
+            .await
+            .into_iter()
+            .map(|e| (e.name, e.prefix))
+            .collect();
+        found.sort();
+        let mut want = vec![
+            ("default".to_string(), root.join(".hatch/svc-tools")),
+            ("default".to_string(), root.join(".hatch").join(&unmanaged)),
+            ("docs".to_string(), root.join(".hatch/docs")),
+        ];
+        want.sort();
+        assert_eq!(found, want);
+
+        std::fs::write(&config, "[dirs.env]\nvirtual = \"~/.virtualenvs\"\n").unwrap();
+        let shared = home.join(".virtualenvs");
+        make_venv(&shared.join("svc-tools"));
+        make_venv(&shared.join(&unmanaged));
+        make_venv(&shared.join("docs"));
+        // Another project's env in the shared directory is not ours.
+        make_venv(&shared.join("other"));
+        let found = envs_under(tmp.path(), &project, &var).await;
+        let names: Vec<_> = found
+            .iter()
+            .map(|e| (e.name.as_str(), e.prefix.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("default", shared.join("svc-tools")),
+                ("default", shared.join(&unmanaged)),
+                ("docs", shared.join("docs")),
+            ]
+        );
+    }
+
+    /// Hatch 1.9, a directory named `docs` and an env named `docs`: the
+    /// default env is stored under `<id>-unmanaged`, beside the `docs`
+    /// env. The env the project configures under the directory's name
+    /// keeps that name in both flat layouts, which is the name `hatch env
+    /// remove` takes for it on every release.
+    #[tokio::test]
+    async fn an_env_configured_under_the_directory_name_keeps_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("docs");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[tool.hatch.envs.docs]\nskip-install = true\n",
+        )
+        .unwrap();
+        let root = std::fs::canonicalize(&project).unwrap();
+        let unmanaged = format!("{}-unmanaged", project_ids(&root).pop().unwrap());
+        let config = tmp.path().join("hatch-config.toml");
+        let home = tmp.path().join("home");
+        let var = env_of(&[
+            ("HATCH_CONFIG", config.display().to_string()),
+            ("HOME", home.display().to_string()),
+        ]);
+        let named = |found: Vec<HatchEnvironment>| {
+            let mut found: Vec<(String, PathBuf)> =
+                found.into_iter().map(|e| (e.name, e.prefix)).collect();
+            found.sort();
+            found
+        };
+
+        std::fs::write(&config, "[dirs.env]\nvirtual = \".hatch\"\n").unwrap();
+        make_venv(&project.join(".hatch/docs"));
+        make_venv(&project.join(".hatch").join(&unmanaged));
+        let mut want = vec![
+            ("default".to_string(), root.join(".hatch").join(&unmanaged)),
+            ("docs".to_string(), root.join(".hatch/docs")),
+        ];
+        want.sort();
+        assert_eq!(named(hatch_environments_with(&project, &var).await), want);
+
+        std::fs::write(&config, "[dirs.env]\nvirtual = \"~/.virtualenvs\"\n").unwrap();
+        let shared = home.join(".virtualenvs");
+        make_venv(&shared.join("docs"));
+        make_venv(&shared.join(&unmanaged));
+        let mut want = vec![
+            ("default".to_string(), shared.join(&unmanaged)),
+            ("docs".to_string(), shared.join("docs")),
+        ];
+        want.sort();
+        assert_eq!(named(hatch_environments_with(&project, &var).await), want);
+    }
+
+    /// `~/.virtualenvs` is where virtualenvwrapper and others keep their
+    /// envs, often named after a checkout's directory. One there under
+    /// this directory's name is the project's only when the project
+    /// configures Hatch: a `pyproject.toml` of tool settings beside a
+    /// `requirements.txt` does not make `~/.virtualenvs/api` its own.
+    #[tokio::test]
+    async fn shared_virtualenvs_dir_name_is_taken_only_for_a_hatch_project() {
+        for (pyproject, taken) in [
+            ("[tool.black]\nline-length = 100\n", false),
+            ("[tool.poetry]\nname = \"api\"\n", false),
+            ("[tool.hatch.envs.default]\nskip-install = true\n", true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let project = tmp.path().join("work/api");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("pyproject.toml"), pyproject).unwrap();
+            let config = tmp.path().join("hatch-config.toml");
+            std::fs::write(&config, "[dirs.env]\nvirtual = \"~/.virtualenvs\"\n").unwrap();
+            let home = tmp.path().join("home");
+            let shared = home.join(".virtualenvs/api");
+            make_venv(&shared);
+            let var = env_of(&[
+                ("HATCH_CONFIG", config.display().to_string()),
+                ("HOME", home.display().to_string()),
+            ]);
+            let found = hatch_environments_with(&project, &var).await;
+            let want = if taken {
+                vec![HatchEnvironment {
+                    name: "default".into(),
+                    prefix: shared,
+                }]
+            } else {
+                vec![]
+            };
+            assert_eq!(found, want, "{pyproject}");
+        }
+    }
+
+    /// Hatch walks up from the working directory to the nearest
+    /// `pyproject.toml` or `setup.py` and takes that directory for the
+    /// project. A `hatch.toml` below one is not a project named after its
+    /// own directory; one beside a `setup.py` is.
+    #[tokio::test]
+    async fn a_hatch_toml_below_another_project_is_not_its_own_project() {
+        for (above, beside, own) in [
+            (Some("pyproject.toml"), None, false),
+            (Some("setup.py"), None, false),
+            (None, None, true),
+            (Some("pyproject.toml"), Some("setup.py"), true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            let project = repo.join("tools");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("hatch.toml"), "[envs.default]\n").unwrap();
+            if let Some(file) = above {
+                std::fs::write(repo.join(file), "").unwrap();
+            }
+            if let Some(file) = beside {
+                std::fs::write(project.join(file), "").unwrap();
+            }
+            let data = tmp.path().join("data");
+            let var = env_of(&[("HATCH_DATA_DIR", data.display().to_string())]);
+            let root = std::fs::canonicalize(&project).unwrap();
+            let id = project_ids(&root).pop().unwrap();
+            let prefix = data.join("env/virtual/tools").join(&id).join("tools");
+            make_venv(&prefix);
+            let found = envs_under(tmp.path(), &project, &var).await;
+            let want = if own {
+                vec![HatchEnvironment {
+                    name: "default".into(),
+                    prefix,
+                }]
+            } else {
+                vec![]
+            };
+            assert_eq!(found, want, "above: {above:?}, beside: {beside:?}");
+        }
+    }
+
+    /// The name is the real directory's, as `os.getcwd()` gives it to
+    /// Hatch, whatever link the project was reached through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_project_is_named_after_the_real_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("Real.Dir");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("hatch.toml"), "[envs.default]\n").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let data = tmp.path().join("data");
+        let var = env_of(&[("HATCH_DATA_DIR", data.display().to_string())]);
+        let root = std::fs::canonicalize(&project).unwrap();
+        let id = project_ids(&root).pop().unwrap();
+        let prefix = data.join("env/virtual/real-dir").join(&id).join("real-dir");
+        make_venv(&prefix);
+        assert_eq!(
+            envs_under(tmp.path(), &link, &var).await,
+            vec![HatchEnvironment {
+                name: "default".into(),
+                prefix
+            }]
+        );
+    }
+
+    /// Hatch names a project after its directory only when the loaded
+    /// config has no `project` key. A `[project]` table keeps its own name,
+    /// and one with no name is a project Hatch cannot load.
+    #[tokio::test]
+    async fn a_project_table_is_not_named_after_its_directory() {
+        for pyproject in [PYPROJECT, "[project]\nversion = \"0.1.0\"\n"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let project = tmp.path().join("Svc.Tools");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("pyproject.toml"), pyproject).unwrap();
+            let data = tmp.path().join("data");
+            let var = env_of(&[("HATCH_DATA_DIR", data.display().to_string())]);
+            let root = std::fs::canonicalize(&project).unwrap();
+            let id = project_ids(&root).pop().unwrap();
+            make_venv(
+                &data
+                    .join("env/virtual/svc-tools")
+                    .join(&id)
+                    .join("svc-tools"),
+            );
+            let found = hatch_environments_with(&project, &var).await;
+            assert_eq!(found, vec![], "{pyproject}");
+        }
     }
 
     #[cfg(unix)]

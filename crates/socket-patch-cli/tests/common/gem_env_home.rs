@@ -90,6 +90,15 @@ impl GemProject {
         self.dir.path()
     }
 
+    /// Open the `Gemfile.lock` with `section`: a whole source section
+    /// (`GIT`, `PATH`) with its `remote:` and `specs:` lines, ending in a
+    /// newline.
+    pub fn prepend_lock_section(&self, section: &str) {
+        let path = self.root().join("Gemfile.lock");
+        let lock = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{section}\n{lock}")).unwrap();
+    }
+
     /// The `gem env` home: another project's gems, Ruby's default gems,
     /// and Bundler.
     pub fn home(&self) -> PathBuf {

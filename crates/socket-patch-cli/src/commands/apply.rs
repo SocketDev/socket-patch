@@ -3497,9 +3497,9 @@ struct GemCaveats {
     /// Installed copies whose files match no record of their release
     /// (gem or PyPI). Each has a failed result, keyed by the base purl.
     no_variant: Vec<NoVariantCopy>,
-    /// Gems installed only where Bundler does not load the project's gems
-    /// from, and not in the Bundler lock the project has: skipped. They
-    /// have no result and do not fail the run.
+    /// Gems whose every installed copy is one Bundler does not load for
+    /// the project ([`OtherProjectCopy`]): skipped. They have no result
+    /// and do not fail the run.
     other_project: Vec<OtherProjectCopy>,
 }
 
@@ -3565,10 +3565,12 @@ const FALLBACK_HOME_SKIPPED: &str = "gem_fallback_home_skipped";
 /// ([`OtherProjectCopy`]): nothing was applied. Keyed by the manifest key.
 const OTHER_PROJECT_COPY_SKIPPED: &str = "gem_other_project_copy_skipped";
 
-/// One gem `apply` left as it was because its every copy sits in a
-/// `gem env` home Bundler does not load the project's gems from, and the
-/// Bundler lock the project has does not list it: another project's gem
-/// (#2313). A record
+/// One gem `apply` left as it was because Bundler loads none of its
+/// copies for the project. Either its every copy sits in a `gem env` home
+/// Bundler does not load the project's gems from, and the Bundler lock
+/// the project has does not list it: another project's gem (#2313). Or
+/// the lock takes the gem from a `GIT` or `PATH` section, and the copy is
+/// a registry release of it (#2560). A record
 /// for it is one an earlier release wrote when it patched such a copy, or
 /// one a `get` of its purl wrote. It is a `Skipped` event of the patch,
 /// not an apply result, and never fails the run.
@@ -3592,8 +3594,11 @@ impl OtherProjectCopy {
 /// another project's: a Bundler lock was read, and `rollback`'s resolver
 /// finds a copy of them where this run's (`all_packages`, the copies `apply`
 /// writes) found none, so each sits in a `gem env` home Bundler does not
-/// load the project's gems from. The detail holds for a copy an earlier
-/// release patched and for one nothing ever touched.
+/// load the project's gems from. A registry copy of a gem the lock takes
+/// from a `GIT` or `PATH` section is reported here too, with a detail that
+/// names the section: Bundler does not load that copy either. The detail
+/// holds for a copy an earlier release patched and for one nothing ever
+/// touched.
 async fn other_project_gem_copies(
     common: &GlobalArgs,
     unresolved: &[String],
@@ -3616,9 +3621,12 @@ async fn other_project_gem_copies(
     // Only a Bundler lock that was read can say the project does not use
     // a gem. With none (a gem library that commits no lock, a layout whose
     // lock is not read) the gem may be the project's own, not installed in
-    // its path yet: it stays not installed.
+    // its path yet: it stays not installed. A gem a `GIT` or `PATH`
+    // section names was read from the lock, whatever else of it decodes.
     let ctx = crate::commands::context::ProjectContext::new(common);
-    if !ctx.gem_lock_read().await {
+    let lock_read = ctx.gem_lock_read().await;
+    let checkouts = crate::ecosystem_dispatch::gem_checkout_sources(&common.cwd).await;
+    if !lock_read && checkouts.is_empty() {
         return Vec::new();
     }
     let mut found = crate::ecosystem_dispatch::find_all_packages_for_rollback(
@@ -3630,6 +3638,11 @@ async fn other_project_gem_copies(
     candidates
         .into_iter()
         .filter_map(|purl| {
+            let checkout = crate::ecosystem_dispatch::gem_name(&purl)
+                .and_then(|name| checkouts.get(name).map(|source| (name, source)));
+            if checkout.is_none() && !lock_read {
+                return None;
+            }
             let path = found.remove(&purl)?.into_iter().next()?;
             let mut command = format!(
                 "socket-patch rollback {}",
@@ -3641,14 +3654,42 @@ async fn other_project_gem_copies(
                     crate::ui::shell_word(&common.cwd.to_string_lossy())
                 ));
             }
-            let detail = format!(
-                "gem-env home copy at {} was not patched: Bundler does not load this \
-                 project's gems from that gem home, and the project's lock does not list \
-                 the gem, so it belongs to another project. Run `{command}` to remove the \
-                 patch from the manifest; it also restores the copy if an earlier release \
-                 patched it",
-                path.display()
+            // The record is in the manifest the run read: without the flag
+            // the command would act on the manifest of `--cwd`.
+            if common.manifest_path != socket_patch_core::constants::DEFAULT_PATCH_MANIFEST_PATH {
+                command.push_str(&format!(
+                    " --manifest-path {}",
+                    crate::ui::shell_word(&common.manifest_path)
+                ));
+            }
+            let remedy = format!(
+                "Run `{command}` to remove the patch from the manifest; it also restores \
+                 the copy if an earlier release patched it"
             );
+            let detail = match checkout {
+                // The lock lists the gem, from a source no registry copy
+                // stands for (#2560).
+                // The remote is text from the lock: any line of a lock
+                // can carry control characters, and a git remote can
+                // carry a credential (looked for once those are gone).
+                Some((name, source)) => format!(
+                    "the copy at {} was not patched: the project's lock takes {name} from \
+                     its `{}` section ({}), so Bundler loads that source and never this \
+                     copy. The patch is for the registry release of the gem, and nothing \
+                     the project runs holds it. {remedy}",
+                    path.display(),
+                    source.section,
+                    socket_patch_core::utils::redact::redact_url(&crate::ui::printable(
+                        &source.remote
+                    )),
+                ),
+                None => format!(
+                    "gem-env home copy at {} was not patched: Bundler does not load this \
+                     project's gems from that gem home, and the project's lock does not \
+                     list the gem, so it belongs to another project. {remedy}",
+                    path.display()
+                ),
+            };
             Some(OtherProjectCopy { purl, detail })
         })
         .collect()
@@ -4771,6 +4812,37 @@ async fn apply_patches_inner(
     if !args.common.dry_run && eco_in_local_scope(&args.common, Ecosystem::Golang) {
         run_warnings
             .extend(go_sync_warnings(&args.common, &go_pristine_mods, &manifest, &results).await);
+    }
+
+    // A file a patch added to an installed gem is missing from a bootsnap
+    // load path cache written before it, and bootsnap 1.17.0 and older do
+    // not boot the app over such a cache (#2553): remove the project's and
+    // name it.
+    if !args.common.dry_run && !args.common.global && args.common.global_prefix.is_none() {
+        use socket_patch_core::patch::gem_bootsnap;
+        let added: Vec<_> = results
+            .iter()
+            .filter(|result| result.success)
+            .filter_map(|result| Some((result, manifest.patches.get(&result.package_key)?)))
+            .flat_map(|(result, patch)| {
+                gem_bootsnap::added_gem_files(
+                    &result.package_key,
+                    Path::new(&result.package_path),
+                    &patch.files,
+                    &result.files_patched,
+                    result
+                        .files_verified
+                        .iter()
+                        .filter(|v| v.status == VerifyStatus::AlreadyPatched)
+                        .map(|v| v.file.as_str()),
+                )
+            })
+            .collect();
+        if let Some((code, detail)) =
+            gem_bootsnap::clear_stale_load_path_cache(&args.common.cwd, &added).await
+        {
+            run_warnings.push(RunWarning::new(code, detail));
+        }
     }
 
     // Note: `apply` deliberately does NOT garbage-collect unused blobs in

@@ -522,6 +522,10 @@ enum Driver {
     ScanVexHeredocDeclaration,
     /// A double-quoted interpolation can itself contain a heredoc opener.
     ScanVexInterpolatedHeredocDeclaration,
+    /// An option whose value is an `if` expression (`require: if … end`,
+    /// #2517): the `if` is no statement modifier, so the gem is refused
+    /// instead of taking the option between the key and its value.
+    ScanVexOptionValueIfDeclaration,
     /// A second declaration joined to the gem's line by `;` (#826): it
     /// stays where it is, the option going before the `;`.
     ScanVexSemicolonJoinedDeclaration,
@@ -601,6 +605,9 @@ impl Driver {
             Driver::ScanVexHeredocDeclaration => "scan --mode hosted (heredoc gem option)",
             Driver::ScanVexInterpolatedHeredocDeclaration => {
                 "scan --mode hosted (interpolated heredoc gem option)"
+            }
+            Driver::ScanVexOptionValueIfDeclaration => {
+                "scan --mode hosted (gem option with an `if` expression as its value)"
             }
             Driver::ScanVexDualBootEnvGemfile => {
                 "scan --mode hosted (config Gemfile.next, env BUNDLE_GEMFILE=Gemfile)"
@@ -1051,6 +1058,10 @@ async fn redirect_scanned_project(
             "source \"{}/upstream\"\n\ngem \"{DEP}\", require: \"#{{<<~REQUIRE_PATH}}\".chomp\n  vuln_gem\nREQUIRE_PATH\n",
             server.uri()
         ),
+        Driver::ScanVexOptionValueIfDeclaration => format!(
+            "source \"{}/upstream\"\n\ngem \"{DEP}\", require: if ENV[\"WITH_VULN\"] != \"0\" then \"vuln_gem\" else false end\n",
+            server.uri()
+        ),
         Driver::ScanVexSemicolonJoinedDeclaration => format!(
             "source \"{}/upstream\"\n\ngem \"{DEP}\", \"{DEP_VERSION}\"; gem \"{TRANSITIVE}\", \"1.0.0\"\n",
             server.uri()
@@ -1261,6 +1272,7 @@ async fn redirect_scanned_project(
         | Driver::ScanVexScopedConstantModifier
         | Driver::ScanVexHeredocDeclaration
         | Driver::ScanVexInterpolatedHeredocDeclaration
+        | Driver::ScanVexOptionValueIfDeclaration
         | Driver::ScanVexSemicolonJoinedDeclaration
         | Driver::ScanVexTrailingSemicolonDeclaration
         | Driver::ScanVexGemspecDevDependency => vec![
@@ -1370,9 +1382,9 @@ async fn redirect_scanned_project(
         | Driver::ScanVexSourceBlockBraces
         | Driver::ScanVexSourceBlockAfterSemicolon => Some("redirect_gem_source_option"),
         Driver::ScanVexTwoGlobalSources => Some("redirect_gem_lock_unconvergeable"),
-        Driver::ScanVexHeredocDeclaration | Driver::ScanVexInterpolatedHeredocDeclaration => {
-            Some("redirect_gem_unrecognized_declaration")
-        }
+        Driver::ScanVexHeredocDeclaration
+        | Driver::ScanVexInterpolatedHeredocDeclaration
+        | Driver::ScanVexOptionValueIfDeclaration => Some("redirect_gem_unrecognized_declaration"),
         _ => None,
     } {
         for secret in ["review-user", "review-secret"] {
@@ -1499,7 +1511,8 @@ async fn redirect_scanned_project(
         | Driver::ScanVexSourceBlockBraces
         | Driver::ScanVexSourceBlockAfterSemicolon
         | Driver::ScanVexHeredocDeclaration
-        | Driver::ScanVexInterpolatedHeredocDeclaration => {
+        | Driver::ScanVexInterpolatedHeredocDeclaration
+        | Driver::ScanVexOptionValueIfDeclaration => {
             unreachable!("asserted and returned above")
         }
         Driver::GetUuid => {
@@ -4601,6 +4614,19 @@ async fn gem_hosted_heredoc_declaration_is_refused_and_still_installs() {
                 .await;
         assert!(fx.is_none(), "the heredoc driver asserts in place");
     }
+}
+
+/// #2517: an `if` that starts an option's value is an expression. The scan
+/// used to end the arguments before it and write `require:, source: "…" if
+/// …`, a Gemfile no `bundle` command parses, and report success.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler (>= 1.17); \
+            run with a pinned toolchain via --ignored"]
+async fn gem_hosted_option_value_if_declaration_is_refused_and_still_installs() {
+    let driver = Driver::ScanVexOptionValueIfDeclaration;
+    let fx = redirect_scanned_project(driver.label(), Spelling::Gemfile, false, true, None, driver)
+        .await;
+    assert!(fx.is_none(), "the refusal driver asserts in place");
 }
 
 /// #507: the same dual boot with `BUNDLE_GEMFILE=Gemfile` exported. Bundler

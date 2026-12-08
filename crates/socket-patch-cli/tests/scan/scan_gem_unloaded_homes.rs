@@ -238,3 +238,142 @@ async fn bundler_in_a_gem_env_home_is_still_patched() {
     assert_eq!(project.manifest_purls(), vec![BUNDLER.record()]);
     assert_eq!(std::fs::read(&home_file).unwrap(), BUNDLER.after());
 }
+
+// ── A gem the lock takes from a `GIT` or `PATH` source (#2560) ──────────
+
+const GIT_RACK: &str = "GIT\n  remote: https://example.com/forks/rack.git\n  \
+    revision: 0123456789abcdef0123456789abcdef01234567\n  specs:\n    rack (3.1.0)\n";
+const PATH_RACK: &str = "PATH\n  remote: forks/rack\n  specs:\n    rack (3.1.0)\n";
+
+/// A project whose lock takes `rack` from `section`, with the registry
+/// release of the same version still in its Bundler path: what
+/// `bundle install` leaves behind when the Gemfile moves a gem to a git or
+/// path source. Returns the leftover copy's file, holding `bytes`.
+fn project_with_a_leftover_copy(section: &str, bytes: &[u8]) -> (GemProject, std::path::PathBuf) {
+    let project = GemProject::new(&["colorize (1.1.0)"]);
+    project.prepend_lock_section(section);
+    stage_gem(
+        &project.store(),
+        "colorize",
+        "1.1.0",
+        b"module Colorize\nend\n",
+    );
+    let file = stage_gem(&project.store(), RACK.name, RACK.version, bytes);
+    (project, file)
+}
+
+/// Bundler loads the checkout of such a gem, never the leftover copy, and
+/// the apply step leaves that copy alone. So the scan does not take the
+/// gem for an installed registry package: it is not queried, nothing is
+/// downloaded, recorded or written, and no fix is reported. A clean
+/// install of the same project (no leftover copy) reports the same. On
+/// `main` the scan patched the leftover copy and reported the
+/// vulnerability fixed.
+#[tokio::test]
+async fn leftover_registry_copy_of_a_git_or_path_gem_is_not_selected() {
+    for section in [GIT_RACK, PATH_RACK] {
+        let (project, leftover) = project_with_a_leftover_copy(section, &RACK.before());
+        let mock = MockServer::start().await;
+        RACK.mount(&mock).await;
+
+        let (code, stdout, stderr) = scan(&project, &mock.uri(), &["--json"]);
+        let env = parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+        assert_eq!(env["status"], "success", "envelope: {env}");
+        assert_eq!(
+            env["scannedPackages"], 1,
+            "only the gem the project loads from its path counts.\nenvelope: {env}"
+        );
+        assert!(
+            !stdout.contains(&RACK.purl()),
+            "the envelope must not name the leftover copy's gem.\nenvelope: {env}"
+        );
+        assert!(batch_queried(&mock, "colorize").await);
+        assert!(
+            !batch_queried(&mock, &RACK.purl()).await,
+            "the leftover copy's gem must not be queried"
+        );
+        assert_eq!(view_gets(&mock, RACK.uuid).await, 0);
+        assert_eq!(project.manifest_purls(), Vec::<String>::new());
+        assert_eq!(
+            std::fs::read(&leftover).unwrap(),
+            RACK.before(),
+            "the leftover copy must not be written"
+        );
+
+        // The human run reports no fix.
+        let (code, stdout, stderr) = scan(&project, &mock.uri(), &[]);
+        let out = format!("{stdout}{stderr}");
+        assert_eq!(code, 0, "output={out}");
+        assert!(
+            out.contains("No patches available for installed packages."),
+            "output={out}"
+        );
+        assert!(
+            !out.contains("Patched") && !out.contains("Error:"),
+            "output={out}"
+        );
+        assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
+
+        // A clean install of the project reports the same events.
+        std::fs::remove_dir_all(project.store().join("gems").join("rack-3.1.0")).unwrap();
+        let (again, stdout, stderr) = scan(&project, &mock.uri(), &["--json"]);
+        let clean = parse_json_envelope(&stdout);
+        assert_eq!(again, 0, "envelope: {clean}\nstderr:\n{stderr}");
+        assert_eq!(clean["events"], env["events"]);
+        assert_eq!(clean["scannedPackages"], env["scannedPackages"]);
+    }
+}
+
+/// The state a release with the defect left: the leftover copy patched,
+/// and its record in the manifest. `scan --sync` keeps the record (the
+/// copy still holds the patch) and does not write the copy again, and the
+/// `rollback` that `apply` names restores the copy and drops the record.
+#[tokio::test]
+async fn sync_keeps_the_record_of_a_patched_leftover_copy_until_rollback() {
+    let (project, leftover) = project_with_a_leftover_copy(GIT_RACK, &RACK.after());
+    // The record as that release wrote it, with both blobs.
+    let (before, after) = (
+        crate::common::git_sha256(&RACK.before()),
+        crate::common::git_sha256(&RACK.after()),
+    );
+    let socket = project.root().join(".socket");
+    crate::common::write_blob(&socket, &before, &RACK.before());
+    crate::common::write_blob(&socket, &after, &RACK.after());
+    std::fs::write(
+        socket.join("manifest.json"),
+        serde_json::to_string_pretty(&serde_json::json!({ "patches": { RACK.record(): {
+            "uuid": RACK.uuid,
+            "exportedAt": "2024-01-01T00:00:00Z",
+            "files": { "lib/rack.rb": { "beforeHash": before, "afterHash": after } },
+            "vulnerabilities": {},
+            "description": "rack",
+            "license": "MIT",
+            "tier": "free",
+        }}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let mock = MockServer::start().await;
+    RACK.mount(&mock).await;
+
+    let api_url = mock.uri();
+    let mut args = vec!["--sync", "--json"];
+    args.extend(api_args(&api_url));
+    let (code, stdout, stderr) = project.run(&["scan"], &args);
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(
+        project.manifest_purls(),
+        vec![RACK.record()],
+        "the record must not be pruned while the copy holds the patch.\nenvelope: {env}"
+    );
+    assert!(event_purls(&env, "applied").is_empty(), "envelope: {env}");
+    assert!(!batch_queried(&mock, &RACK.purl()).await);
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.after());
+
+    let (code, stdout, stderr) = project.run(&["rollback", &RACK.purl()], &["--offline", "--json"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
+    assert_eq!(project.manifest_purls(), Vec::<String>::new());
+}

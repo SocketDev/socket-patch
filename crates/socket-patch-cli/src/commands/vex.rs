@@ -1006,9 +1006,22 @@ async fn generate_vex(
         if quiet {
             verifying.set("Finding installed packages");
         }
-        let (copies, mut live_stores) =
-            find_manifest_package_copies_judged(&purls, common, quiet, params.npm_prior.as_ref())
-                .await;
+        // A gem attested as vendored keeps the copy an earlier install left
+        // in a gem home: the vendored statement discloses it (#2076).
+        use socket_patch_core::utils::purl_key::PurlKey;
+        let vendored_gems: HashSet<PurlKey> = plan
+            .vendor_entries
+            .keys()
+            .map(|purl| PurlKey::new(purl))
+            .collect();
+        let (copies, mut live_stores) = find_manifest_package_copies_judged(
+            &purls,
+            common,
+            quiet,
+            params.npm_prior.as_ref(),
+            &vendored_gems,
+        )
+        .await;
         verifying.set("Verifying installed patches");
         // The record check: every copy of each purl; for Maven, every copy
         // a build consumes (`~/.m2` unless the Gradle build never reads it,

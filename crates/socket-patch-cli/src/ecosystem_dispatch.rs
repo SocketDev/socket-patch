@@ -915,33 +915,129 @@ async fn retain_locked_cargo_copies(
     copies.retain(|purl, _| !is_cargo(purl) || locked.contains_purl(purl));
 }
 
-/// Drop the gem copies Bundler never loads for a local project: a copy in
-/// a `gem env` home (the system gems, an rbenv or asdf home, `~/.gem`)
-/// while the project installs into an explicit or deployment `path`
-/// (`RubyCrawler::bundler_unused_system_gem_homes`). Bundler fetches every
-/// non-default gem into that path, so such a copy belongs to other
-/// projects on the machine: patching it would change their code and
-/// nothing this project runs (#2313), and an unpatched one must not block
-/// an attestation (#1098). Default gems stay, and so does Bundler itself:
-/// Bundler loads those from the gem home they are installed in under any
-/// path. A purl left with no copy is dropped: the gem is not installed
-/// for this project. The commands that patch, attest or select a patch
-/// call this; rollback and remove restore a copy an earlier release
-/// patched, and use it to tell that copy from one nothing touched.
+/// The name of the gem `purl`, whatever its version or qualifiers; `None`
+/// for a purl of another ecosystem.
+pub(crate) fn gem_name(purl: &str) -> Option<&str> {
+    strip_purl_qualifiers(purl)
+        .strip_prefix("pkg:gem/")
+        .and_then(|coordinate| coordinate.rsplit_once('@'))
+        .map(|(name, _)| name)
+}
+
+/// The gems the Bundler lock of the project at `cwd` takes from a `GIT`
+/// or `PATH` section, by name (`gem_checkout_sources_in`): Bundler loads
+/// the checkout or the directory, and no installed registry copy of the
+/// gem. Empty when no lock was read.
+pub(crate) async fn gem_checkout_sources(
+    cwd: &Path,
+) -> HashMap<String, socket_patch_core::formats::gem::CheckoutSource> {
+    use socket_patch_core::vendor::lock_inventory::{gem_checkout_sources_in, ProjectView};
+    gem_checkout_sources_in(&ProjectView::Disk(cwd)).await
+}
+
+/// Whether `copy` is the gem a `PATH` section with `remote` loads for the
+/// project at `cwd`: the directory itself, or a directory directly below
+/// it. Bundler's path source globs `{,*,*/*}.gemspec` under the remote,
+/// and a gem's root is the directory of its gemspec. Compared as resolved
+/// paths.
+async fn is_path_source_copy(cwd: &Path, remote: &str, copy: &Path) -> bool {
+    if remote.is_empty() {
+        return false;
+    }
+    let source = cwd.join(remote);
+    let (Ok(source), Ok(copy)) = (
+        tokio::fs::canonicalize(&source).await,
+        tokio::fs::canonicalize(copy).await,
+    ) else {
+        return false;
+    };
+    copy.ancestors().take(2).any(|dir| dir == source)
+}
+
+/// Drop the installed copies of each gem the Bundler lock of the project
+/// at `cwd` takes from a `GIT` or `PATH` section ([`gem_checkout_sources`]):
+/// Bundler loads the checkout or the directory instead. A copy that is the
+/// `PATH` source itself stays ([`is_path_source_copy`]). A purl left with
+/// no copy is dropped.
+///
+/// The gems of `disclosed` keep their copies. Only `vex` names any: the
+/// gems it attests as vendored, whose leftover copy in a gem home it
+/// discloses (#2076). Every other caller passes none, a vendored gem
+/// included: Bundler loads that gem from its `.socket/vendor` path, and
+/// `apply` skips a gem the vendor ledger lists before it looks at copies.
+async fn drop_registry_copies_of_checkout_gems(
+    copies: &mut HashMap<String, Vec<PathBuf>>,
+    cwd: &Path,
+    disclosed: &HashSet<PurlKey>,
+) {
+    let checkouts = gem_checkout_sources(cwd).await;
+    let from_checkout = |purl: &str| gem_name(purl).and_then(|name| checkouts.get(name));
+    for (purl, paths) in copies.iter_mut() {
+        let Some(source) = from_checkout(purl) else {
+            continue;
+        };
+        if disclosed.contains(&PurlKey::new(purl)) {
+            continue;
+        }
+        let mut loaded = Vec::new();
+        if source.section == "PATH" {
+            for path in paths.drain(..) {
+                if is_path_source_copy(cwd, &source.remote, &path).await {
+                    loaded.push(path);
+                }
+            }
+        }
+        *paths = loaded;
+    }
+    copies.retain(|_, paths| !paths.is_empty());
+}
+
+/// Drop the gem copies Bundler never loads for a local project. Two kinds:
+///
+/// - an installed copy of a gem the project's lock takes from a `GIT` or
+///   `PATH` section ([`drop_registry_copies_of_checkout_gems`]). The copy
+///   is a registry release `bundle install` left behind when the Gemfile
+///   moved the gem to that source, or another project's: patching or
+///   attesting it would vouch for code the project does not run (#2560,
+///   the gem twin of #506);
+/// - a copy in a `gem env` home (the system gems, an rbenv or asdf home,
+///   `~/.gem`) while the project installs into an explicit or deployment
+///   `path` (`RubyCrawler::bundler_unused_system_gem_homes`). Bundler
+///   fetches every non-default gem into that path, so such a copy belongs
+///   to other projects on the machine: patching it would change their code
+///   and nothing this project runs (#2313), and an unpatched one must not
+///   block an attestation (#1098). Default gems stay, and so does Bundler
+///   itself: Bundler loads those from the gem home they are installed in
+///   under any path.
+///
+/// A purl left with no copy is dropped: the gem is not installed for this
+/// project. The commands that patch, attest or select a patch call this;
+/// rollback and remove restore a copy an earlier release patched, and use
+/// it to tell that copy from one nothing touched.
 pub(crate) async fn retain_bundler_loaded_gem_copies(
     copies: &mut HashMap<String, Vec<PathBuf>>,
     options: &CrawlerOptions,
 ) {
+    retain_bundler_loaded_gem_copies_disclosing(copies, options, &HashSet::new()).await;
+}
+
+/// [`retain_bundler_loaded_gem_copies`], keeping the registry copies of
+/// the gems of `disclosed` that the lock takes from a `GIT` or `PATH`
+/// section ([`drop_registry_copies_of_checkout_gems`]). For `vex`.
+async fn retain_bundler_loaded_gem_copies_disclosing(
+    copies: &mut HashMap<String, Vec<PathBuf>>,
+    options: &CrawlerOptions,
+    disclosed: &HashSet<PurlKey>,
+) {
     let is_gem = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
-    // The gem named `bundler` itself, whatever its version or qualifiers:
-    // `bundler-audit` and `bundler-2fa` are other gems.
-    let is_bundler = |purl: &str| {
-        strip_purl_qualifiers(purl)
-            .strip_prefix("pkg:gem/")
-            .and_then(|coordinate| coordinate.rsplit_once('@'))
-            .is_some_and(|(name, _)| name == "bundler")
-    };
+    // The gem named `bundler` itself: `bundler-audit` and `bundler-2fa`
+    // are other gems.
+    let is_bundler = |purl: &str| gem_name(purl) == Some("bundler");
     if options.global || options.global_prefix.is_some() || !copies.keys().any(|p| is_gem(p)) {
+        return;
+    }
+    drop_registry_copies_of_checkout_gems(copies, &options.cwd, disclosed).await;
+    if !copies.keys().any(|p| is_gem(p)) {
         return;
     }
     // A copy in one of the project's own Bundler stores is always loaded.
@@ -1460,7 +1556,7 @@ pub async fn find_manifest_package_copies_reusing(
     quiet: bool,
     prior: Option<&NpmCrawlSnapshot>,
 ) -> HashMap<String, Vec<PathBuf>> {
-    find_manifest_package_copies_judged(purls, common, quiet, prior)
+    find_manifest_package_copies_judged(purls, common, quiet, prior, &HashSet::new())
         .await
         .0
 }
@@ -1469,11 +1565,17 @@ pub async fn find_manifest_package_copies_reusing(
 /// stores' live entries that its copies went through. A caller that
 /// resolves more copies of the same tree (`vex`'s hosted lookup) filters
 /// them by it, so the two lookups agree on every store entry.
+///
+/// `vendored_gems` are the gems the caller attests as vendored: a registry
+/// copy of one that an earlier install left in a gem home stays in the
+/// result, for the caller to disclose (#2076), though Bundler loads the
+/// vendored path.
 pub(crate) async fn find_manifest_package_copies_judged(
     purls: &[String],
     common: &GlobalArgs,
     quiet: bool,
     prior: Option<&NpmCrawlSnapshot>,
+    vendored_gems: &HashSet<PurlKey>,
 ) -> (HashMap<String, Vec<PathBuf>>, LiveStoreEntries) {
     let partitioned = partition_purls(purls, common.ecosystems.as_deref());
     let crawler_options = common.crawler_options();
@@ -1512,7 +1614,10 @@ pub(crate) async fn find_manifest_package_copies_judged(
     )
     .await;
     // Only the gem copies Bundler loads for the project, as for `apply`.
-    boxed(|| retain_bundler_loaded_gem_copies(&mut copies, &crawler_options)).await;
+    boxed(|| {
+        retain_bundler_loaded_gem_copies_disclosing(&mut copies, &crawler_options, vendored_gems)
+    })
+    .await;
     copies.retain(|_, paths| !paths.is_empty());
     // Verification also READS a `.bundle/config` bundle path the crawler
     // refused as a write root (it resolves outside the project): bundler
@@ -1528,6 +1633,12 @@ pub(crate) async fn find_manifest_package_copies_judged(
             if let Ok(found) = RubyCrawler.find_all_by_purls(store, &bases).await {
                 merge_each_copy(merge_qualified, &mut copies, gem_purls, found);
             }
+        }
+        // A copy there of a gem the lock takes from a `GIT` or `PATH`
+        // section is no more loaded than one in a store `apply` writes.
+        if !stores.is_empty() {
+            drop_registry_copies_of_checkout_gems(&mut copies, &crawler_options.cwd, vendored_gems)
+                .await;
         }
     }
     // The dir of a gem build whose gemspec is gone, beside a copy of the
