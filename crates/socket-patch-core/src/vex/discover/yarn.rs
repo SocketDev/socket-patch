@@ -38,7 +38,7 @@
 //! * **Vendored** (`vendor::yarn_classic_lock`):
 //!   `resolved "file:./.socket/vendor/npm/<uuid>/<[@scope/]name-ver>.tgz#<sha1>"`
 //!   → [`vendor_ref_decorated`] (fragment stripped). The leaf must name the block's own
-//!   package ([`super::vendored_leaf_purl`]), like the npm extractor.
+//!   package ([`super::npm_vendored_tarball_names`]), like the npm extractor.
 //!
 //! ## Berry (yarn 2+)
 //!
@@ -901,7 +901,7 @@ fn vendored_purl(
     out: &mut Discovery,
 ) -> Option<String> {
     let purl = checked_purl(name, version, key, out)?;
-    if !npm_vendored_tarball_names(vref, &purl) {
+    if !npm_vendored_tarball_names(vref, name, version) {
         out.diag(
             DIAG_REF_INVALID,
             YARN_LOCK,
@@ -1466,6 +1466,127 @@ mod tests {
             Some(LockIntegrity::Sri(SRI.to_string()))
         );
         assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    }
+
+    /// REGRESSION (#2539): the vendored tarball of a release whose
+    /// prerelease part holds a `-` before a digit (`1.3.1-0`, what `npm
+    /// version prerelease` writes; React's `19.0.0-rc-66855b96-20241106`)
+    /// is that package's tarball, in a Yarn 1 lock and in a berry one. Its
+    /// file name was split by guess at the last `-` before a digit, so the
+    /// entry was diagnosed as wired to another package and `vex` omitted
+    /// it.
+    #[tokio::test]
+    async fn vendored_tarball_of_a_digit_led_prerelease_is_its_packages_tarball() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (name, version) in [
+            ("left-pad", "1.3.0"),
+            ("left-pad", "1.3.1-rc.0"),
+            ("left-pad", "1.3.1-0"),
+            ("left-pad", "2.0.0-beta-3"),
+            ("react", "19.0.0-rc-66855b96-20241106"),
+            ("react", "0.0.0-experimental-4c12339ce-20240408"),
+            ("@scope/pkg", "2.0.0-beta-3"),
+        ] {
+            let purl = format!("pkg:npm/{name}@{version}");
+            let rel = format!(".socket/vendor/npm/{UUID_A}/{name}-{version}.tgz");
+
+            let yarn1 = Project::new();
+            yarn1.write(
+                "yarn.lock",
+                classic(&[classic_block(
+                    &format!("\"{name}@{version}\""),
+                    version,
+                    &format!("file:./{rel}#{SHA1}"),
+                    Some(SRI),
+                )]),
+            );
+
+            let berry_project = Project::new();
+            berry_project.write(
+                "yarn.lock",
+                berry(&[berry_vendored_block(name, version, UUID_A)]),
+            );
+            let mut manifest = serde_json::json!({ "name": "app", "version": "1.0.0" });
+            manifest["dependencies"][name] = version.into();
+            manifest["resolutions"][name] = format!("file:./{rel}").into();
+            berry_project.write("package.json", manifest.to_string());
+
+            for (line, p) in [("Yarn 1", &yarn1), ("berry", &berry_project)] {
+                let out = run(p).await;
+                let refs: Vec<_> = out
+                    .refs
+                    .iter()
+                    .map(|r| (r.purl.as_str(), r.uuid.as_str(), r.artifact_rel.as_deref()))
+                    .collect();
+                if refs != [(purl.as_str(), UUID_A, Some(rel.as_str()))]
+                    || !out.diagnostics.is_empty()
+                {
+                    let details: Vec<_> = out.diagnostics.iter().map(|d| &d.detail).collect();
+                    wrong.push(format!("{line}, {purl}: refs {refs:?}, {details:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The other side of the same rule: a Yarn 1 or berry entry wired to a
+    /// tarball named after another package, or another version of its own,
+    /// is still diagnosed and wires nothing.
+    #[tokio::test]
+    async fn vendored_tarball_named_after_another_release_is_not_a_ref() {
+        for (name, version, leaf) in [
+            ("left-pad", "1.3.1-0", "right-pad-1.3.1-0.tgz"),
+            ("left-pad", "1.3.1-0", "left-pad-1.3.1.tgz"),
+            ("left-pad", "1.3.1-0", "left-pad-1.3.1-1.tgz"),
+            ("left-pad", "1.3.1", "left-pad-1.3.1-0.tgz"),
+            ("pad", "1.3.1-0", "left-pad-1.3.1-0.tgz"),
+            ("@scope/pkg", "2.0.0-beta-3", "pkg-2.0.0-beta-3.tgz"),
+            ("pkg", "2.0.0-beta-3", "@scope/pkg-2.0.0-beta-3.tgz"),
+            ("left-pad", "1.3.1-0", "left-pad-1.3.1-0"),
+        ] {
+            let case = format!("{name}@{version} wired to {leaf}");
+            let rel = format!(".socket/vendor/npm/{UUID_A}/{leaf}");
+
+            let yarn1 = Project::new();
+            yarn1.write(
+                "yarn.lock",
+                classic(&[classic_block(
+                    &format!("\"{name}@{version}\""),
+                    version,
+                    &format!("file:./{rel}#{SHA1}"),
+                    Some(SRI),
+                )]),
+            );
+
+            let locator = "app%40workspace%3A.";
+            let berry_project = Project::new();
+            berry_project.write(
+                "yarn.lock",
+                berry(&[berry_block(
+                    &format!("{name}@file:./{rel}::locator={locator}"),
+                    version,
+                    &format!("{name}@file:./{rel}#./{rel}::hash=39ea9b&locator={locator}"),
+                    Some(CHECKSUM),
+                )]),
+            );
+            let mut manifest = serde_json::json!({ "name": "app", "version": "1.0.0" });
+            manifest["dependencies"][name] = version.into();
+            manifest["resolutions"][name] = format!("file:./{rel}").into();
+            berry_project.write("package.json", manifest.to_string());
+
+            for (line, p) in [("Yarn 1", &yarn1), ("berry", &berry_project)] {
+                let out = run(p).await;
+                assert!(out.refs.is_empty(), "{line}, {case}: {:#?}", out.refs);
+                assert!(
+                    out.diagnostics
+                        .iter()
+                        .any(|d| d.code == DIAG_REF_INVALID
+                            && d.detail.contains("vendored npm tarball")),
+                    "{line}, {case}: {:#?}",
+                    out.diagnostics
+                );
+            }
+        }
     }
 
     /// The sha1 fragment is a pin when the integrity line is gone; with

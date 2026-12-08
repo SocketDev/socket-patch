@@ -35,6 +35,7 @@ use std::sync::OnceLock;
 
 use crate::patch::path_safety::{is_canonical_uuid, is_safe_multi_segment};
 use crate::utils::purl_key::canonical_base_purl;
+use crate::vendor::npm_common::tgz_rel_leaf;
 use crate::vendor::path::{leaf_to_purl, ECOSYSTEM_DIRS, VENDOR_DIR};
 
 // ── hosted urls ──────────────────────────────────────────────────────────
@@ -809,10 +810,14 @@ pub(crate) fn root_anchored_spelling(s: &str) -> bool {
 }
 
 /// Whether vendored artifact `vref` is the npm tarball the vendor backends
-/// write for `purl` (`[@scope/]<name>-<version>.tgz` in the npm vendor dir)
-/// — the leaf rule the npm, pnpm and yarn extractors share.
-pub(crate) fn npm_vendored_tarball_names(vref: &VendorRef, purl: &str) -> bool {
-    vref.eco == "npm" && vendored_leaf_purl("npm", &vref.leaf).as_deref() == Some(purl)
+/// write for `name` at `version` (`[@scope/]<name>-<version>.tgz` in the npm
+/// vendor dir, [`tgz_rel_leaf`]) — the leaf rule the npm, pnpm and yarn
+/// extractors share. The extractors hold the name and version, so the file
+/// name is compared whole and never split by guess ([`vendored_leaf_purl`]
+/// cuts at the last `-` before a digit, which reads `left-pad-1.3.1-0.tgz`
+/// as the package `left-pad-1.3.1` at `0`).
+pub(crate) fn npm_vendored_tarball_names(vref: &VendorRef, name: &str, version: &str) -> bool {
+    vref.eco == "npm" && vref.leaf == tgz_rel_leaf(name, version)
 }
 
 #[cfg(test)]
