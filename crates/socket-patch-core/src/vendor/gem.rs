@@ -3233,6 +3233,7 @@ fn names_a_vendored_copy_of(text: &str, name: &str, version: &str) -> bool {
 // ── Gemfile editing ──────────────────────────────────────────────────────────
 
 /// The planned Gemfile edit.
+#[derive(Debug)]
 enum GemfilePlan {
     /// The gem is declared on a safe single top-level line: rewrite it in
     /// place (quote style preserved).
@@ -17315,6 +17316,290 @@ mod tests {
             assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
             assert_eq!(text(root.join(GEMFILE_LOCK)).await, lock_before);
             assert_eq!(text(root.join(GEMFILE)).await, GEMFILE_NOKO);
+        }
+    }
+
+    /// #2582: a `gem "<name>"` line inside a `=begin` block, a heredoc body
+    /// or the `__END__` section is text. Every reader of the Gemfile (the
+    /// planner, the edit, the revert) reads declarations from code alone.
+    mod gem_lines_that_are_not_code {
+        use super::*;
+
+        const RACK: &str = "gem \"rack\", \"~> 3.1\"";
+
+        /// Gemfile bodies that hold [`RACK`] as text, by what holds it.
+        fn text_twins() -> [(&'static str, String); 5] {
+            [
+                ("=begin block", format!("=begin\n{RACK}\n=end\n")),
+                ("heredoc", format!("NOTE = <<TEXT\n{RACK}\nTEXT\n")),
+                (
+                    "squiggly heredoc",
+                    format!("NOTE = <<~TEXT\n  {RACK}\nTEXT\n"),
+                ),
+                (
+                    "two heredocs on a line",
+                    format!("NOTES = [<<A, <<B]\nfirst\nA\n{RACK}\nB\n"),
+                ),
+                ("data section", format!("__END__\n{RACK}\n")),
+            ]
+        }
+
+        /// A Gemfile whose only `gem "rack"` line is text does not declare
+        /// rack: the plan is the managed block, in the file's line endings.
+        #[test]
+        fn a_gem_line_in_text_is_not_the_declaration() {
+            for (what, twin) in text_twins() {
+                for nl in ["\n", "\r\n"] {
+                    let text = format!("source \"https://rubygems.org\"\n\ngem \"puma\"\n{twin}")
+                        .replace('\n', nl);
+                    match plan_gemfile_edit(&text, "rack", "3.2.6", "p") {
+                        Ok(GemfilePlan::Append { block }) => {
+                            assert!(block.ends_with(nl), "{what} {nl:?}: {block:?}");
+                            let wired = apply_gemfile_plan(
+                                &text,
+                                &GemfilePlan::Append {
+                                    block: block.clone(),
+                                },
+                            );
+                            assert_eq!(wired, format!("{text}{block}"), "{what} {nl:?}");
+                        }
+                        other => panic!("{what} {nl:?}: {other:?}"),
+                    }
+                }
+            }
+        }
+
+        /// The same line once as text and once as code: the code line is
+        /// the declaration, and the edit lands on it, wherever the text
+        /// copy sits.
+        #[test]
+        fn the_edit_lands_on_the_code_line_not_its_text_twin() {
+            for (what, twin) in text_twins() {
+                for nl in ["\n", "\r\n"] {
+                    let head = "source \"https://rubygems.org\"\n\n";
+                    // The data section ends the code, so its twin goes last.
+                    let text = if what == "data section" {
+                        format!("{head}{RACK}\n{twin}")
+                    } else {
+                        format!("{head}{twin}{RACK}\n")
+                    }
+                    .replace('\n', nl);
+                    let plan = plan_gemfile_edit(&text, "rack", "3.2.6", "p")
+                        .unwrap_or_else(|why| panic!("{what} {nl:?}: {why}"));
+                    assert!(
+                        matches!(plan, GemfilePlan::Rewrite { .. }),
+                        "{what} {nl:?}: {plan:?}"
+                    );
+                    let wired = apply_gemfile_plan(&text, &plan);
+                    let new = "gem \"rack\", \"3.2.6\", path: \"p\"";
+                    let want = if what == "data section" {
+                        format!("{head}{new}\n{twin}")
+                    } else {
+                        format!("{head}{twin}{new}\n")
+                    }
+                    .replace('\n', nl);
+                    assert_eq!(wired, want, "{what} {nl:?}");
+                }
+            }
+        }
+
+        /// A source option on a line that is text does not make the gem one
+        /// that picks its source.
+        #[test]
+        fn a_source_option_in_text_selects_no_source() {
+            let text = "=begin\ngem \"rack\", git: \"https://example.test/rack.git\"\n=end\ngem \"rack\"\n";
+            assert!(!declaration_selects_source(text, "rack"));
+            let text = "gem \"rack\", git: \"https://example.test/rack.git\"\n";
+            assert!(declaration_selects_source(text, "rack"));
+        }
+
+        /// Vendor and revert over a Gemfile that holds the declaration's
+        /// line as text too: the code line is wired, the text stays, and
+        /// the revert gives both files back byte for byte.
+        #[tokio::test]
+        async fn vendor_and_revert_leave_the_text_twin_alone() {
+            for (what, twin) in text_twins() {
+                let head = "source \"https://rubygems.org\"\n\ngem \"puma\"\n";
+                let gemfile = if what == "data section" {
+                    format!("{head}{RACK}\n{twin}")
+                } else {
+                    format!("{head}{twin}{RACK}\n")
+                };
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+                let (result, entry, _) =
+                    unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+                assert!(result.success, "{what}: {:?}", result.error);
+                let new = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+                let want = if what == "data section" {
+                    format!("{head}{new}\n{twin}")
+                } else {
+                    format!("{head}{twin}{new}\n")
+                };
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    want,
+                    "{what}"
+                );
+
+                let outcome = revert_gem(&entry.unwrap(), &root, false).await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(!outcome.drift_skipped(), "{what}: {:?}", outcome.warnings);
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    gemfile,
+                    "{what}"
+                );
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                        .await
+                        .unwrap(),
+                    LOCK_DIRECT,
+                    "{what}"
+                );
+            }
+        }
+
+        /// A gem that only text names is transitive: vendor appends the
+        /// managed block and the revert removes it, also after the user
+        /// edited the block's line.
+        #[tokio::test]
+        async fn a_gem_only_text_names_gets_the_managed_block() {
+            for (what, twin) in text_twins() {
+                let gemfile = format!("source \"https://rubygems.org\"\n\ngem \"puma\"\n{twin}");
+                for edit_block in [false, true] {
+                    let (_tmp, root, installed, blobs, record) =
+                        fixture(&gemfile, LOCK_TRANSITIVE).await;
+                    let (result, entry, _) =
+                        unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+                    assert!(result.success, "{what}: {:?}", result.error);
+                    let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+                    let line = format!(
+                        "gem \"rack\", \"3.2.6\", path: \"{}\", require: false",
+                        copy_rel()
+                    );
+                    assert_eq!(
+                        wired,
+                        format!("{gemfile}{MANAGED_OPEN}\n{line}\n{MANAGED_CLOSE}\n"),
+                        "{what}"
+                    );
+                    if edit_block {
+                        let edited = wired.replace(&line, &format!("{line}, group: :web"));
+                        tokio::fs::write(root.join(GEMFILE), edited).await.unwrap();
+                    }
+                    let outcome = revert_gem(&entry.unwrap(), &root, false).await;
+                    assert!(outcome.success, "{what}: {:?}", outcome.error);
+                    assert!(
+                        !outcome.drift_skipped(),
+                        "{what} (edited: {edit_block}): {:?}",
+                        outcome.warnings
+                    );
+                    assert_eq!(
+                        tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                        gemfile,
+                        "{what} (edited: {edit_block})"
+                    );
+                    assert_eq!(
+                        tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                            .await
+                            .unwrap(),
+                        LOCK_TRANSITIVE,
+                        "{what} (edited: {edit_block})"
+                    );
+                }
+            }
+        }
+
+        /// The user edited the wired line of a Gemfile that also holds the
+        /// declaration's line as text. The text is not a second
+        /// declaration: the revert restores the line around the edit, as
+        /// it does without the text (#2338).
+        #[tokio::test]
+        async fn revert_of_an_edited_wired_line_does_not_count_text() {
+            for (what, twin) in text_twins() {
+                let head = "source \"https://rubygems.org\"\n\ngem \"puma\"\n";
+                let gemfile = if what == "data section" {
+                    format!("{head}{RACK}\n{twin}")
+                } else {
+                    format!("{head}{twin}{RACK}\n")
+                };
+                let wired_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+                let (outcome, gemfile_after, lock_after) =
+                    revert_after_gemfile_edit(&gemfile, LOCK_DIRECT, |wired| {
+                        wired.replace(&wired_line, &format!("{wired_line}, require: false"))
+                    })
+                    .await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(!outcome.drift_skipped(), "{what}: {:?}", outcome.warnings);
+                assert_eq!(
+                    gemfile_after,
+                    gemfile.replacen(
+                        &format!(
+                            "{RACK}\n{}",
+                            if what == "data section" {
+                                "__END__"
+                            } else {
+                                ""
+                            }
+                        ),
+                        &format!(
+                            "{RACK}, require: false\n{}",
+                            if what == "data section" {
+                                "__END__"
+                            } else {
+                                ""
+                            }
+                        ),
+                        1
+                    ),
+                    "{what}"
+                );
+                assert_eq!(lock_after, LOCK_DIRECT, "{what}");
+            }
+        }
+
+        /// The wired line was edited into a form the revert does not
+        /// rewrite (the pin moved off the vendored version). The original
+        /// line standing in text does not mean the Gemfile went back to
+        /// it: that is drift, and the lock stays wired beside the Gemfile.
+        #[tokio::test]
+        async fn the_original_line_in_text_is_not_a_converged_gemfile() {
+            for (what, twin) in text_twins() {
+                let head = "source \"https://rubygems.org\"\n\ngem \"puma\"\n";
+                let gemfile = if what == "data section" {
+                    format!("{head}{RACK}\n{twin}")
+                } else {
+                    format!("{head}{twin}{RACK}\n")
+                };
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+                let (result, entry, _) =
+                    unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+                assert!(result.success, "{what}: {:?}", result.error);
+                let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+                let drifted = wired.replace("\"3.2.6\", path:", "\"3.2.7\", path:");
+                assert_ne!(drifted, wired, "{what}");
+                tokio::fs::write(root.join(GEMFILE), &drifted)
+                    .await
+                    .unwrap();
+                let wired_lock = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                    .await
+                    .unwrap();
+
+                let outcome = revert_gem(&entry.unwrap(), &root, false).await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(outcome.drift_skipped(), "{what}: {:?}", outcome.warnings);
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    drifted,
+                    "{what}"
+                );
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                        .await
+                        .unwrap(),
+                    wired_lock,
+                    "{what}: the lock stays wired"
+                );
+            }
         }
     }
 }
