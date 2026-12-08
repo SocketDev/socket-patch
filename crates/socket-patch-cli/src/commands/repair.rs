@@ -781,28 +781,26 @@ async fn repair_inner(
     // fallback on every run; this is what makes that one-off. The folder
     // itself is left as it is (it is the user's, and committed).
     //
-    // By the FULL manifest, not the scoped one: `apply` stages (and so
-    // reads from the legacy folder) for vendored records too, and its
-    // advisory must clear once this has run. These are the user's own
-    // committed files moving to the folder the CLI reads, not sources
-    // fetched for a vendored project, and the sweep below keeps them (it
-    // goes by the full manifest as well).
+    // By the scoped manifest, like the download: `apply` stages nothing
+    // for a vendored record, so it never reads that record's files from
+    // the legacy folder and has no advisory for this to clear. A vendored
+    // project keeps no `.socket/blobs`, whichever folder its old files
+    // are in.
     let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
-    let from_legacy = match manifest.as_ref() {
-        Some(m) if legacy_dir_exists(&legacy_dir).await => {
-            let mut wanted: Vec<String> = get_missing_blobs(m, &blobs_path)
-                .await
-                .into_iter()
-                .chain(get_corrupt_blobs(m, &blobs_path).await)
-                .collect();
-            wanted.sort();
-            if args.common.dry_run {
-                legacy_blobs_available(&wanted, &legacy_dir).await
-            } else {
-                restore_from_legacy_dir(&wanted, &legacy_dir, &blobs_path).await
-            }
+    let from_legacy = if legacy_dir_exists(&legacy_dir).await {
+        let mut wanted: Vec<String> = missing_artifacts
+            .iter()
+            .chain(&corrupt_artifacts)
+            .cloned()
+            .collect();
+        wanted.sort();
+        if args.common.dry_run {
+            legacy_blobs_available(&wanted, &legacy_dir).await
+        } else {
+            restore_from_legacy_dir(&wanted, &legacy_dir, &blobs_path).await
         }
-        _ => Vec::new(),
+    } else {
+        Vec::new()
     };
     // A dry run copied nothing: what it would copy is still neither a
     // download nor an offline failure.

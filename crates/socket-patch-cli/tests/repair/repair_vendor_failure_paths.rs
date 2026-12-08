@@ -4,8 +4,8 @@
 //! tampered-state health arms (StaleUuid / Unverifiable), the re-vendor's
 //! failure arms and detail selection, `--ecosystems` scoping, and the
 //! human (non-`--json`) output lines. One test is not a failure path: the
-//! blob step of `commands/repair.rs` copying a vendored record's files
-//! from the legacy `.socket/blob/` folder. It is here for the legacy
+//! blob step of `commands/repair.rs` leaving alone a vendored record's
+//! files in the legacy `.socket/blob/` folder. It is here for the legacy
 //! manifest-mode fixture ([`to_legacy_manifest_mode`]).
 //!
 //! The `--json` tests read the envelope through `common::envelope` and
@@ -1303,15 +1303,13 @@ async fn repair_ecosystems_scope_skips_out_of_scope_entries() {
 /// its ledger entry in sync with it) that also has the patch's files
 /// committed under `.socket/blob/`, the older folder name.
 ///
-/// `repair` downloads nothing into `.socket/blobs/` for a vendored record:
-/// the committed artifact is the patch. The files under `.socket/blob/`
-/// are the one exception. `apply` stages a vendored record's files like
-/// any other, so it reads them from that folder and says so on every run;
-/// `repair` copies them (by the whole manifest, not the one it downloads
-/// by), which is what ends that advisory. Nothing is fetched, with
-/// `--offline` too, and the folder itself is left as it is.
+/// The committed artifact is the patch, so neither command needs those
+/// files: `apply` stages nothing for a vendored record (it runs offline
+/// with no patch file anywhere, and has no advisory about the folder),
+/// and `repair` neither downloads nor copies them. `.socket/blobs/` stays
+/// out of the project and the folder is left as it is.
 #[tokio::test]
-async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
+async fn repair_leaves_legacy_folder_blobs_of_a_vendored_record() {
     let mock = MockServer::start().await;
     mount_patch_api(&mock).await;
     let tmp = tempfile::tempdir().unwrap();
@@ -1323,18 +1321,6 @@ async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
     let tgz = vendor_project(tmp.path(), &mock.uri());
     let tgz_bytes = std::fs::read(&tgz).unwrap();
     to_legacy_manifest_mode(tmp.path());
-
-    let hash = git_sha256(AFTER);
-    let cached = tmp.path().join(".socket/blobs").join(&hash);
-    let apply_warns = |root: &Path| {
-        let (code, stdout, stderr) = run_cli(
-            root,
-            &mock.uri(),
-            &["apply", "--offline", "--ecosystems", "npm"],
-        );
-        assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
-        warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string())
-    };
 
     // The patch service would serve the file: a download that should not
     // happen shows up as a request and as a file.
@@ -1348,82 +1334,45 @@ async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
             .count()
     };
     let asked_before = blob_requests().await;
+    let blobs = tmp.path().join(".socket/blobs");
+    let legacy_warned = |stdout: &str| {
+        warning_codes(&parse_json_envelope(stdout)).contains(&"legacy_blob_dir".to_string())
+    };
+    // `apply` and `repair`, online: neither wants the record's files.
+    let settle = |root: &Path| {
+        for argv in [
+            &["apply", "--ecosystems", "npm"][..],
+            &["apply", "--offline", "--ecosystems", "npm"][..],
+            &["repair", "--dry-run"][..],
+            &["repair"][..],
+        ] {
+            let (code, stdout, stderr) = run_cli(root, &mock.uri(), argv);
+            assert_eq!(code, 0, "{argv:?}: stdout={stdout} stderr={stderr}");
+            assert!(!legacy_warned(&stdout), "{argv:?}: {stdout}");
+            assert!(!blobs.exists(), "{argv:?} left `.socket/blobs/`: {stdout}");
+        }
+    };
 
-    // Control: with no legacy folder the vendored record's files are not
-    // fetched, so `.socket/blobs/` stays out of the project.
-    let (code, stdout, stderr) = run_cli(tmp.path(), &mock.uri(), &["repair"]);
-    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
-    assert!(
-        !tmp.path().join(".socket/blobs").exists(),
-        "repair must not download a vendored record's files: {stdout}"
-    );
-    assert_eq!(blob_requests().await, asked_before, "no blob was asked for");
-    assert!(
-        !warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string()),
-        "{stdout}"
-    );
+    // With no patch file anywhere.
+    settle(tmp.path());
 
-    let legacy = tmp.path().join(".socket/blob").join(&hash);
+    // With the file under the legacy folder: still nothing to read or copy.
+    let legacy = tmp.path().join(".socket/blob").join(git_sha256(AFTER));
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     std::fs::write(&legacy, AFTER).unwrap();
-    assert!(
-        apply_warns(tmp.path()),
-        "apply reads a vendored record's files from the legacy folder and says so"
-    );
+    settle(tmp.path());
 
-    // A dry run reports the copy and makes none.
-    let (code, stdout, stderr) = run_cli(
-        tmp.path(),
-        &mock.uri(),
-        &["repair", "--offline", "--dry-run"],
-    );
-    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
-    assert!(
-        warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string()),
-        "{stdout}"
-    );
-    assert!(!cached.exists(), "a dry run copies nothing");
-
-    // Online, so that a download of what was just copied would be seen.
-    let (code, stdout, stderr) = run_cli(tmp.path(), &mock.uri(), &["repair"]);
-    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
-    let v = parse_json_envelope(&stdout);
-    assert!(
-        warning_codes(&v).contains(&"legacy_blob_dir".to_string()),
-        "the copy is reported: {v}"
-    );
-    assert_eq!(
-        std::fs::read(&cached).unwrap(),
-        AFTER,
-        "the vendored record's file is copied to `.socket/blobs/`"
-    );
     assert_eq!(
         std::fs::read(&legacy).unwrap(),
         AFTER,
-        "the legacy folder is the user's: repair copies, it does not move"
+        "the legacy folder is the user's"
     );
     assert_eq!(
         std::fs::read(&tgz).unwrap(),
         tgz_bytes,
         "the vendored artifact is untouched"
     );
-    assert_eq!(
-        blob_requests().await,
-        asked_before,
-        "the copy is not a download"
-    );
-
-    assert!(
-        !apply_warns(tmp.path()),
-        "once copied, apply has nothing to say about the legacy folder"
-    );
-    // A second repair has nothing left to copy.
-    let (code, stdout, stderr) = run_cli(tmp.path(), &mock.uri(), &["repair", "--offline"]);
-    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
-    assert!(
-        !warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string()),
-        "{stdout}"
-    );
+    assert_eq!(blob_requests().await, asked_before, "no blob was asked for");
 }
 
 // ───────────────────────── human output ─────────────────────────

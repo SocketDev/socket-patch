@@ -390,11 +390,10 @@ socket-patch repair
 ```
 
 Commit `.socket/blobs/` afterwards. `repair` leaves `.socket/blob/` as it is; delete
-that folder once `socket-patch apply --offline` runs without the warning. `repair`
-copies the files of every record in the manifest, including a record whose package is
-vendored. That is the one case in which `repair` puts patch files in `.socket/blobs/`
-for a vendored package: it downloads none for it, because the committed artifact is
-the patch.
+that folder once `socket-patch apply --offline` runs without the warning. Neither
+command reads the folder for a record whose package is vendored: the committed
+artifact is the patch, so `apply` needs none of that record's files and `repair`
+copies none.
 
 A project set up that long ago may also hold patches that Socket has since replaced.
 `socket-patch scan` updates those. It stores files only for the patches it replaces,
