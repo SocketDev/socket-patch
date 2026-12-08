@@ -25397,7 +25397,7 @@ mod tests {
     /// and a remedy, and neither file is touched.
     #[test]
     fn gemfile_declarations_that_cannot_take_the_option_are_refused_with_a_remedy() {
-        let cases: [(&str, &str, &str, &str); 12] = [
+        let cases: [(&str, &str, &str, &str); 14] = [
             (
                 "gem \"rack\", git: \"https://github.com/rack/rack\"",
                 "rack",
@@ -25457,6 +25457,18 @@ mod tests {
                 "rack",
                 "redirect_gem_unrecognized_declaration",
                 "its last line ends in the middle of an expression",
+            ),
+            (
+                "gem \"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end",
+                "rack",
+                "redirect_gem_unrecognized_declaration",
+                "an `if` expression is among its arguments",
+            ),
+            (
+                "gem \"rack\", \"2.2.3\", :require => unless ENV[\"X\"] then false end",
+                "rack (= 2.2.3)",
+                "redirect_gem_unrecognized_declaration",
+                "an `unless` expression is among its arguments",
             ),
             (
                 "%w[rack].each { |name| gem name }",

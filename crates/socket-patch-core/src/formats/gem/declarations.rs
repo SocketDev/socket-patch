@@ -1015,6 +1015,78 @@ mod tests {
         }
     }
 
+    /// An `if` or `unless` that starts the value of an option (or follows
+    /// an operator) is an expression, not a statement modifier: the call's
+    /// arguments do not end before it, so the declaration is not edited.
+    #[test]
+    fn a_keyword_that_starts_an_option_value_is_no_modifier() {
+        let mut edited = Vec::new();
+        for text in [
+            "gem \"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", :require => if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", \"require\": if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", require: unless ENV[\"X\"] then false end\n",
+            "gem \"rack\", \"2.2.3\", platforms: if RUBY_ENGINE == \"jruby\" then [:jruby] else [:ruby] end\n",
+            "gem \"rack\", \"2.2.3\", require: if ENV[\"X\"]\n  \"rack/x\"\nelse\n  \"rack\"\nend\n",
+            "gem \"rack\", \"2.2.3\",\n  require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\r\n",
+            "gem \"rack\", \"2.2.3\", require: while ENV[\"X\"] do break false end\n",
+            "gem \"rack\", \"2.2.3\", require: until ENV[\"X\"] do break false end\n",
+            "gem \"rack\", \"2.2.3\", require: ENV[\"X\"] || if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", \"2.\" + if ENV[\"X\"] then \"2.3\" else \"2.4\" end\n",
+        ] {
+            let decl = one(text);
+            if decl.problem.is_none() {
+                edited.push(with_source_option(text, &decl, "URL"));
+            }
+        }
+        assert!(
+            edited.is_empty(),
+            "edited in the middle of an argument:\n{}",
+            edited.join("")
+        );
+        assert_eq!(
+            one("gem \"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n")
+                .problem
+                .as_deref(),
+            Some("an `if` expression is among its arguments")
+        );
+
+        // A real modifier after a complete argument still ends the call,
+        // and an expression inside brackets is part of its argument.
+        for (text, want) in [
+            (
+                "gem \"rack\", \"2.2.3\", require: !ENV[\"X\"] if true\n",
+                "gem \"rack\", \"2.2.3\", require: !ENV[\"X\"], source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", \"2.2.3\", require: false unless ENV[\"SKIP\"]\n",
+                "gem \"rack\", \"2.2.3\", require: false, source: \"URL\" unless ENV[\"SKIP\"]\n",
+            ),
+            (
+                "gem \"rack\", require: ENV[\"X\"] ? \"a\" : \"b\" if true\n",
+                "gem \"rack\", require: ENV[\"X\"] ? \"a\" : \"b\", source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", platforms: :ruby if RUBY_ENGINE == \"ruby\"\n",
+                "gem \"rack\", platforms: :ruby, source: \"URL\" if RUBY_ENGINE == \"ruby\"\n",
+            ),
+            (
+                "gem \"rack\", \"2.2.3\", require: (if true then false end)\n",
+                "gem \"rack\", \"2.2.3\", require: (if true then false end), source: \"URL\"\n",
+            ),
+            (
+                "gem(\"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end)\n",
+                "gem(\"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end, source: \"URL\")\n",
+            ),
+        ] {
+            let decl = one(text);
+            assert_eq!(decl.problem, None, "{text}");
+            assert_eq!(with_source_option(text, &decl, "URL"), want);
+        }
+    }
+
     /// The added line is recognized by its marker, and removing it restores
     /// the file, whatever its line ending and final-newline state.
     #[test]
