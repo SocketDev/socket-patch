@@ -78,7 +78,13 @@ fn write_gemspec(file: &Path, name: &str, version: &str, platform: Option<&str>)
 
 /// One installed copy: gem dir `leaf` holding `on_disk` in `lib/<name>.rb`,
 /// with its gemspec when `spec` is set.
-fn install_copy(root: &Path, name: &str, leaf: &str, on_disk: &[u8], spec: bool) -> PathBuf {
+pub(crate) fn install_copy(
+    root: &Path,
+    name: &str,
+    leaf: &str,
+    on_disk: &[u8],
+    spec: bool,
+) -> PathBuf {
     let file = install_gem(root, leaf, &format!("lib/{name}.rb"), on_disk);
     if spec {
         let rest = leaf.strip_prefix(&format!("{name}-")).unwrap();
