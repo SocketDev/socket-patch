@@ -672,6 +672,24 @@ fn existing_env_flow(mode: Mode, shape: Shape) {
         mode.label()
     );
     let tmp = tempfile::tempdir().unwrap();
+    // From a directory with no `pyproject.toml` Hatch walks up to the
+    // nearest `pyproject.toml` or `setup.py` and manages that directory
+    // instead, so one left above the temp directory voids the case.
+    if shape == Shape::HatchTomlAlone {
+        let top = std::fs::canonicalize(tmp.path()).unwrap();
+        let marked =
+            |dir: &&Path| dir.join("pyproject.toml").is_file() || dir.join("setup.py").is_file();
+        if let Some(above) = top.ancestors().find(marked) {
+            skip_or_fail(
+                REQUIRED,
+                &format!(
+                    "{what}: {} holds a pyproject.toml or setup.py, which Hatch takes for the project",
+                    above.display()
+                ),
+            );
+            return;
+        }
+    }
     let project = tmp.path().join(shape.dir());
     shape.write(&project);
     let case_envs = hatch.case_env(&tmp.path().join("case"));
