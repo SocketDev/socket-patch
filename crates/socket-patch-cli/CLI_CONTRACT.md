@@ -2176,6 +2176,17 @@ worse, lets a warm cache silently serve unpatched bytes):
     them). A 5.x CLI older than this reads the redacted snapshots as a config that changed since
     vendoring, so it excises this patch's source and mapping instead of restoring the file: a
     `<packageSourceMapping>` section vendoring created stays behind.
+  * **Gem lines that are text.** Vendor and the revert read a gem's declaration from the
+    Gemfile's code alone. A `gem "<name>"` line inside a `=begin` … `=end` block, a heredoc body
+    or the `__END__` data section is text: it is never rewritten, never counted as a second
+    declaration and never taken for the pre-vendor line being back. A gem that only such text
+    names gets the managed block, like any other transitive gem. Behind an `__END__` line an
+    appended block would declare nothing, so vendored mode refuses the gem
+    (`gemfile_declaration_not_editable`, before any write) and names agent mode. A `=begin` block
+    or heredoc that runs to the end of the file is not believed (Ruby loads no such file, so it
+    is a `<<` that opens no heredoc): the lines from it on are read as code. One exception: a
+    line that a release before this rule wired as text is still restored by the revert, when no
+    line of code names the gem.
 * **Re-vendor carries originals forward**: re-vendoring under a newer patch uuid rewrites the
   previous run's own wiring (`original: None` from the backend — it must never record a dangling
   `.socket/vendor/` pointer as pre-vendor state); the engine merges the TRUE pre-vendor originals
