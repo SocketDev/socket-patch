@@ -3,11 +3,12 @@
 //! socket-patch ships through several channels, and only the standalone
 //! ones (install.sh, manual tarball copy) own a binary that self-update may
 //! replace. npm bundles the binary inside a version-pinned package directory;
-//! swapping it there desyncs the package manager's metadata. Legacy PyPI
-//! installs and RubyGems launcher caches remain protected for the same reason,
-//! but their hints migrate to a supported distribution: v5 no longer publishes
-//! those packages. `--update` refuses managed installs and prints an upgrade
-//! or migration command instead (`--force` overrides).
+//! swapping it there desyncs the package manager's metadata. A PyPI wheel
+//! does the same inside `site-packages`. RubyGems launcher caches remain
+//! protected for the same reason, but their hint migrates to a supported
+//! distribution: v5 does not publish that package. `--update` refuses
+//! managed installs and prints an upgrade or migration command instead
+//! (`--force` overrides).
 //!
 //! Detection is a pure function over the canonicalized executable path plus
 //! a snapshot of the relevant environment, so the heuristics are
@@ -26,8 +27,9 @@ pub enum InstallChannel {
     /// Inside a `node_modules` tree (the npm platform packages bundle the
     /// binary; the JS shim spawns it from there).
     Npm,
-    /// Inside `site-packages`/`dist-packages` (the pre-v5 PyPI wheel bundled the
-    /// binary under `socket_patch/bin/`).
+    /// Inside `site-packages`/`dist-packages` (the PyPI wheels bundle the
+    /// binary under `socket_patch/bin/`; the Python launcher runs it from
+    /// there).
     Pypi,
     /// Under `$CARGO_HOME/bin` — managed by `cargo install`.
     Cargo,
@@ -161,12 +163,7 @@ pub fn upgrade_hint(channel: InstallChannel) -> &'static str {
     match channel {
         InstallChannel::Standalone => "socket-patch --update",
         InstallChannel::Npm => "npm update -g @socketsecurity/socket-patch",
-        InstallChannel::Pypi if cfg!(windows) => {
-            "pip uninstall socket-patch && npm install -g @socketsecurity/socket-patch"
-        }
-        InstallChannel::Pypi => {
-            "pip uninstall socket-patch && curl -fsSL https://install.socket.dev/patch | sh"
-        }
+        InstallChannel::Pypi => "pip install --upgrade socket-patch",
         InstallChannel::Cargo => "cargo install socket-patch-cli",
         InstallChannel::LauncherCache if cfg!(windows) => {
             "gem uninstall socket-patch && npm install -g @socketsecurity/socket-patch"
@@ -216,11 +213,33 @@ pub fn upgrade_hint(channel: InstallChannel) -> &'static str {
 /// A folder `env` names as yarn's configured global folder
 /// ([`ChannelEnv::yarn_global_folders`]) is yarn's global folder whatever
 /// it is called.
+///
+/// A `site-packages` install is upgraded through the Python tool that owns
+/// its environment ([`python_manager`]): `pipx upgrade` and `uv tool
+/// upgrade` for an app either one installed, since `pip` is not on `PATH`
+/// for those environments and would upgrade some other copy; a one-off
+/// `uvx` or `pipx run` environment is refreshed by running the tool again
+/// for the latest version. A virtualenv uv made has no pip inside, so it
+/// takes `uv sync --upgrade-package` when a `uv.lock` beside it says the
+/// project owns it (a plain install there is undone by the next sync), and
+/// `uv pip install --upgrade` otherwise. Anything else takes
+/// `pip install --upgrade`.
 pub fn upgrade_hint_for(
     channel: InstallChannel,
     canonical_exe: &Path,
     env: &ChannelEnv,
 ) -> &'static str {
+    if channel == InstallChannel::Pypi {
+        return match python_manager(canonical_exe) {
+            PythonManager::Pip => upgrade_hint(channel),
+            PythonManager::Pipx => "pipx upgrade socket-patch",
+            PythonManager::PipxRun => "pipx run --no-cache socket-patch …",
+            PythonManager::UvTool => "uv tool upgrade socket-patch",
+            PythonManager::Uvx => "uvx socket-patch@latest …",
+            PythonManager::UvProject => "uv sync --upgrade-package socket-patch",
+            PythonManager::UvVenv => "uv pip install --upgrade socket-patch",
+        };
+    }
     if channel != InstallChannel::Npm {
         return upgrade_hint(channel);
     }
@@ -265,12 +284,22 @@ pub fn upgrade_hint_for(
 
 /// Short human label for refusal messages ("managed by pnpm"): the
 /// [`channel_label`], naming the npm-family manager for a `node_modules`
-/// install.
+/// install and the Python tool for a `site-packages` one.
 pub fn channel_label_for(
     channel: InstallChannel,
     canonical_exe: &Path,
     env: &ChannelEnv,
 ) -> &'static str {
+    if channel == InstallChannel::Pypi {
+        return match python_manager(canonical_exe) {
+            PythonManager::Pip => channel_label(channel),
+            PythonManager::Pipx | PythonManager::PipxRun => "pipx",
+            PythonManager::UvTool
+            | PythonManager::Uvx
+            | PythonManager::UvProject
+            | PythonManager::UvVenv => "uv",
+        };
+    }
     if channel != InstallChannel::Npm {
         return channel_label(channel);
     }
@@ -281,6 +310,112 @@ pub fn channel_label_for(
         NodeManager::Yarn => "yarn",
         NodeManager::Vlt | NodeManager::Vlx => "vlt",
     }
+}
+
+/// The Python tool that owns a `site-packages` install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PythonManager {
+    /// pip, or anything else that installs into an environment pip can
+    /// upgrade (a virtualenv, the user site, a system Python).
+    Pip,
+    /// An app `pipx install` put in its own environment.
+    Pipx,
+    /// The cached environment of a `pipx run`.
+    PipxRun,
+    /// A tool `uv tool install` put in its own environment.
+    UvTool,
+    /// The cached environment of a `uvx` (`uv tool run`).
+    Uvx,
+    /// The virtualenv of a uv project: uv made it and a `uv.lock` sits
+    /// beside it.
+    UvProject,
+    /// Any other virtualenv uv made (`uv venv`).
+    UvVenv,
+}
+
+/// Classify the owner of the `site-packages` install at `path` by what the
+/// tool leaves at the root of the environment that holds it
+/// ([`python_env_root`]), and nowhere else:
+///
+/// - pipx writes `pipx_metadata.json` there. Its installed apps live
+///   under `venvs/`, wherever `PIPX_HOME` puts that; any other place is
+///   the cache of a `pipx run`.
+/// - `uv tool install` writes `uv-receipt.toml` there.
+/// - `uvx` runs from an environment that sits directly in uv's cache
+///   bucket `archive-v<N>`, with no receipt.
+/// - uv records itself in the `pyvenv.cfg` of every virtualenv it makes
+///   (a `uv = <version>` line). Such an environment has no pip. With a
+///   `uv.lock` beside it, it is a project's.
+fn python_manager(path: &Path) -> PythonManager {
+    let Some(root) = path
+        .ancestors()
+        .find(|a| {
+            a.file_name()
+                .is_some_and(|n| n == "site-packages" || n == "dist-packages")
+        })
+        .and_then(python_env_root)
+    else {
+        return PythonManager::Pip;
+    };
+    if root.join("pipx_metadata.json").is_file() {
+        let installed = root
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "venvs");
+        return if installed {
+            PythonManager::Pipx
+        } else {
+            PythonManager::PipxRun
+        };
+    }
+    if root.join("uv-receipt.toml").is_file() {
+        return PythonManager::UvTool;
+    }
+    let holder = root.parent();
+    let in_uv_cache = holder
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("archive-v"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if in_uv_cache {
+        return PythonManager::Uvx;
+    }
+    if !made_by_uv(root) {
+        return PythonManager::Pip;
+    }
+    if holder.is_some_and(|dir| dir.join("uv.lock").is_file()) {
+        PythonManager::UvProject
+    } else {
+        PythonManager::UvVenv
+    }
+}
+
+/// The root of the Python environment that holds `site_packages`: two
+/// levels up on Windows (`<env>\Lib\site-packages`), three elsewhere
+/// (`<env>/lib/python3.12/site-packages`). The layout, not the host,
+/// decides, so a path is read the same way on every platform.
+fn python_env_root(site_packages: &Path) -> Option<&Path> {
+    let parent = site_packages.parent()?;
+    let windows_layout = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("lib"));
+    if windows_layout {
+        parent.parent()
+    } else {
+        parent.parent()?.parent()
+    }
+}
+
+/// Whether uv made the virtualenv at `root`: its `pyvenv.cfg` has a `uv`
+/// key. An unreadable or absent file means no, and so does one that is
+/// not a regular file: a FIFO there must not hang the upgrade hint.
+fn made_by_uv(root: &Path) -> bool {
+    crate::utils::fs::read_regular_to_string_sync(&root.join("pyvenv.cfg")).is_ok_and(|cfg| {
+        cfg.lines()
+            .filter_map(|line| line.split_once('='))
+            .any(|(key, _)| key.trim() == "uv")
+    })
 }
 
 /// The npm-family manager that owns a `node_modules` install.
@@ -1033,8 +1168,199 @@ mod tests {
         }
         // Other channels are path-independent.
         assert_eq!(
-            hint(InstallChannel::Pypi, Path::new("/work/app/node_modules/x")),
-            upgrade_hint(InstallChannel::Pypi)
+            hint(InstallChannel::Cargo, Path::new("/work/app/node_modules/x")),
+            upgrade_hint(InstallChannel::Cargo)
+        );
+    }
+
+    /// The binary of a wheel installed into the environment at `env_root`
+    /// (created), laid out the way pip does on this platform's Pythons.
+    fn wheel_binary(env_root: &Path) -> PathBuf {
+        let bin = env_root.join("lib/python3.12/site-packages/socket_patch/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        bin.join("socket-patch")
+    }
+
+    /// The `pyvenv.cfg` uv 0.11 writes into a virtualenv it makes.
+    const UV_PYVENV_CFG: &str = "home = /opt/python/bin\nimplementation = CPython\nuv = 0.11.19\nversion_info = 3.12.4\ninclude-system-site-packages = false\n";
+
+    #[test]
+    fn pypi_hint_and_label_name_the_tool_that_owns_the_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let pypi = |exe: &Path| {
+            let env = ChannelEnv::default();
+            assert_eq!(detect_channel(exe, &env), InstallChannel::Pypi);
+            (
+                upgrade_hint_for(InstallChannel::Pypi, exe, &env),
+                channel_label_for(InstallChannel::Pypi, exe, &env),
+            )
+        };
+
+        // A virtualenv (or any environment with no tool's marker): pip.
+        let venv = wheel_binary(&root.join("project/.venv"));
+        assert_eq!(pypi(&venv), ("pip install --upgrade socket-patch", "pip"));
+
+        // pipx: an installed app is under `venvs/`, whatever PIPX_HOME is.
+        let pipx_env = root.join("pipx-home/venvs/socket-patch");
+        let pipx = wheel_binary(&pipx_env);
+        std::fs::write(pipx_env.join("pipx_metadata.json"), "{}").unwrap();
+        assert_eq!(pypi(&pipx), ("pipx upgrade socket-patch", "pipx"));
+
+        // `pipx run` keeps its environments in a cache, not under `venvs/`.
+        let run_env = root.join("pipx-home/.cache/51458f3c04c6745");
+        let pipx_run = wheel_binary(&run_env);
+        std::fs::write(run_env.join("pipx_metadata.json"), "{}").unwrap();
+        assert_eq!(
+            pypi(&pipx_run),
+            ("pipx run --no-cache socket-patch …", "pipx")
+        );
+
+        // `uv tool install`: the receipt at the environment's root.
+        let tool_env = root.join("uv/tools/socket-patch");
+        let uv_tool = wheel_binary(&tool_env);
+        std::fs::write(tool_env.join("uv-receipt.toml"), "[tool]\n").unwrap();
+        assert_eq!(pypi(&uv_tool), ("uv tool upgrade socket-patch", "uv"));
+
+        // `uvx`: an environment directly in uv's cache bucket, with no
+        // receipt. uv made it, so its pyvenv.cfg says so; the bucket wins.
+        let uvx_env = root.join("cache/uv/archive-v0/WB8I1sXR3vVO8JYs");
+        let uvx = wheel_binary(&uvx_env);
+        std::fs::write(uvx_env.join("pyvenv.cfg"), UV_PYVENV_CFG).unwrap();
+        assert_eq!(pypi(&uvx), ("uvx socket-patch@latest …", "uv"));
+
+        // A directory that only looks like the cache bucket is not one,
+        // and neither is a bucket-named directory further up the path.
+        for lookalike in [
+            "archive-v/env",
+            "archive-vault/env",
+            "my-archive-v0/env",
+            "archive-v2/project/.venv",
+        ] {
+            let exe = wheel_binary(&root.join(lookalike));
+            assert_eq!(
+                pypi(&exe),
+                ("pip install --upgrade socket-patch", "pip"),
+                "{lookalike}"
+            );
+        }
+
+        // A virtualenv uv made has no pip: `uv pip`, or the project's
+        // sync when a uv.lock sits beside it.
+        let uv_venv_env = root.join("scratch/.venv");
+        let uv_venv = wheel_binary(&uv_venv_env);
+        std::fs::write(uv_venv_env.join("pyvenv.cfg"), UV_PYVENV_CFG).unwrap();
+        assert_eq!(
+            pypi(&uv_venv),
+            ("uv pip install --upgrade socket-patch", "uv")
+        );
+        std::fs::write(root.join("scratch/uv.lock"), "version = 1\n").unwrap();
+        assert_eq!(
+            pypi(&uv_venv),
+            ("uv sync --upgrade-package socket-patch", "uv")
+        );
+
+        // A pyvenv.cfg from `python -m venv` names no tool, even when a
+        // value mentions uv.
+        let stock_env = root.join("stock/.venv");
+        let stock = wheel_binary(&stock_env);
+        std::fs::write(
+            stock_env.join("pyvenv.cfg"),
+            "home = /opt/uv/bin\ninclude-system-site-packages = false\nversion = 3.12.4\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("stock/uv.lock"), "version = 1\n").unwrap();
+        assert_eq!(pypi(&stock), ("pip install --upgrade socket-patch", "pip"));
+
+        // A marker inside site-packages (a package's own file) or beside
+        // the binary says nothing about the environment.
+        let plain_env = root.join("other/.venv");
+        let plain = wheel_binary(&plain_env);
+        let site = plain_env.join("lib/python3.12/site-packages");
+        std::fs::write(site.join("uv-receipt.toml"), "").unwrap();
+        std::fs::write(site.join("socket_patch/pipx_metadata.json"), "{}").unwrap();
+        assert_eq!(pypi(&plain), ("pip install --upgrade socket-patch", "pip"));
+
+        // Nor does a marker one level above the environment: a virtualenv
+        // made inside a tool's environment directory is still pip's.
+        let nested = wheel_binary(&tool_env.join("sub"));
+        assert_eq!(pypi(&nested), ("pip install --upgrade socket-patch", "pip"));
+    }
+
+    /// A FIFO planted as `pyvenv.cfg` reads as no uv marker instead of
+    /// blocking in `open` for a writer that never comes.
+    #[cfg(unix)]
+    #[test]
+    fn pypi_hint_does_not_hang_on_a_fifo_pyvenv_cfg() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let env_root = tmp.path().join(".venv");
+        let binary = wheel_binary(&env_root);
+        let cfg = env_root.join("pyvenv.cfg");
+        let c_path = std::ffi::CString::new(cfg.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) };
+        assert_eq!(
+            rc,
+            0,
+            "mkfifo(2) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert!(!made_by_uv(&env_root));
+        let env = ChannelEnv::default();
+        assert_eq!(detect_channel(&binary, &env), InstallChannel::Pypi);
+        assert_eq!(
+            upgrade_hint_for(InstallChannel::Pypi, &binary, &env),
+            "pip install --upgrade socket-patch"
+        );
+    }
+
+    /// The Windows layout has no `python<X.Y>` level: the environment is
+    /// two levels above `site-packages`, and its parent's markers are not
+    /// its own.
+    #[test]
+    fn pypi_hint_reads_the_windows_environment_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let windows_binary = |env_root: &Path| {
+            let bin = env_root.join("Lib/site-packages/socket_patch/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let exe = bin.join("socket-patch.exe");
+            std::fs::write(&exe, b"").unwrap();
+            exe
+        };
+        let env = ChannelEnv::default();
+        let hint = |exe: &Path| upgrade_hint_for(InstallChannel::Pypi, exe, &env);
+
+        let pipx_env = root.join("pipx/venvs/socket-patch");
+        let pipx = windows_binary(&pipx_env);
+        std::fs::write(pipx_env.join("pipx_metadata.json"), "{}").unwrap();
+        assert_eq!(hint(&pipx), "pipx upgrade socket-patch");
+
+        let tool_env = root.join("uv/tools/socket-patch");
+        let uv_tool = windows_binary(&tool_env);
+        std::fs::write(tool_env.join("uv-receipt.toml"), "[tool]\n").unwrap();
+        assert_eq!(hint(&uv_tool), "uv tool upgrade socket-patch");
+
+        let uvx = windows_binary(&root.join("cache/archive-v0/WB8I1sXR3vVO8JYs"));
+        assert_eq!(hint(&uvx), "uvx socket-patch@latest …");
+
+        // A virtualenv made inside the tool's directory: the receipt
+        // belongs to the directory above it.
+        let nested = windows_binary(&tool_env.join("sub"));
+        assert_eq!(hint(&nested), "pip install --upgrade socket-patch");
+    }
+
+    #[test]
+    fn pypi_hint_falls_back_to_pip_for_a_debian_dist_packages_install() {
+        let exe = Path::new("/usr/lib/python3/dist-packages/socket_patch/bin/socket-patch");
+        assert_eq!(
+            hint(InstallChannel::Pypi, exe),
+            "pip install --upgrade socket-patch"
+        );
+        assert_eq!(
+            channel_label_for(InstallChannel::Pypi, exe, &ChannelEnv::default()),
+            "pip"
         );
     }
 

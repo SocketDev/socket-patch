@@ -2,6 +2,20 @@
 
 Base: `origin/main` @ `045d7ec7`. This design starts from Candidate 1 ("two workflows, one script, one routine"), which all three judges picked. It fixes every confirmed invariant violation and takes over the best ideas from Candidates 2 and 3. Nothing here has been built or run. Every fact cited below was re-read from `origin/main`.
 
+> **PyPI (added after this design was written).** The legacy pipeline
+> publishes `socket-patch` wheels to PyPI again, from `publish-pypi.yml` in
+> environment `pypi` (see [docs/releasing.md](../releasing.md)). This design
+> predates that and has no PyPI leg. Before the train replaces the legacy
+> pipeline it needs one: `pypi/socket-patch/pyproject.toml` on the stamp
+> version-only allowlist (`release.py stamp` already writes it), a wheel
+> build and upload in `publish` from the QA run's archives, a PyPI trusted
+> publisher bound to (repo, `release.yml`, `publish`) in S4, and a PyPI check
+> in `verify-channels`. Until then, don't delete `publish-pypi.yml` or the
+> `pypi` environment (S3 and the PR 3 deletions list both name them). Two
+> open points for that work: PyPI versions are PEP 440, so an rc would be
+> `X.Y.ZrcN`, and the wheel builder refuses anything but `X.Y.Z` today; and
+> whether rc builds should go to PyPI at all.
+
 **Size:** 4 PRs, 3 must-run probes, 2 workflows (1 rewritten, 1 new), 2 Python files, 2 environments, 1 routine, 1 GitHub App (tag minting only) + 1 tag ruleset, no reconciler.
 
 **Maintainer decisions (2026-10-02), applied throughout this document:**

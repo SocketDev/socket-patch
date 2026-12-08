@@ -357,10 +357,10 @@ async fn npm_bundled_refuses_with_npm_hint() {
     release.verify_request_hygiene().await;
 }
 
-/// A legacy PyPI-wheel-bundled binary (`site-packages` component) refuses
-/// in-place updates and points at a supported v5 distribution.
+/// A PyPI-wheel-bundled binary (`site-packages` component) refuses in-place
+/// updates and names pip's own upgrade command.
 #[tokio::test]
-async fn pip_bundled_refuses_with_migration_hint() {
+async fn pip_bundled_refuses_with_pip_hint() {
     let install = staged_install_at("venv/lib/python3.12/site-packages/socket_patch/bin");
 
     let (code, _stdout, stderr) = run_installed(
@@ -373,13 +373,8 @@ async fn pip_bundled_refuses_with_migration_hint() {
         "pip-managed install must refuse.\nstderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("pip uninstall socket-patch && ")
-            && stderr.contains(if cfg!(windows) {
-                "npm install -g @socketsecurity/socket-patch"
-            } else {
-                "curl -fsSL https://install.socket.dev/patch | sh"
-            }),
-        "refusal must route to a supported v5 distribution: {stderr}"
+        stderr.contains("is managed by pip; update it with `pip install --upgrade socket-patch`"),
+        "refusal must name pip's upgrade command: {stderr}"
     );
 
     install.assert_binary_intact();

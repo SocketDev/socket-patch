@@ -4,6 +4,7 @@
 #   - Cargo.lock (the source-less workspace-member entries, so --locked builds)
 #   - npm/socket-patch/package.json (+ optionalDependencies, package-lock.json)
 #   - npm/socket-patch-*/package.json (per-platform packages)
+#   - pypi/socket-patch/pyproject.toml (the PyPI wheels' metadata)
 #
 # Thin wrapper over `scripts/release.py stamp`, which is offline and
 # byte-deterministic: the npm lockfile is edited as JSON (stale platform
