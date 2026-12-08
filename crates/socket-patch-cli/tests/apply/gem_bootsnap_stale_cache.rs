@@ -28,6 +28,17 @@ const GUARD: &[u8] = b"module MultiJson\n  SOCKET_GUARD = true\nend\n";
 /// that, with `adds_file`, also adds `lib/multi_json/socket_guard.rb`.
 /// Returns the cache file.
 fn build_project(root: &Path, bootsnap: Option<&str>, adds_file: bool) -> PathBuf {
+    build_project_keyed(root, bootsnap, adds_file, "")
+}
+
+/// [`build_project`] with `prefix` before each patch file key (`package/`
+/// is how the patch service writes them).
+fn build_project_keyed(
+    root: &Path,
+    bootsnap: Option<&str>,
+    adds_file: bool,
+    prefix: &str,
+) -> PathBuf {
     std::fs::write(
         root.join("Gemfile"),
         b"source 'https://rubygems.org'\ngem 'multi_json', '1.15.0'\n",
@@ -52,13 +63,13 @@ fn build_project(root: &Path, bootsnap: Option<&str>, adds_file: bool) -> PathBu
 
     install_gem(root, "multi_json-1.15.0", "lib/multi_json.rb", PRISTINE);
     let mut files = hashed_file(
-        "lib/multi_json.rb",
+        &format!("{prefix}lib/multi_json.rb"),
         &git_sha256(PRISTINE),
         &git_sha256(PATCHED),
     );
     stage_blob(root, &git_sha256(PRISTINE), PRISTINE);
     if adds_file {
-        files["lib/multi_json/socket_guard.rb"] =
+        files[format!("{prefix}lib/multi_json/socket_guard.rb")] =
             json!({ "beforeHash": "", "afterHash": git_sha256(GUARD) });
     }
     write_manifest(
@@ -220,8 +231,14 @@ fn apply_leaves_the_cache_when_no_file_is_added() {
 /// the patch added.
 #[test]
 fn a_later_apply_removes_a_cache_older_than_the_added_file() {
+    for prefix in ["", "package/"] {
+        later_apply_removes_an_older_cache(prefix);
+    }
+}
+
+fn later_apply_removes_an_older_cache(prefix: &str) {
     let tmp = tempfile::tempdir().unwrap();
-    let cache = build_project(tmp.path(), Some("1.16.0"), true);
+    let cache = build_project_keyed(tmp.path(), Some("1.16.0"), true, prefix);
     let env = apply_json(tmp.path(), &[]);
     assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
     assert!(!cache.exists());

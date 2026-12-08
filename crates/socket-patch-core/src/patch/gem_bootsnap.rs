@@ -58,7 +58,9 @@ pub fn added_gem_files<'a>(
     }
     let adds = |key: &str| files.get(key).is_some_and(|f| f.before_hash.is_empty());
     let file = |key: &str, written| AddedFile {
-        path: pkg_path.join(key),
+        // As the apply resolves a key: without the `package/` prefix the
+        // patch service writes.
+        path: pkg_path.join(crate::patch::apply::normalize_file_path(key)),
         written,
     };
     written
@@ -374,6 +376,21 @@ mod tests {
                 ["lib/a.rb", "lib/a/guard.rb"]
             ),
             [guard(false)]
+        );
+        // A key as the patch service writes it names the same file.
+        let prefixed: HashMap<String, PatchFileInfo> = files
+            .iter()
+            .map(|(key, info)| (format!("package/{key}"), info.clone()))
+            .collect();
+        assert_eq!(
+            added_gem_files(
+                "pkg:gem/a@1.0.0",
+                dir,
+                &prefixed,
+                &["package/lib/a/guard.rb".to_string()],
+                ["package/lib/a/guard.rb"]
+            ),
+            [guard(true), guard(false)]
         );
         // The changed file alone, a run that met nothing, another
         // ecosystem.
