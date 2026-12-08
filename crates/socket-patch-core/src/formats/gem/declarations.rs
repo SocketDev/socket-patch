@@ -440,12 +440,16 @@ fn leaves_expression_open(code: &str) -> bool {
     while let Some(carried) = code.strip_suffix('\\') {
         code = carried.trim_end();
     }
-    let Some(last) = code.bytes().next_back() else {
+    // Bytes, not chars: the code may end in a non-ASCII identifier.
+    let Some((&last, rest)) = code.as_bytes().split_last() else {
         return false;
     };
-    let before = code[..code.len() - 1].bytes().next_back();
+    if closes_percent_literal(last, rest) {
+        return false;
+    }
+    let before = rest.last().copied();
     let apart = matches!(before, Some(b' ' | b'\t'));
-    let closer = matches!(before, Some(b']' | b')'));
+    let closer = matches!(before, Some(b']' | b')' | b'}'));
     let quote = matches!(before, Some(b'"' | b'\''));
     match last {
         b'+' | b'-' | b'*' | b'=' | b'.' => true,
@@ -453,16 +457,38 @@ fn leaves_expression_open(code: &str) -> bool {
         b'|' | b'&' if before == Some(last) => true,
         b'>' if before == Some(b'=') => true,
         // A label, or a ternary's `:` (`x ? a : b`, `x ? [a]: b`); not `Foo::`.
-        b':' if !code.ends_with("::") => {
+        b':' if before != Some(b':') => {
             apart || closer || quote || before.is_some_and(is_ident_byte)
         }
         // A ternary's `?`; a predicate's (`x.empty?`) follows an identifier.
         b'?' => apart || closer || quote,
-        // The same byte closes a `%w<…>`, `%w|…|` or `/…/` literal, right
-        // after its body: only one that stands apart is an operator.
+        // The same byte closes a `/…/` literal, right after its body: only
+        // one that stands apart is an operator.
         b'!' | b'|' | b'&' | b'<' | b'>' | b'%' | b'/' | b'^' | b'~' => apart,
         _ => false,
     }
+}
+
+/// Whether `last` closes a `%`-literal that ends the masked code `rest`
+/// (`%w+a b+`, `%q|x|`, `%w<a b>`, `%w||`): the mask keeps a literal's
+/// delimiters and writes its body as `x`, so the closer of one can be any
+/// operator byte.
+fn closes_percent_literal(last: u8, rest: &[u8]) -> bool {
+    let opener = match last {
+        b'>' => b'<',
+        b if b.is_ascii_punctuation() => b,
+        _ => return false,
+    };
+    let body = rest.iter().rev().take_while(|b| **b == b'x').count();
+    let head = &rest[..rest.len() - body];
+    let Some((&open, head)) = head.split_last() else {
+        return false;
+    };
+    let head = match head.split_last() {
+        Some((kind, head)) if kind.is_ascii_alphabetic() => head,
+        _ => head,
+    };
+    open == opener && head.last() == Some(&b'%')
 }
 
 /// Whether a literal of `text` (the `x` runs of `masked`) holds an
@@ -1076,6 +1102,8 @@ mod tests {
             "gem \"rack\", require: ENV[\"X\"]?\n  \"rack/x\" : false\n",
             "gem \"rack\", require: ENV[\"X\"]? if ENV[\"Y\"] then \"rack/y\" end : false\n",
             "gem \"rack\", require: ENV[\"X\"] ? [\"a\"]: if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", require: ENV[\"X\"] ? {a: 1}: if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", require: ENV[\"X\"] ? {a: 1}:\n  false\n",
             "gem \"rack\", require: !if ENV[\"X\"] then true end\n",
             "gem \"rack\", require: ENV[\"A\"] | if ENV[\"X\"] then true end\n",
             "gem \"rack\", require: ENV[\"A\"] & if ENV[\"X\"] then true end\n",
@@ -1131,6 +1159,55 @@ mod tests {
             (
                 "gem \"rack\", require: %w! rack ! if true\n",
                 "gem \"rack\", require: %w! rack !, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w+rack rack/lint+ if true\n",
+                "gem \"rack\", require: %w+rack rack/lint+, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w-rack- if true\n",
+                "gem \"rack\", require: %w-rack-, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w*rack* if true\n",
+                "gem \"rack\", require: %w*rack*, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w=rack= if true\n",
+                "gem \"rack\", require: %w=rack=, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w.rack. if true\n",
+                "gem \"rack\", require: %w.rack., source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %q|rack| if true\n",
+                "gem \"rack\", require: %q|rack|, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w|| if true\n",
+                "gem \"rack\", require: %w||, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w&& if true\n",
+                "gem \"rack\", require: %w&&, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %i^rack^ if true\n",
+                "gem \"rack\", require: %i^rack^, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %+rack+ if true\n",
+                "gem \"rack\", require: %+rack+, source: \"URL\" if true\n",
+            ),
+            // A non-ASCII identifier ends the argument.
+            (
+                "gem \"rack\", require: caf\u{e9} if true\n",
+                "gem \"rack\", require: caf\u{e9}, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: caf\u{e9}\nx = 1\n",
+                "gem \"rack\", require: caf\u{e9}, source: \"URL\"\nx = 1\n",
             ),
             (
                 "gem \"rack\", require: defined?(JRUBY_VERSION) if true\n",
