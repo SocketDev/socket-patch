@@ -3,7 +3,10 @@
 //! ledger, dropped/moved-on manifest records, API-recovered records), the
 //! tampered-state health arms (StaleUuid / Unverifiable), the re-vendor's
 //! failure arms and detail selection, `--ecosystems` scoping, and the
-//! human (non-`--json`) output lines.
+//! human (non-`--json`) output lines. One test is not a failure path: the
+//! blob step of `commands/repair.rs` copying a vendored record's files
+//! from the legacy `.socket/blob/` folder. It is here for the legacy
+//! manifest-mode fixture ([`to_legacy_manifest_mode`]).
 //!
 //! The `--json` tests read the envelope through `common::envelope` and
 //! check `errorCode`s, events and bytes on disk (#1089). A message is read
@@ -1333,14 +1336,28 @@ async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
         warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string())
     };
 
+    // The patch service would serve the file: a download that should not
+    // happen shows up as a request and as a file.
+    mount_blob(&mock).await;
+    let blob_requests = || async {
+        mock.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().contains("/patches/blob/"))
+            .count()
+    };
+    let asked_before = blob_requests().await;
+
     // Control: with no legacy folder the vendored record's files are not
     // fetched, so `.socket/blobs/` stays out of the project.
     let (code, stdout, stderr) = run_cli(tmp.path(), &mock.uri(), &["repair"]);
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
     assert!(
-        !cached.exists(),
+        !tmp.path().join(".socket/blobs").exists(),
         "repair must not download a vendored record's files: {stdout}"
     );
+    assert_eq!(blob_requests().await, asked_before, "no blob was asked for");
     assert!(
         !warning_codes(&parse_json_envelope(&stdout)).contains(&"legacy_blob_dir".to_string()),
         "{stdout}"
@@ -1353,8 +1370,6 @@ async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
         apply_warns(tmp.path()),
         "apply reads a vendored record's files from the legacy folder and says so"
     );
-
-    let requests_before = mock.received_requests().await.unwrap().len();
 
     // A dry run reports the copy and makes none.
     let (code, stdout, stderr) = run_cli(
@@ -1369,7 +1384,8 @@ async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
     );
     assert!(!cached.exists(), "a dry run copies nothing");
 
-    let (code, stdout, stderr) = run_cli(tmp.path(), &mock.uri(), &["repair", "--offline"]);
+    // Online, so that a download of what was just copied would be seen.
+    let (code, stdout, stderr) = run_cli(tmp.path(), &mock.uri(), &["repair"]);
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
     let v = parse_json_envelope(&stdout);
     assert!(
@@ -1392,8 +1408,8 @@ async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
         "the vendored artifact is untouched"
     );
     assert_eq!(
-        mock.received_requests().await.unwrap().len(),
-        requests_before,
+        blob_requests().await,
+        asked_before,
         "the copy is not a download"
     );
 
