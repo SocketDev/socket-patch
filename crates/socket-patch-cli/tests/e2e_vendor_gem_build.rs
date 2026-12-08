@@ -1683,6 +1683,132 @@ fn staged_rack_project(
     Some((tmp, proj, bundler, purl))
 }
 
+/// #2582: a `gem "rack"` line inside a `=begin` block, a heredoc body or
+/// the `__END__` section is text, and vendored mode took it for rack's
+/// declaration: it rewrote the text, left the Gemfile declaring nothing
+/// new and gave the lock a direct `rack (= <version>)!`, so the next frozen
+/// install failed. The declaration is now read from code alone. Where only
+/// text names rack (a dependency of rack-test), the managed block is
+/// appended; where the same line stands as text and as code, the code line
+/// is the one wired. In each case the real bundler installs the pair
+/// frozen and loads rack from the vendored copy, `vendor --check` passes
+/// and the revert gives both files back byte for byte.
+#[test]
+#[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
+            skips it, the e2e job runs it with a pinned toolchain via --ignored"]
+fn gem_vendor_reads_declarations_from_code_only() {
+    let rack = "gem \"rack\", \"~> 3.1\"";
+    let head = "source \"https://rubygems.org\"\n\n";
+    let cases = [
+        (
+            "only text names rack",
+            format!("{head}=begin\n{rack}\n=end\ngem \"rack-test\"\n"),
+        ),
+        (
+            "only text names rack, CRLF",
+            format!("{head}=begin\n{rack}\n=end\ngem \"rack-test\"\n").replace('\n', "\r\n"),
+        ),
+        (
+            "=begin block above the declaration",
+            format!("{head}=begin\n{rack}\n=end\n{rack}\n"),
+        ),
+        (
+            "=begin block above the declaration, CRLF",
+            format!("{head}=begin\n{rack}\n=end\n{rack}\n").replace('\n', "\r\n"),
+        ),
+        (
+            "heredoc above the declaration",
+            format!("{head}NOTE = <<TEXT\n{rack}\nTEXT\n{rack}\n"),
+        ),
+        (
+            "data section below the declaration",
+            format!("{head}{rack}\n__END__\n{rack}\n"),
+        ),
+    ];
+    for (what, gemfile) in cases {
+        let Some((_tmp, proj, _bundler, purl)) = staged_rack_project("non-code gem lines") else {
+            return;
+        };
+        let cwd = proj.to_str().unwrap();
+        std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+        let relock = bundle(&proj, &["install"], false);
+        assert!(
+            relock.status.success(),
+            "{what}: installs before vendor (test premise):\n{}",
+            String::from_utf8_lossy(&relock.stderr)
+        );
+        let lock_before = std::fs::read(proj.join("Gemfile.lock")).unwrap();
+
+        let (code, stdout, stderr) =
+            run_socket(&proj, &["vendor", "--json", "--offline", "--cwd", cwd]);
+        assert_eq!(
+            code, 0,
+            "{what}: vendor failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let env = parse_json_envelope(&stdout);
+        assert_eq!(env["summary"]["applied"], 1, "{what}: {env}");
+        let wired = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+        // The text is as the user wrote it: every line of the Gemfile is
+        // still there, but for the one declaration that was rewired.
+        let nl = if gemfile.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let text_twin = format!("{rack}{nl}");
+        assert_eq!(
+            wired.matches(&text_twin).count(),
+            1,
+            "{what}: the text keeps its `gem` line and nothing else does:\n{wired}"
+        );
+
+        let install = bundle(&proj, &["install"], true);
+        assert!(
+            install.status.success(),
+            "{what}: frozen install of the wired Gemfile failed:\n{wired}\n{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+        let probe = bundle(
+            &proj,
+            &[
+                "exec",
+                "ruby",
+                "-e",
+                "print Gem.loaded_specs.fetch(\"rack\").full_gem_path",
+            ],
+            true,
+        );
+        let loaded = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            probe.status.success() && loaded.contains(".socket/vendor/gem/"),
+            "{what}: rack must load from the vendored path ({purl}), got {loaded:?}:\n{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--check", "--cwd", cwd]);
+        assert_eq!(
+            code, 0,
+            "{what}: vendor --check after vendor.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+
+        let (code, stdout, stderr) =
+            run_socket(&proj, &["vendor", "--revert", "--json", "--cwd", cwd]);
+        assert_eq!(
+            code, 0,
+            "{what}: revert failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            gemfile,
+            "{what}: revert restores the Gemfile byte for byte"
+        );
+        assert_eq!(
+            std::fs::read(proj.join("Gemfile.lock")).unwrap(),
+            lock_before,
+            "{what}: revert restores Gemfile.lock byte for byte"
+        );
+    }
+}
+
 /// Run `vendor` on a project whose manifest choice vendored mode cannot
 /// follow (`loaded` is what the host bundler loads), and assert the refusal: a `gemfile_not_loaded` failure for the
 /// gem, and every manifest and lock byte-untouched.

@@ -2160,6 +2160,15 @@ worse, lets a warm cache silently serve unpatched bytes):
     at the recorded one; the `nuget.config` (and pre-v5 `pom.xml`) whole-file snapshot is restored
     only when it differs from the vendored file by nothing but the lines vendoring adds — any other
     pair is undone element by element, the recorded text never written.
+  * **Gem lines that are text.** Vendor, `vendor --check` and the revert read a gem's declaration
+    from the Gemfile's code alone, as hosted mode does. A `gem "<name>"` line inside a `=begin` …
+    `=end` block, a heredoc body, a string that spans lines or the `__END__` data section is text:
+    it is never rewritten, never counted as a second declaration and never taken for the
+    pre-vendor line being back. A gem that only such text names gets the managed block, like any
+    other transitive gem. Where the end of the Gemfile is not code (behind `__END__`, or in a
+    `=begin` block or heredoc left open), an appended block would declare nothing, so vendored
+    mode refuses the gem (`gemfile_declaration_not_editable`, before any write) and names agent
+    mode.
   * **Gem rewrite.** Because the revert restores only such declarations, the vendored rewrite
     refuses (`gemfile_declaration_not_editable`, before any write) a `gem` line whose positional
     argument is computed — a method call (`File.read("V").strip`, `helper(:x)`), a string

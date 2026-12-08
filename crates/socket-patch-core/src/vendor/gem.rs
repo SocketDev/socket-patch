@@ -1622,6 +1622,7 @@ pub async fn vendor_gem_builds<'a>(
         GemfilePlan::Rewrite {
             original_line,
             new_line,
+            ..
         } => WiringRecord {
             file: GEMFILE.to_string(),
             kind: GEMFILE_WIRING_KIND.to_string(),
@@ -3238,6 +3239,10 @@ enum GemfilePlan {
     /// The gem is declared on a safe single top-level line: rewrite it in
     /// place (quote style preserved).
     Rewrite {
+        /// The index of the declaration's line in the Gemfile, split at
+        /// `\n`. The edit goes there: the same line may stand above it as
+        /// text (#2582).
+        line: usize,
         original_line: String,
         new_line: String,
     },
@@ -3253,6 +3258,8 @@ enum GemfilePlan {
     /// record then stays `Added` with the whole block, so revert still
     /// deletes the fence.
     RewireOurs {
+        /// As [`GemfilePlan::Rewrite`]'s.
+        line: usize,
         original_line: String,
         new_line: String,
         managed_block: Option<String>,
@@ -3287,14 +3294,13 @@ fn native_extensions_remedy(name: &str, hosted: bool) -> String {
 /// refuses.
 fn declaration_selects_source(text: &str, name: &str) -> bool {
     let mut line_start = 0;
-    for line in text.split('\n') {
+    for (line, is_code) in text.split('\n').zip(gem_call_lines(text)) {
         let start = line_start;
         line_start += line.len() + 1;
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
+        if !is_code {
             continue;
         }
-        let Some(decl) = gem_declaration(trimmed, name) else {
+        let Some(decl) = gem_declaration(line.trim_start(), name) else {
             continue;
         };
         if crate::formats::gem::ruby::block_stack(text, start)
@@ -3405,11 +3411,12 @@ fn plan_gemfile_edit(
     // (line idx, top-level?, paren-call?, quote, rest-after-name)
     let mut found: Vec<(usize, bool, bool, char, String)> = Vec::new();
     let mut unparsed_mention = false;
+    let code = gem_call_lines(text);
     for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
+        if !code[i] {
             continue;
         }
+        let trimmed = line.trim_start();
         if let Some(d) = gem_declaration(trimmed, name) {
             found.push((
                 i,
@@ -3434,6 +3441,20 @@ fn plan_gemfile_edit(
             return Err(format!(
                 "a `gem` call names \"{name}\" in a form the line grammar cannot parse; \
                  refusing to append a second declaration (bundler hard-fails on duplicates)"
+            ));
+        }
+        // The block goes at the end of the file, and is a declaration only
+        // if Ruby runs what stands there (#2582).
+        let last_line = if text.is_empty() || text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        if gem_call_lines(&format!("{text}{last_line}gem")).last() != Some(&true) {
+            return Err(format!(
+                "the Gemfile ends in text that Ruby does not run (an `__END__` data section, \
+                 or a `=begin` block or heredoc that is not closed), so a declaration of \
+                 \"{name}\" appended to it would not be read; patch {name} with `--mode agent`"
             ));
         }
         // The block takes the file's line endings: an LF block in a CRLF
@@ -3510,6 +3531,7 @@ fn plan_gemfile_edit(
             let managed_block =
                 in_block.then(|| format!("{}\n{new_line}\n{}\n", lines[idx - 1], lines[idx + 1]));
             return Ok(GemfilePlan::RewireOurs {
+                line: idx,
                 original_line,
                 new_line,
                 managed_block,
@@ -3542,6 +3564,7 @@ fn plan_gemfile_edit(
     }
     new_line.push_str(cr);
     Ok(GemfilePlan::Rewrite {
+        line: idx,
         original_line: lines[idx].to_string(),
         new_line,
     })
@@ -3623,6 +3646,22 @@ fn gem_call_mentions_name(trimmed: &str, name: &str) -> bool {
         return false;
     }
     rest.contains(&format!("\"{name}\"")) || rest.contains(&format!("'{name}'"))
+}
+
+/// For each line of the Gemfile `text`, split at `\n`, whether it opens
+/// with the word `gem` in code. A line inside a `=begin` … `=end` block, a
+/// heredoc body, the `__END__` section or a string that spans lines is
+/// text, as is a comment ([`masked_source`], which hosted mode reads
+/// declarations through as well). Every reader here that looks for a
+/// `gem` call line by line asks this first, so that the plan, the edit,
+/// the check and the revert agree on which lines declare a gem (#2582).
+///
+/// [`masked_source`]: crate::formats::gem::ruby::masked_source
+fn gem_call_lines(text: &str) -> Vec<bool> {
+    crate::formats::gem::ruby::masked_source(text)
+        .split('\n')
+        .map(|line| line.trim_start().starts_with("gem"))
+        .collect()
 }
 
 /// A leading Ruby string literal `"…"` / `'…'` (no escape handling):
@@ -3844,17 +3883,21 @@ fn is_our_vendor_rel(value: &str, name: &str, version: &str) -> bool {
 fn apply_gemfile_plan(text: &str, plan: &GemfilePlan) -> String {
     match plan {
         GemfilePlan::Rewrite {
+            line,
             original_line,
             new_line,
         }
         | GemfilePlan::RewireOurs {
+            line,
             original_line,
             new_line,
             ..
         } => {
+            // The line the plan chose, not the first one that reads the
+            // same: that may be text above the declaration (#2582).
             let mut lines: Vec<&str> = text.split('\n').collect();
-            if let Some(i) = lines.iter().position(|l| *l == original_line) {
-                lines[i] = new_line;
+            if let Some(slot) = lines.get_mut(*line).filter(|l| **l == original_line) {
+                *slot = new_line;
             }
             lines.join("\n")
         }
@@ -4867,14 +4910,16 @@ async fn revert_gemfile_record(
                 return Ok(RecordRevert::Drifted);
             };
             let mut lines: Vec<&str> = text.split('\n').collect();
-            let (i, line) = match find_wired_gemfile_line(&lines, written) {
+            let code = gem_call_lines(text);
+            let wired = find_wired_gemfile_line(&lines, &code, written);
+            let (i, line) = match wired {
                 Some(i) => {
                     if let Some(why) = own.rewrite_refusal(written, original) {
                         return Err(own.refused(w, why));
                     }
                     (i, restore_gemfile_line(lines[i], written, original))
                 }
-                None => match restore_edited_gemfile_line(text, &lines, written, original, own) {
+                None => match restore_edited_gemfile_line(text, written, original, own) {
                     // STILL WIRED, EDITED (#2338): restored around the
                     // user's edit.
                     Some(restored) => restored,
@@ -4883,12 +4928,13 @@ async fn revert_gemfile_record(
                         // hand restore, a `bundle update` regeneration, an
                         // earlier partial revert) — not drift, nothing to
                         // write. Either line ending: a re-checkout may have
-                        // changed it.
+                        // changed it. The line standing as text is not the
+                        // declaration back (#2582).
                         let original = original.strip_suffix('\r').unwrap_or(original);
-                        if lines
-                            .iter()
-                            .any(|l| l.strip_suffix('\r').unwrap_or(l) == original)
-                        {
+                        let is_back = |(l, code): (&&str, &bool)| {
+                            *code && l.strip_suffix('\r').unwrap_or(l) == original
+                        };
+                        if lines.iter().zip(&code).any(is_back) {
                             return Ok(RecordRevert::Done);
                         }
                         return Ok(gemfile_left_without_our_line(text, written));
@@ -4944,15 +4990,16 @@ async fn revert_gemfile_record(
 /// comment the user added, edited or removed (#988). A line whose code
 /// changed too (an option added, the line reformatted) is not matched:
 /// restoring the original over it would silently drop the user's edit.
-/// `None` when no line, or more than one, matches.
-fn find_wired_gemfile_line(lines: &[&str], written: &str) -> Option<usize> {
-    if let Some(i) = lines.iter().position(|l| *l == written) {
+/// `None` when no line, or more than one, matches. Only a line that is
+/// code is looked at (`is_code`, from [`gem_call_lines`]).
+fn find_wired_gemfile_line(lines: &[&str], is_code: &[bool], written: &str) -> Option<usize> {
+    let mut code_lines = lines.iter().enumerate().filter(|(i, _)| is_code[*i]);
+    if let Some((i, _)) = code_lines.clone().find(|(_, l)| **l == written) {
         return Some(i);
     }
     let code = split_line_comment(written).0.trim_end();
-    let mut hits = lines
-        .iter()
-        .enumerate()
+    let mut hits = code_lines
+        .by_ref()
         .filter(|(_, l)| split_line_comment(l).0.trim_end() == code);
     let (i, _) = hits.next()?;
     hits.next().is_none().then_some(i)
@@ -5021,17 +5068,24 @@ impl OwnGem<'_> {
 
     /// The Gemfile's one line that declares the gem, or that names it in
     /// a `gem` call the line grammar cannot read as another gem's
-    /// declaration. `None` when there is no such line, or more than one.
-    fn sole_declaration<'l>(&self, lines: &[&'l str]) -> Option<(usize, &'l str)> {
-        let mut declared = lines.iter().enumerate().filter(|(_, l)| {
-            let trimmed = l.trim_start();
-            match gem_declaration_any(trimmed) {
-                Some(decl) => decl.name == self.name,
-                None => gem_call_mentions_name(trimmed, &self.name),
-            }
-        });
-        let (i, line) = declared.next()?;
-        declared.next().is_none().then_some((i, *line))
+    /// declaration: its index among the lines of the Gemfile `text`, split
+    /// at `\n`, and the line. `None` when there is no such line, or more
+    /// than one. A line that is not code ([`gem_call_lines`]) is neither.
+    fn sole_declaration<'l>(&self, text: &'l str) -> Option<(usize, &'l str)> {
+        let mut declared = text
+            .split('\n')
+            .zip(gem_call_lines(text))
+            .enumerate()
+            .filter(|(_, (l, is_code))| {
+                let trimmed = l.trim_start();
+                *is_code
+                    && match gem_declaration_any(trimmed) {
+                        Some(decl) => decl.name == self.name,
+                        None => gem_call_mentions_name(trimmed, &self.name),
+                    }
+            });
+        let (i, (line, _)) = declared.next()?;
+        declared.next().is_none().then_some((i, line))
     }
 }
 
@@ -5077,7 +5131,6 @@ fn outside_strings(code: &str, pat: &str) -> bool {
 /// rewritten.
 fn restore_edited_gemfile_line(
     text: &str,
-    lines: &[&str],
     written: &str,
     original: &str,
     own: &OwnGem<'_>,
@@ -5086,9 +5139,9 @@ fn restore_edited_gemfile_line(
     if own.rewrite_refusal(written, original).is_some() {
         return None;
     }
-    let (i, live) = own.sole_declaration(lines)?;
+    let (i, live) = own.sole_declaration(text)?;
     let edited = own.edited_wired_line(live)?;
-    let line_start: usize = lines[..i].iter().map(|l| l.len() + 1).sum();
+    let line_start: usize = text.split('\n').take(i).map(|l| l.len() + 1).sum();
     if crate::formats::gem::ruby::block_stack(text, line_start)
         .iter()
         .any(|frame| frame.source.is_some())
@@ -5178,7 +5231,7 @@ fn restore_edited_gemfile_line(
 /// rule.
 fn edited_managed_block(text: &str, own: &OwnGem<'_>) -> Option<std::ops::Range<usize>> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let (i, live) = own.sole_declaration(&lines)?;
+    let (i, live) = own.sole_declaration(text)?;
     own.edited_wired_line(live)?;
     let fence = |at: Option<usize>, want: &str| {
         at.and_then(|at| lines.get(at))
@@ -5206,11 +5259,16 @@ fn gemfile_left_without_our_line(text: &str, written: &str) -> RecordRevert {
     }) else {
         return RecordRevert::Drifted;
     };
-    let repointed = text.split('\n').any(|l| {
-        gem_declaration(l.trim_start(), name).is_some_and(|d| {
-            gem_line_path_value(d.rest).is_some() || gemfile::source_option(d.rest).is_some()
-        })
-    });
+    let repointed = text
+        .split('\n')
+        .zip(gem_call_lines(text))
+        .any(|(l, is_code)| {
+            is_code
+                && gem_declaration(l.trim_start(), name).is_some_and(|d| {
+                    gem_line_path_value(d.rest).is_some()
+                        || gemfile::source_option(d.rest).is_some()
+                })
+        });
     if text.contains(copy) || repointed {
         RecordRevert::Drifted
     } else {
@@ -17353,6 +17411,11 @@ mod tests {
                     let text = format!("source \"https://rubygems.org\"\n\ngem \"puma\"\n{twin}")
                         .replace('\n', nl);
                     match plan_gemfile_edit(&text, "rack", "3.2.6", "p") {
+                        // A block appended behind `__END__` would be text
+                        // too: refused, see the test below.
+                        Err(why) if what == "data section" => {
+                            assert!(why.contains("`__END__` data section"), "{nl:?}: {why}");
+                        }
                         Ok(GemfilePlan::Append { block }) => {
                             assert!(block.ends_with(nl), "{what} {nl:?}: {block:?}");
                             let wired = apply_gemfile_plan(
@@ -17459,12 +17522,56 @@ mod tests {
             }
         }
 
+        /// The managed block goes at the end of the Gemfile. Where that is
+        /// not code (behind `__END__`, in a `=begin` block or a heredoc
+        /// left open), the block would declare nothing while the lock
+        /// names the gem: refused before any write.
+        #[tokio::test]
+        async fn a_block_that_would_land_in_text_is_refused() {
+            for tail in [
+                "__END__\nnotes\n",
+                "__END__",
+                "=begin\nnotes\n",
+                "NOTE = <<~TEXT\n  notes\n",
+            ] {
+                for nl in ["\n", "\r\n"] {
+                    let gemfile = format!("{GEMFILE_TRANSITIVE}{tail}").replace('\n', nl);
+                    let (_tmp, root, installed, blobs, record) =
+                        fixture(&gemfile, LOCK_TRANSITIVE).await;
+                    let (code, detail) =
+                        unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+                    assert_eq!(code, GEMFILE_DECLARATION_NOT_EDITABLE, "{tail:?}");
+                    assert!(
+                        detail.contains("would not be read") && detail.contains("`--mode agent`"),
+                        "{tail:?}: {detail}"
+                    );
+                    assert_eq!(
+                        tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                        gemfile,
+                        "{tail:?}"
+                    );
+                    assert_eq!(
+                        tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                            .await
+                            .unwrap(),
+                        LOCK_TRANSITIVE,
+                        "{tail:?}"
+                    );
+                    assert!(!root.join(".socket/vendor").exists(), "{tail:?}");
+                }
+            }
+        }
+
         /// A gem that only text names is transitive: vendor appends the
         /// managed block and the revert removes it, also after the user
         /// edited the block's line.
         #[tokio::test]
         async fn a_gem_only_text_names_gets_the_managed_block() {
             for (what, twin) in text_twins() {
+                // Behind `__END__` the block would be text: refused above.
+                if what == "data section" {
+                    continue;
+                }
                 let gemfile = format!("source \"https://rubygems.org\"\n\ngem \"puma\"\n{twin}");
                 for edit_block in [false, true] {
                     let (_tmp, root, installed, blobs, record) =
@@ -17530,29 +17637,12 @@ mod tests {
                     .await;
                 assert!(outcome.success, "{what}: {:?}", outcome.error);
                 assert!(!outcome.drift_skipped(), "{what}: {:?}", outcome.warnings);
-                assert_eq!(
-                    gemfile_after,
-                    gemfile.replacen(
-                        &format!(
-                            "{RACK}\n{}",
-                            if what == "data section" {
-                                "__END__"
-                            } else {
-                                ""
-                            }
-                        ),
-                        &format!(
-                            "{RACK}, require: false\n{}",
-                            if what == "data section" {
-                                "__END__"
-                            } else {
-                                ""
-                            }
-                        ),
-                        1
-                    ),
-                    "{what}"
-                );
+                let want = if what == "data section" {
+                    format!("{head}{RACK}, require: false\n{twin}")
+                } else {
+                    format!("{head}{twin}{RACK}, require: false\n")
+                };
+                assert_eq!(gemfile_after, want, "{what}");
                 assert_eq!(lock_after, LOCK_DIRECT, "{what}");
             }
         }
