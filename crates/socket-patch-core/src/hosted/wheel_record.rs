@@ -69,6 +69,7 @@ fn parse_wheel_record(bytes: &[u8]) -> Option<WheelRecord> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     // The wheel's own dist-info sits at the root, never nested.
     let dist_info = archive.file_names().find_map(|name| {
+        let name = name.ok()?;
         let stem = name.strip_suffix("/RECORD")?;
         (stem.ends_with(".dist-info") && !stem.contains('/')).then(|| stem.to_string())
     })?;

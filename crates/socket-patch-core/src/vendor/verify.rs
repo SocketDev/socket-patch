@@ -967,20 +967,24 @@ fn read_zip_within<R: Read + std::io::Seek>(
     let mut actual: u64 = 0;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|_| ZipError::Unreadable)?;
+        // Names and modes as `utils::zip_entry` reads them (a wheel member
+        // is at the path pip installs it at), not as the zip reader does.
+        let name = crate::utils::zip_entry::name(&entry);
+        let is_symlink = crate::utils::zip_entry::is_symlink(&entry);
         if strict {
             let non_canonical = || ZipError::NonCanonical;
-            if entry.is_symlink() || entry.name().starts_with('/') {
+            if is_symlink || name.starts_with('/') {
                 return Err(non_canonical());
             }
-            let key = crate::patch::package::canonical_member_key(entry.name())
-                .ok_or_else(non_canonical)?;
+            let key =
+                crate::patch::package::canonical_member_key(&name).ok_or_else(non_canonical)?;
             // Directories share the key space: a dir `six.py/` next to a
             // file `SIX.py` collides on disk too.
             if !seen.insert(key) {
                 return Err(non_canonical());
             }
         }
-        if !entry.is_file() {
+        if entry.is_dir() || is_symlink {
             continue;
         }
         // SECURITY: bound the cumulative decompressed size — a
@@ -998,7 +1002,6 @@ fn read_zip_within<R: Read + std::io::Seek>(
             };
             return Err(ZipError::TooLarge(budget.exceeded(unpacked)));
         }
-        let name = entry.name().to_string();
         let mut bytes = Vec::new();
         // +1 so an entry that would exceed the remaining budget reads one
         // byte past it and is rejected, rather than truncating silently.
@@ -1585,6 +1588,79 @@ mod tests {
             read_zip_bytes_to_map(b"not a zip").unwrap_err(),
             "vendor_artifact_unreadable"
         );
+    }
+
+    /// A wheel member is named as pip names it: UTF-8 with the UTF-8 flag,
+    /// CP437 without. The zip reader itself reads an unflagged name that is
+    /// valid UTF-8 as UTF-8, a path pip does not install the member at, so
+    /// a record key spelled that way does not find it.
+    #[test]
+    fn a_wheel_member_is_named_as_pip_names_it() {
+        use crate::patch::jar_members::testing::{rename_raw, without_utf8_flag};
+        // `pkg/ünï.py`, and the same bytes read as CP437.
+        const NAME: &str = "pkg/\u{fc}n\u{ef}.py";
+        const AS_CP437: &str = "pkg/\u{251c}\u{255d}n\u{251c}\u{bb}.py";
+        let rec = record(UUID, NAME);
+        let names = |zip: &[u8]| -> Vec<String> {
+            read_zip_bytes_to_map(zip).unwrap().into_keys().collect()
+        };
+
+        let flagged = zip_of(&[(NAME, PATCHED)]);
+        assert_eq!(names(&flagged), [NAME]);
+        assert_eq!(
+            verify_member_map(&read_zip_bytes_to_map(&flagged).unwrap(), &rec),
+            Ok(())
+        );
+
+        let unflagged = without_utf8_flag(flagged);
+        assert_eq!(names(&unflagged), [AS_CP437]);
+        assert_eq!(
+            verify_member_map(&read_zip_bytes_to_map(&unflagged).unwrap(), &rec),
+            Err("file_not_found".to_string())
+        );
+
+        // The CP437 spelling of the name, unflagged, is the member pip
+        // installs at `NAME`.
+        let cp437 = rename_raw(
+            zip_of(&[("pkg/LnL.py", PATCHED)]),
+            "pkg/LnL.py",
+            b"pkg/\x81n\x8b.py",
+        );
+        assert_eq!(names(&cp437), [NAME]);
+        assert_eq!(
+            verify_member_map(&read_zip_bytes_to_map(&cp437).unwrap(), &rec),
+            Ok(())
+        );
+
+        // The strict reader takes no non-ASCII name, however it is spelled.
+        for zip in [&unflagged, &cp437] {
+            assert_eq!(
+                read_zip_bytes_to_map_strict(zip).unwrap_err(),
+                "vendor_artifact_non_canonical"
+            );
+        }
+    }
+
+    /// A symlink entry is one whatever host the archive says wrote it: the
+    /// plain reader passes it over and the strict one refuses the archive.
+    /// The zip reader does not see the link in an archive written on DOS.
+    #[test]
+    fn a_symlink_entry_written_on_dos_is_still_a_symlink() {
+        use crate::utils::zip_entry::testing::written_on_dos;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("x/__init__.py", opts).unwrap();
+        zip.write_all(PATCHED).unwrap();
+        zip.add_symlink("x/link.py", "__init__.py", opts).unwrap();
+        let unix = zip.finish().unwrap().into_inner();
+        for whl in [written_on_dos(unix.clone()), unix] {
+            let members: Vec<String> = read_zip_bytes_to_map(&whl).unwrap().into_keys().collect();
+            assert_eq!(members, ["x/__init__.py"]);
+            assert_eq!(
+                read_zip_bytes_to_map_strict(&whl).unwrap_err(),
+                "vendor_artifact_non_canonical"
+            );
+        }
     }
 
     #[tokio::test]

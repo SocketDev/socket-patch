@@ -527,7 +527,7 @@ pub fn jar_with_member(jar: &[u8], name: &str, bytes: &[u8]) -> Vec<u8> {
         let mut replaced = false;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).unwrap();
-            let entry_name = entry.name().to_string();
+            let entry_name = entry.name().unwrap().into_owned();
             if entry.is_dir() {
                 writer.add_directory(entry_name, opts).unwrap();
                 continue;

@@ -125,7 +125,8 @@ fn jar_members(jar: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
         }
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        members.insert(entry.name().to_string(), bytes);
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
+        members.insert(name, bytes);
     }
     Ok(members)
 }

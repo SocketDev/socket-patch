@@ -167,10 +167,10 @@ impl<R: Read + Seek> Jar<R> {
 
     /// The index of the member `name`, matched on the raw bytes of the
     /// central directory, which is what a JVM matches on and what
-    /// [`Self::content_digests`] keys by. The zip reader's own lookup is by
-    /// a name it decodes as CP437 when the entry lacks the UTF-8 flag, so a
-    /// UTF-8 name written without that flag would be missed. Of two entries
-    /// with one name the last is the member.
+    /// [`Self::content_digests`] keys by. The names the zip reader hands
+    /// out are decoded (UTF-8 where the bytes are valid UTF-8, CP437
+    /// otherwise), so no lookup here goes through one. Of two entries with
+    /// one name the last is the member.
     fn index_of(&mut self, name: &str) -> Option<usize> {
         if name.ends_with('/') {
             return None;
@@ -206,17 +206,19 @@ impl<R: Read + Seek> Jar<R> {
     ///
     /// The zip reader keys its entries by the raw bytes of their names and
     /// hands a name out decoded. Where the decoded name spells those bytes
-    /// (an ASCII name, or one flagged UTF-8: nearly every name of every
-    /// jar) the reader's lookup by it lands on the same entry, which shows
-    /// the bytes without reading anything. Only a name in another encoding
-    /// is taken from its entry, and such an entry that cannot be read is the
-    /// `Err`: a name that is not known is not passed over.
+    /// (a name that is valid UTF-8, with or without the UTF-8 flag: nearly
+    /// every name of every jar) the reader's lookup by it lands on the same
+    /// entry, which shows the bytes without reading anything. Only a name
+    /// in another encoding is taken from its entry, and such an entry that
+    /// cannot be read is the `Err`: a name that is not known is not passed
+    /// over.
     pub(crate) fn member_names(
         &mut self,
         mut each: impl FnMut(&[u8], usize),
     ) -> Result<(), JarError> {
         for index in 0..self.zip.len() {
-            let decoded = self.zip.name_for_index(index);
+            // A name the reader cannot decode is read raw below.
+            let decoded = self.zip.name_for_index(index).and_then(Result::ok);
             if let Some(name) = decoded.filter(|name| self.zip.index_for_name(name) == Some(index))
             {
                 if !name.ends_with('/') {
@@ -291,7 +293,11 @@ impl<R: Read + Seek> Jar<R> {
     /// Whether the jar holds a signature file (`META-INF/*.SF`, `.RSA`,
     /// `.DSA`, `.EC`).
     pub(crate) fn has_signature_file(&self) -> bool {
-        self.zip.file_names().any(crate::vendor::jvm::is_signature)
+        // A name the reader cannot decode counts as one: the signed jar's
+        // checks are the stricter path.
+        self.zip
+            .file_names()
+            .any(|name| name.map_or(true, |name| crate::vendor::jvm::is_signature(&name)))
     }
 
     /// Inflate the member `name` into `sink`, within the pass's budget.
@@ -944,6 +950,31 @@ pub(crate) mod testing {
         jar
     }
 
+    /// `jar` with the name `from` spelled as the bytes `to` (of the same
+    /// length) in its local header and in the central directory. The zip
+    /// writer takes names as strings, so this is how a name that is not
+    /// UTF-8 gets into a fixture. For jars whose member bytes do not spell
+    /// `from`.
+    pub(crate) fn rename_raw(mut jar: Vec<u8>, from: &str, to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len(), "a rename keeps the name's length");
+        let mut renamed = 0;
+        let mut at = 0;
+        while at + from.len() <= jar.len() {
+            if jar[at..].starts_with(from.as_bytes()) {
+                jar[at..at + to.len()].copy_from_slice(to);
+                renamed += 1;
+                at += to.len();
+            } else {
+                at += 1;
+            }
+        }
+        assert_eq!(
+            renamed, 2,
+            "`{from}` is in one local and one central header"
+        );
+        jar
+    }
+
     /// An archive whose end records declare `entries` 46-byte central
     /// records where a directory would be, and hold none: a zip64 record
     /// that ends where its locator begins, the locator (pointing `early`
@@ -1020,9 +1051,11 @@ mod tests {
     const OLD_ENTRIES: usize = 10_000;
     const OLD_BYTES: u64 = 64 * 1024 * 1024;
 
-    /// A member is found by the raw bytes of its name. A UTF-8 name written
-    /// without the UTF-8 flag is one the zip reader decodes as CP437, so its
-    /// own lookup misses it; a JVM reads the bytes.
+    /// A member is found by the raw bytes of its name, as a JVM finds it,
+    /// whether or not the entry sets the UTF-8 flag. The zip reader reads a
+    /// name that is valid UTF-8 as UTF-8 with or without the flag (before
+    /// zip 9 it read an unflagged one as CP437); the first assertion holds
+    /// it to that, so a release that decodes names differently shows here.
     #[test]
     fn a_member_is_found_by_the_raw_bytes_of_its_name() {
         const NAME: &str = "org/x/\u{dc}n\u{ef}.class";
@@ -1030,9 +1063,9 @@ mod tests {
         let decoded: Vec<String> = zip::ZipArchive::new(std::io::Cursor::new(&bytes))
             .unwrap()
             .file_names()
-            .map(str::to_string)
+            .map(|n| n.unwrap().into_owned())
             .collect();
-        assert!(!decoded.iter().any(|name| name == NAME), "{decoded:?}");
+        assert_eq!(decoded, [NAME, "a/B.class"]);
         let mut jar = Jar::of_bytes(&bytes).unwrap();
         assert_eq!(
             jar.member_git_sha256(NAME).unwrap(),
@@ -1050,17 +1083,23 @@ mod tests {
     /// The member names are the central directory's, raw: an entry whose
     /// own header does not parse is listed like any other (the lookup by
     /// name, which reads that header, does not find it), a UTF-8 name
-    /// written without the UTF-8 flag comes back as its bytes, and a
-    /// directory entry is no member.
+    /// written without the UTF-8 flag comes back as its bytes, so does a
+    /// name that is not UTF-8 at all (the zip reader decodes that one as
+    /// CP437, so it is read from its entry), and a directory entry is no
+    /// member.
     #[test]
     fn member_names_are_the_central_directorys() {
         const NAME: &str = "org/x/\u{dc}n\u{ef}.class";
-        let mut bytes = testing::without_utf8_flag(jar(&[
+        // `Ünï` in Latin-1: a lead byte with no continuation, twice.
+        const LATIN1: &[u8] = b"org/y/\xdcn\xef.class";
+        let bytes = testing::without_utf8_flag(jar(&[
             ("a/B.class", b"b"),
             ("dir/", b""),
             (NAME, b"code"),
             ("META-INF/versions/9/a/B.class", b"nine"),
+            ("org/y/LnL.class", b"latin"),
         ]));
+        let mut bytes = testing::rename_raw(bytes, "org/y/LnL.class", LATIN1);
         testing::break_local_header(&mut bytes, "META-INF/versions/9/a/B.class");
         let mut jar = Jar::of_bytes(&bytes).unwrap();
         let mut names = Vec::new();
@@ -1072,6 +1111,7 @@ mod tests {
                 (b"a/B.class".to_vec(), 0),
                 (NAME.as_bytes().to_vec(), 2),
                 (b"META-INF/versions/9/a/B.class".to_vec(), 3),
+                (LATIN1.to_vec(), 4),
             ]
         );
         assert_eq!(
