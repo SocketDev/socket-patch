@@ -154,8 +154,11 @@ fn patch_server_hosts(common: &GlobalArgs) -> Vec<String> {
 /// Whether a file directly in `root` names one of `hosts`. A hosted pin is
 /// a URL on a patch server, written in the project's lockfile or beside it
 /// (`.npmrc`, `Gemfile`, `pyproject.toml`), so a project none of whose own
-/// files names one has no pin to find. The bytes are only searched: no
-/// file is parsed, and nothing outside `root` or below it is opened.
+/// files names one is taken to have no pin. The bytes are only searched: no
+/// file is parsed, and nothing outside `root` or below it is opened. A pin
+/// written only in a file below `root` (a Rush `common/config/rush/` lock,
+/// a workspace member's own lockfile) is therefore not seen, and its record
+/// applies as it did before this module existed.
 fn names_a_patch_server(root: &std::path::Path, hosts: &[String]) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
@@ -396,5 +399,45 @@ mod tests {
         // A project run with a record in scope, where one does.
         assert!(detect(&common(&["--cwd", cwd]), &manifest).await.is_empty());
         assert_eq!(discoveries(), before + 1);
+    }
+
+    /// The gate must never say no where the lockfile walk finds a pin: over
+    /// every hosted fixture the rewriters are tested against, a project the
+    /// walk finds a pin in is one the gate lets through.
+    #[tokio::test]
+    async fn the_gate_passes_every_fixture_project_that_holds_a_pin() {
+        use socket_patch_core::patch::redirect::upstream::HostedInventory;
+        fn expected_dirs(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                if path.file_name().is_some_and(|name| name == "expected") {
+                    found.push(path);
+                } else {
+                    expected_dirs(&path, found);
+                }
+            }
+        }
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../socket-patch-core/tests/fixtures/redirect");
+        let mut projects = Vec::new();
+        expected_dirs(&fixtures, &mut projects);
+        projects.sort();
+        let hosts = [socket_patch_core::origin::SOCKET_PATCH_SERVER_HOST.to_string()];
+        let (mut pinned, mut missed) = (0, Vec::new());
+        for project in &projects {
+            let discovery = socket_patch_core::vex::discover_patched_refs(project).await;
+            if HostedInventory::of(&discovery).pins.is_empty() {
+                continue;
+            }
+            pinned += 1;
+            if !names_a_patch_server(project, &hosts) {
+                missed.push(project.strip_prefix(&fixtures).unwrap().to_path_buf());
+            }
+        }
+        assert!(pinned >= 50, "only {pinned} fixture projects hold a pin");
+        assert!(missed.is_empty(), "the gate misses: {missed:#?}");
     }
 }
