@@ -4773,6 +4773,37 @@ async fn apply_patches_inner(
             .extend(go_sync_warnings(&args.common, &go_pristine_mods, &manifest, &results).await);
     }
 
+    // A file a patch added to an installed gem is missing from a bootsnap
+    // load path cache written before it, and bootsnap 1.17.0 and older do
+    // not boot the app over such a cache (#2553): remove the project's and
+    // name it.
+    if !args.common.dry_run && !args.common.global && args.common.global_prefix.is_none() {
+        use socket_patch_core::patch::gem_bootsnap;
+        let added: Vec<_> = results
+            .iter()
+            .filter(|result| result.success)
+            .filter_map(|result| Some((result, manifest.patches.get(&result.package_key)?)))
+            .flat_map(|(result, patch)| {
+                gem_bootsnap::added_gem_files(
+                    &result.package_key,
+                    Path::new(&result.package_path),
+                    &patch.files,
+                    &result.files_patched,
+                    result
+                        .files_verified
+                        .iter()
+                        .filter(|v| v.status == VerifyStatus::AlreadyPatched)
+                        .map(|v| v.file.as_str()),
+                )
+            })
+            .collect();
+        if let Some((code, detail)) =
+            gem_bootsnap::clear_stale_load_path_cache(&args.common.cwd, &added).await
+        {
+            run_warnings.push(RunWarning::new(code, detail));
+        }
+    }
+
     // Note: `apply` deliberately does NOT garbage-collect unused blobs in
     // `.socket/`. GC is the responsibility of `socket-patch repair` /
     // `gc` / `scan --prune`. Keeping apply read-only against `.socket/`
