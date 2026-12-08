@@ -930,7 +930,7 @@ async fn rollback_pass(
                 announce_empty: false,
                 replacing: true,
             },
-            &super::rollback::superseded_by_hosted(&todo, &context.hosted_pins),
+            &super::superseded_record::superseded_by_hosted(&todo, &context.hosted_pins),
             &context.api_client,
         )
         .await;

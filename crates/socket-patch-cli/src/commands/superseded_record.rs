@@ -31,7 +31,9 @@ use std::path::Path;
 use socket_patch_core::crawlers::Ecosystem;
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest};
 use socket_patch_core::patch::apply::{verify_file_patch, ApplyResult, VerifyStatus};
+use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::utils::purl::normalize_purl;
+use socket_patch_core::utils::purl_key::PurlKey;
 
 use crate::args::GlobalArgs;
 use crate::json_envelope::{PatchAction, PatchEvent, RunWarning};
@@ -77,6 +79,33 @@ impl SupersededRecord {
     pub(crate) fn warning(&self) -> RunWarning {
         RunWarning::new(PATCH_SUPERSEDED, self.detail())
     }
+}
+
+/// Manifest records a live hosted pin has superseded (#933): purl -> the
+/// hosted uuid the lockfiles wire for the same package release, when no
+/// hosted pin for that release carries the record's own uuid. An agent →
+/// hosted migration whose patch was replaced meanwhile leaves exactly this:
+/// record A in the manifest, the lock pinning B. `vex` reports the same
+/// state as `vex_record_superseded`.
+pub(crate) fn superseded_by_hosted(
+    manifest: &PatchManifest,
+    pins: &[HostedPin],
+) -> HashMap<String, String> {
+    manifest
+        .patches
+        .iter()
+        .filter_map(|(purl, record)| {
+            let pkg = PurlKey::new(purl);
+            let same: Vec<&HostedPin> = pins
+                .iter()
+                .filter(|pin| PurlKey::new(&pin.purl) == pkg)
+                .collect();
+            if same.iter().any(|pin| pin.uuid == record.uuid) {
+                return None;
+            }
+            same.first().map(|pin| (purl.clone(), pin.uuid.clone()))
+        })
+        .collect()
 }
 
 /// The text of the warning of the record `purl` skipped for `reason` (its
@@ -157,7 +186,7 @@ impl<'a> Superseded<'a> {
                 // Only what a lock installs: leftover wiring that no lock
                 // installs any more (`stale`) supersedes nothing.
                 .pins;
-                super::rollback::superseded_by_hosted(manifest, &pins)
+                superseded_by_hosted(manifest, &pins)
             } else {
                 HashMap::new()
             };
