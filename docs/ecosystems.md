@@ -5708,9 +5708,18 @@ no other:
   them, so `apply` patches them there. Another project that uses the same gem version then runs
   the patched code too. Set a `path` (the `bundle config` line above) to keep the patch inside the
   project.
+- A gem that `Gemfile.lock` takes from a git or path source (`gem "rack", git: "…"` or
+  `path: "…"` in the Gemfile, a `GIT` or `PATH` section in the lock) is loaded from that checkout
+  or directory, under either setting. A copy of a rubygems.org release of the gem in a gem home is
+  not: `bundle install` leaves the old copy there when the Gemfile moves a gem to such a source
+  (`bundle clean` removes it), and a shared gem home can hold another project's. `apply` leaves
+  such a copy alone, and `apply --check` and `vex` don't count it. A patch is for the registry
+  release, so the code the project runs from the fork or the directory is not patched.
 
 An agent-mode scan, and `get` by package name or by advisory, select patches by the same rule. A
-gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
+gem whose only copy is a registry release of a git or path gem is not installed for this
+project: the scan doesn't report it, a name finds no package, and an advisory skips that version
+as not installed. A gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
 it, the scan reports it as not installed yet and records nothing, as it does when no gem home
 holds it. Otherwise the scan doesn't report it, a name finds no package, and an advisory skips
 that version as not installed. (`get --save-only` only records a patch, so it still finds the gem
@@ -5737,6 +5746,12 @@ project that patched the same copy with the same patch, with no `path` of its ow
 apart: its copy is restored too, and its own `apply` patches it again. A project with no
 `Gemfile.lock` can't tell `apply` that the gem is not its own, so there the record is reported
 as not installed, like any other, and the same command removes it.
+
+Earlier releases also patched the leftover registry copy of a gem the lock takes from a git or
+path source, and reported the vulnerability fixed. `apply` skips such a record with a warning
+that names the copy, the lock section and the same `socket-patch rollback <purl>` command (`1 not
+applicable`, exit 0). The command restores the copy if it still holds the patch and removes the
+patch from the manifest.
 
 A shared copy that such a release patched beside the project's own copy of the same gem stays
 patched after the upgrade, and `apply` doesn't mention it. To restore it, run
