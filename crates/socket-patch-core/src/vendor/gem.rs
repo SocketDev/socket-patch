@@ -3663,6 +3663,23 @@ fn gem_call_mentions_name(trimmed: &str, name: &str) -> bool {
 /// for an open string would hide every declaration below it.
 ///
 /// [`code_lines`]: crate::formats::gem::manifest::code_lines
+/// For each line of the Gemfile `text`, split at `\n`, whether it is text:
+/// inside a `=begin` … `=end` block, a heredoc body or the `__END__`
+/// section, by the reader [`gem_call_lines`] uses.
+fn text_lines(text: &str) -> Vec<bool> {
+    let mut is_text = vec![true; text.split('\n').count()];
+    for (i, _, _) in crate::formats::gem::manifest::code_lines(text) {
+        is_text[i] = false;
+    }
+    // `code_lines` yields no line for the empty piece after a last `\n`.
+    if text.is_empty() || text.ends_with('\n') {
+        if let Some(last) = is_text.last_mut() {
+            *last = false;
+        }
+    }
+    is_text
+}
+
 fn gem_call_lines(text: &str) -> Vec<bool> {
     let mut is_gem_call = vec![false; text.split('\n').count()];
     for (i, _, code) in crate::formats::gem::manifest::code_lines(text) {
@@ -4917,11 +4934,14 @@ async fn revert_gemfile_record(
                 return Ok(RecordRevert::Drifted);
             };
             let mut lines: Vec<&str> = text.split('\n').collect();
-            let code = gem_call_lines(text);
+            // The recorded line is looked for among the lines Ruby runs,
+            // whatever it holds: the ledger is not trusted to record a
+            // `gem` call, and a match is what gets it refused below.
+            let is_text = text_lines(text);
             // WIRED AS TEXT: a release before #2582 rewrote the line where
             // it stood, which was not code. Still restored.
-            let wired = find_wired_gemfile_line(&lines, &code, written)
-                .or_else(|| wired_text_line(&lines, &code, written, own));
+            let wired = find_wired_gemfile_line(&lines, &is_text, written)
+                .or_else(|| wired_text_line(text, &lines, &is_text, written, own));
             let (i, line) = match wired {
                 Some(i) => {
                     if let Some(why) = own.rewrite_refusal(written, original) {
@@ -4941,10 +4961,10 @@ async fn revert_gemfile_record(
                         // changed it. The line standing as text is not the
                         // declaration back (#2582).
                         let original = original.strip_suffix('\r').unwrap_or(original);
-                        let is_back = |(l, code): (&&str, &bool)| {
-                            *code && l.strip_suffix('\r').unwrap_or(l) == original
+                        let is_back = |(l, is_text): (&&str, &bool)| {
+                            !*is_text && l.strip_suffix('\r').unwrap_or(l) == original
                         };
-                        if lines.iter().zip(&code).any(is_back) {
+                        if lines.iter().zip(&is_text).any(is_back) {
                             return Ok(RecordRevert::Done);
                         }
                         return Ok(gemfile_left_without_our_line(text, written));
@@ -5000,10 +5020,10 @@ async fn revert_gemfile_record(
 /// comment the user added, edited or removed (#988). A line whose code
 /// changed too (an option added, the line reformatted) is not matched:
 /// restoring the original over it would silently drop the user's edit.
-/// `None` when no line, or more than one, matches. Only a line that is
-/// code is looked at (`is_code`, from [`gem_call_lines`]).
-fn find_wired_gemfile_line(lines: &[&str], is_code: &[bool], written: &str) -> Option<usize> {
-    let mut code_lines = lines.iter().enumerate().filter(|(i, _)| is_code[*i]);
+/// `None` when no line, or more than one, matches. A line that is text
+/// is not looked at (`is_text`, from [`text_lines`]).
+fn find_wired_gemfile_line(lines: &[&str], is_text: &[bool], written: &str) -> Option<usize> {
+    let mut code_lines = lines.iter().enumerate().filter(|(i, _)| !is_text[*i]);
     if let Some((i, _)) = code_lines.clone().find(|(_, l)| **l == written) {
         return Some(i);
     }
@@ -5024,14 +5044,16 @@ fn find_wired_gemfile_line(lines: &[&str], is_code: &[bool], written: &str) -> O
 /// once as written, or when a line of code names the gem: that one is
 /// the declaration, and the text is the user's.
 fn wired_text_line(
+    text: &str,
     lines: &[&str],
-    is_code: &[bool],
+    is_text: &[bool],
     written: &str,
     own: &OwnGem<'_>,
 ) -> Option<usize> {
+    let is_gem_call = gem_call_lines(text);
     let names_gem = |(i, l): (usize, &&str)| {
         let trimmed = l.trim_start();
-        is_code[i]
+        is_gem_call[i]
             && match gem_declaration_any(trimmed) {
                 Some(decl) => decl.name == own.name,
                 None => gem_call_mentions_name(trimmed, &own.name),
@@ -5043,7 +5065,7 @@ fn wired_text_line(
     let mut hits = lines
         .iter()
         .enumerate()
-        .filter(|(i, l)| !is_code[*i] && **l == written);
+        .filter(|(i, l)| is_text[*i] && **l == written);
     let (i, _) = hits.next()?;
     hits.next().is_none().then_some(i)
 }
