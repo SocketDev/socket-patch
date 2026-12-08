@@ -212,6 +212,28 @@ async fn an_agent_scan_without_paid_access_keeps_the_recorded_paid_patch() {
     );
     assert_eq!(recorded_uuid(tmp.path()), PAID);
     assert_eq!(index_js(tmp.path()), "paid\n");
+
+    // `--sync` prunes nothing of the kept patch: its record and its blobs
+    // are what `apply` and `vex` read.
+    let blobs = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(tmp.path().join(".socket/blobs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let blobs_before = blobs();
+    assert!(!blobs_before.is_empty());
+    let (code, v) = run_json(tmp.path(), &free_api.uri(), &["--mode", "agent", "--sync"]);
+    assert_eq!((code, &v["status"]), (0, &json!("success")), "{v:#}");
+    assert_eq!(blobs(), blobs_before, "{v:#}");
+    assert_eq!(
+        std::fs::read(tmp.path().join(".socket/manifest.json")).unwrap(),
+        manifest_before,
+        "{v:#}"
+    );
+    assert_eq!(index_js(tmp.path()), "paid\n", "{v:#}");
 }
 
 /// The recorded patch is kept, not frozen: a free patch that outranks it

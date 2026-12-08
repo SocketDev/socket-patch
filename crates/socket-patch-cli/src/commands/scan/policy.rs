@@ -698,6 +698,32 @@ impl ScanPolicy {
         offers
     }
 
+    /// Note on `offers` the patches the lookup lists and the account
+    /// cannot download ([`Offers::not_downloadable`]). A recorded patch
+    /// among them is still on offer, so the classification leaves its
+    /// package as it is unless the selection supersedes it. The selection
+    /// filter judges such a recorded patch like any other: one it
+    /// withholds gives way to the selection ([`Offers::withheld`]).
+    pub(crate) fn keep_listed(
+        &self,
+        offers: &mut Offers,
+        not_downloadable: Vec<PatchSearchResult>,
+    ) {
+        for patch in &not_downloadable {
+            if self.recorded_uuid(&patch.purl) != Some(patch.uuid.as_str()) {
+                continue;
+            }
+            let judged = self.policy.judge_offers(std::slice::from_ref(patch));
+            if judged.withheld.iter().any(Option::is_some) {
+                offers
+                    .withheld
+                    .insert((patch.purl.clone(), patch.uuid.clone()));
+            }
+        }
+        offers.not_downloadable =
+            socket_patch_core::rollout::stage::group_by_purl(not_downloadable);
+    }
+
     /// The top-level `policy` block (4.7).
     pub(crate) fn json(&self) -> serde_json::Value {
         let report = self.report();
@@ -1343,6 +1369,47 @@ mod tests {
         for already in [None, Some(B1)] {
             let policy = filtered_policy("", &unreachable(CRIT), already);
             assert_eq!(policy.select(offered()).selected[ALPHA].uuid, B1);
+        }
+    }
+
+    /// The patches the account cannot download are never selected, and
+    /// stay known as listed. The selection filter judges a recorded one
+    /// among them like any other recorded patch: one it withholds gives
+    /// way to the selection.
+    #[test]
+    fn a_listed_patch_the_account_cannot_download_is_noted_not_selected() {
+        let mut paid = offer(A1, &[(CRIT, "critical"), (HIGH, "high")]);
+        paid.tier = "paid".into();
+        let free = offer(B1, &[(CRIT, "critical")]);
+        let select = |policy: &ScanPolicy| {
+            let mut offers = policy.select(vec![free.clone()]);
+            policy.keep_listed(&mut offers, vec![paid.clone()]);
+            offers
+        };
+
+        for recorded in [None, Some(A1)] {
+            let policy = filtered_policy("", r#"{"version": 1}"#, recorded);
+            let offers = select(&policy);
+            assert_eq!(offers.selected[ALPHA].uuid, B1);
+            assert_eq!(offers.unfiltered[ALPHA].len(), 1);
+            assert_eq!(offers.not_downloadable[ALPHA][0].uuid, A1);
+            assert!(offers.withheld.is_empty(), "{recorded:?}");
+        }
+
+        // Neither advisory of the recorded patch needs a fix.
+        let mut paid_low = offer(A1, &[(LOW, "low")]);
+        paid_low.tier = "paid".into();
+        for (recorded, withheld) in [(None, false), (Some(A1), true)] {
+            let policy = filtered_policy("", &unreachable(LOW), recorded);
+            let mut offers = policy.select(vec![free.clone()]);
+            policy.keep_listed(&mut offers, vec![paid_low.clone()]);
+            assert_eq!(
+                offers
+                    .withheld
+                    .contains(&(ALPHA.to_string(), A1.to_string())),
+                withheld,
+                "{recorded:?}"
+            );
         }
     }
 

@@ -75,8 +75,8 @@ use crate::policy::{
     PolicySource, Root, RootFile, SelectionPolicy, PATCHES_DISABLED, POLICY_FILE_NAMES,
 };
 use crate::rollout::stage::{
-    classify_with, lookup_incomplete, mark_pinned, offers_from_results, Offers, RecordedIndex, Row,
-    Stage, ROLLOUT_DEFERRED,
+    classify_with, group_by_purl, lookup_incomplete, mark_pinned, offers_from_results,
+    split_by_tier, Offers, RecordedIndex, Row, Stage, ROLLOUT_DEFERRED,
 };
 use crate::utils::purl_key::PurlKey;
 use discover::Provider;
@@ -1496,10 +1496,7 @@ fn select_with_policy(
     filtered: &mut Vec<FilteredEntry>,
     skipped: &mut Vec<SkippedPatch>,
 ) -> Offers {
-    let accessible: Vec<PatchSearchResult> = results
-        .into_iter()
-        .filter(|p| can_access_paid || p.tier == "free")
-        .collect();
+    let (accessible, not_downloadable) = split_by_tier(results, can_access_paid);
     let (admitted, dropped) = if policy.enabled() {
         policy.floor_filter(accessible)
     } else {
@@ -1511,7 +1508,8 @@ fn select_with_policy(
                 .collect(),
         )
     };
-    let offers = offers_from_results(&admitted, true);
+    let mut offers = offers_from_results(&admitted, true);
+    offers.not_downloadable = group_by_purl(not_downloadable);
     let chosen: BTreeSet<&str> = offers.selected.keys().map(String::as_str).collect();
     let mut by_purl: BTreeMap<String, Vec<(PatchSearchResult, FilterReason)>> = BTreeMap::new();
     for (patch, reason) in dropped {

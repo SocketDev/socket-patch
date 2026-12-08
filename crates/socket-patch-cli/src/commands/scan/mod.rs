@@ -865,17 +865,19 @@ fn print_rollout_human(stage: &rollout::Stage, dry_run: bool, silent: bool, own_
 
 /// The tier filter, then the policy's per-package selection (see
 /// [`ScanPolicy::select`]): scan never prompts, so every package gets its
-/// top-ranked admitted patch (see `api::ranking`).
+/// top-ranked admitted patch (see `api::ranking`). The listed patches the
+/// account cannot download are never selected and stay known as listed
+/// (see [`ScanPolicy::keep_listed`]).
 fn select_accessible(
     all_search_results: Vec<PatchSearchResult>,
     can_access_paid_patches: bool,
     policy: &ScanPolicy,
 ) -> socket_patch_core::policy::Offers {
-    let accessible: Vec<PatchSearchResult> = all_search_results
-        .into_iter()
-        .filter(|p| can_access_paid_patches || p.tier == "free")
-        .collect();
-    policy.select(accessible)
+    let (accessible, not_downloadable) =
+        rollout::split_by_tier(all_search_results, can_access_paid_patches);
+    let mut offers = policy.select(accessible);
+    policy.keep_listed(&mut offers, not_downloadable);
+    offers
 }
 
 /// The uuids of the patches an agent run left applied: the ones its nested
