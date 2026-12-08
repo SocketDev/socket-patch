@@ -3595,26 +3595,31 @@ fn plan_gemfile_wiring(
 ///
 /// [`Declaration::unaccounted_last`]: declarations::Declaration::unaccounted_last
 fn options_hash_refusal(gemfile_text: &str, lock_text: &str, name: &str) -> Option<String> {
+    let lock = crate::formats::gem::parse(lock_text);
+    let entry = lock
+        .dependencies
+        .as_ref()
+        .and_then(|deps| deps.entries.iter().find(|entry| entry.name == name))
+        .and_then(|entry| lock_text.split('\n').nth(entry.line_no - 1))
+        .map_or("", str::trim);
+    // The plan rewrites the one declaration the line grammar reads. Every
+    // call the reader lists for the gem is checked, so that which of them
+    // the grammar took never decides whether options are dropped.
     let decls = declarations::declarations(gemfile_text);
-    let decl = decls.of(name).next()?;
-    let last = decl.args.last()?;
-    let arg = &gemfile_text[last.start..last.end];
-    let why = if last.kind == declarations::ArgKind::Dynamic && arg.starts_with('{') {
-        format!("its last argument `{arg}` is a hash, which bundler reads as its options")
-    } else {
-        let lock = crate::formats::gem::parse(lock_text);
-        let entry = lock
-            .dependencies
-            .as_ref()
-            .and_then(|deps| deps.entries.iter().find(|entry| entry.name == name))
-            .and_then(|entry| lock_text.split('\n').nth(entry.line_no - 1))
-            .map_or("", str::trim);
+    let why = decls.of(name).find_map(|decl| {
+        let last = decl.args.last()?;
+        let arg = &gemfile_text[last.start..last.end];
+        if last.kind == declarations::ArgKind::Dynamic && arg.starts_with('{') {
+            return Some(format!(
+                "its last argument `{arg}` is a hash, which bundler reads as its options"
+            ));
+        }
         let opaque = decl.unaccounted_last(gemfile_text, entry)?;
-        format!(
+        Some(format!(
             "its last argument `{opaque}` is not a literal and Gemfile.lock does not show it \
              to be a version requirement, so it may be an options hash"
-        )
-    };
+        ))
+    })?;
     Some(format!(
         "the `gem \"{name}\"` declaration is not editable: {why}, and the rewrite would drop \
          it; spell its options out as literal `key: value` arguments, or patch {name} with \
