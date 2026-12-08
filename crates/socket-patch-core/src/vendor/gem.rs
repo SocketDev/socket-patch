@@ -119,7 +119,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::formats::gem::gemfile;
+use crate::formats::gem::ruby::masked_source;
+use crate::formats::gem::{declarations, gemfile};
 use crate::manifest::schema::{PatchFileInfo, PatchRecord};
 use crate::patch::apply::{normalize_file_path, ApplyResult, PatchSources};
 use crate::patch::copy_tree::remove_tree;
@@ -465,8 +466,7 @@ pub async fn gem_version_not_locked_refusals(
 }
 
 /// The per-gem twin of [`gem_manifest_refusal`] for the hosted→vendored
-/// takeover: the backend's Gemfile declaration gate ([`plan_gemfile_edit`]
-/// and [`refuse_append_of_direct_dependency`], refused as
+/// takeover: the backend's Gemfile declaration gate ([`plan_gemfile_wiring`], refused as
 /// `gemfile_declaration_not_editable`, with [`gemspec_merge_refusal`]) for
 /// `purl`. Evaluated on the files
 /// as the takeover's restore of `pin` will leave them: a dry-run
@@ -516,8 +516,7 @@ pub async fn gem_vendor_target_preflight(
             .await
             .ok()?,
     };
-    plan_gemfile_edit(&gemfile_text, &name, &version, &copy_rel)
-        .and_then(|plan| refuse_append_of_direct_dependency(plan, &gemfile_text, &lock_text, &name))
+    plan_gemfile_wiring(&gemfile_text, &lock_text, &name, &version, &copy_rel)
         .and_then(|plan| {
             let after = apply_gemfile_plan(&gemfile_text, &plan);
             gemspec_merge_refusal(project_root, &after, &lock_text, &name, &version)
@@ -1165,15 +1164,13 @@ fn gem_edits(
         )));
     }
     // ── Gemfile edit plan (refusals before any write) ────────────────────
-    let plan = match plan_gemfile_edit(&prelude.gemfile_text, name, version, &prelude.copy_rel)
-        .and_then(|plan| {
-            refuse_append_of_direct_dependency(
-                plan,
-                &prelude.gemfile_text,
-                &prelude.lock_text,
-                name,
-            )
-        }) {
+    let plan = match plan_gemfile_wiring(
+        &prelude.gemfile_text,
+        &prelude.lock_text,
+        name,
+        version,
+        &prelude.copy_rel,
+    ) {
         Ok(p) => p,
         Err(detail) => return Err(Box::new(refused(GEMFILE_DECLARATION_NOT_EDITABLE, detail))),
     };
@@ -3404,9 +3401,22 @@ fn plan_gemfile_edit(
     // (line idx, top-level?, paren-call?, quote, rest-after-name)
     let mut found: Vec<(usize, bool, bool, char, String)> = Vec::new();
     let mut unparsed_mention = false;
+    // A `gem` line inside a `=begin` block, a heredoc body or the `__END__`
+    // section is text, not a call (#2518): the mask blanks it, as it does
+    // for the hosted reader ([`declarations::declarations`]).
+    let masked = masked_source(text);
+    let mut line_start = 0;
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
+        let word = line_start + (line.len() - trimmed.len());
+        line_start += line.len() + 1;
         if trimmed.starts_with('#') {
+            continue;
+        }
+        if !masked
+            .get(word..)
+            .is_some_and(|code| code.starts_with("gem"))
+        {
             continue;
         }
         if let Some(d) = gem_declaration(trimmed, name) {
@@ -3544,6 +3554,72 @@ fn plan_gemfile_edit(
         original_line: lines[idx].to_string(),
         new_line,
     })
+}
+
+/// [`plan_gemfile_edit`] with the refusals that read the lock:
+/// [`options_hash_refusal`] and [`refuse_append_of_direct_dependency`].
+fn plan_gemfile_wiring(
+    gemfile_text: &str,
+    lock_text: &str,
+    name: &str,
+    version: &str,
+    rel: &str,
+) -> Result<GemfilePlan, String> {
+    let plan = plan_gemfile_edit(gemfile_text, name, version, rel)?;
+    if matches!(plan, GemfilePlan::Rewrite { .. }) {
+        if let Some(detail) = options_hash_refusal(gemfile_text, lock_text, name) {
+            return Err(detail);
+        }
+    }
+    refuse_append_of_direct_dependency(plan, gemfile_text, lock_text, name)
+}
+
+/// Why the in-place rewrite of the `gem "<name>"` declaration would drop
+/// its options (#2518); `None` when it drops version requirements only.
+///
+/// The rewrite keeps the arguments written as options (`key: v`,
+/// `key => v`, `**opts`) and drops every other one as a version
+/// requirement the exact pin supersedes ([`split_kept_tail`]). Bundler
+/// takes a trailing Hash as the call's options, however it is written, so
+/// two last arguments are not requirements:
+///
+/// - a `{ … }` hash literal;
+/// - a constant, a local variable or a lookup that the lock does not show
+///   to be a requirement ([`Declaration::unaccounted_last`], the rule
+///   hosted mode refuses the same declaration by).
+///
+/// Dropped, `require: false` would load the gem at boot, `group:` would
+/// move it to the default group and `platforms:` would make it a
+/// dependency where it was none, all behind a `success`. Hosted mode
+/// refuses both shapes too, so the way out names agent mode alone.
+///
+/// [`Declaration::unaccounted_last`]: declarations::Declaration::unaccounted_last
+fn options_hash_refusal(gemfile_text: &str, lock_text: &str, name: &str) -> Option<String> {
+    let decls = declarations::declarations(gemfile_text);
+    let decl = decls.of(name).next()?;
+    let last = decl.args.last()?;
+    let arg = &gemfile_text[last.start..last.end];
+    let why = if last.kind == declarations::ArgKind::Dynamic && arg.starts_with('{') {
+        format!("its last argument `{arg}` is a hash, which bundler reads as its options")
+    } else {
+        let lock = crate::formats::gem::parse(lock_text);
+        let entry = lock
+            .dependencies
+            .as_ref()
+            .and_then(|deps| deps.entries.iter().find(|entry| entry.name == name))
+            .and_then(|entry| lock_text.split('\n').nth(entry.line_no - 1))
+            .map_or("", str::trim);
+        let opaque = decl.unaccounted_last(gemfile_text, entry)?;
+        format!(
+            "its last argument `{opaque}` is not a literal and Gemfile.lock does not show it \
+             to be a version requirement, so it may be an options hash"
+        )
+    };
+    Some(format!(
+        "the `gem \"{name}\"` declaration is not editable: {why}, and the rewrite would drop \
+         it; spell its options out as literal `key: value` arguments, or patch {name} with \
+         `--mode agent`"
+    ))
 }
 
 /// Refuse an [`GemfilePlan::Append`] for a gem the lock lists under
@@ -3799,8 +3875,9 @@ fn rest_blocks_edit(rest: &str) -> Option<String> {
                 .to_string(),
         );
     }
-    // A `**opts` splat or hash literal is kept after `path:` (#847): a
-    // source hidden in it makes bundler refuse the Gemfile loudly.
+    // A `**opts` splat is kept after `path:` (#847): a source hidden in it
+    // makes bundler refuse the Gemfile loudly. (A trailing hash literal is
+    // refused by [`options_hash_refusal`].)
     gemfile::source_option(rest)
         .filter(|opt| !opt.dynamic)
         .map(|opt| {
