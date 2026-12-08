@@ -1290,6 +1290,7 @@ pub(super) async fn run_redirect(
         recorded,
         batch_failed,
         all_packages_with_patches,
+        super::KeptWriters::Take,
         Some(&mut scan_result),
     );
 

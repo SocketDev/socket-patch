@@ -213,12 +213,12 @@ impl RecordedIndex {
 /// Classify every selected purl of one project root (§5.1). `recorded` is
 /// the merged view (manifest > hosted pins > vendor ledger).
 ///
-/// A purl whose recorded patch the lookup still lists and the caller's
-/// tier cannot download ([`Offers::not_downloadable`]) gets no row unless
-/// the selection supersedes that patch: the recorded patch is not one the
-/// lookup dropped, a patch that does not outrank it must not replace it,
-/// and the run cannot fetch it to hand a writer. The package is left as it
-/// is, like one whose every patch needs a paid plan.
+/// A recorded patch the lookup still lists and the caller's tier cannot
+/// download ([`Offers::not_downloadable`]) is no patch the lookup dropped:
+/// it is kept like any other recorded patch the selection does not
+/// supersede, and the row's writer is that patch. No run can fetch such a
+/// writer ([`Offers::downloads`]), so it goes only to a writer that
+/// re-confirms a patch from what the project already holds.
 pub fn classify(offers: &Offers, recorded: &RecordedIndex, project: &str) -> Vec<Row> {
     classify_with(offers, recorded, None, project)
 }
@@ -243,7 +243,7 @@ pub fn classify_with(
     offers
         .selected
         .iter()
-        .filter_map(|(purl, selected)| {
+        .map(|(purl, selected)| {
             let uuids = recorded.uuids(purl);
             let offered = offers
                 .unfiltered
@@ -275,13 +275,14 @@ pub fn classify_with(
                     Some(prior) if keeps(prior) => (Recorded::Kept { uuid: old }, prior.clone()),
                     Some(_) => (Recorded::Superseded { old_uuid: old }, selected.clone()),
                     None => match not_downloadable.iter().find(|p| p.uuid == old) {
-                        // Still listed, and no writer can be handed it.
-                        Some(prior) if keeps(prior) => return None,
+                        Some(prior) if keeps(prior) => {
+                            (Recorded::Kept { uuid: old }, prior.clone())
+                        }
                         _ => (Recorded::Superseded { old_uuid: old }, selected.clone()),
                     },
                 }
             };
-            Some(Row {
+            Row {
                 candidate: Candidate {
                     project: project.to_string(),
                     purl: purl.clone(),
@@ -300,7 +301,7 @@ pub fn classify_with(
                     in_flight: false,
                 },
                 writer,
-            })
+            }
         })
         .collect()
 }
@@ -891,9 +892,10 @@ mod tests {
     }
 
     /// A project on a paid patch, classified for a caller without paid
-    /// access: the lookup still lists the recorded patch, so only a patch
-    /// that outranks it on a real rung replaces it. Otherwise the package
-    /// gets no row: the run has nothing it may hand a writer.
+    /// access: the lookup still lists the recorded patch, so it is kept
+    /// like any recorded patch, and only a patch that outranks it on a
+    /// real rung replaces it. The kept row's writer is the recorded patch,
+    /// which the run cannot fetch.
     #[test]
     fn a_recorded_patch_the_caller_cannot_download_is_kept_unless_superseded() {
         let purl = "pkg:npm/a@1";
@@ -903,6 +905,9 @@ mod tests {
         let single = offer(purl, "single", "2026-01-01T00:00:00Z", &["critical"]);
         let recorded = manifest(&[(purl, "merged")]);
         let index = RecordedIndex::new(Some(&recorded), &[]);
+        let kept = Recorded::Kept {
+            uuid: "merged".into(),
+        };
         let superseded = Recorded::Superseded {
             old_uuid: "merged".into(),
         };
@@ -916,14 +921,17 @@ mod tests {
         let free = offers_from_results(&listed, false);
         assert_eq!(free.selected[purl].uuid, "single");
         assert_eq!(free.not_downloadable[purl][0].uuid, "merged");
-        assert!(
-            classify(&free, &index, "").is_empty(),
+        assert!(free.downloads(&single) && !free.downloads(&merged));
+        let rows = classify(&free, &index, "");
+        assert_eq!(
+            rows[0].candidate.recorded, kept,
             "a caller without paid access replaced the recorded patch"
         );
-        // So does a sibling that ties it on every real rung.
+        assert_eq!(rows[0].writer.uuid, "merged");
+        // So is it beside a sibling that ties it on every real rung.
         let twin = offer(purl, "a-twin", on, &["critical", "high"]);
         let tied = offers_from_results(&[merged.clone(), twin], false);
-        assert!(classify(&tied, &index, "").is_empty());
+        assert_eq!(classify(&tied, &index, "")[0].candidate.recorded, kept);
 
         // A free patch that fixes more replaces it.
         let better = offer(purl, "better", on, &["critical", "high", "high"]);
@@ -941,7 +949,8 @@ mod tests {
         filtered.withheld.insert((purl.into(), "merged".into()));
         let rows = classify(&filtered, &index, "");
         assert_eq!(rows[0].candidate.recorded, superseded);
-        let rows = classify(&offers_from_results(&[single.clone()], false), &index, "");
+        let unlisted = offers_from_results(std::slice::from_ref(&single), false);
+        let rows = classify(&unlisted, &index, "");
         assert_eq!(rows[0].candidate.recorded, superseded);
         assert_eq!(rows[0].writer.uuid, "single");
 

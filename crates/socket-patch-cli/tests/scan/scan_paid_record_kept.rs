@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::common::envelope::{assert_envelope_invariants, events, parse_json_envelope};
+use crate::common::envelope::{
+    assert_envelope_invariants, event_triples, events, parse_json_envelope,
+};
 use crate::common::git_sha256;
 use crate::scan_fixture::*;
 
@@ -198,6 +200,17 @@ async fn an_agent_scan_without_paid_access_keeps_the_recorded_paid_patch() {
         "no event names the free patch: {v:#}"
     );
     assert_eq!(
+        event_triples(&v)
+            .into_iter()
+            .map(|(_, action, code)| (action, code))
+            .collect::<Vec<_>>(),
+        [
+            ("skipped".to_string(), "already_in_manifest".to_string()),
+            ("skipped".to_string(), "already_patched".to_string()),
+        ],
+        "the recorded patch is re-confirmed: {v:#}"
+    );
+    assert_eq!(
         view_gets(&recorded(&free_api).await),
         0,
         "the kept patch is applied from its record, not downloaded again"
@@ -212,6 +225,15 @@ async fn an_agent_scan_without_paid_access_keeps_the_recorded_paid_patch() {
     );
     assert_eq!(recorded_uuid(tmp.path()), PAID);
     assert_eq!(index_js(tmp.path()), "paid\n");
+
+    // A reinstall puts the published file back. The scan re-applies the
+    // recorded patch from its record and blobs, as `apply` does.
+    write_npm_package(tmp.path(), "minimist", "1.2.2", b"before\n");
+    let (code, v) = run_json(tmp.path(), &free_api.uri(), &["--mode", "agent"]);
+    assert_eq!((code, &v["status"]), (0, &json!("success")), "{v:#}");
+    assert_eq!(index_js(tmp.path()), "paid\n", "{v:#}");
+    assert_eq!(recorded_uuid(tmp.path()), PAID, "{v:#}");
+    assert_eq!(view_gets(&recorded(&free_api).await), 0, "{v:#}");
 
     // `--sync` prunes nothing of the kept patch: its record and its blobs
     // are what `apply` and `vex` read.
@@ -234,6 +256,35 @@ async fn an_agent_scan_without_paid_access_keeps_the_recorded_paid_patch() {
         "{v:#}"
     );
     assert_eq!(index_js(tmp.path()), "paid\n", "{v:#}");
+}
+
+/// The project does not hold the recorded patch's files (`.socket/blobs`
+/// is not committed) and the installed copy is the published one. The run
+/// cannot download the paid patch, so it leaves the package as it is: it
+/// neither fails on the download nor swaps in the free patch.
+#[tokio::test]
+async fn an_agent_scan_leaves_a_kept_patch_it_holds_no_files_for() {
+    let tmp = project_on_the_paid_patch().await;
+    let manifest_before = std::fs::read(tmp.path().join(".socket/manifest.json")).unwrap();
+    let free_api = api_without_paid_access(&[PAID_MERGED, FREE_SINGLE]).await;
+    std::fs::remove_dir_all(tmp.path().join(".socket/blobs")).unwrap();
+    write_npm_package(tmp.path(), "minimist", "1.2.2", b"before\n");
+
+    let (code, v) = run_json(tmp.path(), &free_api.uri(), &["--mode", "agent"]);
+
+    assert_eq!((code, &v["status"]), (0, &json!("success")), "{v:#}");
+    assert_eq!(events(&v), &[] as &[Value], "{v:#}");
+    assert_eq!(v["updates"], json!([]), "{v:#}");
+    assert_eq!(
+        std::fs::read(tmp.path().join(".socket/manifest.json")).unwrap(),
+        manifest_before,
+        "{v:#}"
+    );
+    assert_eq!(index_js(tmp.path()), "before\n", "{v:#}");
+
+    let (code, stdout, stderr) = run_scan_agent(tmp.path(), &free_api.uri(), &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert_eq!(index_js(tmp.path()), "before\n");
 }
 
 /// The recorded patch is kept, not frozen: a free patch that outranks it
@@ -308,9 +359,14 @@ async fn a_hosted_scan_without_paid_access_keeps_the_pin_of_a_paid_patch() {
     );
     assert_eq!((code, &v["status"]), (0, &json!("success")), "{v:#}");
     assert_eq!(v["updates"], json!([]), "no newer patch is on offer: {v:#}");
-    assert!(
-        events(&v).iter().all(|e| e["uuid"] != FREE),
-        "no event names the free patch: {v:#}"
+    assert_eq!(
+        event_triples(&v),
+        [(
+            MINIMIST.to_string(),
+            "skipped".to_string(),
+            "forbidden".to_string()
+        )],
+        "the run says this caller may not fetch the pinned patch: {v:#}"
     );
 
     let (code, stdout, stderr) = run_scan_api(tmp.path(), &free_api.uri(), &[]);

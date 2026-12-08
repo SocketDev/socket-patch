@@ -882,6 +882,7 @@ async fn run_vendor_json_path(
         recorded,
         batch_failed,
         all_packages_with_patches,
+        super::KeptWriters::Leave,
         Some(&mut *env),
     );
     // The planning pass: a patch the preflight refuses holds no slot (it

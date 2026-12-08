@@ -838,10 +838,19 @@ pub struct Offers {
     /// The patches the lookup lists that the caller's tier cannot
     /// download, per purl, best first. No run selects one. A recorded
     /// patch among them is still on offer, so it is no patch the lookup
-    /// dropped: the classification leaves its package as it is unless
-    /// the selection supersedes it
-    /// ([`crate::rollout::stage::classify`]). Empty with paid access.
+    /// dropped: the classification keeps it unless the selection
+    /// supersedes it ([`crate::rollout::stage::classify`]). Empty with
+    /// paid access.
     pub not_downloadable: BTreeMap<String, Vec<PatchSearchResult>>,
+}
+
+impl Offers {
+    /// Whether the run can fetch `patch`: it is not one of the listed
+    /// patches the caller's tier cannot download.
+    pub fn downloads(&self, patch: &PatchSearchResult) -> bool {
+        let listed = self.not_downloadable.get(&patch.purl);
+        !listed.is_some_and(|group| group.iter().any(|p| p.uuid == patch.uuid))
+    }
 }
 
 /// Whether a `--package` spec names the package at `purl`: a purl spec
