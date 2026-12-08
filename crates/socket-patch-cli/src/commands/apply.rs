@@ -5771,7 +5771,8 @@ async fn no_variant_reason(
 ) -> NoVariant {
     // A gem copy under the records of other builds alone: nothing is
     // wrong with the copy, the manifest lacks its build's record.
-    if let Some(builds) = OtherBuilds::of(pkg_path, records).await {
+    let (other_builds, others_only) = OtherBuilds::among(pkg_path, records).await;
+    if let Some(builds) = other_builds.as_ref().filter(|_| others_only) {
         return NoVariant {
             reason: format!(
                 "no matching variant found: the copy in {} is {}, so it was left as it is. {}",
@@ -5837,6 +5838,22 @@ async fn no_variant_reason(
                 pkg_path.display()
             ),
             other_content,
+        };
+    }
+    // A gem copy another build's record was kept from is installed, as
+    // its gemspec says, whatever kept the other records from it.
+    if let Some(builds) = other_builds.filter(|_| !other_content) {
+        return NoVariant {
+            reason: format!(
+                "no matching variant found: the copy in {} is the {} of this version, and no \
+                 record of it in the manifest is that build's (the patch of the {} is not: {}), \
+                 so it was left as it is",
+                pkg_path.display(),
+                OtherBuilds::builds(&builds.installed),
+                OtherBuilds::builds(&builds.recorded),
+                builds.evidence
+            ),
+            other_content: true,
         };
     }
     if !other_content {
@@ -5906,12 +5923,28 @@ impl OtherBuilds {
         pkg_path: &Path,
         records: &[(&str, &HashMap<String, PatchFileInfo>)],
     ) -> Option<Self> {
+        match Self::among(pkg_path, records).await {
+            (builds, true) => builds,
+            _ => None,
+        }
+    }
+
+    /// The ones of `records` that are another build's than the copy at
+    /// `pkg_path` (`None`: there is none), and whether all of them are.
+    async fn among(
+        pkg_path: &Path,
+        records: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> (Option<Self>, bool) {
         let mut installed = None;
+        let mut all = true;
         // By platform, so the evidence is the first build's whatever
         // order the manifest holds the records in.
         let mut recorded = BTreeMap::new();
         for (key, files) in records {
-            let another = gem_ext::another_builds_record(pkg_path, key, files).await?;
+            let Some(another) = gem_ext::another_builds_record(pkg_path, key, files).await else {
+                all = false;
+                continue;
+            };
             let file = another
                 .file
                 .strip_prefix("package/")
@@ -5924,11 +5957,22 @@ impl OtherBuilds {
             recorded.insert(another.recorded, evidence);
             installed = Some(another.installed);
         }
-        Some(Self {
-            installed: vec![installed?],
-            evidence: recorded.values().next()?.clone(),
+        let builds = installed.zip(recorded.values().next().cloned());
+        let builds = builds.map(|(installed, evidence)| Self {
+            installed: vec![installed],
+            evidence,
             recorded: recorded.into_keys().collect(),
-        })
+        });
+        (builds, all)
+    }
+
+    /// "x86_64-linux build", "ruby and x86_64-linux builds".
+    fn builds(platforms: &[String]) -> String {
+        match platforms {
+            [one] => format!("{one} build"),
+            [init @ .., last] => format!("{} and {last} builds", init.join(", ")),
+            [] => "builds".to_string(),
+        }
     }
 
     /// [`Self::of`] over every one of `copies`: `Some` when each is such
@@ -5955,15 +5999,10 @@ impl OtherBuilds {
     /// the patch of the arm64-darwin build only (the copy does not hold
     /// lib/nokogiri/3.4/nokogiri.bundle)".
     fn sentence(&self) -> String {
-        let builds = |platforms: &[String]| match platforms {
-            [one] => format!("{one} build"),
-            [init @ .., last] => format!("{} and {last} builds", init.join(", ")),
-            [] => "builds".to_string(),
-        };
         format!(
             "the {} of this version, and the manifest holds the patch of the {} only ({})",
-            builds(&self.installed),
-            builds(&self.recorded),
+            Self::builds(&self.installed),
+            Self::builds(&self.recorded),
             self.evidence
         )
     }

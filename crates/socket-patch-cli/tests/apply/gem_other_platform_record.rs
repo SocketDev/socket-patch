@@ -455,6 +455,47 @@ fn check_names_every_installed_build_without_a_record() {
     );
 }
 
+/// Another build's record beside a record that is not the copy's for a
+/// reason of its own (its file is not in the copy): the copy is still an
+/// installed one no record matches, a `no_matching_variant` failure, and
+/// no record of it reads as not installed.
+#[test]
+fn another_builds_record_beside_an_unmatched_one_still_fails_the_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (ruby, so) = linux_copy(root);
+    let mut patches = serde_json::Map::new();
+    record(
+        root,
+        &mut patches,
+        &nokogiri_purl("arm64-darwin"),
+        &[
+            (SHARED, NOKOGIRI_LINUX_PRISTINE),
+            ("lib/nokogiri/3.4/nokogiri.bundle", DARWIN_BUNDLE),
+        ],
+    );
+    record(
+        root,
+        &mut patches,
+        &nokogiri_purl("x86_64-linux"),
+        &[("lib/nokogiri/not_in_the_copy.rb", b"x\n")],
+    );
+    write_manifest(root, Value::Object(patches));
+
+    let (code, stdout, _) = run_gem_apply(root, &["--json"]);
+    assert_eq!(code, 1, "stdout={stdout}");
+    assert_eq!(std::fs::read(&ruby).unwrap(), NOKOGIRI_LINUX_PRISTINE);
+    assert_eq!(std::fs::read(&so).unwrap(), GLIBC_SO);
+    let v = parse_json_envelope(&stdout);
+    assert_envelope_invariants(&v, "apply");
+    assert_eq!(event_codes(&v), [NO_VARIANT], "{v:#}");
+    let text = no_variant_text(&v);
+    for needed in ["arm64-darwin", "x86_64-linux", LINUX_LEAF] {
+        assert!(text.contains(needed), "must name {needed:?}: {text}");
+    }
+    assert!(!text.contains("only"), "{text}");
+}
+
 /// What `scan --all-releases` writes: a record per build. The copy takes
 /// its own, and the other build's is not installed.
 #[test]

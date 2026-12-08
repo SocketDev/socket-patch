@@ -1399,7 +1399,10 @@ holds a patch for, the file that tells the copy from the first of them and the r
 patch of every build that has one (a manifest written on a Mac and applied on a Linux runner is
 the usual case). `apply --check` reports the same drift with the same sentence, naming every
 installed build that has no record, and does not offer `socket-patch apply` or `bundle pristine`
-for it.
+for it. When only some records of the release are another build's and the rest are kept from the
+copy for a reason of their own, the copy is installed all the same: it fails as
+`no_matching_variant`, naming its build and the other build's record, and no record of the
+release is `package_not_installed`.
 
 **A platform record that brings its binaries.** A record for a precompiled copy's own platform
 that replaces or adds a shared library (`.so`, `.bundle`, `.dylib`, `.dll`) is the diff of the
