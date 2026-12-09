@@ -64,6 +64,5 @@ Full list: `known-non-bugs/bun.md`. Search it with `git grep -n <term> origin/bu
 - Documented refusals (docs/testing/bun-compatibility.md): a version-0 workspace lock in hosted mode (`redirect_bun_workspace_unsupported`), a pre-v2 workspace lock in vendored mode (`vendor_bun_workspace_unsupported`).
 - A hosted run on a user `file:` / URL tarball of the patched `name@version` warns `redirect_bun_non_registry_entry_skipped` and doesn't attest it (#497 design). Only the patch-server-pin case under a mirror is a bug (#2279).
 - With pins on the mirror, `vex` / `rollback` run without `SOCKET_PATCH_MIRROR_URL` see no hosted pins (documented).
-- `apply` / `apply --check` / `vex` / `rollback` run from a Bun workspace member report no manifest / no patches (exit 0 for `apply`); `.socket/` lives at the root (`--cwd` scoping, npm known-non-bugs too). `scan` from a member refuses with `redirect_workspace_lockfile_elsewhere` naming the root.
-- `vex --json` with no `--output` is the `json_requires_output` usage error (exit 2).
+- Commands run from a workspace member see no manifest (`.socket/` is at the root); `scan` there refuses `redirect_workspace_lockfile_elsewhere`.
 - A mode-less `scan` is hosted by default on a Bun project and re-pins, so use `--mode agent` for agent cells.
