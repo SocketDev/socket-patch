@@ -122,7 +122,7 @@ pub(crate) fn block_stack(text: &str, at: usize) -> Vec<Frame> {
         let continues =
             literal.is_some() || !carried.is_empty() || (depth > 0 && source_pending.is_some());
         let masked = masked_ruby_code(line, &mut literal, &mut locals);
-        heredocs.extend(heredoc_openers(line, &masked, &locals));
+        heredocs.extend(heredoc_openers(line, &masked, &locals, &text[start..]));
         let masked = masked.trim();
         if !continues {
             depth = 0;
@@ -427,9 +427,14 @@ fn endless_def(rest: &str) -> bool {
 /// Ruby reads `name %(…)` and `name <<ID` by what `name` is: after a local
 /// variable the `%` is a modulo and the `<<` an append, and after anything
 /// else (a command call: `puts %(Don't …)`, `warn <<MSG`) they open a
-/// literal that is the call's argument (#2614). A variable that gets its
-/// value any other way (a method parameter, `a, b = …`, `for`, `rescue =>
-/// e`) is not known here and reads as a call.
+/// literal that is the call's argument (#2614).
+///
+/// The set is one for the file, with no scopes, and a variable that gets
+/// its value any other way (a method parameter, all but the last target of
+/// `a, b = …`, `for`, `rescue => e`) is not in it and reads as a call. So
+/// neither reader trusts the literal further than the text bears out: a
+/// `%`-literal after a command call must close on its line, and a heredoc
+/// after one must have its terminator below.
 #[derive(Default)]
 pub(crate) struct Locals(std::collections::HashSet<String>);
 
@@ -461,11 +466,14 @@ impl Locals {
         }
     }
 
-    /// Records the names between the `|` of a block's parameter list.
+    /// Records the names between the `|` of a block's parameter list
+    /// (`params` is masked code): of each parameter, the name before its
+    /// default (`a`, `*rest`, `b = "x"`, `key: 1`, `(c, d)`).
     fn block_parameters(&mut self, params: &str) {
-        for word in params.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
-            if Self::candidate(word).is_some() {
-                self.0.insert(word.to_string());
+        for param in params.split(',') {
+            let name = param.split(['=', ':']).next().unwrap_or_default();
+            if let Some(name) = Self::candidate(name.trim_end().trim_end_matches(')')) {
+                self.0.insert(name.to_string());
             }
         }
     }
@@ -488,10 +496,21 @@ impl Locals {
         // A number, a variable with a sigil, a symbol and a word that is a
         // value end an expression: an operator follows. `class <<self`
         // opens a singleton class.
+        const VALUES: [&str; 9] = [
+            "end",
+            "nil",
+            "true",
+            "false",
+            "self",
+            "class",
+            "__FILE__",
+            "__LINE__",
+            "__ENCODING__",
+        ];
         let value = word.is_empty()
             || word.as_bytes()[0].is_ascii_digit()
             || (matches!(prev, Some(b'@' | b'$' | b':')) && !before[..start].ends_with("::"))
-            || matches!(word, "end" | "nil" | "true" | "false" | "self" | "class");
+            || VALUES.contains(&word);
         let local = prev != Some(b'.') && self.0.contains(word);
         spaced && glued && !value && !local
     }
@@ -512,8 +531,8 @@ struct Literal {
 /// as code. The delimiters stay. A string or `%`-literal still open at the
 /// end of the line is carried in `literal` to mask the next line from its
 /// start. A `%`-literal also opens after a command call (`puts %(…)`),
-/// which `locals` tells from a modulo; the line's own assignments and
-/// block parameters are recorded there.
+/// which `locals` tells from a modulo, when it closes on the line; the
+/// line's own assignments and block parameters are recorded there.
 fn masked_ruby_code(line: &str, literal: &mut Option<Literal>, locals: &mut Locals) -> String {
     let bytes = line.as_bytes();
     let mut out = bytes.to_vec();
@@ -527,9 +546,13 @@ fn masked_ruby_code(line: &str, literal: &mut Option<Literal>, locals: &mut Loca
             }
         }
     }
+    // Where the block parameter list that is open starts (`{ |a, b|`).
+    let mut params: Option<usize> = None;
     while i < bytes.len() {
         let b = bytes[i];
         let before = std::str::from_utf8(&out[..i]).unwrap_or_default();
+        // A `%`-literal read as the argument of a command call.
+        let mut argument = false;
         let (lit, body) = match b {
             b'#' => {
                 out.truncate(i);
@@ -575,22 +598,26 @@ fn masked_ruby_code(line: &str, literal: &mut Option<Literal>, locals: &mut Loca
                 i += 1;
                 continue;
             }
-            // A block's parameter list: `{ |a, b|` or `do |a, b|`.
-            b'|' if before.trim_end().ends_with('{')
-                || ruby_words(before).last().is_some_and(|(word, _, end)| {
-                    word == "do" && before[end..].trim().is_empty()
-                }) =>
-            {
-                let close = bytes[i + 1..].iter().position(|&b| b == b'|');
-                if let Some(len) = close {
-                    locals.block_parameters(&line[i + 1..i + 1 + len]);
+            // A block's parameter list: `{ |a, b|` or `do |a, b|`. What
+            // stands between the two `|` is read as any other code, so a
+            // literal in a default is masked.
+            b'|' => {
+                if let Some(start) = params.take() {
+                    locals.block_parameters(&before[start..]);
+                } else if before.trim_end().ends_with('{')
+                    || ruby_words(before).last().is_some_and(|(word, _, end)| {
+                        word == "do" && before[end..].trim().is_empty()
+                    })
+                {
+                    params = Some(i + 1);
                 }
-                i += 1 + close.map_or(0, |len| len + 1);
+                i += 1;
                 continue;
             }
             b'%' if starts_expression(before)
                 || locals.command_argument(before, bytes.get(i + 1).copied()) =>
             {
+                argument = !starts_expression(before);
                 let mut j = i + 1;
                 if bytes.get(j).is_some_and(|c| b"wWiIqQrsx".contains(c)) {
                     j += 1;
@@ -626,8 +653,10 @@ fn masked_ruby_code(line: &str, literal: &mut Option<Literal>, locals: &mut Loca
         };
         match mask_literal(bytes, &mut out, body, lit) {
             Ok(end) => i = end + 1,
-            // An unclosed `/` was a division after all.
-            Err(_) if b == b'/' => {
+            // An unclosed `/` was a division after all, and an unclosed
+            // `%` after a name was a modulo after a variable `locals`
+            // does not know.
+            Err(_) if b == b'/' || argument => {
                 out[body..].copy_from_slice(&bytes[body..]);
                 i += 1;
             }
@@ -682,8 +711,10 @@ fn mask_literal(
 /// count, and neither does an append (`list << x`, `a<<B`, `class <<self`):
 /// a bare `<<NAME` must start an expression or be the argument of a command
 /// call (`warn <<MSG`), which `locals` tells from an append to a variable
-/// (`list <<item`).
-fn heredoc_openers(line: &str, masked: &str, locals: &Locals) -> Vec<(String, bool)> {
+/// (`list <<item`). `below` is the source after the line: a heredoc after
+/// a command call counts only when its terminator stands there, since
+/// `locals` does not know every variable.
+fn heredoc_openers(line: &str, masked: &str, locals: &Locals, below: &str) -> Vec<(String, bool)> {
     let bytes = masked.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -701,17 +732,17 @@ fn heredoc_openers(line: &str, masked: &str, locals: &Locals) -> Vec<(String, bo
             Some(&q @ (b'"' | b'\'' | b'`')) => masked[j + 1..]
                 .find(q as char)
                 .map(|end| &line[j + 1..j + 1 + end]),
-            Some(&b)
-                if (b.is_ascii_alphabetic() || b == b'_')
-                    && (indented
-                        || starts_expression(&masked[..at])
-                        || locals.command_argument(&masked[..at], Some(b))) =>
-            {
+            Some(&b) if b.is_ascii_alphabetic() || b == b'_' => {
                 let len = masked[j..]
                     .bytes()
                     .position(|b| !is_ident_byte(b))
                     .unwrap_or(masked.len() - j);
-                Some(&line[j..j + len])
+                let id = &line[j..j + len];
+                let opens = indented
+                    || starts_expression(&masked[..at])
+                    || (locals.command_argument(&masked[..at], Some(b))
+                        && below.lines().any(|body| body == id));
+                opens.then_some(id)
             }
             _ => None,
         };
@@ -735,7 +766,10 @@ pub(crate) fn masked_source(text: &str) -> String {
     let mut heredocs: std::collections::VecDeque<(String, bool)> = Default::default();
     let mut literal: Option<Literal> = None;
     let mut locals = Locals::default();
+    // Where the source below the line starts.
+    let mut below = 0;
     for (n, raw) in text.split_inclusive('\n').enumerate() {
+        below += raw.len();
         let line = raw.trim_end_matches(['\n', '\r']);
         let ending = &raw[line.len()..];
         let blank = |out: &mut String| {
@@ -779,7 +813,12 @@ pub(crate) fn masked_source(text: &str) -> String {
             0
         };
         let masked = masked_ruby_code(&line[bom..], &mut literal, &mut locals);
-        heredocs.extend(heredoc_openers(&line[bom..], &masked, &locals));
+        heredocs.extend(heredoc_openers(
+            &line[bom..],
+            &masked,
+            &locals,
+            &text[below..],
+        ));
         out.extend(std::iter::repeat_n(' ', bom));
         out.push_str(&masked);
         out.extend(std::iter::repeat_n(' ', line.len() - bom - masked.len()));
@@ -855,6 +894,13 @@ mod tests {
             "list = []\nlist << item\ngem 'rack'\n",
             "puts << item\ngem 'rack'\n",
             "class <<self\nend\ngem 'rack'\n",
+            "puts __FILE__ %[a]\ngem 'rack'\n",
+            // Variables the reader does not know (all but the last target
+            // of a multiple assignment): a heredoc with no terminator
+            // below and a `%`-literal that does not close on its line are
+            // operators.
+            "a, b = [], []\na <<item\ngem 'rack'\n",
+            "major, minor = 3, 1\nputs major %-2 == 0\ngem 'rack'\n",
         ] {
             let masked = masked_source(text);
             assert_eq!(
@@ -863,6 +909,40 @@ mod tests {
                 "{text:?}: every byte is code"
             );
         }
+    }
+
+    /// A block's parameter list is code like any other: a string in a
+    /// default is masked, so a keyword or a `|` in it is not code, and the
+    /// string is not a parameter.
+    #[test]
+    fn a_literal_in_a_block_parameter_default_is_masked() {
+        for (text, want) in [
+            (
+                "names.each { |n, kind = \"end\"| gem n }\ngem 'rack'\n",
+                "names.each { |n, kind = \"xxx\"| gem n }\ngem 'xxxx'\n",
+            ),
+            (
+                "names.each { |a, b = 'it|s'| gem a }\ngem 'rack'\n",
+                "names.each { |a, b = 'xxxx'| gem a }\ngem 'xxxx'\n",
+            ),
+            // The parameters are variables, the masked default is not.
+            (
+                "names.each do |n, kind = \"x\"|\n  puts n %(3), kind %(2)\n  puts x %(Don't)\nend\n",
+                "names.each do |n, kind = \"x\"|\n  puts n %(3), kind %(2)\n  puts x %(xxxxx)\nend\n",
+            ),
+        ] {
+            assert_eq!(masked_source(text), want, "{text:?}");
+        }
+        // The `end` in the default closes nothing: the `source` block is
+        // still open at the declaration below it.
+        let text = "source 'https://a' do\n  %w[x].each { |n, kind = \"end\"| gem n }\n  gem 'rack'\nend\n";
+        let at = text.find("  gem 'rack'").unwrap();
+        assert!(
+            block_stack(text, at)
+                .iter()
+                .any(|frame| frame.source == Some(BlockSource::Source)),
+            "the source block is open"
+        );
     }
 
     /// A block's source call is recorded with the frame it opens.
