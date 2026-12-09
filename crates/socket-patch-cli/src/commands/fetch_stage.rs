@@ -24,6 +24,7 @@ use socket_patch_core::patch::apply::PatchSources;
 use tempfile::TempDir;
 
 use crate::args::{GlobalArgs, RunApiClient};
+use crate::commands::superseded_record::Superseded;
 use crate::ui::{plural, StatusLine};
 
 /// Resolved artifact locations for the patch pipeline. Holds the overlay
@@ -182,6 +183,35 @@ fn patches_without_source<'m>(
         .collect()
 }
 
+/// `no_source` (records with no usable source) less the records a hosted
+/// patch the lockfiles install superseded ([`Superseded::among`]).
+///
+/// Such a record does not stop the run. Where the package manager
+/// installed the hosted patch's build, the record is skipped on that copy
+/// and none of its files is read; the files of a patch that was replaced
+/// are often no longer served, so asking for them failed every run of a
+/// project whose packages were all in order. A copy the record still
+/// applies to fails by name, and the other records are applied.
+///
+/// The lockfiles are read only when a record lacks a source.
+async fn needing_sources<'m>(
+    no_source: Vec<&'m str>,
+    manifest: &PatchManifest,
+    superseded: Option<&mut Superseded<'_>>,
+) -> Vec<&'m str> {
+    let Some(superseded) = superseded else {
+        return no_source;
+    };
+    if no_source.is_empty() {
+        return no_source;
+    }
+    let tolerated = superseded.among(manifest, &no_source).await;
+    no_source
+        .into_iter()
+        .filter(|purl| !tolerated.contains_key(*purl))
+        .collect()
+}
+
 /// Mirror `src`'s files into `dst` by hardlink (copy fallback). Pre-seeds the
 /// overlay tempdir with everything already cached so only the gap downloads.
 async fn overlay_dir(src: &Path, dst: &Path) {
@@ -219,6 +249,7 @@ pub(crate) async fn stage_patch_sources(
     manifest: &PatchManifest,
     socket_dir: &Path,
     client: &RunApiClient,
+    mut superseded: Option<&mut Superseded<'_>>,
 ) -> Result<StageOutcome, String> {
     let quiet = common.silent || common.json;
     let socket_blobs_path = socket_dir.join("blobs");
@@ -230,7 +261,12 @@ pub(crate) async fn stage_patch_sources(
     missing_blobs.retain(|hash| !legacy.contains_key(hash));
 
     if common.offline {
-        let no_source_purls = patches_without_source(manifest, &missing_blobs);
+        let no_source_purls = needing_sources(
+            patches_without_source(manifest, &missing_blobs),
+            manifest,
+            superseded.as_deref_mut(),
+        )
+        .await;
         if !no_source_purls.is_empty() {
             // Prints even under `--silent`: an exit-1 run with zero output is
             // undiagnosable. `--json` mutes stderr; the caller's envelope is
@@ -309,7 +345,13 @@ pub(crate) async fn stage_patch_sources(
     if fetch_result.failed > 0 {
         let mut missing_blobs = get_missing_blobs(manifest, &staged.blobs).await;
         missing_blobs.retain(|hash| !staged.legacy.contains_key(hash));
-        if !patches_without_source(manifest, &missing_blobs).is_empty() {
+        let no_source_purls = needing_sources(
+            patches_without_source(manifest, &missing_blobs),
+            manifest,
+            superseded,
+        )
+        .await;
+        if !no_source_purls.is_empty() {
             // An error, so it prints even under --silent, with the per-blob
             // reasons the quiet summary above held back.
             if !common.json {
@@ -391,10 +433,15 @@ mod tests {
                 ..offline_args()
             };
             let client = RunApiClient::new();
-            let outcome =
-                stage_patch_sources(&args, &manifest_with_one_patch(), &socket_dir, &client)
-                    .await
-                    .expect("no hard failure");
+            let outcome = stage_patch_sources(
+                &args,
+                &manifest_with_one_patch(),
+                &socket_dir,
+                &client,
+                None,
+            )
+            .await
+            .expect("no hard failure");
             let StageOutcome::Ready(staged) = outcome else {
                 panic!("fully-cached staging must be Ready (offline: {offline})");
             };
@@ -420,6 +467,7 @@ mod tests {
             &manifest_with_one_patch(),
             &socket_dir,
             &client,
+            None,
         )
         .await
         .expect("no hard failure");
@@ -465,7 +513,7 @@ mod tests {
                 ..offline_args()
             };
             let client = RunApiClient::new();
-            let outcome = stage_patch_sources(&args, &manifest, &socket_dir, &client)
+            let outcome = stage_patch_sources(&args, &manifest, &socket_dir, &client, None)
                 .await
                 .expect("no hard failure");
             let StageOutcome::Ready(staged) = outcome else {
@@ -507,7 +555,7 @@ mod tests {
         std::fs::write(legacy.join(&hash), b"patched\r\n").unwrap();
 
         let client = RunApiClient::new();
-        let outcome = stage_patch_sources(&offline_args(), &manifest, &socket_dir, &client)
+        let outcome = stage_patch_sources(&offline_args(), &manifest, &socket_dir, &client, None)
             .await
             .expect("no hard failure");
         assert!(matches!(outcome, StageOutcome::Unavailable));
@@ -515,7 +563,7 @@ mod tests {
         std::fs::write(legacy.join(&hash), b"patched").unwrap();
         std::fs::create_dir_all(socket_dir.join("blobs")).unwrap();
         std::fs::write(socket_dir.join("blobs").join(&hash), b"patched").unwrap();
-        let outcome = stage_patch_sources(&offline_args(), &manifest, &socket_dir, &client)
+        let outcome = stage_patch_sources(&offline_args(), &manifest, &socket_dir, &client, None)
             .await
             .expect("no hard failure");
         let StageOutcome::Ready(staged) = outcome else {
@@ -549,7 +597,7 @@ mod tests {
 
         let args = dead_endpoint_args();
         let client = RunApiClient::new();
-        let outcome = stage_patch_sources(&args, &manifest, &socket_dir, &client)
+        let outcome = stage_patch_sources(&args, &manifest, &socket_dir, &client, None)
             .await
             .expect("no hard failure");
         assert!(matches!(outcome, StageOutcome::Unavailable));
@@ -584,9 +632,15 @@ mod tests {
 
         let args = dead_endpoint_args();
         let client = RunApiClient::new();
-        let outcome = stage_patch_sources(&args, &manifest_with_one_patch(), &socket_dir, &client)
-            .await
-            .expect("no hard failure");
+        let outcome = stage_patch_sources(
+            &args,
+            &manifest_with_one_patch(),
+            &socket_dir,
+            &client,
+            None,
+        )
+        .await
+        .expect("no hard failure");
         assert!(
             matches!(outcome, StageOutcome::Unavailable),
             "no source anywhere + failed downloads must be Unavailable"

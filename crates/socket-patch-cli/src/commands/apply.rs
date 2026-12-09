@@ -4065,11 +4065,16 @@ async fn apply_patches_inner(
             .collect(),
         setup: manifest.setup.clone(),
     });
+    // The records a lockfile-wired hosted patch superseded, read on the
+    // first record with no patch file or failure that such a patch's
+    // build would explain.
+    let mut superseded = Superseded::new(&args.common);
     let staged = match stage_patch_sources(
         &args.common,
         applied_in_place.as_ref().unwrap_or(&manifest),
         &socket_dir,
         client,
+        Some(&mut superseded),
     )
     .await?
     {
@@ -4203,9 +4208,6 @@ async fn apply_patches_inner(
     let mut fallback_skips: Vec<FallbackHomeSkip> = Vec::new();
     let mut unreported: Vec<(String, ApplyFailureCause)> = Vec::new();
     let mut caveats = GemCaveats::default();
-    // The records a lockfile-wired hosted patch superseded, read on the
-    // first failure that such a patch's build would explain.
-    let mut superseded = Superseded::new(&args.common);
     let mut nuget = NugetNotes::default();
     let mut go_pristine_mods: HashMap<String, PathBuf> = HashMap::new();
 
@@ -5229,6 +5231,29 @@ async fn apply_patches_inner(
             gem_bootsnap::clear_stale_load_path_cache(&args.common.cwd, &added).await
         {
             run_warnings.push(RunWarning::new(code, detail));
+        }
+    }
+
+    // A superseded record sat out the staging gate without its patch
+    // files (see `fetch_stage`), and a copy it still applies to then
+    // failed for want of them. Its error names a blob; say what puts the
+    // copy right.
+    let lacking: Vec<&str> = results
+        .iter()
+        .filter(|r| !r.success && r.cause == Some(ApplyFailureCause::BlobMissing))
+        .map(|r| r.package_key.as_str())
+        .collect();
+    if !lacking.is_empty() {
+        let wired = superseded.among(&manifest, &lacking).await;
+        for result in results.iter_mut().filter(|r| !r.success) {
+            if result.cause != Some(ApplyFailureCause::BlobMissing) {
+                continue;
+            }
+            if let (Some(uuid), Some(error)) =
+                (wired.get(&result.package_key), result.error.as_mut())
+            {
+                error.push_str(&superseded_record::without_files_remedy(uuid));
+            }
         }
     }
 

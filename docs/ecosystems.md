@@ -5601,7 +5601,8 @@ the same patch, a later `socket-patch apply` reports the gem as already patched.
 newer patch of the same version, the installed files are the newer patch's and match neither
 side of the record: `apply` and `apply --check` skip the record (`patch_superseded`), name the
 patch the lockfile wires, leave the copy as it is and exit 0, so an `apply` step that agent mode
-added to CI keeps passing after the switch.
+added to CI keeps passing after the switch. That holds when the record's patch files are neither
+committed nor served any more: `apply` goes on without them.
 
 A project whose `Gemfile` names a private gem server as its source (`source
 "https://gems.example.com"`) locks its gems under that server, not rubygems.org. `rollback` and
