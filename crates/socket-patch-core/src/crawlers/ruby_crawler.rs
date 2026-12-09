@@ -1205,6 +1205,58 @@ pub(crate) fn is_platform_dir_of(dir_name: &str, name: &str, version: &str) -> b
         .is_some_and(|c| c.is_ascii_alphabetic())
 }
 
+/// The platform builds of the gem `purl` among `names` (the entry names of
+/// one directory), each named `<name>-<version>-<platform><suffix>`, in
+/// name order. `suffix` is empty for gem dirs and `.gem` for archives.
+fn platform_builds_among(
+    names: &[String],
+    purl: &str,
+    suffix: &str,
+) -> Vec<crate::formats::gem::GemBuild> {
+    let Some((ecosystem, name, version)) = crate::utils::purl::purl_parts(purl) else {
+        return Vec::new();
+    };
+    if ecosystem != "gem" || !path_safety::is_safe_name_version(&name, &version) {
+        return Vec::new();
+    }
+    let mut builds: Vec<crate::formats::gem::GemBuild> = names
+        .iter()
+        .filter_map(|entry| entry.strip_suffix(suffix))
+        .filter(|leaf| path_safety::is_safe_single_segment(leaf))
+        .filter(|leaf| is_platform_dir_of(leaf, &name, &version))
+        .filter_map(|leaf| crate::formats::gem::GemBuild::of_leaf(purl, leaf))
+        .collect();
+    builds.sort_by(|a, b| a.leaf.cmp(&b.leaf));
+    builds.dedup();
+    builds
+}
+
+/// The platform gem archives of each gem of `purls` in the directory
+/// `cache_dir` (`<name>-<version>-<platform>.gem`, a regular file each), in
+/// name order: element `i` answers `purls[i]`. See
+/// [`RubyCrawler::find_platform_builds`] for why a caller asks.
+pub async fn platform_gem_archives(
+    cache_dir: &Path,
+    purls: &[String],
+) -> Vec<Vec<crate::formats::gem::GemBuild>> {
+    let cache_dir = cache_dir.to_path_buf();
+    let purls = purls.to_vec();
+    run_blocking(move || {
+        let mut names: Option<Vec<String>> = None;
+        purls
+            .iter()
+            .map(|purl| {
+                let listed = super::listing::names_memoized(&cache_dir, &mut names);
+                platform_builds_among(&listed, purl, ".gem")
+                    .into_iter()
+                    .filter(|build| cache_dir.join(format!("{}.gem", build.leaf)).is_file())
+                    .collect()
+            })
+            .collect()
+    })
+    .await
+}
+
 impl Default for RubyCrawler {
     fn default() -> Self {
         Self::new()
@@ -1232,6 +1284,39 @@ impl RubyCrawler {
                     }
                     let dir = gem_path.join(leaf);
                     verify_gem_at_path_sync(&dir).then_some(dir)
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// The precompiled platform builds of each gem of `purls` installed in
+    /// `gem_path` (`<gem_path>/<name>-<version>-<platform>`, each an
+    /// installed-looking gem dir), in name order: element `i` answers
+    /// `purls[i]`. The ruby-platform dir (`<name>-<version>`) is never one
+    /// of them.
+    ///
+    /// For a lock that names a gem as its ruby-platform gem alone: Bundler
+    /// still installs, and loads, the precompiled gem of the machine's
+    /// platform for such an entry, under a name the lock never states, so
+    /// only the gem home says which builds those are.
+    pub async fn find_platform_builds(
+        &self,
+        gem_path: &Path,
+        purls: &[String],
+    ) -> Vec<Vec<crate::formats::gem::GemBuild>> {
+        let gem_path = gem_path.to_path_buf();
+        let purls = purls.to_vec();
+        run_blocking(move || {
+            let mut names: Option<Vec<String>> = None;
+            purls
+                .iter()
+                .map(|purl| {
+                    let listed = super::listing::names_memoized(&gem_path, &mut names);
+                    platform_builds_among(&listed, purl, "")
+                        .into_iter()
+                        .filter(|build| verify_gem_at_path_sync(&gem_path.join(&build.leaf)))
+                        .collect()
                 })
                 .collect()
         })
@@ -6317,6 +6402,72 @@ mod tests {
                 "{home_rel}"
             );
         }
+    }
+
+    /// #2619: the platform builds of a gem version a gem home holds, and
+    /// the platform archives a cache dir holds. Never the ruby-platform
+    /// gem, another version, another gem whose name starts the same way, a
+    /// dir that is no installed gem, or a directory named like an archive.
+    #[tokio::test]
+    async fn platform_builds_are_listed_by_gem_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gems = tmp.path().join("gems");
+        for (dir, installed) in [
+            ("foo-1.0", true),
+            ("foo-1.0-x86_64-linux-gnu", true),
+            ("foo-1.0-arm64-darwin", true),
+            ("foo-1.0-java", false),
+            ("foo-1.0-2.0", true),
+            ("foo-1.1-x86_64-linux-gnu", true),
+            ("foobar-1.0-x86_64-linux-gnu", true),
+        ] {
+            let dir = gems.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if installed {
+                std::fs::create_dir(dir.join("lib")).unwrap();
+            }
+        }
+        let purls = [
+            "pkg:gem/foo@1.0".to_string(),
+            "pkg:gem/foo@1.0?platform=ruby".to_string(),
+            "pkg:gem/bar@1.0".to_string(),
+            "pkg:npm/foo@1.0".to_string(),
+        ];
+        let leaves = |found: &[Vec<crate::formats::gem::GemBuild>]| -> Vec<Vec<String>> {
+            found
+                .iter()
+                .map(|builds| builds.iter().map(|b| b.leaf.clone()).collect())
+                .collect()
+        };
+        let found = RubyCrawler::new().find_platform_builds(&gems, &purls).await;
+        let both = vec![
+            "foo-1.0-arm64-darwin".to_string(),
+            "foo-1.0-x86_64-linux-gnu".to_string(),
+        ];
+        assert_eq!(
+            leaves(&found),
+            [both.clone(), both.clone(), Vec::new(), Vec::new()]
+        );
+        assert_eq!(found[0][0].platform.as_deref(), Some("arm64-darwin"));
+
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(cache.join("foo-1.0-java.gem")).unwrap();
+        for file in [
+            "foo-1.0.gem",
+            "foo-1.0-x86_64-linux-gnu.gem",
+            "foo-1.0-arm64-darwin.gem.tmp",
+            "foo-1.1-arm64-darwin.gem",
+        ] {
+            std::fs::write(cache.join(file), b"gem").unwrap();
+        }
+        let archived = platform_gem_archives(&cache, &purls[..1]).await;
+        assert_eq!(
+            leaves(&archived),
+            [vec!["foo-1.0-x86_64-linux-gnu".to_string()]]
+        );
+        // A directory that is not there holds none.
+        let none = platform_gem_archives(&tmp.path().join("absent"), &purls[..1]).await;
+        assert_eq!(leaves(&none), [Vec::<String>::new()]);
     }
 
     /// A dir that merely starts with `<name>-<version>-` is not a platform

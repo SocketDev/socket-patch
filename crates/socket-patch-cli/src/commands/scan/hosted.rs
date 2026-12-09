@@ -525,6 +525,11 @@ struct StaleInstallOutcome {
     /// The gem probe's stale materializations, one per warning, for the
     /// refresh that follows it ([`refresh_stale_gems`]).
     gems: Vec<StaleGem>,
+    /// The platform builds the gem probe judged that no lock entry names
+    /// (the copy Bundler installs for a gem locked as its ruby-platform
+    /// gem alone), by leaf: the sha256 of the patched gem the patch
+    /// registry lists for each, `None` where nothing says.
+    gem_listed_shas: std::collections::BTreeMap<String, Option<String>>,
 }
 
 /// The gem and Python stale-install probes' fallback: when a confirmed
@@ -540,6 +545,13 @@ struct ViewFallback<'a> {
         String,
         Option<socket_patch_core::manifest::schema::PatchRecord>,
     >,
+    /// Where to read what the patch registry of each hosted gem lists
+    /// (its compact-index document), by `(name, version)`: see
+    /// [`Self::listed_gem_sha`].
+    gem_registries: std::collections::BTreeMap<(String, String), String>,
+    /// Those documents as read so far, by URL; `None` for one that could
+    /// not be read.
+    gem_indexes: std::collections::BTreeMap<String, Option<String>>,
 }
 
 impl<'a> ViewFallback<'a> {
@@ -547,7 +559,34 @@ impl<'a> ViewFallback<'a> {
         Self {
             api: (!offline).then_some(api),
             fetched: std::collections::BTreeMap::new(),
+            gem_registries: std::collections::BTreeMap::new(),
+            gem_indexes: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// With the patch registry each gem of `overrides` is pinned to, for
+    /// [`Self::listed_gem_sha`]: the registry of the ruby gem's patch where
+    /// a gem has several. Read from the patch server also when the pin
+    /// goes through a mirror, like every other download of the refresh.
+    fn with_gem_registries(
+        mut self,
+        overrides: &[DepOverride],
+        mirror_sources: &socket_patch_core::hosted::engine::MirrorSources,
+    ) -> Self {
+        use socket_patch_core::patch::redirect::{gem_index_info_url, gem_platform};
+        let mut gems: Vec<&DepOverride> =
+            overrides.iter().filter(|o| o.ecosystem == "gem").collect();
+        // The ruby gem's patch first: the first registry of a gem is kept.
+        gems.sort_by_key(|o| gem_platform(o).is_some());
+        for o in gems {
+            if let Some(registry) = &o.registry_override {
+                let url = gem_index_info_url(&registry.index_url, &o.name);
+                self.gem_registries
+                    .entry((o.name.clone(), o.version.clone()))
+                    .or_insert_with(|| mirror_sources.fetch_url(&url).into_owned());
+            }
+        }
+        self
     }
 
     /// A fallback that fetches nothing, as under `--offline`.
@@ -556,6 +595,8 @@ impl<'a> ViewFallback<'a> {
         Self {
             api: None,
             fetched: std::collections::BTreeMap::new(),
+            gem_registries: std::collections::BTreeMap::new(),
+            gem_indexes: std::collections::BTreeMap::new(),
         }
     }
 
@@ -578,6 +619,33 @@ impl<'a> ViewFallback<'a> {
             self.fetched.insert(uuid.to_string(), record);
         }
         self.fetched.get(uuid).and_then(Option::as_ref)
+    }
+
+    /// The sha256 the patch registry of the gem `purl` lists for its build
+    /// `leaf` (`<name>-<version>-<platform>`): the patched gem of a
+    /// platform build that no patch of the run is for. A lock that names a
+    /// gem as its ruby-platform gem alone pins that one gem, and Bundler
+    /// installs the platform's precompiled gem for the entry all the same,
+    /// from the registry the entry is on, trusting what that registry lists
+    /// for it; the registry of a fix lists and serves every gem of the fix.
+    /// One small document per gem, read at most once. `None` when nothing
+    /// says (`--offline`, a failed read, a registry that lists no such
+    /// build): the copy is then never judged by its archive.
+    async fn listed_gem_sha(&mut self, purl: &str, leaf: &str) -> Option<String> {
+        let (name, version) = gem_sha_key(purl);
+        let token = leaf.strip_prefix(&format!("{name}-"))?;
+        let url = self.gem_registries.get(&(name, version))?.clone();
+        if !self.gem_indexes.contains_key(&url) {
+            let index = match self.api {
+                Some(api) => socket_patch_core::hosted::gem_index::fetch_gem_index(api, &url)
+                    .await
+                    .ok(),
+                None => None,
+            };
+            self.gem_indexes.insert(url.clone(), index);
+        }
+        let index = self.gem_indexes.get(&url)?.as_deref()?;
+        socket_patch_core::hosted::gem_index::listed_sha256(index, token)
     }
 }
 
@@ -676,6 +744,16 @@ fn stale_cache_gem(purl: &str, cache_path: &Path) -> StaleGem {
 ///   platform build Bundler loads, or replace a build that is not this
 ///   project's. Only where no lock names the gem (a global scan) is the
 ///   first installed copy judged, as before.
+/// * A gem the lock names as its ruby-platform gem alone
+///   (`nokogiri (1.18.10)` under `PLATFORMS ruby`) is the one case where
+///   the lock does not say it all: Bundler installs the machine's
+///   precompiled platform gem for that entry and loads it (#2619). So the
+///   platform builds Bundler holds of such a gem
+///   ([`gem_refresh::held_platform_builds`]) are judged as well, each
+///   against the sha256 the gem's patch registry lists for that build
+///   ([`ViewFallback::listed_gem_sha`]), which is also what a refresh
+///   verifies the replacement against. Where the registry does not say,
+///   the archive judges nothing and the view record does.
 async fn gem_stale_install_warnings(
     cwd: &Path,
     global: bool,
@@ -743,7 +821,7 @@ async fn gem_stale_install_warnings(
     let options = CrawlerOptions {
         cwd: cwd.to_path_buf(),
         global,
-        global_prefix,
+        global_prefix: global_prefix.clone(),
     };
     // Only the homes `bundle install` installs into or reuses, including a
     // `.bundle/config` path outside the project, which is refused as a write
@@ -762,10 +840,44 @@ async fn gem_stale_install_warnings(
     .await;
     // The gems no lock names: the first installed copy stands for each.
     let unlocked: Vec<bool> = named.iter().map(Vec::is_empty).collect();
+    let platform_of = socket_patch_core::hosted::gem_fixes::GemLock::platform_of;
+    // A gem locked as its ruby-platform gem alone: the platform builds
+    // Bundler holds of it are the project's too (fn docs), each with the
+    // sha256 its patch registry lists for it.
+    let alone: Vec<usize> = (0..named.len())
+        .filter(|&index| {
+            gem_refresh::ruby_gem_alone(&named[index]) && platform_of(candidates[index].0).is_none()
+        })
+        .collect();
+    let bases: Vec<String> = alone.iter().map(|&index| stripped[index].clone()).collect();
+    let held = gem_refresh::held_platform_builds(cwd, global, global_prefix, &bases, true).await;
+    let mut named = named;
+    for ((&index, base), held) in alone.iter().zip(&bases).zip(held) {
+        for build in held {
+            if !out.gem_listed_shas.contains_key(&build.leaf) {
+                let listed = views.listed_gem_sha(base, &build.leaf).await;
+                out.gem_listed_shas.insert(build.leaf.clone(), listed);
+            }
+            named[index].push(build);
+        }
+    }
+    // The sha256 of every patched archive of the build `leaf` of the gem
+    // `purl`: the registry's listing for a build no lock entry names, else
+    // every patched artifact of the gem version.
+    let listed_shas: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = out
+        .gem_listed_shas
+        .iter()
+        .filter_map(|(leaf, sha)| Some((leaf.clone(), [sha.clone()?].into())))
+        .collect();
+    let unnamed_leaves: std::collections::BTreeSet<String> =
+        out.gem_listed_shas.keys().cloned().collect();
+    let patched_shas = |purl: &str, leaf: &str| match unnamed_leaves.contains(leaf) {
+        true => listed_shas.get(leaf),
+        false => gem_artifact_shas.get(&gem_sha_key(purl)),
+    };
     // Each platform gem has a patch of its own: the patch of a platform
     // gem judges that platform's copies, and the ruby gem's patch every
     // build that no other candidate is the patch of.
-    let platform_of = socket_patch_core::hosted::gem_fixes::GemLock::platform_of;
     let own_patch = |base: &str, platform: &str| {
         candidates
             .iter()
@@ -858,7 +970,7 @@ async fn gem_stale_install_warnings(
             // patched sha to compare it with.
             let archive_patched = || async {
                 match (
-                    gem_artifact_shas.get(&gem_sha_key(purl)),
+                    patched_shas(purl, leaf),
                     gem_refresh::home_cache_archive(dir),
                 ) {
                     (Some(patched_shas), Some(archive)) => {
@@ -932,7 +1044,7 @@ async fn gem_stale_install_warnings(
         let project_cache = app_cache.join(format!("{}.gem", j.leaf));
         let folded_cache = if j.project_local && project_cache.is_file() {
             let proven_patched = match (
-                gem_artifact_shas.get(&gem_sha_key(&j.purl)),
+                patched_shas(&j.purl, &j.leaf),
                 file_sha256_hex(&project_cache).await,
             ) {
                 (Some(want), Some(got)) => want.contains(&got),
@@ -969,17 +1081,14 @@ async fn gem_stale_install_warnings(
     // otherwise never warn). One archive per build the lock names: the
     // ruby gem's alone where no lock names the gem.
     for (index, (purl, _, _)) in candidates.iter().enumerate() {
-        let Some(want_shas) = gem_artifact_shas.get(&gem_sha_key(purl)) else {
-            continue;
-        };
         let builds = match unlocked[index] {
             true => GemBuild::ruby(purl).into_iter().collect(),
             false => named[index].clone(),
         };
-        for cache_path in builds
-            .iter()
-            .map(|build| app_cache.join(format!("{}.gem", build.leaf)))
-        {
+        for (want_shas, cache_path) in builds.iter().filter_map(|build| {
+            let path = app_cache.join(format!("{}.gem", build.leaf));
+            Some((patched_shas(purl, &build.leaf)?, path))
+        }) {
             if cache_covered.contains(&cache_path) || !cache_path.is_file() {
                 continue;
             }
@@ -1091,6 +1200,7 @@ async fn refresh_stale_gems(
     }
     let mut policy = gem_refresh::Policy::of(common);
     policy.enabled &= common.dry_run || locked;
+    let listed_shas = first.gem_listed_shas.clone();
     // The patched archive: what bundler itself would download from the
     // patch registry (`<index>/gems/<leaf>.gem`), else the grant's own
     // artifact, verified against the sha256 the lock pins. A platform
@@ -1115,7 +1225,11 @@ async fn refresh_stale_gems(
             .filter_map(gem_patch_sha256)
             .map(|sha| sha.to_ascii_lowercase())
             .collect();
-        let sha256 = if of_build.is_empty() {
+        let sha256 = if let Some(listed) = listed_shas.get(&gem.leaf) {
+            // A platform build no lock entry names: only the gem the
+            // patch registry lists for it.
+            [listed.clone()?].into()
+        } else if of_build.is_empty() {
             gem_artifact_shas
                 .get(&(name.clone(), version.clone()))?
                 .iter()
@@ -2454,7 +2568,8 @@ async fn run_redirect_selected_untracked(
             .map(|manifest| manifest.patches.into_iter().collect())
             .unwrap_or_default();
     // The gem and Python probes' shared patch-view fallback.
-    let mut views = ViewFallback::new(api_client, common.offline);
+    let mut views = ViewFallback::new(api_client, common.offline)
+        .with_gem_registries(&done.overrides, &mirror_sources);
     // Gem stale-install guard (see `refresh_stale_gems`): runs after the
     // writes so it judges the project as this run leaves it. What it finds
     // stale in the project is refreshed; the rest is warned about, and an
