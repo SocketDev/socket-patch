@@ -1555,9 +1555,11 @@ pub(crate) async fn fetch_selected_patches(
         }
 
         // Idempotency (manifest store): a record already at this uuid is
-        // what the nested apply reads, so no view is fetched for it. A
-        // recorded patch this caller can no longer download (a paid patch,
-        // a run without paid access) is re-applied like any other.
+        // what the nested apply reads, so this loop fetches no view for
+        // it. A recorded patch this caller can no longer download (a paid
+        // patch, a run without paid access) is re-applied like any other.
+        // (The release narrowing above still reads the views of a package
+        // with several variants selected.)
         if manifest_records(store, purl, uuid) {
             batch.skip_recorded(purl, uuid);
             continue;

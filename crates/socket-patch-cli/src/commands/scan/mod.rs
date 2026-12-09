@@ -4252,13 +4252,17 @@ async fn scan_project(
                 );
                 match args.mode {
                     // The pin is left where it is, and the reference
-                    // lookup says why the run could not confirm it. A
-                    // run that only reports writes nothing.
-                    Some(ScanMode::Hosted) | None => rows,
-                    Some(ScanMode::Agent) => writer_rows(rows, &discovered.offers, |patch| {
-                        manifest_holds(existing_manifest, patch)
-                    }),
-                    // Vendored mode fetches every patch it vendors.
+                    // lookup says why the run could not confirm it.
+                    Some(ScanMode::Hosted) => rows,
+                    // A run that only reports lists what it could apply:
+                    // the same rows as agent mode.
+                    Some(ScanMode::Agent) | None => {
+                        writer_rows(rows, &discovered.offers, |patch| {
+                            manifest_holds(existing_manifest, patch)
+                        })
+                    }
+                    // The vendored download asks the patch service for
+                    // each patch it vendors.
                     Some(ScanMode::Vendored) => writer_rows(rows, &discovered.offers, |_| false),
                 }
             }

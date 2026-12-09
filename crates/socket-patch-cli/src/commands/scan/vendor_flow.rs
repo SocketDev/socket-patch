@@ -884,8 +884,9 @@ async fn run_vendor_json_path(
         all_packages_with_patches,
         Some(&mut *env),
     );
-    // Vendored mode fetches every patch it vendors: a recorded patch the
-    // account cannot download is left out, and its vendored tree stays.
+    // The vendored download asks the patch service for each patch it
+    // vendors: a recorded patch the account cannot download is left out,
+    // and its vendored tree stays as it is.
     let rows = super::writer_rows(rows, &discovered.offers, |_| false);
     // The planning pass: a patch the preflight refuses holds no slot (it
     // still reaches the engine, which reports the refusal).
