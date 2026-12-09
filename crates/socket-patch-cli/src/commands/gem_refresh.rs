@@ -1338,8 +1338,8 @@ async fn holds_patch(copy: &InstalledCopy, records: &BTreeMap<String, PatchRecor
 ///
 /// - one that is missing or cannot be read (a precompiled platform gem
 ///   ships no source for its extension);
-/// - one whose entry fixes its permissions alone, which has the upstream
-///   content before and after;
+/// - one whose entry has the same content before and after (it fixes the
+///   permissions alone, or changes nothing), which is the upstream content;
 /// - compiled code (a shared library, a jar, a class file). The record is
 ///   kept by gem, not by build, and a record written for one precompiled
 ///   build lists that build's binaries: another build's copy holds other
@@ -1353,7 +1353,10 @@ fn is_patch_content(
 ) -> bool {
     use socket_patch_core::patch::apply::VerifyStatus;
 
-    if info.is_permissions_only() || socket_patch_core::patch::gem_ext::is_compiled_code(name) {
+    // An entry with one hash on both sides changes no byte, with a `mode`
+    // (permissions alone) or without one.
+    let same_content = info.before_hash == info.after_hash;
+    if same_content || socket_patch_core::patch::gem_ext::is_compiled_code(name) {
         return false;
     }
     // `Ready` is the pre-patch content, or a file the patch adds that is
@@ -2082,6 +2085,7 @@ mod tests {
         std::fs::write(&lib, b"before").unwrap();
         std::fs::write(dir.join("lib").join("rack.so"), b"aarch64 code").unwrap();
         std::fs::write(dir.join("lib").join("tool"), b"script").unwrap();
+        std::fs::write(dir.join("lib").join("same"), b"same").unwrap();
         let mut mode_only = info(b"script", b"script");
         mode_only.mode = Some(serde_json::from_str("\"0755\"").unwrap());
         assert!(mode_only.is_permissions_only(), "fixture");
@@ -2093,6 +2097,8 @@ mod tests {
                     info(b"x86_64 code", b"patched x86_64 code"),
                 ),
                 ("lib/tool".to_string(), mode_only),
+                // The same content on both sides, with no `mode`.
+                ("lib/same".to_string(), info(b"same", b"same")),
             ]
             .into(),
             ..records[purl].clone()
@@ -2108,6 +2114,7 @@ mod tests {
         // A copy that holds every file of the record's patch is the old
         // rule, binaries included.
         records.get_mut(purl).unwrap().files.remove("lib/tool");
+        records.get_mut(purl).unwrap().files.remove("lib/same");
         std::fs::write(&lib, b"after").unwrap();
         std::fs::write(dir.join("lib").join("rack.so"), b"patched x86_64 code").unwrap();
         assert!(holds_patch(&copy, &records).await, "the record's patch");
