@@ -511,7 +511,10 @@ impl Locals {
             || word.as_bytes()[0].is_ascii_digit()
             || (matches!(prev, Some(b'@' | b'$' | b':')) && !before[..start].ends_with("::"))
             || VALUES.contains(&word);
-        let local = prev != Some(b'.') && self.0.contains(word);
+        // A name after `.` or `::` is a method called on a receiver, never
+        // the variable of that name.
+        let called = prev == Some(b'.') || before[..start].ends_with("::");
+        let local = !called && self.0.contains(word);
         spaced && glued && !value && !local
     }
 }
@@ -865,6 +868,12 @@ mod tests {
             (
                 "warn <<MSG\nDon't run\nMSG\ngem \"rack\"\n",
                 "warn <<MSG\n         \n   \ngem \"xxxx\"\n",
+            ),
+            // A method called on a receiver is no variable, though one has
+            // its name.
+            (
+                "warn = 1\nKernel::warn %(Don't run)\nKernel.warn %(Don't run)\ngem \"rack\"\n",
+                "warn = 1\nKernel::warn %(xxxxxxxxx)\nKernel.warn %(xxxxxxxxx)\ngem \"xxxx\"\n",
             ),
             (
                 "raise <<MSG if root?\nDon't run\nMSG\ngem \"rack\"\n",
