@@ -668,9 +668,10 @@ pub(crate) enum RecordStore<'a> {
     /// without a fetch (`skipped`); a fetched patch is `downloaded`, with
     /// `oldUuid` when the ledger wires the purl at another uuid.
     Ledger(&'a HashMap<String, VendorEntry>),
-    /// `.socket/manifest.json` (agent mode): the fetched view is classified
-    /// by [`decide_patch_action`] — `added` / `updated` (+ `oldUuid`) /
-    /// `skipped` (the same uuid is already recorded).
+    /// `.socket/manifest.json` (agent mode): a patch already recorded at
+    /// the selected uuid is `skipped` without a fetch; a fetched view is
+    /// classified by [`decide_patch_action`] — `added` / `updated` (+
+    /// `oldUuid`) / `skipped` (the view names a purl that records it).
     Manifest(&'a PatchManifest),
 }
 
@@ -735,6 +736,20 @@ impl FetchBatch {
             self.mode,
         ));
         self.failed += 1;
+    }
+
+    /// Record a patch the manifest already holds at this uuid. No line of
+    /// its own: the caller has listed the patch, and the run's result says
+    /// it (`Applied 0 of 1 patch: 1 already patched.`, `No changes to
+    /// <manifest> (1 skipped).`).
+    fn skip_recorded(&mut self, purl: &str, uuid: &str) {
+        self.events.push(
+            PatchEvent::new(EventAction::Skipped, purl)
+                .with_uuid(uuid)
+                .with_reason(ALREADY_IN_MANIFEST, "already in manifest"),
+        );
+        self.skipped += 1;
+        self.already_recorded += 1;
     }
 }
 
@@ -930,7 +945,7 @@ async fn rollback_pass(
                 announce_empty: false,
                 replacing: true,
             },
-            &super::rollback::superseded_by_hosted(&todo, &context.hosted_pins),
+            &super::superseded_record::superseded_by_hosted(&todo, &context.hosted_pins),
             &context.api_client,
         )
         .await;
@@ -1344,6 +1359,18 @@ pub(crate) fn detached_ledger_record<'a>(
     socket_patch_core::vendor::detached_record_at(entries, purl, uuid)
 }
 
+/// Whether the manifest store already records `purl` at exactly `uuid`:
+/// the manifest store's idempotency skip (no view fetch). Always `false`
+/// for the ledger store.
+fn manifest_records(store: RecordStore<'_>, purl: &str, uuid: &str) -> bool {
+    match store {
+        RecordStore::Manifest(manifest) => {
+            decide_patch_action(manifest, purl, uuid) == PatchAction::Skipped
+        }
+        RecordStore::Ledger(_) => false,
+    }
+}
+
 /// The fetch loop both download engines share: installed-release
 /// narrowing, the caller's vendored refusals, the per-store skip
 /// decision, the view fetch (served from `prefetched` when the narrowing or
@@ -1464,6 +1491,7 @@ pub(crate) async fn fetch_selected_patches(
         .filter(|sr| {
             !refusals.contains_key(&sr.purl)
                 && detached_ledger_record(store, &sr.purl, &sr.uuid).is_none()
+                && !manifest_records(store, &sr.purl, &sr.uuid)
                 && !held.remove(sr.uuid.as_str())
         })
         .map(|sr| sr.uuid.as_str())
@@ -1523,6 +1551,17 @@ pub(crate) async fn fetch_selected_patches(
             // account.
             batch.reused.push((purl.to_string(), record));
             batch.skipped += 1;
+            continue;
+        }
+
+        // Idempotency (manifest store): a record already at this uuid is
+        // what the nested apply reads, so this loop fetches no view for
+        // it. A recorded patch this caller can no longer download (a paid
+        // patch, a run without paid access) is re-applied like any other.
+        // (The release narrowing above still reads the views of a package
+        // with several variants selected.)
+        if manifest_records(store, purl, uuid) {
+            batch.skip_recorded(purl, uuid);
             continue;
         }
 
@@ -1591,16 +1630,7 @@ pub(crate) async fn fetch_selected_patches(
             }
         };
         if action == PatchAction::Skipped {
-            // No line of its own: the caller has listed the patch, and the
-            // run's result says it (`Applied 0 of 1 patch: 1 already
-            // patched.`, `No changes to <manifest> (1 skipped).`).
-            batch.events.push(
-                PatchEvent::new(EventAction::Skipped, patch.purl.as_str())
-                    .with_uuid(patch.uuid.as_str())
-                    .with_reason(ALREADY_IN_MANIFEST, "already in manifest"),
-            );
-            batch.skipped += 1;
-            batch.already_recorded += 1;
+            batch.skip_recorded(&patch.purl, &patch.uuid);
             continue;
         }
 
@@ -2168,8 +2198,22 @@ pub(crate) fn record_apply_outcome(
                     })
             })
     };
+    // So would the warning of a superseded record this run selected.
+    let superseded_as_event = |warning: &RunWarning| {
+        use super::superseded_record::{warning_detail, PATCH_SUPERSEDED};
+        warning.code == PATCH_SUPERSEDED
+            && report.skipped.iter().any(|skip| {
+                skip.error_code.as_deref() == Some(PATCH_SUPERSEDED)
+                    && skip.purl.as_deref().is_some_and(|key| {
+                        recorded.iter().any(|(purl, _)| apply_key_covers(key, purl))
+                            && warning_detail(key, skip.reason.as_deref().unwrap_or_default())
+                                == warning.detail
+                    })
+            })
+    };
     for warning in &report.warnings {
         if !said_as_event(warning)
+            && !superseded_as_event(warning)
             && !env.warnings[..reported]
                 .iter()
                 .any(|w| w.code == warning.code && w.detail == warning.detail)

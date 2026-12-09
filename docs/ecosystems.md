@@ -5596,6 +5596,13 @@ against the patch itself, in both directions. If the patch can't be looked up du
 or `remove`, the copy is left alone and the run warns (`upstream_gem_stale_install`), naming the
 files to remove before `bundle install`.
 
+The agent-mode record of a gem that agent mode patched stays in `.socket/manifest.json`. When the hosted scan wired
+the same patch, a later `socket-patch apply` reports the gem as already patched. When it wired a
+newer patch of the same version, the installed files are the newer patch's and match neither
+side of the record: `apply` and `apply --check` skip the record (`patch_superseded`), name the
+patch the lockfile wires, leave the copy as it is and exit 0, so an `apply` step that agent mode
+added to CI keeps passing after the switch.
+
 A project whose `Gemfile` names a private gem server as its source (`source
 "https://gems.example.com"`) locks its gems under that server, not rubygems.org. `rollback` and
 `remove` do not ask a server they were not told about, so for such a gem:
@@ -6073,6 +6080,16 @@ in the installed tree replaced there), so `rollback`
 restores it byte for byte without recompiling, and records what it built in
 `.socket-patch-native-build.json`. `vex` attests the patch only while that record matches the
 installed binary: after `gem pristine` or a reinstall, run `apply` again.
+
+A patch made for a platform gem is that build's own: the manifest of a scan on a Mac holds the
+record of the `arm64-darwin` gem, and a Linux runner installs `x86_64-linux-gnu`. `apply` takes
+such a record for another build's copy only when the copy holds every file it replaces and the
+record brings no binary of its own build, so one build's compiled code is never written into
+another's copy. With no record for the installed build, `apply` leaves the gem as it is, exits 1
+and says which build is installed and which builds the manifest has a patch for. When developers
+and CI install different builds, write the manifest with
+`socket-patch scan --mode agent --all-releases`: it records the patch of every build that has
+one, and each machine applies its own.
 
 A precompiled gem ships one binary for each Ruby version it supports, and `apply` rebuilds the one
 for the Ruby it runs with, the way `gem install` builds a gem for the Ruby that installs it.
@@ -6585,6 +6602,11 @@ Prebuilt binaries are published for:
 | Linux | x86_64, ARM64, 32-bit ARM hard-float (`arm-unknown-linux-gnueabihf` / `-musleabihf`), i686 |
 | Windows | x86_64, ARM64, i686 |
 | Android | ARM64 |
+
+Linux binaries come in two builds per architecture. The glibc build starts on
+glibc 2.17 (RHEL 7) and later from 5.2.1; the x86_64, ARM64 and i686 builds of
+5.2.0 need glibc 2.18. The musl build is statically linked and needs no libc
+on the system.
 
 ## Existing project patches
 

@@ -137,7 +137,6 @@ def extract_binary(artifacts_dir: Path, target: str, info: dict) -> bytes:
 MANYLINUX_FLOOR = (2, 17)
 
 _SHT_GNU_VERNEED = 0x6FFFFFFE
-_VER_FLG_WEAK = 0x2
 _GLIBC_VERSION = re.compile(r"^GLIBC_(\d+)\.(\d+)(?:\.\d+)?$")
 
 
@@ -148,9 +147,21 @@ def glibc_requirement(binary: bytes):
     Read from the version requirements the dynamic loader checks at start
     (the `.gnu.version_r` section): a binary that names `GLIBC_2.18` there
     does not start on glibc 2.17, whatever the symbol behind it is used for.
-    A requirement the linker marked weak is not counted, since the loader
-    lets a missing one pass.
+    A requirement the linker marked weak counts like any other. glibc 2.17
+    lets the missing version pass, then fails to bind the symbol that names
+    it: "symbol ..., version GLIBC_2.18 not defined in file libc.so.6".
+
+    A `GLIBC_` requirement that is not a version number, such as
+    `GLIBC_ABI_DT_RELR` (which glibc before 2.36 refuses), has no place on
+    that scale, so it is an error and not a guess.
     """
+    try:
+        return _glibc_requirement(binary)
+    except (struct.error, IndexError) as e:
+        raise ValueError(f"truncated or malformed ELF file ({e})") from e
+
+
+def _glibc_requirement(binary: bytes):
     if binary[:4] != b"\x7fELF":
         raise ValueError("not an ELF binary")
     wide = {1: False, 2: True}.get(binary[4])
@@ -191,9 +202,12 @@ def glibc_requirement(binary: bytes):
             _version, aux_count, _file, aux_offset, next_need = unpack("HHIII", need)
             aux = need + aux_offset
             for _ in range(aux_count):
-                _hash, flags, _other, name, next_aux = unpack("IHHII", aux)
-                m = _GLIBC_VERSION.match(string(strings, name))
-                if m and not flags & _VER_FLG_WEAK:
+                _hash, _flags, _other, name, next_aux = unpack("IHHII", aux)
+                required = string(strings, name)
+                m = _GLIBC_VERSION.match(required)
+                if required.startswith("GLIBC_") and not m:
+                    raise ValueError(f"glibc requirement {required} is not a version number")
+                if m:
                     version = (int(m.group(1)), int(m.group(2)))
                     newest = version if newest is None else max(newest, version)
                 if not next_aux:
