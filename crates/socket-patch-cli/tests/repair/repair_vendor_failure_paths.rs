@@ -1305,11 +1305,12 @@ async fn repair_ecosystems_scope_skips_out_of_scope_entries() {
 ///
 /// `repair` downloads nothing into `.socket/blobs/` for a vendored record:
 /// the committed artifact is the patch. The files under `.socket/blob/`
-/// are the one exception. `apply` stages a vendored record's files like
-/// any other, so it reads them from that folder and says so on every run;
-/// `repair` copies them (by the whole manifest, not the one it downloads
-/// by), which is what ends that advisory. Nothing is fetched, with
-/// `--offline` too, and the folder itself is left as it is.
+/// are the one exception. A global `apply` stages a vendored record's
+/// files like any other (the ledger owns the project's copies alone), so
+/// it reads them from that folder and says so on every run; `repair`
+/// copies them (by the whole manifest, not the one it downloads by),
+/// which is what ends that advisory. Nothing is fetched, with `--offline`
+/// too, and the folder itself is left as it is.
 #[tokio::test]
 async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
     let mock = MockServer::start().await;
@@ -1366,9 +1367,12 @@ async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
     let legacy = tmp.path().join(".socket/blob").join(&hash);
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     std::fs::write(&legacy, AFTER).unwrap();
+    // A project `apply` stages nothing for a vendored record, so it does
+    // not read the folder. A global one does (the ledger owns the
+    // project's copies alone), which is why `repair` still copies.
     assert!(
-        apply_warns(tmp.path()),
-        "apply reads a vendored record's files from the legacy folder and says so"
+        !apply_warns(tmp.path()),
+        "a project apply needs none of a vendored record's files"
     );
 
     // A dry run reports the copy and makes none.

@@ -781,9 +781,11 @@ async fn repair_inner(
     // fallback on every run; this is what makes that one-off. The folder
     // itself is left as it is (it is the user's, and committed).
     //
-    // By the FULL manifest, not the scoped one: `apply` stages (and so
-    // reads from the legacy folder) for vendored records too, and its
-    // advisory must clear once this has run. These are the user's own
+    // By the FULL manifest, not the scoped one. A project `apply` stages
+    // nothing for a vendored record, but a global one (`-g`) does: the
+    // ledger owns the project's copies alone. That run reads the record's
+    // files from the legacy folder, and its advisory must clear once this
+    // has run. These are the user's own
     // committed files moving to the folder the CLI reads, not sources
     // fetched for a vendored project, and the sweep below keeps them (it
     // goes by the full manifest as well).
