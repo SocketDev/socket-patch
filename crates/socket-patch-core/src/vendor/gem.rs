@@ -2074,34 +2074,56 @@ async fn stage_platform_builds(
     let led_by = patches
         .iter()
         .position(|patch| patch.record.uuid == record.uuid);
+    // The fix a platform's patch belongs to, as its reference says: the
+    // patch it was built from, or itself. A platform's patch stands alone
+    // when the fix has no patch of the ruby gem to be built from (a change
+    // in the code only that platform's gem holds, as a `java` gem's jar).
+    let fix_of =
+        |patch: &GemBuildPatch<'_>, reference: &ServiceArtifact<ServedArtifacts>| match reference {
+            ServiceArtifact::Ready(served) => Some(
+                served
+                    .rebuilt_from_uuid
+                    .clone()
+                    .filter(|source| !source.is_empty())
+                    .unwrap_or_else(|| patch.record.uuid.clone()),
+            ),
+            _ => None,
+        };
     // A lead whose own reference is not ready (its gem is still being
     // built, say) is that platform's problem alone: the fix is then what
     // the first ready platform names, and each platform is judged by it.
-    let named = |reference: &ServiceArtifact<ServedArtifacts>| match reference {
-        ServiceArtifact::Ready(served) => served.rebuilt_from_uuid.clone(),
-        _ => None,
-    };
     let fix: Option<String> = match led_by {
         None => Some(record.uuid.clone()),
-        Some(lead) => named(&references[lead]).or_else(|| references.iter().find_map(named)),
+        Some(lead) => fix_of(&patches[lead], &references[lead]).or_else(|| {
+            patches
+                .iter()
+                .zip(&references)
+                .find_map(|(patch, reference)| fix_of(patch, reference))
+        }),
     };
     let mut missing: Vec<(&str, String)> = Vec::new();
     let mut ready: Vec<&str> = Vec::new();
     for (patch, reference) in patches.iter().zip(references) {
+        let named = fix_of(patch, &reference);
         let why = match reference {
-            ServiceArtifact::Ready(served) => match served.rebuilt_from_uuid.as_deref() {
-                Some(source) if Some(source) == fix.as_deref() => (!served
-                    .has(GEM_STUB_ARTIFACT_KIND))
+            ServiceArtifact::Ready(served) if named == fix => (!served.has(GEM_STUB_ARTIFACT_KIND))
                 .then(|| "its patch serves no stub gemspec".to_string()),
-                Some(source) => Some(format!(
-                    "its patch {} belongs to another fix (it was built from {source})",
-                    patch.record.uuid
-                )),
-                None => Some(format!(
-                    "its patch {} was not built from this fix's patch",
-                    patch.record.uuid
-                )),
-            },
+            ServiceArtifact::Ready(served) => Some(
+                match served
+                    .rebuilt_from_uuid
+                    .as_deref()
+                    .filter(|source| !source.is_empty())
+                {
+                    Some(source) => format!(
+                        "its patch {} belongs to another fix (it was built from {source})",
+                        patch.record.uuid
+                    ),
+                    None => format!(
+                        "its patch {} was not built from this fix's patch",
+                        patch.record.uuid
+                    ),
+                },
+            ),
             ServiceArtifact::Pending => Some("its patched gem is still being built".to_string()),
             ServiceArtifact::Unavailable(reason) => {
                 Some(format!("its patched gem is not available ({reason})"))
@@ -17269,6 +17291,116 @@ mod tests {
                     "`x86_64-linux-gnu`: its patch {} belongs to another fix (it was built from \
                      {UUID_B})",
                     records[1].1.uuid
+                )),
+                "{detail}"
+            );
+            assert_eq!(ts::tree_snapshot(&root), before);
+        }
+
+        /// [`served`] for a patch that stands alone: its reference names
+        /// no patch it was built from.
+        fn served_alone(platform: &'static str) -> Served {
+            Served {
+                built_from: Some(""),
+                ..served(platform)
+            }
+        }
+
+        /// A platform's patch that stands alone is its own fix: the fix has
+        /// no patch of the ruby gem (a change in the code only that
+        /// platform's gem holds, as a `java` gem's jar). A lock that names
+        /// that one platform is vendored through it.
+        #[tokio::test]
+        async fn a_platform_patch_that_stands_alone_is_vendored_for_its_one_platform() {
+            const LEAD: &str = "pkg:gem/nokogiri@1.18.10?platform=arm64-darwin";
+            let darwin_only = |text: String| {
+                text.replace(
+                    "    nokogiri (1.18.10-x86_64-linux-gnu)\n      racc (~> 1.4)\n",
+                    "",
+                )
+                .replace("  arm64-darwin\n  x86_64-linux-gnu\n", "  arm64-darwin\n")
+            };
+            let (_tmp, root, record) = project(&darwin_only(lock(None))).await;
+            let (_server, cfg) = service(UUID, &[served_alone(DARWIN)]).await;
+            let records = build_records(&record);
+            let lead = &records[0].1;
+            assert_eq!(records[0].0, DARWIN);
+            let builds = [GemBuildPatch {
+                platform: DARWIN,
+                record: lead,
+            }];
+            let outcome = vendor_as(
+                LEAD,
+                &root,
+                &not_installed(&root),
+                lead,
+                &builds,
+                &cfg,
+                false,
+            )
+            .await;
+            let (result, entry, _) = unwrap_done(outcome);
+            assert!(result.success, "{:?}", result.error);
+            let entry = entry.expect("a ledger entry");
+            assert_eq!(entry.uuid, lead.uuid, "named after the platform's patch");
+            assert_eq!(entry.gem_tree_platforms(), [DARWIN]);
+            assert_eq!(
+                text(root.join(GEMFILE_LOCK)).await,
+                darwin_only(vendored(&rel(&lead.uuid), None))
+            );
+        }
+
+        /// Two platforms' patches that each stand alone are two fixes:
+        /// nothing says they are of one, so their trees are never mixed.
+        #[tokio::test]
+        async fn platform_patches_that_each_stand_alone_are_not_one_fix() {
+            const LEAD: &str = "pkg:gem/nokogiri@1.18.10?platform=arm64-darwin";
+            let (_tmp, root, record) = project(&lock(None)).await;
+            let (_server, cfg) = service(UUID, &[served_alone(DARWIN), served_alone(LINUX)]).await;
+            let records = build_records(&record);
+            let builds: Vec<GemBuildPatch<'_>> = records
+                .iter()
+                .map(|(platform, record)| GemBuildPatch { platform, record })
+                .collect();
+            let before = ts::tree_snapshot(&root);
+            let outcome = vendor_as(
+                LEAD,
+                &root,
+                &not_installed(&root),
+                &records[0].1,
+                &builds,
+                &cfg,
+                false,
+            )
+            .await;
+            let (code, detail) = unwrap_refused(outcome);
+            assert_eq!(code, "vendor_prebuilt_platform_pending", "{detail}");
+            assert!(
+                detail.contains(&format!(
+                    "(`x86_64-linux-gnu`: its patch {} was not built from this fix's patch; \
+                     `arm64-darwin` has one)",
+                    records[1].1.uuid
+                )),
+                "{detail}"
+            );
+            assert_eq!(ts::tree_snapshot(&root), before);
+        }
+
+        /// A platform's patch that stands alone is no build of the ruby
+        /// gem's patch either: a fix led by that patch waits for it.
+        #[tokio::test]
+        async fn a_platform_patch_that_stands_alone_is_no_build_of_the_source_patch() {
+            let (_tmp, root, record) = project(&lock(None)).await;
+            let (_server, cfg) = service(UUID, &[served(DARWIN), served_alone(LINUX)]).await;
+            let before = ts::tree_snapshot(&root);
+            let (code, detail) =
+                unwrap_refused(vendor(&root, &not_installed(&root), &record, &cfg, false).await);
+            assert_eq!(code, "vendor_prebuilt_platform_pending", "{detail}");
+            assert!(
+                detail.contains(&format!(
+                    "(`x86_64-linux-gnu`: its patch {} was not built from this fix's patch; \
+                     `arm64-darwin` has one)",
+                    build_uuid(UUID, LINUX)
                 )),
                 "{detail}"
             );
