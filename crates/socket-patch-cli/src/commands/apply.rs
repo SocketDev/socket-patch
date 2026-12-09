@@ -3629,6 +3629,17 @@ async fn other_project_gem_copies(
     if !lock_read && checkouts.is_empty() {
         return Vec::new();
     }
+    // The versions the lock lists each gem at: a copy of any other version
+    // in the project's own Bundler path is one the project moved off
+    // (#2565).
+    let locked = crate::ecosystem_dispatch::gem_locked_versions(&common.cwd)
+        .await
+        .unwrap_or_default();
+    let locked_instead =
+        |purl: &str| crate::ecosystem_dispatch::gem_versions_locked_instead(&locked, purl);
+    let stores = RubyCrawler::discover_bundle_stores(&common.cwd)
+        .await
+        .stores;
     let mut found = crate::ecosystem_dispatch::find_all_packages_for_rollback(
         &partition_purls(&candidates, None),
         &common.crawler_options(),
@@ -3683,16 +3694,58 @@ async fn other_project_gem_copies(
                         &source.remote
                     )),
                 ),
-                None => format!(
-                    "gem-env home copy at {} was not patched: Bundler does not load this \
-                     project's gems from that gem home, and the project's lock does not \
-                     list the gem, so it belongs to another project. {remedy}",
-                    path.display()
-                ),
+                None => match locked_instead(&purl) {
+                    Some(versions) => {
+                        let in_store = stores.iter().any(|store| path.starts_with(store));
+                        replaced_gem_version_detail(&purl, &path, versions, in_store, &remedy)
+                    }
+                    None => format!(
+                        "gem-env home copy at {} was not patched: Bundler does not load this \
+                         project's gems from that gem home, and the project's lock does not \
+                         list the gem, so it belongs to another project. {remedy}",
+                        path.display()
+                    ),
+                },
             };
             Some(OtherProjectCopy { purl, detail })
         })
         .collect()
+}
+
+/// Why the copy of the gem `purl` at `path` was not patched, when the
+/// project's lock lists the gem at `versions` and not at the purl's own.
+/// A copy in the project's own Bundler path (`in_store`) is one
+/// `bundle install` left behind when the lock moved to another version;
+/// one in a `gem env` home is another project's.
+fn replaced_gem_version_detail(
+    purl: &str,
+    path: &Path,
+    versions: &std::collections::BTreeSet<String>,
+    in_store: bool,
+    remedy: &str,
+) -> String {
+    let name = crate::ecosystem_dispatch::gem_name(purl).unwrap_or_default();
+    // The versions are text from the lock.
+    let versions: Vec<String> = versions
+        .iter()
+        .map(|version| crate::ui::printable(version))
+        .collect();
+    let versions = versions.join(", ");
+    let copy = path.display();
+    if in_store {
+        format!(
+            "the copy at {copy} was not patched: the project's lock resolves {name} at \
+             {versions}, so Bundler loads that version and never this copy. `bundle install` \
+             leaves the copy of a version the project moved off in place, and nothing the \
+             project runs holds it. {remedy}"
+        )
+    } else {
+        format!(
+            "gem-env home copy at {copy} was not patched: Bundler does not load this \
+             project's gems from that gem home, and the project's lock resolves {name} at \
+             {versions}, so the copy belongs to another project. {remedy}"
+        )
+    }
 }
 
 /// One gem-env fallback-home copy the fan-out skipped best-effort (a

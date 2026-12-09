@@ -5715,11 +5715,21 @@ no other:
   (`bundle clean` removes it), and a shared gem home can hold another project's. `apply` leaves
   such a copy alone, and `apply --check` and `vex` don't count it. A patch is for the registry
   release, so the code the project runs from the fork or the directory is not patched.
+- With a `path`, a copy of a gem version that `Gemfile.lock` no longer lists is not loaded
+  either. When the lock moves a gem to another version, `bundle install` installs the new version
+  and leaves the old copy in the path (`bundle clean` removes it), and Bundler loads the version
+  the lock lists. `apply` leaves the old copy alone, and `apply --check` and `vex` don't count
+  it. This applies when the lock lists the gem at other versions only. A copy stays a copy
+  `apply` patches when the lock doesn't list the gem at all, when the lock has a merge conflict,
+  and when another lock of the project lists the version (`gemfiles/*.gemfile.lock` from
+  Appraisal, a `Gemfile.next.lock`, a nested project's `Gemfile.lock`, up to three directories
+  down), because a run under that gemfile loads it. In a shared gem
+  home every copy is still patched, as above.
 
 An agent-mode scan, and `get` by package name or by advisory, select patches by the same rule. A
-gem whose only copy is a registry release of a git or path gem is not installed for this
-project: the scan doesn't report it, a name finds no package, and an advisory skips that version
-as not installed. A gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
+gem whose only copy is a registry release of a git or path gem, or the leftover copy of a
+version the lock no longer lists, is not installed for this project: the scan doesn't report it,
+a name finds no package, and an advisory skips that version as not installed. A gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
 it, the scan reports it as not installed yet and records nothing, as it does when no gem home
 holds it. Otherwise the scan doesn't report it, a name finds no package, and an advisory skips
 that version as not installed. (`get --save-only` only records a patch, so it still finds the gem
@@ -5752,6 +5762,13 @@ path source, and reported the vulnerability fixed. `apply` skips such a record w
 that names the copy, the lock section and the same `socket-patch rollback <purl>` command (`1 not
 applicable`, exit 0). The command restores the copy if it still holds the patch and removes the
 patch from the manifest.
+
+Releases up to 5.2.0 also patched the leftover copy of a gem version the lock no longer lists,
+and `vex` attested the old version. `apply` skips such a record with a warning that names the
+copy, the version the lock resolves and the same `socket-patch rollback <purl>` command (`1 not
+applicable`, exit 0). `apply --check` calls the record stale and names that command too. Once
+`bundle clean` has removed the copy, the record is an ordinary stale patch, and `scan --prune`
+removes it.
 
 A shared copy that such a release patched beside the project's own copy of the same gem stays
 patched after the upgrade, and `apply` doesn't mention it. To restore it, run
