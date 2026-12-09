@@ -13090,6 +13090,95 @@ mod tests {
         }
     }
 
+    /// #2614: the options check reads the line the plan rewrites, whatever
+    /// stands above it. Here that is Ruby that prints a message with an
+    /// apostrophe (a `%( … )` string or a heredoc after a command call),
+    /// and code the declaration reader cannot follow (an apostrophe as a
+    /// character literal after a command call).
+    #[tokio::test]
+    async fn a_trailing_options_hash_below_a_message_is_refused_not_dropped() {
+        for head in [
+            "puts %(Don't run bundler as root)\n",
+            "warn <<MSG\nDon't run bundler as root\nMSG\n",
+            "abort %(Don't) if ENV[\"NOPE\"]\n",
+            "puts ?' if ENV[\"QUOTE\"]\n",
+        ] {
+            for decl in [
+                "gem \"rack\", \"~> 3.1\", { require: false }",
+                "gem \"rack\", \"~> 3.1\", OPTS",
+            ] {
+                let gemfile = format!(
+                    "source \"https://rubygems.org\"\n\nOPTS = {{ require: false, group: :web }}\n{head}{decl}\n"
+                );
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+                let (code, detail) =
+                    unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+                assert_eq!(code, "gemfile_declaration_not_editable", "{head:?} {decl}");
+                assert!(detail.contains("options"), "{head:?} {decl}: {detail}");
+                assert!(!root.join(".socket").exists(), "{head:?} {decl}");
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    gemfile,
+                    "{head:?} {decl}: the Gemfile is untouched"
+                );
+            }
+        }
+    }
+
+    /// The options check reads every declaration the reader lists for the
+    /// gem, not the first: the one the line grammar rewrites may come
+    /// second (the first here shares its line with other code, so the line
+    /// grammar does not take it).
+    #[test]
+    fn the_options_check_reads_every_declaration_of_the_gem() {
+        let gemfile = "source \"https://rubygems.org\"\n\nx = 1; gem \"rack\", \"~> 3.1\" if false\ngem \"rack\", \"~> 3.1\", { require: false }\n";
+        assert!(
+            matches!(
+                plan_gemfile_edit(gemfile, "rack", "3.2.6", &copy_rel()),
+                Ok(GemfilePlan::Rewrite { line: 3, .. })
+            ),
+            "premise: the plan rewrites the second call"
+        );
+        let refusal = options_hash_refusal(gemfile, LOCK_DIRECT, "rack");
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|why| why.contains("is a hash")),
+            "{refusal:?}"
+        );
+    }
+
+    /// A Gemfile that no longer holds the wired line has converged unless
+    /// a line of CODE points the gem at a path or a source: the same line
+    /// as text (#2582) declares nothing.
+    #[test]
+    fn a_path_line_that_is_text_does_not_keep_the_lock_wired() {
+        let written = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        let elsewhere = "gem \"rack\", path: \"../rack\"";
+        let head = "source \"https://rubygems.org\"\n\ngem \"rack\", \"~> 3.1\"\n";
+        for (what, twin) in [
+            ("=begin block", format!("=begin\n{elsewhere}\n=end\n")),
+            ("heredoc", format!("NOTE = <<TEXT\n{elsewhere}\nTEXT\n")),
+            ("data section", format!("__END__\n{elsewhere}\n")),
+        ] {
+            assert!(
+                matches!(
+                    gemfile_left_without_our_line(&format!("{head}{twin}"), &written),
+                    RecordRevert::Done
+                ),
+                "{what}"
+            );
+        }
+        // The same line as code is drift.
+        assert!(matches!(
+            gemfile_left_without_our_line(
+                &format!("source \"https://rubygems.org\"\n\n{elsewhere}\n"),
+                &written
+            ),
+            RecordRevert::Drifted
+        ));
+    }
+
     /// #2518 (and #847): a last argument that is not a literal is still a
     /// version requirement, dropped for the exact pin, when the lock shows
     /// one requirement for each positional argument; and options written

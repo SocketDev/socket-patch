@@ -2419,6 +2419,17 @@ fn gem_vendor_refuses_a_trailing_options_hash() {
             "source \"https://rubygems.org\"\n\nOPTS = { require: false, group: :web }\ngem \"rack\", \"~> 3.1\", OPTS\n",
             "not loaded | [:web] | []",
         ),
+        // #2614: the same below Ruby that prints a message with an
+        // apostrophe, as a `%( … )` string and as a heredoc after a
+        // command call.
+        (
+            "source \"https://rubygems.org\"\n\nputs %(Don't run bundler as root) if ENV[\"WARN_ROOT\"]\ngem \"rack\", \"~> 3.1\", { require: false }\n",
+            "not loaded | [:default] | []",
+        ),
+        (
+            "source \"https://rubygems.org\"\n\nOPTS = { require: false, group: :web }\nwarn <<MSG if ENV[\"WARN_ROOT\"]\nDon't run bundler as root\nMSG\ngem \"rack\", \"~> 3.1\", OPTS\n",
+            "not loaded | [:web] | []",
+        ),
     ] {
         let Some((_tmp, proj, _bundler, purl)) = staged_rack_project("options hash") else {
             return;

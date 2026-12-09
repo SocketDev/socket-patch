@@ -697,6 +697,66 @@ mod tests {
         );
     }
 
+    /// #2614: a `%`-literal or a heredoc that is the argument of a command
+    /// call is not code, so an apostrophe in it opens no string and the
+    /// lines below it stay code.
+    #[test]
+    fn a_literal_after_a_command_call_is_masked() {
+        for (text, want) in [
+            (
+                "puts %(Don't run)\ngem \"rack\"\n",
+                "puts %(xxxxxxxxx)\ngem \"xxxx\"\n",
+            ),
+            (
+                "abort %q{Don't} if ENV[\"NOPE\"]\ngem \"rack\"\n",
+                "abort %q{xxxxx} if ENV[\"xxxx\"]\ngem \"xxxx\"\n",
+            ),
+            (
+                "Kernel.warn %w[don't run]\ngem \"rack\"\n",
+                "Kernel.warn %w[xxxxxxxxx]\ngem \"xxxx\"\n",
+            ),
+            (
+                "warn <<MSG\nDon't run\nMSG\ngem \"rack\"\n",
+                "warn <<MSG\n         \n   \ngem \"xxxx\"\n",
+            ),
+            (
+                "raise <<MSG if root?\nDon't run\nMSG\ngem \"rack\"\n",
+                "raise <<MSG if root?\n         \n   \ngem \"xxxx\"\n",
+            ),
+        ] {
+            assert_eq!(masked_source(text), want, "{text:?}");
+        }
+    }
+
+    /// The other reading of the same bytes: a modulo or an append after a
+    /// local variable, a number or a value, and an operator with a space
+    /// after it or none before it. What follows stays code.
+    #[test]
+    fn an_operator_after_a_value_is_not_a_literal() {
+        for text in [
+            "n = 7\nm = n %(3) + 1\ngem 'rack'\n",
+            "n ||= 7\nputs n %(3)\ngem 'rack'\n",
+            "[7].each { |n, m| puts n %(3) + m %(2) }\ngem 'rack'\n",
+            "[7].each do |n|\n  puts n %(3)\nend\ngem 'rack'\n",
+            "m = 7 %(3)\ngem 'rack'\n",
+            "m = @n %(3) + $n %(2)\ngem 'rack'\n",
+            "puts n % (3)\ngem 'rack'\n",
+            "puts n%(3)\ngem 'rack'\n",
+            "n %= 3\ngem 'rack'\n",
+            "list = []\nlist <<item\ngem 'rack'\n",
+            "list = []\nlist << item\ngem 'rack'\n",
+            "puts << item\ngem 'rack'\n",
+            "class <<self\nend\ngem 'rack'\n",
+        ] {
+            let masked = masked_source(text);
+            assert_eq!(
+                masked,
+                text.replace("'rack'", "'xxxx'"),
+                "{text:?}: every byte is code"
+            );
+        }
+    }
+
     /// A block's source call is recorded with the frame it opens.
     #[test]
     fn block_stack_names_the_source_call_of_a_block() {

@@ -25375,6 +25375,69 @@ mod tests {
         }
     }
 
+    /// #2614: Ruby that prints a message with an apostrophe above a
+    /// declaration (a `%( … )` string or a heredoc after a command call)
+    /// hides nothing below it: the declaration gains the option, a
+    /// transitive gem gets its line, and a `gem` line in the message is
+    /// text.
+    #[test]
+    fn gemfile_below_a_printed_message_is_read_as_ruby_reads_it() {
+        let direct = gem_lock_resolving(&[("rack", "2.2.3", &[])], &["rack (= 2.2.3)"]);
+        let transitive = gem_lock_resolving(
+            &[
+                ("rack", "2.2.3", &[]),
+                ("sinatra", "2.1.0", &["rack (~> 2.2)"]),
+            ],
+            &["sinatra"],
+        );
+        for head in [
+            "puts %(Don't run bundler as root)\n",
+            "warn <<MSG\nDon't run bundler as root\nMSG\n",
+            "puts <<MSG\ngem \"rack\", path: \"../rack\"\nMSG\n",
+        ] {
+            let gemfile =
+                format!("source \"https://rubygems.org\"\n\n{head}gem \"rack\", \"2.2.3\"\n");
+            let (out, locked, r) = gem_redirect(&gemfile, &direct, gem_override("rack", "2.2.3"));
+            assert_eq!(
+                out,
+                format!(
+                    "source \"https://rubygems.org\"\n\n{head}gem \"rack\", \"2.2.3\", source: \"{GEM_TEST_URL}\"\n"
+                ),
+                "{head:?}: {:?}",
+                r.warnings
+            );
+            assert!(locked.contains("  rack (= 2.2.3)!\n"), "{head:?}: {locked}");
+
+            let gemfile = format!("source \"https://rubygems.org\"\n\n{head}gem \"sinatra\"\n");
+            let (out, locked, r) =
+                gem_redirect(&gemfile, &transitive, gem_override("rack", "2.2.3"));
+            assert_eq!(
+                out,
+                format!(
+                    "{gemfile}\ngem \"rack\", \"2.2.3\", source: \"{GEM_TEST_URL}\", require: false \
+                     # added by socket-patch (transitive dependency)\n"
+                ),
+                "{head:?}: {:?}",
+                r.warnings
+            );
+            assert!(locked.contains("  rack (= 2.2.3)!\n"), "{head:?}: {locked}");
+        }
+
+        // An `end` in a heredoc does not close the `source … do` block the
+        // declaration stands in: the block still refuses it.
+        let gemfile = "source \"https://rubygems.org\"\n\nsource \"https://gems.example.com\" do\n  puts <<MSG\nthe end\nMSG\n  gem \"rack\", \"2.2.3\"\nend\n";
+        let (out, locked, r) = gem_redirect(gemfile, &direct, gem_override("rack", "2.2.3"));
+        assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.files);
+        assert_eq!((out.as_str(), locked.as_str()), (gemfile, direct.as_str()));
+        assert!(
+            r.warnings[0]
+                .detail
+                .contains("inside a `source … do` block"),
+            "{:?}",
+            r.warnings
+        );
+    }
+
     /// A declaration that cannot take the option is refused with the reason
     /// and a remedy, and neither file is touched.
     #[test]
