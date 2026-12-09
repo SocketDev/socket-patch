@@ -122,3 +122,4 @@ Moved from state/pip.md on 2026-11-26 when the state file was compacted. Search 
 - v5 has no `setup` command / `.pth` startup hook, so that focus area is obsolete (moved here from the state file, 2026-12-06).
 - An agent mock without a `/patches/blob/<sha>` route gives "Before blob could not be downloaded": a harness gap (moved here from the state file, 2026-12-06).
 - The agent stale-patch check (#2515) counts only the root `requirements.txt` (and its `-r` includes) as PyPI lock evidence. A sibling `requirements-py38.txt` pin doesn't stop a record being called stale: by design (`governing_locks.rs` PYPI_REQUIREMENTS). 2026-12-08.
+- Agent mode with no venv patches every same-version copy on the project interpreter's path, including an apt copy in `/usr/lib/python3/dist-packages` shadowed by a user-site copy; `rollback -g` restores both. Same class as the `--system-site-packages` base-copy entry (2026-12-09).
