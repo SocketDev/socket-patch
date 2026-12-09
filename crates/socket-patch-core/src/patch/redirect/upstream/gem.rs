@@ -2356,6 +2356,87 @@ mod tests {
         assert_eq!(next_lock.as_deref(), Some(lock.as_str()));
     }
 
+    /// #2614: the undo finds the `source:` option socket-patch wrote below
+    /// Ruby that prints a message with an apostrophe (a `%( … )` string or
+    /// a heredoc after a command call), added to the Gemfile after the
+    /// scan, and gives the pair back byte for byte.
+    #[tokio::test]
+    async fn redirect_below_a_printed_message_round_trips_through_restore() {
+        let client = super::super::UpstreamClient::new(true);
+        let upstream_sha = "2".repeat(64);
+        client
+            .seed_rubygems_sha256("rails", "7.0.0", &upstream_sha)
+            .await;
+        let ctx = ctx_with(&client);
+        let head = "source \"https://rubygems.org\"\n\n";
+        let decl = "gem \"rails\", \"~> 7.0\"\n";
+        let lock = format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rails (7.0.0)\n\nPLATFORMS\n  \
+             ruby\n\nDEPENDENCIES\n  rails (~> 7.0)\n\nCHECKSUMS\n  rails (7.0.0) \
+             sha256={upstream_sha}\n\nBUNDLED WITH\n   4.0.17\n"
+        );
+        let files = BTreeMap::from([
+            ("Gemfile".to_string(), format!("{head}{decl}")),
+            ("Gemfile.lock".to_string(), lock.clone()),
+        ]);
+        let r = crate::patch::redirect::rewrite_registry_redirect(
+            &files,
+            &[crate::patch::redirect::DepOverride {
+                ecosystem: "gem".into(),
+                name: "rails".into(),
+                namespace: None,
+                version: "7.0.0".into(),
+                token: "tok".into(),
+                patch_uuid: UUID.into(),
+                artifact_url: "https://patch.test/rails-7.0.0.gem".into(),
+                npm_registry_url: None,
+                registry_override: Some(crate::patch::redirect::RegistryOverride {
+                    kind: "rubygems-compact-index".into(),
+                    index_url: IDX.into(),
+                    identifiers: crate::patch::redirect::RegistryOverrideIdentifiers {
+                        name: "rails".into(),
+                        version: "7.0.0".into(),
+                        gem_checksum_sha256: Some("f".repeat(64)),
+                        ..Default::default()
+                    },
+                }),
+                integrity: Default::default(),
+            }],
+        );
+        let (hosted_manifest, hosted_lock) = (&r.files["Gemfile"], &r.files["Gemfile.lock"]);
+        let wired = hosted_manifest
+            .strip_prefix(head)
+            .expect("the declaration keeps its place");
+        assert!(wired.contains("source: "), "{wired}");
+        for message in [
+            "puts %(Don't run bundler as root)\n",
+            "warn <<MSG\nDon't run bundler as root\nMSG\n",
+        ] {
+            let edited = format!("{head}{message}{wired}");
+            let Restored {
+                lock: next_lock,
+                manifest: next_manifest,
+                ..
+            } = restore_one(
+                &gem(),
+                Some(hosted_lock),
+                Some(&edited),
+                "Gemfile",
+                &global_sources(&edited),
+                &ctx,
+            )
+            .await
+            .unwrap_or_else(|why| panic!("{message:?}: {why:?}"))
+            .expect("the redirect is found");
+            assert_eq!(
+                next_manifest.as_deref(),
+                Some(format!("{head}{message}{decl}").as_str()),
+                "{message:?}"
+            );
+            assert_eq!(next_lock.as_deref(), Some(lock.as_str()), "{message:?}");
+        }
+    }
+
     /// #1989: a gem reached only through a Bundler 4.1 `override …, with:`
     /// is transitive too. The lock keeps the parent's original edge, so no
     /// spec sub-line names it; the restore must still drop the appended

@@ -751,7 +751,7 @@ fn entry_ref(
         .map(|sri| LockIntegrity::Sri(sri.to_string()));
 
     if let Some(vref) = vendored {
-        if !npm_vendored_tarball_names(&vref, &purl) {
+        if !npm_vendored_tarball_names(&vref, name, version) {
             out.diag(
                 DIAG_REF_INVALID,
                 file,
@@ -2212,7 +2212,7 @@ fn finish_vendored(
     let Some(purl) = npm_purl(name, version) else {
         return invalid(out, "has unsafe name/version coordinates");
     };
-    if !npm_vendored_tarball_names(vref, &purl) {
+    if !npm_vendored_tarball_names(vref, name, version) {
         return invalid(
             out,
             &format!("names {purl} but its tarball is not that package's vendored npm tarball"),
@@ -2352,11 +2352,10 @@ mod tests {
     }
 
     /// A vendored `resolved` whose tarball name carries a `%` is not a
-    /// reference: the leaf-name check would decode it (`%6ceft-pad` reads
-    /// as `left-pad`), and whether the file a package manager opens is the
-    /// literal or the decoded one differs by package manager, so one rule
-    /// refuses it for all (`vendor_ref`). The uuid stays recognized, so a
-    /// ledger entry for it is dead.
+    /// reference: whether the file a package manager opens is the literal
+    /// or the decoded one differs by package manager, so one rule refuses
+    /// it for all (`vendor_ref`). The uuid stays recognized, so a ledger
+    /// entry for it is dead.
     #[tokio::test]
     async fn percent_encoded_vendored_tarball_is_not_a_reference() {
         for (leaf, attested) in [
@@ -3906,6 +3905,165 @@ mod tests {
             "{:#?}",
             out.diagnostics
         );
+    }
+
+    /// REGRESSION (#2539): a vendored tarball is named after the entry the
+    /// writer rewired, `[@scope/]<name>-<version>.tgz`, and the reader holds
+    /// that name and version. Its file name was split by guess instead, at
+    /// the last `-` before a digit, so `left-pad-1.3.1-0.tgz` was read as
+    /// the package `left-pad-1.3.1` at `0`. The entry was then diagnosed as
+    /// wired to another package's tarball: `vex` omitted the package,
+    /// `vendor --check` called the dependency removed and `scan --prune`
+    /// reverted the patch. `npm version prerelease` writes `1.3.1-0`, and
+    /// React publishes `19.0.0-rc-66855b96-20241106`.
+    #[tokio::test]
+    async fn vendored_tarball_of_a_digit_led_prerelease_is_its_packages_tarball() {
+        let mut wrong: Vec<String> = Vec::new();
+        for (name, version) in [
+            ("left-pad", "1.3.0"),
+            ("left-pad", "1.3.1-rc.0"),
+            ("left-pad", "1.3.1-0"),
+            ("left-pad", "2.0.0-beta-3"),
+            ("react", "19.0.0-rc-66855b96-20241106"),
+            ("react", "0.0.0-experimental-4c12339ce-20240408"),
+            ("@scope/pkg", "2.0.0-beta-3"),
+        ] {
+            let purl = format!("pkg:npm/{name}@{version}");
+            let rel = format!(".socket/vendor/npm/{UUID_B}/{name}-{version}.tgz");
+
+            let npm = Project::new();
+            let node = format!("node_modules/{name}");
+            npm.write(
+                "package-lock.json",
+                lock_with_packages(serde_json::json!({
+                    "": { "name": "app", "version": "1.0.0" },
+                    node: {
+                        "version": version,
+                        "resolved": format!("file:{rel}"),
+                        "integrity": SRI,
+                    },
+                })),
+            );
+
+            // The lock `vendor` writes for pnpm 9 and newer, with the
+            // override declared in `package.json`. A scoped key is quoted.
+            let pnpm = Project::new();
+            let key = match name.starts_with('@') {
+                true => format!("'{name}@file:{rel}'"),
+                false => format!("{name}@file:{rel}"),
+            };
+            let selector = match name.starts_with('@') {
+                true => format!("'{name}@{version}'"),
+                false => format!("{name}@{version}"),
+            };
+            let dependency = match name.starts_with('@') {
+                true => format!("'{name}'"),
+                false => name.to_string(),
+            };
+            pnpm.write(
+                "pnpm-lock.yaml",
+                format!(
+                    "lockfileVersion: '9.0'\n\noverrides:\n  {selector}: file:{rel}\n\n\
+                     importers:\n\n  .:\n    dependencies:\n      {dependency}:\n        \
+                     specifier: file:{rel}\n        version: file:{rel}\n\npackages:\n\n  \
+                     {key}:\n    resolution: {{integrity: {SRI}, tarball: file:{rel}}}\n    \
+                     version: {version}\n\nsnapshots:\n\n  {key}: {{}}\n"
+                ),
+            );
+            let mut manifest = serde_json::json!({ "name": "app" });
+            manifest["dependencies"][name] = version.into();
+            manifest["pnpm"]["overrides"][format!("{name}@{version}")] =
+                format!("file:{rel}").into();
+            pnpm.write("package.json", manifest.to_string());
+
+            for (lock, p) in [("package-lock.json", &npm), ("pnpm-lock.yaml", &pnpm)] {
+                let out = run(p).await;
+                let refs: Vec<_> = out
+                    .refs
+                    .iter()
+                    .map(|r| (r.purl.as_str(), r.uuid.as_str(), r.artifact_rel.as_deref()))
+                    .collect();
+                if refs != [(purl.as_str(), UUID_B, Some(rel.as_str()))]
+                    || !out.diagnostics.is_empty()
+                {
+                    let details: Vec<_> = out.diagnostics.iter().map(|d| &d.detail).collect();
+                    wrong.push(format!("{lock}, {purl}: refs {refs:?}, {details:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The other side of the same rule: an entry wired to anything but the
+    /// file the writer names after it is diagnosed and wires nothing. The
+    /// last three rows are names the guessing parser read as the entry's
+    /// own: it took a directory, cut a `?…` off as a purl qualifier and
+    /// trimmed a space.
+    #[tokio::test]
+    async fn vendored_tarball_named_after_another_release_is_not_a_ref() {
+        for (name, version, leaf) in [
+            // Another package at the same version.
+            ("left-pad", "1.3.1-0", "right-pad-1.3.1-0.tgz"),
+            // Its own release without, or with another, prerelease.
+            ("left-pad", "1.3.1-0", "left-pad-1.3.1.tgz"),
+            ("left-pad", "1.3.1-0", "left-pad-1.3.1-1.tgz"),
+            ("left-pad", "1.3.1", "left-pad-1.3.1-0.tgz"),
+            // A name that only ends like the entry's, and a version that is
+            // only the end of the file's.
+            ("pad", "1.3.1-0", "left-pad-1.3.1-0.tgz"),
+            ("left-pad", "0", "left-pad-1.3.1-0.tgz"),
+            // The scope is part of the name.
+            ("@scope/pkg", "2.0.0-beta-3", "pkg-2.0.0-beta-3.tgz"),
+            ("pkg", "2.0.0-beta-3", "@scope/pkg-2.0.0-beta-3.tgz"),
+            // Another spelling of the name.
+            ("left-pad", "1.3.0", "Left-Pad-1.3.0.tgz"),
+            // Not a tarball. The third row is the directory a vlt project
+            // vendors, which no npm or pnpm lock is wired to.
+            ("left-pad", "1.3.1-0", "left-pad-1.3.1-0"),
+            ("left-pad", "1.3.1-0", "left-pad-1.3.1-0.tgz/package"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0/node_modules/left-pad"),
+            // A file of another name beside the artifact.
+            ("left-pad", "1.3.0", "left-pad-1.3.0?x.tgz"),
+            ("left-pad", "1.3.0", "left-pad-1.3.0 .tgz"),
+        ] {
+            let case = format!("{name}@{version} wired to {leaf}");
+            let rel = format!(".socket/vendor/npm/{UUID_B}/{leaf}");
+            let npm = Project::new();
+            let node = format!("node_modules/{name}");
+            npm.write(
+                "package-lock.json",
+                lock_with_packages(serde_json::json!({
+                    "": { "name": "app", "version": "1.0.0" },
+                    node: {
+                        "version": version,
+                        "resolved": format!("file:{rel}"),
+                        "integrity": SRI,
+                    },
+                })),
+            );
+            let pnpm = Project::new();
+            let key = match name.starts_with('@') || leaf.starts_with('@') {
+                true => format!("'{name}@file:{rel}'"),
+                false => format!("{name}@file:{rel}"),
+            };
+            pnpm.write(
+                "pnpm-lock.yaml",
+                format!(
+                    "lockfileVersion: '9.0'\n\npackages:\n\n  {key}:\n    resolution: \
+                     {{integrity: {SRI}, tarball: file:{rel}}}\n    version: {version}\n"
+                ),
+            );
+            for (lock, p) in [("package-lock.json", &npm), ("pnpm-lock.yaml", &pnpm)] {
+                let out = run(p).await;
+                assert!(out.refs.is_empty(), "{lock}, {case}: {:#?}", out.refs);
+                assert!(
+                    out.diagnostics.iter().any(|d| d.code == DIAG_REF_INVALID
+                        && d.detail.contains("not that package's vendored npm tarball")),
+                    "{lock}, {case}: {:#?}",
+                    out.diagnostics
+                );
+            }
+        }
     }
 
     /// npm and pnpm read a `file:` spec as a LITERAL path:

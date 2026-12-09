@@ -476,8 +476,8 @@ const LANDED_PIN_ADVISORIES: &[&str] = &[
 /// wired outside the root file, a uv entry pinned down from another locked
 /// version, a Poetry 0.x lock); a rewriter warning naming the package; the
 /// rewrite's first warning (a lock-level refusal names no package),
-/// skipping [`LANDED_PIN_ADVISORIES`] and the uv < 0.5.6 advisories; else
-/// [`NOT_PINNED`].
+/// skipping [`LANDED_PIN_ADVISORIES`], the uv < 0.5.6 advisories and the
+/// pnpm env document warnings; else [`NOT_PINNED`].
 async fn explain(
     root: &std::path::Path,
     entry: &VendorEntry,
@@ -489,11 +489,15 @@ async fn explain(
     }
     // The uv < 0.5.6 advisories ride on a pin that landed, and their
     // wording ("wheel", "uv", "sync") can read as another package's name,
-    // so neither pass may pick one.
+    // so neither pass may pick one. Nor one of the pnpm env document
+    // warnings, which speak of a config dependency ("config", "registry").
     let candidates = || {
+        use socket_patch_core::patch::redirect::{
+            PNPM_ENV_DOCUMENT_WARNINGS, UV_OLD_RELEASE_ADVISORIES,
+        };
         warnings.iter().filter(|w| {
-            !socket_patch_core::patch::redirect::UV_OLD_RELEASE_ADVISORIES
-                .contains(&w.code.as_str())
+            !UV_OLD_RELEASE_ADVISORIES.contains(&w.code.as_str())
+                && !PNPM_ENV_DOCUMENT_WARNINGS.contains(&w.code.as_str())
         })
     };
     if let Some(w) = dep.and_then(|dep| candidates().find(|w| names_package(&w.detail, &dep.name)))
@@ -692,6 +696,47 @@ mod tests {
                 .map(|code| RewriteWarning {
                     code: code.to_string(),
                     detail: "uv.lock: repointed at the hosted wheel; uv sync".into(),
+                })
+                .collect();
+        let root = std::path::Path::new(".");
+        assert_eq!(
+            explain(root, &entry, Some(&dep), &warnings).await.0,
+            NOT_PINNED
+        );
+    }
+
+    /// #2592: nor do the warnings about another release's copy in the env
+    /// document of a pnpm lock, which say "config", "registry" and "patch".
+    #[tokio::test]
+    async fn pnpm_env_document_warnings_never_explain_a_skip() {
+        let entry: VendorEntry = serde_json::from_value(serde_json::json!({
+            "ecosystem": "npm",
+            "basePurl": "pkg:npm/config@1.0.0",
+            "uuid": "u1",
+            "artifact": { "path": ".socket/vendor/npm/u1/config.tgz" },
+            "wiring": [],
+        }))
+        .expect("minimal vendor entry");
+        let dep = socket_patch_core::patch::redirect::DepOverride {
+            ecosystem: "npm".into(),
+            name: "config".into(),
+            namespace: None,
+            version: "1.0.0".into(),
+            token: String::new(),
+            patch_uuid: "u1".into(),
+            artifact_url: String::new(),
+            npm_registry_url: None,
+            registry_override: None,
+            integrity: Default::default(),
+        };
+        let warnings: Vec<RewriteWarning> =
+            socket_patch_core::patch::redirect::PNPM_ENV_DOCUMENT_WARNINGS
+                .iter()
+                .map(|code| RewriteWarning {
+                    code: code.to_string(),
+                    detail: "ajv@8.0.0 is locked in the env document of pnpm-lock.yaml (a pnpm \
+                             config dependency); the registry's bytes; a hosted patch"
+                        .into(),
                 })
                 .collect();
         let root = std::path::Path::new(".");

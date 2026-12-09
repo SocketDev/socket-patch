@@ -7107,6 +7107,16 @@ fn pipenv_pylock_refusal(path: &str, dep: &DepOverride) -> RewriteWarning {
     }
 }
 
+/// The hosted pnpm warnings about a release the env document of a lock
+/// holds (#2592). They speak of that document, whatever the run did with
+/// the project's own entry, and their wording ("config", "registry",
+/// "patch") can read as another package's name, so a caller that looks
+/// for the warning that explains a package's refusal skips them.
+pub const PNPM_ENV_DOCUMENT_WARNINGS: [&str; 2] = [
+    crate::formats::pnpm::hosted::CONFIG_DEPENDENCY_UNPATCHED,
+    crate::formats::pnpm::hosted::CONFIG_DEPENDENCY_PINNED,
+];
+
 /// The hosted uv advisories for the two wiring shapes uv before 0.5.5 does
 /// not honour (#1569). They accompany a pin that landed, so a caller that
 /// counts or explains refusals skips them.
@@ -8695,37 +8705,19 @@ fn plan_gem_redirect(
             // options hash (`gem "rack", OPTS`): with an option after it,
             // bundler would read it as a version requirement instead, and
             // the Gemfile would no longer load. It is a requirement only
-            // when the lock shows one for every positional argument. That
-            // count holds only while each other argument is ONE requirement
-            // (a plain string, not an array of them) and no gemspec can
-            // have added a requirement of its own to the lock's entry.
-            if let Some(opaque) = decl.opaque_last(&gf) {
-                let positionals = decl.positionals().count();
-                let literals = decl
-                    .positionals()
-                    .filter(|arg| {
-                        arg.kind == ArgKind::Version
-                            && matches!(gf.as_bytes()[arg.start], b'"' | b'\'')
-                    })
-                    .count();
-                let requirements = entry_text
-                    .split_once(" (")
-                    .map_or(0, |(_, list)| list.split(", ").count());
-                let gemspec = crate::formats::gem::gemspec::gemspec_directives(&gf)
-                    .map_or(true, |directives| !directives.is_empty());
-                if literals + 1 != positionals || requirements != positionals || gemspec {
-                    return Err(refuse(
-                        "redirect_gem_unrecognized_declaration",
-                        gem_uneditable_detail(
-                            dep,
-                            gemfile_name,
-                            &format!(
-                                "its last argument `{opaque}` is not a literal, so it may be an \
-                                 options hash"
-                            ),
+            // when the lock shows one for every positional argument.
+            if let Some(opaque) = decl.unaccounted_last(&gf, entry_text) {
+                return Err(refuse(
+                    "redirect_gem_unrecognized_declaration",
+                    gem_uneditable_detail(
+                        dep,
+                        gemfile_name,
+                        &format!(
+                            "its last argument `{opaque}` is not a literal, so it may be an \
+                             options hash"
                         ),
-                    ));
-                }
+                    ),
+                ));
             }
             let original = gf[decl.start..decl.end].to_string();
             gf = declarations::with_source_option(&gf, decl, index_url);
@@ -25393,11 +25385,74 @@ mod tests {
         }
     }
 
+    /// #2614: Ruby that prints a message with an apostrophe above a
+    /// declaration (a `%( … )` string or a heredoc after a command call)
+    /// hides nothing below it: the declaration gains the option, a
+    /// transitive gem gets its line, and a `gem` line in the message is
+    /// text.
+    #[test]
+    fn gemfile_below_a_printed_message_is_read_as_ruby_reads_it() {
+        let direct = gem_lock_resolving(&[("rack", "2.2.3", &[])], &["rack (= 2.2.3)"]);
+        let transitive = gem_lock_resolving(
+            &[
+                ("rack", "2.2.3", &[]),
+                ("sinatra", "2.1.0", &["rack (~> 2.2)"]),
+            ],
+            &["sinatra"],
+        );
+        for head in [
+            "puts %(Don't run bundler as root)\n",
+            "warn <<MSG\nDon't run bundler as root\nMSG\n",
+            "puts <<MSG\ngem \"rack\", path: \"../rack\"\nMSG\n",
+        ] {
+            let gemfile =
+                format!("source \"https://rubygems.org\"\n\n{head}gem \"rack\", \"2.2.3\"\n");
+            let (out, locked, r) = gem_redirect(&gemfile, &direct, gem_override("rack", "2.2.3"));
+            assert_eq!(
+                out,
+                format!(
+                    "source \"https://rubygems.org\"\n\n{head}gem \"rack\", \"2.2.3\", source: \"{GEM_TEST_URL}\"\n"
+                ),
+                "{head:?}: {:?}",
+                r.warnings
+            );
+            assert!(locked.contains("  rack (= 2.2.3)!\n"), "{head:?}: {locked}");
+
+            let gemfile = format!("source \"https://rubygems.org\"\n\n{head}gem \"sinatra\"\n");
+            let (out, locked, r) =
+                gem_redirect(&gemfile, &transitive, gem_override("rack", "2.2.3"));
+            assert_eq!(
+                out,
+                format!(
+                    "{gemfile}\ngem \"rack\", \"2.2.3\", source: \"{GEM_TEST_URL}\", require: false \
+                     # added by socket-patch (transitive dependency)\n"
+                ),
+                "{head:?}: {:?}",
+                r.warnings
+            );
+            assert!(locked.contains("  rack (= 2.2.3)!\n"), "{head:?}: {locked}");
+        }
+
+        // An `end` in a heredoc does not close the `source … do` block the
+        // declaration stands in: the block still refuses it.
+        let gemfile = "source \"https://rubygems.org\"\n\nsource \"https://gems.example.com\" do\n  puts <<MSG\nthe end\nMSG\n  gem \"rack\", \"2.2.3\"\nend\n";
+        let (out, locked, r) = gem_redirect(gemfile, &direct, gem_override("rack", "2.2.3"));
+        assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.files);
+        assert_eq!((out.as_str(), locked.as_str()), (gemfile, direct.as_str()));
+        assert!(
+            r.warnings[0]
+                .detail
+                .contains("inside a `source … do` block"),
+            "{:?}",
+            r.warnings
+        );
+    }
+
     /// A declaration that cannot take the option is refused with the reason
     /// and a remedy, and neither file is touched.
     #[test]
     fn gemfile_declarations_that_cannot_take_the_option_are_refused_with_a_remedy() {
-        let cases: [(&str, &str, &str, &str); 12] = [
+        let cases: [(&str, &str, &str, &str); 14] = [
             (
                 "gem \"rack\", git: \"https://github.com/rack/rack\"",
                 "rack",
@@ -25457,6 +25512,18 @@ mod tests {
                 "rack",
                 "redirect_gem_unrecognized_declaration",
                 "its last line ends in the middle of an expression",
+            ),
+            (
+                "gem \"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end",
+                "rack",
+                "redirect_gem_unrecognized_declaration",
+                "the keyword `if` starts an expression among its arguments",
+            ),
+            (
+                "gem \"rack\", \"2.2.3\", :require => unless ENV[\"X\"] then false end",
+                "rack (= 2.2.3)",
+                "redirect_gem_unrecognized_declaration",
+                "the keyword `unless` starts an expression among its arguments",
             ),
             (
                 "%w[rack].each { |name| gem name }",

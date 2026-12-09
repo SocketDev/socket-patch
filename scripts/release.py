@@ -7,7 +7,8 @@ Stdlib-only, one file, so every workflow and routine can run it with a bare
   semver validate|compare|core   version grammar: X.Y.Z or X.Y.Z-rc.N only
   stamp <V> [--check]            offline, byte-deterministic version stamp
                                  (Cargo.toml, Cargo.lock, 15 npm manifests,
-                                 the npm wrapper lockfile)
+                                 the npm wrapper lockfile, the PyPI
+                                 pyproject.toml)
   npm-lock-check                 offline: the npm wrapper lockfile agrees with
                                  its package.json beyond the stamped versions
   next-version                   the version the next rc cut would get,
@@ -367,6 +368,25 @@ def _stamp_cargo_lock(text, version, members):
     return "".join(chunks)
 
 
+def _stamp_pyproject(text, version):
+    """The `[project] version` of pypi/socket-patch/pyproject.toml. An rc is
+    written as it is (`X.Y.Z-rc.N`), like every other site: the wheel builder
+    takes stable versions only."""
+    out, table, hits = [], None, 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        m = _TOML_HEADER.match(body)
+        if m:
+            table = m.group(1).strip()
+        elif table == "project" and re.match(r'^version\s*=\s*"[^"]*"\s*$', body):
+            line = re.sub(r'"[^"]*"', f'"{version}"', line, count=1)
+            hits += 1
+        out.append(line)
+    if hits != 1:
+        raise ReleaseError(f"pypi/socket-patch/pyproject.toml: expected exactly one [project] version, found {hits}")
+    return "".join(out)
+
+
 def _dump_json(obj):
     return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
 
@@ -435,6 +455,7 @@ def stamp_files(root, version):
         return _dump_json(obj)
 
     put(root / "npm" / "socket-patch" / "package-lock.json", stamp_npm_lock)
+    put(root / "pypi" / "socket-patch" / "pyproject.toml", lambda text: _stamp_pyproject(text, version))
     return changes
 
 

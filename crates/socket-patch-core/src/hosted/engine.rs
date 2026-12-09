@@ -4274,7 +4274,12 @@ fn pnpm_trust(
         .iter()
         .map(|o| npm_lock_url_needles(&o.artifact_url))
         .collect();
-    let present = groups_present(&pnpm_lock_texts, &groups);
+    // Of each lock, the project documents the confirmation probe reads.
+    let project_texts: Vec<&str> = pnpm_lock_texts
+        .iter()
+        .flat_map(|text| crate::formats::pnpm::grammar::project_documents(text))
+        .collect();
+    let present = groups_present(&project_texts, &groups);
     let mut hosts: Vec<&str> = npm_overrides
         .iter()
         .zip(present)
@@ -4846,7 +4851,7 @@ fn holds_trust_pin(
     overrides: &[DepOverride],
     owned: &crate::formats::pnpm::named_registries::Owned,
 ) -> bool {
-    use crate::formats::pnpm::PnpmLock;
+    use crate::formats::pnpm::{PnpmDocument, PnpmLock};
 
     let hosted = |tarball: &str| {
         overrides
@@ -4866,8 +4871,12 @@ fn holds_trust_pin(
             .and_then(|at| key[at..].split_once(':'))
             .is_some_and(|(registry, _)| owned.alias(registry))
     };
+    // The project documents alone: `trustLockfile` does not make pnpm
+    // take a tarball in its env document (#2592).
     texts.iter().any(|(_, text)| {
-        PnpmLock::parse(text).packages().iter().any(|package| {
+        let lock = PnpmLock::parse(text);
+        let mut project = lock.packages_of(PnpmDocument::Project);
+        project.any(|package| {
             let tarball = package.resolution.as_ref().and_then(|r| r.tarball());
             tarball.is_some_and(hosted) && !routed(package.key)
         })
@@ -6447,10 +6456,23 @@ fn confirm(
     // Gradle scripts, locks and owned files never confirm by substring: a
     // pasted snippet or a stale lock line pins nothing (the Gradle planner
     // decides its own uuids above the needles).
-    let needle_texts: Vec<&String> = final_texts
+    //
+    // Nor does the env document of a pnpm lock (config dependencies, the
+    // pinned package manager). The pnpm planner never repoints it, and a
+    // Socket URL a release before #2592 left there is one a current pnpm
+    // refuses to install, so of a pnpm lock only the project documents
+    // are searched.
+    let pnpm_locks = crate::formats::pnpm::plan::planned_locks(files);
+    let needle_texts: Vec<&str> = final_texts
         .iter()
         .filter(|(name, _)| !is_gradle_file(name))
-        .map(|(_, text)| *text)
+        .flat_map(|(name, text)| {
+            if pnpm_locks.iter().any(|lock| lock.as_str() == *name) {
+                crate::formats::pnpm::grammar::project_documents(text)
+            } else {
+                vec![text.as_str()]
+            }
+        })
         .collect();
     // Every non-substring rule decides a candidate outright; the rest are
     // confirmed by substring presence of their needles in the final texts.
@@ -8220,6 +8242,62 @@ mod tests {
             false,
         );
         assert_eq!(confirmed.len(), 1, "{confirmed:?}");
+    }
+
+    /// #2592: a hosted URL a release before it left in the env document of
+    /// a pnpm lock (a config dependency) confirms nothing: a current pnpm
+    /// refuses to install it. A pin in the lock's project document, or in
+    /// another lock of the project, still confirms.
+    #[test]
+    fn a_pnpm_env_document_url_alone_does_not_confirm_a_redirect() {
+        use crate::patch::redirect::Integrity;
+        let url = "https://patch.socket.dev/patch/npm/left-pad/1.3.0/tok/uuid/left-pad-1.3.0.tgz";
+        let candidate = Candidate {
+            purl: "pkg:npm/left-pad@1.3.0".into(),
+            dep: DepOverride {
+                ecosystem: "npm".into(),
+                name: "left-pad".into(),
+                namespace: None,
+                version: "1.3.0".into(),
+                token: "tok".into(),
+                patch_uuid: "uuid".into(),
+                artifact_url: url.into(),
+                npm_registry_url: None,
+                registry_override: None,
+                integrity: Integrity::default(),
+            },
+        };
+        let confirmed = |files: &BTreeMap<String, String>| {
+            confirm(
+                files,
+                &RewriteResult::default(),
+                std::slice::from_ref(&candidate),
+                false,
+            )
+            .len()
+        };
+        let pinned = format!(
+            "packages:\n\n  left-pad@1.3.0:\n    resolution: {{integrity: sha512-x, tarball: {url}}}\n"
+        );
+        let env = format!(
+            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies:\n      \
+             left-pad:\n        specifier: 1.3.0\n        version: 1.3.0\n\n{pinned}\n---\n"
+        );
+        let empty = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n";
+        for lock in [env.clone(), format!("{env}{empty}")] {
+            let mut files = BTreeMap::from([("pnpm-lock.yaml".to_string(), lock)]);
+            assert_eq!(confirmed(&files), 0, "{files:?}");
+            // Another lock of the project that pins the patch confirms it.
+            files.insert(
+                "package-lock.json".to_string(),
+                format!("{{\"resolved\": \"{url}\"}}"),
+            );
+            assert_eq!(confirmed(&files), 1, "{files:?}");
+        }
+        // So does the project document of the same lock.
+        let both = format!("{env}lockfileVersion: '9.0'\n\n{pinned}");
+        let files = BTreeMap::from([("pnpm-lock.yaml".to_string(), both)]);
+        assert_eq!(confirmed(&files), 1);
     }
 
     /// Review of #465: a hosted berry pin whose `resolutions` routing was

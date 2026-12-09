@@ -2353,6 +2353,12 @@ fn real_gem(lib: &str) -> Vec<u8> {
 /// [`real_gem`] built for `platform`: `ruby`, or the platform of a
 /// precompiled gem (`<name>-<version>-<platform>.gem`).
 fn real_gem_for(lib: &str, platform: &str) -> Vec<u8> {
+    real_gem_with(lib, platform, &[])
+}
+
+/// [`real_gem_for`] whose package tree also holds the files `added`, as
+/// `(path, text)`: what a patch that adds a file puts in the patched gem.
+fn real_gem_with(lib: &str, platform: &str, added: &[(&str, &str)]) -> Vec<u8> {
     use std::io::Write as _;
     fn gz(bytes: &[u8]) -> Vec<u8> {
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -2376,12 +2382,11 @@ fn real_gem_for(lib: &str, platform: &str) -> Vec<u8> {
          e2e\nbindir: bin\ndependencies: []\nexecutables: []\nextensions: []\nfiles:\n- \
          lib/stale_probe_gem.rb\nrequire_paths:\n- lib\nrubygems_version: 3.6.9\n"
     );
+    let mut data = vec![("lib/stale_probe_gem.rb", lib.as_bytes())];
+    data.extend(added.iter().map(|(path, text)| (*path, text.as_bytes())));
     tar_of(&[
         ("metadata.gz", &gz(metadata.as_bytes())),
-        (
-            "data.tar.gz",
-            &gz(&tar_of(&[("lib/stale_probe_gem.rb", lib.as_bytes())])),
-        ),
+        ("data.tar.gz", &gz(&tar_of(&data))),
     ])
 }
 
@@ -7868,6 +7873,185 @@ async fn vendored_scan_still_refuses_a_grouped_gem_that_is_not_patched() {
         assert!(
             !proj.join(".socket").join("vendor").exists(),
             "{case}: nothing is vendored"
+        );
+    }
+}
+
+// ── bootsnap's load path cache (#2605) ────────────────────────────────
+
+/// The file the patched gem of the bootsnap tests adds.
+const ADDED_FILE: &str = "lib/stale_probe_gem/guard.rb";
+
+/// The fixture project with a stale upstream install, its lock also
+/// holding `bootsnap` (when given), and a bootsnap load path cache from
+/// before the scan. Returns the gem dir and the cache file.
+fn bootsnap_project(proj: &Path, bootsnap: Option<&str>) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(proj).unwrap();
+    write_manifest_pair(proj);
+    if let Some(version) = bootsnap {
+        std::fs::write(
+            proj.join("Gemfile"),
+            format!(
+                "source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n\
+                 gem \"bootsnap\", \"{version}\", require: false\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Gemfile.lock"),
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    bootsnap ({version})\n      \
+                 msgpack (~> 1.2)\n    msgpack (1.7.2)\n    {DEP} ({DEP_VERSION})\n\n\
+                 PLATFORMS\n  ruby\n\nDEPENDENCIES\n  bootsnap (= {version})\n  \
+                 {DEP} (= {DEP_VERSION})\n\nBUNDLED WITH\n   2.5.22\n"
+            ),
+        )
+        .unwrap();
+    }
+    let gem_dir = install_real_gem(&project_home(proj), UPSTREAM_LIB);
+    let cache_dir = proj.join("tmp").join("cache").join("bootsnap");
+    // The compiled-code cache beside it goes by each file's mtime and size.
+    std::fs::create_dir_all(cache_dir.join("compile-cache-iseq")).unwrap();
+    let cache = cache_dir.join("load-path-cache");
+    std::fs::write(&cache, b"listed before the scan").unwrap();
+    (gem_dir, cache)
+}
+
+/// A patched gem of the fixture that adds [`ADDED_FILE`], served by the
+/// mock patch API and registry.
+async fn serve_gem_that_adds_a_file(server: &MockServer) {
+    let patched = real_gem_with(
+        PATCHED_LIB,
+        "ruby",
+        &[(ADDED_FILE, "# added by the patch\n")],
+    );
+    mount_api_for(server, None, &sha256_of(&patched)).await;
+    serve_patched_gem(server, patched).await;
+}
+
+/// #2605: the hosted refresh replaces the installed gem in the directory
+/// bootsnap listed before the scan. When the patched gem adds a file, a
+/// project on bootsnap 1.17.0 or older does not boot over that list, so
+/// the scan removes it and says so, as an agent-mode `apply` does.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_that_adds_a_file_removes_the_stale_bootsnap_cache() {
+    let server = MockServer::start().await;
+    serve_gem_that_adds_a_file(&server).await;
+    let uri = server.uri();
+    for bootsnap in ["1.16.0", "1.17.0"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, cache) = bootsnap_project(&proj, Some(bootsnap));
+
+        let (code, stdout, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{env}");
+        assert!(
+            gem_dir.join(ADDED_FILE).is_file(),
+            "the patch's file: {env}"
+        );
+        assert!(
+            !cache.exists(),
+            "bootsnap {bootsnap}: the list from before the scan is removed: {env}"
+        );
+        assert!(
+            cache.parent().unwrap().join("compile-cache-iseq").is_dir(),
+            "the compiled-code cache stays"
+        );
+        let warned = warnings_with_code(&env, "gem_bootsnap_cache_stale");
+        assert_eq!(warned.len(), 1, "{env}");
+        assert!(
+            warned[0].contains(&format!("the project's bootsnap {bootsnap}"))
+                && warned[0].contains(&format!("Removed {}", cache.display()))
+                && warned[0].contains("1.17.1 or later"),
+            "{warned:?}"
+        );
+        assert_eq!(env["status"], "success", "a warning, not a failure: {env}");
+
+        // A re-scan replaces nothing, so a cache bootsnap wrote since stays.
+        std::fs::write(&cache, b"listed after the scan").unwrap();
+        let (code, stdout, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+        assert!(cache.exists(), "{env}");
+        assert!(
+            warnings_with_code(&env, "gem_bootsnap_cache_stale").is_empty(),
+            "{env}"
+        );
+    }
+}
+
+/// The human run prints the same warning once, on stderr.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_that_adds_a_file_names_the_bootsnap_cache_in_human_output() {
+    let server = MockServer::start().await;
+    serve_gem_that_adds_a_file(&server).await;
+    let uri = server.uri();
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let (_, cache) = bootsnap_project(&proj, Some("1.17.0"));
+
+    let (code, _, stderr) = common::run_with_env(&proj, &scan_args(&proj, &uri, &[]), &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!cache.exists(), "{stderr}");
+    // A terminal-less run keeps one line per warning.
+    assert_eq!(
+        stderr.matches("the project's bootsnap 1.17.0").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("Removed {}", cache.display())),
+        "{stderr}"
+    );
+}
+
+/// The cache is left alone when nothing needs it gone: a bootsnap that
+/// falls back to Ruby's own lookup (1.17.1 and later), a lock without
+/// bootsnap, a patched gem that only changes a file, and a dry run.
+#[tokio::test(flavor = "multi_thread")]
+async fn refresh_keeps_a_bootsnap_cache_that_is_not_at_risk() {
+    let adds = MockServer::start().await;
+    serve_gem_that_adds_a_file(&adds).await;
+    let changes = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    mount_api_for(&changes, None, &sha256_of(&patched)).await;
+    serve_patched_gem(&changes, patched).await;
+
+    // `(case, server, bootsnap in the lock, extra flags, refreshed)`.
+    let cases: [(&str, &MockServer, Option<&str>, &[&str], bool); 4] = [
+        ("bootsnap 1.17.1", &adds, Some("1.17.1"), &[], true),
+        ("no bootsnap", &adds, None, &[], true),
+        ("a changed file only", &changes, Some("1.17.0"), &[], true),
+        ("a dry run", &adds, Some("1.17.0"), &["--dry-run"], false),
+    ];
+    for (case, server, bootsnap, extra, refreshed) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, cache) = bootsnap_project(&proj, bootsnap);
+        let uri = server.uri();
+        let mut flags = vec!["--json"];
+        flags.extend_from_slice(extra);
+        let (code, stdout, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &flags), &[]);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{case}: {env}\nstderr:\n{stderr}");
+        assert_eq!(
+            installed_lib(&gem_dir) == PATCHED_LIB,
+            refreshed,
+            "{case}: {env}"
+        );
+        assert_eq!(
+            std::fs::read(&cache).ok().as_deref(),
+            Some(&b"listed before the scan"[..]),
+            "{case}: the cache is as it was: {env}"
+        );
+        assert!(
+            warnings_with_code(&env, "gem_bootsnap_cache_stale").is_empty(),
+            "{case}: {env}"
         );
     }
 }

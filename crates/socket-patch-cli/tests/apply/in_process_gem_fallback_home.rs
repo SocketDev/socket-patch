@@ -1456,3 +1456,1146 @@ fn a_copy_in_the_gemrc_gemhome_is_not_patched_in_place_of_rubys() {
         "a patched copy in the gemrc's directory proves nothing.\n{stdout}\n{stderr}"
     );
 }
+
+// ── A gem the lock takes from a `GIT` or `PATH` source (#2560) ──────────
+
+const GIT_SECTION: &str = "GIT\n  remote: https://example.com/forks/rack.git\n  \
+    revision: 0123456789abcdef0123456789abcdef01234567\n  specs:\n    rack (3.1.0)\n\n";
+const PATH_SECTION: &str = "PATH\n  remote: forks/rack\n  specs:\n    rack (3.1.0)\n\n";
+
+/// A `Gemfile.lock` that opens with `sections` (source sections, each
+/// ending in a blank line) and whose `GEM` section resolves `specs`.
+fn write_lock_with(fx: &Fixture, sections: &str, specs: &[&str]) {
+    let specs: String = specs.iter().map(|spec| format!("    {spec}\n")).collect();
+    std::fs::write(
+        fx.project.path().join("Gemfile.lock"),
+        format!(
+            "{sections}GEM\n  remote: https://rubygems.org/\n  specs:\n{specs}\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack!\n\nBUNDLED WITH\n   2.5.22\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// The file of the copy Bundler would load from the fixture's store or,
+/// under system gems, from the `gem env` home.
+fn registry_copy(fx: &Fixture) -> &Path {
+    fx.store_file.as_deref().unwrap_or(&fx.home_file)
+}
+
+/// A registry copy of rack 3.1.0 sits in the gem home Bundler installs the
+/// project's gems into (the install from before the Gemfile moved rack to
+/// a git or path source left it there; `bundle install` never removes
+/// it), and the lock now takes rack from a `GIT` or `PATH` section.
+/// Bundler loads the checkout, never that copy. `apply` leaves it alone,
+/// counts nothing as applied, and says which section the lock takes the
+/// gem from and how to drop the record; `apply --check` does not count the
+/// patch as checked. On `main` the copy was patched, `applied` was 1 and
+/// the check said "Patches are in sync (1 patch checked)".
+#[test]
+fn a_registry_copy_of_a_gem_the_lock_takes_from_git_or_path_is_not_written() {
+    // The rule goes by the gem's name: a section at another version takes
+    // the gem all the same. A `PATH` remote spelled like vendored wiring,
+    // with no vendor ledger behind it, is a `PATH` section like any other.
+    let other_version = GIT_SECTION.replace("rack (3.1.0)", "rack (3.2.0)");
+    let unowned = ".socket/vendor/gem/9a1c3e5f-0000-4000-8000-000000002560/rack-3.1.0";
+    let spelled_vendored = format!("PATH\n  remote: {unowned}\n  specs:\n    rack (3.1.0)\n\n");
+    for (label, section, remote) in [
+        ("GIT", GIT_SECTION, "https://example.com/forks/rack.git"),
+        ("PATH", PATH_SECTION, "forks/rack"),
+        (
+            "GIT",
+            other_version.as_str(),
+            "https://example.com/forks/rack.git",
+        ),
+        ("PATH", spelled_vendored.as_str(), unowned),
+    ] {
+        for store in [Store::VendorBundle, Store::Explicit, Store::SystemGems] {
+            let fx = build_fixture(store, Home::Installed, ORIGINAL, QUALIFIED_PURL);
+            write_lock_with(&fx, section, &[]);
+            let copy = registry_copy(&fx);
+
+            let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+            let env = parse_env(&stdout);
+            assert_eq!(code, 0, "{label}: envelope: {env}\nstderr:\n{stderr}");
+            assert_eq!(env["status"], "success", "{label}: envelope: {env}");
+            assert_eq!(
+                std::fs::read(copy).unwrap(),
+                ORIGINAL,
+                "{label}: Bundler never loads the registry copy, so apply must not write \
+                 it.\nenvelope: {env}"
+            );
+            assert_eq!(
+                std::fs::read(&fx.home_file).unwrap(),
+                ORIGINAL,
+                "{label}: envelope: {env}"
+            );
+            assert_eq!(
+                env["summary"]["applied"], 0,
+                "{label}: no patch reached code the project runs.\nenvelope: {env}"
+            );
+            assert!(
+                !env["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["action"] == "applied"),
+                "{label}: envelope: {env}"
+            );
+            assert!(
+                find_event(&env, "skipped", NOT_INSTALLED).is_none(),
+                "{label}: the lock lists the gem: it is not \"not installed\".\nenvelope: {env}"
+            );
+            let skip = find_other_project_skip(&env).unwrap_or_else(|| {
+                panic!("{label}: the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}")
+            });
+            assert_eq!(skip["purl"], QUALIFIED_PURL, "{label}: envelope: {env}");
+            let reason = skip["reason"].as_str().unwrap_or_default();
+            let rollback = format!(
+                "socket-patch rollback {BASE_PURL} --cwd {}",
+                fx.project.path().display()
+            );
+            let copy_dir = copy.parent().unwrap().parent().unwrap();
+            assert!(
+                reason.contains(&format!(
+                    "the copy at {} was not patched: the project's lock takes rack from \
+                     its `{label}` section ({remote})",
+                    copy_dir.display()
+                )) && reason.contains(&rollback),
+                "{label}: the skip must name the copy, the lock section and the rollback; \
+                 got: {reason}"
+            );
+            assert!(
+                !reason.contains("another project") && !reason.contains("does not list"),
+                "{label}: the lock lists the gem; got: {reason}"
+            );
+
+            // The check does not vouch for the copy either.
+            let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+            assert_eq!(code, 0, "{label}: stdout={stdout}\nstderr={stderr}");
+            assert!(
+                stdout.contains("0 patches checked") && !stdout.contains("1 patch checked"),
+                "{label}: stdout={stdout}"
+            );
+
+            // The human run: a warning, and a summary that counts no patch
+            // as applied.
+            let (code, stdout, stderr) = run_apply(&fx, &[]);
+            assert_eq!(code, 0, "{label}: stdout={stdout}\nstderr={stderr}");
+            assert!(
+                stderr.contains(&format!("Warning: {QUALIFIED_PURL}: the copy at "))
+                    && stderr.contains(&format!("its `{label}` section"))
+                    && stderr.contains(&rollback),
+                "{label}: stderr={stderr}"
+            );
+            assert!(!stderr.contains("Error:"), "{label}: stderr={stderr}");
+            assert!(
+                stdout.contains(
+                    "Summary: 0 of 1 targeted patch applied, 0 already patched, \
+                     1 not applicable, 0 not found on disk"
+                ),
+                "{label}: stdout={stdout}"
+            );
+            assert_eq!(std::fs::read(copy).unwrap(), ORIGINAL, "{label}");
+
+            // `--silent` is errors only, and this is not one.
+            let (code, stdout, stderr) = run_apply(&fx, &["--silent"]);
+            assert_eq!(code, 0, "{label}: stdout={stdout}\nstderr={stderr}");
+            assert_eq!(format!("{stdout}{stderr}"), "", "{label}");
+        }
+    }
+}
+
+/// The rule goes by the gem's name in the lock. A gem the lock takes from
+/// its `GEM` section is still patched beside another gem's `GIT` section,
+/// and so is one in a `PLUGIN SOURCE` section, whose plugin decides where
+/// it is installed.
+#[test]
+fn a_gem_the_lock_takes_from_a_registry_or_a_plugin_source_is_still_patched() {
+    let other_git = "GIT\n  remote: https://example.com/forks/thor.git\n  \
+        revision: 0123456789abcdef0123456789abcdef01234567\n  specs:\n    thor (1.3.0)\n\n";
+    let plugin = "PLUGIN SOURCE\n  remote: s3://gems.example.com/\n  type: aws-s3\n  \
+        specs:\n    rack (3.1.0)\n\n";
+    for (label, sections, specs) in [
+        (
+            "another gem's GIT section",
+            other_git,
+            &["rack (3.1.0)"][..],
+        ),
+        ("a PLUGIN SOURCE section", plugin, &[][..]),
+    ] {
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
+        );
+        write_lock_with(&fx, sections, specs);
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "{label}: envelope: {env}\nstderr:\n{stderr}");
+        assert_eq!(env["summary"]["applied"], 1, "{label}: envelope: {env}");
+        assert_eq!(
+            std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+            patched_bytes(),
+            "{label}"
+        );
+    }
+}
+
+/// A `PATH` section that names the installed copy itself, or the directory
+/// that holds it, is the copy Bundler loads: it is still patched.
+/// Bundler's path source globs `{,*,*/*}.gemspec`, so a gem's root is the
+/// section's directory or one directly below it (run with Bundler 4.0.18:
+/// a gemspec two directories down is "Could not find gem"). Further up,
+/// the copy is no gem of that source. The gem home itself is one such
+/// directory: Bundler finds `specifications/rack-3.1.0.gemspec` there and
+/// takes `specifications/` for the gem's root, never `gems/rack-3.1.0`.
+#[test]
+fn a_copy_that_is_the_path_source_itself_is_still_patched() {
+    for (remote, loaded) in [
+        ("vendor/bundle/gems/rack-3.1.0", true),
+        ("./vendor/bundle/gems/rack-3.1.0/", true),
+        ("vendor/bundle/gems", true),
+        ("vendor/bundle", false),
+        ("vendor", false),
+        (".", false),
+    ] {
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
+        );
+        let section = format!("PATH\n  remote: {remote}\n  specs:\n    rack (3.1.0)\n\n");
+        write_lock_with(&fx, &section, &[]);
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "{remote}: envelope: {env}\nstderr:\n{stderr}");
+        let (applied, bytes) = match loaded {
+            true => (1, patched_bytes()),
+            false => (0, ORIGINAL.to_vec()),
+        };
+        assert_eq!(
+            env["summary"]["applied"], applied,
+            "{remote}: envelope: {env}"
+        );
+        assert_eq!(
+            std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+            bytes,
+            "{remote}"
+        );
+    }
+
+    // The same with the section's directory given as an absolute path.
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    let remote = fx.project.path().join("vendor/bundle/gems/rack-3.1.0");
+    let section = format!(
+        "PATH\n  remote: {}\n  specs:\n    rack (3.1.0)\n\n",
+        remote.display()
+    );
+    write_lock_with(&fx, &section, &[]);
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+}
+
+/// The copy an earlier release patched (it took the registry copy for the
+/// gem the project runs): `apply` does not touch it again and names the
+/// `rollback` that restores it and drops the record, and that `rollback`
+/// does both. A copy nothing wrote is left as it is, and its record goes
+/// too.
+#[test]
+fn rollback_restores_a_registry_copy_of_a_git_gem_and_drops_the_record() {
+    let patched = patched_bytes();
+    for (held, left) in [(patched.as_slice(), ORIGINAL), (ORIGINAL, ORIGINAL)] {
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
+        );
+        write_lock_with(&fx, GIT_SECTION, &[]);
+        let copy = fx.store_file.as_ref().unwrap();
+        std::fs::write(copy, held).unwrap();
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+        assert_eq!(env["summary"]["applied"], 0, "envelope: {env}");
+        assert!(find_other_project_skip(&env).is_some(), "envelope: {env}");
+        assert_eq!(std::fs::read(copy).unwrap(), held, "envelope: {env}");
+
+        let (code, stdout, stderr) = run_command(&fx, &["rollback", BASE_PURL], &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+        assert_eq!(std::fs::read(copy).unwrap(), left, "envelope: {env}");
+        assert_eq!(manifest_purls(&fx), Vec::<String>::new(), "envelope: {env}");
+    }
+}
+
+/// Give the fixture's record a vulnerability, so `vex` has a statement to
+/// attest.
+fn add_vulnerability(fx: &Fixture) {
+    let manifest = fx.project.path().join(".socket").join("manifest.json");
+    let text = std::fs::read_to_string(&manifest).unwrap().replace(
+        r#""vulnerabilities": {}"#,
+        r#""vulnerabilities": { "GHSA-gitp-gitp-gitp": {
+            "cves": ["CVE-2026-2560"], "summary": "synthetic",
+            "severity": "high", "description": "synthetic"
+        }}"#,
+    );
+    assert!(text.contains("GHSA-gitp-gitp-gitp"));
+    std::fs::write(&manifest, text).unwrap();
+}
+
+/// `vex` does not attest the patch on that copy's account. The leftover
+/// copy holds the patched bytes here (a release with the defect wrote
+/// them), and the code the project runs is the checkout, which nothing
+/// patched: there is no `not_affected` statement to make. On `main` this
+/// was `not_affected`, `inline_mitigations_already_exist`.
+#[test]
+fn vex_does_not_attest_a_patched_registry_copy_of_a_git_or_path_gem() {
+    for (label, section) in [("GIT", GIT_SECTION), ("PATH", PATH_SECTION)] {
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
+        );
+        write_lock_with(&fx, section, &[]);
+        std::fs::write(fx.store_file.as_ref().unwrap(), patched_bytes()).unwrap();
+        add_vulnerability(&fx);
+
+        let (code, stdout, stderr) =
+            run_command(&fx, &["vex"], &["--product", "pkg:gem/app@1.0.0"]);
+        assert!(
+            !stdout.contains("not_affected"),
+            "{label}: vex attested a copy Bundler never loads (exit {code}).\
+             \nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("omitting {QUALIFIED_PURL} from VEX")),
+            "{label}: stderr:\n{stderr}"
+        );
+
+        // The control: the same tree under a lock that takes the gem from
+        // rubygems.org is attested.
+        write_lock(&fx);
+        let (code, stdout, stderr) =
+            run_command(&fx, &["vex"], &["--product", "pkg:gem/app@1.0.0"]);
+        assert_eq!(code, 0, "{label}: stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            stdout.contains("not_affected"),
+            "{label}: vex doc:\n{stdout}"
+        );
+    }
+}
+
+/// `vex` and `apply --check` also read a `.bundle/config` path outside the
+/// project, which `apply` refuses to write (#709). A registry copy there
+/// of a gem the lock takes from a `GIT` section is judged no more than one
+/// in the project's own store: patched, it is not attested; unpatched, it
+/// is not drift. Under a lock that takes the gem from rubygems.org the
+/// same copy is judged both ways.
+#[test]
+fn a_registry_copy_under_an_out_of_tree_bundle_path_is_not_judged_for_a_git_gem() {
+    let fx = build_fixture(Store::SystemGems, Home::Installed, ORIGINAL, QUALIFIED_PURL);
+    std::fs::remove_dir_all(home_dir(&fx).join("gems").join("rack-3.1.0")).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let copy = stage_copy(&outside.path().join("ruby").join("3.3.0"), &patched_bytes());
+    let config = fx.project.path().join(".bundle");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config"),
+        format!("---\nBUNDLE_PATH: \"{}\"\n", outside.path().display()),
+    )
+    .unwrap();
+    add_vulnerability(&fx);
+    let vex = |fx: &Fixture| run_command(fx, &["vex"], &["--product", "pkg:gem/app@1.0.0"]);
+
+    // The control: the lock takes the gem from rubygems.org.
+    write_lock(&fx);
+    let (code, stdout, stderr) = vex(&fx);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("not_affected"), "vex doc:\n{stdout}");
+    std::fs::write(&copy, ORIGINAL).unwrap();
+    let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+    assert_eq!(code, 1, "an unpatched copy is drift.\n{stdout}\n{stderr}");
+
+    // The lock takes the gem from a `GIT` section.
+    write_lock_with(&fx, GIT_SECTION, &[]);
+    let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("0 patches checked"), "stdout={stdout}");
+    std::fs::write(&copy, patched_bytes()).unwrap();
+    let (code, stdout, stderr) = vex(&fx);
+    assert!(
+        !stdout.contains("not_affected"),
+        "vex attested a copy Bundler never loads (exit {code}).\
+         \nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("omitting {QUALIFIED_PURL} from VEX")),
+        "stderr:\n{stderr}"
+    );
+}
+
+/// The lock's `remote:` is text from a project file. Bundler writes a git
+/// remote as the Gemfile gives it, so a URL with a token in it lands in
+/// the lock, and any line of a lock can carry control characters. The
+/// skip names the remote without the credential and without them, on
+/// stderr and in the `--json` event alike. The second remote hides its
+/// `://` behind a control character: the URL is only one once that is
+/// gone, so the characters are removed before the credential is looked
+/// for.
+#[test]
+fn the_skip_names_the_remote_without_its_credential_or_control_characters() {
+    for remote in [
+        "https://ci-bot:ghp_SECRETTOKEN123@git.example.com/forks/rack.git\u{1b}[2K\u{1b}[1A",
+        "https:\u{1}//ci-bot:ghp_SECRETTOKEN123@git.example.com/forks/rack.git",
+    ] {
+        let section = format!(
+            "GIT\n  remote: {remote}\n  revision: 0123456789abcdef0123456789abcdef01234567\n  \
+             specs:\n    rack (3.1.0)\n\n"
+        );
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
+        );
+        write_lock_with(&fx, &section, &[]);
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+        let skip = find_other_project_skip(&env).unwrap_or_else(|| {
+            panic!("the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}")
+        });
+        let reason = skip["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("its `GIT` section (https://")
+                && reason.contains("@git.example.com/forks/rack.git"),
+            "the remote is named, as text: {reason}"
+        );
+
+        let (code, human_out, human_err) = run_apply(&fx, &[]);
+        assert_eq!(code, 0, "stdout={human_out}\nstderr={human_err}");
+        assert!(
+            human_err.contains("its `GIT` section"),
+            "stderr={human_err}"
+        );
+        for output in [&stdout, &stderr, &human_out, &human_err] {
+            assert!(
+                !output.contains("ghp_SECRETTOKEN123") && !output.contains("ci-bot"),
+                "the credential must not be printed: {output}"
+            );
+            assert!(
+                !output.chars().any(|c| c.is_control() && c != '\n'),
+                "no control character may reach the terminal: {output:?}"
+            );
+        }
+    }
+}
+
+/// A `--global` run has no project: the lock in `--cwd` says nothing about
+/// the copies under `--global-prefix`, and they are patched as before.
+#[test]
+fn a_global_run_does_not_ask_the_projects_lock() {
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_with(&fx, GIT_SECTION, &[]);
+    let copy = fx.store_file.as_ref().unwrap();
+    let gems = copy.parent().unwrap().parent().unwrap().parent().unwrap();
+
+    let (code, stdout, stderr) = run_apply(
+        &fx,
+        &["-g", "--global-prefix", gems.to_str().unwrap(), "--json"],
+    );
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    assert_eq!(std::fs::read(copy).unwrap(), patched_bytes());
+}
+
+/// The record can sit in another project's manifest (`--manifest-path`).
+/// The remedy the skip names repeats the flag, so the `rollback` acts on
+/// the manifest the run read: it drops the record there. Without the flag
+/// it would look for the record in the manifest of `--cwd`.
+#[test]
+fn the_rollback_the_skip_names_repeats_the_manifest_path() {
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_with(&fx, GIT_SECTION, &[]);
+    // The manifest and its blobs live in another directory.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let socket = elsewhere.path().join(".socket");
+    std::fs::rename(fx.project.path().join(".socket"), &socket).unwrap();
+    let manifest = socket.join("manifest.json");
+    let manifest = manifest.to_str().unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--manifest-path", manifest, "--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    let skip = find_other_project_skip(&env)
+        .unwrap_or_else(|| panic!("the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}"));
+    let reason = skip["reason"].as_str().unwrap_or_default();
+    let rollback = format!(
+        "socket-patch rollback {BASE_PURL} --cwd {} --manifest-path {manifest}`",
+        fx.project.path().display()
+    );
+    assert!(reason.contains(&rollback), "got: {reason}");
+
+    let (code, stdout, stderr) = run_command(
+        &fx,
+        &["rollback", BASE_PURL],
+        &["--manifest-path", manifest, "--json"],
+    );
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    let left: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(socket.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        left["patches"].as_object().map(|patches| patches.len()),
+        Some(0),
+        "the record must be gone from the manifest the run read: {left}"
+    );
+    assert_eq!(
+        std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+        ORIGINAL
+    );
+}
+
+/// A lock with a byte that is not UTF-8 in it (a `remote:` whose path
+/// carries a Latin-1 name) is still a lock: its sections say which gems
+/// come from a `GIT` or `PATH` source, and gem names are plain ASCII. The
+/// rule must not switch off because one line does not decode. The copy is
+/// left alone and the record is the calm skip, as under a clean lock.
+#[test]
+fn a_lock_with_a_byte_that_is_not_utf8_still_names_its_git_gems() {
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    let mut lock = b"GIT\n  remote: https://example.com/caf".to_vec();
+    lock.push(0xe9);
+    lock.extend_from_slice(
+        b"/rack.git\n  revision: 0123456789abcdef0123456789abcdef01234567\n  specs:\n    \
+          rack (3.1.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n\n\
+          PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack!\n\nBUNDLED WITH\n   2.5.22\n",
+    );
+    std::fs::write(fx.project.path().join("Gemfile.lock"), lock).unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(
+        std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+        ORIGINAL,
+        "the lock takes rack from its GIT section; apply wrote the registry copy.\
+         \nenvelope: {env}\nstderr:\n{stderr}"
+    );
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 0, "envelope: {env}");
+    let skip = find_other_project_skip(&env)
+        .unwrap_or_else(|| panic!("the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}"));
+    assert!(
+        skip["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("its `GIT` section (https://example.com/caf"),
+        "envelope: {env}"
+    );
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("0 patches checked"), "stdout={stdout}");
+}
+
+// ── A leftover copy of a version the lock moved off (#2565) ─────────────
+
+/// A `Gemfile.lock` whose source sections are `sections` as written (each
+/// ends in a blank line).
+fn write_lock_sections(fx: &Fixture, sections: &str) {
+    std::fs::write(
+        fx.project.path().join("Gemfile.lock"),
+        format!("{sections}PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n\nBUNDLED WITH\n   2.5.22\n"),
+    )
+    .unwrap();
+}
+
+/// A `GEM` section of rubygems.org that resolves `specs`.
+fn gem_section(specs: &[&str]) -> String {
+    let specs: String = specs.iter().map(|spec| format!("    {spec}\n")).collect();
+    format!("GEM\n  remote: https://rubygems.org/\n  specs:\n{specs}\n")
+}
+
+/// The project moved from rack 3.1.0 to 3.2.0. `bundle install` leaves
+/// the 3.1.0 copy in the project's own Bundler path (only `bundle clean`
+/// removes it), and Bundler loads 3.2.0, which the lock lists. `apply`
+/// does not write the leftover copy and counts nothing as applied: the
+/// record is a skip that names the copy, the version the lock resolves
+/// and the `rollback` that drops the record. On `main` the copy was
+/// patched and `applied` was 1.
+#[test]
+fn a_leftover_copy_of_a_version_the_lock_moved_off_is_not_written() {
+    let plugin = "PLUGIN SOURCE\n  remote: s3://gems.example.com/\n  type: aws-s3\n  \
+        specs:\n    rack (3.2.0)\n\n";
+    for (label, sections) in [
+        ("the ruby gem", gem_section(&["rack (3.2.0)"])),
+        (
+            "a platform build",
+            gem_section(&["rack (3.2.0-x86_64-linux)"]),
+        ),
+        ("a plugin source", plugin.to_string()),
+    ] {
+        for store in [Store::VendorBundle, Store::Explicit] {
+            let fx = build_fixture(store, Home::Installed, ORIGINAL, QUALIFIED_PURL);
+            write_lock_sections(&fx, &sections);
+            let copy = fx.store_file.as_ref().unwrap();
+
+            let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+            let env = parse_env(&stdout);
+            assert_eq!(code, 0, "{label}: envelope: {env}\nstderr:\n{stderr}");
+            assert_eq!(env["status"], "success", "{label}: envelope: {env}");
+            assert_eq!(
+                std::fs::read(copy).unwrap(),
+                ORIGINAL,
+                "{label}: Bundler never loads the leftover copy, so apply must not write \
+                 it.\nenvelope: {env}"
+            );
+            assert_eq!(
+                std::fs::read(&fx.home_file).unwrap(),
+                ORIGINAL,
+                "{label}: envelope: {env}"
+            );
+            assert_eq!(
+                env["summary"]["applied"], 0,
+                "{label}: no patch reached code the project runs.\nenvelope: {env}"
+            );
+            assert!(
+                find_event(&env, "skipped", NOT_INSTALLED).is_none(),
+                "{label}: envelope: {env}"
+            );
+            let skip = find_other_project_skip(&env).unwrap_or_else(|| {
+                panic!("{label}: the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}")
+            });
+            assert_eq!(skip["purl"], QUALIFIED_PURL, "{label}: envelope: {env}");
+            let reason = skip["reason"].as_str().unwrap_or_default();
+            let rollback = format!(
+                "socket-patch rollback {BASE_PURL} --cwd {}",
+                fx.project.path().display()
+            );
+            let copy_dir = copy.parent().unwrap().parent().unwrap();
+            assert!(
+                reason.contains(&format!(
+                    "the copy at {} was not patched: the project's lock resolves rack at \
+                     3.2.0, so Bundler loads that version and never this copy",
+                    copy_dir.display()
+                )) && reason.contains(&rollback),
+                "{label}: the skip must name the copy, the locked version and the \
+                 rollback; got: {reason}"
+            );
+            assert!(
+                !reason.contains("another project") && !reason.contains("does not list"),
+                "{label}: the lock lists the gem; got: {reason}"
+            );
+
+            // The human run: a warning, and a summary that counts no patch
+            // as applied.
+            let (code, stdout, stderr) = run_apply(&fx, &[]);
+            assert_eq!(code, 0, "{label}: stdout={stdout}\nstderr={stderr}");
+            assert!(
+                stderr.contains(&format!("Warning: {QUALIFIED_PURL}: the copy at "))
+                    && stderr.contains("the project's lock resolves rack at 3.2.0")
+                    && stderr.contains(&rollback),
+                "{label}: stderr={stderr}"
+            );
+            assert!(!stderr.contains("Error:"), "{label}: stderr={stderr}");
+            assert!(
+                stdout.contains(
+                    "Summary: 0 of 1 targeted patch applied, 0 already patched, \
+                     1 not applicable, 0 not found on disk"
+                ),
+                "{label}: stdout={stdout}"
+            );
+            assert_eq!(std::fs::read(copy).unwrap(), ORIGINAL, "{label}");
+
+            // `--silent` is errors only, and this is not one.
+            let (code, stdout, stderr) = run_apply(&fx, &["--silent"]);
+            assert_eq!(code, 0, "{label}: stdout={stdout}\nstderr={stderr}");
+            assert_eq!(format!("{stdout}{stderr}"), "", "{label}");
+        }
+    }
+}
+
+/// `apply --check` does not vouch for the leftover copy either: the record
+/// is stale, and the remedy it names is the `rollback`. `scan --prune`
+/// would keep the record, since a copy of its version is still on disk.
+/// On `main` the check said "Patches are in sync (1 patch checked)".
+#[test]
+fn check_calls_the_record_of_a_leftover_copy_stale_and_names_the_rollback() {
+    // The stale check reads every source section, as the copy filter does.
+    let plugin = "PLUGIN SOURCE\n  remote: s3://gems.example.com/\n  type: aws-s3\n  \
+        specs:\n    rack (3.2.0)\n\n";
+    for (held, sections) in [
+        (ORIGINAL.to_vec(), gem_section(&["rack (3.2.0)"])),
+        (patched_bytes(), gem_section(&["rack (3.2.0)"])),
+        (patched_bytes(), plugin.to_string()),
+    ] {
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
+        );
+        write_lock_sections(&fx, &sections);
+        std::fs::write(fx.store_file.as_ref().unwrap(), &held).unwrap();
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+        assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+        assert!(
+            stdout.contains("Patches are in sync (0 patches checked; 1 patch stale, skipped)."),
+            "stdout={stdout}"
+        );
+        // The command carries the run's own scope flags after `--cwd`.
+        let rollback = format!(
+            "run `socket-patch rollback '{QUALIFIED_PURL}' --cwd {}",
+            fx.project.path().display()
+        );
+        assert!(
+            stderr.contains(&format!(
+                "  - {QUALIFIED_PURL} (the project lockfile resolves 3.2.0)"
+            )) && stderr.contains("that Bundler does not load is still on disk")
+                && stderr.contains(&rollback),
+            "stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("scan --prune"),
+            "the prune keeps the record of a gem that is on disk.\nstderr={stderr}"
+        );
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--check", "--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+        let stale = find_event(&env, "skipped", "patch_stale")
+            .unwrap_or_else(|| panic!("the record must be a patch_stale skip.\nenvelope: {env}"));
+        let reason = stale["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains(&rollback) && !reason.contains("scan --prune"),
+            "reason={reason}"
+        );
+    }
+
+    // With no copy of the record's version on disk the prune removes the
+    // record, and is the remedy.
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+    let store = fx.project.path().join("vendor").join("bundle");
+    std::fs::remove_dir_all(store.join("gems").join("rack-3.1.0")).unwrap();
+    std::fs::remove_dir_all(home_dir(&fx).join("gems").join("rack-3.1.0")).unwrap();
+    let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("socket-patch scan --prune") && !stderr.contains("rollback"),
+        "stderr={stderr}"
+    );
+}
+
+/// What the rule leaves alone. A copy in the project's own path is still
+/// patched when:
+///
+/// - the lock lists its version, beside another one or as a platform
+///   build only;
+/// - the lock does not list the gem at all (nothing says the project
+///   replaced it);
+/// - the lock is one Bundler would refuse (a merge conflict): it does not
+///   say which version the project runs;
+/// - another Bundler lock of the project lists its version (an Appraisal
+///   gemfile, a `BUNDLE_GEMFILE` matrix): with one `BUNDLE_PATH` for all
+///   of them, a run under that gemfile loads the copy. Such a lock is read
+///   leniently: one side of a merge conflict in it, or a line beside bytes
+///   that are not UTF-8, is enough.
+#[test]
+fn a_copy_nothing_says_the_project_moved_off_is_still_patched() {
+    let two_sources = format!(
+        "{}GEM\n  remote: https://gems.example.com/\n  specs:\n    rack (3.1.0)\n\n",
+        gem_section(&["rack (3.2.0)"])
+    );
+    let conflicted = "GEM\n  remote: https://rubygems.org/\n  specs:\n<<<<<<< HEAD\n    \
+        rack (3.2.0)\n=======\n    rack (3.3.0)\n>>>>>>> topic\n\n";
+    let moved = gem_section(&["rack (3.2.0)"]);
+    let other_lock = format!(
+        "{}PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n",
+        gem_section(&["rack (3.1.0)"])
+    );
+    for (label, sections, beside) in [
+        ("both versions listed", two_sources.as_str(), None),
+        (
+            "listed as a platform build",
+            &*gem_section(&["rack (3.1.0-x86_64-linux)"]),
+            None,
+        ),
+        (
+            "the gem is not listed",
+            &*gem_section(&["colorize (1.1.0)"]),
+            None,
+        ),
+        ("a conflicted lock", conflicted, None),
+        (
+            "an Appraisal gemfile's lock",
+            moved.as_str(),
+            Some("gemfiles/rack_3_1.gemfile.lock"),
+        ),
+        (
+            "a second gemfile's lock",
+            moved.as_str(),
+            Some("Gemfile.rack31.lock"),
+        ),
+        (
+            "a second gems.rb's lock",
+            moved.as_str(),
+            Some("gems.rack31.locked"),
+        ),
+        (
+            "a gemfile directory's lock",
+            moved.as_str(),
+            Some("gemfiles/rack_3_1/Gemfile.lock"),
+        ),
+        (
+            "a spec gemfile's lock",
+            moved.as_str(),
+            Some("spec/gemfiles/rack_3_1.gemfile.lock"),
+        ),
+        (
+            "a nested project's lock",
+            moved.as_str(),
+            Some("apps/api/Gemfile.lock"),
+        ),
+    ] {
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
+        );
+        write_lock_sections(&fx, sections);
+        if let Some(rel) = beside {
+            let path = fx.project.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &other_lock).unwrap();
+        }
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "{label}: envelope: {env}\nstderr:\n{stderr}");
+        assert_eq!(env["summary"]["applied"], 1, "{label}: envelope: {env}");
+        assert_eq!(
+            std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+            patched_bytes(),
+            "{label}"
+        );
+    }
+
+    // Another lock that Bundler itself would refuse still keeps the copy.
+    let conflicted_other = "GEM\n  remote: https://rubygems.org/\n  specs:\n<<<<<<< HEAD\n    \
+        rack (3.1.0)\n=======\n    rack (3.3.0)\n>>>>>>> topic\n\n";
+    let mut latin1 = b"GEM\n  remote: https://gems.example.com/caf\xe9/\n  specs:\n".to_vec();
+    latin1.extend_from_slice(b"    rack (3.1.0)\n\nDEPENDENCIES\n  rack\n");
+    for (label, other) in [
+        ("a conflicted second lock", conflicted_other.as_bytes()),
+        ("a second lock that is not UTF-8", latin1.as_slice()),
+    ] {
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
+        );
+        write_lock_sections(&fx, &moved);
+        std::fs::write(fx.project.path().join("Gemfile.next.lock"), other).unwrap();
+        let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "{label}: envelope: {env}\nstderr:\n{stderr}");
+        assert_eq!(env["summary"]["applied"], 1, "{label}: envelope: {env}");
+    }
+
+    // A lock file of another tool beside the project's lists no gem, and a
+    // lock an installed gem ships in the Bundler path is not one the
+    // project runs under: the leftover copy is still left alone.
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_sections(&fx, &moved);
+    std::fs::write(
+        fx.project.path().join("yarn.lock"),
+        "# yarn lockfile v1\n\n\nrack@3.1.0:\n  version \"3.1.0\"\n",
+    )
+    .unwrap();
+    let shipped = fx.project.path().join("vendor/bundle/gems/rack-3.1.0");
+    std::fs::write(shipped.join("Gemfile.lock"), &other_lock).unwrap();
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 0, "envelope: {env}");
+    assert_eq!(
+        std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+        ORIGINAL
+    );
+}
+
+/// With no path of the project's own, Bundler installs into the gem home
+/// every project on the machine shares, and the contract counts every
+/// copy there as the project's: a copy of a version the lock moved off is
+/// still patched there, as before.
+#[test]
+fn a_shared_gem_home_copy_of_another_version_is_still_patched() {
+    let fx = build_fixture(Store::SystemGems, Home::Installed, ORIGINAL, QUALIFIED_PURL);
+    write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    assert_eq!(std::fs::read(&fx.home_file).unwrap(), patched_bytes());
+}
+
+/// The leftover copy an earlier release patched: `apply` does not touch
+/// it again, and the `rollback` it names restores the copy and drops the
+/// record. A copy nothing wrote is left as it is, and its record goes
+/// too.
+#[test]
+fn rollback_restores_a_leftover_copy_of_a_replaced_version_and_drops_the_record() {
+    let patched = patched_bytes();
+    for (held, left) in [(patched.as_slice(), ORIGINAL), (ORIGINAL, ORIGINAL)] {
+        let fx = build_fixture(
+            Store::VendorBundle,
+            Home::Installed,
+            ORIGINAL,
+            QUALIFIED_PURL,
+        );
+        write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+        let copy = fx.store_file.as_ref().unwrap();
+        std::fs::write(copy, held).unwrap();
+
+        let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+        assert_eq!(env["summary"]["applied"], 0, "envelope: {env}");
+        assert!(find_other_project_skip(&env).is_some(), "envelope: {env}");
+        assert_eq!(std::fs::read(copy).unwrap(), held, "envelope: {env}");
+
+        let (code, stdout, stderr) = run_command(&fx, &["rollback", BASE_PURL], &["--json"]);
+        let env = parse_env(&stdout);
+        assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+        assert_eq!(std::fs::read(copy).unwrap(), left, "envelope: {env}");
+        assert_eq!(manifest_purls(&fx), Vec::<String>::new(), "envelope: {env}");
+    }
+}
+
+/// `vex` does not attest the patch on the leftover copy's account. The
+/// copy holds the patched bytes here (a release with the defect wrote
+/// them), and the code the project runs is the version the lock lists,
+/// which nothing patched. On `main` this was `not_affected` for the old
+/// version.
+#[test]
+fn vex_does_not_attest_a_patched_leftover_copy_of_a_replaced_version() {
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+    std::fs::write(fx.store_file.as_ref().unwrap(), patched_bytes()).unwrap();
+    add_vulnerability(&fx);
+
+    let (code, stdout, stderr) = run_command(&fx, &["vex"], &["--product", "pkg:gem/app@1.0.0"]);
+    assert!(
+        !stdout.contains("not_affected"),
+        "vex attested a copy Bundler never loads (exit {code}).\
+         \nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("omitting {QUALIFIED_PURL} from VEX")),
+        "stderr:\n{stderr}"
+    );
+
+    // The control: the same tree under a lock that lists the copy's
+    // version is attested.
+    write_lock(&fx);
+    let (code, stdout, stderr) = run_command(&fx, &["vex"], &["--product", "pkg:gem/app@1.0.0"]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("not_affected"), "vex doc:\n{stdout}");
+}
+
+/// Another project's copy in a `gem env` home, of a version this project's
+/// lock does not list while it lists another: the skip says whose the copy
+/// is, and does not call it one this project's `bundle install` left.
+#[test]
+fn another_projects_copy_of_another_version_is_not_called_a_leftover() {
+    let fx = build_fixture(
+        Store::ExplicitEmpty,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 0, "envelope: {env}");
+    assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
+    let skip = find_other_project_skip(&env)
+        .unwrap_or_else(|| panic!("the record must be a {OTHER_PROJECT} skip.\nenvelope: {env}"));
+    let reason = skip["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("gem-env home copy at ")
+            && reason.contains(
+                "the project's lock resolves rack at 3.2.0, so the copy belongs to another \
+                 project"
+            ),
+        "reason={reason}"
+    );
+    assert!(!reason.contains("moved off"), "reason={reason}");
+}
+
+/// `vex` and `apply --check` also read a `.bundle/config` path outside the
+/// project, which `apply` refuses to write (#709). A leftover copy there
+/// of a version the lock moved off is judged no more than one in the
+/// project's own store: patched, it is not attested; unpatched, it is not
+/// drift.
+#[test]
+fn a_leftover_copy_under_an_out_of_tree_bundle_path_is_not_judged() {
+    let fx = build_fixture(Store::SystemGems, Home::Installed, ORIGINAL, QUALIFIED_PURL);
+    std::fs::remove_dir_all(home_dir(&fx).join("gems").join("rack-3.1.0")).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let copy = stage_copy(&outside.path().join("ruby").join("3.3.0"), ORIGINAL);
+    let config = fx.project.path().join(".bundle");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config"),
+        format!("---\nBUNDLE_PATH: \"{}\"\n", outside.path().display()),
+    )
+    .unwrap();
+    add_vulnerability(&fx);
+    write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("0 patches checked"), "stdout={stdout}");
+
+    std::fs::write(&copy, patched_bytes()).unwrap();
+    let (code, stdout, stderr) = run_command(&fx, &["vex"], &["--product", "pkg:gem/app@1.0.0"]);
+    assert!(
+        !stdout.contains("not_affected"),
+        "vex attested a copy Bundler never loads (exit {code}).\
+         \nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("omitting {QUALIFIED_PURL} from VEX")),
+        "stderr:\n{stderr}"
+    );
+}
+
+/// The project's own lock with a byte that is not UTF-8 (a `remote:` whose
+/// path carries a Latin-1 name) still says which version the project runs:
+/// its spec lines are ASCII. The leftover copy is left alone.
+#[test]
+fn a_lock_with_a_byte_that_is_not_utf8_still_names_the_replaced_version() {
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    let mut lock = b"PATH\n  remote: engines/caf\xe9\n  specs:\n    billing (0.1.0)\n\n".to_vec();
+    lock.extend_from_slice(gem_section(&["rack (3.2.0)"]).as_bytes());
+    lock.extend_from_slice(b"PLATFORMS\n  ruby\n\nDEPENDENCIES\n  billing!\n  rack\n");
+    std::fs::write(fx.project.path().join("Gemfile.lock"), lock).unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 0, "envelope: {env}");
+    assert_eq!(
+        std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+        ORIGINAL
+    );
+}
+
+/// The search for another Bundler lock must not miss one and then drop a
+/// copy: it goes through a symlinked directory, and when a directory
+/// cannot be listed every copy stays.
+#[test]
+fn a_lock_behind_a_symlink_or_an_unreadable_directory_keeps_the_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let other_lock = format!(
+        "{}PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n",
+        gem_section(&["rack (3.1.0)"])
+    );
+
+    // `gemfiles` is a symlink to a directory outside the project.
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+    let shared = tempfile::tempdir().unwrap();
+    std::fs::write(shared.path().join("rack_3_1.gemfile.lock"), &other_lock).unwrap();
+    std::os::unix::fs::symlink(shared.path(), fx.project.path().join("gemfiles")).unwrap();
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+
+    // A directory that cannot be listed. Root lists it all the same, so
+    // the case says nothing there.
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+    let closed = fx.project.path().join("gemfiles");
+    std::fs::create_dir_all(&closed).unwrap();
+    std::fs::write(closed.join("rack_3_1.gemfile.lock"), &other_lock).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let listable = std::fs::read_dir(&closed).is_ok();
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    if !listable {
+        assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    }
+}

@@ -119,7 +119,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::formats::gem::gemfile;
+use crate::formats::gem::{declarations, gemfile};
 use crate::manifest::schema::{PatchFileInfo, PatchRecord};
 use crate::patch::apply::{normalize_file_path, ApplyResult, PatchSources};
 use crate::patch::copy_tree::remove_tree;
@@ -465,8 +465,7 @@ pub async fn gem_version_not_locked_refusals(
 }
 
 /// The per-gem twin of [`gem_manifest_refusal`] for the hosted→vendored
-/// takeover: the backend's Gemfile declaration gate ([`plan_gemfile_edit`]
-/// and [`refuse_append_of_direct_dependency`], refused as
+/// takeover: the backend's Gemfile declaration gate ([`plan_gemfile_wiring`], refused as
 /// `gemfile_declaration_not_editable`, with [`gemspec_merge_refusal`]) for
 /// `purl`. Evaluated on the files
 /// as the takeover's restore of `pin` will leave them: a dry-run
@@ -516,11 +515,10 @@ pub async fn gem_vendor_target_preflight(
             .await
             .ok()?,
     };
-    plan_gemfile_edit(&gemfile_text, &name, &version, &copy_rel)
-        .and_then(|plan| refuse_append_of_direct_dependency(plan, &gemfile_text, &lock_text, &name))
+    plan_gemfile_wiring(&gemfile_text, &lock_text, &name, &version, &copy_rel)
         .and_then(|plan| {
             let after = apply_gemfile_plan(&gemfile_text, &plan);
-            gemspec_merge_refusal(project_root, &after, &lock_text, &name, &version)
+            gemspec_merge_refusal(project_root, &plan, &after, &lock_text, &name, &version)
                 .map_or(Ok(()), Err)
         })
         .err()
@@ -1165,15 +1163,13 @@ fn gem_edits(
         )));
     }
     // ── Gemfile edit plan (refusals before any write) ────────────────────
-    let plan = match plan_gemfile_edit(&prelude.gemfile_text, name, version, &prelude.copy_rel)
-        .and_then(|plan| {
-            refuse_append_of_direct_dependency(
-                plan,
-                &prelude.gemfile_text,
-                &prelude.lock_text,
-                name,
-            )
-        }) {
+    let plan = match plan_gemfile_wiring(
+        &prelude.gemfile_text,
+        &prelude.lock_text,
+        name,
+        version,
+        &prelude.copy_rel,
+    ) {
         Ok(p) => p,
         Err(detail) => return Err(Box::new(refused(GEMFILE_DECLARATION_NOT_EDITABLE, detail))),
     };
@@ -1181,6 +1177,7 @@ fn gem_edits(
     let project_root = prelude.gemfile_path.parent().unwrap_or(Path::new("."));
     if let Some(detail) = gemspec_merge_refusal(
         project_root,
+        &plan,
         &apply_gemfile_plan(&prelude.gemfile_text, &plan),
         &prelude.lock_text,
         name,
@@ -1622,6 +1619,7 @@ pub async fn vendor_gem_builds<'a>(
         GemfilePlan::Rewrite {
             original_line,
             new_line,
+            ..
         } => WiringRecord {
             file: GEMFILE.to_string(),
             kind: GEMFILE_WIRING_KIND.to_string(),
@@ -3233,10 +3231,15 @@ fn names_a_vendored_copy_of(text: &str, name: &str, version: &str) -> bool {
 // ── Gemfile editing ──────────────────────────────────────────────────────────
 
 /// The planned Gemfile edit.
+#[derive(Debug)]
 enum GemfilePlan {
     /// The gem is declared on a safe single top-level line: rewrite it in
     /// place (quote style preserved).
     Rewrite {
+        /// The index of the declaration's line in the Gemfile, split at
+        /// `\n`. The edit goes there: the same line may stand above it as
+        /// text (#2582).
+        line: usize,
         original_line: String,
         new_line: String,
     },
@@ -3252,6 +3255,8 @@ enum GemfilePlan {
     /// record then stays `Added` with the whole block, so revert still
     /// deletes the fence.
     RewireOurs {
+        /// As [`GemfilePlan::Rewrite`]'s.
+        line: usize,
         original_line: String,
         new_line: String,
         managed_block: Option<String>,
@@ -3286,14 +3291,13 @@ fn native_extensions_remedy(name: &str, hosted: bool) -> String {
 /// refuses.
 fn declaration_selects_source(text: &str, name: &str) -> bool {
     let mut line_start = 0;
-    for line in text.split('\n') {
+    for (line, is_code) in text.split('\n').zip(gem_call_lines(text)) {
         let start = line_start;
         line_start += line.len() + 1;
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
+        if !is_code {
             continue;
         }
-        let Some(decl) = gem_declaration(trimmed, name) else {
+        let Some(decl) = gem_declaration(line.trim_start(), name) else {
             continue;
         };
         if crate::formats::gem::ruby::block_stack(text, start)
@@ -3404,11 +3408,12 @@ fn plan_gemfile_edit(
     // (line idx, top-level?, paren-call?, quote, rest-after-name)
     let mut found: Vec<(usize, bool, bool, char, String)> = Vec::new();
     let mut unparsed_mention = false;
+    let code = gem_call_lines(text);
     for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
+        if !code[i] {
             continue;
         }
+        let trimmed = line.trim_start();
         if let Some(d) = gem_declaration(trimmed, name) {
             found.push((
                 i,
@@ -3433,6 +3438,15 @@ fn plan_gemfile_edit(
             return Err(format!(
                 "a `gem` call names \"{name}\" in a form the line grammar cannot parse; \
                  refusing to append a second declaration (bundler hard-fails on duplicates)"
+            ));
+        }
+        // The block goes at the end of the file, and is a declaration only
+        // if Ruby runs what stands there (#2582).
+        if GemfileLines::of(text).ends_in_data {
+            return Err(format!(
+                "the Gemfile ends in an `__END__` data section, which Ruby does not run, so a \
+                 declaration of \"{name}\" appended to it would not be read; patch {name} \
+                 with `--mode agent`"
             ));
         }
         // The block takes the file's line endings: an LF block in a CRLF
@@ -3509,6 +3523,7 @@ fn plan_gemfile_edit(
             let managed_block =
                 in_block.then(|| format!("{}\n{new_line}\n{}\n", lines[idx - 1], lines[idx + 1]));
             return Ok(GemfilePlan::RewireOurs {
+                line: idx,
                 original_line,
                 new_line,
                 managed_block,
@@ -3541,9 +3556,141 @@ fn plan_gemfile_edit(
     }
     new_line.push_str(cr);
     Ok(GemfilePlan::Rewrite {
+        line: idx,
         original_line: lines[idx].to_string(),
         new_line,
     })
+}
+
+/// [`plan_gemfile_edit`] with the refusals that read the lock:
+/// [`options_hash_refusal`] and [`refuse_append_of_direct_dependency`].
+fn plan_gemfile_wiring(
+    gemfile_text: &str,
+    lock_text: &str,
+    name: &str,
+    version: &str,
+    rel: &str,
+) -> Result<GemfilePlan, String> {
+    let plan = plan_gemfile_edit(gemfile_text, name, version, rel)?;
+    if let GemfilePlan::Rewrite { line, .. } = plan {
+        if let Some(detail) = options_hash_refusal(gemfile_text, lock_text, name, line) {
+            return Err(detail);
+        }
+    }
+    refuse_append_of_direct_dependency(plan, gemfile_text, lock_text, name)
+}
+
+/// Why the in-place rewrite of the `gem "<name>"` declaration would drop
+/// its options (#2518); `None` when it drops version requirements only.
+///
+/// The rewrite keeps the arguments written as options (`key: v`,
+/// `key => v`, `**opts`) and drops every other one as a version
+/// requirement the exact pin supersedes ([`split_kept_tail`]). Bundler
+/// takes a trailing Hash as the call's options, so two last arguments are
+/// not requirements:
+///
+/// - a `{ … }` hash literal;
+/// - a constant, a local variable or a lookup that the lock does not show
+///   to be a requirement ([`Declaration::unaccounted_last`], the rule
+///   hosted mode refuses the same declaration by).
+///
+/// Dropped, `require: false` would load the gem at boot, `group:` would
+/// move it to the default group and `platforms:` would make it a
+/// dependency where it was none, all behind a `success`. Hosted mode
+/// refuses both shapes too, so the way out names agent mode alone.
+///
+/// `line` is the index of the line the plan rewrites
+/// ([`GemfilePlan::Rewrite`]). The plan and the declaration reader each
+/// decide which lines are code, and they can disagree about what stands
+/// above that line (#2614), so the line is always among the calls checked:
+/// where the reader lists no call on it, the line is read on its own, and
+/// a line that cannot be read that way either is refused.
+///
+/// Not covered: a hash inside a splatted array (`ARGS = ["~> 3.1",
+/// { require: false }]`, `gem "rack", *ARGS`). A last `*splat` is dropped
+/// as requirements, as before (#847).
+///
+/// [`Declaration::unaccounted_last`]: declarations::Declaration::unaccounted_last
+fn options_hash_refusal(
+    gemfile_text: &str,
+    lock_text: &str,
+    name: &str,
+    line: usize,
+) -> Option<String> {
+    use declarations::ArgKind;
+    let lock = crate::formats::gem::parse(lock_text);
+    let entry = lock
+        .dependencies
+        .as_ref()
+        .and_then(|deps| deps.entries.iter().find(|entry| entry.name == name))
+        .and_then(|entry| lock_text.split('\n').nth(entry.line_no - 1))
+        .map_or("", str::trim);
+    let gemspec = crate::formats::gem::gemspec::gemspec_directives(gemfile_text)
+        .map_or(true, |directives| !directives.is_empty());
+    // The plan rewrites the one declaration the line grammar reads. Every
+    // call the reader lists for the gem is checked, so that which of them
+    // the grammar took never decides whether options are dropped.
+    let decls = declarations::declarations(gemfile_text);
+    let mut read: Vec<(&declarations::Declaration, &str)> =
+        decls.of(name).map(|decl| (decl, gemfile_text)).collect();
+    // The line the plan rewrites, when the reader lists no call on it.
+    let line_start: usize = gemfile_text
+        .split('\n')
+        .take(line)
+        .map(|above| above.len() + 1)
+        .sum();
+    let line_text = gemfile_text.split('\n').nth(line).unwrap_or_default();
+    let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
+    let on_line = line_start..=line_start + line_text.len();
+    let alone;
+    if !read.iter().any(|(decl, _)| on_line.contains(&decl.start)) {
+        alone = declarations::declarations(line_text);
+        let listed = read.len();
+        read.extend(alone.of(name).map(|decl| (decl, line_text)));
+        if read.len() == listed {
+            return Some(format!(
+                "the `gem \"{name}\"` declaration is not editable: its arguments cannot be \
+                 read, so the rewrite could drop its options; write it as one `gem \"{name}\"` \
+                 line with its options as literal `key: value` arguments, or patch {name} with \
+                 `--mode agent`"
+            ));
+        }
+    }
+    let (why, literal) = read.into_iter().find_map(|(decl, text)| {
+        let last = decl.args.last()?;
+        let arg = &text[last.start..last.end];
+        if last.kind == ArgKind::Dynamic && arg.starts_with('{') {
+            return Some((
+                format!(
+                    "its last argument `{arg}` is a hash, which bundler reads as its options \
+                     and the rewrite would drop"
+                ),
+                "spell its options out as literal `key: value` arguments",
+            ));
+        }
+        let opaque = decl.unaccounted_last_given(text, entry, gemspec)?;
+        // Why the lock's entry does not settle what the argument is.
+        let unsettled = if decl.args.iter().any(|arg| arg.kind == ArgKind::Dynamic) {
+            "a splat before it hides how many version requirements the call has"
+        } else if gemspec {
+            "the Gemfile's `gemspec` directive can add requirements to the entry \
+             Gemfile.lock has for the gem"
+        } else {
+            "Gemfile.lock does not show one version requirement for each positional argument"
+        };
+        Some((
+            format!(
+                "its last argument `{opaque}` is not a literal and may be an options hash, \
+                 which the rewrite would drop ({unsettled})"
+            ),
+            "write it as a literal (a version requirement as a string, options as literal \
+             `key: value` arguments)",
+        ))
+    })?;
+    Some(format!(
+        "the `gem \"{name}\"` declaration is not editable: {why}; {literal}, or patch {name} \
+         with `--mode agent`"
+    ))
 }
 
 /// Refuse an [`GemfilePlan::Append`] for a gem the lock lists under
@@ -3587,8 +3734,8 @@ fn refuse_append_of_direct_dependency(
 /// Where the Gemfile has a `gemspec` directive, the line goes above it: a
 /// gemspec development dependency on the gem merged into a line below the
 /// directive is refused next ([`gemspec_merge_refusal`]). A Gemfile whose
-/// directives cannot be read gets no such hint, which would not help it:
-/// that refusal cannot tell either way and names hosted mode.
+/// directives cannot be read gets no such hint: what could not be read
+/// may be no directive at all (a variable named `gemspec`).
 fn out_of_sight_declaration_remedy(gemfile_text: &str, name: &str) -> String {
     let above_gemspec = crate::formats::gem::gemspec::gemspec_directives(gemfile_text)
         .is_ok_and(|directives| !directives.is_empty());
@@ -3622,6 +3769,93 @@ fn gem_call_mentions_name(trimmed: &str, name: &str) -> bool {
         return false;
     }
     rest.contains(&format!("\"{name}\"")) || rest.contains(&format!("'{name}'"))
+}
+
+/// Which lines of a Gemfile are text and which open with a `gem` call,
+/// one answer per line of the file split at `\n`. Every reader here that
+/// looks for a `gem` call line by line asks this first, so that the plan,
+/// the edit and the revert agree on which lines declare a gem (#2582).
+///
+/// The lines come from [`code_lines`], the reader the gemspec merge check
+/// finds the declaration with ([`gemspec_merge_refusal`]), so the two
+/// cannot pick different lines. It reads each line on its own and carries
+/// no string over a line break: a `gem` line inside a string that spans
+/// lines still counts as code here, where one stray quote the reader took
+/// for an open string would hide every declaration below it.
+///
+/// A heredoc or `=begin` block that runs to the end of the file is not
+/// believed. Ruby does not load such a file, so the bundler that wrote
+/// the lock read something else there: a `<<` that opens no heredoc
+/// (`list <<item`, one inside a `%w[…]` or a regexp). Those lines are
+/// read as before #2582, each one code unless it is a `#` comment, so a
+/// declaration below them is still seen.
+///
+/// [`code_lines`]: crate::formats::gem::manifest::code_lines
+struct GemfileLines {
+    /// The line is inside a `=begin` … `=end` block, a heredoc body or
+    /// the `__END__` section.
+    is_text: Vec<bool>,
+    /// The line opens with the word `gem`, in code.
+    is_gem_call: Vec<bool>,
+    /// A line appended to the file would be in its `__END__` section.
+    ends_in_data: bool,
+}
+
+impl GemfileLines {
+    fn of(text: &str) -> Self {
+        // One line more than the file has: whether the reader takes it
+        // for code says how the file ends.
+        const END: &str = "socket-patch: end of file";
+        let last_line = if text.is_empty() || text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let probe = format!("{text}{last_line}{END}");
+        let lines: Vec<&str> = probe.split('\n').collect();
+        let end = lines.len() - 1;
+        let mut is_text = vec![true; lines.len()];
+        let mut is_gem_call = vec![false; lines.len()];
+        for (i, _, code) in crate::formats::gem::manifest::code_lines(&probe) {
+            is_text[i] = false;
+            is_gem_call[i] = code.trim_start().starts_with("gem");
+        }
+        let mut ends_in_data = false;
+        if is_text[end] {
+            let start = is_text.iter().rposition(|text| !text).map_or(0, |i| i + 1);
+            ends_in_data = lines[start].trim_end() == "__END__";
+            if !ends_in_data {
+                for i in start..=end {
+                    is_text[i] = false;
+                    is_gem_call[i] = lines[i].trim_start().starts_with("gem");
+                }
+            }
+        }
+        // The answers for the file's own lines. Its last piece is empty
+        // when it ends in a line break, and stands where the probe is.
+        let own = text.split('\n').count();
+        is_text.truncate(own);
+        is_gem_call.truncate(own);
+        if own == lines.len() {
+            is_text[end] = false;
+            is_gem_call[end] = false;
+        }
+        GemfileLines {
+            is_text,
+            is_gem_call,
+            ends_in_data,
+        }
+    }
+}
+
+/// [`GemfileLines::is_text`] of the Gemfile `text`.
+fn text_lines(text: &str) -> Vec<bool> {
+    GemfileLines::of(text).is_text
+}
+
+/// [`GemfileLines::is_gem_call`] of the Gemfile `text`.
+fn gem_call_lines(text: &str) -> Vec<bool> {
+    GemfileLines::of(text).is_gem_call
 }
 
 /// A leading Ruby string literal `"…"` / `'…'` (no escape handling):
@@ -3799,8 +4033,9 @@ fn rest_blocks_edit(rest: &str) -> Option<String> {
                 .to_string(),
         );
     }
-    // A `**opts` splat or hash literal is kept after `path:` (#847): a
-    // source hidden in it makes bundler refuse the Gemfile loudly.
+    // A `**opts` splat is kept after `path:` (#847): a source hidden in it
+    // makes bundler refuse the Gemfile loudly. (A trailing hash literal is
+    // refused by [`options_hash_refusal`].)
     gemfile::source_option(rest)
         .filter(|opt| !opt.dynamic)
         .map(|opt| {
@@ -3843,17 +4078,21 @@ fn is_our_vendor_rel(value: &str, name: &str, version: &str) -> bool {
 fn apply_gemfile_plan(text: &str, plan: &GemfilePlan) -> String {
     match plan {
         GemfilePlan::Rewrite {
+            line,
             original_line,
             new_line,
         }
         | GemfilePlan::RewireOurs {
+            line,
             original_line,
             new_line,
             ..
         } => {
+            // The line the plan chose, not the first one that reads the
+            // same: that may be text above the declaration (#2582).
             let mut lines: Vec<&str> = text.split('\n').collect();
-            if let Some(i) = lines.iter().position(|l| *l == original_line) {
-                lines[i] = new_line;
+            if let Some(slot) = lines.get_mut(*line).filter(|l| **l == original_line) {
+                *slot = new_line;
             }
             lines.join("\n")
         }
@@ -3931,9 +4170,16 @@ fn lock_record_lines(edit: &LockEdit) -> (Vec<String>, Vec<String>) {
 /// `<path>` to `<path>`", verified on 2.7.2 and 4.0.18), so no lock this
 /// backend could write keeps vendored mode's frozen-install promise.
 /// Declared before the directive, the gem keeps its own requirement and
-/// installs frozen: the refusal names that remedy.
+/// installs frozen: the refusal names that remedy, also when the gemspec
+/// could not be read (#2548: a development dependency declared through a
+/// loop may be on any gem). An unreadable gemspec refuses nothing where
+/// the lock answers for it ([`lock_rules_out_a_merge`]), nor a patch
+/// update of a gem that is vendored already ([`GemfilePlan::RewireOurs`]):
+/// the update keeps the gem's version, and so the requirement the pair
+/// already has.
 fn gemspec_merge_refusal(
     project_root: &Path,
+    plan: &GemfilePlan,
     gemfile_after: &str,
     lock: &str,
     name: &str,
@@ -3955,12 +4201,51 @@ fn gemspec_merge_refusal(
              `gemspec` in the Gemfile (bundler then keeps its own requirement), or use hosted \
              mode"
         )),
+        // The gemspec did not say. A patch update of a gem this backend
+        // already vendored writes the requirement the pair has, so it
+        // makes no pair worse; for any other plan the lock may answer.
+        Err(_)
+            if matches!(plan, GemfilePlan::RewireOurs { .. })
+                || lock_rules_out_a_merge(lock, name, version) =>
+        {
+            None
+        }
         Err(why) => Some(format!(
             "cannot tell whether bundler 2.7+ merges a gemspec development dependency on \
              `{name}` into the vendored requirement ({why}), so a frozen install of the \
-             vendored pair is not guaranteed; use hosted mode"
+             vendored pair is not guaranteed; move the `gem \"{name}\"` declaration above \
+             `gemspec` in the Gemfile (bundler then keeps its own requirement, whatever the \
+             gemspec declares), or use hosted mode"
         )),
     }
+}
+
+/// Whether `lock` shows that pinning `name` to exactly `version` changes
+/// nothing a gemspec development dependency could merge into, for a
+/// gemspec that could not be read ([`gemspec_merge_refusal`]):
+///
+/// - `DEPENDENCIES` does not list the gem. Bundler lists every gemspec
+///   development dependency there, so no gemspec declares one on it (a
+///   transitive gem, wired through the managed block).
+/// - `DEPENDENCIES` already lists it as `(= <version>)`, the requirement
+///   the vendored pin writes, and bundler wrote that entry: the Gemfile
+///   itself pins the gem to that version, and whatever bundler made of
+///   the gemspec, the requirement it is merged with stays the same. An
+///   entry with a `!` is a source pin, which a hosted or vendored run may
+///   have written itself, so it proves nothing.
+fn lock_rules_out_a_merge(lock: &str, name: &str, version: &str) -> bool {
+    let mut in_dependencies = false;
+    let mut entries = lock
+        .lines()
+        .filter(|line| {
+            if !line.starts_with(' ') && !line.trim().is_empty() {
+                in_dependencies = line.trim_end() == "DEPENDENCIES";
+            }
+            in_dependencies
+        })
+        .filter(|line| dep_entry_name(line) == Some(name));
+    let exact = format!("{name} (= {version})");
+    entries.all(|entry| entry.trim() == exact)
 }
 
 /// The `*.gemspec` files of the root-relative directory `dir` under
@@ -4866,14 +5151,22 @@ async fn revert_gemfile_record(
                 return Ok(RecordRevert::Drifted);
             };
             let mut lines: Vec<&str> = text.split('\n').collect();
-            let (i, line) = match find_wired_gemfile_line(&lines, written) {
+            // The recorded line is looked for among the lines Ruby runs,
+            // whatever it holds: the ledger is not trusted to record a
+            // `gem` call, and a match is what gets it refused below.
+            let is_text = text_lines(text);
+            // WIRED AS TEXT: a release before #2582 rewrote the line where
+            // it stood, which was not code. Still restored.
+            let wired = find_wired_gemfile_line(&lines, &is_text, written)
+                .or_else(|| wired_text_line(text, &lines, &is_text, written, own));
+            let (i, line) = match wired {
                 Some(i) => {
                     if let Some(why) = own.rewrite_refusal(written, original) {
                         return Err(own.refused(w, why));
                     }
                     (i, restore_gemfile_line(lines[i], written, original))
                 }
-                None => match restore_edited_gemfile_line(text, &lines, written, original, own) {
+                None => match restore_edited_gemfile_line(text, written, original, own) {
                     // STILL WIRED, EDITED (#2338): restored around the
                     // user's edit.
                     Some(restored) => restored,
@@ -4882,12 +5175,13 @@ async fn revert_gemfile_record(
                         // hand restore, a `bundle update` regeneration, an
                         // earlier partial revert) — not drift, nothing to
                         // write. Either line ending: a re-checkout may have
-                        // changed it.
+                        // changed it. The line standing as text is not the
+                        // declaration back (#2582).
                         let original = original.strip_suffix('\r').unwrap_or(original);
-                        if lines
-                            .iter()
-                            .any(|l| l.strip_suffix('\r').unwrap_or(l) == original)
-                        {
+                        let is_back = |(l, is_text): (&&str, &bool)| {
+                            !*is_text && l.strip_suffix('\r').unwrap_or(l) == original
+                        };
+                        if lines.iter().zip(&is_text).any(is_back) {
                             return Ok(RecordRevert::Done);
                         }
                         return Ok(gemfile_left_without_our_line(text, written));
@@ -4943,16 +5237,52 @@ async fn revert_gemfile_record(
 /// comment the user added, edited or removed (#988). A line whose code
 /// changed too (an option added, the line reformatted) is not matched:
 /// restoring the original over it would silently drop the user's edit.
-/// `None` when no line, or more than one, matches.
-fn find_wired_gemfile_line(lines: &[&str], written: &str) -> Option<usize> {
-    if let Some(i) = lines.iter().position(|l| *l == written) {
+/// `None` when no line, or more than one, matches. A line that is text
+/// is not looked at (`is_text`, from [`text_lines`]).
+fn find_wired_gemfile_line(lines: &[&str], is_text: &[bool], written: &str) -> Option<usize> {
+    let mut code_lines = lines.iter().enumerate().filter(|(i, _)| !is_text[*i]);
+    if let Some((i, _)) = code_lines.clone().find(|(_, l)| **l == written) {
         return Some(i);
     }
     let code = split_line_comment(written).0.trim_end();
+    let mut hits = code_lines
+        .by_ref()
+        .filter(|(_, l)| split_line_comment(l).0.trim_end() == code);
+    let (i, _) = hits.next()?;
+    hits.next().is_none().then_some(i)
+}
+
+/// The index of the Gemfile line that holds the `written` wiring as text:
+/// inside a `=begin` block, a heredoc body or the `__END__` section.
+/// Releases before #2582 took such a line for the gem's declaration and
+/// rewrote it, and gave the lock the gem's `PATH` section. The revert
+/// still undoes that pair, or the project would be left with a lock
+/// nothing here can restore. `None` when the line is not there exactly
+/// once as written, or when a line of code names the gem: that one is
+/// the declaration, and the text is the user's.
+fn wired_text_line(
+    text: &str,
+    lines: &[&str],
+    is_text: &[bool],
+    written: &str,
+    own: &OwnGem<'_>,
+) -> Option<usize> {
+    let is_gem_call = gem_call_lines(text);
+    let names_gem = |(i, l): (usize, &&str)| {
+        let trimmed = l.trim_start();
+        is_gem_call[i]
+            && match gem_declaration_any(trimmed) {
+                Some(decl) => decl.name == own.name,
+                None => gem_call_mentions_name(trimmed, &own.name),
+            }
+    };
+    if lines.iter().enumerate().any(names_gem) {
+        return None;
+    }
     let mut hits = lines
         .iter()
         .enumerate()
-        .filter(|(_, l)| split_line_comment(l).0.trim_end() == code);
+        .filter(|(i, l)| is_text[*i] && **l == written);
     let (i, _) = hits.next()?;
     hits.next().is_none().then_some(i)
 }
@@ -5020,17 +5350,24 @@ impl OwnGem<'_> {
 
     /// The Gemfile's one line that declares the gem, or that names it in
     /// a `gem` call the line grammar cannot read as another gem's
-    /// declaration. `None` when there is no such line, or more than one.
-    fn sole_declaration<'l>(&self, lines: &[&'l str]) -> Option<(usize, &'l str)> {
-        let mut declared = lines.iter().enumerate().filter(|(_, l)| {
-            let trimmed = l.trim_start();
-            match gem_declaration_any(trimmed) {
-                Some(decl) => decl.name == self.name,
-                None => gem_call_mentions_name(trimmed, &self.name),
-            }
-        });
-        let (i, line) = declared.next()?;
-        declared.next().is_none().then_some((i, *line))
+    /// declaration: its index among the lines of the Gemfile `text`, split
+    /// at `\n`, and the line. `None` when there is no such line, or more
+    /// than one. A line that is not code ([`gem_call_lines`]) is neither.
+    fn sole_declaration<'l>(&self, text: &'l str) -> Option<(usize, &'l str)> {
+        let mut declared = text
+            .split('\n')
+            .zip(gem_call_lines(text))
+            .enumerate()
+            .filter(|(_, (l, is_code))| {
+                let trimmed = l.trim_start();
+                *is_code
+                    && match gem_declaration_any(trimmed) {
+                        Some(decl) => decl.name == self.name,
+                        None => gem_call_mentions_name(trimmed, &self.name),
+                    }
+            });
+        let (i, (line, _)) = declared.next()?;
+        declared.next().is_none().then_some((i, line))
     }
 }
 
@@ -5076,7 +5413,6 @@ fn outside_strings(code: &str, pat: &str) -> bool {
 /// rewritten.
 fn restore_edited_gemfile_line(
     text: &str,
-    lines: &[&str],
     written: &str,
     original: &str,
     own: &OwnGem<'_>,
@@ -5085,9 +5421,9 @@ fn restore_edited_gemfile_line(
     if own.rewrite_refusal(written, original).is_some() {
         return None;
     }
-    let (i, live) = own.sole_declaration(lines)?;
+    let (i, live) = own.sole_declaration(text)?;
     let edited = own.edited_wired_line(live)?;
-    let line_start: usize = lines[..i].iter().map(|l| l.len() + 1).sum();
+    let line_start: usize = text.split('\n').take(i).map(|l| l.len() + 1).sum();
     if crate::formats::gem::ruby::block_stack(text, line_start)
         .iter()
         .any(|frame| frame.source.is_some())
@@ -5177,7 +5513,7 @@ fn restore_edited_gemfile_line(
 /// rule.
 fn edited_managed_block(text: &str, own: &OwnGem<'_>) -> Option<std::ops::Range<usize>> {
     let lines: Vec<&str> = text.split('\n').collect();
-    let (i, live) = own.sole_declaration(&lines)?;
+    let (i, live) = own.sole_declaration(text)?;
     own.edited_wired_line(live)?;
     let fence = |at: Option<usize>, want: &str| {
         at.and_then(|at| lines.get(at))
@@ -5205,11 +5541,16 @@ fn gemfile_left_without_our_line(text: &str, written: &str) -> RecordRevert {
     }) else {
         return RecordRevert::Drifted;
     };
-    let repointed = text.split('\n').any(|l| {
-        gem_declaration(l.trim_start(), name).is_some_and(|d| {
-            gem_line_path_value(d.rest).is_some() || gemfile::source_option(d.rest).is_some()
-        })
-    });
+    let repointed = text
+        .split('\n')
+        .zip(gem_call_lines(text))
+        .any(|(l, is_code)| {
+            is_code
+                && gem_declaration(l.trim_start(), name).is_some_and(|d| {
+                    gem_line_path_value(d.rest).is_some()
+                        || gemfile::source_option(d.rest).is_some()
+                })
+        });
     if text.contains(copy) || repointed {
         RecordRevert::Drifted
     } else {
@@ -6237,6 +6578,191 @@ mod tests {
             .await
             .unwrap();
         assert!(wired.contains("\n  rack (= 3.2.6)!\n"), "{wired}");
+    }
+
+    /// #2548: a gemspec that declares a development dependency through a
+    /// loop, or in a call broken after `(`, may declare one on the gem, so
+    /// vendoring refuses before any write (it used to read the gemspec as
+    /// declaring none and wire a pair no frozen install accepts). The
+    /// refusal names the remedy that needs no reading of the gemspec:
+    /// with the `gem` line above `gemspec`, the same project vendors.
+    #[tokio::test]
+    async fn gemspec_dev_dependency_named_in_code_refuses_before_any_write() {
+        let gemfile = "source \"https://rubygems.org\"\n\ngemspec\n\ngem \"puma\"\ngem \"rack\", \"~> 3.1\"\n";
+        let lock = LOCK_DIRECT
+            .replace(
+                "  puma\n  rack (~> 3.1)\n",
+                "  mylib!\n  puma\n  rack (~> 3.1, >= 3)\n",
+            )
+            .replace("2.5.22", "2.7.2");
+        let specs = [
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+             { \"rack\" => \">= 3\" }.each { |n, v| s.add_development_dependency n, v }\nend\n",
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+             %w[rack].each { |g| s.add_development_dependency g }\nend\n",
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  DEV.each do |name, reqs|\n    \
+             s.add_development_dependency(name, *reqs)\n  end\nend\n",
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+             s.add_development_dependency(\n    \"rack\", \">= 3\"\n  )\nend\n",
+        ];
+        for spec in specs {
+            let (_tmp, root, installed, blobs, record) = fixture(gemfile, &lock).await;
+            tokio::fs::write(root.join("mylib.gemspec"), spec)
+                .await
+                .unwrap();
+            let outcome = run_vendor(&root, &blobs, &installed, &record, false).await;
+            let VendorOutcome::Refused { code, detail } = &outcome else {
+                panic!("{spec}: {outcome:?}");
+            };
+            assert_eq!(*code, "gemfile_declaration_not_editable", "{spec}");
+            assert!(
+                detail.contains("cannot tell") && detail.contains("above `gemspec`"),
+                "{spec}: {detail}"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                    .await
+                    .unwrap(),
+                lock
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                gemfile
+            );
+            assert!(!root.join(".socket/vendor").exists(), "{spec}");
+        }
+
+        // The remedy the refusal names, over the same gemspecs.
+        let before = "source \"https://rubygems.org\"\n\ngem \"puma\"\ngem \"rack\", \"~> 3.1\"\n\ngemspec\n";
+        for spec in specs {
+            let (_tmp, root, installed, blobs, record) = fixture(
+                before,
+                &lock.replace("rack (~> 3.1, >= 3)", "rack (~> 3.1)"),
+            )
+            .await;
+            tokio::fs::write(root.join("mylib.gemspec"), spec)
+                .await
+                .unwrap();
+            let (result, _entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{spec}: vendor failed: {:?}", result.error);
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap();
+            assert!(wired.contains("\n  rack (= 3.2.6)!\n"), "{wired}");
+        }
+
+        // A transitive gem: `DEPENDENCIES` does not list it, so no gemspec
+        // declares a development dependency on it, and the managed block
+        // below `gemspec` merges with nothing.
+        let transitive = "source \"https://rubygems.org\"\n\ngemspec\n\ngem \"puma\"\n";
+        let transitive_lock = LOCK_TRANSITIVE
+            .replace("  puma\n", "  mylib!\n  puma\n")
+            .replace("2.5.22", "2.7.2");
+        for spec in specs {
+            let (_tmp, root, installed, blobs, record) =
+                fixture(transitive, &transitive_lock).await;
+            tokio::fs::write(root.join("mylib.gemspec"), spec)
+                .await
+                .unwrap();
+            let (result, _entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{spec}: vendor failed: {:?}", result.error);
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap();
+            assert!(wired.contains("\n  rack (= 3.2.6)!\n"), "{wired}");
+        }
+
+        // A patch update of that vendored transitive gem (a new uuid for
+        // the same version) keeps the requirement the pair has: the lock
+        // entry is the backend's own `rack (= 3.2.6)!` now, and the update
+        // is not refused for a gemspec that cannot be read.
+        let (_tmp, root, installed, blobs, record) = fixture(transitive, &transitive_lock).await;
+        tokio::fs::write(root.join("mylib.gemspec"), specs[1])
+            .await
+            .unwrap();
+        let (first, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(first.success, "vendor failed: {:?}", first.error);
+        let mut update = record.clone();
+        update.uuid = UUID2.to_string();
+        let (second, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &update, false).await);
+        assert!(second.success, "patch update failed: {:?}", second.error);
+        let rewired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+        assert!(
+            rewired.contains(UUID2) && !rewired.contains(UUID),
+            "{rewired}"
+        );
+
+        // A gem the Gemfile itself pins to the vendored requirement, as
+        // the lock bundler wrote says: the pin changes nothing a
+        // development dependency merges with.
+        let pinned = gemfile.replace("\"~> 3.1\"", "\"3.2.6\"");
+        let pinned_lock = lock.replace("rack (~> 3.1, >= 3)", "rack (= 3.2.6)");
+        let (_tmp, root, installed, blobs, record) = fixture(&pinned, &pinned_lock).await;
+        tokio::fs::write(root.join("mylib.gemspec"), specs[1])
+            .await
+            .unwrap();
+        let (result, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "vendor failed: {:?}", result.error);
+
+        // A gemspec whose unreadable call names another gem is no reason
+        // to refuse.
+        let (_tmp, root, installed, blobs, record) = fixture(
+            gemfile,
+            &lock.replace("rack (~> 3.1, >= 3)", "rack (~> 3.1)"),
+        )
+        .await;
+        tokio::fs::write(
+            root.join("mylib.gemspec"),
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+             s.add_development_dependency(\n    \"rake\", RAKE\n  )\nend\n",
+        )
+        .await
+        .unwrap();
+        let (result, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "vendor failed: {:?}", result.error);
+    }
+
+    #[test]
+    fn the_lock_rules_out_a_merge_for_an_unlisted_or_already_exact_dependency() {
+        let lock = |deps: &str| {
+            format!(
+                "GEM\n  specs:\n    rack (3.2.6)\n\nDEPENDENCIES\n{deps}\nBUNDLED WITH\n   2.7.2\n"
+            )
+        };
+        for (deps, want) in [
+            ("  mylib!\n  puma\n", true),
+            ("  rack (= 3.2.6)\n", true),
+            ("  rack (= 3.2.6)!\n", false),
+            ("  rack\n", false),
+            ("  rack!\n", false),
+            ("  rack (~> 3.1)\n", false),
+            ("  rack (>= 3, = 3.2.6)!\n", false),
+            ("  rack (= 3.2.5)\n", false),
+            ("  rack-test (= 3.2.6)\n", true),
+        ] {
+            assert_eq!(
+                lock_rules_out_a_merge(&lock(deps), "rack", "3.2.6"),
+                want,
+                "{deps}"
+            );
+            assert_eq!(
+                lock_rules_out_a_merge(&lock(deps).replace('\n', "\r\n"), "rack", "3.2.6"),
+                want,
+                "{deps} CRLF"
+            );
+        }
+        // A spec of the same name in a source section is no dependency entry.
+        assert!(lock_rules_out_a_merge(
+            "GEM\n  rack (~> 3.1)\n\nDEPENDENCIES\n  puma\n",
+            "rack",
+            "3.2.6"
+        ));
     }
 
     #[tokio::test]
@@ -12772,6 +13298,269 @@ mod tests {
         assert!(matches!(plan, GemfilePlan::Append { .. }));
     }
 
+    /// #2518: bundler takes a trailing Hash as the call's options, however
+    /// it is written. The rewrite keeps `key: value` arguments and drops the
+    /// rest as version requirements, so a `{ … }` literal or a name that
+    /// holds the options would lose `require: false`, `group:` and
+    /// `platforms:` while `vendor` reports success. Each is refused before
+    /// any write, and the refusal names the spelling that works.
+    #[tokio::test]
+    async fn a_trailing_options_hash_is_refused_not_dropped() {
+        for decl in [
+            "gem \"rack\", \"~> 3.1\", { require: false }",
+            "gem \"rack\", \"~> 3.1\", { :require => false }",
+            "gem \"rack\", \"~> 3.1\", { \"require\" => false }",
+            "gem \"rack\", \"~> 3.1\", { platforms: :jruby }",
+            "gem \"rack\", \"~> 3.1\", { require: false } # web",
+            "gem \"rack\", \"~> 3.1\", OPTS",
+            "gem \"rack\", \"~> 3.1\", OPTS # web",
+            "gem \"rack\", \"~> 3.1\", opts;",
+            // A splat hides how many requirements precede the last argument.
+            "gem \"rack\", *RV, OPTS",
+        ] {
+            for nl in ["\n", "\r\n"] {
+                let gemfile = format!(
+                    "source \"https://rubygems.org\"{nl}{nl}OPTS = {{ require: false, group: :web }}{nl}opts = OPTS{nl}RV = [\"~> 3.1\"]{nl}{decl}{nl}"
+                );
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+                let (code, detail) =
+                    unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+                assert_eq!(code, "gemfile_declaration_not_editable", "{decl}");
+                assert!(detail.contains("options"), "{decl}: {detail}");
+                assert!(
+                    detail.contains("`key: value` arguments"),
+                    "{decl}: names the spelling that is kept: {detail}"
+                );
+                // Hosted mode refuses the same line, so it is not named.
+                assert_names_other_modes(&detail, &["agent"]);
+                assert!(!root.join(".socket").exists(), "{decl}");
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    gemfile,
+                    "{decl}: the Gemfile is untouched"
+                );
+            }
+        }
+
+        // A hash as the only argument: the lock's entry has no requirement.
+        let lock = LOCK_DIRECT.replace("  rack (~> 3.1)\n", "  rack\n");
+        for decl in [
+            "gem \"rack\", { require: false, group: :test }",
+            "gem \"rack\", OPTS",
+        ] {
+            let gemfile =
+                format!("source \"https://rubygems.org\"\n\nOPTS = {{ group: :test }}\n{decl}\n");
+            let (_tmp, root, installed, blobs, record) = fixture(&gemfile, &lock).await;
+            let (code, detail) =
+                unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert_eq!(code, "gemfile_declaration_not_editable", "{decl}");
+            assert!(detail.contains("options"), "{decl}: {detail}");
+            assert!(!root.join(".socket").exists(), "{decl}");
+        }
+    }
+
+    /// #2614: the options check reads the line the plan rewrites, whatever
+    /// stands above it. Here that is Ruby that prints a message with an
+    /// apostrophe (a `%( … )` string or a heredoc after a command call),
+    /// and code the declaration reader cannot follow (an apostrophe as a
+    /// character literal after a command call).
+    #[tokio::test]
+    async fn a_trailing_options_hash_below_a_message_is_refused_not_dropped() {
+        for head in [
+            "puts %(Don't run bundler as root)\n",
+            "warn <<MSG\nDon't run bundler as root\nMSG\n",
+            "abort %(Don't) if ENV[\"NOPE\"]\n",
+            "puts ?' if ENV[\"QUOTE\"]\n",
+        ] {
+            for decl in [
+                "gem \"rack\", \"~> 3.1\", { require: false }",
+                "gem \"rack\", \"~> 3.1\", OPTS",
+            ] {
+                let gemfile = format!(
+                    "source \"https://rubygems.org\"\n\nOPTS = {{ require: false, group: :web }}\n{head}{decl}\n"
+                );
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+                let (code, detail) =
+                    unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+                assert_eq!(code, "gemfile_declaration_not_editable", "{head:?} {decl}");
+                assert!(detail.contains("options"), "{head:?} {decl}: {detail}");
+                assert!(!root.join(".socket").exists(), "{head:?} {decl}");
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    gemfile,
+                    "{head:?} {decl}: the Gemfile is untouched"
+                );
+            }
+        }
+    }
+
+    /// #2614: the line the plan rewrites is checked even when the
+    /// declaration reader lists other calls for the gem and not that one.
+    #[test]
+    fn the_options_check_reads_the_line_the_plan_rewrites() {
+        // The reader takes the character literal after a command call for
+        // an open string, so it lists no call below it; the line is read
+        // on its own.
+        let head = "source \"https://rubygems.org\"\n\nputs ?' if ENV[\"QUOTE\"]\n";
+        let hash = format!("{head}gem \"rack\", \"~> 3.1\", {{ require: false }}\n");
+        assert!(declarations::declarations(&hash)
+            .of("rack")
+            .next()
+            .is_none());
+        let refusal = options_hash_refusal(&hash, LOCK_DIRECT, "rack", 3);
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|why| why.contains("is a hash")),
+            "{refusal:?}"
+        );
+        // A line with no such argument is rewritten as before.
+        let plain = format!("{head}gem \"rack\", \"~> 3.1\", require: false\n");
+        assert_eq!(options_hash_refusal(&plain, LOCK_DIRECT, "rack", 3), None);
+    }
+
+    /// The options check reads every declaration the reader lists for the
+    /// gem, not the first: the one the line grammar rewrites may come
+    /// second (the first here shares its line with other code, so the line
+    /// grammar does not take it).
+    #[test]
+    fn the_options_check_reads_every_declaration_of_the_gem() {
+        let gemfile = "source \"https://rubygems.org\"\n\nx = 1; gem \"rack\", \"~> 3.1\" if false\ngem \"rack\", \"~> 3.1\", { require: false }\n";
+        assert!(
+            matches!(
+                plan_gemfile_edit(gemfile, "rack", "3.2.6", &copy_rel()),
+                Ok(GemfilePlan::Rewrite { line: 3, .. })
+            ),
+            "premise: the plan rewrites the second call"
+        );
+        let refusal = options_hash_refusal(gemfile, LOCK_DIRECT, "rack", 3);
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|why| why.contains("is a hash")),
+            "{refusal:?}"
+        );
+    }
+
+    /// A Gemfile that no longer holds the wired line has converged unless
+    /// a line of CODE points the gem at a path or a source: the same line
+    /// as text (#2582) declares nothing.
+    #[test]
+    fn a_path_line_that_is_text_does_not_keep_the_lock_wired() {
+        let written = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+        let elsewhere = "gem \"rack\", path: \"../rack\"";
+        let head = "source \"https://rubygems.org\"\n\ngem \"rack\", \"~> 3.1\"\n";
+        for (what, twin) in [
+            ("=begin block", format!("=begin\n{elsewhere}\n=end\n")),
+            ("heredoc", format!("NOTE = <<TEXT\n{elsewhere}\nTEXT\n")),
+            ("data section", format!("__END__\n{elsewhere}\n")),
+        ] {
+            assert!(
+                matches!(
+                    gemfile_left_without_our_line(&format!("{head}{twin}"), &written),
+                    RecordRevert::Done
+                ),
+                "{what}"
+            );
+        }
+        // The same line as code is drift.
+        assert!(matches!(
+            gemfile_left_without_our_line(
+                &format!("source \"https://rubygems.org\"\n\n{elsewhere}\n"),
+                &written
+            ),
+            RecordRevert::Drifted
+        ));
+    }
+
+    /// #2518 (and #847): a last argument that is not a literal is still a
+    /// version requirement, dropped for the exact pin, when the lock shows
+    /// one requirement for each positional argument; and options written
+    /// as `key: value` or `**opts` are kept, as before.
+    #[tokio::test]
+    async fn a_trailing_requirement_the_lock_shows_is_still_rewritten() {
+        let rel = copy_rel();
+        let two = LOCK_DIRECT.replace("  rack (~> 3.1)\n", "  rack (~> 3.1, >= 3.1.2)\n");
+        for (decl, lock, want) in [
+            (
+                "gem \"rack\", RACK_VERSION",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\""),
+            ),
+            (
+                "gem \"rack\", ENV.fetch(\"RACK\", \"~> 3.1\") # pinned",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\" # pinned"),
+            ),
+            (
+                "gem \"rack\", \">= 3.1.2\", RACK_VERSION",
+                two.as_str(),
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\""),
+            ),
+            (
+                "gem \"rack\", RACK_VERSION, require: false",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\", require: false"),
+            ),
+            (
+                "gem \"rack\", \"~> 3.1\", **OPTS",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\", **OPTS"),
+            ),
+            (
+                "gem \"rack\", \"~> 3.1\", :require => false",
+                LOCK_DIRECT,
+                format!("gem \"rack\", \"3.2.6\", path: \"{rel}\", :require => false"),
+            ),
+        ] {
+            let gemfile = format!(
+                "source \"https://rubygems.org\"\n\nRACK_VERSION = \"~> 3.1\"\nOPTS = {{ require: false }}\n{decl}\n"
+            );
+            let (_tmp, root, installed, blobs, record) = fixture(&gemfile, lock).await;
+            let (result, _entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{decl}: {:?}", result.error);
+            let after = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+            assert!(
+                after.lines().any(|line| line == want),
+                "{decl}: want {want:?} in\n{after}"
+            );
+        }
+
+        // The same last argument with a lock that does not account for it
+        // (two positional arguments, one requirement): it may be the
+        // options, so the line is refused.
+        let gemfile =
+            "source \"https://rubygems.org\"\n\nV = \"~> 3.1\"\ngem \"rack\", \">= 3.1.2\", V\n";
+        let (_tmp, root, installed, blobs, record) = fixture(gemfile, LOCK_DIRECT).await;
+        let (code, detail) =
+            unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert_eq!(code, "gemfile_declaration_not_editable");
+        assert!(detail.contains("`V`"), "{detail}");
+        assert!(
+            detail.contains("does not show one version requirement for each positional"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("a version requirement as a string"),
+            "the way out covers a requirement too: {detail}"
+        );
+
+        // A `gemspec` directive can add a requirement of its own to the
+        // lock's entry, so the count proves nothing; the refusal says so.
+        let gemfile =
+            "source \"https://rubygems.org\"\n\ngemspec\nV = \"~> 3.1\"\ngem \"rack\", V\n";
+        let (_tmp, root, installed, blobs, record) = fixture(gemfile, LOCK_DIRECT).await;
+        let (code, detail) =
+            unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert_eq!(code, "gemfile_declaration_not_editable");
+        assert!(detail.contains("`gemspec` directive"), "{detail}");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+            gemfile
+        );
+    }
+
     /// The Append splice on a Gemfile with NO trailing newline must insert
     /// one before the managed block — never concatenate onto the last line.
     #[tokio::test]
@@ -17315,6 +18104,450 @@ mod tests {
             assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
             assert_eq!(text(root.join(GEMFILE_LOCK)).await, lock_before);
             assert_eq!(text(root.join(GEMFILE)).await, GEMFILE_NOKO);
+        }
+    }
+
+    /// #2582: a `gem "<name>"` line inside a `=begin` block, a heredoc body
+    /// or the `__END__` section is text. Every reader of the Gemfile (the
+    /// planner, the edit, the revert) reads declarations from code alone.
+    mod gem_lines_that_are_not_code {
+        use super::*;
+
+        const RACK: &str = "gem \"rack\", \"~> 3.1\"";
+
+        /// Gemfile bodies that hold [`RACK`] as text, by what holds it.
+        fn text_twins() -> [(&'static str, String); 5] {
+            [
+                ("=begin block", format!("=begin\n{RACK}\n=end\n")),
+                ("heredoc", format!("NOTE = <<TEXT\n{RACK}\nTEXT\n")),
+                (
+                    "squiggly heredoc",
+                    format!("NOTE = <<~TEXT\n  {RACK}\nTEXT\n"),
+                ),
+                (
+                    "two heredocs on a line",
+                    format!("NOTES = [<<A, <<B]\nfirst\nA\n{RACK}\nB\n"),
+                ),
+                ("data section", format!("__END__\n{RACK}\n")),
+            ]
+        }
+
+        /// A Gemfile whose only `gem "rack"` line is text does not declare
+        /// rack: the plan is the managed block, in the file's line endings.
+        #[test]
+        fn a_gem_line_in_text_is_not_the_declaration() {
+            for (what, twin) in text_twins() {
+                for nl in ["\n", "\r\n"] {
+                    let text = format!("source \"https://rubygems.org\"\n\ngem \"puma\"\n{twin}")
+                        .replace('\n', nl);
+                    match plan_gemfile_edit(&text, "rack", "3.2.6", "p") {
+                        // A block appended behind `__END__` would be text
+                        // too: refused, see the test below.
+                        Err(why) if what == "data section" => {
+                            assert!(why.contains("`__END__` data section"), "{nl:?}: {why}");
+                        }
+                        Ok(GemfilePlan::Append { block }) => {
+                            assert!(block.ends_with(nl), "{what} {nl:?}: {block:?}");
+                            let wired = apply_gemfile_plan(
+                                &text,
+                                &GemfilePlan::Append {
+                                    block: block.clone(),
+                                },
+                            );
+                            assert_eq!(wired, format!("{text}{block}"), "{what} {nl:?}");
+                        }
+                        other => panic!("{what} {nl:?}: {other:?}"),
+                    }
+                }
+            }
+        }
+
+        /// The same line once as text and once as code: the code line is
+        /// the declaration, and the edit lands on it, wherever the text
+        /// copy sits.
+        #[test]
+        fn the_edit_lands_on_the_code_line_not_its_text_twin() {
+            for (what, twin) in text_twins() {
+                for nl in ["\n", "\r\n"] {
+                    let head = "source \"https://rubygems.org\"\n\n";
+                    // The data section ends the code, so its twin goes last.
+                    let text = if what == "data section" {
+                        format!("{head}{RACK}\n{twin}")
+                    } else {
+                        format!("{head}{twin}{RACK}\n")
+                    }
+                    .replace('\n', nl);
+                    let plan = plan_gemfile_edit(&text, "rack", "3.2.6", "p")
+                        .unwrap_or_else(|why| panic!("{what} {nl:?}: {why}"));
+                    assert!(
+                        matches!(plan, GemfilePlan::Rewrite { .. }),
+                        "{what} {nl:?}: {plan:?}"
+                    );
+                    let wired = apply_gemfile_plan(&text, &plan);
+                    let new = "gem \"rack\", \"3.2.6\", path: \"p\"";
+                    let want = if what == "data section" {
+                        format!("{head}{new}\n{twin}")
+                    } else {
+                        format!("{head}{twin}{new}\n")
+                    }
+                    .replace('\n', nl);
+                    assert_eq!(wired, want, "{what} {nl:?}");
+                }
+            }
+        }
+
+        /// A stray quote on a line above does not hide the declaration: the
+        /// reader carries no string from one line to the next.
+        #[test]
+        fn a_quote_left_open_on_a_line_hides_no_declaration() {
+            for above in [
+                "puts %(Don't forget bin/setup)",
+                "warn %q(it's)",
+                "puts %w[a' b]",
+                "x = 6 / 2 # it's half",
+            ] {
+                let text = format!("source \"https://rubygems.org\"\n{above}\n{RACK}\n");
+                let plan = plan_gemfile_edit(&text, "rack", "3.2.6", "p")
+                    .unwrap_or_else(|why| panic!("{above}: {why}"));
+                assert_eq!(
+                    apply_gemfile_plan(&text, &plan),
+                    text.replace(RACK, "gem \"rack\", \"3.2.6\", path: \"p\""),
+                    "{above}"
+                );
+                // Nor the end of the file, where the managed block goes.
+                assert!(
+                    matches!(
+                        plan_gemfile_edit(&text, "base64", "0.2.0", "p"),
+                        Ok(GemfilePlan::Append { .. })
+                    ),
+                    "{above}"
+                );
+            }
+        }
+
+        /// A release before #2582 wired the line where it stood as text
+        /// and gave the lock the `PATH` section. The revert still undoes
+        /// that pair. With a declaration of the gem in code beside it,
+        /// the text is the user's and stays.
+        #[tokio::test]
+        async fn revert_undoes_a_line_an_older_release_wired_as_text() {
+            let (_tmp, root, installed, blobs, record) = fixture(GEMFILE_DIRECT, LOCK_DIRECT).await;
+            let (result, entry, _) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{:?}", result.error);
+            let entry = entry.unwrap();
+            let wired_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+            let wired_lock = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap();
+
+            // The text copy beside a declaration in code is not touched.
+            let beside = wired.replace(
+                &wired_line,
+                &format!("=begin\n{wired_line}\n=end\ngem \"rack\", \"3.2.7\""),
+            );
+            tokio::fs::write(root.join(GEMFILE), &beside).await.unwrap();
+            let outcome = revert_gem(&entry, &root, false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            assert!(outcome.drift_skipped(), "{:?}", outcome.warnings);
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                beside
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                    .await
+                    .unwrap(),
+                wired_lock
+            );
+
+            // What the older release left: the wired line is text.
+            let as_text = wired.replace(&wired_line, &format!("=begin\n{wired_line}\n=end"));
+            tokio::fs::write(root.join(GEMFILE), &as_text)
+                .await
+                .unwrap();
+            let outcome = revert_gem(&entry, &root, false).await;
+            assert!(outcome.success, "{:?}", outcome.error);
+            assert!(!outcome.drift_skipped(), "{:?}", outcome.warnings);
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                GEMFILE_DIRECT.replace(RACK, &format!("=begin\n{RACK}\n=end"))
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                    .await
+                    .unwrap(),
+                LOCK_DIRECT
+            );
+        }
+
+        /// A `<<` that opens no heredoc (a shovel call, one inside a `%w`
+        /// literal or a regexp) reads as a heredoc that never ends. Ruby
+        /// loads no file with one, so the reader does not believe it: the
+        /// declaration below is still the one rewritten, and the managed
+        /// block is still appended, as before #2582.
+        #[test]
+        fn a_heredoc_that_never_ends_hides_no_declaration() {
+            for above in [
+                "plugins <<extra",
+                "NAMES = %w[a <<b c]",
+                "ok = name =~ /<<x/",
+                "=begin",
+            ] {
+                for nl in ["\n", "\r\n"] {
+                    let text = format!("source \"https://rubygems.org\"\n{above}\n{RACK}\n")
+                        .replace('\n', nl);
+                    let plan = plan_gemfile_edit(&text, "rack", "3.2.6", "p")
+                        .unwrap_or_else(|why| panic!("{above}: {why}"));
+                    assert_eq!(
+                        apply_gemfile_plan(&text, &plan),
+                        text.replace(RACK, "gem \"rack\", \"3.2.6\", path: \"p\""),
+                        "{above}"
+                    );
+                    assert!(
+                        matches!(
+                            plan_gemfile_edit(&text, "base64", "0.2.0", "p"),
+                            Ok(GemfilePlan::Append { .. })
+                        ),
+                        "{above}"
+                    );
+                }
+            }
+            // One that ends is a heredoc, to its last line or the file's.
+            for text in [
+                format!("NOTE = <<TEXT\n{RACK}\nTEXT\n"),
+                format!("NOTE = <<TEXT\n{RACK}\nTEXT"),
+            ] {
+                assert!(
+                    matches!(
+                        plan_gemfile_edit(&text, "rack", "3.2.6", "p"),
+                        Ok(GemfilePlan::Append { .. })
+                    ),
+                    "{text:?}"
+                );
+            }
+        }
+
+        /// A source option on a line that is text does not make the gem one
+        /// that picks its source.
+        #[test]
+        fn a_source_option_in_text_selects_no_source() {
+            let text = "=begin\ngem \"rack\", git: \"https://example.test/rack.git\"\n=end\ngem \"rack\"\n";
+            assert!(!declaration_selects_source(text, "rack"));
+            let text = "gem \"rack\", git: \"https://example.test/rack.git\"\n";
+            assert!(declaration_selects_source(text, "rack"));
+        }
+
+        /// Vendor and revert over a Gemfile that holds the declaration's
+        /// line as text too: the code line is wired, the text stays, and
+        /// the revert gives both files back byte for byte.
+        #[tokio::test]
+        async fn vendor_and_revert_leave_the_text_twin_alone() {
+            for (what, twin) in text_twins() {
+                let head = "source \"https://rubygems.org\"\n\ngem \"puma\"\n";
+                let gemfile = if what == "data section" {
+                    format!("{head}{RACK}\n{twin}")
+                } else {
+                    format!("{head}{twin}{RACK}\n")
+                };
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+                let (result, entry, _) =
+                    unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+                assert!(result.success, "{what}: {:?}", result.error);
+                let new = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+                let want = if what == "data section" {
+                    format!("{head}{new}\n{twin}")
+                } else {
+                    format!("{head}{twin}{new}\n")
+                };
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    want,
+                    "{what}"
+                );
+
+                let outcome = revert_gem(&entry.unwrap(), &root, false).await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(!outcome.drift_skipped(), "{what}: {:?}", outcome.warnings);
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    gemfile,
+                    "{what}"
+                );
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                        .await
+                        .unwrap(),
+                    LOCK_DIRECT,
+                    "{what}"
+                );
+            }
+        }
+
+        /// The managed block goes at the end of the Gemfile. Behind
+        /// `__END__` it would declare nothing while the lock names the
+        /// gem: refused before any write.
+        #[tokio::test]
+        async fn a_block_that_would_land_in_text_is_refused() {
+            for tail in ["__END__\nnotes\n", "__END__", "__END__  \n\n"] {
+                for nl in ["\n", "\r\n"] {
+                    let gemfile = format!("{GEMFILE_TRANSITIVE}{tail}").replace('\n', nl);
+                    let (_tmp, root, installed, blobs, record) =
+                        fixture(&gemfile, LOCK_TRANSITIVE).await;
+                    let (code, detail) =
+                        unwrap_refused(run_vendor(&root, &blobs, &installed, &record, false).await);
+                    assert_eq!(code, GEMFILE_DECLARATION_NOT_EDITABLE, "{tail:?}");
+                    assert!(
+                        detail.contains("`__END__` data section")
+                            && detail.contains("`--mode agent`"),
+                        "{tail:?}: {detail}"
+                    );
+                    assert_eq!(
+                        tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                        gemfile,
+                        "{tail:?}"
+                    );
+                    assert_eq!(
+                        tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                            .await
+                            .unwrap(),
+                        LOCK_TRANSITIVE,
+                        "{tail:?}"
+                    );
+                    assert!(!root.join(".socket/vendor").exists(), "{tail:?}");
+                }
+            }
+        }
+
+        /// A gem that only text names is transitive: vendor appends the
+        /// managed block and the revert removes it, also after the user
+        /// edited the block's line.
+        #[tokio::test]
+        async fn a_gem_only_text_names_gets_the_managed_block() {
+            for (what, twin) in text_twins() {
+                // Behind `__END__` the block would be text: refused above.
+                if what == "data section" {
+                    continue;
+                }
+                let gemfile = format!("source \"https://rubygems.org\"\n\ngem \"puma\"\n{twin}");
+                for edit_block in [false, true] {
+                    let (_tmp, root, installed, blobs, record) =
+                        fixture(&gemfile, LOCK_TRANSITIVE).await;
+                    let (result, entry, _) =
+                        unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+                    assert!(result.success, "{what}: {:?}", result.error);
+                    let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+                    let line = format!(
+                        "gem \"rack\", \"3.2.6\", path: \"{}\", require: false",
+                        copy_rel()
+                    );
+                    assert_eq!(
+                        wired,
+                        format!("{gemfile}{MANAGED_OPEN}\n{line}\n{MANAGED_CLOSE}\n"),
+                        "{what}"
+                    );
+                    if edit_block {
+                        let edited = wired.replace(&line, &format!("{line}, group: :web"));
+                        tokio::fs::write(root.join(GEMFILE), edited).await.unwrap();
+                    }
+                    let outcome = revert_gem(&entry.unwrap(), &root, false).await;
+                    assert!(outcome.success, "{what}: {:?}", outcome.error);
+                    assert!(
+                        !outcome.drift_skipped(),
+                        "{what} (edited: {edit_block}): {:?}",
+                        outcome.warnings
+                    );
+                    assert_eq!(
+                        tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                        gemfile,
+                        "{what} (edited: {edit_block})"
+                    );
+                    assert_eq!(
+                        tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                            .await
+                            .unwrap(),
+                        LOCK_TRANSITIVE,
+                        "{what} (edited: {edit_block})"
+                    );
+                }
+            }
+        }
+
+        /// The user edited the wired line of a Gemfile that also holds the
+        /// declaration's line as text. The text is not a second
+        /// declaration: the revert restores the line around the edit, as
+        /// it does without the text (#2338).
+        #[tokio::test]
+        async fn revert_of_an_edited_wired_line_does_not_count_text() {
+            for (what, twin) in text_twins() {
+                let head = "source \"https://rubygems.org\"\n\ngem \"puma\"\n";
+                let gemfile = if what == "data section" {
+                    format!("{head}{RACK}\n{twin}")
+                } else {
+                    format!("{head}{twin}{RACK}\n")
+                };
+                let wired_line = format!("gem \"rack\", \"3.2.6\", path: \"{}\"", copy_rel());
+                let (outcome, gemfile_after, lock_after) =
+                    revert_after_gemfile_edit(&gemfile, LOCK_DIRECT, |wired| {
+                        wired.replace(&wired_line, &format!("{wired_line}, require: false"))
+                    })
+                    .await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(!outcome.drift_skipped(), "{what}: {:?}", outcome.warnings);
+                let want = if what == "data section" {
+                    format!("{head}{RACK}, require: false\n{twin}")
+                } else {
+                    format!("{head}{twin}{RACK}, require: false\n")
+                };
+                assert_eq!(gemfile_after, want, "{what}");
+                assert_eq!(lock_after, LOCK_DIRECT, "{what}");
+            }
+        }
+
+        /// The wired line was edited into a form the revert does not
+        /// rewrite (the pin moved off the vendored version). The original
+        /// line standing in text does not mean the Gemfile went back to
+        /// it: that is drift, and the lock stays wired beside the Gemfile.
+        #[tokio::test]
+        async fn the_original_line_in_text_is_not_a_converged_gemfile() {
+            for (what, twin) in text_twins() {
+                let head = "source \"https://rubygems.org\"\n\ngem \"puma\"\n";
+                let gemfile = if what == "data section" {
+                    format!("{head}{RACK}\n{twin}")
+                } else {
+                    format!("{head}{twin}{RACK}\n")
+                };
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, LOCK_DIRECT).await;
+                let (result, entry, _) =
+                    unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+                assert!(result.success, "{what}: {:?}", result.error);
+                let wired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+                let drifted = wired.replace("\"3.2.6\", path:", "\"3.2.7\", path:");
+                assert_ne!(drifted, wired, "{what}");
+                tokio::fs::write(root.join(GEMFILE), &drifted)
+                    .await
+                    .unwrap();
+                let wired_lock = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                    .await
+                    .unwrap();
+
+                let outcome = revert_gem(&entry.unwrap(), &root, false).await;
+                assert!(outcome.success, "{what}: {:?}", outcome.error);
+                assert!(outcome.drift_skipped(), "{what}: {:?}", outcome.warnings);
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    drifted,
+                    "{what}"
+                );
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                        .await
+                        .unwrap(),
+                    wired_lock,
+                    "{what}: the lock stays wired"
+                );
+            }
         }
     }
 }

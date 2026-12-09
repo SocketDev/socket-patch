@@ -449,6 +449,106 @@ pub fn resolved_gem_builds(lock: &str, purls: &[String]) -> Vec<Vec<GemBuild>> {
         .collect()
 }
 
+/// The `GIT` or `PATH` section a Bundler lock takes a gem from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutSource {
+    /// The section's header: `GIT` or `PATH`.
+    pub section: &'static str,
+    /// The section's first `remote:` as written: a repository, or for
+    /// `PATH` a directory, relative to the lock's own when not absolute.
+    pub remote: String,
+}
+
+/// Each gem the Bundler lock text `lock` takes from a `GIT` or `PATH`
+/// section, by name ([`GemfileLock::non_registry_sources`], the reader
+/// hosted mode refuses such a gem by). Bundler loads that gem from the
+/// checkout or the directory, whatever version the section names. An
+/// installed copy of a registry release of it is not one the project
+/// runs: `bundle install` leaves the old copy behind when the Gemfile
+/// moves a gem to such a source, and a shared gem home holds other
+/// projects' copies. A `PLUGIN SOURCE` gem is left out: its plugin decides
+/// where it is installed.
+///
+/// The project's own vendored wiring (`PATH` with a
+/// `.socket/vendor/gem/<uuid>/<leaf>` remote) is a `PATH` section like any
+/// other here: Bundler loads that directory, and no installed copy.
+pub fn checkout_sources(lock: &str) -> HashMap<String, CheckoutSource> {
+    parse(lock)
+        .non_registry_sources()
+        .into_iter()
+        .filter_map(|(name, section)| {
+            let header = match section.header {
+                "GIT" => "GIT",
+                "PATH" => "PATH",
+                _ => return None,
+            };
+            let source = CheckoutSource {
+                section: header,
+                remote: section.remotes.first().copied().unwrap_or("").to_string(),
+            };
+            Some((name.to_string(), source))
+        })
+        .collect()
+}
+
+/// The versions the Bundler lock text `lock` lists each gem at, by name,
+/// read from every source section (`GEM`, `GIT`, `PATH`, `PLUGIN SOURCE`).
+/// A platform build counts for its version: `nokogiri (1.18.9-x86_64-linux)`
+/// lists nokogiri at 1.18.9.
+///
+/// Bundler activates one version of a gem, the one its lock lists. A copy
+/// of any other version in the path Bundler installs the project's gems
+/// into is one `bundle install` left behind when the project moved off
+/// that version (only `bundle clean` removes it), and Bundler never loads
+/// it.
+///
+/// `None` for a lock Bundler would refuse ([`GemfileLock::problems`]: a
+/// merge conflict, no lockfile section). Such a lock does not say which
+/// version the project runs.
+pub fn locked_versions(lock: &str) -> Option<HashMap<String, BTreeSet<String>>> {
+    let lock = crate::utils::line_endings::to_lf(lock);
+    let parsed = parse(&lock);
+    parsed.problems.is_empty().then(|| listed(&parsed))
+}
+
+/// Every version a spec line of the Bundler lock text `lock` names a gem
+/// at, by name, whatever else is wrong with the lock: both sides of a
+/// merge conflict count. Empty for a text with no Bundler source section
+/// (another tool's lock file). For a reader that must not miss a version
+/// some lock may resolve; [`locked_versions`] says which version a
+/// project runs.
+pub fn listed_versions(lock: &str) -> HashMap<String, BTreeSet<String>> {
+    let lock = crate::utils::line_endings::to_lf(lock);
+    // A conflict marker sits at column 0, where it would end the section
+    // it is in: without the markers both sides read as one section.
+    let is_marker = |line: &&str| {
+        ["<<<<<<<", "|||||||", "=======", ">>>>>>>"]
+            .iter()
+            .any(|marker| line.starts_with(marker))
+    };
+    let lock: String = lock
+        .split_inclusive('\n')
+        .filter(|line| !is_marker(line))
+        .collect();
+    listed(&parse(&lock))
+}
+
+/// The versions each gem's spec lines name, across the source sections.
+fn listed(parsed: &GemfileLock<'_>) -> HashMap<String, BTreeSet<String>> {
+    let mut versions: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let specs = parsed
+        .sections
+        .iter()
+        .flat_map(|section| section.specs.iter().filter_map(|line| line.parsed));
+    for spec in specs {
+        versions
+            .entry(spec.name.to_string())
+            .or_default()
+            .insert(spec.version.to_string());
+    }
+    versions
+}
+
 impl<'t> GemfileLock<'t> {
     /// Parse a lock text ([`parse`]).
     pub fn parse(text: &'t str) -> Self {
@@ -887,6 +987,116 @@ mod tests {
         let lock = parse("DEPENDENCIES\n  rack");
         let deps = lock.dependencies.expect("DEPENDENCIES");
         assert_eq!((deps.line_no, deps.end, deps.entries.len()), (1, 2, 1));
+    }
+
+    /// The versions a lock lists each gem at: every source section counts,
+    /// a platform build counts for its version, and a dependency line
+    /// under a spec lists nothing. A lock Bundler would refuse lists none.
+    #[test]
+    fn locked_versions_are_read_from_every_source_section() {
+        let lf = "GIT\n  remote: https://example.com/forks/rack.git\n  revision: 0123abc\n  \
+                  specs:\n    rack (3.1.0)\n      webrick (~> 1.8)\n\n\
+                  PATH\n  remote: engines/billing\n  specs:\n    billing (0.1.0)\n\n\
+                  PLUGIN SOURCE\n  remote: s3://gems.example.com/\n  type: aws-s3\n  \
+                  specs:\n    private (1.0.0)\n\n\
+                  GEM\n  remote: https://rubygems.org/\n  specs:\n    \
+                  nokogiri (1.18.9-aarch64-linux-gnu)\n    nokogiri (1.18.9-x86_64-linux-gnu)\n      \
+                  racc (~> 1.4)\n    racc (1.8.1)\n    webrick (1.8.1)\n\n\
+                  GEM\n  remote: https://gems.example.com/\n  specs:\n    webrick (1.9.0)\n\n\
+                  DEPENDENCIES\n  billing!\n  rack!\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            let versions = locked_versions(&text).expect("the lock is one Bundler reads");
+            let listed = |name: &str| -> Vec<&str> {
+                versions
+                    .get(name)
+                    .map(|set| set.iter().map(String::as_str).collect())
+                    .unwrap_or_default()
+            };
+            assert_eq!(listed("rack"), ["3.1.0"]);
+            assert_eq!(listed("billing"), ["0.1.0"]);
+            assert_eq!(listed("private"), ["1.0.0"]);
+            assert_eq!(listed("nokogiri"), ["1.18.9"]);
+            assert_eq!(listed("racc"), ["1.8.1"]);
+            assert_eq!(listed("webrick"), ["1.8.1", "1.9.0"]);
+            assert_eq!(versions.len(), 6);
+        }
+
+        let conflicted = "GEM\n  remote: https://rubygems.org/\n  specs:\n<<<<<<< HEAD\n    \
+                          rack (3.2.8)\n=======\n    rack (3.2.9)\n>>>>>>> topic\n\n\
+                          DEPENDENCIES\n  rack\n";
+        assert_eq!(locked_versions(conflicted), None);
+        // Read leniently, both sides of the conflict are listed.
+        let lenient = listed_versions(conflicted);
+        let rack: Vec<&str> = lenient["rack"].iter().map(String::as_str).collect();
+        assert_eq!(rack, ["3.2.8", "3.2.9"]);
+        assert!(listed_versions("rack@3.1.0:\n  version \"3.1.0\"\n").is_empty());
+        assert_eq!(
+            locked_versions("{\"name\": \"not a Bundler lock\"}\n"),
+            None
+        );
+        assert_eq!(locked_versions(""), None);
+    }
+
+    /// The gems a lock takes from a `GIT` or `PATH` section, each with the
+    /// section and its remote as written. A gem of a `GEM` section or of a
+    /// `PLUGIN SOURCE` section is not one, and neither is a dependency
+    /// line under a spec.
+    #[test]
+    fn checkout_sources_are_the_gems_of_the_git_and_path_sections() {
+        let lf = "GIT\n  remote: https://example.com/forks/rack.git\n  revision: 0123abc\n  \
+                  branch: main\n  specs:\n    rack (3.1.0)\n      webrick (~> 1.8)\n\n\
+                  PATH\n  remote: engines/billing\n  specs:\n    billing (0.1.0)\n      \
+                  rack\n    billing-ext (0.1.0-x86_64-linux)\n\n\
+                  PLUGIN SOURCE\n  remote: s3://gems.example.com/\n  type: aws-s3\n  \
+                  specs:\n    private (1.0.0)\n\n\
+                  GEM\n  remote: https://rubygems.org/\n  specs:\n    webrick (1.8.1)\n\n\
+                  DEPENDENCIES\n  billing!\n  private!\n  rack!\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            let mut sources: Vec<(String, &str, String)> = checkout_sources(&text)
+                .into_iter()
+                .map(|(name, source)| (name, source.section, source.remote))
+                .collect();
+            sources.sort();
+            assert_eq!(
+                sources,
+                [
+                    ("billing".to_string(), "PATH", "engines/billing".to_string()),
+                    (
+                        "billing-ext".to_string(),
+                        "PATH",
+                        "engines/billing".to_string()
+                    ),
+                    (
+                        "rack".to_string(),
+                        "GIT",
+                        "https://example.com/forks/rack.git".to_string()
+                    ),
+                ]
+            );
+        }
+        let registry_only = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.1.0)\n";
+        assert!(checkout_sources(registry_only).is_empty());
+        assert!(checkout_sources("").is_empty());
+        // A section with no `remote:` line still names its gems.
+        assert_eq!(
+            checkout_sources("PATH\n  specs:\n    app (0.1.0)\n")["app"],
+            CheckoutSource {
+                section: "PATH",
+                remote: String::new()
+            }
+        );
+        // The project's own vendored wiring is a `PATH` section like any
+        // other.
+        let uuid = "9a1c3e5f-0000-4000-8000-000000002560";
+        let remote = format!(".socket/vendor/gem/{uuid}/rack-3.1.0");
+        let vendored = format!("PATH\n  remote: {remote}\n  specs:\n    rack (3.1.0)\n");
+        assert_eq!(
+            checkout_sources(&vendored)["rack"],
+            CheckoutSource {
+                section: "PATH",
+                remote
+            }
+        );
     }
 
     #[test]

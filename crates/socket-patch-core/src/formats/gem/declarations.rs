@@ -137,6 +137,46 @@ impl Declaration {
             .filter(|arg| arg.kind == ArgKind::Opaque)
             .map(|arg| &text[arg.start..arg.end])
     }
+
+    /// [`Self::opaque_last`] unless the lock shows it to be a version
+    /// requirement: `lock_entry` is the gem's `DEPENDENCIES` entry (`rack
+    /// (~> 3.1)`, empty when the lock has none), bundler's own reading of
+    /// the declaration, and the argument is a requirement only when the
+    /// entry shows one for every positional argument. That count holds
+    /// only while each other argument is an option or ONE requirement (a
+    /// plain string, not an array of them, and no splat) and no `gemspec`
+    /// directive of `text` can have added a requirement of its own to the
+    /// entry.
+    pub(crate) fn unaccounted_last<'t>(&self, text: &'t str, lock_entry: &str) -> Option<&'t str> {
+        let gemspec = super::gemspec::gemspec_directives(text)
+            .map_or(true, |directives| !directives.is_empty());
+        self.unaccounted_last_given(text, lock_entry, gemspec)
+    }
+
+    /// [`Self::unaccounted_last`] for a declaration read from `text` that
+    /// is part of a manifest: `gemspec` is whether a `gemspec` directive
+    /// of that manifest can have added a requirement to the entry.
+    pub(crate) fn unaccounted_last_given<'t>(
+        &self,
+        text: &'t str,
+        lock_entry: &str,
+        gemspec: bool,
+    ) -> Option<&'t str> {
+        let opaque = self.opaque_last(text)?;
+        let positionals = self.positionals().count();
+        let literals = self
+            .positionals()
+            .filter(|arg| {
+                arg.kind == ArgKind::Version && matches!(text.as_bytes()[arg.start], b'"' | b'\'')
+            })
+            .count();
+        let requirements = lock_entry
+            .split_once(" (")
+            .map_or(0, |(_, list)| list.split(", ").count());
+        let splat = self.args.iter().any(|arg| arg.kind == ArgKind::Dynamic);
+        (literals + 1 != positionals || requirements != positionals || gemspec || splat)
+            .then_some(opaque)
+    }
 }
 
 /// Every `gem` call of a manifest.
@@ -261,18 +301,7 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
                 if !(paren || depth > 0 || matches!(last, b',' | b'\\')) {
                     // A line ending on an operator or a label goes on too,
                     // but where it ends is not followed here.
-                    let code = masked[..i].trim_end();
-                    let label = code.ends_with(':')
-                        && !code.ends_with("::")
-                        && code[..code.len() - 1]
-                            .bytes()
-                            .next_back()
-                            .is_some_and(|c| is_ident_byte(c) || matches!(c, b'"' | b'\''));
-                    if label
-                        || ["=>", "||", "&&", "+", "-", "*", "=", "."]
-                            .iter()
-                            .any(|op| code.ends_with(op))
-                    {
+                    if leaves_expression_open(&masked[..i]) {
                         problem.get_or_insert_with(|| {
                             "its last line ends in the middle of an expression".into()
                         });
@@ -335,6 +364,16 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
                     _ => true,
                 };
             if bare && depth == 0 && !paren {
+                // After a label or an operator the word starts a value
+                // (`require: if x then "a" else "b" end`): it is an
+                // expression among the arguments, and where it ends is not
+                // followed here.
+                if MODIFIERS.contains(&word) && complete && leaves_expression_open(&masked[..i]) {
+                    problem.get_or_insert_with(|| {
+                        format!("the keyword `{word}` starts an expression among its arguments")
+                    });
+                    break;
+                }
                 if MODIFIERS.contains(&word) && complete {
                     break;
                 }
@@ -428,6 +467,68 @@ fn read_call(text: &str, masked: &str, start: usize, end: usize) -> Option<Call>
         args,
         problem,
     }))
+}
+
+/// Whether the masked code `code` stops in the middle of an expression: on
+/// a hash label (`require:`, `"require":`), on an operator that takes a
+/// right-hand side (`=>`, `||`, `+`, `!`, …) or on the `?` or `:` of a
+/// ternary. What follows is the rest of that expression, not a new
+/// statement and not a statement modifier. A `\` that carries the line on
+/// is looked through.
+fn leaves_expression_open(code: &str) -> bool {
+    let mut code = code.trim_end();
+    while let Some(carried) = code.strip_suffix('\\') {
+        code = carried.trim_end();
+    }
+    // Bytes, not chars: the code may end in a non-ASCII identifier.
+    let Some((&last, rest)) = code.as_bytes().split_last() else {
+        return false;
+    };
+    if closes_percent_literal(last, rest) {
+        return false;
+    }
+    let before = rest.last().copied();
+    let apart = matches!(before, Some(b' ' | b'\t'));
+    let closer = matches!(before, Some(b']' | b')' | b'}'));
+    let quote = matches!(before, Some(b'"' | b'\''));
+    match last {
+        b'+' | b'-' | b'*' | b'=' | b'.' => true,
+        // `||` and `&&`.
+        b'|' | b'&' if before == Some(last) => true,
+        b'>' if before == Some(b'=') => true,
+        // A label, or a ternary's `:` (`x ? a : b`, `x ? [a]: b`); not `Foo::`.
+        b':' if before != Some(b':') => {
+            apart || closer || quote || before.is_some_and(is_ident_byte)
+        }
+        // A ternary's `?`; a predicate's (`x.empty?`) follows an identifier.
+        b'?' => apart || closer || quote,
+        // The same byte closes a `/…/` literal, right after its body: only
+        // one that stands apart is an operator.
+        b'!' | b'|' | b'&' | b'<' | b'>' | b'%' | b'/' | b'^' | b'~' => apart,
+        _ => false,
+    }
+}
+
+/// Whether `last` closes a `%`-literal that ends the masked code `rest`
+/// (`%w+a b+`, `%q|x|`, `%w<a b>`, `%w||`): the mask keeps a literal's
+/// delimiters and writes its body as `x`, so the closer of one can be any
+/// operator byte.
+fn closes_percent_literal(last: u8, rest: &[u8]) -> bool {
+    let opener = match last {
+        b'>' => b'<',
+        b if b.is_ascii_punctuation() => b,
+        _ => return false,
+    };
+    let body = rest.iter().rev().take_while(|b| **b == b'x').count();
+    let head = &rest[..rest.len() - body];
+    let Some((&open, head)) = head.split_last() else {
+        return false;
+    };
+    let head = match head.split_last() {
+        Some((kind, head)) if kind.is_ascii_alphabetic() => head,
+        _ => head,
+    };
+    open == opener && head.last() == Some(&b'%')
 }
 
 /// Whether a literal of `text` (the `x` runs of `masked`) holds an
@@ -1012,6 +1113,170 @@ mod tests {
         ] {
             let decl = one(text);
             assert!(decl.problem.is_some(), "{text}: {decl:?}");
+        }
+    }
+
+    /// An `if` or `unless` that starts the value of an option (or follows
+    /// an operator) is an expression, not a statement modifier: the call's
+    /// arguments do not end before it, so the declaration is not edited.
+    #[test]
+    fn a_keyword_that_starts_an_option_value_is_no_modifier() {
+        let mut edited = Vec::new();
+        for text in [
+            "gem \"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", :require => if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", \"require\": if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", require: unless ENV[\"X\"] then false end\n",
+            "gem \"rack\", \"2.2.3\", platforms: if RUBY_ENGINE == \"jruby\" then [:jruby] else [:ruby] end\n",
+            "gem \"rack\", \"2.2.3\", require: if ENV[\"X\"]\n  \"rack/x\"\nelse\n  \"rack\"\nend\n",
+            "gem \"rack\", \"2.2.3\",\n  require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", \"2.2.3\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\r\n",
+            "gem \"rack\", \"2.2.3\", require: while ENV[\"X\"] do break false end\n",
+            "gem \"rack\", \"2.2.3\", require: until ENV[\"X\"] do break false end\n",
+            "gem \"rack\", \"2.2.3\", require: ENV[\"X\"] || if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", \"2.\" + if ENV[\"X\"] then \"2.3\" else \"2.4\" end\n",
+            "gem \"rack\", require: ENV[\"X\"] ? \"rack/x\" : if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", require: ENV[\"X\"] ? if ENV[\"Y\"] then \"rack/y\" end : false\n",
+            "gem \"rack\", require: ENV[\"X\"] ?\n  \"rack/x\" : false\n",
+            "gem \"rack\", require: ENV[\"X\"]?\n  \"rack/x\" : false\n",
+            "gem \"rack\", require: ENV[\"X\"]? if ENV[\"Y\"] then \"rack/y\" end : false\n",
+            "gem \"rack\", require: ENV[\"X\"] ? [\"a\"]: if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", require: ENV[\"X\"] ? {a: 1}: if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", require: ENV[\"X\"] ? {a: 1}:\n  false\n",
+            "gem \"rack\", require: !if ENV[\"X\"] then true end\n",
+            "gem \"rack\", require: ENV[\"A\"] | if ENV[\"X\"] then true end\n",
+            "gem \"rack\", require: ENV[\"A\"] & if ENV[\"X\"] then true end\n",
+            "gem \"rack\", require: RUBY_VERSION > if ENV[\"X\"] then \"3\" else \"4\" end\n",
+            "gem \"rack\", require: RUBY_VERSION < if ENV[\"X\"] then \"3\" else \"4\" end\n",
+            "gem \"rack\", require: ENV[\"A\"] % if ENV[\"X\"] then 1 else 2 end\n",
+            "gem \"rack\", require: ENV[\"A\"] ^ if ENV[\"X\"] then true end\n",
+            "gem \"rack\", require: \\\n  if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n",
+            "gem \"rack\", require: \\\r\n  if ENV[\"X\"] then \"rack/x\" else \"rack\" end\r\n",
+            "gem \"rack\", require: ENV[\"X\"] || \\\n  if ENV[\"Y\"] then \"rack/y\" end\n",
+            "gem \"rack\", require: ENV[\"X\"] ? \"rack/x\" :\n  false\n",
+        ] {
+            let decl = one(text);
+            if decl.problem.is_none() {
+                edited.push(with_source_option(text, &decl, "URL"));
+            }
+        }
+        assert!(
+            edited.is_empty(),
+            "edited in the middle of an argument:\n{}",
+            edited.join("")
+        );
+        assert_eq!(
+            one("gem \"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end\n")
+                .problem
+                .as_deref(),
+            Some("the keyword `if` starts an expression among its arguments")
+        );
+
+        // A real modifier after a complete argument still ends the call,
+        // and an expression inside brackets is part of its argument.
+        for (text, want) in [
+            (
+                "gem \"rack\", \"2.2.3\", require: !ENV[\"X\"] if true\n",
+                "gem \"rack\", \"2.2.3\", require: !ENV[\"X\"], source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", \"2.2.3\", require: false unless ENV[\"SKIP\"]\n",
+                "gem \"rack\", \"2.2.3\", require: false, source: \"URL\" unless ENV[\"SKIP\"]\n",
+            ),
+            (
+                "gem \"rack\", require: ENV[\"X\"] ? \"a\" : \"b\" if true\n",
+                "gem \"rack\", require: ENV[\"X\"] ? \"a\" : \"b\", source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w<rack rack/lint> if true\n",
+                "gem \"rack\", require: %w<rack rack/lint>, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w|rack rack/lint| if true\n",
+                "gem \"rack\", require: %w|rack rack/lint|, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w! rack ! if true\n",
+                "gem \"rack\", require: %w! rack !, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w+rack rack/lint+ if true\n",
+                "gem \"rack\", require: %w+rack rack/lint+, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w-rack- if true\n",
+                "gem \"rack\", require: %w-rack-, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w*rack* if true\n",
+                "gem \"rack\", require: %w*rack*, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w=rack= if true\n",
+                "gem \"rack\", require: %w=rack=, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w.rack. if true\n",
+                "gem \"rack\", require: %w.rack., source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %q|rack| if true\n",
+                "gem \"rack\", require: %q|rack|, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w|| if true\n",
+                "gem \"rack\", require: %w||, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %w&& if true\n",
+                "gem \"rack\", require: %w&&, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %i^rack^ if true\n",
+                "gem \"rack\", require: %i^rack^, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: %+rack+ if true\n",
+                "gem \"rack\", require: %+rack+, source: \"URL\" if true\n",
+            ),
+            // A non-ASCII identifier ends the argument.
+            (
+                "gem \"rack\", require: caf\u{e9} if true\n",
+                "gem \"rack\", require: caf\u{e9}, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: caf\u{e9}\nx = 1\n",
+                "gem \"rack\", require: caf\u{e9}, source: \"URL\"\nx = 1\n",
+            ),
+            (
+                "gem \"rack\", require: defined?(JRUBY_VERSION) if true\n",
+                "gem \"rack\", require: defined?(JRUBY_VERSION), source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", require: !ENV[\"X\"].nil? if true\n",
+                "gem \"rack\", require: !ENV[\"X\"].nil?, source: \"URL\" if true\n",
+            ),
+            (
+                "gem \"rack\", \"2.2.3\" \\\n  if ENV[\"X\"]\n",
+                "gem \"rack\", \"2.2.3\", source: \"URL\" \\\n  if ENV[\"X\"]\n",
+            ),
+            (
+                "gem \"rack\", platforms: :ruby if RUBY_ENGINE == \"ruby\"\n",
+                "gem \"rack\", platforms: :ruby, source: \"URL\" if RUBY_ENGINE == \"ruby\"\n",
+            ),
+            (
+                "gem \"rack\", \"2.2.3\", require: (if true then false end)\n",
+                "gem \"rack\", \"2.2.3\", require: (if true then false end), source: \"URL\"\n",
+            ),
+            (
+                "gem(\"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end)\n",
+                "gem(\"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end, source: \"URL\")\n",
+            ),
+        ] {
+            let decl = one(text);
+            assert_eq!(decl.problem, None, "{text}");
+            assert_eq!(with_source_option(text, &decl, "URL"), want);
         }
     }
 
