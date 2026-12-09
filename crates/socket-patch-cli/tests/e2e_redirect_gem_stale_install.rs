@@ -736,6 +736,86 @@ async fn gem_hosted_redirect_fresh_checkout_stays_quiet() {
     );
 }
 
+/// What agent mode left in `proj`: one manifest record per `(purl, uuid)`.
+fn write_agent_records(proj: &Path, records: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = proj.join(".socket");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut patches = serde_json::Map::new();
+    for (purl, uuid) in records {
+        patches.insert(
+            (*purl).to_string(),
+            serde_json::json!({
+                "uuid": uuid,
+                "exportedAt": "2026-01-01T00:00:00Z",
+                "files": { "lib/stale_probe_gem.rb": {
+                    "beforeHash": "a".repeat(64),
+                    "afterHash": "b".repeat(64),
+                } },
+                "vulnerabilities": {},
+                "description": "agent-mode fixture",
+                "license": "MIT",
+                "tier": "free",
+            }),
+        );
+    }
+    let path = dir.join("manifest.json");
+    let manifest = serde_json::json!({ "patches": patches });
+    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    path
+}
+
+/// A project that agent mode patched and that then moves to hosted mode.
+/// The patch service publishes a pure-Ruby gem's patch under
+/// `?platform=ruby`, which is how agent mode recorded it, while the hosted
+/// run confirms the gem by its unqualified purl. The record of a patch the
+/// pin replaced goes all the same: it is the release's own record. The
+/// record of a platform build the lock does not list stays, since its
+/// patch is its own and the pin says nothing about it. The mock server is
+/// named as the patch server so the lockfile walk attests the pin.
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_scan_removes_the_ruby_platform_record_of_a_replaced_patch() {
+    const REPLACED: &str = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a";
+    let ruby_record = format!("{PURL}?platform=ruby");
+    let java_record = format!("{PURL}?platform=java");
+    let server = MockServer::start().await;
+    mount_api(&server, None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let manifest =
+        write_agent_records(&proj, &[(&ruby_record, REPLACED), (&java_record, REPLACED)]);
+
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &[
+            "scan",
+            "--mode",
+            "hosted",
+            "--json",
+            "--yes",
+            "--cwd",
+            proj.to_str().expect("utf8 tmp path"),
+            "--api-url",
+            &server.uri(),
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &server.uri(),
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(hosted_pinned(&env), 1, "envelope: {env}");
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    let kept: Vec<&String> = after["patches"].as_object().unwrap().keys().collect();
+    assert_eq!(kept, [&java_record], "envelope: {env}");
+}
+
 /// #2303: a hosted pin is the `source:` option on the Gemfile declaration
 /// and the gem's own `GEM` section in the lock. When the Gemfile loses the
 /// option while the lock keeps the section (a merge that took the other

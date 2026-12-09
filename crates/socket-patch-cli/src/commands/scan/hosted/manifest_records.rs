@@ -33,6 +33,7 @@ use socket_patch_core::crawlers::types::Ecosystem;
 use socket_patch_core::manifest::operations::{manifest_record_uuids, remove_manifest_records};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::patch::redirect::RewriteResult;
+use socket_patch_core::utils::purl::gem_platform_qualifier;
 use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vex::discover::Discovery;
 
@@ -93,30 +94,20 @@ pub(super) fn superseding_pins<'a>(
 /// (releases compared as [`PurlKey`], which is how a gem's platform builds
 /// and the patch the lock names all count for one release), and then:
 ///
-/// - a record of the release as a whole (no qualifier) goes;
-/// - a PyPI record goes, whichever artifact it names (`?artifact_id=…`,
-///   as every PyPI record does). A PyPI pin names the release: it points
-///   the lock's entry at one Socket artifact, so no other artifact of the
-///   release installs from that lockfile;
-/// - a record of one release variant in another ecosystem (a gem
-///   `?platform=…` build, a Maven `?classifier=…` jar) goes only when
-///   that same variant is pinned. Each variant has a patch of its own and
-///   installs beside the others, so a pin of another variant, or of the
-///   release as a whole, does not show that this record's patch was
-///   replaced: it may be the current patch of a build the lockfile does
-///   not list.
+/// - a record of the release as a whole goes ([`names_one_build`] says
+///   which records are not that);
+/// - a record of one build of the release goes only when that same build
+///   is pinned.
 fn records_to_drop(records: &[(String, String)], pinned: &[(&str, &str)]) -> Vec<String> {
     let mut patches: HashMap<PurlKey, Vec<&str>> = HashMap::new();
     for (purl, uuid) in pinned {
         patches.entry(PurlKey::new(purl)).or_default().push(uuid);
     }
-    let is_variant = |purl: &str| purl.contains(['?', '#']);
-    let pin_covers_the_release = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Pypi);
-    let variant_pinned = |purl: &str| {
-        let variant = PurlKey::qualified(purl);
+    let build_pinned = |purl: &str| {
+        let build = PurlKey::qualified(purl);
         pinned
             .iter()
-            .any(|(pin, _)| PurlKey::qualified(pin) == variant)
+            .any(|(pin, _)| PurlKey::qualified(pin) == build)
     };
     let mut keys: Vec<String> = records
         .iter()
@@ -124,12 +115,36 @@ fn records_to_drop(records: &[(String, String)], pinned: &[(&str, &str)]) -> Vec
             patches
                 .get(&PurlKey::new(purl))
                 .is_some_and(|uuids| !uuids.contains(&uuid.as_str()))
-                && (!is_variant(purl) || pin_covers_the_release(purl) || variant_pinned(purl))
+                && (!names_one_build(purl) || build_pinned(purl))
         })
         .map(|(purl, _)| purl.clone())
         .collect();
     keys.sort();
     keys
+}
+
+/// Whether `purl` is a record of one build of a release that installs
+/// beside the release's other builds, each with a patch of its own: a
+/// platform gem (`?platform=x86_64-linux`) or a qualified record of
+/// another ecosystem (a Maven `?classifier=…` jar). A pin of another
+/// build, or of the release as a whole, does not show that such a
+/// record's patch was replaced: it may be the current patch of a build the
+/// lockfile does not list.
+///
+/// Not one of these, though qualified:
+///
+/// - the ruby-platform gem (`?platform=ruby`, the spelling a pure-Ruby
+///   gem's patch is published under): it is the release itself, and its
+///   patch is the one the lockfile names;
+/// - a PyPI record (`?artifact_id=…`, as every PyPI record has): a PyPI
+///   pin names the release and points the lock's entry at one Socket
+///   artifact, so no other artifact of the release installs from it.
+fn names_one_build(purl: &str) -> bool {
+    match Ecosystem::from_purl(purl) {
+        Some(Ecosystem::Pypi) => false,
+        Some(Ecosystem::Gem) => gem_platform_qualifier(purl).is_some(),
+        _ => purl.contains(['?', '#']),
+    }
 }
 
 /// `pinned` without the releases whose pin does not decide what is
@@ -351,8 +366,10 @@ mod tests {
     }
 
     /// A record of the release as a whole goes with any pin of the
-    /// release, and so does a PyPI record, whose pin names the release
-    /// whichever artifact the record names. A record of one variant in
+    /// release: an unqualified record, the ruby-platform gem's record
+    /// (`?platform=ruby`, as production spells a pure-Ruby gem's patch),
+    /// and a PyPI record, whose pin names the release whichever artifact
+    /// the record names. A record of one variant in
     /// another ecosystem goes only when that variant is the one pinned: a
     /// pin of another variant, or of the release as a whole, does not show
     /// that the record's own patch was replaced.
@@ -368,6 +385,8 @@ mod tests {
             ("pkg:gem/padlock@1.2.0?platform=java", REPLACED),
             ("pkg:gem/kept@1.2.0", PINNED),
             ("pkg:gem/whole@1.0.0?platform=java", REPLACED),
+            ("pkg:gem/pure@2.0.0?platform=ruby", REPLACED),
+            ("pkg:gem/native@3.0.0?platform=ruby", REPLACED),
             ("pkg:maven/g/a@1.0.0?classifier=sources", REPLACED),
         ]);
         let pins = pinned(&[
@@ -377,13 +396,17 @@ mod tests {
             "pkg:gem/padlock@1.2.0?platform=x86_64-linux",
             "pkg:gem/kept@1.2.0?platform=x86_64-linux",
             "pkg:gem/whole@1.0.0",
+            "pkg:gem/pure@2.0.0",
+            "pkg:gem/native@3.0.0?platform=arm64-darwin",
             "pkg:maven/g/a@1.0.0",
         ]);
         assert_eq!(
             records_to_drop(&manifest, &pins),
             [
+                "pkg:gem/native@3.0.0?platform=ruby",
                 "pkg:gem/padlock@1.2.0",
                 "pkg:gem/padlock@1.2.0?platform=x86_64-linux",
+                "pkg:gem/pure@2.0.0?platform=ruby",
                 "pkg:pypi/six@1.16.0?artifact_id=sdist",
                 "pkg:pypi/six@1.16.0?artifact_id=wheel",
                 "pkg:pypi/typing_extensions@4.0.0?artifact_id=abc",
