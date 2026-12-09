@@ -95,6 +95,63 @@ async fn a_json_scan_carries_the_stale_record_as_a_warning() {
     );
 }
 
+/// A project below the root whose `package-lock.json` still resolves the
+/// record's `widget@1.0.0`, with nothing installed there yet.
+fn write_project_below_on_the_old_version(root: &std::path::Path) {
+    let dir = root.join("app1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{ "name": "app1", "version": "1.0.0", "dependencies": { "widget": "1.0.0" } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "name": "app1",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "app1", "version": "1.0.0",
+                    "dependencies": { "widget": "1.0.0" }
+                },
+                "node_modules/widget": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/widget/-/widget-1.0.0.tgz"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// The version the scan found installed is one project's. While the lock
+/// of another project below the root resolves the record's version, the
+/// scan does not call the record stale or name the command that deletes
+/// it, on stderr or in the envelope.
+#[tokio::test]
+async fn a_scan_keeps_quiet_about_a_record_a_lockfile_below_resolves() {
+    let mock = MockServer::start().await;
+    mount_empty_batch(&mock).await;
+    let tmp = moved_project();
+    write_project_below_on_the_old_version(tmp.path());
+
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        !stderr.contains("stale") && !stderr.contains("scan --prune"),
+        "app1/package-lock.json resolves widget@1.0.0; {stderr}"
+    );
+
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--json"]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert!(stale_warnings(&v).is_empty(), "{v}");
+}
+
 /// The remedy does what the notice says: the record is gone, the scan
 /// that removed it names nothing, and neither does the next one.
 #[tokio::test]
