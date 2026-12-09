@@ -440,7 +440,7 @@ record's entry from `.socket/manifest.json`; `rollback` and `remove` would take 
 hosted patch out of the lockfile as well. A record whose own patch is the one the
 lockfile pins applies as before. So does a record beside a pin that may not decide
 what is installed (one `vex` would not attest), and a record of one platform build
-of a gem.
+of a gem or one classifier jar of a Maven release.
 
 Deno uses agent mode. Cargo agent patches can affect a shared registry cache; so
 do Maven ones in `~/.m2` and the Coursier and Ivy caches sbt, Mill and
