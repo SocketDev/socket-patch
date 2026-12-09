@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Bun bug-hunt routine (label pm:bun).
 
-Last run: 2026-12-08 (run 61), main `b0a1c72` (v5.2.0 + 18 commits; no Bun lock / redirect code changed), latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261206.1, reports 1.4.6).
+Last run: 2026-12-09 (run 62), main `bea7de5` (v5.2.0 + 27 commits; npm prerelease vendored-name fix #2567, otherwise gem / hatch / PyPI; no Bun lock / redirect code changed), latest release v5.2.0, newest Bun 1.4.5 (canary 1.4.5-canary.20261208.1, reports 1.4.6).
 
 ## Method (Linux sandbox)
 
@@ -18,7 +18,7 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 
 | Workflow | Agent | Vendored | Hosted |
 | --- | --- | --- | --- |
-| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 101 tests) | pass 1.4.5 102/102 (`b0a1c72`, 2026-12-08); canary 20261206.1 (`cd7c5c5`, 2026-12-07); 1.1.39 (v5.2.0, 2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
+| Repo real-Bun e2e suites (redirect, vendor, lockb, mode migration, takeover, eject: 101 tests) | pass 1.4.5 + canary 20261208.1 102/102 (`bea7de5`, 2026-12-09); 1.1.39 (v5.2.0, 2026-12-04); 1.2.23 / 1.3.9 / 1.3.10 (2026-11-27) | | |
 | Common path, single project, `bun.lock` v0/v1/v2 (scan → frozen fresh install → `vex` → rollback → install) | pass canary 20261205.1 (2026-12-06); 1.2.23 v1 / 1.3.9 / 1.3.10 v1 / 1.4.5 v2 (`cd7c5c5`, 2026-12-05); 1.1.39 v0 (2026-12-03). Space + `ü` path pass (2026-12-06) | pass same; space + `ü` path (2026-12-06) | pass same; path with space + `ü` (2026-12-06); credentialed bunfig registry + unreachable-registry fallback (v5.2.0, 2026-12-03) |
 | Common path, single project, `bun.lockb` (1.1.39 → 1.4.5) | pass 1.1.39 ws (`b0a1c72`, 2026-12-08); canary 20261205.1 (2026-12-06); 1.1.39 / 1.2.23 / 1.3.9 / 1.3.10 / 1.4.5 (2026-12-05); space + `ü` path (2026-12-06) | pass 1.4.5 (`b0a1c72`, 2026-12-08); same | pass 1.4.5 frozen clean-cache clone + `vex` (`b0a1c72`, 2026-12-08); rollback refuses (documented), but its `git checkout -- bun.lockb` remedy is a no-op on a committed pin: fail #2540 (1.4.5 / canary, 2026-12-06) |
 | Workspaces (text v0/v1/v2 + lockb, hoisted + isolated) | pass 1.1.39 lockb / 1.2.23 / 1.3.9 / 1.3.10 / 1.4.5 / canary 20261204.1 text + lockb, frozen + `apply` + `vex` (`cd7c5c5`, 2026-12-05); rollback byte-exact 1.4.5 + canary (2026-12-05); npm alias isolated ws (2026-12-01) | pass 1.1.39 / 1.2.23 / 1.3.9 / 1.3.10 lockb, 1.4.5 + canary text + lockb, `vendor --revert` byte-exact (`cd7c5c5`, 2026-12-05); v1 refusal remedy works (2026-12-05); aliases, member-nested copy (2026-11-30); text v0/v1 refused (documented) | pass 1.1.39 lockb / 1.2.23 / 1.3.9 / 1.3.10 / 1.4.5 / canary text + lockb (`cd7c5c5`, 2026-12-05); hosted text rollback byte-exact; v0 refused `redirect_bun_workspace_unsupported` (documented) (2026-11-27). Catalogs, `!` negation, dot-dir members pass (2026-11-28) |
@@ -41,11 +41,13 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 | Agent-mode file `mode` (#2433) | pass 1.4.5 hoisted + isolated, umask 000 (2026-12-02) | n/a | pass (2026-12-02) |
 | `file:` folder copy of the patched version in a member (text + lockb ws) | pass: both copies patched, `vex` attests (1.4.5, 2026-12-05) | registry copy wired, folder copy unpatched, no scan warning, `vex` omits it (known non-bug) (2026-12-05) | `redirect_unattributable` veto (known non-bug) (2026-12-05) |
 | Vendored dry run / `--max-new-patches` on a URL-tarball dep (text + lockb) | n/a | fail #2479: preview `verified`, rollout "Next up" then exit 1 every run (1.2.23 / 1.4.5, v5.2.0, 2026-12-03); hosted dry run warns correctly | pass: dry run and wet run warn `redirect_bun_non_registry_entry_skipped`; a credential in the dep URL is never printed (#2445) (1.4.5, 2026-12-03) |
+| Prerelease versions (`1.3.1-0`, `19.0.0-rc-66855b96-20241106`; #2539 / #2567), text + lockb | pass 1.4.5: frozen clone patched, `vex`, rollback (`bea7de5`, 2026-12-09) | pass: frozen clone, `vex`, `vendor --check`, `scan --prune` keeps them (2026-12-09) | pass: frozen clone, `vex`, text rollback byte-exact (2026-12-09) |
+| BOM / CRLF `bun.lock` (Bun accepts both) | n/a | pass 1.4.5: BOM kept, frozen clone, `vex`, `--revert` byte-exact (2026-12-09) | pass same, rollback byte-exact (2026-12-09) |
 | Independent project in `packages/.tools` under `packages/*` (#1631) | pass text + lockb: scan, frozen, `vex`, root ws untouched and installs frozen (1.4.5, 2026-12-06) | pass same | pass same |
 | CRLF / BOM / CRLF+BOM `package.json` + `bunfig.toml` (single + ws hoisted/isolated, text + lockb) | pass 1.4.5: scan, frozen clone install patched, `vex`, manifests untouched, rollback (2026-12-07) | pass same, `vendor --revert` byte-exact text + lockb (2026-12-07) | pass same, text rollback byte-exact (2026-12-07) |
-| Symlinked project dir (scan / install / `vex` via the link) | pass 1.4.5 text + lockb (2026-12-07) | pass, lock keeps a relative tarball path (2026-12-07) | pass (2026-12-07) |
+| Symlinked project dir (scan / install / `vex` via the link) | pass 1.4.5 text + lockb (2026-12-07) | pass, relative tarball path; `bun ci` via the link (2026-12-09) | pass; `bun ci` via the link text + lockb (2026-12-09) |
 | `--json` scan / re-run / rollback | n/a | n/a | pass 1.4.5 text + lockb; re-run `applied` with `pinChanged:false` (documented), lockb rollback `hosted_restore_refused` (#2540) (2026-12-07) |
-| SIGKILLed hosted scan (text + lockb, 20 kill points) | n/a | n/a | pass 1.4.5: lock always pre or post bytes, frozen install works, re-run converges; stray `.socket/apply.lock` (known non-bug) (2026-12-07) |
+| SIGKILLed scan (hosted text + lockb 20 points; vendored lockb ws 15 points) | n/a | pass 1.4.5 lockb ws (3 members, prerelease deps): lock pre or post, committed state installs frozen, re-run converges, `vex` (2026-12-09) | pass 1.4.5: lock always pre or post bytes, frozen install works, re-run converges; stray `.socket/apply.lock` (known non-bug) (2026-12-07) |
 | Stale patch (#2515: record for a version the project left; text + lockb, single + ws, npm alias) | pass 1.4.5 text, 1.1.39 lockb ws, alias: `apply` / `apply --check` skip `patch_stale` exit 0, remedy `scan --prune` removes it, `vex` omits it; `.socket/blob/` legacy dir read offline + `repair` copies (`b0a1c72`, 2026-12-08) | pass 1.4.5 lockb: `entry no longer used` warning, `scan --prune` reverts it, clone frozen patched (2026-12-08) | pass 1.4.5 text: hosted scan names the agent record stale; mode-less `scan --prune` runs agent GC, lock untouched (2026-12-08) |
 | macOS / Windows | untested on main: probe workflows are off, Linux only | | |
 
@@ -56,7 +58,7 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 3. #2406 / #2384 (likely one root cause: `read.files` lacks `bun.lockb`): re-test both when fixed (lockb reverse case on 1.1.39 / 1.2.23 / 1.4.5; lockb re-run with the mirror at 200 / 401 / 5xx sends no HEAD; a lockb ws with one existing and one new pin).
 4. #2335: re-test when fixed (alias trusted by real name, hosted + vendored, text 1.4.4+ / lockb 1.4.0+; also trusted by alias name only).
 5. Each new main SHA: common path + workspaces, and the repo real-Bun e2e suites when main touches npm/bun code. Patch mirror outside the repo suites not re-run since v5.2.0.
-6. Untested shapes: an interrupted vendored run on a lockb workspace (member mirrors); BOM `bun.lock` written by another tool; `bun ci` on a symlinked checkout.
+6. Untested shapes: a prerelease in a workspace member with an npm alias (vendored lockb); `bun update` of a vendored prerelease to the release; patched package with a `+build` metadata version.
 7. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites.
 8. macOS / Windows (path quoting, junctions, `bun.cmd`): can't be probed now. Note likely platform differences in issues.
 
