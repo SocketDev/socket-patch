@@ -468,6 +468,28 @@ fn a_lockfile_where_the_crawl_does_not_look_leaves_the_patch_stale() {
     }
 }
 
+/// Control: the lock a workspace member kept from before it joined the
+/// workspace is one npm never reads. The member is installed from the
+/// root's lock, which resolves 2.0.0, so the record is stale.
+#[test]
+fn a_workspace_members_leftover_lockfile_leaves_the_patch_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), true);
+    std::fs::write(
+        tmp.path().join("package.json"),
+        r#"{ "name": "app", "version": "1.0.0", "workspaces": ["packages/*"],
+             "dependencies": { "widget": "2.0.0", "gadget": "1.0.0" } }"#,
+    )
+    .unwrap();
+    write_locked_widget_project(&tmp.path().join("packages/foo"), "1.0.0");
+    write_patches(tmp.path(), &[STALE]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_stale_event(&v, "the project lockfile resolves 2.0.0");
+}
+
 const CRATE_STALE: &str = "pkg:cargo/gadget@1.0.0";
 const CRATE_BEFORE: &[u8] = b"pub fn fmt() {}\n";
 const CRATE_AFTER: &[u8] = b"pub fn fmt() {}\npub fn socket_patched() {}\n";

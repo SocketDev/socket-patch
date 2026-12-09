@@ -354,14 +354,39 @@ async fn pnpm_lock_elsewhere(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Whether the project directory is its own npm-family lock root: it holds
-/// a lock the rewriters read, or is a Rush repo (Rush keeps its locks under
-/// common/config, read by the rewriter).
+/// The file names that make a directory its own npm-family lock root: a
+/// lock the rewriters read, or Rush's `rush.json` (Rush keeps its locks
+/// under common/config, read by the rewriter).
+fn own_npm_family_lock_names() -> impl Iterator<Item = &'static str> {
+    npm_lock_files().chain(EXTRA_OWN_LOCKS).chain(["rush.json"])
+}
+
+/// Whether the project directory is its own npm-family lock root
+/// ([`own_npm_family_lock_names`]).
 pub fn has_own_npm_family_lock(root: &Path) -> bool {
-    npm_lock_files()
-        .chain(EXTRA_OWN_LOCKS)
-        .any(|name| root.join(name).exists())
-        || root.join("rush.json").exists()
+    own_npm_family_lock_names().any(|name| root.join(name).exists())
+}
+
+/// The independent npm-family projects below `scan_root` whose installed
+/// trees a crawl from it reads: each directory the crawl's walk visits
+/// (`NpmCrawler::dirs_below_holding`: none inside an installed tree, a
+/// hidden or build directory, or a tagged cache) that is its own lock root
+/// ([`has_own_npm_family_lock`]) with a lock its package manager installs
+/// from. `scan_root` itself is not among them.
+///
+/// A workspace member's own lock that the manager never reads
+/// ([`member_stray_lock`], [`member_unread_lock`]) marks no project: the
+/// member is installed from its workspace root's lock, and what that lock
+/// resolves is the root's to say.
+pub async fn npm_projects_below(scan_root: &Path) -> Vec<PathBuf> {
+    let is_own_lock = |name: &str| own_npm_family_lock_names().any(|own| own == name);
+    let mut projects = Vec::new();
+    for dir in crate::crawlers::NpmCrawler::dirs_below_holding(scan_root, is_own_lock).await {
+        if member_stray_lock(&dir).await.is_none() && member_unread_lock(&dir).await.is_none() {
+            projects.push(dir);
+        }
+    }
+    projects
 }
 
 /// Lock families of the package managers that read `package.json`
@@ -1534,6 +1559,37 @@ mod tests {
         refusal(&ProjectView::Disk(dir), &[candidate(ecosystem)], true)
             .await
             .map(|r| r.code)
+    }
+
+    /// The projects below a scan root are the lock roots its crawl reads:
+    /// an independent npm or yarn project at any depth, and neither a
+    /// workspace member whose own lock its manager ignores nor a lock in
+    /// a directory the crawl's walk prunes.
+    #[tokio::test]
+    async fn npm_projects_below_are_the_independent_lock_roots_the_crawl_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        );
+        write(root, "package-lock.json", "{}");
+        write(root, "tools/x/package.json", r#"{"name":"x"}"#);
+        write(root, "tools/x/package-lock.json", "{}");
+        write(root, "examples/y/yarn.lock", "");
+        // Members: one lockless, one with a stray npm lock.
+        write(root, "packages/a/package.json", r#"{"name":"a"}"#);
+        write(root, "packages/b/package.json", r#"{"name":"b"}"#);
+        write(root, "packages/b/package-lock.json", "{}");
+        // Where the crawl's walk does not go.
+        write(root, ".github/actions/lint/package-lock.json", "{}");
+        write(root, "tmp/old/package-lock.json", "{}");
+        write(root, "node_modules/dep/package-lock.json", "{}");
+
+        let mut found = npm_projects_below(root).await;
+        found.sort();
+        assert_eq!(found, [root.join("examples/y"), root.join("tools/x")]);
     }
 
     /// #1534: a crawled copy belongs to the deepest directory below the

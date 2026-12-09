@@ -32,7 +32,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use socket_patch_core::crawlers::{Ecosystem, NpmCrawler, PythonCrawler};
+use socket_patch_core::crawlers::{Ecosystem, PythonCrawler};
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::utils::purl::normalize_purl;
 use socket_patch_core::utils::purl_key::PurlKey;
@@ -482,10 +482,10 @@ pub(crate) async fn stale_by_lock(
 /// Only the npm crawl reads the installed trees of the projects below
 /// `--cwd` (every `node_modules` its walk finds); every other crawl reads
 /// what `--cwd`'s own project installs or locks. So the directories asked
-/// are the ones that walk visits and that hold an npm-family lockfile
-/// (`NpmCrawler::lock_dirs_below`): a record one of them resolves is one a
-/// run from `--cwd` patches as soon as that project is installed. Each
-/// one's lockfiles are read as `--cwd`'s are ([`locked_releases`]).
+/// are the independent npm-family projects that walk reaches
+/// (`npm_projects_below`): a record one of them resolves is one a run from
+/// `--cwd` patches as soon as that project is installed. Each one's
+/// lockfiles are read as `--cwd`'s are ([`locked_releases`]).
 pub(crate) async fn resolved_below(common: &GlobalArgs, purls: &[String]) -> HashSet<String> {
     let mut unresolved: Vec<String> = purls
         .iter()
@@ -496,7 +496,8 @@ pub(crate) async fn resolved_below(common: &GlobalArgs, purls: &[String]) -> Has
     if unresolved.is_empty() {
         return resolved;
     }
-    for dir in NpmCrawler::lock_dirs_below(&common.cwd).await {
+    let projects = socket_patch_core::hosted::governing_root::npm_projects_below(&common.cwd).await;
+    for dir in projects {
         let below = GlobalArgs {
             cwd: dir,
             ..common.clone()

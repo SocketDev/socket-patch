@@ -423,10 +423,14 @@ package in another interpreter or a tool's environment.
 `apply --check` and `scan` name stale patches too, and `--silent` hides the warning.
 A record is stale only when the project's lockfiles or its installed packages hold the
 same package at another version. One manifest at the root of a repository can serve
-several npm projects, since a run from the root reads every `node_modules` below it.
-So an npm record isn't stale, and `scan --prune` keeps it, while the lockfile of a
-project in a folder below still resolves the recorded version, even when the root or
-another project there has moved on. A Python project with no virtualenv of its own is
+several npm projects, since a run from the root reads the `node_modules` of the
+projects below it. So an npm record isn't stale, and `scan --prune` keeps it, while
+the lockfile of a project below still resolves the recorded version, even when the
+root or another project there has moved on. Until that project is installed, `apply`
+reports the record as not installed. A lockfile counts only where such a run would
+patch the project: not in a hidden folder or one named `dist`, `build`, `coverage`,
+`tmp`, `temp` or `vendor`, and not the leftover lockfile of a workspace member, which
+is installed from the workspace's lockfile. A Python project with no virtualenv of its own is
 read from the interpreter on `PATH`, which other projects share. A package that is
 read there only because the manifest records a patch for it doesn't count (see
 [PyPI: projects without a virtualenv](ecosystems.md#pypi-projects-without-a-virtualenv)),

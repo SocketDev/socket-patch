@@ -2855,19 +2855,6 @@ fn is_tagged_cache_dir(dir: &Path, listing: &Listing) -> bool {
         .is_ok_and(|()| head == CACHEDIR_TAG_SIGNATURE)
 }
 
-/// Whether `listing` names an npm-family lockfile: a file (or a link to
-/// one) that makes its directory a project root of the format registry
-/// (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, …).
-fn holds_npm_lock(listing: &Listing) -> bool {
-    listing.entries.iter().any(|entry| {
-        entry
-            .file_type
-            .is_some_and(|kind| kind.is_file() || kind.is_symlink())
-            && crate::formats::registry::root_marker(&entry.name_str)
-                .is_some_and(|row| row.ecosystem == "npm")
-    })
-}
-
 /// List `path` (empty when it cannot be read — the walks' long-standing
 /// tolerate-and-skip contract).
 fn list_dir_sync(path: &Path) -> Listing {
@@ -4497,16 +4484,23 @@ impl NpmCrawler {
         })
     }
 
-    /// The directories below `start_path` that hold an npm-family lockfile
-    /// ([`holds_npm_lock`]), among the ones the workspace walk visits
-    /// ([`Self::walk_workspace`]): the project directories whose
-    /// `node_modules` a crawl from `start_path` reads once they are
-    /// installed. `start_path` itself is not among them. In walk order.
-    pub async fn lock_dirs_below(start_path: &Path) -> Vec<PathBuf> {
+    /// The directories below `start_path` that hold a file (or a link to
+    /// one) `marks` names, among the ones the workspace walk visits
+    /// ([`Self::walk_workspace`]). With the names of a project's lockfiles
+    /// they are the project directories whose own `node_modules` a crawl
+    /// from `start_path` reads once it exists. `start_path` itself is not
+    /// among them. In walk order.
+    pub async fn dirs_below_holding(start_path: &Path, marks: fn(&str) -> bool) -> Vec<PathBuf> {
         let start = start_path.to_path_buf();
         run_walk(move || {
             Self::walk_workspace(&start, list_dir_sync(&start), |dir, listing| {
-                holds_npm_lock(listing).then(|| dir.to_path_buf())
+                let held = listing.entries.iter().any(|entry| {
+                    marks(&entry.name_str)
+                        && entry
+                            .file_type
+                            .is_some_and(|kind| kind.is_file() || kind.is_symlink())
+                });
+                held.then(|| dir.to_path_buf())
             })
         })
         .await
@@ -7031,13 +7025,17 @@ mod tests {
         assert_eq!(found, expected);
     }
 
-    /// The lock directories below a root are the ones whose `node_modules`
-    /// the crawl from that root reads: found at any depth, and never in
-    /// the root itself, an installed tree, a hidden or build directory, a
-    /// tagged cache or behind a link. A manifest alone marks none.
+    /// The marked directories below a root are ones whose `node_modules`
+    /// the crawl from that root reads: found at any depth, and never the
+    /// root itself, an installed tree, a hidden or build directory, a
+    /// tagged cache or a link. A directory of the marker's name marks
+    /// none.
     #[tokio::test]
-    async fn test_lock_dirs_below_are_where_the_workspace_walk_goes() {
+    async fn test_dirs_below_holding_are_where_the_workspace_walk_goes() {
         const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+        fn is_lock(name: &str) -> bool {
+            matches!(name, "package-lock.json" | "yarn.lock")
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let lock = |rel: &str, name: &str| {
@@ -7048,9 +7046,7 @@ mod tests {
         };
         lock("", "package-lock.json");
         let app = lock("app1", "package-lock.json");
-        let deep = lock("packages/deep/a", "pnpm-lock.yaml");
-        let yarn = lock("services/api", "yarn.lock");
-        let bun = lock("tools/gen", "bun.lockb");
+        let deep = lock("packages/deep/a", "yarn.lock");
         // Where the walk does not go.
         lock("node_modules/dep", "package-lock.json");
         lock("app1/node_modules/dep", "yarn.lock");
@@ -7059,34 +7055,35 @@ mod tests {
         lock("dist/app", "yarn.lock");
         lock("target/doc", "package-lock.json");
         std::fs::write(root.join("target/CACHEDIR.TAG"), TAG).unwrap();
-        // No lockfile of the npm family.
+        // Not a marker, and a marker's name on a directory.
         lock("docs", "package.json");
-        lock("crates/x", "Cargo.lock");
-        // The walk reaches both: the node_modules of each is crawled.
-        for (rel, reached) in [("app1", true), ("tmp/old", false)] {
-            std::fs::create_dir_all(root.join(rel).join("node_modules")).unwrap();
-            let found = NpmCrawler::new()
-                .get_node_modules_paths(&CrawlerOptions {
-                    cwd: root.clone(),
-                    global: false,
-                    global_prefix: None,
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                found.contains(&root.join(rel).join("node_modules")),
-                reached,
-                "{rel}: {found:?}"
-            );
-        }
+        std::fs::create_dir_all(root.join("odd/yarn.lock")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("app1"), root.join("linked")).unwrap();
 
-        let mut found = NpmCrawler::lock_dirs_below(&root).await;
+        let mut found = NpmCrawler::dirs_below_holding(&root, is_lock).await;
         found.sort();
-        let mut want = vec![app, deep, yarn, bun];
+        let mut want = vec![app.clone(), deep];
         want.sort();
         assert_eq!(found, want);
+
+        // The same walk finds the node_modules: a marked directory's is
+        // crawled, and one in a pruned directory is not.
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("tmp/old/node_modules")).unwrap();
+        let crawled = NpmCrawler::new()
+            .get_node_modules_paths(&CrawlerOptions {
+                cwd: root.clone(),
+                global: false,
+                global_prefix: None,
+            })
+            .await
+            .unwrap();
+        assert!(crawled.contains(&app.join("node_modules")), "{crawled:?}");
+        assert!(
+            !crawled.contains(&root.join("tmp/old/node_modules")),
+            "{crawled:?}"
+        );
     }
 
     /// A directory carrying a signed `CACHEDIR.TAG` (a cargo `target/`, a
