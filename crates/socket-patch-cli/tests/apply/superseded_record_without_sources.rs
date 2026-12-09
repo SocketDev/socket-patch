@@ -237,6 +237,31 @@ async fn an_online_run_does_not_stop_for_files_the_server_no_longer_serves() {
         "the record's file is asked for: a copy it applies to would need it"
     );
 
+    // A person is not told of a download the run did not need: this one
+    // fails on every install until the record is gone.
+    let human = tempfile::tempdir().unwrap();
+    project(human.path(), &wired_url(), WIRED_AFTER, true);
+    let (root, uri) = (human.path().to_path_buf(), mock.uri());
+    let (code, stdout, stderr) = tokio::task::spawn_blocking(move || {
+        run_apply(
+            &root,
+            &[],
+            &[
+                ("SOCKET_API_URL", uri.as_str()),
+                ("SOCKET_API_TOKEN", "fake-token-for-test"),
+                ("SOCKET_ORG_SLUG", "test-org"),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stderr.contains("the recorded patch is superseded")
+            && !stderr.contains("Failed to download"),
+        "{stderr}"
+    );
+
     let plain = tempfile::tempdir().unwrap();
     project(plain.path(), REGISTRY_URL, WIRED_AFTER, true);
     let (code, stdout, stderr) = run(plain.path().to_path_buf(), mock.uri()).await.unwrap();

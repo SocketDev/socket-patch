@@ -182,8 +182,8 @@ pub(crate) fn failed_unwritten(result: &ApplyResult) -> bool {
 }
 
 /// The manifest's superseded records, read from the project's lockfiles
-/// the first time a failure asks. A run with no such failure reads no
-/// lockfile for it.
+/// the first time a failure, or a record with no patch file, asks. A run
+/// with neither reads no lockfile for it.
 pub(crate) struct Superseded<'a> {
     common: &'a GlobalArgs,
     /// The hosted pins the project's lockfiles install, once read.

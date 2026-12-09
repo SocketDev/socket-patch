@@ -111,7 +111,9 @@ async fn legacy_blobs(socket_dir: &Path, missing: &HashSet<String>) -> HashMap<S
 
 /// The staging outcome.
 pub(crate) enum StageOutcome {
-    /// Every patch has a readable source at the returned paths.
+    /// Every patch has a readable source at the returned paths, but for
+    /// the superseded records that were let through without one
+    /// ([`StagedSources::lacks`]).
     Ready(StagedSources),
     /// Sources are unavailable (offline with missing artifacts, or downloads
     /// failed). User-facing diagnostics were already printed; the caller
@@ -135,6 +137,16 @@ fn format_fetch_summary(result: &FetchMissingBlobsResult) -> Vec<String> {
     if result.total == 0 {
         return vec!["All blobs are present locally.".to_string()];
     }
+    let mut lines = format_fetch_successes(result);
+    if result.failed > 0 {
+        lines.extend(format_fetch_failures(result));
+    }
+    lines
+}
+
+/// The lines of [`format_fetch_summary`] for what was had: downloaded and
+/// already present. None for a fetch that got nothing.
+fn format_fetch_successes(result: &FetchMissingBlobsResult) -> Vec<String> {
     let mut lines = Vec::new();
     if result.downloaded > 0 {
         lines.push(format!(
@@ -147,9 +159,6 @@ fn format_fetch_summary(result: &FetchMissingBlobsResult) -> Vec<String> {
             "{} already present locally",
             plural(result.skipped, "blob", "blobs")
         ));
-    }
-    if result.failed > 0 {
-        lines.extend(format_fetch_failures(result));
     }
     lines
 }
@@ -345,15 +354,11 @@ pub(crate) async fn stage_patch_sources(
     let to_fetch: Vec<String> = to_fetch.into_iter().collect();
     let fetch_result = fetch_blobs_replacing(&to_fetch, &staged.blobs, client, None).await;
     status.finish();
-    if !quiet {
-        for line in format_fetch_summary(&fetch_result) {
-            eprintln!("{line}");
-        }
-    }
 
     // Download failures only matter per patch: bail iff some patch is left
     // with no usable source at the staged path — the same coverage rule as
     // the offline gate.
+    let mut stops_run = false;
     if fetch_result.failed > 0 {
         let mut missing_blobs = get_missing_blobs(manifest, &staged.blobs).await;
         missing_blobs.retain(|hash| !staged.legacy.contains_key(hash));
@@ -363,22 +368,37 @@ pub(crate) async fn stage_patch_sources(
             superseded,
         )
         .await;
-        if !no_source_purls.is_empty() {
-            // An error, so it prints even under --silent, with the per-blob
-            // reasons the quiet summary above held back.
-            if !common.json {
-                if quiet {
-                    for line in format_fetch_failures(&fetch_result) {
-                        eprintln!("{line}");
-                    }
-                }
-                eprintln!(
-                    "Error: Some patch artifacts could not be downloaded; cannot apply patches."
-                );
-            }
-            return Ok(StageOutcome::Unavailable);
+        stops_run = !no_source_purls.is_empty();
+        if !stops_run {
+            staged.lacking = missing_blobs;
         }
-        staged.lacking = missing_blobs;
+    }
+    if !quiet {
+        // A run that goes on without the files it could not get (those of
+        // superseded records) does not list them: the record's skip, or
+        // the failure of a copy that needed one, says what matters, and a
+        // patch that was replaced fails this download on every run.
+        let lines = if fetch_result.failed > 0 && !stops_run {
+            format_fetch_successes(&fetch_result)
+        } else {
+            format_fetch_summary(&fetch_result)
+        };
+        for line in lines {
+            eprintln!("{line}");
+        }
+    }
+    if stops_run {
+        // An error, so it prints even under --silent, with the per-blob
+        // reasons the quiet summary above held back.
+        if !common.json {
+            if quiet {
+                for line in format_fetch_failures(&fetch_result) {
+                    eprintln!("{line}");
+                }
+            }
+            eprintln!("Error: Some patch artifacts could not be downloaded; cannot apply patches.");
+        }
+        return Ok(StageOutcome::Unavailable);
     }
 
     Ok(StageOutcome::Ready(staged))
