@@ -53,11 +53,12 @@ pub(super) struct Dropped {
 /// run confirmed, with a gem's anchor patch (the one the lockfile names)
 /// beside the patch of each platform build.
 ///
-/// A pin that leaves a copy of the package unpatched takes nothing over: a
-/// bundled copy or an `npm:` alias entry the rewriter had to skip still
-/// installs from the registry, and agent mode's `apply` is what patched
-/// that copy. Its package keeps its record, as the in-run VEX keeps
-/// verifying it instead of assuming it patched.
+/// A pin that leaves a copy of the package outside hosted mode takes
+/// nothing over: a bundled copy, an `npm:` alias entry or a vlt node under
+/// another registry that the rewriter had to skip still installs unpatched
+/// (`bundled_skipped_uuids`, `alias_skipped_entries`, `vlt_foreign_uuids`).
+/// Its package keeps its record, as the in-run VEX verifies such a pin
+/// instead of assuming it patched.
 pub(super) fn superseding_pins<'a>(
     confirmed: &'a [(String, String)],
     rewrite: &'a RewriteResult,
@@ -67,6 +68,7 @@ pub(super) fn superseding_pins<'a>(
         .filter(|(_, uuid)| {
             !rewrite.bundled_skipped_uuids.contains(uuid)
                 && !rewrite.alias_skipped_entries.contains_key(uuid)
+                && !rewrite.vlt_foreign_uuids.contains(uuid)
         })
         .flat_map(|(purl, uuid)| {
             let anchor = rewrite.gem_anchor_uuids.get(uuid).map(String::as_str);
@@ -215,6 +217,7 @@ mod tests {
     const PINNED: &str = "11111111-1111-4111-8111-111111111111";
     const REPLACED: &str = "22222222-2222-4222-8222-222222222222";
     const ANCHOR: &str = "33333333-3333-4333-8333-333333333333";
+    const FOREIGN: &str = "44444444-4444-4444-8444-444444444444";
 
     fn manifest(records: &[(&str, &str)]) -> PatchManifest {
         let mut manifest = PatchManifest::new();
@@ -294,20 +297,23 @@ mod tests {
         assert!(records_to_drop(&manifest, &[(build, PINNED), (build, ANCHOR)]).is_empty());
     }
 
-    /// A pin that skipped a bundled copy or an `npm:` alias entry leaves
-    /// that copy to agent mode: its package keeps its record.
+    /// A pin that skipped a bundled copy, an `npm:` alias entry or a vlt
+    /// node under another registry does not take the package over: it
+    /// keeps its record.
     #[test]
     fn a_pin_that_leaves_a_copy_unpatched_supersedes_nothing() {
         let confirmed = [
             ("pkg:npm/whole@1.0.0".to_string(), PINNED.to_string()),
             ("pkg:npm/bundled@1.0.0".to_string(), REPLACED.to_string()),
             ("pkg:npm/aliased@1.0.0".to_string(), ANCHOR.to_string()),
+            ("pkg:npm/foreign@1.0.0".to_string(), FOREIGN.to_string()),
         ];
         let mut rewrite = RewriteResult::default();
         rewrite.bundled_skipped_uuids.insert(REPLACED.to_string());
         rewrite
             .alias_skipped_entries
             .insert(ANCHOR.to_string(), Default::default());
+        rewrite.vlt_foreign_uuids.insert(FOREIGN.to_string());
         assert_eq!(
             superseding_pins(&confirmed, &rewrite),
             [("pkg:npm/whole@1.0.0", PINNED)]

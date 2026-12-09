@@ -365,6 +365,12 @@ async fn a_project_named_as_a_path_loses_the_record_in_its_own_manifest() {
         warning_detail(&doc, DROPPED).contains("removed from .socket/manifest.json,"),
         "named as the project sees it: {doc:#}"
     );
+    // Like every file the run names.
+    assert_eq!(
+        doc["redirect"]["rewrittenFiles"],
+        json!([".npmrc", "package-lock.json"]),
+        "{doc:#}"
+    );
     assert_eq!(manifest_of(&manifest), json!({ "patches": {} }));
     assert_eq!(std::fs::read(&root_manifest).unwrap(), root_manifest_before);
     assert_eq!(
