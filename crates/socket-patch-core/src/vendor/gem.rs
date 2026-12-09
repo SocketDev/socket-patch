@@ -3571,8 +3571,8 @@ fn plan_gemfile_wiring(
     rel: &str,
 ) -> Result<GemfilePlan, String> {
     let plan = plan_gemfile_edit(gemfile_text, name, version, rel)?;
-    if matches!(plan, GemfilePlan::Rewrite { .. }) {
-        if let Some(detail) = options_hash_refusal(gemfile_text, lock_text, name) {
+    if let GemfilePlan::Rewrite { line, .. } = plan {
+        if let Some(detail) = options_hash_refusal(gemfile_text, lock_text, name, line) {
             return Err(detail);
         }
     }
@@ -3598,12 +3598,24 @@ fn plan_gemfile_wiring(
 /// dependency where it was none, all behind a `success`. Hosted mode
 /// refuses both shapes too, so the way out names agent mode alone.
 ///
+/// `line` is the index of the line the plan rewrites
+/// ([`GemfilePlan::Rewrite`]). The plan and the declaration reader each
+/// decide which lines are code, and they can disagree about what stands
+/// above that line (#2614), so the line is always among the calls checked:
+/// where the reader lists no call on it, the line is read on its own, and
+/// a line that cannot be read that way either is refused.
+///
 /// Not covered: a hash inside a splatted array (`ARGS = ["~> 3.1",
 /// { require: false }]`, `gem "rack", *ARGS`). A last `*splat` is dropped
 /// as requirements, as before (#847).
 ///
 /// [`Declaration::unaccounted_last`]: declarations::Declaration::unaccounted_last
-fn options_hash_refusal(gemfile_text: &str, lock_text: &str, name: &str) -> Option<String> {
+fn options_hash_refusal(
+    gemfile_text: &str,
+    lock_text: &str,
+    name: &str,
+    line: usize,
+) -> Option<String> {
     use declarations::ArgKind;
     let lock = crate::formats::gem::parse(lock_text);
     let entry = lock
@@ -3612,13 +3624,40 @@ fn options_hash_refusal(gemfile_text: &str, lock_text: &str, name: &str) -> Opti
         .and_then(|deps| deps.entries.iter().find(|entry| entry.name == name))
         .and_then(|entry| lock_text.split('\n').nth(entry.line_no - 1))
         .map_or("", str::trim);
+    let gemspec = crate::formats::gem::gemspec::gemspec_directives(gemfile_text)
+        .map_or(true, |directives| !directives.is_empty());
     // The plan rewrites the one declaration the line grammar reads. Every
     // call the reader lists for the gem is checked, so that which of them
     // the grammar took never decides whether options are dropped.
     let decls = declarations::declarations(gemfile_text);
-    let (why, literal) = decls.of(name).find_map(|decl| {
+    let mut read: Vec<(&declarations::Declaration, &str)> =
+        decls.of(name).map(|decl| (decl, gemfile_text)).collect();
+    // The line the plan rewrites, when the reader lists no call on it.
+    let line_start: usize = gemfile_text
+        .split('\n')
+        .take(line)
+        .map(|above| above.len() + 1)
+        .sum();
+    let line_text = gemfile_text.split('\n').nth(line).unwrap_or_default();
+    let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
+    let on_line = line_start..=line_start + line_text.len();
+    let alone;
+    if !read.iter().any(|(decl, _)| on_line.contains(&decl.start)) {
+        alone = declarations::declarations(line_text);
+        let listed = read.len();
+        read.extend(alone.of(name).map(|decl| (decl, line_text)));
+        if read.len() == listed {
+            return Some(format!(
+                "the `gem \"{name}\"` declaration is not editable: its arguments cannot be \
+                 read, so the rewrite could drop its options; write it as one `gem \"{name}\"` \
+                 line with its options as literal `key: value` arguments, or patch {name} with \
+                 `--mode agent`"
+            ));
+        }
+    }
+    let (why, literal) = read.into_iter().find_map(|(decl, text)| {
         let last = decl.args.last()?;
-        let arg = &gemfile_text[last.start..last.end];
+        let arg = &text[last.start..last.end];
         if last.kind == ArgKind::Dynamic && arg.starts_with('{') {
             return Some((
                 format!(
@@ -3628,13 +3667,11 @@ fn options_hash_refusal(gemfile_text: &str, lock_text: &str, name: &str) -> Opti
                 "spell its options out as literal `key: value` arguments",
             ));
         }
-        let opaque = decl.unaccounted_last(gemfile_text, entry)?;
+        let opaque = decl.unaccounted_last_given(text, entry, gemspec)?;
         // Why the lock's entry does not settle what the argument is.
         let unsettled = if decl.args.iter().any(|arg| arg.kind == ArgKind::Dynamic) {
             "a splat before it hides how many version requirements the call has"
-        } else if crate::formats::gem::gemspec::gemspec_directives(gemfile_text)
-            .map_or(true, |directives| !directives.is_empty())
-        {
+        } else if gemspec {
             "the Gemfile's `gemspec` directive can add requirements to the entry \
              Gemfile.lock has for the gem"
         } else {
@@ -13125,6 +13162,31 @@ mod tests {
         }
     }
 
+    /// #2614: the line the plan rewrites is checked even when the
+    /// declaration reader lists other calls for the gem and not that one.
+    #[test]
+    fn the_options_check_reads_the_line_the_plan_rewrites() {
+        // The reader takes the character literal after a command call for
+        // an open string, so it lists no call below it; the line is read
+        // on its own.
+        let head = "source \"https://rubygems.org\"\n\nputs ?' if ENV[\"QUOTE\"]\n";
+        let hash = format!("{head}gem \"rack\", \"~> 3.1\", {{ require: false }}\n");
+        assert!(declarations::declarations(&hash)
+            .of("rack")
+            .next()
+            .is_none());
+        let refusal = options_hash_refusal(&hash, LOCK_DIRECT, "rack", 3);
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|why| why.contains("is a hash")),
+            "{refusal:?}"
+        );
+        // A line with no such argument is rewritten as before.
+        let plain = format!("{head}gem \"rack\", \"~> 3.1\", require: false\n");
+        assert_eq!(options_hash_refusal(&plain, LOCK_DIRECT, "rack", 3), None);
+    }
+
     /// The options check reads every declaration the reader lists for the
     /// gem, not the first: the one the line grammar rewrites may come
     /// second (the first here shares its line with other code, so the line
@@ -13139,7 +13201,7 @@ mod tests {
             ),
             "premise: the plan rewrites the second call"
         );
-        let refusal = options_hash_refusal(gemfile, LOCK_DIRECT, "rack");
+        let refusal = options_hash_refusal(gemfile, LOCK_DIRECT, "rack", 3);
         assert!(
             refusal
                 .as_deref()
