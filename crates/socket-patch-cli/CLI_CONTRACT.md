@@ -988,6 +988,14 @@ to remove. The warning never changes the status or the exit code. A lock with bo
 later, or with gems and no bootsnap, is left alone; so are a patch that only changes files and a
 cache path that is not a regular file.
 
+The hosted gem refresh (`scan` / `get --mode hosted`, see the gem stale-install guard) does the
+same when it replaces an installed gem with a patched build that holds a file the replaced copy
+did not: the same lock rule, the same cache files, and the same `gem_bootsnap_cache_stale`
+warning (a run-level `warnings[]` entry under `--json`, one stderr `Warning: …` line otherwise).
+The added files are told from the gem directory before and after the replacement, so no patch
+record is read. A refresh that replaces only an archive, one that fails, a `--dry-run` and a
+`--global` run leave the cache alone, and so does a re-scan that finds nothing to replace.
+
 Prefer hosted or vendored mode: their lockfile (and `.socket/vendor/`) edits are the persistence, so
 no Socket Patch install hook is needed. Agent mode (`scan --mode agent`, `get --mode agent`, `apply`) patches the installed tree
 in place, which the next package-manager install reverts; wire it into CI yourself:

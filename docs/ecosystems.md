@@ -5898,7 +5898,14 @@ A later `apply` does the same for a cache that is older than a file the patch ad
 CI job restored after the patch, or one left by a release of socket-patch that did not
 remove it. A cache bootsnap wrote after the patch lists the file and stays.
 
-A cache `apply` cannot see is yours to delete: a directory the app passes to
+Hosted mode makes the same change when the scan replaces a gem Bundler had already installed
+(see [Ruby gems: gems already installed](#ruby-gems-gems-already-installed)): the patched
+build lands in the directory bootsnap listed. When that build adds a file, `scan --mode hosted`
+removes the same cache files under the same rule and reports the same warning. A scan that
+replaces no installed gem leaves the cache alone. Vendored mode loads the gem from a new
+directory under `.socket/vendor/`, which bootsnap lists on the next boot.
+
+A cache socket-patch cannot see is yours to delete: a directory the app passes to
 `Bootsnap.setup(cache_dir:)`, a deploy's shared `tmp/cache` on another host. Moving bootsnap
 to 1.17.1 or later removes the problem. A lock with bootsnap 1.17.1 or later, or without
 bootsnap, is left alone, and so is a patch that only changes files. When the lock cannot be
