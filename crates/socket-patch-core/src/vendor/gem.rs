@@ -69,7 +69,11 @@
 //! that source patch: its uuid names the vendored dir, which therefore
 //! stays where it is when the lock gains or loses a platform, and the
 //! patch of each locked platform ([`GemBuildPatch`]) supplies that
-//! platform's tree, its own `tarball` and `gem-stub-gemspec`.
+//! platform's tree, its own `tarball` and `gem-stub-gemspec`. A platform
+//! gem's patch that names no patch it was built from stands alone (a fix
+//! in the code only that platform's gem holds, as a `java` gem's jar): it
+//! is a fix by itself, and a lock that names that one platform is
+//! vendored through it.
 //!
 //! ```text
 //! .socket/vendor/gem/<source uuid>/<name>-<version>/<platform>/…   # the unpacked patched platform gem
@@ -101,7 +105,8 @@
 //!   refused: wired without its binary, the gem would install everywhere
 //!   and fail to load;
 //! * every locked platform needs a patch of the same fix: one built from
-//!   the source patch the gem is vendored through. While one of them has
+//!   the source patch the gem is vendored through, or the one patch that
+//!   stands alone. While one of them has
 //!   none (not published yet, withdrawn, or of another fix) the gem is left
 //!   as it is and reported as a skip
 //!   ([`super::VENDOR_PREBUILT_PLATFORM_PENDING`]): the next run may find
@@ -1985,14 +1990,17 @@ const PREBUILD_DOWNLOADS_AT_ONCE: usize = 4;
 /// platform gem's files and `<name>.gemspec` (see the module docs). Each
 /// platform's gem is the `tarball` of that platform's own patch (`builds`),
 /// and its stub that patch's [`GEM_STUB_ARTIFACT_KIND`]; `record` is the
-/// fix's source patch, which every one of them must have been built from.
-/// The ruby gem of the source patch is never downloaded (bundler would
-/// have to build its extensions).
+/// patch the gem is vendored through: the fix's source patch, which every
+/// one of them must have been built from, or the patch of one locked
+/// platform, and then all of them must be of the fix that one is of (the
+/// patch it was built from, or itself when it stands alone). The ruby gem
+/// of the source patch is never downloaded (bundler would have to build
+/// its extensions).
 ///
 /// Whether every locked platform can be vendored is settled first, from
 /// the package references alone: while one of `platforms` has no patch in
-/// `builds`, or its patch is not served yet, was built from another patch
-/// than `record`, or serves no stub, nothing is downloaded and the gem is
+/// `builds`, or its patch is not served yet, is of another fix than
+/// `record`'s, or serves no stub, nothing is downloaded and the gem is
 /// skipped ([`super::VENDOR_PREBUILT_PLATFORM_PENDING`]). A later failure
 /// leaves a partial `stage` for the caller to remove. Returns the run's
 /// advisories (the download, and the ignore files that were emptied) and
@@ -2090,15 +2098,20 @@ async fn stage_platform_builds(
             _ => None,
         };
     // A lead whose own reference is not ready (its gem is still being
-    // built, say) is that platform's problem alone: the fix is then what
-    // the first ready platform names, and each platform is judged by it.
+    // built, say) is that platform's problem alone: the fix is then the
+    // patch the first ready platform says it was built from, and each
+    // platform is judged by it. A patch that stands alone names no fix
+    // the lead could be of.
     let fix: Option<String> = match led_by {
         None => Some(record.uuid.clone()),
         Some(lead) => fix_of(&patches[lead], &references[lead]).or_else(|| {
-            patches
-                .iter()
-                .zip(&references)
-                .find_map(|(patch, reference)| fix_of(patch, reference))
+            references.iter().find_map(|reference| match reference {
+                ServiceArtifact::Ready(served) => served
+                    .rebuilt_from_uuid
+                    .clone()
+                    .filter(|source| !source.is_empty()),
+                _ => None,
+            })
         }),
     };
     let mut missing: Vec<(&str, String)> = Vec::new();
@@ -15302,7 +15315,8 @@ mod tests {
             stub: Option<Vec<u8>>,
             gem_sha512: Option<String>,
             /// The patch this one says it was built from, when not the
-            /// fix's source patch.
+            /// fix's source patch. Empty: none (`rebuiltFromUuid: null`),
+            /// a patch that stands alone.
             built_from: Option<&'static str>,
         }
 
@@ -15397,7 +15411,10 @@ mod tests {
                         "status": if build.gem.is_some() { "granted" } else { "pending_build" },
                         "purl": format!("pkg:gem/nokogiri@1.18.10?platform={platform}"),
                         "url": build.gem.as_ref().map(|_| gem_url),
-                        "rebuiltFromUuid": build.built_from.unwrap_or(uuid),
+                        "rebuiltFromUuid": match build.built_from {
+                            Some("") => serde_json::Value::Null,
+                            built_from => built_from.unwrap_or(uuid).into(),
+                        },
                         "artifacts": artifacts
                     }),
                 );
@@ -17298,7 +17315,7 @@ mod tests {
         }
 
         /// [`served`] for a patch that stands alone: its reference names
-        /// no patch it was built from.
+        /// no patch it was built from (`rebuiltFromUuid: null`).
         fn served_alone(platform: &'static str) -> Served {
             Served {
                 built_from: Some(""),
