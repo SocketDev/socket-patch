@@ -147,6 +147,19 @@ pub async fn gem_checkout_sources_in(
         .unwrap_or_default()
 }
 
+/// The versions the Bundler lock bundler loads lists each gem at, by name
+/// ([`locked_versions`](crate::formats::gem::locked_versions)). `None`
+/// when bundler loads no lock here, the file cannot be read as text, or it
+/// is a lock Bundler would refuse: nothing then says which version of a
+/// gem the project runs.
+pub async fn gem_locked_versions_in(
+    view: &ProjectView<'_>,
+) -> Option<std::collections::HashMap<String, std::collections::BTreeSet<String>>> {
+    let lock = bundler_loaded_lock_in(view).await?;
+    let text = view.read_text(lock).await.ok()?;
+    crate::formats::gem::locked_versions(&text)
+}
+
 /// Why the project's Bundler lock was not inventoried, when it holds gem
 /// files ([`GEM_FILES`]) but bundler loads no lock socket-patch reads
 /// ([`bundler_loaded_lock_diagnosed_in`]): an unsupported `BUNDLE_GEMFILE`

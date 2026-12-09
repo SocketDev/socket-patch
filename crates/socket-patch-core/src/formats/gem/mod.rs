@@ -491,6 +491,40 @@ pub fn checkout_sources(lock: &str) -> HashMap<String, CheckoutSource> {
         .collect()
 }
 
+/// The versions the Bundler lock text `lock` lists each gem at, by name,
+/// read from every source section (`GEM`, `GIT`, `PATH`, `PLUGIN SOURCE`).
+/// A platform build counts for its version: `nokogiri (1.18.9-x86_64-linux)`
+/// lists nokogiri at 1.18.9.
+///
+/// Bundler activates one version of a gem, the one its lock lists. A copy
+/// of any other version in the path Bundler installs the project's gems
+/// into is one `bundle install` left behind when the project moved off
+/// that version (only `bundle clean` removes it), and Bundler never loads
+/// it.
+///
+/// `None` for a lock Bundler would refuse ([`GemfileLock::problems`]: a
+/// merge conflict, no lockfile section). Such a lock does not say which
+/// version the project runs.
+pub fn locked_versions(lock: &str) -> Option<HashMap<String, BTreeSet<String>>> {
+    let lock = crate::utils::line_endings::to_lf(lock);
+    let parsed = parse(&lock);
+    if !parsed.problems.is_empty() {
+        return None;
+    }
+    let mut versions: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let specs = parsed
+        .sections
+        .iter()
+        .flat_map(|section| section.specs.iter().filter_map(|line| line.parsed));
+    for spec in specs {
+        versions
+            .entry(spec.name.to_string())
+            .or_default()
+            .insert(spec.version.to_string());
+    }
+    Some(versions)
+}
+
 impl<'t> GemfileLock<'t> {
     /// Parse a lock text ([`parse`]).
     pub fn parse(text: &'t str) -> Self {
@@ -929,6 +963,49 @@ mod tests {
         let lock = parse("DEPENDENCIES\n  rack");
         let deps = lock.dependencies.expect("DEPENDENCIES");
         assert_eq!((deps.line_no, deps.end, deps.entries.len()), (1, 2, 1));
+    }
+
+    /// The versions a lock lists each gem at: every source section counts,
+    /// a platform build counts for its version, and a dependency line
+    /// under a spec lists nothing. A lock Bundler would refuse lists none.
+    #[test]
+    fn locked_versions_are_read_from_every_source_section() {
+        let lf = "GIT\n  remote: https://example.com/forks/rack.git\n  revision: 0123abc\n  \
+                  specs:\n    rack (3.1.0)\n      webrick (~> 1.8)\n\n\
+                  PATH\n  remote: engines/billing\n  specs:\n    billing (0.1.0)\n\n\
+                  PLUGIN SOURCE\n  remote: s3://gems.example.com/\n  type: aws-s3\n  \
+                  specs:\n    private (1.0.0)\n\n\
+                  GEM\n  remote: https://rubygems.org/\n  specs:\n    \
+                  nokogiri (1.18.9-aarch64-linux-gnu)\n    nokogiri (1.18.9-x86_64-linux-gnu)\n      \
+                  racc (~> 1.4)\n    racc (1.8.1)\n    webrick (1.8.1)\n\n\
+                  GEM\n  remote: https://gems.example.com/\n  specs:\n    webrick (1.9.0)\n\n\
+                  DEPENDENCIES\n  billing!\n  rack!\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            let versions = locked_versions(&text).expect("the lock is one Bundler reads");
+            let listed = |name: &str| -> Vec<&str> {
+                versions
+                    .get(name)
+                    .map(|set| set.iter().map(String::as_str).collect())
+                    .unwrap_or_default()
+            };
+            assert_eq!(listed("rack"), ["3.1.0"]);
+            assert_eq!(listed("billing"), ["0.1.0"]);
+            assert_eq!(listed("private"), ["1.0.0"]);
+            assert_eq!(listed("nokogiri"), ["1.18.9"]);
+            assert_eq!(listed("racc"), ["1.8.1"]);
+            assert_eq!(listed("webrick"), ["1.8.1", "1.9.0"]);
+            assert_eq!(versions.len(), 6);
+        }
+
+        let conflicted = "GEM\n  remote: https://rubygems.org/\n  specs:\n<<<<<<< HEAD\n    \
+                          rack (3.2.8)\n=======\n    rack (3.2.9)\n>>>>>>> topic\n\n\
+                          DEPENDENCIES\n  rack\n";
+        assert_eq!(locked_versions(conflicted), None);
+        assert_eq!(
+            locked_versions("{\"name\": \"not a Bundler lock\"}\n"),
+            None
+        );
+        assert_eq!(locked_versions(""), None);
     }
 
     /// The gems a lock takes from a `GIT` or `PATH` section, each with the
