@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use socket_patch_core::crawlers::types::Ecosystem;
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::redirect::upstream::HostedPin;
+use socket_patch_core::utils::purl::gem_platform_qualifier;
 use socket_patch_core::utils::purl::normalize_purl;
 use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vex::discover::PatchedRef;
@@ -120,7 +121,7 @@ pub(crate) fn classify(
 ) -> Vec<Superseded> {
     let mut superseded: Vec<Superseded> = superseded_by_hosted(manifest, pins)
         .into_iter()
-        .filter(|(purl, _)| common.purl_ecosystem_selected(purl) && !is_variant_no_pin_names(purl))
+        .filter(|(purl, _)| common.purl_ecosystem_selected(purl) && !names_one_build(purl))
         .filter_map(|(purl, hosted_uuid)| {
             let key = PurlKey::new(&purl);
             let pin = pins
@@ -139,20 +140,30 @@ pub(crate) fn classify(
     superseded
 }
 
-/// Whether `purl` is a record of one variant of a release that a hosted
-/// pin does not name: a qualified record outside PyPI (a gem platform
-/// build `?platform=…`, a Maven classifier jar `?classifier=…`). Each
-/// variant has a patch of its own and installs beside the others, while
+/// Whether `purl` is a record of one build of a release that installs
+/// beside the release's other builds: a platform gem
+/// (`?platform=x86_64-linux`) or a qualified record of another ecosystem
+/// (a Maven `?classifier=…` jar). Each build has a patch of its own, while
 /// the lockfile walk reads one patch for the release (for a gem, the
 /// fix's source patch), so the uuids differ also when the pin is the
 /// record's own fix. Nothing on disk tells the two cases apart: such a
 /// record is never called superseded here, and applies as it did before.
 ///
-/// A PyPI record is not one of these, though it always names an artifact
-/// (`?artifact_id=…`): a PyPI pin points the lock's entry at one Socket
-/// artifact, so no other artifact of the release installs from it.
-fn is_variant_no_pin_names(purl: &str) -> bool {
-    purl.contains('?') && Ecosystem::from_purl(purl) != Some(Ecosystem::Pypi)
+/// Not one of these, though qualified:
+///
+/// - the ruby-platform gem (`?platform=ruby`, the spelling a pure-Ruby
+///   gem's patch is published under): it is the release itself, and its
+///   patch is the one the lockfile names;
+/// - a PyPI record (`?artifact_id=…`, as every PyPI record has): a PyPI
+///   pin names the release, not one of its artifacts, and the lock entry
+///   it rewrites installs the pinned artifact in place of the release's
+///   own files.
+fn names_one_build(purl: &str) -> bool {
+    match Ecosystem::from_purl(purl) {
+        Some(Ecosystem::Pypi) => false,
+        Some(Ecosystem::Gem) => gem_platform_qualifier(purl).is_some(),
+        _ => purl.contains(['?', '#']),
+    }
 }
 
 /// The records of `manifest` that a hosted pin of the project's lockfiles
@@ -479,18 +490,21 @@ mod tests {
             .starts_with("pkg:npm/left-pad@1.3.0: The hosted patch 22222222"));
     }
 
-    /// A record of one variant of a release outside PyPI (a gem platform
-    /// build, a Maven classifier jar) has its variant's patch, while the
-    /// lockfile names one patch for the release: the uuids differ also
-    /// when the pin is the record's own fix, so it is never called
-    /// superseded. A record without a qualifier is judged as any other,
-    /// and so is a PyPI record, whose pin covers every artifact.
+    /// A record of one build of a release (a platform gem, a Maven
+    /// classifier jar) has its build's patch, while the lockfile names one
+    /// patch for the release: the uuids differ also when the pin is the
+    /// record's own fix, so it is never called superseded. A record of the
+    /// release itself is judged as any other: an unqualified one, the
+    /// ruby-platform gem's (`?platform=ruby`, as the patch service spells
+    /// a pure-Ruby gem's patch), and a PyPI record, whose pin covers every
+    /// artifact.
     #[test]
     #[serial_test::serial]
-    fn a_variant_record_outside_pypi_is_never_superseded() {
+    fn a_record_of_one_build_of_a_release_is_never_superseded() {
         let manifest = manifest(&[
             ("pkg:gem/nokogiri@1.18.10?platform=arm64-darwin", RECORDED),
             ("pkg:gem/rack@3.1.0", RECORDED),
+            ("pkg:gem/rails@7.0.0?platform=ruby", RECORDED),
             ("pkg:maven/g/a@1.0.0?classifier=sources", RECORDED),
             ("pkg:maven/g/b@1.0.0", RECORDED),
             ("pkg:pypi/six@1.16.0?artifact_id=tar-gz", RECORDED),
@@ -498,6 +512,7 @@ mod tests {
         let pins = [
             pin("pkg:gem/nokogiri@1.18.10", HOSTED),
             pin("pkg:gem/rack@3.1.0", HOSTED),
+            pin("pkg:gem/rails@7.0.0", HOSTED),
             pin("pkg:maven/g/a@1.0.0", HOSTED),
             pin("pkg:maven/g/b@1.0.0", HOSTED),
             pin("pkg:pypi/six@1.16.0", HOSTED),
@@ -507,13 +522,15 @@ mod tests {
             found.iter().map(|s| s.purl.as_str()).collect::<Vec<_>>(),
             [
                 "pkg:gem/rack@3.1.0",
+                "pkg:gem/rails@7.0.0?platform=ruby",
                 "pkg:maven/g/b@1.0.0",
                 "pkg:pypi/six@1.16.0?artifact_id=tar-gz",
             ]
         );
-        assert!(is_variant_no_pin_names("pkg:gem/a@1?x=1&platform=java"));
-        assert!(!is_variant_no_pin_names("pkg:gem/platform=a@1"));
-        assert!(!is_variant_no_pin_names("pkg:pypi/a@1?artifact_id=x"));
+        assert!(names_one_build("pkg:gem/a@1?x=1&platform=java"));
+        assert!(!names_one_build("pkg:gem/a@1?platform=ruby"));
+        assert!(!names_one_build("pkg:gem/platform=a@1"));
+        assert!(!names_one_build("pkg:pypi/a@1?artifact_id=x"));
     }
 
     /// Hosted Gradle writes its URLs to an index under `.socket/`, not to

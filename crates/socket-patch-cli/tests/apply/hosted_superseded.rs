@@ -485,3 +485,48 @@ fn a_refused_run_still_names_the_superseded_record() {
         );
     }
 }
+
+/// The patch service publishes a pure-Ruby gem's patch under
+/// `?platform=ruby`, and agent mode records it under that purl. It is the
+/// record of the gem itself, not of one platform build: a hosted pin of
+/// the gem at another patch supersedes it.
+#[test]
+fn a_ruby_platform_gem_record_is_superseded_by_the_pin_of_its_gem() {
+    const GEM_RECORD: &str = "pkg:gem/rails@7.0.0?platform=ruby";
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = format!("https://patch.socket.dev/patch-registry/gem/{TOKEN}/{HOSTED}/");
+    std::fs::write(
+        tmp.path().join("Gemfile"),
+        format!(
+            "source \"https://rubygems.org\"\ngem \"rails\", \"7.0.0\", source: \"{registry}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("Gemfile.lock"),
+        format!(
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n\n\
+             GEM\n  remote: {registry}\n  specs:\n    rails (7.0.0)\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rails (= 7.0.0)!\n\n\
+             BUNDLED WITH\n   2.5.9\n"
+        ),
+    )
+    .unwrap();
+    write_manifest(
+        tmp.path(),
+        serde_json::json!({
+            GEM_RECORD: patch_record(RECORDED, one_file("lib/rails.rb", MM_BEFORE, MM_AFTER)),
+        }),
+    );
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let env = parse_json_envelope(&stdout);
+    let event = event_for(&env, GEM_RECORD);
+    assert_eq!(event["action"], "skipped", "{env:#}");
+    assert_eq!(event["errorCode"], "superseded_by_hosted", "{env:#}");
+    assert!(
+        event["reason"].as_str().unwrap().contains("Gemfile.lock"),
+        "the reason names where the gem is pinned: {env:#}"
+    );
+}
