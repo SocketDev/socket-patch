@@ -5401,6 +5401,45 @@ pub async fn copy_is_of_record_platform(pkg_path: &Path, key: &str) -> bool {
     }
 }
 
+/// Whether the manifest record `key` was written for another platform's
+/// gem than the copy at `pkg_path`: the record names a platform
+/// (`?platform=x86_64-linux`), and the copy's gemspec says it is the
+/// `ruby` platform's or a different platform's.
+///
+/// Such a record is never the copy's. The gems of one version share their
+/// Ruby code and their sources, so the record's first file can match the
+/// copy all the same, while its compiled files are another machine's:
+/// applied, they are missing or hold other bytes, and the patch fails on
+/// a copy the ruby-platform record patches. Every reader that picks
+/// records for a copy asks this before it asks a file (`scan`, `apply`,
+/// `apply --check`, `vex`, `rollback`). `rollback` still tries every
+/// record of a copy none of them matches, so a record an earlier version
+/// applied to such a copy can be undone.
+///
+/// `false` when the gemspec cannot say: a dir that is no RubyGems
+/// install, or a copy whose gemspec is unreadable or names another gem
+/// than its dir. The files decide for such a copy, as before.
+pub async fn record_is_of_another_platform(pkg_path: &Path, key: &str) -> bool {
+    use crate::crawlers::types::Ecosystem;
+    if Ecosystem::from_purl(key) != Some(Ecosystem::Gem) || is_ruby_platform_record(key) {
+        return false;
+    }
+    let Some(copy) = GemCopy::of(pkg_path) else {
+        return false;
+    };
+    let Ok(spec_text) = crate::utils::fs::read_regular_to_string(&copy.spec_path).await else {
+        return false;
+    };
+    let facts = SpecFacts::of(&spec_text, &copy.full_name);
+    if facts.release.is_none() {
+        return false;
+    }
+    match facts.platform {
+        None => true,
+        Some(platform) => !names_platform(key, &platform),
+    }
+}
+
 /// Whether the manifest record `key` (a purl) is the one written for gems
 /// of `platform`: its `platform` qualifier names it. RubyGems spells the
 /// glibc Linux platform with and without `-gnu`, by version; the two are
@@ -9359,6 +9398,76 @@ mod tests {
         assert!(!copy_is_of_record_platform(&dir, linux).await);
         // A dir outside a `gems/` dir is no RubyGems install.
         assert!(!copy_is_of_record_platform(tmp.path(), ruby).await);
+    }
+
+    /// A record that names a platform is another gem's than a copy whose
+    /// gemspec says it is the `ruby` platform's or a different platform's.
+    /// `-gnu` is one platform with its plain spelling; musl is not glibc.
+    /// With no gemspec nothing says, and the files decide.
+    #[tokio::test]
+    async fn record_of_another_platform_is_not_the_copys() {
+        let record = |platform: &str| format!("pkg:gem/a@1?platform={platform}");
+        let tmp = tempfile::tempdir().unwrap();
+        let install = |platform: Option<&str>| {
+            let full_name = match platform {
+                Some(platform) => format!("a-1-{platform}"),
+                None => "a-1".to_string(),
+            };
+            let home = tmp.path().join(platform.unwrap_or("ruby"));
+            let dir = home.join("gems").join(&full_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(home.join("specifications")).unwrap();
+            std::fs::write(
+                home.join("specifications")
+                    .join(format!("{full_name}.gemspec")),
+                "Gem::Specification.new do |s|\n  s.name = \"a\".freeze\n  \
+                 s.version = \"1\".freeze\nend\n",
+            )
+            .unwrap();
+            dir
+        };
+
+        // A build of the source gem: every platform's record is another's.
+        let ruby = install(None);
+        for platform in ["x86_64-linux", "x86_64-linux-gnu", "arm64-darwin", "java"] {
+            assert!(
+                record_is_of_another_platform(&ruby, &record(platform)).await,
+                "{platform}"
+            );
+        }
+        assert!(!record_is_of_another_platform(&ruby, "pkg:gem/a@1").await);
+        assert!(!record_is_of_another_platform(&ruby, &record("ruby")).await);
+
+        // A platform gem's copy: its own platform's record is its own, in
+        // either spelling of glibc Linux.
+        let linux = install(Some("x86_64-linux"));
+        assert!(!record_is_of_another_platform(&linux, &record("x86_64-linux")).await);
+        assert!(!record_is_of_another_platform(&linux, &record("x86_64-linux-gnu")).await);
+        assert!(record_is_of_another_platform(&linux, &record("x86_64-linux-musl")).await);
+        assert!(record_is_of_another_platform(&linux, &record("aarch64-linux")).await);
+        assert!(record_is_of_another_platform(&linux, &record("java")).await);
+        // The ruby-platform record is matched to it by its files.
+        assert!(!record_is_of_another_platform(&linux, "pkg:gem/a@1").await);
+
+        let musl = install(Some("x86_64-linux-musl"));
+        assert!(record_is_of_another_platform(&musl, &record("x86_64-linux")).await);
+        assert!(record_is_of_another_platform(&musl, &record("x86_64-linux-gnu")).await);
+        assert!(!record_is_of_another_platform(&musl, &record("x86_64-linux-musl")).await);
+
+        let java = install(Some("java"));
+        assert!(!record_is_of_another_platform(&java, &record("java")).await);
+        assert!(record_is_of_another_platform(&java, &record("x86_64-linux")).await);
+
+        // Nothing says which gem the dir is: no gemspec, a dir that is no
+        // RubyGems install, a record of another ecosystem.
+        let bare = tmp.path().join("bare/gems/a-1");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert!(!record_is_of_another_platform(&bare, &record("java")).await);
+        assert!(!record_is_of_another_platform(tmp.path(), &record("java")).await);
+        assert!(
+            !record_is_of_another_platform(&ruby, "pkg:pypi/a@1?artifact_id=a-1-py3-none-any.whl")
+                .await
+        );
     }
 
     /// A precompiled `a-1-arm64-darwin` copy in `home`, with a prebuilt

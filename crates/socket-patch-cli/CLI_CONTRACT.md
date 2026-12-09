@@ -1379,15 +1379,31 @@ A build input the installed copy does not hold (a precompiled gem never shipped 
 build removed `ports/**`) is written into the copy even when the record replaces existing content:
 that content was checked in the source gem. `rollback` removes such a file again. Its absence
 also does not count against the ruby-platform record (`?platform=ruby`, or no qualifier) when a
-release variant is matched to the installed copy, as a missing file otherwise does; a record
-qualified for another platform is matched as before. When the manifest holds a record whose
-`platform` qualifier names a platform gem copy's own platform (`x86_64-linux` and
-`x86_64-linux-gnu` are one) and that record matches the copy, it is the copy's only record. It
+release variant is matched to the installed copy, as a missing file otherwise does. When the
+manifest holds a record whose `platform` qualifier names a platform gem copy's own platform
+(`x86_64-linux` and `x86_64-linux-gnu` are one) and that record matches the copy, it is the
+copy's only record. It
 alone is applied to the copy: the ruby-platform record of the same version is not applied on
 top. Every other reader follows `apply` in this: `apply --check`, `vex`, `rollback` and the
 lookup of `get` / `scan` do not judge the ruby-platform record on that copy either. With no
 other installed copy to match, that record is `package_not_installed` in `apply` and in
 `apply --check` alike, and `vex` omits it as not installed.
+
+**A record written for another platform's gem.** A record whose `platform` qualifier names a
+platform is the patch of that platform's gem. It is never matched to a copy whose gemspec says it
+is another gem of the version: a build of the source gem (the `ruby` platform), or another
+platform's gem (`aarch64-linux`, `x86_64-linux-musl`, `arm64-darwin`, `java` under an
+`x86_64-linux` record; glibc and musl Linux are two platforms). The gems of one version share
+their Ruby code and their sources, so one file does not tell them apart, and the record's
+compiled files are not the copy's. No flag relaxes this (`--force` included): nothing of such a
+record is written to the copy. Beside a record that is the copy's, `apply` and `apply --check`
+report it `package_not_installed` and `vex` omits it. The download narrowing of `scan` and `get`
+leaves it out. When every patch of the gem on offer was written for another platform, nothing is
+recorded for the gem, the run does not fail because of it, and a `release_narrowing` warning says
+that no patch is for the platform of the installed gem. `--all-releases` records it all the same.
+`rollback` still tries every record of a copy that none of them matches, so a record an earlier
+version applied to such a copy is undone. A copy whose gem home has no gemspec for it does not
+say which gem it is, and is matched by its files.
 
 **A platform record that brings its binaries.** A record for a precompiled copy's own platform
 that replaces or adds a shared library (`.so`, `.bundle`, `.dylib`, `.dll`) is the diff of the
@@ -1476,7 +1492,8 @@ such a file). A copy patched this way holds the same files as one installed from
 `java` platform gem that Socket's backend builds.
 
 A record qualified for a platform names the archive it was written for, and gets none of this:
-the copy's own (`?platform=java`), or another one that was matched to the copy. Every file of it
+the copy's own (`?platform=java`), or another one that was matched to a copy with no gemspec.
+Every file of it
 is required, in `apply`, `apply --check`, `vex` and `rollback` alike: one the copy does not hold
 is the usual missing file, and one it adds is created wherever it goes.
 

@@ -652,9 +652,13 @@ async fn verify_content(
 /// narrow download filter (scan/get) and the rollback dedupe share this
 /// helper so release selection stays consistent with apply.
 ///
-/// One more rule for gems, which every reader shares through this
-/// function: a platform gem's copy takes the record written for its own
-/// platform alone, when that record matches it
+/// Two more rules for gems, which every reader shares through this
+/// function. A record written for another platform's gem than the copy
+/// is never matched to it, whatever its first file says
+/// ([`record_is_of_another_platform`](crate::patch::gem_ext::record_is_of_another_platform)):
+/// the gems of one version share their Ruby code and sources, and not
+/// their compiled files. And a platform gem's copy takes the record
+/// written for its own platform alone, when that record matches it
 /// ([`own_platform_alone`]).
 ///
 /// And one for PyPI: a record made from another artifact of the release
@@ -675,6 +679,9 @@ pub async fn select_installed_variants(
             .await
             .is_some()
         {
+            continue;
+        }
+        if crate::patch::gem_ext::record_is_of_another_platform(pkg_path, key).await {
             continue;
         }
         if variant_installed_at(pkg_path, key, files).await {

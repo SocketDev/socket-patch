@@ -496,14 +496,24 @@ pub(crate) async fn filter_to_installed_releases(
 
     // Singleton bases have nothing to disambiguate — keep as-is.
     // Collect the multi-variant bases that actually need resolution.
+    // One singleton is asked a question all the same: a gem patch written
+    // for one platform's gem (`?platform=x86_64-linux`), which is the
+    // installed copy's only when that copy is the platform's.
     let mut multi: Vec<(String, Vec<PatchSearchResult>)> = Vec::new();
-    for (base, variants) in variant_groups {
-        if variants.len() <= 1 {
-            kept.extend(variants);
-        } else {
+    let mut lone_platform_gems: Vec<(String, PatchSearchResult)> = Vec::new();
+    for (base, mut variants) in variant_groups {
+        if variants.len() > 1 {
             multi.push((base, variants));
+        } else if variants
+            .first()
+            .is_some_and(|variant| names_gem_platform(&variant.purl))
+        {
+            lone_platform_gems.extend(variants.pop().map(|variant| (base, variant)));
+        } else {
+            kept.extend(variants);
         }
     }
+    lone_platform_gems.sort_by(|a, b| a.0.cmp(&b.0));
     // `variant_groups` is a HashMap, so both drains above are in bucket
     // order — which is this function's OUTPUT order, and therefore the
     // order the download loop emits `download.patches` / `apply.patches`
@@ -513,7 +523,7 @@ pub(crate) async fn filter_to_installed_releases(
     // scan's `packages`, the agent flow's `skip_records` — is purl-sorted.
     multi.sort_by(|a, b| a.0.cmp(&b.0));
 
-    if multi.is_empty() {
+    if multi.is_empty() && lone_platform_gems.is_empty() {
         sort_by_purl(&mut kept);
         return (kept, warnings, views);
     }
@@ -526,6 +536,7 @@ pub(crate) async fn filter_to_installed_releases(
     let all_qualified: Vec<String> = multi
         .iter()
         .flat_map(|(_, variants)| variants.iter().map(|s| s.purl.clone()))
+        .chain(lone_platform_gems.iter().map(|(_, s)| s.purl.clone()))
         .collect();
     // Release-variant PURLs only (PyPI / RubyGems / Maven); partition_purls
     // splits them by ecosystem, so no filter is needed.
@@ -554,6 +565,20 @@ pub(crate) async fn filter_to_installed_releases(
             (uuid, view)
         },
     ));
+
+    // A lone platform gem patch is left out when the installed copy is
+    // another platform's gem (or the `ruby` one's): `apply` would take it
+    // for no copy, on this run and on every later one. Not installed, it
+    // is kept like any other patch; so it is while one copy of several
+    // (`x-1.0/` beside `x-1.0-java/`) is the platform's.
+    for (base, variant) in lone_platform_gems {
+        let copies = paths.get(&variant.purl).map(Vec::as_slice);
+        if written_for_another_platform(copies.unwrap_or_default(), &variant.purl).await {
+            warnings.push(no_patch_for_installed_platform(&base, 1));
+        } else {
+            kept.push(variant);
+        }
+    }
 
     for (base, variants) in multi {
         // Any variant's resolved paths work — they all map to the same
@@ -629,12 +654,27 @@ pub(crate) async fn filter_to_installed_releases(
         if matched.is_empty() {
             // Installed, but no variant matches the on-disk bytes. Fall
             // back to broad rather than silently dropping a package the
-            // user asked about.
+            // user asked about. Not to a gem variant written for another
+            // platform's gem than the installed one, though: no state of
+            // the copy's files makes that one its patch, so `apply` would
+            // skip it on every run.
+            let offered = variants.len();
+            let mut own = Vec::with_capacity(offered);
+            for variant in variants {
+                let copies = paths.get(&variant.purl).map(Vec::as_slice);
+                if !written_for_another_platform(copies.unwrap_or_default(), &variant.purl).await {
+                    own.push(variant);
+                }
+            }
+            if own.is_empty() {
+                warnings.push(no_patch_for_installed_platform(&base, offered));
+                continue;
+            }
             warnings.push(format!(
                 "No release variant of {base} matches the installed distribution; keeping all {}.",
-                crate::ui::plural(variants.len(), "variant", "variants")
+                crate::ui::plural(own.len(), "variant", "variants")
             ));
-            kept.extend(variants);
+            kept.extend(own);
         } else {
             let winners: std::collections::HashSet<String> =
                 matched.iter().map(|&i| candidates[i].0.clone()).collect();
@@ -657,6 +697,36 @@ pub(crate) async fn filter_to_installed_releases(
 }
 
 pub(crate) use socket_patch_core::api::ranking::sort_by_purl;
+
+/// Whether `purl` is a gem patch written for one platform's gem
+/// (`?platform=java`), not for the `ruby` platform's.
+fn names_gem_platform(purl: &str) -> bool {
+    Ecosystem::from_purl(purl) == Some(Ecosystem::Gem)
+        && socket_patch_core::utils::purl::purl_qualifier(purl, "platform")
+            .is_some_and(|platform| !platform.eq_ignore_ascii_case("ruby"))
+}
+
+/// The narrowing's line for a gem whose every offered patch (`offered` of
+/// them) was written for another platform's gem than the installed one.
+fn no_patch_for_installed_platform(base: &str, offered: usize) -> String {
+    format!(
+        "No patch of {base} is for the platform of the installed gem ({} for other platforms); \
+         nothing to apply.",
+        crate::ui::plural(offered, "patch is", "patches are")
+    )
+}
+
+/// Whether the variant `purl` is a gem patch written for another
+/// platform's gem than every installed copy in `copies`
+/// ([`record_is_of_another_platform`](socket_patch_core::patch::gem_ext::record_is_of_another_platform)).
+async fn written_for_another_platform(copies: &[PathBuf], purl: &str) -> bool {
+    for copy in copies {
+        if !socket_patch_core::patch::gem_ext::record_is_of_another_platform(copy, purl).await {
+            return false;
+        }
+    }
+    !copies.is_empty()
+}
 
 /// Which state store the shared fetch loop classifies each selected patch
 /// against — the one non-presentational difference between the vendored
