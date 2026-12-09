@@ -36,9 +36,6 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 | `bun patch` interplay (#367 / #1019) | n/a | URL-keyed user patch skipped on takeover, rollback warns dropped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped / refused with `--allow-patch-conflicts` (1.4.5, 2026-11-30) | URL-keyed survives superseding; registry-keyed lockb skipped (1.4.5, 2026-11-28); aliased `bun patch lp` skipped (1.4.5, 2026-11-30) |
 | Lifecycle scripts / `trustedDependencies` / default trust | n/a | default-trust refusal incl. alias pass; explicit trust by real name on an npm alias: fail #2335 (1.4.0+ lockb, 1.4.4+ text; hosted still fails on `6280589`, 2026-12-02) | same: skip pass, alias trust fail #2335 (2026-11-28) |
 | `.gitignore` / LFS on vendored artifacts | n/a | `*.tgz` rule: still committed; `.socket/` / `vendor/` rules: clear refusal (1.4.5, 2026-11-28). `git lfs track '*.tgz'`: tarballs kept out of LFS, clone installs frozen (2026-12-05); legacy `* -text` + LFS pointer: `vendor --check` `vendor_artifact_unreadable` → `repair` heals (#1581 holds, 2026-12-06) | n/a |
-| Self-update of a Bun-installed CLI (#1621) | pass: `managed_install` refusal, remedy works (1.4.5, 2026-12-04) | — | — |
-| Canary lock bytes vs stable | canary 20261206.1 = 1.4.5 for text + lockb after the hosted and vendored rewrites; common path all modes pass (2026-12-07) | | |
-| Agent-mode file `mode` (#2433) | pass 1.4.5 hoisted + isolated, umask 000 (2026-12-02) | n/a | pass (2026-12-02) |
 | `file:` folder copy of the patched version in a member (text + lockb ws) | pass: both copies patched, `vex` attests (1.4.5, 2026-12-05) | registry copy wired, folder copy unpatched, no scan warning, `vex` omits it (known non-bug) (2026-12-05) | `redirect_unattributable` veto (known non-bug) (2026-12-05) |
 | Vendored dry run / `--max-new-patches` on a URL-tarball dep (text + lockb) | n/a | fail #2479: preview `verified`, rollout "Next up" then exit 1 every run (1.2.23 / 1.4.5, v5.2.0, 2026-12-03); hosted dry run warns correctly | pass: dry run and wet run warn `redirect_bun_non_registry_entry_skipped`; a credential in the dep URL is never printed (#2445) (1.4.5, 2026-12-03) |
 | Prerelease versions (`1.3.1-0`, `19.0.0-rc-66855b96-20241106`; #2539 / #2567), text + lockb | pass 1.4.5: frozen clone patched, `vex`, rollback (`bea7de5`, 2026-12-09) | pass: frozen clone, `vex`, `vendor --check`, `scan --prune` keeps them (2026-12-09) | pass: frozen clone, `vex`, text rollback byte-exact (2026-12-09) |
@@ -59,7 +56,7 @@ v5.2.0 was tagged 2026-12-03 at `d987721`; the common-path and workspace rows we
 4. #2335: re-test when fixed (alias trusted by real name, hosted + vendored, text 1.4.4+ / lockb 1.4.0+; also trusted by alias name only).
 5. Each new main SHA: common path + workspaces, and the repo real-Bun e2e suites when main touches npm/bun code. Patch mirror outside the repo suites not re-run since v5.2.0.
 6. Untested shapes: a prerelease in a workspace member with an npm alias (vendored lockb); `bun update` of a vendored prerelease to the release; patched package with a `+build` metadata version.
-7. Each new Bun release or canary: compare its text and lockb bytes with the latest stable, run the repo e2e suites.
+7. Each new Bun release or canary: compare its text and lockb bytes with the latest stable (canary 20261206.1 = 1.4.5), run the repo e2e suites. Also passed and not tracked above: agent file mode #2433, self-update #1621 (2026-12-02/04).
 8. macOS / Windows (path quoting, junctions, `bun.cmd`): can't be probed now. Note likely platform differences in issues.
 
 ## Known non-bugs
