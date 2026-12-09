@@ -314,6 +314,27 @@ fn a_copy_the_record_applies_to_fails_by_name_without_its_files() {
         MM_BEFORE,
         "nothing is written to the copy"
     );
+
+    // A person reads the same remedy after the error; `--silent` keeps
+    // the error alone.
+    let again = tempfile::tempdir().unwrap();
+    project(again.path(), &wired_url(), MM_BEFORE, true);
+    let (code, _, stderr) = run_apply(again.path(), &["--offline"], &[]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "Error: Failed to patch {PURL}: Cannot apply patch"
+        )) && stderr.contains(&format!(
+            "Note: {PURL}: The lockfile wires the hosted patch {WIRED}"
+        )),
+        "{stderr}"
+    );
+    let (code, _, stderr) = run_apply(again.path(), &["--offline", "--silent"], &[]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("Error: Failed to patch") && !stderr.contains("Note:"),
+        "{stderr}"
+    );
 }
 
 /// A record nothing supersedes still stops the run, and is the only one
@@ -370,4 +391,50 @@ fn a_global_run_still_needs_every_file() {
         "{env:#}"
     );
     assert!(!stdout.contains(SUPERSEDED), "{env:#}");
+}
+
+/// A dry run reads no patch file, so it must not call that copy
+/// patchable: it fails the record for the file the write would not find,
+/// as the run itself does, and writes nothing. A copy that holds the
+/// wired patch's build is the skip in a dry run too.
+#[test]
+fn a_dry_run_fails_the_copy_the_write_would_fail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (left_pad, widget) = project(tmp.path(), &wired_url(), MM_BEFORE, true);
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--dry-run", "--json"], &[]);
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    let env = parse_json_envelope(&stdout);
+    let event = event_for(&env, PURL);
+    assert_eq!(event["action"], "failed", "{env:#}");
+    assert_eq!(event["cause"], "blob_missing", "{env:#}");
+    assert!(
+        event["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&format!("The lockfile wires the hosted patch {WIRED}")),
+        "{event:#}"
+    );
+    assert_eq!(event_for(&env, OTHER_PURL)["action"], "verified", "{env:#}");
+    assert_eq!(std::fs::read(&left_pad).unwrap(), MM_BEFORE);
+    assert_eq!(std::fs::read(&widget).unwrap(), MM_BEFORE);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--dry-run"], &[]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stdout.contains("1 package cannot be patched")
+            && stderr.contains(&format!(
+                "Error: Failed to patch {PURL}: Cannot apply patch"
+            ))
+            && stderr.contains(&format!(
+                "Note: {PURL}: The lockfile wires the hosted patch {WIRED}"
+            )),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let wired = tempfile::tempdir().unwrap();
+    project(wired.path(), &wired_url(), WIRED_AFTER, true);
+    let (code, stdout, stderr) =
+        run_apply(wired.path(), &["--offline", "--dry-run", "--json"], &[]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_superseded(&parse_json_envelope(&stdout), PURL, WIRED);
 }

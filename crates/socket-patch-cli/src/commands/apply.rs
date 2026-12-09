@@ -5235,9 +5235,41 @@ async fn apply_patches_inner(
     }
 
     // A superseded record sat out the staging gate without its patch
-    // files (see `fetch_stage`), and a copy it still applies to then
-    // failed for want of them. Its error names a blob; say what puts the
-    // copy right.
+    // files (see `fetch_stage`). A dry run reads no patch file, so it
+    // would call a copy the record still applies to patchable: fail it
+    // for the file the write would not find.
+    if args.common.dry_run {
+        for result in results.iter_mut().filter(|r| r.success) {
+            let Some(record) = manifest.patches.get(&result.package_key) else {
+                continue;
+            };
+            let lacking = result
+                .files_verified
+                .iter()
+                .filter(|v| v.status == VerifyStatus::Ready && !v.permissions_only)
+                .find_map(|v| {
+                    let hash = &record.files.get(&v.file)?.after_hash;
+                    staged.lacks(hash).then(|| (v.file.clone(), hash.clone()))
+                });
+            if let Some((file, hash)) = lacking {
+                result.success = false;
+                result.cause = Some(ApplyFailureCause::BlobMissing);
+                let error = format!(
+                    "Cannot apply patch: {file} - Failed to read blob {hash}: it is not in \
+                     `.socket/blobs/` and could not be downloaded"
+                );
+                // Errors print even under --silent.
+                if args.prints_errors() {
+                    eprintln!("{}", format_patch_failure(&result.package_key, &error));
+                }
+                result.error = Some(error);
+                has_errors = true;
+            }
+        }
+    }
+
+    // A copy such a record still applies to failed for want of its patch
+    // files. Its error names a blob; say what puts the copy right.
     let lacking: Vec<&str> = results
         .iter()
         .filter(|r| !r.success && r.cause == Some(ApplyFailureCause::BlobMissing))
@@ -5245,15 +5277,26 @@ async fn apply_patches_inner(
         .collect();
     if !lacking.is_empty() {
         let wired = superseded.among(&manifest, &lacking).await;
+        let mut noted = HashSet::new();
         for result in results.iter_mut().filter(|r| !r.success) {
             if result.cause != Some(ApplyFailureCause::BlobMissing) {
                 continue;
             }
-            if let (Some(uuid), Some(error)) =
-                (wired.get(&result.package_key), result.error.as_mut())
+            let (Some(uuid), Some(error)) = (wired.get(&result.package_key), result.error.as_mut())
+            else {
+                continue;
+            };
+            let remedy = superseded_record::without_files_remedy(uuid);
+            // The copy's `Error:` line is printed already: the remedy
+            // follows it, once per record.
+            if args.prints_errors()
+                && !args.common.silent
+                && noted.insert(result.package_key.clone())
             {
-                error.push_str(&superseded_record::without_files_remedy(uuid));
+                eprintln!("Note: {}: {remedy}", normalize_purl(&result.package_key));
             }
+            error.push_str(". ");
+            error.push_str(&remedy);
         }
     }
 

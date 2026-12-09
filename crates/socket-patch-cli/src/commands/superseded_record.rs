@@ -166,11 +166,11 @@ pub(crate) async fn unmatched_copy_holds_another_build(
 }
 
 /// What to do about a copy a superseded record still applies to when the
-/// record's patch files could not be had, for the end of its error:
+/// record's patch files could not be had: the sentence after its error.
 /// `wired` is the hosted patch the lockfiles install in its place.
 pub(crate) fn without_files_remedy(wired: &str) -> String {
     format!(
-        ". The lockfile wires the hosted patch {wired} for this package: installing the \
+        "The lockfile wires the hosted patch {wired} for this package: installing the \
          project's packages again replaces a copy the lockfile installs, and `socket-patch \
          repair` downloads the recorded patch's files for any other"
     )
@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn the_remedy_ends_an_error_and_names_the_wired_patch() {
         let remedy = without_files_remedy("bbbb");
-        assert!(remedy.starts_with(". The lockfile wires the hosted patch bbbb "));
+        assert!(remedy.starts_with("The lockfile wires the hosted patch bbbb "));
         assert!(remedy.contains("`socket-patch repair`"));
     }
 

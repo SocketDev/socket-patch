@@ -34,6 +34,9 @@ pub(crate) struct StagedSources {
     /// Blobs read from the legacy `.socket/blob` folder ([`legacy_blobs`]),
     /// by hash: verified bytes the pipeline reads before `blobs`.
     legacy: HashMap<String, Vec<u8>>,
+    /// Blobs no source holds: those of the superseded records that were
+    /// let through without them ([`needing_sources`]). Empty otherwise.
+    lacking: HashSet<String>,
     _stage: Option<TempDir>,
 }
 
@@ -44,6 +47,12 @@ impl StagedSources {
             blobs_path: &self.blobs,
             mem_blobs: (!self.legacy.is_empty()).then_some(&self.legacy),
         }
+    }
+
+    /// Whether the run has no source for the blob `hash`: a write that
+    /// needs it fails, and a dry run must say so.
+    pub(crate) fn lacks(&self, hash: &str) -> bool {
+        self.lacking.contains(hash)
     }
 
     /// The advisory for a run that read patch files from the legacy
@@ -291,6 +300,8 @@ pub(crate) async fn stage_patch_sources(
         return Ok(StageOutcome::Ready(StagedSources {
             blobs: socket_blobs_path,
             legacy,
+            // Offline, what is still missing passed the gate above.
+            lacking: missing_blobs,
             _stage: None,
         }));
     }
@@ -310,9 +321,10 @@ pub(crate) async fn stage_patch_sources(
         .tempdir_in(socket_dir)
         .or_else(|_| tempfile::tempdir())
         .map_err(|e| e.to_string())?;
-    let staged = StagedSources {
+    let mut staged = StagedSources {
         blobs: stage.path().join("blobs"),
         legacy,
+        lacking: HashSet::new(),
         _stage: Some(stage),
     };
     tokio::fs::create_dir_all(&staged.blobs)
@@ -366,6 +378,7 @@ pub(crate) async fn stage_patch_sources(
             }
             return Ok(StageOutcome::Unavailable);
         }
+        staged.lacking = missing_blobs;
     }
 
     Ok(StageOutcome::Ready(staged))
