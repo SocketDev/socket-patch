@@ -2555,9 +2555,46 @@ async fn run_redirect_selected_untracked(
     // `apply` fails on it once the lockfile installs the pinned patch.
     // Before the in-run VEX, which reads the manifest as this run leaves
     // it.
+    // What this run wrote, for the discoveries below that read the
+    // lockfiles as it left them. A takeover's reverts are writes too (the
+    // gate's discovery saw them in the overlay; a dry run drops them).
+    let created: Vec<&str> = created_paths.iter().map(String::as_str).collect();
+    let written = if takeover_migrated.is_empty()
+        && !rewrite
+            .files
+            .keys()
+            .chain(rewrite.binary_files.keys())
+            .any(|rel| !socket_patch_core::patch::redirect::sbt::is_synthetic_key(rel))
+    {
+        Written::Nothing
+    } else if common.dry_run {
+        Written::Previewed
+    } else {
+        Written::Landed { created: &created }
+    };
     let manifest_dropped = {
         let pinned = manifest_records::superseding_pins(&confirmed, rewrite);
-        manifest_records::boxed_drop_superseded_records(common, &pinned, lock.is_some()).await
+        // The lockfiles as the run leaves them, where a discovery already
+        // made describes them: a dry run previews against the gate's view
+        // of the planned writes.
+        let after = if common.dry_run {
+            match done.final_discovery.as_ref() {
+                Some(socket_patch_core::hosted::engine::FinalDiscovery::Overlaid {
+                    discovery,
+                    ..
+                }) => Some(&**discovery),
+                _ => prior_discovery,
+            }
+        } else {
+            discovery_after_writes(
+                prior_discovery,
+                done.final_discovery.as_ref(),
+                written,
+                vlt_stale.healed_store.as_ref(),
+            )
+        };
+        manifest_records::boxed_drop_superseded_records(common, &pinned, after, lock.is_some())
+            .await
     };
 
     // Cross-mode takeover: a committed vendored ledger (`.socket/vendor/state.json`)
@@ -2579,23 +2616,7 @@ async fn run_redirect_selected_untracked(
         Vec::new()
     } else {
         // The lockfiles as this run left them: the gate's (or scan's) discovery
-        // when it provably describes them, else a fresh one. A takeover's
-        // reverts are writes too (the gate's discovery saw them in the overlay;
-        // a dry run drops them).
-        let created: Vec<&str> = created_paths.iter().map(String::as_str).collect();
-        let written = if takeover_migrated.is_empty()
-            && !rewrite
-                .files
-                .keys()
-                .chain(rewrite.binary_files.keys())
-                .any(|rel| !socket_patch_core::patch::redirect::sbt::is_synthetic_key(rel))
-        {
-            Written::Nothing
-        } else if common.dry_run {
-            Written::Previewed
-        } else {
-            Written::Landed { created: &created }
-        };
+        // when it provably describes them, else a fresh one.
         let fresh_now;
         let discovery_now = match discovery_after_writes(
             prior_discovery,

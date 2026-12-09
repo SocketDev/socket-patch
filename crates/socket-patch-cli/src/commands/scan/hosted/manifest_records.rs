@@ -31,8 +31,10 @@ use std::pin::Pin;
 
 use socket_patch_core::manifest::operations::{read_manifest, remove_manifest_records};
 use socket_patch_core::manifest::schema::PatchManifest;
+use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::patch::redirect::RewriteResult;
 use socket_patch_core::utils::purl_key::PurlKey;
+use socket_patch_core::vex::discover::Discovery;
 
 use crate::args::GlobalArgs;
 use crate::json_envelope::RunWarning;
@@ -106,6 +108,40 @@ fn records_to_drop(manifest: &PatchManifest, pinned: &[(&str, &str)]) -> Vec<Str
     keys
 }
 
+/// `pinned` without the releases whose pin does not decide what is
+/// installed, as `discovery` read the lockfiles the run leaves: a release
+/// stays when a hosted ref of one of the patches it is pinned through is
+/// among the refs discovery attests. A pin discovery withholds (an
+/// unpatched copy of the release installs beside it) or marks as bypassed
+/// (a shrinkwrap npm 12 does not read, a `deno.lock` beside the npm lock)
+/// may leave the package installed unpatched, and then the record is what
+/// `apply` still patches it from.
+fn deciding_pins<'a>(
+    pinned: &[(&'a str, &'a str)],
+    discovery: &Discovery,
+) -> Vec<(&'a str, &'a str)> {
+    let hosted = HostedPin::from_refs(&discovery.refs);
+    let decides = |purl: &str, uuid: &str| {
+        hosted
+            .iter()
+            .any(|pin| pin.uuid == uuid && PurlKey::same(&pin.purl, purl))
+            && !discovery
+                .unattested
+                .iter()
+                .any(|mark| mark.uuid == uuid && PurlKey::same(&mark.purl, purl))
+    };
+    let decided: std::collections::HashSet<PurlKey> = pinned
+        .iter()
+        .filter(|(purl, uuid)| decides(purl, uuid))
+        .map(|(purl, _)| PurlKey::new(purl))
+        .collect();
+    pinned
+        .iter()
+        .filter(|(purl, _)| decided.contains(&PurlKey::new(purl)))
+        .copied()
+        .collect()
+}
+
 /// The manifest as the user names it: relative to `--cwd` where it is
 /// inside it.
 fn shown(common: &GlobalArgs, manifest_path: &Path) -> String {
@@ -148,6 +184,9 @@ fn dropped_detail(shown: &str, dropped: &[String], emptied: bool, dry_run: bool)
 /// from missing). Best-effort: a manifest that cannot be read or rewritten
 /// keeps its records and is a warning, never a run error.
 ///
+/// `after`: a discovery that describes the lockfiles as the run leaves
+/// them, when the run already has one; without it they are walked here,
+/// and only when the manifest holds a record to drop ([`deciding_pins`]).
 /// `locked`: the run holds the apply lock, without which a wet run writes
 /// nothing. The manifest is `--cwd`'s own: `scan` and `get` refuse a
 /// hosted run with a `--manifest-path` in another project
@@ -155,6 +194,7 @@ fn dropped_detail(shown: &str, dropped: &[String], emptied: bool, dry_run: bool)
 async fn drop_superseded_records(
     common: &GlobalArgs,
     pinned: &[(&str, &str)],
+    after: Option<&Discovery>,
     locked: bool,
 ) -> Dropped {
     let failed = |detail: String| Dropped {
@@ -176,7 +216,21 @@ async fn drop_superseded_records(
             ));
         }
     };
-    let dropped = records_to_drop(&manifest, pinned);
+    if records_to_drop(&manifest, pinned).is_empty() {
+        return Dropped::default();
+    }
+    // Only now the lockfile walk, when no discovery already made describes
+    // the lockfiles as the run leaves them: most runs have no record to
+    // drop and never pay for it.
+    let fresh;
+    let after = match after {
+        Some(discovery) => discovery,
+        None => {
+            fresh = crate::commands::discover_wiring(common, &common.cwd).await;
+            &fresh
+        }
+    };
+    let dropped = records_to_drop(&manifest, &deciding_pins(pinned, after));
     if dropped.is_empty() {
         return Dropped::default();
     }
@@ -209,9 +263,10 @@ async fn drop_superseded_records(
 pub(super) fn boxed_drop_superseded_records<'a>(
     common: &'a GlobalArgs,
     pinned: &'a [(&'a str, &'a str)],
+    after: Option<&'a Discovery>,
     locked: bool,
 ) -> Pin<Box<dyn Future<Output = Dropped> + 'a>> {
-    Box::pin(drop_superseded_records(common, pinned, locked))
+    Box::pin(drop_superseded_records(common, pinned, after, locked))
 }
 
 #[cfg(test)]

@@ -22,6 +22,12 @@ const REPLACED_UUID: &str = "33333333-3333-4333-8333-333333333333";
 const OTHER_PURL: &str = "pkg:npm/covgap-agent-only@2.0.0";
 const OTHER_UUID: &str = "44444444-4444-4444-8444-444444444444";
 
+/// The fixture's hosted URLs are on `patch.test`. A record goes only for a
+/// pin the lockfile walk attests, and the walk counts a URL as a hosted
+/// pin on Socket's patch server or the operator's: this names the
+/// fixture's host as the operator's.
+const ORIGIN: &[&str] = &["--patch-server-url", "https://patch.test"];
+
 fn record(uuid: &str, after: &str) -> Value {
     json!({
         "uuid": uuid,
@@ -138,7 +144,7 @@ async fn hosted_scan_drops_the_record_of_the_package_it_pins() {
     let other_before = manifest_of(&manifest)["patches"][OTHER_PURL].clone();
     let before = tree(root);
 
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
     assert_eq!(code, 0, "{doc:#}");
     assert!(pinned(root), "{doc:#}");
     assert_eq!(hosted_pins(&doc).len(), 1, "{doc:#}");
@@ -168,7 +174,7 @@ async fn hosted_scan_drops_the_record_of_the_package_it_pins() {
 
     // A second run has nothing left to remove, and says nothing.
     let settled = tree(root);
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
     assert_eq!(code, 0, "{doc:#}");
     assert!(!all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
     assert_eq!(changed(&settled, &tree(root)), Vec::<String>::new());
@@ -197,7 +203,7 @@ async fn the_manifest_change_is_a_removal_and_nothing_else() {
     before["setup"] = json!({});
     std::fs::write(&manifest, serde_json::to_string_pretty(&before).unwrap()).unwrap();
 
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
     assert_eq!(code, 0, "{doc:#}");
     assert!(all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
 
@@ -210,6 +216,54 @@ async fn the_manifest_change_is_a_removal_and_nothing_else() {
         std::fs::read_to_string(&manifest).unwrap(),
         serde_json::to_string_pretty(&expected).unwrap()
     );
+}
+
+/// A pin a build may bypass takes nothing over. npm 12 does not read a
+/// shrinkwrap that has no `package-lock.json` beside it and installs the
+/// package from the registry, so the record still has a copy to patch.
+#[tokio::test]
+async fn a_pin_only_a_shrinkwrap_holds_keeps_the_record() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    std::fs::rename(
+        root.join("package-lock.json"),
+        root.join("npm-shrinkwrap.json"),
+    )
+    .unwrap();
+    let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let before = std::fs::read(&manifest).unwrap();
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(
+        std::fs::read_to_string(root.join("npm-shrinkwrap.json"))
+            .unwrap()
+            .contains(HOSTED_URL),
+        "{doc:#}"
+    );
+    assert!(!all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+}
+
+/// A pin on a host the run does not count as a patch server is not one
+/// the lockfile walk can attest (`list`, `rollback` and `vex` do not see
+/// it either), so the record stays.
+#[tokio::test]
+async fn a_pin_the_lockfile_walk_does_not_read_keeps_the_record() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let before = std::fs::read(&manifest).unwrap();
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(pinned(root), "{doc:#}");
+    assert!(!all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
 }
 
 /// A record of the very patch the run pins stays, byte for byte: `apply`
@@ -225,7 +279,11 @@ async fn a_record_of_the_pinned_patch_stays() {
     let before = std::fs::read(&manifest).unwrap();
 
     for run in ["--dry-run", "wet"] {
-        let extra: &[&str] = if run == "wet" { &[] } else { &[run] };
+        let extra: &[&str] = if run == "wet" {
+            ORIGIN
+        } else {
+            &[run, ORIGIN[0], ORIGIN[1]]
+        };
         let (code, doc) = scan_hosted_json(root, &server.uri(), extra, &[]);
         assert_eq!(code, 0, "{run}: {doc:#}");
         assert!(
@@ -248,7 +306,7 @@ async fn an_emptied_manifest_stays_and_apply_has_nothing_to_do() {
     write_npm_project(root, NAME);
     let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
 
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
     assert_eq!(code, 0, "{doc:#}");
     assert!(pinned(root), "{doc:#}");
     assert!(
@@ -277,13 +335,13 @@ async fn a_rescan_of_an_already_pinned_project_drops_the_leftover_record() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     write_npm_project(root, NAME);
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
     assert_eq!(code, 0, "{doc:#}");
     assert!(pinned(root), "{doc:#}");
     let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
     let before = tree(root);
 
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
     assert_eq!(code, 0, "{doc:#}");
     assert!(all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
     assert_eq!(manifest_of(&manifest), json!({ "patches": {} }));
@@ -293,7 +351,12 @@ async fn a_rescan_of_an_already_pinned_project_drops_the_leftover_record() {
     // words that hold for a pin already in place.
     write_agent_state(root, &[(PURL, REPLACED_UUID)]);
     let before = tree(root);
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &["--dry-run"], &[]);
+    let (code, doc) = scan_hosted_json(
+        root,
+        &server.uri(),
+        &["--dry-run", ORIGIN[0], ORIGIN[1]],
+        &[],
+    );
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(
         warning_detail(&doc, DROPPED),
@@ -315,7 +378,12 @@ async fn a_dry_run_previews_the_removal_and_writes_nothing() {
     write_agent_state(root, &[(PURL, REPLACED_UUID)]);
     let before = tree(root);
 
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &["--dry-run"], &[]);
+    let (code, doc) = scan_hosted_json(
+        root,
+        &server.uri(),
+        &["--dry-run", ORIGIN[0], ORIGIN[1]],
+        &[],
+    );
     assert_eq!(code, 0, "{doc:#}");
     assert_eq!(
         warning_detail(&doc, DROPPED),
@@ -345,7 +413,7 @@ async fn a_package_the_run_does_not_pin_keeps_its_record() {
     write_agent_state(root, &[(PURL, REPLACED_UUID)]);
     let before = tree(root);
 
-    let (_, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    let (_, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
     assert!(!pinned(root), "{doc:#}");
     assert!(hosted_pins(&doc).is_empty(), "{doc:#}");
     assert!(!all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
@@ -364,7 +432,7 @@ async fn an_unreadable_manifest_is_a_warning_and_keeps_its_bytes() {
     std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     std::fs::write(&manifest, "{ not a manifest").unwrap();
 
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
     assert_eq!(code, 0, "{doc:#}");
     assert!(pinned(root), "{doc:#}");
     assert!(
@@ -396,7 +464,12 @@ async fn a_project_named_as_a_path_loses_the_record_in_its_own_manifest() {
     let root_manifest_before = std::fs::read(&root_manifest).unwrap();
     let before = tree(root);
 
-    let (code, doc) = scan_hosted_json(root, &server.uri(), &["--", "services/api"], &[]);
+    let (code, doc) = scan_hosted_json(
+        root,
+        &server.uri(),
+        &[ORIGIN[0], ORIGIN[1], "--", "services/api"],
+        &[],
+    );
     assert_eq!(code, 0, "{doc:#}");
     assert!(pinned(&project), "{doc:#}");
     assert!(
@@ -431,7 +504,7 @@ async fn the_human_run_warns_and_names_the_manifest_among_the_files_to_commit() 
     write_npm_project(root, NAME);
     write_agent_state(root, &[(PURL, REPLACED_UUID), (OTHER_PURL, OTHER_UUID)]);
 
-    let (code, stdout, stderr) = scan_hosted(root, &server.uri(), &[], &[]);
+    let (code, stdout, stderr) = scan_hosted(root, &server.uri(), ORIGIN, &[]);
     assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
     assert!(
         stderr.contains(&format!(
@@ -449,7 +522,7 @@ async fn the_human_run_warns_and_names_the_manifest_among_the_files_to_commit() 
     // A run that changes the manifest alone (the project is pinned
     // already) still says to commit it.
     write_agent_state(root, &[(PURL, REPLACED_UUID), (OTHER_PURL, OTHER_UUID)]);
-    let (code, stdout, stderr) = scan_hosted(root, &server.uri(), &[], &[]);
+    let (code, stdout, stderr) = scan_hosted(root, &server.uri(), ORIGIN, &[]);
     assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
     assert!(
         stdout.contains(
@@ -463,7 +536,12 @@ async fn the_human_run_warns_and_names_the_manifest_among_the_files_to_commit() 
     let root = tmp.path();
     write_npm_project(root, NAME);
     let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
-    let (code, stdout, stderr) = scan_hosted(root, &server.uri(), &["--silent"], &[]);
+    let (code, stdout, stderr) = scan_hosted(
+        root,
+        &server.uri(),
+        &["--silent", ORIGIN[0], ORIGIN[1]],
+        &[],
+    );
     assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
     assert!(!stderr.contains("manifest record"), "stderr=\n{stderr}");
     assert_eq!(manifest_of(&manifest), json!({ "patches": {} }));

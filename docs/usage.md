@@ -30,7 +30,8 @@ not the one the manifest records, the run removes that record and says so
 (`hosted_manifest_record_dropped`): otherwise the `socket-patch apply` in your
 install hook would fail on it once the lockfile installs the hosted patch. Commit
 `.socket/manifest.json` with the lockfiles. A record of the same patch stays, and
-`apply` reports it as already patched. When the manifest ends up with no patches,
+`apply` reports it as already patched. A record also stays when the pin may not
+decide what is installed (one `vex` would not attest). When the manifest ends up with no patches,
 `apply` has nothing to do and exits 0. `socket-patch repair` deletes the patch
 files under `.socket/blobs/` that no record uses any more.
 
