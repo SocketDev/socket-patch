@@ -358,39 +358,80 @@ fn the_env_document_is_left_as_pnpm_wrote_it() {
 
 /// A release only the env document locks is not pinned anywhere. It is
 /// not reported as missing from the lock either: the warning says what
-/// it is.
+/// it is. With an empty project document after it (an install ran), and
+/// with nothing after its closing `---` (pnpm's lock for a project with a
+/// config dependency and nothing installed yet).
 #[test]
 fn a_release_only_the_env_document_locks_is_named_and_not_pinned() {
-    let lock = format!(
-        "{}{}",
-        env_document("configDependencies", UPSTREAM_RESOLUTION),
-        project_document(false)
-    );
-    let files = BTreeMap::from([("pnpm-lock.yaml".to_string(), lock)]);
-    let result = rewrite_registry_redirect(&files, &[dep("left-pad")]);
-    assert!(result.files.is_empty() && result.edits.is_empty());
-    assert_eq!(
-        warning_codes(&result),
-        ["redirect_pnpm_config_dependency_unpatched"]
-    );
-    assert!(
-        result.warnings[0].detail.contains("nothing was pinned"),
-        "{}",
-        result.warnings[0].detail
-    );
+    let env = env_document("configDependencies", UPSTREAM_RESOLUTION);
+    for lock in [format!("{env}{}", project_document(false)), env.clone()] {
+        for lock in [lock.replace('\n', "\r\n"), lock] {
+            let files = BTreeMap::from([("pnpm-lock.yaml".to_string(), lock.clone())]);
+            let result = rewrite_registry_redirect(&files, &[dep("left-pad")]);
+            assert!(
+                result.files.is_empty() && result.edits.is_empty(),
+                "{lock:?}: {:?}",
+                result.edits
+            );
+            assert_eq!(
+                warning_codes(&result),
+                ["redirect_pnpm_config_dependency_unpatched"],
+                "{lock:?}"
+            );
+            assert!(
+                result.warnings[0].detail.contains("nothing was pinned"),
+                "{}",
+                result.warnings[0].detail
+            );
+        }
+    }
 }
 
-/// A lone document is the project lock, whatever its importers hold
-/// (pnpm reads an env document only ahead of a project one), so its
-/// entries are pinned as before.
+/// A lock with no `---` line is one document, the project lock, whatever
+/// its importers hold: pnpm writes the env document between two of them.
+/// Its entries are pinned as before.
 #[test]
-fn a_lone_env_shaped_document_is_the_project_lock() {
+fn a_lock_with_no_separator_is_the_project_lock() {
     let lone = env_document("configDependencies", UPSTREAM_RESOLUTION);
     let lone = lone
         .strip_prefix("---\n")
         .and_then(|rest| rest.strip_suffix("---\n"))
         .unwrap();
     roundtrip("pnpm-lock.yaml", lone, &dep("left-pad"), 1);
+}
+
+/// In a set of locks each one is told what happened in it: the lock whose
+/// project document holds the release is pinned, and the lock that holds
+/// it as a config dependency only is not said to be.
+#[test]
+fn each_lock_of_a_set_is_told_about_its_own_project_document() {
+    let env = env_document("configDependencies", UPSTREAM_RESOLUTION);
+    let files = BTreeMap::from([
+        (
+            "pnpm-lock.yaml".to_string(),
+            format!("{env}{}", project_document(false)),
+        ),
+        (
+            "common/config/rush/pnpm-lock.yaml".to_string(),
+            format!("{env}{}", project_document(true)),
+        ),
+    ]);
+    let result = rewrite_registry_redirect(&files, &[dep("left-pad")]);
+    assert_eq!(
+        result.files.keys().collect::<Vec<_>>(),
+        ["common/config/rush/pnpm-lock.yaml"]
+    );
+    assert_eq!(result.edits.len(), 1);
+    let said = |lock: &str| -> &str {
+        let of_lock = |w: &&socket_patch_core::patch::redirect::RewriteWarning| {
+            w.code == "redirect_pnpm_config_dependency_unpatched"
+                && w.detail.contains(&format!("env document of {lock} "))
+        };
+        &result.warnings.iter().find(of_lock).unwrap().detail
+    };
+    assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+    assert!(said("pnpm-lock.yaml").contains("nothing was pinned there"));
+    assert!(said("common/config/rush/pnpm-lock.yaml").contains("the project's copy is pinned"));
 }
 
 /// A lock a release before #2592 scanned still pins the env document's
@@ -422,6 +463,27 @@ fn an_env_document_pin_of_an_earlier_release_names_its_rollback() {
             "{detail}"
         );
     }
+    // A release the run refuses for a reason of its own (no sha512 here)
+    // still has its env pin named.
+    let mut unpinnable = dep("left-pad");
+    unpinnable.integrity.sha512 = None;
+    let files = BTreeMap::from([(
+        "pnpm-lock.yaml".to_string(),
+        format!(
+            "{}{}",
+            env_document("configDependencies", PIN),
+            project_document(true)
+        ),
+    )]);
+    let result = rewrite_registry_redirect(&files, &[unpinnable]);
+    assert!(result.files.is_empty() && result.edits.is_empty());
+    assert_eq!(
+        warning_codes(&result),
+        [
+            "redirect_pnpm_missing_sha512",
+            "redirect_pnpm_config_dependency_pinned"
+        ]
+    );
     // A scoped package's purl carries its scope.
     let env = env_document("configDependencies", PIN)
         .replace("  left-pad@1.3.0:", "  '@scope/left-pad@1.3.0':");

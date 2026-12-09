@@ -1254,6 +1254,19 @@ struct ConfigDependencyFixture {
     lock_before: String,
 }
 
+/// How the project of a [`ConfigDependencyFixture`] holds the release
+/// besides as a config dependency.
+#[derive(Clone, Copy, PartialEq)]
+enum ConfigShape {
+    /// A dependency of the project too: an entry in both documents.
+    AlsoADependency,
+    /// Installed with no dependency: an empty project document.
+    ConfigOnly,
+    /// `pnpm add --config` and nothing else: the env document, its closing
+    /// `---`, and no project document at all.
+    NothingInstalled,
+}
+
 /// Where pnpm installs a config dependency.
 fn config_copy() -> PathBuf {
     Path::new("node_modules").join(".pnpm-config").join(DEP)
@@ -1274,13 +1287,12 @@ fn output_text(out: &Output) -> String {
     )
 }
 
-/// `pnpm add --config left-pad@1.3.0` in a new project, which also depends
-/// on the release itself when `project_dependency` is set. `None` = skip
-/// (message already printed).
+/// `pnpm add --config left-pad@1.3.0` in a new project of `shape`.
+/// `None` = skip (message already printed).
 async fn config_dependency_project(
     pm: &str,
     tag: &str,
-    project_dependency: bool,
+    shape: ConfigShape,
 ) -> Option<ConfigDependencyFixture> {
     if !has_corepack_pm(pm) {
         println!("SKIP {tag}: `corepack {pm}` unavailable");
@@ -1289,7 +1301,7 @@ async fn config_dependency_project(
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
-    let dependencies = if project_dependency {
+    let dependencies = if shape == ConfigShape::AlsoADependency {
         format!(r#", "dependencies": {{ "{DEP}": "{DEP_VERSION}" }}"#)
     } else {
         String::new()
@@ -1305,10 +1317,11 @@ async fn config_dependency_project(
     // config dependency (network allowed here, private store).
     let store = format!("--store-dir={}", tmp.path().join("store-fixture").display());
     let release = format!("{DEP}@{DEP_VERSION}");
-    for args in [
-        vec!["install", &store],
-        vec!["add", "--config", &release, &store],
-    ] {
+    let mut steps = vec![vec!["add", "--config", &release, &store]];
+    if shape != ConfigShape::NothingInstalled {
+        steps.insert(0, vec!["install", &store]);
+    }
+    for args in steps {
         let out = corepack_with_retries(&proj, pm, &args, true);
         if !out.status.success() {
             let said = format!(
@@ -1343,6 +1356,11 @@ async fn config_dependency_project(
     assert!(
         lock_before.starts_with("---\n") && env_document(&lock_before).contains(&release),
         "{tag}: {pm} must lock the config dependency in an env document:\n{lock_before}"
+    );
+    assert_eq!(
+        lock_before.ends_with("\n---\n"),
+        shape == ConfigShape::NothingInstalled,
+        "{tag}: only a project with nothing installed has no project document:\n{lock_before}"
     );
     Some(ConfigDependencyFixture {
         tmp,
@@ -1425,16 +1443,19 @@ impl ConfigDependencyFixture {
 /// (`ERR_PNPM_BAD_CONFIG_DEP`), and `trustLockfile` does not turn that
 /// check off. So a hosted scan leaves the env document as pnpm wrote it:
 ///
-/// * with the release in the project document too (`project_dependency`),
-///   the project's entry is pinned and a warning names the config copy;
+/// * with the release in the project document too
+///   ([`ConfigShape::AlsoADependency`]), the project's entry is pinned and
+///   a warning names the config copy;
 /// * with the release a config dependency only, nothing is pinned and the
-///   patch is skipped, with the same warning;
+///   patch is skipped, with the same warning, whether pnpm wrote a project
+///   document after the env document or not;
 /// * and a fresh checkout then installs frozen, the project's copy holding
 ///   the patched bytes and the config copy the published ones.
-async fn config_dependency_stays_on_the_registry(pm: &str, tag: &str, project_dependency: bool) {
-    let Some(fx) = config_dependency_project(pm, tag, project_dependency).await else {
+async fn config_dependency_stays_on_the_registry(pm: &str, tag: &str, shape: ConfigShape) {
+    let Some(fx) = config_dependency_project(pm, tag, shape).await else {
         return;
     };
+    let project_dependency = shape == ConfigShape::AlsoADependency;
     let env = fx.scan(tag);
     // What matters first: pnpm still runs over what the scan left.
     let fresh = fx.frozen_install(pm, tag, &env);
@@ -1479,21 +1500,32 @@ async fn config_dependency_stays_on_the_registry(pm: &str, tag: &str, project_de
 #[serial_test::serial]
 #[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm11_config_dependency_stays_on_the_registry() {
-    config_dependency_stays_on_the_registry(PNPM_TERTIARY, "pnpm11-config-dep", true).await;
+    let shape = ConfigShape::AlsoADependency;
+    config_dependency_stays_on_the_registry(PNPM_TERTIARY, "pnpm11-config-dep", shape).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm12_config_dependency_stays_on_the_registry() {
-    config_dependency_stays_on_the_registry(PNPM_NAMED_REGISTRY, "pnpm12-config-dep", true).await;
+    let shape = ConfigShape::AlsoADependency;
+    config_dependency_stays_on_the_registry(PNPM_NAMED_REGISTRY, "pnpm12-config-dep", shape).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 #[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm11_config_only_dependency_is_skipped() {
-    config_dependency_stays_on_the_registry(PNPM_TERTIARY, "pnpm11-config-only", false).await;
+    let shape = ConfigShape::ConfigOnly;
+    config_dependency_stays_on_the_registry(PNPM_TERTIARY, "pnpm11-config-only", shape).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm12_config_dependency_with_nothing_installed_is_skipped() {
+    let shape = ConfigShape::NothingInstalled;
+    config_dependency_stays_on_the_registry(PNPM_NAMED_REGISTRY, "pnpm12-config-lone", shape).await;
 }
 
 /// A lock a release before #2592 scanned: the env document's entry is
@@ -1506,7 +1538,7 @@ async fn pnpm11_config_only_dependency_is_skipped() {
 #[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
 async fn pnpm11_config_dependency_pinned_by_an_earlier_release_names_its_rollback() {
     let (pm, tag) = (PNPM_TERTIARY, "pnpm11-config-dep-pinned");
-    let Some(fx) = config_dependency_project(pm, tag, true).await else {
+    let Some(fx) = config_dependency_project(pm, tag, ConfigShape::AlsoADependency).await else {
         return;
     };
     // The earlier release's lock: both documents' entries pinned alike.

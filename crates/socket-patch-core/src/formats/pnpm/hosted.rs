@@ -98,7 +98,7 @@ pub(crate) const CONFIG_DEPENDENCY_PINNED: &str = "redirect_pnpm_config_dependen
 
 /// The warning for one lock whose env document holds `fname@version` as
 /// `copy`; `pinned_in_project` is whether the run pinned (or found pinned)
-/// the project's own entry of the release.
+/// an entry of the release in that lock's project document.
 fn env_copy_warning(
     lock: &str,
     fname: &str,
@@ -115,8 +115,8 @@ fn env_copy_warning(
                 "the project's copy is pinned to the patch, and the copy pnpm installs from \
                  the env document keeps the registry's bytes"
             } else {
-                "the project document has no registry entry of it, so nothing was pinned and \
-                 pnpm installs it from the registry, unpatched"
+                "the project document of that lock has no registry entry of it, so nothing \
+                 was pinned there and pnpm installs it from the registry, unpatched"
             };
             RewriteWarning {
                 code: CONFIG_DEPENDENCY_UNPATCHED.into(),
@@ -134,10 +134,39 @@ fn env_copy_warning(
                  manager) still pins {fname}@{version} to a hosted patch, as an earlier \
                  socket-patch release wrote it; {WHY}, so every pnpm command fails there. \
                  Run `socket-patch rollback pkg:npm/{fname}@{version}` to restore the \
-                 registry entry, then re-run the scan, which pins the project's copy only"
+                 registry entry, then re-run the scan, which leaves the env document as \
+                 pnpm wrote it"
             ),
         },
     }
+}
+
+/// The warnings for the env-document copies of `fname@version` (`copies`:
+/// lock index, lock path, what that lock's env document holds). `pinned`
+/// says, by lock index, whether the project document's entry is pinned;
+/// `None` for a release the run refused in every lock, where only an
+/// earlier release's pin is still to be named.
+fn env_copy_warnings(
+    copies: &[(usize, &String, EnvCopy)],
+    fname: &str,
+    version: &str,
+    pinned: Option<&[bool]>,
+) -> Vec<RewriteWarning> {
+    let warning = |&(idx, lock, copy): &(usize, &String, EnvCopy)| {
+        let pinned_in_project = match pinned {
+            Some(pinned) => pinned[idx],
+            None if copy == EnvCopy::Pinned => false,
+            None => return None,
+        };
+        Some(env_copy_warning(
+            lock,
+            fname,
+            version,
+            copy,
+            pinned_in_project,
+        ))
+    };
+    copies.iter().filter_map(warning).collect()
 }
 
 /// One pnpm lock under rewrite. `text` is the lock as of the last
@@ -358,6 +387,17 @@ pub(crate) fn plan_hosted(
             .iter_mut()
             .map(|lock| lock.hits(&fname, &dep.version))
             .collect();
+        // The env document's copy of the release, per lock: never
+        // repointed (see the module docs) and named on every path.
+        let env_copies: Vec<(usize, &String, EnvCopy)> = locks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, lock)| {
+                let copy = lock.env_copy(&fname, &dep.version, &dep.artifact_url)?;
+                Some((idx, lock.path, copy))
+            })
+            .collect();
+        let refused_env_warnings = || env_copy_warnings(&env_copies, &fname, &dep.version, None);
         let unsafe_locks: Vec<_> = locks
             .iter()
             .zip(&hits)
@@ -370,6 +410,7 @@ pub(crate) fn plan_hosted(
                 code: "redirect_pnpm_legacy_lockfile_unsupported".into(),
                 detail: format!("{} uses early pnpm 1 shrinkwrapVersion 3 without a supported minor version. Those installers discard hosted tarball URLs; {fname}@{} was left unchanged in every lock. Upgrade to a tested pnpm release (1.43.1 or newer) and regenerate the lock, or use `scan --mode agent` for installed-file patching.", unsafe_locks.join(", "), dep.version),
             });
+            result.warnings.extend(refused_env_warnings());
             continue;
         }
         let Some(sha512) = dep.integrity.sha512.clone() else {
@@ -377,11 +418,14 @@ pub(crate) fn plan_hosted(
                 code: "redirect_pnpm_missing_sha512".into(),
                 detail: format!("{fname}@{} has no sha512 integrity", dep.version),
             });
+            result.warnings.extend(refused_env_warnings());
             continue;
         };
         // Every peer instance must be redirected, including nested peer
         // contexts and the block resolutions emitted by pnpm 1–5.
         let mut matched_any = false;
+        // The same, per lock.
+        let mut matched = vec![false; locks.len()];
         // Per-lock rewrites are PLANNED first and committed only after the
         // residual gate below proves no instance of this dep escaped the
         // splice grammar in ANY lock — committing lock-by-lock as we go
@@ -429,6 +473,7 @@ pub(crate) fn plan_hosted(
                     continue;
                 };
                 matched_any = true;
+                matched[idx] = true;
                 let original = &lock.text[resolution.range.clone()];
                 let rebuilt = resolution.rewrite(&sha512, &dep.artifact_url);
                 let rel =
@@ -497,6 +542,7 @@ pub(crate) fn plan_hosted(
                     ),
                 });
             }
+            result.warnings.extend(refused_env_warnings());
             continue;
         }
         // pnpm 12.23 refuses a lock in which a package that is not local
@@ -525,6 +571,7 @@ pub(crate) fn plan_hosted(
                     ),
                 });
             }
+            result.warnings.extend(refused_env_warnings());
             continue;
         }
         for (idx, splices, mut instance_edits) in planned {
@@ -546,22 +593,9 @@ pub(crate) fn plan_hosted(
         // mode switch. Fail-closed either way: nothing is rewritten for the
         // dep.
         //
-        // The env document's copy of the release is never repointed (see
-        // the module docs) and is named, per lock, beside a pin of the
-        // project's entry or in place of "not found".
-        let env_copies: Vec<RewriteWarning> = locks
-            .iter()
-            .filter_map(|lock| {
-                let copy = lock.env_copy(&fname, &dep.version, &dep.artifact_url)?;
-                Some(env_copy_warning(
-                    lock.path,
-                    &fname,
-                    &dep.version,
-                    copy,
-                    matched_any,
-                ))
-            })
-            .collect();
+        // A release an env document locks is named, per lock, beside a
+        // pin of the project's entry or in place of "not found".
+        let env_warnings = env_copy_warnings(&env_copies, &fname, &dep.version, Some(&matched));
         if !matched_any {
             // A rekey ([`KeyMatch::Rekeyed`]) is read from `text` without
             // folding `pending` in: a resolution splice never touches a key.
@@ -581,8 +615,9 @@ pub(crate) fn plan_hosted(
                         dep.version
                     ),
                 });
-            } else if !env_copies.is_empty() {
-                result.warnings.extend(env_copies);
+                result.warnings.extend(refused_env_warnings());
+            } else if !env_warnings.is_empty() {
+                result.warnings.extend(env_warnings);
             } else {
                 result.warnings.push(RewriteWarning {
                     code: "redirect_pnpm_entry_not_found".into(),
@@ -590,7 +625,7 @@ pub(crate) fn plan_hosted(
                 });
             }
         } else {
-            result.warnings.extend(env_copies);
+            result.warnings.extend(env_warnings);
         }
     }
     for lock in locks {
