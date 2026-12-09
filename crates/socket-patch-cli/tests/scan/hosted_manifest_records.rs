@@ -145,9 +145,8 @@ async fn hosted_scan_drops_the_record_of_the_package_it_pins() {
     assert_eq!(
         warning_detail(&doc, DROPPED),
         format!(
-            "1 manifest record removed from .socket/manifest.json, because the lockfiles now \
-             pin another patch for it in hosted mode: {PURL}. Commit .socket/manifest.json \
-             with the lockfiles."
+            "1 manifest record removed from .socket/manifest.json, because the hosted pin for \
+             it names another patch: {PURL}. Commit .socket/manifest.json with the lockfiles."
         )
     );
     let after = manifest_of(&manifest);
@@ -251,6 +250,21 @@ async fn a_rescan_of_an_already_pinned_project_drops_the_leftover_record() {
     assert!(all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
     assert_eq!(manifest_of(&manifest), json!({ "patches": {} }));
     assert_eq!(changed(&before, &tree(root)), [".socket/manifest.json"]);
+
+    // A dry run over the pinned project previews the same removal, in
+    // words that hold for a pin already in place.
+    write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let before = tree(root);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &["--dry-run"], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        warning_detail(&doc, DROPPED),
+        format!(
+            "1 manifest record would be removed from .socket/manifest.json, because the hosted \
+             pin for it names another patch: {PURL}"
+        )
+    );
+    assert_eq!(changed(&before, &tree(root)), Vec::<String>::new());
 }
 
 /// A dry run says what it would remove and writes nothing.
@@ -268,8 +282,8 @@ async fn a_dry_run_previews_the_removal_and_writes_nothing() {
     assert_eq!(
         warning_detail(&doc, DROPPED),
         format!(
-            "1 manifest record would be removed from .socket/manifest.json, because the \
-             lockfiles would pin another patch for it in hosted mode: {PURL}"
+            "1 manifest record would be removed from .socket/manifest.json, because the hosted \
+             pin for it names another patch: {PURL}"
         )
     );
     assert_eq!(changed(&before, &tree(root)), Vec::<String>::new());
@@ -377,16 +391,29 @@ async fn the_human_run_warns_and_names_the_manifest_among_the_files_to_commit() 
     assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
     assert!(
         stderr.contains(&format!(
-            "Warning: 1 manifest record removed from .socket/manifest.json, because the \
-             lockfiles now pin another patch for it in hosted mode: {PURL}. Commit \
-             .socket/manifest.json with the lockfiles."
+            "Warning: 1 manifest record removed from .socket/manifest.json, because the hosted \
+             pin for it names another patch: {PURL}. Commit .socket/manifest.json with the \
+             lockfiles."
         )),
         "stderr=\n{stderr}"
     );
     assert!(
-        stdout.contains("Commit .npmrc, package-lock.json, and .socket/manifest.json to keep"),
+        stdout.contains("Commit .socket/manifest.json, .npmrc, and package-lock.json to keep"),
         "stdout=\n{stdout}"
     );
+
+    // A run that changes the manifest alone (the project is pinned
+    // already) still says to commit it.
+    write_agent_state(root, &[(PURL, REPLACED_UUID), (OTHER_PURL, OTHER_UUID)]);
+    let (code, stdout, stderr) = scan_hosted(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
+    assert!(
+        stdout.contains(
+            "Next steps:\n  1. Commit .socket/manifest.json: this run removed a record from it.\n"
+        ),
+        "stdout=\n{stdout}"
+    );
+    assert!(!stdout.contains("  2. "), "stdout=\n{stdout}");
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

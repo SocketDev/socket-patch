@@ -28,6 +28,7 @@ use std::pin::Pin;
 
 use socket_patch_core::manifest::operations::{read_manifest, write_manifest};
 use socket_patch_core::manifest::schema::PatchManifest;
+use socket_patch_core::patch::redirect::RewriteResult;
 use socket_patch_core::utils::purl_key::PurlKey;
 
 use crate::args::GlobalArgs;
@@ -48,11 +49,39 @@ pub(super) struct Dropped {
     pub(super) rewritten: Option<String>,
 }
 
+/// The pins whose superseded records go, as `(purl, uuid)`: every pin the
+/// run confirmed, with a gem's anchor patch (the one the lockfile names)
+/// beside the patch of each platform build.
+///
+/// A pin that leaves a copy of the package unpatched takes nothing over: a
+/// bundled copy or an `npm:` alias entry the rewriter had to skip still
+/// installs from the registry, and agent mode's `apply` is what patched
+/// that copy. Its package keeps its record, as the in-run VEX keeps
+/// verifying it instead of assuming it patched.
+pub(super) fn superseding_pins<'a>(
+    confirmed: &'a [(String, String)],
+    rewrite: &'a RewriteResult,
+) -> Vec<(&'a str, &'a str)> {
+    confirmed
+        .iter()
+        .filter(|(_, uuid)| {
+            !rewrite.bundled_skipped_uuids.contains(uuid)
+                && !rewrite.alias_skipped_entries.contains_key(uuid)
+        })
+        .flat_map(|(purl, uuid)| {
+            let anchor = rewrite.gem_anchor_uuids.get(uuid).map(String::as_str);
+            std::iter::once(uuid.as_str())
+                .chain(anchor)
+                .map(move |uuid| (purl.as_str(), uuid))
+        })
+        .collect()
+}
+
 /// The manifest keys to remove, sorted: every record of a package release
 /// the run confirmed hosted that names another patch than the pin.
-/// `pinned` is `(purl, uuid)` for each confirmed pin, with a gem's anchor
-/// patch beside the patch of each platform build. Releases are compared as
-/// [`PurlKey`], so a release variant's record goes with its release.
+/// `pinned` is [`superseding_pins`]. Releases are compared as [`PurlKey`],
+/// so a release variant's record goes with its release: the rule of
+/// `rollback::superseded_by_hosted`.
 fn records_to_drop(manifest: &PatchManifest, pinned: &[(&str, &str)]) -> Vec<String> {
     let mut patches: HashMap<PurlKey, Vec<&str>> = HashMap::new();
     for (purl, uuid) in pinned {
@@ -84,17 +113,16 @@ fn shown(common: &GlobalArgs, manifest_path: &Path) -> String {
 
 fn dropped_detail(shown: &str, dropped: &[String], emptied: bool, dry_run: bool) -> String {
     let records = crate::ui::plural(dropped.len(), "manifest record", "manifest records");
-    let (patch, them) = if dropped.len() == 1 {
-        ("another patch", "it")
+    // Worded for a pin this run writes and for one it found in place: a
+    // dry run over an already pinned project previews the removal too.
+    let why = if dropped.len() == 1 {
+        "because the hosted pin for it names another patch"
     } else {
-        ("other patches", "them")
+        "because the hosted pins for them name other patches"
     };
     let purls = dropped.join(", ");
     if dry_run {
-        return format!(
-            "{records} would be removed from {shown}, because the lockfiles would pin {patch} \
-             for {them} in hosted mode: {purls}"
-        );
+        return format!("{records} would be removed from {shown}, {why}: {purls}");
     }
     let nothing_left = if emptied {
         " The manifest holds no other patch, so `socket-patch apply` has nothing left to do \
@@ -103,8 +131,8 @@ fn dropped_detail(shown: &str, dropped: &[String], emptied: bool, dry_run: bool)
         ""
     };
     format!(
-        "{records} removed from {shown}, because the lockfiles now pin {patch} for {them} in \
-         hosted mode: {purls}. Commit {shown} with the lockfiles.{nothing_left}"
+        "{records} removed from {shown}, {why}: {purls}. Commit {shown} with the \
+         lockfiles.{nothing_left}"
     )
 }
 
@@ -266,27 +294,60 @@ mod tests {
         assert!(records_to_drop(&manifest, &[(build, PINNED), (build, ANCHOR)]).is_empty());
     }
 
+    /// A pin that skipped a bundled copy or an `npm:` alias entry leaves
+    /// that copy to agent mode: its package keeps its record.
+    #[test]
+    fn a_pin_that_leaves_a_copy_unpatched_supersedes_nothing() {
+        let confirmed = [
+            ("pkg:npm/whole@1.0.0".to_string(), PINNED.to_string()),
+            ("pkg:npm/bundled@1.0.0".to_string(), REPLACED.to_string()),
+            ("pkg:npm/aliased@1.0.0".to_string(), ANCHOR.to_string()),
+        ];
+        let mut rewrite = RewriteResult::default();
+        rewrite.bundled_skipped_uuids.insert(REPLACED.to_string());
+        rewrite
+            .alias_skipped_entries
+            .insert(ANCHOR.to_string(), Default::default());
+        assert_eq!(
+            superseding_pins(&confirmed, &rewrite),
+            [("pkg:npm/whole@1.0.0", PINNED)]
+        );
+
+        let gem = [(
+            "pkg:gem/padlock@1.2.0?platform=x86_64-linux".to_string(),
+            PINNED.to_string(),
+        )];
+        let mut rewrite = RewriteResult::default();
+        rewrite
+            .gem_anchor_uuids
+            .insert(PINNED.to_string(), ANCHOR.to_string());
+        assert_eq!(
+            superseding_pins(&gem, &rewrite),
+            [(gem[0].0.as_str(), PINNED), (gem[0].0.as_str(), ANCHOR)]
+        );
+    }
+
     #[test]
     fn the_detail_names_the_file_to_commit_and_an_emptied_manifest() {
         let one = ["pkg:npm/a@1.0.0".to_string()];
         assert_eq!(
             dropped_detail(".socket/manifest.json", &one, true, false),
-            "1 manifest record removed from .socket/manifest.json, because the lockfiles now \
-             pin another patch for it in hosted mode: pkg:npm/a@1.0.0. Commit \
-             .socket/manifest.json with the lockfiles. The manifest holds no other patch, so \
-             `socket-patch apply` has nothing left to do in this project."
+            "1 manifest record removed from .socket/manifest.json, because the hosted pin for \
+             it names another patch: pkg:npm/a@1.0.0. Commit .socket/manifest.json with the \
+             lockfiles. The manifest holds no other patch, so `socket-patch apply` has nothing \
+             left to do in this project."
         );
         let two = ["pkg:npm/a@1.0.0".to_string(), "pkg:npm/b@1.0.0".to_string()];
         assert_eq!(
             dropped_detail(".socket/manifest.json", &two, false, false),
-            "2 manifest records removed from .socket/manifest.json, because the lockfiles now \
-             pin other patches for them in hosted mode: pkg:npm/a@1.0.0, pkg:npm/b@1.0.0. \
-             Commit .socket/manifest.json with the lockfiles."
+            "2 manifest records removed from .socket/manifest.json, because the hosted pins \
+             for them name other patches: pkg:npm/a@1.0.0, pkg:npm/b@1.0.0. Commit \
+             .socket/manifest.json with the lockfiles."
         );
         assert_eq!(
             dropped_detail(".socket/manifest.json", &one, true, true),
-            "1 manifest record would be removed from .socket/manifest.json, because the \
-             lockfiles would pin another patch for it in hosted mode: pkg:npm/a@1.0.0"
+            "1 manifest record would be removed from .socket/manifest.json, because the hosted \
+             pin for it names another patch: pkg:npm/a@1.0.0"
         );
     }
 }

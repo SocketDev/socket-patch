@@ -2556,17 +2556,7 @@ async fn run_redirect_selected_untracked(
     // Before the in-run VEX, which reads the manifest as this run leaves
     // it.
     let manifest_dropped = {
-        // A gem locked as platform builds is pinned through its anchor
-        // patch: a record of that patch is no superseded one either.
-        let pinned: Vec<(&str, &str)> = confirmed
-            .iter()
-            .flat_map(|(purl, uuid)| {
-                let anchor = rewrite.gem_anchor_uuids.get(uuid).map(String::as_str);
-                std::iter::once(uuid.as_str())
-                    .chain(anchor)
-                    .map(move |uuid| (purl.as_str(), uuid))
-            })
-            .collect();
+        let pinned = manifest_records::superseding_pins(&confirmed, rewrite);
         manifest_records::boxed_drop_superseded_records(common, &pinned, lock.is_some()).await
     };
 
@@ -3950,7 +3940,9 @@ fn format_next_steps(
     gem_copies: GemCopies,
 ) -> Vec<String> {
     if files.is_empty() && !vendored_removed {
-        return Vec::new();
+        // The lockfiles and the installed packages are as they were: the
+        // commit alone.
+        return manifest.map_or_else(Vec::new, crate::ui::next_steps_manifest_record_removed);
     }
     let mut commit: Vec<String> = Vec::new();
     if vendored_removed {
@@ -3958,8 +3950,9 @@ fn format_next_steps(
             ".socket/vendor/ (the removed vendored ledger entries and artifacts)".to_string(),
         );
     }
-    commit.extend(files.iter().cloned());
+    // Ahead of the lockfiles, so a long list never folds it into "N more".
     commit.extend(manifest.map(str::to_string));
+    commit.extend(files.iter().cloned());
     let npm = files
         .iter()
         .any(|f| f == "package-lock.json" || f == "npm-shrinkwrap.json");
