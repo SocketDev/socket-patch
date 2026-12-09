@@ -2526,7 +2526,7 @@ Honored global flags: `--json`, `--silent` (errors only), `--yes` (skip the conf
 | Homebrew (`Cellar`, `/opt/homebrew`) | `brew upgrade socket-patch` |
 
 v5 publishes standalone binaries, Cargo crates and npm packages, and PyPI
-wheels from the release after 5.2.0 (5.0.0 to 5.2.0 have none, and a binary of
+wheels from 5.2.1 (5.0.0 to 5.2.0 have none, and a binary of
 one of those inside `site-packages` still prints the migration command it
 shipped with). The RubyGems launcher is not published; its location remains
 detectable so self-update does not silently replace a binary owned by an old

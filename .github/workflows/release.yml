@@ -100,6 +100,14 @@ jobs:
     strategy:
       matrix:
         include:
+          # build-tool `zigbuild`: the glibc targets whose cross image holds a
+          # glibc newer than 2.17. Linked there, the binary needs glibc 2.18
+          # (one weak symbol of Rust's standard library gets that version)
+          # and does not start on 2.17, as 5.2.0's did not. zig links
+          # against the glibc version named in the target instead.
+          # arm-unknown-linux-gnueabihf stays on cross: its image's
+          # toolchain already carries glibc 2.17.
+          #
           # macos-latest, like the other legs and ci.yml: GitHub retires
           # pinned macOS images, and a job on a retired label never starts.
           - target: aarch64-apple-darwin
@@ -113,7 +121,7 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             archive: tar.gz
-            build-tool: cross
+            build-tool: zigbuild
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
             archive: tar.gz
@@ -121,7 +129,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-latest
             archive: tar.gz
-            build-tool: cross
+            build-tool: zigbuild
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-latest
             archive: tar.gz
@@ -153,7 +161,7 @@ jobs:
           - target: i686-unknown-linux-gnu
             runner: ubuntu-latest
             archive: tar.gz
-            build-tool: cross
+            build-tool: zigbuild
           - target: i686-unknown-linux-musl
             runner: ubuntu-latest
             archive: tar.gz
@@ -188,6 +196,35 @@ jobs:
       - name: Build (cross)
         if: matrix.build-tool == 'cross'
         run: cross build --release -p socket-patch-cli --target ${{ matrix.target }}
+
+      - name: Set up Python (zigbuild)
+        if: matrix.build-tool == 'zigbuild'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12.10' # exact (scripts/check-tool-pins.py)
+
+      - name: Install cargo-zigbuild
+        if: matrix.build-tool == 'zigbuild'
+        # cargo-zigbuild and the zig it links with, from PyPI at exact
+        # versions with every file's hash pinned. The venv's bin directory
+        # goes on PATH: cargo-zigbuild finds zig as `python3 -m ziglang`.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/python" -m pip install --require-hashes -r scripts/zigbuild-requirements.txt
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+
+      - name: Build (zigbuild)
+        if: matrix.build-tool == 'zigbuild'
+        # `.2.17` is the glibc version to link against. The binary still
+        # lands in target/<target>/release.
+        run: cargo zigbuild --release -p socket-patch-cli --target ${{ matrix.target }}.2.17
+
+      - name: Check the glibc floor
+        if: endsWith(matrix.target, '-linux-gnu') || endsWith(matrix.target, '-linux-gnueabihf')
+        # Every glibc binary must start on glibc 2.17, whichever tool
+        # built it. This runs before the tag job, so a binary that needs a
+        # newer glibc stops the release instead of shipping.
+        run: python3 scripts/check-glibc-floor.py target/${{ matrix.target }}/release/socket-patch
 
       - name: Package (unix)
         if: matrix.archive == 'tar.gz'
