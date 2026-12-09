@@ -7892,14 +7892,18 @@ fn bootsnap_project(proj: &Path, bootsnap: Option<&str>) -> (PathBuf, PathBuf) {
         std::fs::write(
             proj.join("Gemfile"),
             format!(
-                "source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\ngem                  \"bootsnap\", \"{version}\", require: false\n"
+                "source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"\n\
+                 gem \"bootsnap\", \"{version}\", require: false\n"
             ),
         )
         .unwrap();
         std::fs::write(
             proj.join("Gemfile.lock"),
             format!(
-                "GEM\n  remote: https://rubygems.org/\n  specs:\n    bootsnap ({version})\n                       msgpack (~> 1.2)\n    msgpack (1.7.2)\n    {DEP} ({DEP_VERSION})\n\nPLATFORMS\n                   ruby\n\nDEPENDENCIES\n  bootsnap (= {version})\n  {DEP} (=                  {DEP_VERSION})\n\nBUNDLED WITH\n   2.5.22\n"
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    bootsnap ({version})\n      \
+                 msgpack (~> 1.2)\n    msgpack (1.7.2)\n    {DEP} ({DEP_VERSION})\n\n\
+                 PLATFORMS\n  ruby\n\nDEPENDENCIES\n  bootsnap (= {version})\n  \
+                 {DEP} (= {DEP_VERSION})\n\nBUNDLED WITH\n   2.5.22\n"
             ),
         )
         .unwrap();

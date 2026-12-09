@@ -214,7 +214,8 @@ pub(crate) struct Attempt {
     /// The gem-home archives among the targets: the upstream archive
     /// beside an install patched in place ([`StaleGem::in_place`]).
     in_place: BTreeSet<PathBuf>,
-    /// The files a replaced install holds that the copy before it did not.
+    /// The files an install replaced with the patched build holds that the
+    /// copy before it did not.
     added: Vec<AddedFile>,
 }
 
@@ -376,12 +377,16 @@ pub(crate) async fn attempt(
             };
             wanted.on_disk.extend(path);
         }
-        // What each install holds now, to tell what the refresh adds.
+        // What each install holds now, to tell what the patched build
+        // adds. The upstream build an unwind puts back adds nothing: a
+        // patch changes files and adds them, and removes none.
         let mut before = Vec::with_capacity(targets.len());
         for target in &targets {
             before.push(match target {
-                Target::Installed(dir) => Some(gem_files(dir).await),
-                Target::CacheArchive(_) => None,
+                Target::Installed(dir) if direction == Direction::Patched => {
+                    Some(gem_files(dir).await)
+                }
+                _ => None,
             });
         }
         let outcomes = refresh(&wanted, &targets, source, &policy.ruby).await;
