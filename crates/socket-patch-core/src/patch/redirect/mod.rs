@@ -8695,37 +8695,19 @@ fn plan_gem_redirect(
             // options hash (`gem "rack", OPTS`): with an option after it,
             // bundler would read it as a version requirement instead, and
             // the Gemfile would no longer load. It is a requirement only
-            // when the lock shows one for every positional argument. That
-            // count holds only while each other argument is ONE requirement
-            // (a plain string, not an array of them) and no gemspec can
-            // have added a requirement of its own to the lock's entry.
-            if let Some(opaque) = decl.opaque_last(&gf) {
-                let positionals = decl.positionals().count();
-                let literals = decl
-                    .positionals()
-                    .filter(|arg| {
-                        arg.kind == ArgKind::Version
-                            && matches!(gf.as_bytes()[arg.start], b'"' | b'\'')
-                    })
-                    .count();
-                let requirements = entry_text
-                    .split_once(" (")
-                    .map_or(0, |(_, list)| list.split(", ").count());
-                let gemspec = crate::formats::gem::gemspec::gemspec_directives(&gf)
-                    .map_or(true, |directives| !directives.is_empty());
-                if literals + 1 != positionals || requirements != positionals || gemspec {
-                    return Err(refuse(
-                        "redirect_gem_unrecognized_declaration",
-                        gem_uneditable_detail(
-                            dep,
-                            gemfile_name,
-                            &format!(
-                                "its last argument `{opaque}` is not a literal, so it may be an \
-                                 options hash"
-                            ),
+            // when the lock shows one for every positional argument.
+            if let Some(opaque) = decl.unaccounted_last(&gf, entry_text) {
+                return Err(refuse(
+                    "redirect_gem_unrecognized_declaration",
+                    gem_uneditable_detail(
+                        dep,
+                        gemfile_name,
+                        &format!(
+                            "its last argument `{opaque}` is not a literal, so it may be an \
+                             options hash"
                         ),
-                    ));
-                }
+                    ),
+                ));
             }
             let original = gf[decl.start..decl.end].to_string();
             gf = declarations::with_source_option(&gf, decl, index_url);
@@ -25397,7 +25379,7 @@ mod tests {
     /// and a remedy, and neither file is touched.
     #[test]
     fn gemfile_declarations_that_cannot_take_the_option_are_refused_with_a_remedy() {
-        let cases: [(&str, &str, &str, &str); 12] = [
+        let cases: [(&str, &str, &str, &str); 14] = [
             (
                 "gem \"rack\", git: \"https://github.com/rack/rack\"",
                 "rack",
@@ -25457,6 +25439,18 @@ mod tests {
                 "rack",
                 "redirect_gem_unrecognized_declaration",
                 "its last line ends in the middle of an expression",
+            ),
+            (
+                "gem \"rack\", require: if ENV[\"X\"] then \"rack/x\" else \"rack\" end",
+                "rack",
+                "redirect_gem_unrecognized_declaration",
+                "the keyword `if` starts an expression among its arguments",
+            ),
+            (
+                "gem \"rack\", \"2.2.3\", :require => unless ENV[\"X\"] then false end",
+                "rack (= 2.2.3)",
+                "redirect_gem_unrecognized_declaration",
+                "the keyword `unless` starts an expression among its arguments",
             ),
             (
                 "%w[rack].each { |name| gem name }",

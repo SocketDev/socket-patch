@@ -69,6 +69,11 @@ const AFTER_B64: &str = "YWZ0ZXIK";
 /// A vendorable npm project: root package.json, a v3 package-lock with a
 /// registry-resolved left-pad entry, and the installed package.
 fn write_fixture(root: &Path) {
+    write_fixture_at(root, "1.3.0");
+}
+
+/// [`write_fixture`] with left-pad at `version`.
+fn write_fixture_at(root: &Path, version: &str) {
     std::fs::write(
         root.join("package.json"),
         r#"{ "name": "scan-vendor-test", "version": "0.0.0" }"#,
@@ -83,11 +88,11 @@ fn write_fixture(root: &Path) {
             "": {
                 "name": "scan-vendor-test",
                 "version": "0.0.0",
-                "dependencies": { "left-pad": "^1.3.0" }
+                "dependencies": { "left-pad": format!("^{version}") }
             },
             "node_modules/left-pad": {
-                "version": "1.3.0",
-                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+                "version": version,
+                "resolved": format!("https://registry.npmjs.org/left-pad/-/left-pad-{version}.tgz"),
                 "integrity": "sha512-orig==",
                 "license": "WTFPL"
             }
@@ -101,7 +106,7 @@ fn write_fixture(root: &Path) {
     std::fs::create_dir_all(&pkg).unwrap();
     std::fs::write(
         pkg.join("package.json"),
-        br#"{"name":"left-pad","version":"1.3.0"}"#,
+        serde_json::json!({ "name": "left-pad", "version": version }).to_string(),
     )
     .unwrap();
     std::fs::write(pkg.join("index.js"), BEFORE).unwrap();
@@ -110,16 +115,23 @@ fn write_fixture(root: &Path) {
 /// Mount discovery (batch), per-package search, and the full view for
 /// `uuid` on the mock server.
 async fn mount_patch_api(mock: &MockServer, uuid: &str) {
+    mount_patch_api_at(mock, uuid, "1.3.0").await;
+}
+
+/// [`mount_patch_api`] for left-pad at `version`.
+async fn mount_patch_api_at(mock: &MockServer, uuid: &str, version: &str) {
+    let purl = format!("pkg:npm/left-pad@{version}");
+    let purl = purl.as_str();
     let before_hash = git_sha256(BEFORE);
     let after_hash = git_sha256(AFTER);
     Mock::given(method("POST"))
         .and(path(format!("/v0/orgs/{ORG_SLUG}/patches/batch")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "packages": [{
-                "purl": PURL,
+                "purl": purl,
                 "patches": [{
                     "uuid": uuid,
-                    "purl": PURL,
+                    "purl": purl,
                     "tier": "free",
                     "cveIds": ["CVE-2026-0001"],
                     "ghsaIds": [],
@@ -133,12 +145,12 @@ async fn mount_patch_api(mock: &MockServer, uuid: &str) {
         .await;
     Mock::given(method("GET"))
         .and(path(format!(
-            "/v0/orgs/{ORG_SLUG}/patches/by-package/{ENCODED}"
+            "/v0/orgs/{ORG_SLUG}/patches/by-package/pkg%3Anpm%2Fleft-pad%40{version}"
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "patches": [{
                 "uuid": uuid,
-                "purl": PURL,
+                "purl": purl,
                 "publishedAt": "2026-01-01T00:00:00Z",
                 "description": "Vendor patch",
                 "license": "MIT",
@@ -151,7 +163,7 @@ async fn mount_patch_api(mock: &MockServer, uuid: &str) {
         .await;
     let archive_view = serde_json::json!({
         "uuid": uuid,
-        "purl": PURL,
+        "purl": purl,
         "publishedAt": "2026-01-01T00:00:00Z",
         "files": {
             "package/index.js": {
@@ -339,6 +351,86 @@ async fn scan_vendor_end_to_end_is_manifest_free() {
             .iter()
             .any(|e| e["action"] == "skipped" && e["errorCode"] == "already_vendored"),
         "re-run must be an already_vendored skip: {v2}"
+    );
+}
+
+/// A release whose prerelease part holds a `-` before a digit is vendored
+/// like any other. `npm version prerelease` writes `1.3.1-0`, and React
+/// publishes `19.0.0-rc-66855b96-20241106`. The lock readers know the
+/// package they are reading, so the tarball's file name is compared with
+/// the one the writer builds for it, never split by guess: the run's own
+/// VEX attests the patch, `vendor --check` verifies it, and a pruning scan
+/// keeps it. `1.3.0` and `1.3.1-rc.0` are the controls.
+#[tokio::test]
+async fn scan_vendor_keeps_a_digit_led_prerelease_vendored() {
+    let mut wrong: Vec<String> = Vec::new();
+    for version in [
+        "1.3.0",
+        "1.3.1-rc.0",
+        "1.3.1-0",
+        "2.0.0-beta-3",
+        "19.0.0-rc-66855b96-20241106",
+    ] {
+        let purl = format!("pkg:npm/left-pad@{version}");
+        let mock = MockServer::start().await;
+        mount_patch_api_at(&mock, UUID, version).await;
+        let tmp = tempfile::tempdir().unwrap();
+        write_fixture_at(tmp.path(), version);
+        let tgz = tmp
+            .path()
+            .join(format!(".socket/vendor/npm/{UUID}/left-pad-{version}.tgz"));
+        let wired = || {
+            std::fs::read_to_string(tmp.path().join("package-lock.json"))
+                .unwrap()
+                .contains(&format!(
+                    "file:.socket/vendor/npm/{UUID}/left-pad-{version}.tgz"
+                ))
+                && tgz.is_file()
+        };
+        let first_line = |text: &str| text.lines().next().unwrap_or_default().to_string();
+
+        // The scan vendors the package and attests it in the same run.
+        let (_, stdout, stderr) =
+            run_scan_vendor(tmp.path(), &mock.uri(), &["--vex", "out.vex.json"]);
+        let v: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("{version}: {e}: stdout={stdout}; stderr={stderr}"));
+        assert_eq!(v["summary"]["applied"], 1, "{version}: {v}");
+        assert!(wired(), "{version}: the scan wires the vendored tarball");
+        if v["status"] != "success" || v["vex"]["statements"] != 1 {
+            wrong.push(format!(
+                "{version}: scan --vex: status {}, {} statement(s), error {}",
+                v["status"], v["vex"]["statements"], v["error"]["message"]
+            ));
+        }
+
+        let (code, stdout, stderr) = run_cli_env(tmp.path(), &["vendor", "--check"], &[]);
+        let verified = format!("{purl}: committed artifact and wiring verified");
+        if code != 0 || !stdout.contains(&verified) {
+            wrong.push(format!(
+                "{version}: vendor --check: exit {code}: {}",
+                first_line(&format!("{stdout}{stderr}"))
+            ));
+        }
+
+        let (code, stdout, stderr) = run_scan_vendor(tmp.path(), &mock.uri(), &["--prune"]);
+        assert_eq!(code, 0, "{version}: stdout={stdout}; stderr={stderr}");
+        let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+        let removed: Vec<_> = with_action(&v, "removed")
+            .iter()
+            .map(|e| format!("{} ({})", e["purl"], e["errorCode"]))
+            .collect();
+        if !removed.is_empty() || !wired() {
+            wrong.push(format!(
+                "{version}: scan --prune: status {}, removed {removed:?}, still vendored: {}",
+                v["status"],
+                wired()
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a vendored prerelease was read back as another package:\n{}",
+        wrong.join("\n")
     );
 }
 

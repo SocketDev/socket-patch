@@ -2592,13 +2592,14 @@ async fn scan_project(
         };
 
     // Agent mode patches installed copies in place, and its apply step
-    // leaves alone a gem copy Bundler never loads for the project (another
+    // leaves alone a gem copy Bundler never loads for the project: another
     // project's gem in a `gem env` home, under an explicit or deployment
-    // `path`). A gem with no other copy is not installed for this project
-    // (#2313): it leaves the crawl here, so one the lock lists is found
-    // again below as lockfile-only, like a gem with no copy at all, and
-    // any other is no candidate, like a gem installed nowhere. Nothing
-    // here says whose the gem is, so no lock is needed. The purls are kept for
+    // `path` (#2313), and a registry copy of a gem the lock takes from a
+    // `GIT` or `PATH` section (#2560). A gem with no other copy is not
+    // installed for this project: it leaves the crawl here, so one a `GEM`
+    // section of the lock lists is found again below as lockfile-only,
+    // like a gem with no copy at all, and any other is no candidate, like
+    // a gem installed nowhere. The purls are kept for
     // the prune universe: the copies are on disk, and a record an earlier
     // release wrote for one must stay until `rollback` restores it.
     let unloaded_gems = if apply {
