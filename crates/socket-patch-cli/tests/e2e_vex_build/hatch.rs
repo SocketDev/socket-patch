@@ -584,6 +584,72 @@ fn hatch_toml_environment_dependency_vendored() {
     flow(Flavor::HatchTomlEnv, Mode::Vendored);
 }
 
+/// The project an existing-environment case runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// A `[project]` table; `six` is a project dependency.
+    Project,
+    /// `hatch.toml` and no `pyproject.toml`: Hatch only manages
+    /// environments for the directory.
+    HatchTomlAlone,
+    /// A `pyproject.toml` with no `[project]` table.
+    NoProjectTable,
+}
+
+impl Shape {
+    fn label(self) -> &'static str {
+        match self {
+            Shape::Project => "project",
+            Shape::HatchTomlAlone => "hatch.toml-alone",
+            Shape::NoProjectTable => "no-project-table",
+        }
+    }
+
+    /// The first Hatch release the case runs on.
+    fn since(self) -> (u32, u32) {
+        match self {
+            Shape::Project => (1, 0),
+            // Hatch 1.0 - 1.2 need a `pyproject.toml`.
+            Shape::HatchTomlAlone => (1, 3),
+            // The oldest release this was run on is 1.9.7.
+            Shape::NoProjectTable => (1, 9),
+        }
+    }
+
+    /// The project directory's name. Hatch names the environments of a
+    /// project with no `[project]` table after it, PEP 503-normalized.
+    fn dir(self) -> &'static str {
+        match self {
+            Shape::Project => "proj",
+            Shape::HatchTomlAlone | Shape::NoProjectTable => "Svc.Tools_Demo",
+        }
+    }
+
+    fn write(self, project: &Path) {
+        std::fs::create_dir_all(project).unwrap();
+        match self {
+            Shape::Project => {
+                std::fs::create_dir_all(project.join("app")).unwrap();
+                std::fs::write(project.join("app/__init__.py"), "").unwrap();
+                write_native(project, Flavor::Project);
+            }
+            Shape::HatchTomlAlone => std::fs::write(
+                project.join("hatch.toml"),
+                "[envs.default]\ndependencies = [\"six==1.16.0\"]\n",
+            )
+            .unwrap(),
+            // Hatch 1.9 refuses to install a project with no `[project]`
+            // table into its environment.
+            Shape::NoProjectTable => std::fs::write(
+                project.join("pyproject.toml"),
+                "[tool.hatch.envs.default]\nskip-install = true\n\
+                 dependencies = [\"six==1.16.0\"]\n",
+            )
+            .unwrap(),
+        }
+    }
+}
+
 /// #335: on a project whose Hatch env ALREADY exists (any developer
 /// checkout, a warm CI cache), Hatch keeps the upstream `six` on the next
 /// `hatch run`: pip, and uv before Hatch 1.16, never reinstall a present
@@ -593,15 +659,39 @@ fn hatch_toml_environment_dependency_vendored() {
 /// project root refuses to attest the unpatched env, and the named remedy
 /// (`hatch env remove default`) really yields the patched bytes, which vex
 /// then attests.
-fn existing_env_flow(mode: Mode) {
+fn existing_env_flow(mode: Mode, shape: Shape) {
     let Some(hatch) = hatch() else { return };
     let version = hatch.version.clone();
-    let what = format!("hatch {version} existing-env {}", mode.label());
+    if vtuple(&version) < shape.since() {
+        eprintln!("SKIP: Hatch {version} does not load {}", shape.label());
+        return;
+    }
+    let what = format!(
+        "hatch {version} existing-env {} {}",
+        shape.label(),
+        mode.label()
+    );
     let tmp = tempfile::tempdir().unwrap();
-    let project = tmp.path().join("proj");
-    std::fs::create_dir_all(project.join("app")).unwrap();
-    std::fs::write(project.join("app/__init__.py"), "").unwrap();
-    write_native(&project, Flavor::Project);
+    // From a directory with no `pyproject.toml` Hatch walks up to the
+    // nearest `pyproject.toml` or `setup.py` and manages that directory
+    // instead, so one left above the temp directory voids the case.
+    if shape == Shape::HatchTomlAlone {
+        let top = std::fs::canonicalize(tmp.path()).unwrap();
+        let marked =
+            |dir: &&Path| dir.join("pyproject.toml").is_file() || dir.join("setup.py").is_file();
+        if let Some(above) = top.ancestors().find(marked) {
+            skip_or_fail(
+                REQUIRED,
+                &format!(
+                    "{what}: {} holds a pyproject.toml or setup.py, which Hatch takes for the project",
+                    above.display()
+                ),
+            );
+            return;
+        }
+    }
+    let project = tmp.path().join(shape.dir());
+    shape.write(&project);
     let case_envs = hatch.case_env(&tmp.path().join("case"));
 
     // The env as a developer has it: created from PyPI, upstream six.
@@ -704,7 +794,7 @@ fn existing_env_flow(mode: Mode) {
     record(
         "hatch",
         &version,
-        &format!("existing-env/{}", mode.label()),
+        &format!("existing-env/{}/{}", shape.label(), mode.label()),
         "stale-warned",
         "pass",
     );
@@ -723,7 +813,7 @@ fn existing_env_flow(mode: Mode) {
     record(
         "hatch",
         &version,
-        &format!("existing-env/{}", mode.label()),
+        &format!("existing-env/{}/{}", shape.label(), mode.label()),
         "remedy-attested",
         "pass",
     );
@@ -732,13 +822,40 @@ fn existing_env_flow(mode: Mode) {
 #[test]
 #[ignore = "real Hatch + PyPI; run with --ignored (CI: SOCKET_PATCH_HATCH_E2E_REQUIRED=1)"]
 fn hatch_existing_env_hosted() {
-    existing_env_flow(Mode::Hosted);
+    existing_env_flow(Mode::Hosted, Shape::Project);
 }
 
 #[test]
 #[ignore = "real Hatch + PyPI; run with --ignored (CI: SOCKET_PATCH_HATCH_E2E_REQUIRED=1)"]
 fn hatch_existing_env_vendored() {
-    existing_env_flow(Mode::Vendored);
+    existing_env_flow(Mode::Vendored, Shape::Project);
+}
+
+/// #2534: Hatch manages environments for a directory with no `[project]`
+/// table, and stores them under a name it derives itself. socket-patch has
+/// to find the environment there, as it does for a named project.
+#[test]
+#[ignore = "real Hatch + PyPI; run with --ignored (CI: SOCKET_PATCH_HATCH_E2E_REQUIRED=1)"]
+fn hatch_existing_env_hatch_toml_alone_hosted() {
+    existing_env_flow(Mode::Hosted, Shape::HatchTomlAlone);
+}
+
+#[test]
+#[ignore = "real Hatch + PyPI; run with --ignored (CI: SOCKET_PATCH_HATCH_E2E_REQUIRED=1)"]
+fn hatch_existing_env_hatch_toml_alone_vendored() {
+    existing_env_flow(Mode::Vendored, Shape::HatchTomlAlone);
+}
+
+#[test]
+#[ignore = "real Hatch + PyPI; run with --ignored (CI: SOCKET_PATCH_HATCH_E2E_REQUIRED=1)"]
+fn hatch_existing_env_no_project_table_hosted() {
+    existing_env_flow(Mode::Hosted, Shape::NoProjectTable);
+}
+
+#[test]
+#[ignore = "real Hatch + PyPI; run with --ignored (CI: SOCKET_PATCH_HATCH_E2E_REQUIRED=1)"]
+fn hatch_existing_env_no_project_table_vendored() {
+    existing_env_flow(Mode::Vendored, Shape::NoProjectTable);
 }
 
 /// #505: a vendored scan run from a member of a Hatch 1.16+ workspace whose
