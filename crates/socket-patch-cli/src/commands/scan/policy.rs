@@ -576,7 +576,20 @@ impl ScanPolicy {
     /// already on a merged patch the filter wants follows the usual
     /// ranking alone: the preference neither trades it for the smaller
     /// patch nor holds it back from a better merged one.
-    pub(crate) fn select(&self, accessible: Vec<PatchSearchResult>) -> Offers {
+    ///
+    /// `not_downloadable` are the listed patches the tier filter took out.
+    /// None is selected. A recorded one among them is still the patch the
+    /// package is on, so the filter judges it as it judges a recorded patch
+    /// of the group: withheld, it gives way to the selection; wanted and
+    /// merged, it leaves the package to the usual ranking. The
+    /// classification then keeps it unless the selection supersedes it
+    /// ([`Offers::not_downloadable`]).
+    pub(crate) fn select_listed(
+        &self,
+        accessible: Vec<PatchSearchResult>,
+        not_downloadable: Vec<PatchSearchResult>,
+    ) -> Offers {
+        let not_downloadable = socket_patch_core::rollout::stage::group_by_purl(not_downloadable);
         let mut grouped: BTreeMap<String, Vec<PatchSearchResult>> = BTreeMap::new();
         {
             let report = self.report();
@@ -633,12 +646,25 @@ impl ScanPolicy {
             let recorded_at = recorded
                 .as_deref()
                 .and_then(|uuid| group.iter().position(|p| p.uuid == uuid));
+            // The recorded patch, when the account cannot download it,
+            // judged with the group: (withheld, wanted and merged).
+            let kept = recorded.as_deref().and_then(|uuid| {
+                let listed = not_downloadable.get(&purl)?;
+                let patch = listed.iter().find(|p| p.uuid == uuid)?;
+                let mut with = group.clone();
+                with.push(patch.clone());
+                let judged = self.policy.judge_offers(&with);
+                let last = with.len() - 1;
+                let withheld = judged.withheld[last].is_some();
+                Some((withheld, !withheld && !judged.sole_fix.contains(&last)))
+            });
             // The filter's one preference (empty without a filter): the
             // best-ranked admitted patch for the package's only needed
             // advisory alone. A package already on a wanted merged patch
             // is left to the usual ranking.
-            let on_wanted_merged =
-                recorded_at.is_some_and(|r| withheld[r].is_none() && !judged.sole_fix.contains(&r));
+            let on_wanted_merged = recorded_at
+                .is_some_and(|r| withheld[r].is_none() && !judged.sole_fix.contains(&r))
+                || kept.is_some_and(|(_, wanted_merged)| wanted_merged);
             let preferred = judged
                 .sole_fix
                 .iter()
@@ -693,9 +719,20 @@ impl ScanPolicy {
                     offers.withheld.insert((purl.clone(), offer.uuid.clone()));
                 }
             }
+            if let (Some((true, _)), Some(uuid)) = (kept, recorded) {
+                offers.withheld.insert((purl.clone(), uuid));
+            }
             offers.unfiltered.insert(purl, group);
         }
+        offers.not_downloadable = not_downloadable;
         offers
+    }
+
+    /// [`Self::select_listed`] for an account that can download every
+    /// listed patch.
+    #[cfg(test)]
+    pub(crate) fn select(&self, accessible: Vec<PatchSearchResult>) -> Offers {
+        self.select_listed(accessible, Vec::new())
     }
 
     /// The top-level `policy` block (4.7).
@@ -1344,6 +1381,63 @@ mod tests {
             let policy = filtered_policy("", &unreachable(CRIT), already);
             assert_eq!(policy.select(offered()).selected[ALPHA].uuid, B1);
         }
+    }
+
+    /// The patches the account cannot download are never selected, and
+    /// stay known as listed. The selection filter judges a recorded one
+    /// among them as it judges a recorded patch of the group.
+    #[test]
+    fn a_listed_patch_the_account_cannot_download_is_noted_not_selected() {
+        let paid = |uuid: &str, published: &str, advisories: &[(&str, &str)]| {
+            let mut patch = offer_published(uuid, published, advisories);
+            patch.tier = "paid".into();
+            patch
+        };
+        let on = "2024-01-01T00:00:00Z";
+        let merged = paid(A1, on, &[(CRIT, "critical"), (HIGH, "high")]);
+        let free = offer(B1, &[(CRIT, "critical")]);
+
+        for recorded in [None, Some(A1)] {
+            let policy = filtered_policy("", r#"{"version": 1}"#, recorded);
+            let offers = policy.select_listed(vec![free.clone()], vec![merged.clone()]);
+            assert_eq!(offers.selected[ALPHA].uuid, B1);
+            assert_eq!(offers.unfiltered[ALPHA].len(), 1);
+            assert_eq!(offers.not_downloadable[ALPHA][0].uuid, A1);
+            assert!(!offers.downloads(&merged) && offers.downloads(&free));
+            assert!(offers.withheld.is_empty(), "{recorded:?}");
+        }
+
+        // No advisory of the recorded patch needs a fix: it gives way,
+        // like a recorded patch the account can download.
+        let low = paid(A1, on, &[(LOW, "low")]);
+        for (recorded, withheld) in [(None, false), (Some(A1), true)] {
+            let policy = filtered_policy("", &unreachable(LOW), recorded);
+            let offers = policy.select_listed(vec![free.clone()], vec![low.clone()]);
+            let key = (ALPHA.to_string(), A1.to_string());
+            assert_eq!(offers.withheld.contains(&key), withheld, "{recorded:?}");
+        }
+
+        // One advisory needs a fix, and a free patch fixes it alone. A
+        // package on a merged patch that fixes it too follows the usual
+        // ranking, as with paid access: the newer merged patch is the
+        // selection, not the smaller patch the filter would prefer.
+        const C1: &str = "cccccccc-0000-4000-8000-000000000001";
+        let single = offer(B1, &[(HIGH, "high")]);
+        let newer = offer_published(
+            C1,
+            "2025-06-01T00:00:00Z",
+            &[(CRIT, "critical"), (HIGH, "high")],
+        );
+        let offered = || vec![single.clone(), newer.clone()];
+        for (recorded, selected) in [(None, B1), (Some(A1), C1)] {
+            let policy = filtered_policy("", &unreachable(CRIT), recorded);
+            let offers = policy.select_listed(offered(), vec![merged.clone()]);
+            assert_eq!(offers.selected[ALPHA].uuid, selected, "{recorded:?}");
+        }
+        let with_access = filtered_policy("", &unreachable(CRIT), Some(A1));
+        let mut all = offered();
+        all.push(merged.clone());
+        assert_eq!(with_access.select(all).selected[ALPHA].uuid, C1);
     }
 
     /// The severity floor judges the whole patch, as without a filter: an
