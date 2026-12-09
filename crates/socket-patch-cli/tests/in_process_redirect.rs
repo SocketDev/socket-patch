@@ -6261,7 +6261,8 @@ async fn pnpm_rollback_keeps_tarball_under_workspace_include_tarball_url() {
 /// pnpm 11+ records a config dependency bare in the env lockfile document
 /// even under `lockfileIncludeTarballUrl`, so a rollback of a pin in both
 /// documents gives the project entry its `tarball:` back and leaves the env
-/// entry bare.
+/// entry bare. Only a release before #2592 pinned the env document, so
+/// its pin is written here by hand, as that release wrote it.
 #[tokio::test]
 #[serial]
 async fn pnpm_rollback_keeps_the_env_document_bare_under_include_tarball_url() {
@@ -6289,13 +6290,23 @@ async fn pnpm_rollback_keeps_the_env_document_bare_under_include_tarball_url() {
         "packages:\n  - '.'\nlockfileIncludeTarballUrl: true\n",
     )
     .unwrap();
-    let pinned_twice = |root: &Path| {
-        let lock = std::fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
-        lock.matches("patch.test").count()
-    };
+    let lock_path = tmp.path().join("pnpm-lock.yaml");
     let env = run_redirect_subprocess(tmp.path(), &server.uri());
     assert_eq!(vlt_hosted_common::redirected(&env), 1, "{env:#}");
-    assert_eq!(pinned_twice(tmp.path()), 2, "both documents are pinned");
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert_eq!(
+        lock.matches("patch.test").count(),
+        1,
+        "the scan pins the project document only: {lock}"
+    );
+    let pin = lock.lines().find(|line| line.contains("patch.test"));
+    let both = lock.replacen(
+        "    resolution: {integrity: sha512-UPSTREAMupstream==}",
+        pin.unwrap(),
+        1,
+    );
+    assert_eq!(both.matches("patch.test").count(), 2, "{both}");
+    std::fs::write(&lock_path, both).unwrap();
     let (code, env) = rollback_json(tmp.path(), &server);
     assert_eq!(code, Some(0), "rollback: {env:#}");
     assert_eq!(

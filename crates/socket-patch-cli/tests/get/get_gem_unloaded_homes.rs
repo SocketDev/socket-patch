@@ -246,3 +246,54 @@ async fn leftover_registry_copy_of_a_git_gem_is_not_patched() {
     assert_eq!(project.manifest_purls(), vec![RACK.record()]);
     assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
 }
+
+// ── A leftover copy of a version the lock moved off (#2565) ─────────────
+
+/// The lock moved `rack` to 3.2.0, and the 3.1.0 copy is still in the
+/// project's Bundler path (`bundle install` leaves it there). Bundler
+/// loads 3.2.0. An advisory skips the old version as not installed, and
+/// an exact purl is recorded with the skip that names the version the
+/// lock resolves: neither writes the leftover copy. On `main` each
+/// patched it and reported success.
+#[tokio::test]
+async fn leftover_copy_of_a_replaced_version_is_not_patched() {
+    let project = GemProject::new(&["colorize (1.1.0)", "rack (3.2.0)"]);
+    stage_gem(
+        &project.store(),
+        "colorize",
+        "1.1.0",
+        b"module Colorize\nend\n",
+    );
+    stage_gem(&project.store(), "rack", "3.2.0", b"module Rack\nend\n");
+    let leftover = stage_gem(&project.store(), RACK.name, RACK.version, &RACK.before());
+    let mock = MockServer::start().await;
+    RACK.mount(&mock).await;
+
+    let (code, stdout, stderr) = get(&project, &mock.uri(), RACK.ghsa, &["--json"]);
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert!(event_purls(&env, "applied").is_empty(), "envelope: {env}");
+    assert_eq!(view_gets(&mock, RACK.uuid).await, 0);
+    assert_eq!(project.manifest_purls(), Vec::<String>::new());
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
+
+    let (code, stdout, stderr) = get(&project, &mock.uri(), &RACK.purl(), &["--json"]);
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert!(event_purls(&env, "applied").is_empty(), "envelope: {env}");
+    assert!(
+        has_event(
+            &env,
+            "skipped",
+            "gem_other_project_copy_skipped",
+            &RACK.record()
+        ),
+        "envelope: {env}"
+    );
+    assert!(
+        stdout.contains("the project's lock resolves rack at 3.2.0"),
+        "the skip must name the locked version.\nenvelope: {env}"
+    );
+    assert_eq!(project.manifest_purls(), vec![RACK.record()]);
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
+}

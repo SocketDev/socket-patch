@@ -7107,6 +7107,16 @@ fn pipenv_pylock_refusal(path: &str, dep: &DepOverride) -> RewriteWarning {
     }
 }
 
+/// The hosted pnpm warnings about a release the env document of a lock
+/// holds (#2592). They speak of that document, whatever the run did with
+/// the project's own entry, and their wording ("config", "registry",
+/// "patch") can read as another package's name, so a caller that looks
+/// for the warning that explains a package's refusal skips them.
+pub const PNPM_ENV_DOCUMENT_WARNINGS: [&str; 2] = [
+    crate::formats::pnpm::hosted::CONFIG_DEPENDENCY_UNPATCHED,
+    crate::formats::pnpm::hosted::CONFIG_DEPENDENCY_PINNED,
+];
+
 /// The hosted uv advisories for the two wiring shapes uv before 0.5.5 does
 /// not honour (#1569). They accompany a pin that landed, so a caller that
 /// counts or explains refusals skips them.
@@ -25373,6 +25383,69 @@ mod tests {
             assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.edits);
             assert_eq!((again, relocked), (out, locked));
         }
+    }
+
+    /// #2614: Ruby that prints a message with an apostrophe above a
+    /// declaration (a `%( … )` string or a heredoc after a command call)
+    /// hides nothing below it: the declaration gains the option, a
+    /// transitive gem gets its line, and a `gem` line in the message is
+    /// text.
+    #[test]
+    fn gemfile_below_a_printed_message_is_read_as_ruby_reads_it() {
+        let direct = gem_lock_resolving(&[("rack", "2.2.3", &[])], &["rack (= 2.2.3)"]);
+        let transitive = gem_lock_resolving(
+            &[
+                ("rack", "2.2.3", &[]),
+                ("sinatra", "2.1.0", &["rack (~> 2.2)"]),
+            ],
+            &["sinatra"],
+        );
+        for head in [
+            "puts %(Don't run bundler as root)\n",
+            "warn <<MSG\nDon't run bundler as root\nMSG\n",
+            "puts <<MSG\ngem \"rack\", path: \"../rack\"\nMSG\n",
+        ] {
+            let gemfile =
+                format!("source \"https://rubygems.org\"\n\n{head}gem \"rack\", \"2.2.3\"\n");
+            let (out, locked, r) = gem_redirect(&gemfile, &direct, gem_override("rack", "2.2.3"));
+            assert_eq!(
+                out,
+                format!(
+                    "source \"https://rubygems.org\"\n\n{head}gem \"rack\", \"2.2.3\", source: \"{GEM_TEST_URL}\"\n"
+                ),
+                "{head:?}: {:?}",
+                r.warnings
+            );
+            assert!(locked.contains("  rack (= 2.2.3)!\n"), "{head:?}: {locked}");
+
+            let gemfile = format!("source \"https://rubygems.org\"\n\n{head}gem \"sinatra\"\n");
+            let (out, locked, r) =
+                gem_redirect(&gemfile, &transitive, gem_override("rack", "2.2.3"));
+            assert_eq!(
+                out,
+                format!(
+                    "{gemfile}\ngem \"rack\", \"2.2.3\", source: \"{GEM_TEST_URL}\", require: false \
+                     # added by socket-patch (transitive dependency)\n"
+                ),
+                "{head:?}: {:?}",
+                r.warnings
+            );
+            assert!(locked.contains("  rack (= 2.2.3)!\n"), "{head:?}: {locked}");
+        }
+
+        // An `end` in a heredoc does not close the `source … do` block the
+        // declaration stands in: the block still refuses it.
+        let gemfile = "source \"https://rubygems.org\"\n\nsource \"https://gems.example.com\" do\n  puts <<MSG\nthe end\nMSG\n  gem \"rack\", \"2.2.3\"\nend\n";
+        let (out, locked, r) = gem_redirect(gemfile, &direct, gem_override("rack", "2.2.3"));
+        assert!(r.files.is_empty() && r.edits.is_empty(), "{:?}", r.files);
+        assert_eq!((out.as_str(), locked.as_str()), (gemfile, direct.as_str()));
+        assert!(
+            r.warnings[0]
+                .detail
+                .contains("inside a `source … do` block"),
+            "{:?}",
+            r.warnings
+        );
     }
 
     /// A declaration that cannot take the option is refused with the reason

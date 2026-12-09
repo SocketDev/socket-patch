@@ -1239,6 +1239,359 @@ async fn pnpm11_zero_touch_frozen_install_lands_patched_bytes_via_auto_trust_con
     assert_fixture_manifestless_vex(&fx, &fresh, "pnpm11 zero-touch");
 }
 
+// ── a patched config dependency (#2592) ─────────────────────────────────
+
+/// A project whose patched release is a pnpm config dependency, made by
+/// the real pnpm, with the patch API and the hosted tarball mounted.
+struct ConfigDependencyFixture {
+    tmp: tempfile::TempDir,
+    proj: PathBuf,
+    server: MockServer,
+    hosted_url: String,
+    /// The published `index.js`, and the patch's.
+    orig: Vec<u8>,
+    patched: Vec<u8>,
+    lock_before: String,
+}
+
+/// How the project of a [`ConfigDependencyFixture`] holds the release
+/// besides as a config dependency.
+#[derive(Clone, Copy, PartialEq)]
+enum ConfigShape {
+    /// A dependency of the project too: an entry in both documents.
+    AlsoADependency,
+    /// Installed with no dependency: an empty project document.
+    ConfigOnly,
+    /// `pnpm add --config` and nothing else: the env document, its closing
+    /// `---`, and no project document at all.
+    NothingInstalled,
+}
+
+/// Where pnpm installs a config dependency.
+fn config_copy() -> PathBuf {
+    Path::new("node_modules").join(".pnpm-config").join(DEP)
+}
+
+/// The env document of a two-document lock: everything before the second
+/// `---` line.
+fn env_document(lock: &str) -> &str {
+    let end = lock[3..].find("\n---\n").expect("a two-document lock") + 3;
+    &lock[..end]
+}
+
+fn output_text(out: &Output) -> String {
+    format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// `pnpm add --config left-pad@1.3.0` in a new project of `shape`.
+/// `None` = skip (message already printed).
+async fn config_dependency_project(
+    pm: &str,
+    tag: &str,
+    shape: ConfigShape,
+) -> Option<ConfigDependencyFixture> {
+    if !has_corepack_pm(pm) {
+        println!("SKIP {tag}: `corepack {pm}` unavailable");
+        return None;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let dependencies = if shape == ConfigShape::AlsoADependency {
+        format!(r#", "dependencies": {{ "{DEP}": "{DEP_VERSION}" }}"#)
+    } else {
+        String::new()
+    };
+    std::fs::write(
+        proj.join("package.json"),
+        format!(
+            r#"{{ "name": "config-dependency", "version": "0.0.0", "private": true{dependencies} }}"#
+        ),
+    )
+    .unwrap();
+    // The fixture, as a user makes it: the project's install, then the
+    // config dependency (network allowed here, private store).
+    let store = format!("--store-dir={}", tmp.path().join("store-fixture").display());
+    let release = format!("{DEP}@{DEP_VERSION}");
+    let mut steps = vec![vec!["add", "--config", &release, &store]];
+    if shape != ConfigShape::NothingInstalled {
+        steps.insert(0, vec!["install", &store]);
+    }
+    for args in steps {
+        let out = corepack_with_retries(&proj, pm, &args, true);
+        if !out.status.success() {
+            let said = format!(
+                "fixture `{pm} {}` failed.\n{}",
+                args.join(" "),
+                output_text(&out)
+            );
+            assert!(!pnpm_required(), "{tag}: {said}");
+            println!("SKIP {tag}: {said}");
+            return None;
+        }
+    }
+    let orig = std::fs::read(proj.join(config_copy()).join("index.js"))
+        .expect("the installed config dependency");
+    let patched: Vec<u8> = [MARKER.as_bytes(), orig.as_slice()].concat();
+    let tgz = make_tgz_from_installed(&proj.join(config_copy()), &patched);
+    let sri = format!("sha512-{}", sha512_sri_b64(&tgz));
+
+    let server = MockServer::start().await;
+    let hosted_url = hosted_url_for(&server.uri());
+    mount_api_mocks(
+        &server,
+        &hosted_url,
+        &sri,
+        &compute_git_sha256_from_bytes(&orig),
+        &compute_git_sha256_from_bytes(&patched),
+    )
+    .await;
+    mount_tarball_route(&server, tgz).await;
+
+    let lock_before = std::fs::read_to_string(proj.join("pnpm-lock.yaml")).unwrap();
+    assert!(
+        lock_before.starts_with("---\n") && env_document(&lock_before).contains(&release),
+        "{tag}: {pm} must lock the config dependency in an env document:\n{lock_before}"
+    );
+    assert_eq!(
+        lock_before.ends_with("\n---\n"),
+        shape == ConfigShape::NothingInstalled,
+        "{tag}: only a project with nothing installed has no project document:\n{lock_before}"
+    );
+    Some(ConfigDependencyFixture {
+        tmp,
+        proj,
+        server,
+        hosted_url,
+        orig,
+        patched,
+        lock_before,
+    })
+}
+
+impl ConfigDependencyFixture {
+    fn lock(&self) -> String {
+        std::fs::read_to_string(self.proj.join("pnpm-lock.yaml")).unwrap()
+    }
+
+    /// `scan --mode hosted`, which must exit 0: its envelope.
+    fn scan(&self, tag: &str) -> serde_json::Value {
+        let (code, stdout, stderr) =
+            run_hosted(HostedDriver::Scan, &self.proj, &self.server.uri(), &[]);
+        assert_eq!(
+            code, 0,
+            "{tag}: scan --mode hosted failed.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        let env = parse_envelope(&stdout);
+        assert_eq!(env["status"], "success", "{tag}: {env:#}");
+        env
+    }
+
+    /// A fresh checkout of what is committed, installed frozen from an
+    /// empty store with the registry reachable (pnpm fetches the config
+    /// dependency, and the metadata it checks it against, from there). The
+    /// install must succeed and the config copy hold the published bytes;
+    /// `said` is what the scan reported, for the failure message.
+    fn frozen_install(&self, pm: &str, label: &str, said: &serde_json::Value) -> PathBuf {
+        let fresh = self.tmp.path().join(format!("fresh-{label}"));
+        std::fs::create_dir_all(&fresh).unwrap();
+        for file in ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"] {
+            std::fs::copy(self.proj.join(file), fresh.join(file))
+                .unwrap_or_else(|e| panic!("{label}: {file}: {e}"));
+        }
+        if self.proj.join(".socket").is_dir() {
+            fs_tree::copy_tree(&self.proj.join(".socket"), &fresh.join(".socket"));
+        }
+        let store = format!(
+            "--store-dir={}",
+            self.tmp.path().join(format!("store-{label}")).display()
+        );
+        let install =
+            corepack_with_retries(&fresh, pm, &["install", "--frozen-lockfile", &store], true);
+        assert!(
+            install.status.success(),
+            "{label}: `{pm} install --frozen-lockfile` must accept what the hosted scan left.\n\
+             {}\nthe scan said:\n{said:#}",
+            output_text(&install)
+        );
+        assert_eq!(
+            std::fs::read(fresh.join(config_copy()).join("index.js")).unwrap(),
+            self.orig,
+            "{label}: the config copy holds the published bytes"
+        );
+        fresh
+    }
+
+    fn assert_project_copy_patched(&self, fresh: &Path, label: &str) {
+        assert_eq!(
+            std::fs::read(fresh.join("node_modules").join(DEP).join("index.js")).unwrap(),
+            self.patched,
+            "{label}: the project's copy holds the patched bytes"
+        );
+    }
+}
+
+/// A PATCHED RELEASE THAT IS A pnpm CONFIG DEPENDENCY, against a real pnpm.
+/// pnpm 11 and 12 lock a project's config dependencies in a first document
+/// of `pnpm-lock.yaml` (the env document) and install them into
+/// `node_modules/.pnpm-config`. Since 11.28.5 and 12.10.0 pnpm checks each
+/// one's tarball against the registry's metadata before it runs anything
+/// (`ERR_PNPM_BAD_CONFIG_DEP`), and `trustLockfile` does not turn that
+/// check off. So a hosted scan leaves the env document as pnpm wrote it:
+///
+/// * with the release in the project document too
+///   ([`ConfigShape::AlsoADependency`]), the project's entry is pinned and
+///   a warning names the config copy;
+/// * with the release a config dependency only, nothing is pinned and the
+///   patch is skipped, with the same warning, whether pnpm wrote a project
+///   document after the env document or not;
+/// * and a fresh checkout then installs frozen, the project's copy holding
+///   the patched bytes and the config copy the published ones.
+async fn config_dependency_stays_on_the_registry(pm: &str, tag: &str, shape: ConfigShape) {
+    let Some(fx) = config_dependency_project(pm, tag, shape).await else {
+        return;
+    };
+    let project_dependency = shape == ConfigShape::AlsoADependency;
+    let env = fx.scan(tag);
+    // What matters first: pnpm still runs over what the scan left.
+    let fresh = fx.frozen_install(pm, tag, &env);
+    if project_dependency {
+        fx.assert_project_copy_patched(&fresh, tag);
+    }
+
+    // And the scan says what it left.
+    let lock = fx.lock();
+    assert_eq!(
+        env_document(&lock),
+        env_document(&fx.lock_before),
+        "{tag}: the env document is pnpm's, byte for byte"
+    );
+    assert_eq!(
+        warning_codes(&env)
+            .iter()
+            .filter(|code| code.contains("config_dependency"))
+            .collect::<Vec<_>>(),
+        ["redirect_pnpm_config_dependency_unpatched"],
+        "{tag}: the config copy must be named: {env:#}"
+    );
+    if project_dependency {
+        assert_eq!(env["summary"]["applied"], 1, "{tag}: {env:#}");
+        assert!(
+            lock.contains(&format!("tarball: {}", fx.hosted_url)),
+            "{tag}: the project document is pinned:\n{lock}"
+        );
+    } else {
+        assert_eq!(env["summary"]["applied"], 0, "{tag}: {env:#}");
+        assert_eq!(lock, fx.lock_before, "{tag}: nothing to pin");
+        let skipped = env["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "skipped" && e["purl"] == PURL);
+        assert!(skipped, "{tag}: the patch is reported as skipped: {env:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm11_config_dependency_stays_on_the_registry() {
+    let shape = ConfigShape::AlsoADependency;
+    config_dependency_stays_on_the_registry(PNPM_TERTIARY, "pnpm11-config-dep", shape).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm12_config_dependency_stays_on_the_registry() {
+    let shape = ConfigShape::AlsoADependency;
+    config_dependency_stays_on_the_registry(PNPM_NAMED_REGISTRY, "pnpm12-config-dep", shape).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm11_config_only_dependency_is_skipped() {
+    let shape = ConfigShape::ConfigOnly;
+    config_dependency_stays_on_the_registry(PNPM_TERTIARY, "pnpm11-config-only", shape).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm12_config_dependency_with_nothing_installed_is_skipped() {
+    let shape = ConfigShape::NothingInstalled;
+    config_dependency_stays_on_the_registry(PNPM_NAMED_REGISTRY, "pnpm12-config-lone", shape).await;
+}
+
+/// A lock a release before #2592 scanned: the env document's entry is
+/// pinned to the hosted patch as well. The scan does not take the pin
+/// out, and says so (`redirect_pnpm_config_dependency_pinned`), naming
+/// the rollback that does. Followed to its end, that remedy (the rollback
+/// it names, then the scan again) leaves a project pnpm installs.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+#[ignore = "wall-bound real-pnpm installs (~30s); runs on all 3 OSes as an e2e CI matrix leg"]
+async fn pnpm11_config_dependency_pinned_by_an_earlier_release_names_its_rollback() {
+    let (pm, tag) = (PNPM_TERTIARY, "pnpm11-config-dep-pinned");
+    let Some(fx) = config_dependency_project(pm, tag, ConfigShape::AlsoADependency).await else {
+        return;
+    };
+    // The earlier release's lock: both documents' entries pinned alike.
+    fx.scan(tag);
+    let lock = fx.lock();
+    let line_with = |text: &str, needle: &str| -> String {
+        let line = text.lines().find(|line| line.contains(needle));
+        line.unwrap_or_else(|| panic!("{tag}: no `{needle}` line in:\n{text}"))
+            .to_string()
+    };
+    let upstream = line_with(env_document(&fx.lock_before), "resolution:");
+    let pinned = line_with(&lock, &fx.hosted_url);
+    let earlier = lock.replacen(&upstream, &pinned, 1);
+    assert!(
+        env_document(&earlier).contains(&fx.hosted_url),
+        "{tag}: the fixture pins the env document:\n{earlier}"
+    );
+    std::fs::write(fx.proj.join("pnpm-lock.yaml"), &earlier).unwrap();
+
+    let env = fx.scan(tag);
+    assert_eq!(fx.lock(), earlier, "{tag}: the scan leaves the pin");
+    let remedy = format!("socket-patch rollback {PURL}");
+    let named = env["warnings"].as_array().unwrap().iter().any(|w| {
+        w["code"] == "redirect_pnpm_config_dependency_pinned"
+            && w["detail"].as_str().is_some_and(|d| d.contains(&remedy))
+    });
+    assert!(named, "{tag}: the pin and its rollback are named: {env:#}");
+
+    // The remedy, as printed.
+    let unwind = unwind_env(&fx.server, &fx.lock_before).await;
+    let (code, stdout, stderr) =
+        run_socket_env(&fx.proj, &["rollback", PURL, "--yes", "--json"], &unwind);
+    assert_eq!(code, 0, "{tag}: {remedy} failed: {stdout}\n{stderr}");
+    assert_eq!(
+        fx.lock(),
+        fx.lock_before,
+        "{tag}: both entries are restored"
+    );
+
+    let env = fx.scan(tag);
+    assert_eq!(
+        env_document(&fx.lock()),
+        env_document(&fx.lock_before),
+        "{tag}: the scan after the rollback leaves the env document alone"
+    );
+    assert!(
+        !warning_codes(&env).contains(&"redirect_pnpm_config_dependency_pinned".to_string()),
+        "{tag}: {env:#}"
+    );
+    let fresh = fx.frozen_install(pm, tag, &env);
+    fx.assert_project_copy_patched(&fresh, tag);
+}
+
 // ── the registry route, against a real pnpm ─────────────────────────────
 
 /// A synthetic package of the registry-route legs: its name, and the

@@ -28,6 +28,7 @@ mod check_verifies_installed_tree;
 mod cli_gem_variant_mismatch_policy;
 mod e2e_safety_advisories;
 mod gem_bootsnap_stale_cache;
+mod gem_other_platform_record;
 mod gem_patch_update_qualified;
 mod gem_stale_bundler_plugin;
 mod gem_unmatched_copy_reporting;

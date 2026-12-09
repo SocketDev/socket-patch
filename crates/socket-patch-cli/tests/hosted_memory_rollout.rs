@@ -622,6 +622,115 @@ async fn memory_counts_a_committed_manifest_vendor_entry_or_pin_as_recorded() {
     );
 }
 
+/// A lock pins a paid patch and the caller cannot download paid patches.
+/// The lookup still lists the pinned patch, so the engine moves the
+/// package only to a patch that outranks it: a free patch for one of its
+/// two advisories leaves the lock as it is.
+#[tokio::test]
+async fn memory_keeps_the_pin_of_a_paid_patch_without_paid_access() {
+    const PAID: &str = "99999999-3333-4333-8333-999999999999";
+    let name = "mem-e";
+    let free = uuid(name);
+    let advisory = |i: usize, severity: &str| {
+        (
+            format!("GHSA-{name}-{i}"),
+            json!({ "cves": [], "summary": "s", "severity": severity, "description": "d" }),
+        )
+    };
+    let record = |uuid: &str, tier: &str, published: &str, advisories: Vec<(String, Value)>| {
+        let vulnerabilities: serde_json::Map<String, Value> = advisories.into_iter().collect();
+        json!({
+            "uuid": uuid, "purl": purl(name), "publishedAt": published,
+            "description": name, "license": "MIT", "tier": tier,
+            "vulnerabilities": vulnerabilities,
+        })
+    };
+    let listed = json!([
+        record(
+            PAID,
+            "paid",
+            "2026-03-01T00:00:00Z",
+            vec![advisory(0, "critical"), advisory(1, "high")],
+        ),
+        record(
+            &free,
+            "free",
+            "2026-01-01T00:00:00Z",
+            vec![advisory(0, "critical")]
+        ),
+    ]);
+    let batch = |uuid: &str, tier: &str| {
+        json!({
+            "uuid": uuid, "purl": purl(name), "tier": tier, "cveIds": [],
+            "ghsaIds": [format!("GHSA-{name}-0")], "severity": "critical", "title": name
+        })
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/batch")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "packages": [{
+                "purl": purl(name),
+                "patches": [batch(PAID, "paid"), batch(&free, "free")],
+            }],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            "^/v0/orgs/{ORG}/patches/by-package/.+$"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "patches": listed, "canAccessPaidPatches": false })),
+        )
+        .mount(&server)
+        .await;
+    let forbidden = json!({
+        "status": "forbidden", "url": null, "purl": null,
+        "artifacts": [], "registryOverride": null
+    });
+    let granted = json!({
+        "status": "granted", "url": url(name), "purl": null,
+        "artifacts": [{ "kind": "tarball", "url": url(name),
+            "integrity": { "sha512": format!("sha512-PATCHED{name}==") } }],
+        "registryOverride": null
+    });
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG}/patches/package")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": { PAID: forbidden, free.as_str(): granted }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^/v0/orgs/{ORG}/patches/view/.+$")))
+        .respond_with(View)
+        .mount(&server)
+        .await;
+
+    let mut files = BTreeMap::new();
+    lock(&mut files, "", &[name]);
+    let pinned_to_paid = String::from_utf8(files["package-lock.json"].clone())
+        .unwrap()
+        .replace(
+            &format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+            &url(name).replace(&free, PAID),
+        );
+    assert!(pinned_to_paid.contains(PAID));
+    files.insert("package-lock.json".into(), pinned_to_paid.into_bytes());
+
+    let mem = memory(&server, &files, options(None)).await;
+
+    let changed: Vec<&str> = mem.changed_files.iter().map(|f| f.path.as_str()).collect();
+    assert!(
+        changed.is_empty(),
+        "the lock still pins the paid patch; changed {changed:?}"
+    );
+    assert_eq!(mem.rollout["counts"]["upgrade"], 0, "{:#}", mem.rollout);
+}
+
 #[tokio::test]
 async fn memory_defers_new_rows_when_the_reference_lookup_fails_under_a_cap() {
     let server = MockServer::start().await;
