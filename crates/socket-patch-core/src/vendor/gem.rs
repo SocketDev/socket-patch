@@ -518,7 +518,7 @@ pub async fn gem_vendor_target_preflight(
     plan_gemfile_wiring(&gemfile_text, &lock_text, &name, &version, &copy_rel)
         .and_then(|plan| {
             let after = apply_gemfile_plan(&gemfile_text, &plan);
-            gemspec_merge_refusal(project_root, &after, &lock_text, &name, &version)
+            gemspec_merge_refusal(project_root, &plan, &after, &lock_text, &name, &version)
                 .map_or(Ok(()), Err)
         })
         .err()
@@ -1177,6 +1177,7 @@ fn gem_edits(
     let project_root = prelude.gemfile_path.parent().unwrap_or(Path::new("."));
     if let Some(detail) = gemspec_merge_refusal(
         project_root,
+        &plan,
         &apply_gemfile_plan(&prelude.gemfile_text, &plan),
         &prelude.lock_text,
         name,
@@ -4135,9 +4136,13 @@ fn lock_record_lines(edit: &LockEdit) -> (Vec<String>, Vec<String>) {
 /// installs frozen: the refusal names that remedy, also when the gemspec
 /// could not be read (#2548: a development dependency declared through a
 /// loop may be on any gem). An unreadable gemspec refuses nothing where
-/// the lock answers for it ([`lock_rules_out_a_merge`]).
+/// the lock answers for it ([`lock_rules_out_a_merge`]), nor a patch
+/// update of a gem that is vendored already ([`GemfilePlan::RewireOurs`]):
+/// the update keeps the gem's version, and so the requirement the pair
+/// already has.
 fn gemspec_merge_refusal(
     project_root: &Path,
+    plan: &GemfilePlan,
     gemfile_after: &str,
     lock: &str,
     name: &str,
@@ -4159,8 +4164,15 @@ fn gemspec_merge_refusal(
              `gemspec` in the Gemfile (bundler then keeps its own requirement), or use hosted \
              mode"
         )),
-        // The gemspec did not say, but the lock may.
-        Err(_) if lock_rules_out_a_merge(lock, name, version) => None,
+        // The gemspec did not say. A patch update of a gem this backend
+        // already vendored writes the requirement the pair has, so it
+        // makes no pair worse; for any other plan the lock may answer.
+        Err(_)
+            if matches!(plan, GemfilePlan::RewireOurs { .. })
+                || lock_rules_out_a_merge(lock, name, version) =>
+        {
+            None
+        }
         Err(why) => Some(format!(
             "cannot tell whether bundler 2.7+ merges a gemspec development dependency on \
              `{name}` into the vendored requirement ({why}), so a frozen install of the \
@@ -6624,6 +6636,28 @@ mod tests {
                 .unwrap();
             assert!(wired.contains("\n  rack (= 3.2.6)!\n"), "{wired}");
         }
+
+        // A patch update of that vendored transitive gem (a new uuid for
+        // the same version) keeps the requirement the pair has: the lock
+        // entry is the backend's own `rack (= 3.2.6)!` now, and the update
+        // is not refused for a gemspec that cannot be read.
+        let (_tmp, root, installed, blobs, record) = fixture(transitive, &transitive_lock).await;
+        tokio::fs::write(root.join("mylib.gemspec"), specs[1])
+            .await
+            .unwrap();
+        let (first, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(first.success, "vendor failed: {:?}", first.error);
+        let mut update = record.clone();
+        update.uuid = UUID2.to_string();
+        let (second, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &update, false).await);
+        assert!(second.success, "patch update failed: {:?}", second.error);
+        let rewired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+        assert!(
+            rewired.contains(UUID2) && !rewired.contains(UUID),
+            "{rewired}"
+        );
 
         // A gem the Gemfile itself pins to the vendored requirement, as
         // the lock bundler wrote says: the pin changes nothing a

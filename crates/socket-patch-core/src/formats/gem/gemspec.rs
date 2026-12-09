@@ -241,7 +241,7 @@ pub(crate) fn dev_dependency_requirements(
     // The first call that may declare any gem.
     let mut undecided: Option<String> = None;
     for (n, (i, text, code)) in lines.iter().enumerate() {
-        for after in dev_calls(code) {
+        for (after, plain) in dev_calls(code) {
             // Every literal spelling [`literal`] reads: quoted, or `%q` with
             // any of its bracket pairs.
             let mentions = [
@@ -263,7 +263,13 @@ pub(crate) fn dev_dependency_requirements(
                     .iter()
                     .map(|(_, _, code)| code.trim())
                     .filter(|code| !code.is_empty());
-                match first_argument(after, following) {
+                // A sent name's arguments follow the string or symbol: its
+                // gem is never read.
+                let named = match plain {
+                    true => first_argument(after, following),
+                    false => None,
+                };
+                match named {
                     // Another gem's call, as far as it was read.
                     Some(name) if name != gem => {}
                     Some(_) => return Err(unreadable()),
@@ -303,14 +309,15 @@ pub(crate) fn dev_dependency_requirements(
 const CALL: &str = "add_development_dependency";
 
 /// Every mention of `add_development_dependency` on one line of code
-/// that may be a call: the text that follows the name, a call's
-/// arguments first. Each whole-word mention counts, wherever it stands: a
+/// that may be a call: the text that follows the name, and whether the
+/// name stands plain (a call's arguments then come first) or as a string
+/// or a symbol. Each whole-word mention counts, wherever it stands: a
 /// string or a symbol may be sent (`s.send(:add_development_dependency,
 /// n)`), and a line cannot always say what is inside a string, so a
 /// mention that declares nothing costs a refusal, never a missed
 /// dependency. The one mention that is no call is the symbol a
 /// `respond_to?` test asks about.
-fn dev_calls(code: &str) -> Vec<&str> {
+fn dev_calls(code: &str) -> Vec<(&str, bool)> {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     code.match_indices(CALL)
         .filter_map(|(at, _)| {
@@ -323,7 +330,7 @@ fn dev_calls(code: &str) -> Vec<&str> {
                 let b = b.strip_suffix('(').unwrap_or(b).trim_end();
                 b.ends_with("respond_to?")
             });
-            (!asked).then_some(after)
+            (!asked).then_some((after, !before.ends_with(['"', '\'', ':'])))
         })
         .collect()
 }
@@ -715,6 +722,9 @@ mod tests {
             "s.__send__(:add_development_dependency, \"rack\", \">= 3\")\n",
             "s.send(\"add_development_dependency\", \"rack\", \">= 3\")\n",
             "s.send(\"add_development_dependency\", n)\n",
+            "DEPS.each { |d| s.send(\"add_development_dependency\", *d.split(\", \")) }\n",
+            "s.send('add_development_dependency', *line.split(','))\n",
+            "s.send :add_development_dependency, \"rake\", RAKE\n",
             "s.send(\n  :add_development_dependency, \"rack\", \">= 3\")\n",
             "s.summary = %q{don't}; s.add_development_dependency n; s.license = %q{it's}\n",
             "s.summary = %q{don't}; s.add_development_dependency \"rack\", R; s.license = %q{it's}\n",
@@ -732,13 +742,17 @@ mod tests {
                 "{spec}"
             );
         }
-        // A readable call for the gem beside a `respond_to?` test is read.
-        let spec = "if s.respond_to?(:add_development_dependency) then \
-                    s.add_development_dependency(\"rack\", \">= 3\") end\n";
-        assert!(dev_dependency_requirements(spec, "rack").is_err());
-        let spec = "s.add_development_dependency(\"rack\", \">= 3\") if \
-                    s.respond_to?(:add_development_dependency)\n";
-        assert!(dev_dependency_requirements(spec, "rack").is_err());
+        // A call on the gem beside a `respond_to?` test is found, and
+        // reported as the call that could not be read.
+        for spec in [
+            "if s.respond_to?(:add_development_dependency) then \
+             s.add_development_dependency(\"rack\", \">= 3\") end\n",
+            "s.add_development_dependency(\"rack\", \">= 3\") if \
+             s.respond_to?(:add_development_dependency)\n",
+        ] {
+            let why = dev_dependency_requirements(spec, "rack").unwrap_err();
+            assert!(why.starts_with("line 1: `"), "{spec}: {why}");
+        }
     }
 
     /// A call the reader cannot read whose first argument is a literal
