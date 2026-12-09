@@ -131,3 +131,4 @@ Moved from state/uv.md on 2026-11-27 when the state file was compacted. Search w
 - Agent-leg `missing_blob` in a rollback after an agent → hosted switch, when the mock doesn't serve `/patches/blob/<hash>`: harness artifact; the run reports `partialFailure` / exit 1 correctly (run 52).
 - (2026-12-07) Vendored `vendor --offline` over a hand-staged `.socket/` fails `vendor_service_offline_conflict` (v5 vendoring needs a service artifact; use the `prebuilt_common` fixture). Agent `rollback --offline` fails `missing_blob` unless the before-blob is staged too.
 - (2026-12-07) A vendored run killed between the pyproject.toml and uv.lock renames leaves a lock that `uv sync --locked` rejects until the next socket-patch command, which rolls the commit journal forward (warning printed). This is by design. The stage residue is #2337.
+- Agent `rollback -g` "Before blob could not be downloaded" when the mock doesn't serve `/blob/<hash>`: harness artifact (2026-12-09).
