@@ -14,9 +14,10 @@
 //! (#985).
 //!
 //! The gemspec is Ruby; only literal `add_development_dependency` calls
-//! are read. A call naming the gem that cannot be read, or a directive
-//! whose gemspec cannot be found or read, is reported as an error: the
-//! caller cannot know what bundler would lock.
+//! are read. A call that cannot be read and names the gem, or names its
+//! gem in code (a loop variable, a splat: it may declare any gem, #2548),
+//! or a directive whose gemspec cannot be found or read, is reported as an
+//! error: the caller cannot know what bundler would lock.
 
 use super::gemfile::{code_of, leading_quoted, split_args};
 use super::manifest::code_lines;
@@ -228,17 +229,28 @@ fn normalize_requirement(req: &str) -> Option<String> {
 /// `gem` declares, as `Gem::Requirement#as_list` spells them (`[">= 0"]`
 /// for none). `Ok(None)` when no such call names it. `Err` when a call
 /// names it but cannot be read (non-literal arguments, a call spanning
-/// lines), or when several calls disagree.
+/// lines), when several calls disagree, or when no call that can be read
+/// names it and some call names its gem in code, not as a literal (a loop
+/// variable, a splat): that call may declare any gem (#2548).
 pub(crate) fn dev_dependency_requirements(
     gemspec: &str,
     gem: &str,
 ) -> Result<Option<Vec<String>>, String> {
+    const CALL: &str = "add_development_dependency";
+    let lines: Vec<_> = code_lines(gemspec).collect();
     let mut found: Option<Vec<String>> = None;
-    for (i, text, code) in code_lines(gemspec) {
-        let Some(at) = code.find("add_development_dependency") else {
+    // The first call that may declare any gem.
+    let mut undecided: Option<String> = None;
+    for (n, (i, text, code)) in lines.iter().enumerate() {
+        let Some(at) = code.find(CALL) else {
             continue;
         };
-        let after = &code[at + "add_development_dependency".len()..];
+        // `respond_to?(:add_development_dependency)` asks about the method
+        // and declares nothing.
+        if code[..at].ends_with(':') && code[..at].contains("respond_to?") {
+            continue;
+        }
+        let after = &code[at + CALL.len()..];
         // Every literal spelling [`literal`] reads: quoted, or `%q` with any
         // of its bracket pairs.
         let mentions = [
@@ -256,6 +268,24 @@ pub(crate) fn dev_dependency_requirements(
             if mentions {
                 return Err(unreadable());
             }
+            let next = lines[n + 1..]
+                .iter()
+                .map(|(_, _, code)| code.trim())
+                .find(|code| !code.is_empty());
+            match first_argument(after, next) {
+                // Another gem's call, as far as it was read.
+                Some(name) if name != gem => {}
+                Some(_) => return Err(unreadable()),
+                None => {
+                    undecided.get_or_insert_with(|| {
+                        format!(
+                            "line {} names its gem in code, not as a literal: `{}`",
+                            i + 1,
+                            text.trim()
+                        )
+                    });
+                }
+            }
             continue;
         };
         let (name, reqs) = reqs;
@@ -272,7 +302,51 @@ pub(crate) fn dev_dependency_requirements(
             _ => found = Some(reqs),
         }
     }
-    Ok(found)
+    match (found, undecided) {
+        (None, Some(why)) => Err(why),
+        (found, _) => Ok(found),
+    }
+}
+
+/// The gem an `add_development_dependency` call that [`read_dev_call`]
+/// cannot read names as its first argument, when that argument is one
+/// plain string literal (`"x",`, `(%q<x>.freeze, V)`, `'x' if COND`).
+/// `after` is the call's line from the method name on; a call that breaks
+/// the line before its first argument (after `(`, or with `\`) is read
+/// from `next`, the following line of code. `None` when the first
+/// argument is anything else: a variable, a splat, an interpolated string,
+/// or a literal an operator or method call goes on to change.
+fn first_argument(after: &str, next: Option<&str>) -> Option<String> {
+    fn open(s: &str) -> &str {
+        let s = s.trim();
+        s.strip_prefix('(').unwrap_or(s).trim_start()
+    }
+    let mut args = open(after);
+    if args.is_empty() || args == "\\" {
+        args = open(next?);
+    }
+    let end = match leading_quoted(args) {
+        Some((_, rest)) => args.len() - rest.len(),
+        None => {
+            let body = args
+                .strip_prefix("%q")
+                .or_else(|| args.strip_prefix("%Q"))?;
+            let close = match body.chars().next()? {
+                '<' => '>',
+                '{' => '}',
+                '(' => ')',
+                '[' => ']',
+                _ => return None,
+            };
+            2 + body.find(close)? + 1
+        }
+    };
+    let name = literal(&args[..end])?;
+    let rest = &args[end..];
+    let rest = rest.strip_prefix(".freeze").unwrap_or(rest).trim_start();
+    // `"a" "b"`, `"a" + b`, `"a".sub(…)`, `"a" * 2`, `"a" << b`, `"%s" % b`,
+    // `"a"[0]`, and a literal continued on the next line.
+    (!rest.starts_with(['"', '\'', '+', '.', '*', '<', '%', '[', '\\'])).then_some(name)
 }
 
 /// The arguments of one `add_development_dependency` call written on one
@@ -332,10 +406,15 @@ pub(crate) fn locked_exact_requirement(
     }) else {
         return Ok(exact);
     };
-    let directives = gemspec_directives(gemfile)
+    // Only a directive above the declaration merges into it: bundler
+    // drops a development dependency on a gem the Gemfile already
+    // declares. The lines from the declaration on are not read, so a
+    // directive there that cannot be read refuses nothing.
+    let above: String = gemfile.lines().take(decl).flat_map(|l| [l, "\n"]).collect();
+    let directives = gemspec_directives(&above)
         .map_err(|why| format!("cannot read the Gemfile's `gemspec` directive ({why})"))?;
     let mut merged: Option<Vec<String>> = None;
-    for directive in directives.iter().filter(|d| d.line < decl) {
+    for directive in &directives {
         let shown = if directive.dir.is_empty() {
             ".".to_string()
         } else {
@@ -545,6 +624,121 @@ mod tests {
             dev_dependency_requirements("# s.add_development_dependency \"v\", \"x\"\n", "v"),
             Ok(None)
         );
+    }
+
+    /// #2548: a call that names its gem in code (a loop variable, a splat,
+    /// an argument on the next line) may declare any gem, so no gem the
+    /// gemspec does not settle with a readable call can be decided.
+    #[test]
+    fn a_dev_dependency_call_that_names_no_gem_leaves_every_gem_undecided() {
+        let gemfile = "gemspec\ngem \"rack\", \"3.1.8\"\n";
+        for spec in [
+            "{ \"rack\" => \"~> 3.0\" }.each { |n, v| spec.add_development_dependency n, v }\n",
+            "%w[rack].each { |g| spec.add_development_dependency g }\n",
+            "dev.each do |name, reqs|\n  spec.add_development_dependency(name, *reqs)\nend\n",
+            "spec.add_development_dependency(\n  \"rack\", \"~> 3.0\"\n)\n",
+            "spec.add_development_dependency \\\n  \"rack\", \"~> 3.0\"\n",
+            "spec.add_development_dependency(\n  # the web server interface\n\n  NAME, \"~> 3.0\"\n)\n",
+            "spec.add_development_dependency(*[\"rack\", \"~> 3.0\"])\n",
+            "spec.add_development_dependency(*RACK)\n",
+            "spec.add_development_dependency \"#{prefix}ck\", \"~> 3.0\"\n",
+            "spec.add_development_dependency %Q<ra#{x}>\n",
+            "spec.add_development_dependency(\n",
+            "spec.add_development_dependency \"ra\" + \"ck\"\n",
+            "spec.add_development_dependency(\"ra\" \"ck\", \"~> 3.0\")\n",
+            "spec.add_development_dependency \"rake\".sub(\"ke\", \"ck\")\n",
+            "spec.add_development_dependency %q|rack|\n",
+            "spec.send(:add_development_dependency, name)\n",
+            "spec.public_send :add_development_dependency, *dep\n",
+        ] {
+            assert!(
+                dev_dependency_requirements(spec, "rack").is_err(),
+                "{spec}"
+            );
+            let text: &'static str = Box::leak(spec.to_string().into_boxed_str());
+            let got = locked_exact_requirement(gemfile, LOCK_27, "rack", "3.1.8", &mut one(text));
+            assert!(got.is_err(), "{spec}: {got:?}");
+        }
+        // The error names the line that could not be read.
+        let spec = "s.name = \"mylib\"\n%w[rack].each { |g| s.add_development_dependency g }\n";
+        let why = dev_dependency_requirements(spec, "rack").unwrap_err();
+        assert!(
+            why.contains("line 2") && why.contains("%w[rack].each"),
+            "{why}"
+        );
+    }
+
+    /// A call the reader cannot read whose first argument is a literal
+    /// naming another gem says nothing about this one, on its own line or
+    /// on the line after the opening parenthesis; neither does a
+    /// `respond_to?` test of the method.
+    #[test]
+    fn an_unreadable_call_naming_another_gem_is_skipped() {
+        for spec in [
+            "s.add_development_dependency \"rake\",\n  \"~> 13.0\"\n",
+            "s.add_development_dependency \"rake\", RAKE_VERSION\n",
+            "s.add_development_dependency(\n  \"rake\", \"~> 13.0\"\n)\n",
+            "s.add_development_dependency(\n  # the build tool\n\n  %q<rake>.freeze, RAKE\n)\n",
+            "s.add_development_dependency \\\n  'rake', RAKE\n",
+            "if s.respond_to? :add_development_dependency then\n  \
+             s.add_development_dependency(%q<rake>, [\">= 0\"])\nend\n",
+            "if s.respond_to?(:add_development_dependency)\nend\n",
+            "s.add_development_dependency \"rake\" if RUBY_VERSION >= \"3\"\n",
+            "s.add_development_dependency(\"rake\".freeze, *RAKE) unless ENV[\"CI\"]\n",
+        ] {
+            assert_eq!(
+                dev_dependency_requirements(spec, "rack"),
+                Ok(None),
+                "{spec}"
+            );
+        }
+        // The gem named on the line after the parenthesis is this one: the
+        // call declares it, and its requirements were not read.
+        let spec = "s.add_development_dependency(\n  'rack', \"~> 3.0\"\n)\n";
+        assert!(dev_dependency_requirements(spec, "rack").is_err());
+    }
+
+    /// A readable call for the gem settles it, whatever else the gemspec
+    /// loops over.
+    #[test]
+    fn a_readable_call_settles_the_gem_beside_an_unreadable_one() {
+        let spec = "s.add_development_dependency \"rack\", \"~> 3.0\"\n\
+                    %w[rake rspec].each { |g| s.add_development_dependency g }\n";
+        assert_eq!(
+            dev_dependency_requirements(spec, "rack"),
+            Ok(Some(vec!["~> 3.0".into()]))
+        );
+        assert!(dev_dependency_requirements(spec, "rake").is_err());
+    }
+
+    /// Only a directive above the `gem` line merges into it, so a
+    /// directive below it is not read at all: declaring the gem above
+    /// `gemspec` is the remedy whatever the directive or its gemspec says.
+    #[test]
+    fn a_directive_below_the_gem_line_is_never_read() {
+        let mut never = |_: &str| -> GemspecListing { panic!("not listed") };
+        for gemfile in [
+            "gem \"rack\", \"3.1.8\"\ngemspec path: ROOT\n",
+            "gem \"rack\", \"3.1.8\"\ngemspec glob: \"*.spec\"\n",
+            "gem \"rack\", \"3.1.8\"\r\ngemspec path: \"../up\"\r\n",
+        ] {
+            assert_eq!(
+                locked_exact_requirement(gemfile, LOCK_27, "rack", "3.1.8", &mut never).as_deref(),
+                Ok("= 3.1.8"),
+                "{gemfile}"
+            );
+        }
+        // The lines above keep their heredocs and comment blocks whole.
+        let gemfile =
+            "X = <<~RUBY\n  gemspec path: ROOT\nRUBY\n=begin\ngemspec glob: \"*\"\n=end\n\
+                       gem \"rack\", \"3.1.8\"\ngemspec path: ROOT\n";
+        assert_eq!(
+            locked_exact_requirement(gemfile, LOCK_27, "rack", "3.1.8", &mut never).as_deref(),
+            Ok("= 3.1.8")
+        );
+        // Above it, an unreadable directive is still an error.
+        let gemfile = "gemspec path: ROOT\ngem \"rack\", \"3.1.8\"\n";
+        assert!(locked_exact_requirement(gemfile, LOCK_27, "rack", "3.1.8", &mut never).is_err());
     }
 
     #[test]
