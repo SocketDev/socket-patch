@@ -3010,6 +3010,10 @@ fn gem_vendor_gemspec_dev_dependency_refuses_or_installs_frozen() {
 /// The remedy holds whatever the gemspec says: with the `gem` line above
 /// `gemspec`, each of the same gemspecs vendors and installs frozen.
 /// Bundler < 2.7 never merges and vendors either order.
+///
+/// A gemspec that cannot be read refuses nothing where the lock answers
+/// for it: a `gem` line below `gemspec` that the lock already pins to the
+/// vendored requirement vendors and installs frozen.
 #[test]
 #[ignore = "host capstone: shells out to a real bundler >= 1.17; the unpinned `test` job \
             skips it, the e2e job runs it with a pinned toolchain via --ignored"]
@@ -3143,6 +3147,43 @@ fn gem_vendor_gemspec_dev_dependency_named_in_code_refuses_or_installs_frozen() 
             "revert restores Gemfile.lock byte-identical"
         );
     }
+
+    // The gemspec loops over development dependencies that do not include
+    // rack, and the Gemfile pins rack exactly below `gemspec`: the lock
+    // bundler wrote already reads `rack (= <version>)`.
+    let pinned =
+        format!("source \"https://rubygems.org\"\n\ngemspec\n\ngem \"rack\", \"{version}\"\n");
+    gemspec_library_declaring(
+        &proj,
+        &pinned,
+        "%w[].each { |g| s.add_development_dependency g }",
+    );
+    let lock_before = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(
+        lock_before.contains(&format!("\n  rack (= {version})\n")),
+        "test premise:\n{lock_before}"
+    );
+    let (code, stdout, stderr) = vendor(&proj);
+    assert_eq!(
+        code, 0,
+        "vendor failed over an exact pin.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let wired = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+    assert!(
+        wired.contains(&format!("  rack (= {version})!\n")),
+        "exact pin:\n{wired}"
+    );
+    let install = bundle(&proj, &["install"], true);
+    assert!(
+        install.status.success(),
+        "frozen install of the vendored exact pin failed:\n{wired}\n{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+        wired,
+        "the frozen install keeps the lock byte-identical"
+    );
 }
 
 /// #2151: a gem only the gemspec declares (a development dependency of a

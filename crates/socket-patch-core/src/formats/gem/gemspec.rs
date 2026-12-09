@@ -236,76 +236,126 @@ pub(crate) fn dev_dependency_requirements(
     gemspec: &str,
     gem: &str,
 ) -> Result<Option<Vec<String>>, String> {
-    const CALL: &str = "add_development_dependency";
     let lines: Vec<_> = code_lines(gemspec).collect();
     let mut found: Option<Vec<String>> = None;
     // The first call that may declare any gem.
     let mut undecided: Option<String> = None;
     for (n, (i, text, code)) in lines.iter().enumerate() {
-        let Some(at) = code.find(CALL) else {
-            continue;
-        };
-        // `respond_to?(:add_development_dependency)` asks about the method
-        // and declares nothing.
-        if code[..at].ends_with(':') && code[..at].contains("respond_to?") {
-            continue;
-        }
-        let after = &code[at + CALL.len()..];
-        // Every literal spelling [`literal`] reads: quoted, or `%q` with any
-        // of its bracket pairs.
-        let mentions = [
-            ('"', '"'),
-            ('\'', '\''),
-            ('<', '>'),
-            ('{', '}'),
-            ('(', ')'),
-            ('[', ']'),
-        ]
-        .iter()
-        .any(|(open, close)| after.contains(&format!("{open}{gem}{close}")));
-        let unreadable = || format!("line {}: `{}`", i + 1, text.trim());
-        let Some(reqs) = read_dev_call(after) else {
-            if mentions {
-                return Err(unreadable());
-            }
-            let next = lines[n + 1..]
-                .iter()
-                .map(|(_, _, code)| code.trim())
-                .find(|code| !code.is_empty());
-            match first_argument(after, next) {
-                // Another gem's call, as far as it was read.
-                Some(name) if name != gem => {}
-                Some(_) => return Err(unreadable()),
-                None => {
-                    undecided.get_or_insert_with(|| {
-                        format!(
-                            "line {} names its gem in code, not as a literal: `{}`",
-                            i + 1,
-                            text.trim()
-                        )
-                    });
+        for after in dev_calls(code) {
+            // Every literal spelling [`literal`] reads: quoted, or `%q` with
+            // any of its bracket pairs.
+            let mentions = [
+                ('"', '"'),
+                ('\'', '\''),
+                ('<', '>'),
+                ('{', '}'),
+                ('(', ')'),
+                ('[', ']'),
+            ]
+            .iter()
+            .any(|(open, close)| after.contains(&format!("{open}{gem}{close}")));
+            let unreadable = || format!("line {}: `{}`", i + 1, text.trim());
+            let Some((name, reqs)) = read_dev_call(after) else {
+                if mentions {
+                    return Err(unreadable());
                 }
+                let next = lines[n + 1..]
+                    .iter()
+                    .map(|(_, _, code)| code.trim())
+                    .find(|code| !code.is_empty());
+                match first_argument(after, next) {
+                    // Another gem's call, as far as it was read.
+                    Some(name) if name != gem => {}
+                    Some(_) => return Err(unreadable()),
+                    None => {
+                        undecided.get_or_insert_with(|| {
+                            format!(
+                                "line {} calls `{CALL}` on a gem it does not name as one \
+                                 plain string literal: `{}`",
+                                i + 1,
+                                text.trim()
+                            )
+                        });
+                    }
+                }
+                continue;
+            };
+            if name != gem {
+                continue;
             }
-            continue;
-        };
-        let (name, reqs) = reqs;
-        if name != gem {
-            continue;
-        }
-        let reqs = if reqs.is_empty() {
-            vec![">= 0".to_string()]
-        } else {
-            reqs
-        };
-        match &found {
-            Some(prev) if *prev != reqs => return Err(unreadable()),
-            _ => found = Some(reqs),
+            let reqs = if reqs.is_empty() {
+                vec![">= 0".to_string()]
+            } else {
+                reqs
+            };
+            match &found {
+                Some(prev) if *prev != reqs => return Err(unreadable()),
+                _ => found = Some(reqs),
+            }
         }
     }
     match (found, undecided) {
         (None, Some(why)) => Err(why),
         (found, _) => Ok(found),
     }
+}
+
+const CALL: &str = "add_development_dependency";
+
+/// Every `add_development_dependency` call on one line of code: the text
+/// that follows the method's name, the arguments first. A call is the
+/// name as a whole word outside a string, or as a symbol handed to `send`
+/// / `public_send` / `__send__` / `method` (the arguments then follow a
+/// comma). The name inside a string, or as any other symbol
+/// (`respond_to?(:add_development_dependency)`), declares nothing.
+///
+/// A line whose quotes do not pair up cannot say what is inside a string,
+/// so every mention of the name on it is a call.
+fn dev_calls(code: &str) -> Vec<&str> {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut in_code = Vec::new();
+    let mut anywhere = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (at, c) in code.char_indices() {
+        if code[at..].starts_with(CALL)
+            && !code[..at].ends_with(ident)
+            && !code[at + CALL.len()..].starts_with(|c| ident(c) || c == '?' || c == '!')
+        {
+            anywhere.push(at);
+            if quote.is_none() {
+                in_code.push(at);
+            }
+        }
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => {}
+        }
+    }
+    let sites = if quote.is_some() { anywhere } else { in_code };
+    sites
+        .into_iter()
+        .filter_map(|at| {
+            let after = &code[at + CALL.len()..];
+            let before = &code[..at];
+            match before.strip_suffix(':') {
+                // `s::add_development_dependency "x"` is a call too.
+                Some(b) if !b.ends_with(':') => {
+                    let b = b.trim_end();
+                    let b = b.strip_suffix('(').unwrap_or(b).trim_end();
+                    (b.ends_with("send") || b.ends_with("method")).then(|| {
+                        let after = after.trim_start();
+                        after.strip_prefix(',').unwrap_or(after)
+                    })
+                }
+                _ => Some(after),
+            }
+        })
+        .collect()
 }
 
 /// The gem an `add_development_dependency` call that [`read_dev_call`]
@@ -666,6 +716,29 @@ mod tests {
             why.contains("line 2") && why.contains("%w[rack].each"),
             "{why}"
         );
+        // Every call on a line is read: one that names another gem, or a
+        // `respond_to?` test, does not answer for the call beside it.
+        for spec in [
+            "s.add_development_dependency \"rake\"; DEV.each { |g| s.add_development_dependency g }\n",
+            "if s.respond_to?(:add_development_dependency) then s.add_development_dependency(n) end\n",
+            "s.respond_to?(:add_development_dependency) ? s.add_development_dependency(*d) : nil\n",
+            "x.respond_to?(:y); s.send(:add_development_dependency, n)\n",
+            "s.description = 'it''s'; s.add_development_dependency n\n",
+            "puts \"don't\"; s::add_development_dependency n\n",
+            "s.summary = \"an unclosed quote; s.add_development_dependency n\n",
+        ] {
+            assert!(
+                dev_dependency_requirements(spec, "rack").is_err(),
+                "{spec}"
+            );
+        }
+        // A readable call for the gem beside a `respond_to?` test is read.
+        let spec = "if s.respond_to?(:add_development_dependency) then \
+                    s.add_development_dependency(\"rack\", \">= 3\") end\n";
+        assert!(dev_dependency_requirements(spec, "rack").is_err());
+        let spec = "s.add_development_dependency(\"rack\", \">= 3\") if \
+                    s.respond_to?(:add_development_dependency)\n";
+        assert!(dev_dependency_requirements(spec, "rack").is_err());
     }
 
     /// A call the reader cannot read whose first argument is a literal
@@ -685,6 +758,13 @@ mod tests {
             "if s.respond_to?(:add_development_dependency)\nend\n",
             "s.add_development_dependency \"rake\" if RUBY_VERSION >= \"3\"\n",
             "s.add_development_dependency(\"rake\".freeze, *RAKE) unless ENV[\"CI\"]\n",
+            // The name in a string, as a longer word or as a symbol that
+            // is not sent is no call.
+            "s.post_install_message = \"moved out of add_development_dependency\"\n",
+            "s.respond_to?(\"add_development_dependency\")\n",
+            "s.methods.include?(:add_development_dependency)\n",
+            "add_development_dependency_group = nil\n",
+            "s.send :add_development_dependency, \"rake\", RAKE\n",
         ] {
             assert_eq!(
                 dev_dependency_requirements(spec, "rack"),
