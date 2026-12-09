@@ -728,13 +728,14 @@ fn a_declared_package_that_moved_in_the_interpreter_on_path_is_stale() {
     stale("a venv with the version the project moved to");
 }
 
-/// A declaration counts wherever this crate can read it, whatever else
-/// the file holds that it cannot: a `pyproject.toml` with a tool's own
-/// dependency table, a requirements file with a line pip expands from the
-/// environment.
+/// A project whose declarations are not all read (a `setup.py`, a tool's
+/// own dependency table) is crawled unscoped: every package in the
+/// interpreter on `PATH` is taken for the project's, declared or not, and
+/// the stale rule follows the crawl. A venv of the project the run did
+/// not read still keeps the record of the version it holds.
 #[cfg(unix)]
 #[test]
-fn a_declaration_counts_beside_a_table_or_a_line_that_is_not_read() {
+fn a_project_whose_declarations_are_not_all_read_is_judged_as_it_is_crawled() {
     let stale = |fixture: &SharedInterpreter, what: &str| {
         let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
         assert_eq!(code, 0, "{what}:\n{stderr}");
@@ -743,6 +744,14 @@ fn a_declaration_counts_beside_a_table_or_a_line_that_is_not_read() {
             "{what}:\n{stderr}"
         );
     };
+
+    let fixture = SharedInterpreter::new("# no dependencies\n");
+    std::fs::write(fixture.project.join("setup.py"), "").unwrap();
+    stale(&fixture, "a setup.py");
+    fixture.with_venv_under_env();
+    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
+    assert!(!stderr.contains("stale"), "{stderr}");
+    assert_eq!(code, 1, "{stderr}");
 
     let fixture = SharedInterpreter::new("");
     std::fs::remove_file(fixture.project.join("requirements.txt")).unwrap();
@@ -753,34 +762,6 @@ fn a_declaration_counts_beside_a_table_or_a_line_that_is_not_read() {
     )
     .unwrap();
     stale(&fixture, "a tool table");
-
-    let fixture = SharedInterpreter::new(
-        "--extra-index-url https://${PIP_TOKEN}@pypi.example/simple\ndupkit>=1.0\n",
-    );
-    stale(&fixture, "an expanded line");
-}
-
-/// A declaration the run does not read (a `setup.py`) beside the
-/// requirements file takes nothing away from what that file declares: the
-/// record of a package it names is stale as before. A package only the
-/// `setup.py` could name is not known to be the project's.
-#[cfg(unix)]
-#[test]
-fn a_requirements_file_declares_its_packages_beside_a_setup_py() {
-    let fixture = SharedInterpreter::new("dupkit>=1.0\n");
-    std::fs::write(fixture.project.join("setup.py"), "").unwrap();
-    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stderr.contains("  - pkg:pypi/dupkit@1.0.0 (2.0.0 is installed)"),
-        "{stderr}"
-    );
-
-    let fixture = SharedInterpreter::new("# no dependencies\n");
-    std::fs::write(fixture.project.join("setup.py"), "").unwrap();
-    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
-    assert!(!stderr.contains("stale"), "{stderr}");
-    assert_eq!(code, 1, "{stderr}");
 }
 
 /// `scan` follows the same rule as `apply`: it names the stale record of a

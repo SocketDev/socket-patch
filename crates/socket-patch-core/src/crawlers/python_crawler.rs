@@ -3792,14 +3792,18 @@ impl PythonCrawler {
     ///
     /// Every one of them when the project has an environment of its own.
     /// An interpreter it shares with the rest of the machine holds what
-    /// other projects and the OS installed, so only a declaration ties a
-    /// copy there to this project ([`scope::declared_packages`]): a
-    /// package that is crawled only because the patch manifest records
-    /// it, or that only a declaration this crate does not read names, is
-    /// left out. So is a purl whose own version is installed in an
-    /// environment the project directory is or holds, which this run did
-    /// not read ([`environments_in_sync`]): the project still uses that
-    /// version there, whatever the interpreter on `PATH` holds.
+    /// other projects and the OS installed, so there the answer follows
+    /// the crawl's own scope, without the packages that are in it only
+    /// because the patch manifest records them
+    /// ([`scope::declared_scope`]): such a record would be its own
+    /// evidence. A project whose declarations are not all read is crawled
+    /// unscoped, and every package counts there too.
+    ///
+    /// Left out either way is a purl whose own version is installed in an
+    /// environment the project directory is or holds, which a run that
+    /// reads a shared interpreter did not read ([`environments_in_sync`]):
+    /// the project still uses that version there, whatever the
+    /// interpreter on `PATH` holds.
     pub async fn whose_installed_version_is_the_projects(
         &self,
         options: &CrawlerOptions,
@@ -3819,10 +3823,10 @@ impl PythonCrawler {
         var: &impl Fn(&str) -> Option<String>,
     ) -> Vec<String> {
         let (sites, shared) = self.sites_with(options, var).await;
-        // `None`: an environment of the project's own, where every package
-        // is the project's.
+        // `None`: every package is the project's, in an environment of its
+        // own and in an interpreter the crawl reads unscoped.
         let declared = if shared {
-            Some(scope::declared_packages(&options.cwd, &sites).await)
+            scope::declared_scope(&options.cwd, &sites).await
         } else {
             None
         };
