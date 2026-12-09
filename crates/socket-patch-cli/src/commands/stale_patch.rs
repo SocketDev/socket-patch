@@ -482,10 +482,11 @@ pub(crate) async fn stale_by_lock(
 /// Only the npm crawl reads the installed trees of the projects below
 /// `--cwd` (every `node_modules` its walk finds); every other crawl reads
 /// what `--cwd`'s own project installs or locks. So the directories asked
-/// are the independent npm-family projects that walk reaches
-/// (`npm_projects_below`): a record one of them resolves is one a run from
-/// `--cwd` patches as soon as that project is installed. Each one's
-/// lockfiles are read as `--cwd`'s are ([`locked_releases`]).
+/// are the npm-family projects that walk reaches (`npm_projects_below`,
+/// which leaves out the members of `--cwd`'s own workspace): a record one
+/// of them resolves is one a run from `--cwd` patches as soon as that
+/// project is installed. Each one's lockfiles are read as `--cwd`'s are
+/// ([`locked_releases`]).
 pub(crate) async fn resolved_below(common: &GlobalArgs, purls: &[String]) -> HashSet<String> {
     let mut unresolved: Vec<String> = purls
         .iter()
