@@ -338,6 +338,9 @@ mod tests {
         common: GlobalArgs,
     }
 
+    /// Parses `argv` as a run would, `SOCKET_*` variables included: a test
+    /// that calls this is `#[serial]`, because `args::tests` sets those
+    /// variables to values the parser rejects (and the parser then exits).
     fn common(argv: &[&str]) -> GlobalArgs {
         let mut full = vec!["test"];
         full.extend_from_slice(argv);
@@ -389,6 +392,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn a_pin_of_another_patch_supersedes_the_record() {
         let manifest = manifest(&[
             ("pkg:npm/left-pad@1.3.0", RECORDED),
@@ -412,6 +416,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn a_pin_of_the_records_own_patch_does_not() {
         let manifest = manifest(&[("pkg:npm/left-pad@1.3.0", RECORDED)]);
         let pins = [
@@ -422,6 +427,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn a_pin_of_another_release_does_not() {
         let manifest = manifest(&[("pkg:npm/left-pad@1.3.0", RECORDED)]);
         let pins = [pin("pkg:npm/left-pad@1.2.0", HOSTED)];
@@ -429,6 +435,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn a_record_outside_the_ecosystem_scope_is_left_alone() {
         let manifest = manifest(&[("pkg:npm/left-pad@1.3.0", RECORDED)]);
         let pins = [pin("pkg:npm/left-pad@1.3.0", HOSTED)];
@@ -440,6 +447,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn a_qualified_record_is_matched_by_its_package_release() {
         let manifest = manifest(&[("pkg:pypi/six@1.16.0?artifact_id=abc", RECORDED)]);
         let pins = [pin("pkg:pypi/six@1.16.0", HOSTED)];
@@ -478,6 +486,7 @@ mod tests {
     /// superseded. A record without a qualifier is judged as any other,
     /// and so is a PyPI record, whose pin covers every artifact.
     #[test]
+    #[serial_test::serial]
     fn a_variant_record_outside_pypi_is_never_superseded() {
         let manifest = manifest(&[
             ("pkg:gem/nokogiri@1.18.10?platform=arm64-darwin", RECORDED),
@@ -510,6 +519,7 @@ mod tests {
     /// Hosted Gradle writes its URLs to an index under `.socket/`, not to
     /// a file directly in the project.
     #[test]
+    #[serial_test::serial]
     fn the_gradle_hosted_index_is_searched_too() {
         let tmp = tempfile::tempdir().unwrap();
         let hosts = patch_server_hosts(&common(&[]));
@@ -528,6 +538,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn a_patch_server_is_looked_for_in_the_projects_own_files() {
         let tmp = tempfile::tempdir().unwrap();
         let hosts = patch_server_hosts(&common(&[]));
@@ -552,6 +563,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn the_operators_patch_server_counts_beside_sockets_own() {
         let hosts = patch_server_hosts(&common(&[
             "--patch-server-url",
@@ -563,6 +575,7 @@ mod tests {
     /// The host is the parsed URL's, as the lockfile walk compares it:
     /// lowercase, without the port or the credentials, a mirror's too.
     #[test]
+    #[serial_test::serial]
     fn an_operators_host_is_searched_for_as_the_walk_compares_it() {
         let hosts = patch_server_hosts(&common(&[
             "--patch-server-url",
@@ -640,6 +653,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn the_lockfiles_are_walked_only_when_a_pin_could_matter() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().to_str().unwrap();
