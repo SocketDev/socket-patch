@@ -4259,6 +4259,13 @@ async fn apply_patches_inner(
                         Some(p) => p,
                         None => continue,
                     };
+                    // A gem record written for another platform's gem is
+                    // never this copy's, under any flag: its Ruby code and
+                    // sources match the copy, and its compiled files are
+                    // another machine's.
+                    if gem_ext::record_is_of_another_platform(pkg_path, variant_purl).await {
+                        continue;
+                    }
                     // A PyPI record made from another artifact of the
                     // release than the one this copy was installed from
                     // is the copy's only when every file it lists is,

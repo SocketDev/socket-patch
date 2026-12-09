@@ -652,9 +652,13 @@ async fn verify_content(
 /// narrow download filter (scan/get) and the rollback dedupe share this
 /// helper so release selection stays consistent with apply.
 ///
-/// One more rule for gems, which every reader shares through this
-/// function: a platform gem's copy takes the record written for its own
-/// platform alone, when that record matches it
+/// Two more rules for gems, which every reader shares through this
+/// function. A record written for another platform's gem than the copy
+/// is never matched to it, whatever its first file says
+/// ([`record_is_of_another_platform`](crate::patch::gem_ext::record_is_of_another_platform)):
+/// the gems of one version share their Ruby code and sources, and not
+/// their compiled files. And a platform gem's copy takes the record
+/// written for its own platform alone, when that record matches it
 /// ([`own_platform_alone`]).
 ///
 /// And one for PyPI: a record made from another artifact of the release
@@ -677,11 +681,55 @@ pub async fn select_installed_variants(
         {
             continue;
         }
+        if crate::patch::gem_ext::record_is_of_another_platform(pkg_path, key).await {
+            continue;
+        }
         if variant_installed_at(pkg_path, key, files).await {
             matched.push(idx);
         }
     }
     own_platform_alone(pkg_path, variants, matched).await
+}
+
+/// Of `variants`, the gem records written for another platform's gem than
+/// the copy at `pkg_path`
+/// ([`record_is_of_another_platform`](crate::patch::gem_ext::record_is_of_another_platform))
+/// that hold a file there all the same: a file that none of the copy's
+/// own records (`matched`, from [`select_installed_variants`]) lists holds
+/// the record's patched content.
+///
+/// A version that matched records by one file took such a record for the
+/// copy's, since the gems of one version share that file, and under
+/// `--force` wrote all of it there. `rollback` undoes what it wrote. No
+/// other reader takes the record for the copy's.
+pub async fn other_platform_records_written(
+    pkg_path: &Path,
+    variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+    matched: &[usize],
+) -> Vec<usize> {
+    let mut written = Vec::new();
+    for (idx, (key, files)) in variants.iter().enumerate() {
+        if matched.contains(&idx)
+            || !crate::patch::gem_ext::record_is_of_another_platform(pkg_path, key).await
+        {
+            continue;
+        }
+        for (name, info) in files.iter() {
+            if matched
+                .iter()
+                .any(|&own| variants[own].1.contains_key(name))
+            {
+                continue;
+            }
+            if verify_file_content(pkg_path, name, info).await.status
+                == VerifyStatus::AlreadyPatched
+            {
+                written.push(idx);
+                break;
+            }
+        }
+    }
+    written
 }
 
 /// Of the variants `matched` to the gem copy at `pkg_path`, the one written
