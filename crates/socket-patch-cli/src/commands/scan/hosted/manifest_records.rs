@@ -8,8 +8,8 @@
 //! record's patch was replaced), `apply` fails on every install: it asks
 //! for patch files that are no longer served, or finds the pinned patch's
 //! bytes where it expects its own. `rollback`, `remove` and `vex` already
-//! treat such a record as superseded by the pin
-//! (`rollback::superseded_by_hosted`), and so a hosted run removes it, as a
+//! treat such a record as superseded by the pin, and so a hosted run
+//! removes it, as a
 //! vendored run removes the records its ledger owns
 //! (`vendor_flow::migrate_legacy_manifest_records`).
 //!
@@ -18,15 +18,18 @@
 //! was patched in place, `vex`, `list` and `vendor` read it before they ask
 //! the patch API, and `rollback` restores a copy patched in place from it.
 //!
-//! Only the manifest is rewritten. The patch files under `.socket/blobs/`
-//! and the install hook stay as they are.
+//! Only the manifest is rewritten, and only by taking those records out:
+//! every other record and field keeps the value the file had
+//! (`remove_manifest_records`), so the change reads as a removal to a
+//! reviewer and to a service that accepts nothing else from that file. The
+//! patch files under `.socket/blobs/` and the install hook stay as they are.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
-use socket_patch_core::manifest::operations::{read_manifest, write_manifest};
+use socket_patch_core::manifest::operations::{read_manifest, remove_manifest_records};
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::redirect::RewriteResult;
 use socket_patch_core::utils::purl_key::PurlKey;
@@ -82,8 +85,8 @@ pub(super) fn superseding_pins<'a>(
 /// The manifest keys to remove, sorted: every record of a package release
 /// the run confirmed hosted that names another patch than the pin.
 /// `pinned` is [`superseding_pins`]. Releases are compared as [`PurlKey`],
-/// so a release variant's record goes with its release: the rule of
-/// `rollback::superseded_by_hosted`.
+/// so a release variant's record goes with its release: the rule
+/// `rollback` and `remove` apply to a superseded record.
 fn records_to_drop(manifest: &PatchManifest, pinned: &[(&str, &str)]) -> Vec<String> {
     let mut patches: HashMap<PurlKey, Vec<&str>> = HashMap::new();
     for (purl, uuid) in pinned {
@@ -163,7 +166,7 @@ async fn drop_superseded_records(
     }
     let manifest_path = common.resolved_manifest_path();
     let shown = shown(common, &manifest_path);
-    let mut manifest = match read_manifest(&manifest_path).await {
+    let manifest = match read_manifest(&manifest_path).await {
         Ok(Some(manifest)) => manifest,
         Ok(None) => return Dropped::default(),
         Err(e) => {
@@ -177,16 +180,18 @@ async fn drop_superseded_records(
     if dropped.is_empty() {
         return Dropped::default();
     }
-    for purl in &dropped {
-        manifest.patches.remove(purl);
-    }
-    let emptied = manifest.patches.is_empty();
+    let mut emptied = dropped.len() == manifest.patches.len();
     if !common.dry_run {
-        if let Err(e) = write_manifest(&manifest_path, &manifest).await {
-            return failed(format!(
-                "could not rewrite {shown}: {e}; the records of {} were left in place",
-                dropped.join(", ")
-            ));
+        // As JSON, not through the schema: the records that stay keep
+        // every value the file had, so the change is a removal alone.
+        match remove_manifest_records(&manifest_path, &dropped).await {
+            Ok(now_empty) => emptied = now_empty,
+            Err(e) => {
+                return failed(format!(
+                    "could not rewrite {shown}: {e}; the records of {} were left in place",
+                    dropped.join(", ")
+                ));
+            }
         }
     }
     Dropped {

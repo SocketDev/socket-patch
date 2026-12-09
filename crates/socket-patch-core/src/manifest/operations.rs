@@ -120,6 +120,45 @@ pub async fn write_manifest(
     crate::utils::fs::atomic_write_bytes_preserving_mode(path, content.as_bytes()).await
 }
 
+/// Remove the records `purls` name from the manifest at `path`, and change
+/// nothing else in it. Returns whether the manifest holds no patch any more.
+///
+/// The document is edited as JSON, not through the schema: every other
+/// record and every top-level field keeps the value and the position the
+/// file had. A rewrite through [`write_manifest`] also normalizes what the
+/// schema reads (the case of a hash, an empty `setup`, a `null` mode, a
+/// field under `files` or `vulnerabilities` this version does not know), so
+/// its diff can touch records the caller never meant to change. A caller
+/// whose change must be a removal and nothing else (one a reviewer, or a
+/// service that accepts only removals from this file, checks) uses this.
+///
+/// A manifest that is not a JSON object with a `patches` object is
+/// `InvalidData`; a purl the manifest does not hold is ignored. The write
+/// is atomic and keeps the file's mode, as [`write_manifest`]'s.
+pub async fn remove_manifest_records(
+    path: impl AsRef<Path>,
+    purls: &[String],
+) -> Result<bool, std::io::Error> {
+    let path = path.as_ref();
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    let text = crate::utils::fs::read_regular_to_string(path).await?;
+    let mut document: serde_json::Value =
+        serde_json::from_str(crate::formats::text::strip_bom(&text))
+            .map_err(|e| invalid(e.to_string()))?;
+    let patches = document
+        .get_mut("patches")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| invalid("the manifest has no `patches` object".to_string()))?;
+    for purl in purls {
+        // `shift_remove`: the records that stay keep their order.
+        patches.shift_remove(purl);
+    }
+    let emptied = patches.is_empty();
+    let content = serde_json::to_string_pretty(&document).map_err(|e| invalid(e.to_string()))?;
+    crate::utils::fs::atomic_write_bytes_preserving_mode(path, content.as_bytes()).await?;
+    Ok(emptied)
+}
+
 /// The keys this version writes at the top level of a manifest and in a
 /// patch record. Any other key in a manifest on disk belongs to another
 /// writer.
@@ -442,6 +481,90 @@ mod tests {
 
         let result = parse_manifest(&json.to_string());
         assert!(result.is_err());
+    }
+
+    /// Removing a record changes nothing else, also in a manifest whose
+    /// other records a rewrite through the schema would normalize.
+    #[tokio::test]
+    async fn remove_manifest_records_is_a_removal_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        let record = |uuid: &str| {
+            serde_json::json!({
+                "uuid": uuid,
+                "exportedAt": "2024-01-01T00:00:00Z",
+                "files": {
+                    "package/index.js": {
+                        // Upper case, a `null` mode and a field this
+                        // version does not know: the schema would rewrite
+                        // all three.
+                        "beforeHash": "A".repeat(64),
+                        "afterHash": "B".repeat(64),
+                        "mode": null,
+                        "addedByAnotherWriter": 1
+                    }
+                },
+                "vulnerabilities": {},
+                "description": "",
+                "license": "MIT",
+                "tier": "free",
+                "recordExtra": true
+            })
+        };
+        let before = serde_json::json!({
+            "topExtra": { "kept": [1, 2] },
+            "patches": {
+                "pkg:npm/zeta@1.0.0": record("11111111-1111-4111-8111-111111111111"),
+                "pkg:npm/gone@1.0.0": record("22222222-2222-4222-8222-222222222222"),
+                "pkg:npm/alpha@1.0.0": record("33333333-3333-4333-8333-333333333333")
+            },
+            "setup": {}
+        });
+        tokio::fs::write(&path, serde_json::to_string_pretty(&before).unwrap())
+            .await
+            .unwrap();
+        // The typed read accepts the file: the caller decides from it.
+        assert!(read_manifest(&path).await.unwrap().is_some());
+
+        let gone = [
+            "pkg:npm/gone@1.0.0".to_string(),
+            "pkg:npm/absent@1.0.0".to_string(),
+        ];
+        assert!(!remove_manifest_records(&path, &gone).await.unwrap());
+
+        let mut expected = before.clone();
+        expected["patches"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("pkg:npm/gone@1.0.0");
+        let text = tokio::fs::read_to_string(&path).await.unwrap();
+        // Byte for byte what a pretty-printer writes for the document
+        // without the record: same values, same key order.
+        assert_eq!(text, serde_json::to_string_pretty(&expected).unwrap());
+
+        let rest = [
+            "pkg:npm/zeta@1.0.0".to_string(),
+            "pkg:npm/alpha@1.0.0".to_string(),
+        ];
+        assert!(remove_manifest_records(&path, &rest).await.unwrap());
+        let emptied: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&path).await.unwrap()).unwrap();
+        assert_eq!(
+            emptied,
+            serde_json::json!({ "topExtra": { "kept": [1, 2] }, "patches": {}, "setup": {} })
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_manifest_records_refuses_a_document_without_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        for text in ["[]", "{\"patches\": []}", "not json"] {
+            tokio::fs::write(&path, text).await.unwrap();
+            let err = remove_manifest_records(&path, &[]).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{text}");
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), text);
+        }
     }
 
     #[tokio::test]

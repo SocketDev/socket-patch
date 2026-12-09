@@ -174,6 +174,44 @@ async fn hosted_scan_drops_the_record_of_the_package_it_pins() {
     assert_eq!(changed(&settled, &tree(root)), Vec::<String>::new());
 }
 
+/// The removal is the whole change to the manifest: a record that stays
+/// and the top-level fields keep every value and their order, also the
+/// ones a rewrite through the schema would normalize (an upper-case hash,
+/// a `null` mode, an empty `setup`, fields this version does not know).
+/// The Socket GitHub app accepts a manifest change from a hosted run only
+/// when it removes records and changes nothing else.
+#[tokio::test]
+async fn the_manifest_change_is_a_removal_and_nothing_else() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let manifest = write_agent_state(root, &[(OTHER_PURL, OTHER_UUID), (PURL, REPLACED_UUID)]);
+    let mut before = manifest_of(&manifest);
+    let file = &mut before["patches"][OTHER_PURL]["files"]["package/index.js"];
+    file["beforeHash"] = json!("A".repeat(64));
+    file["mode"] = Value::Null;
+    file["addedByAnotherWriter"] = json!(1);
+    before["patches"][OTHER_PURL]["recordExtra"] = json!(true);
+    before["topExtra"] = json!({ "kept": [1, 2] });
+    before["setup"] = json!({});
+    std::fs::write(&manifest, serde_json::to_string_pretty(&before).unwrap()).unwrap();
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
+
+    let mut expected = before.clone();
+    expected["patches"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove(PURL);
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        serde_json::to_string_pretty(&expected).unwrap()
+    );
+}
+
 /// A record of the very patch the run pins stays, byte for byte: `apply`
 /// finds that patch in the installed copy, and it is the project's local
 /// copy of the pinned patch's record.
