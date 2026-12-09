@@ -26,6 +26,7 @@ use std::time::Duration;
 use crate::args::{apply_env_toggles, is_local_go, parse_bool_flag, GlobalArgs, RunApiClient};
 use crate::commands::hosted_unwind::{run_hosted_leg, HostedLegOutcome, WRITE_FAILURE_KEY};
 use crate::commands::lock_cli::acquire_or_emit;
+use crate::commands::superseded_record::superseded_by_hosted;
 use crate::commands::vendored_backend::{
     KeepCause, RevertedEntry, VendorRevertStep, VendoredBackend,
 };
@@ -4395,33 +4396,6 @@ fn unconsumed_m2_skip(target: &CopyTarget, result: &RollbackResult) -> Option<(S
             ),
         )
     })
-}
-
-/// Manifest records a live hosted pin has superseded (#933): purl -> the
-/// hosted uuid the lockfiles wire for the same package release, when no
-/// hosted pin for that release carries the record's own uuid. An agent →
-/// hosted migration whose patch was replaced meanwhile leaves exactly this:
-/// record A in the manifest, the lock pinning B. `vex` reports the same
-/// state as `vex_record_superseded`.
-pub(crate) fn superseded_by_hosted(
-    manifest: &PatchManifest,
-    pins: &[HostedPin],
-) -> HashMap<String, String> {
-    manifest
-        .patches
-        .iter()
-        .filter_map(|(purl, record)| {
-            let pkg = PurlKey::new(purl);
-            let same: Vec<&HostedPin> = pins
-                .iter()
-                .filter(|pin| PurlKey::new(&pin.purl) == pkg)
-                .collect();
-            if same.iter().any(|pin| pin.uuid == record.uuid) {
-                return None;
-            }
-            same.first().map(|pin| (purl.clone(), pin.uuid.clone()))
-        })
-        .collect()
 }
 
 /// The run warning that replaces a failed in-place restore of a manifest

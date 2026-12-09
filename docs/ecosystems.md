@@ -5596,6 +5596,13 @@ against the patch itself, in both directions. If the patch can't be looked up du
 or `remove`, the copy is left alone and the run warns (`upstream_gem_stale_install`), naming the
 files to remove before `bundle install`.
 
+The agent-mode record of a gem that agent mode patched stays in `.socket/manifest.json`. When the hosted scan wired
+the same patch, a later `socket-patch apply` reports the gem as already patched. When it wired a
+newer patch of the same version, the installed files are the newer patch's and match neither
+side of the record: `apply` and `apply --check` skip the record (`patch_superseded`), name the
+patch the lockfile wires, leave the copy as it is and exit 0, so an `apply` step that agent mode
+added to CI keeps passing after the switch.
+
 A project whose `Gemfile` names a private gem server as its source (`source
 "https://gems.example.com"`) locks its gems under that server, not rubygems.org. `rollback` and
 `remove` do not ask a server they were not told about, so for such a gem:

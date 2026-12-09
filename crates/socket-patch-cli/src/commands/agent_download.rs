@@ -945,7 +945,7 @@ async fn rollback_pass(
                 announce_empty: false,
                 replacing: true,
             },
-            &super::rollback::superseded_by_hosted(&todo, &context.hosted_pins),
+            &super::superseded_record::superseded_by_hosted(&todo, &context.hosted_pins),
             &context.api_client,
         )
         .await;
@@ -2198,8 +2198,22 @@ pub(crate) fn record_apply_outcome(
                     })
             })
     };
+    // So would the warning of a superseded record this run selected.
+    let superseded_as_event = |warning: &RunWarning| {
+        use super::superseded_record::{warning_detail, PATCH_SUPERSEDED};
+        warning.code == PATCH_SUPERSEDED
+            && report.skipped.iter().any(|skip| {
+                skip.error_code.as_deref() == Some(PATCH_SUPERSEDED)
+                    && skip.purl.as_deref().is_some_and(|key| {
+                        recorded.iter().any(|(purl, _)| apply_key_covers(key, purl))
+                            && warning_detail(key, skip.reason.as_deref().unwrap_or_default())
+                                == warning.detail
+                    })
+            })
+    };
     for warning in &report.warnings {
         if !said_as_event(warning)
+            && !superseded_as_event(warning)
             && !env.warnings[..reported]
                 .iter()
                 .any(|w| w.code == warning.code && w.detail == warning.detail)
