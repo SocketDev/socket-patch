@@ -918,8 +918,9 @@ fn detect_prunable(
 /// name `rollback` (see [`keep_patched_cargo_copies`]). A version the scan
 /// found in a store other projects share (a gem home, a registry or
 /// module cache, a Python interpreter for a package the project does not
-/// declare) counts only when a lockfile of the project resolves it, and a
-/// global scan, which has no project, names none.
+/// declare) counts only when a lockfile of the project resolves it, a
+/// record the lockfile of a project directory below `--cwd` resolves is
+/// not among them, and a global scan, which has no project, names none.
 ///
 /// A scan that does not prune names them with the remedy, as `apply` does
 /// for the ones it skips (see [`crate::commands::stale_patch`]); an entry
@@ -932,7 +933,7 @@ pub(super) async fn stale_records(
     vendored: &HashSet<PurlKey>,
 ) -> Vec<crate::commands::stale_patch::StalePatch> {
     use crate::commands::stale_patch::{
-        classify, mark_still_patched, stale_by_lock, with_installed_evidence, Evidence,
+        classify, confirmed, stale_by_lock, with_installed_evidence, Evidence,
     };
     if common.is_global() {
         return Vec::new();
@@ -951,12 +952,8 @@ pub(super) async fn stale_records(
     if !shared.is_empty() {
         let shared: Vec<String> = shared.into_iter().map(|patch| patch.purl).collect();
         stale.extend(stale_by_lock(common, &shared).await.0);
-        stale.sort_by(|a, b| a.purl.cmp(&b.purl));
     }
-    if !stale.is_empty() {
-        mark_still_patched(common, manifest, socket_dir, &mut stale).await;
-    }
-    stale
+    confirmed(common, manifest, socket_dir, stale).await
 }
 
 #[cfg(test)]
