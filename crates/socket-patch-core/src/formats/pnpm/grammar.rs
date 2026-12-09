@@ -148,6 +148,19 @@ pub(crate) fn documents(content: &str) -> Vec<(Range<usize>, PnpmDocument)> {
         .collect()
 }
 
+/// The text of each project document of a pnpm lock ([`documents`]): the
+/// lock without pnpm 11+'s env document, which hosted mode never repoints.
+/// A Socket URL a release before #2592 left in that document is not one a
+/// current pnpm installs, so a reader asking what the lock pins reads
+/// these.
+pub(crate) fn project_documents(content: &str) -> Vec<&str> {
+    documents(content)
+        .into_iter()
+        .filter(|(_, kind)| *kind == PnpmDocument::Project)
+        .map(|(span, _)| &content[span])
+        .collect()
+}
+
 /// Whether one document's `importers:` carry only the env lockfile's
 /// fields ([`ENV_DOC_IMPORTER_FIELDS`]), at least one of them.
 fn is_env_document(doc: &str) -> bool {

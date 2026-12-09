@@ -383,17 +383,12 @@ pub fn pnpm_lock_carries_hosted_redirect(
     lock_text: &str,
     overrides: &[crate::patch::redirect::DepOverride],
 ) -> bool {
-    use crate::formats::pnpm::{grammar::documents, PnpmDocument};
     let groups: Vec<Vec<String>> = overrides
         .iter()
         .filter(|o| o.ecosystem == "npm")
         .map(|o| npm_lock_url_needles(&o.artifact_url))
         .collect();
-    let project: Vec<&str> = documents(lock_text)
-        .into_iter()
-        .filter(|(_, kind)| *kind == PnpmDocument::Project)
-        .map(|(span, _)| &lock_text[span])
-        .collect();
+    let project = crate::formats::pnpm::grammar::project_documents(lock_text);
     crate::patch::redirect::presence::groups_present(&project, &groups)
         .into_iter()
         .any(|present| present)
