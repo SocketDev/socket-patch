@@ -1513,11 +1513,13 @@ async fn yarn_classic_hosted_pin_beside_a_git_copy_rolls_back() {
 //
 // An agent-mode apply recorded patch A in `.socket/manifest.json`; a later
 // hosted scan pinned the same `name@version` to a SUPERSEDING patch (the
-// fixture's UUID, B) and left record A in place. After a reinstall the tree
-// holds B's bytes, which are neither of A's sides, so restoring A in place
-// would fail on a hash mismatch. The hosted leg owns that package
-// now: rollback and remove restore the lock, drop the superseded record
-// with a warning, and exit 0.
+// fixture's UUID, B) and left record A in place, as a hosted scan did up
+// to 5.2 (a hosted scan now removes such a record itself, see
+// `scan/hosted_manifest_records.rs`; a project an older release switched
+// still holds one). After a reinstall the tree holds B's bytes, which are
+// neither of A's sides, so restoring A in place would fail on a hash
+// mismatch. The hosted leg owns that package now: rollback and remove
+// restore the lock, drop the superseded record with a warning, and exit 0.
 
 const SUPERSEDED_UUID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const ORIGINAL_INDEX: &[u8] = b"module.exports = 'original';\n";
@@ -1525,9 +1527,10 @@ const A_PATCHED_INDEX: &[u8] = b"module.exports = 'patched by A';\n";
 const B_PATCHED_INDEX: &[u8] = b"module.exports = 'patched by B';\n";
 
 /// The npm project wired by a real hosted scan to patch B, with agent
-/// record A left in the manifest (its before-blob cached, as agent apply
-/// leaves it) and `installed` as the installed `index.js`. Returns the
-/// pristine lock bytes.
+/// record A in the manifest (its before-blob cached, as agent apply
+/// leaves it) and `installed` as the installed `index.js`. The record is
+/// written after the scan, which would remove it. Returns the pristine
+/// lock bytes.
 async fn write_superseded_agent_fixture(
     root: &Path,
     server: &MockServer,
@@ -1536,6 +1539,17 @@ async fn write_superseded_agent_fixture(
     let pristine = write_npm_project(root);
     let pkg = root.join("node_modules").join(NAME);
     std::fs::write(pkg.join("index.js"), A_PATCHED_INDEX).unwrap();
+
+    mock_discovery(server).await;
+    mock_reference(server).await;
+    mock_view(server).await;
+    let code = scan_run(hosted_scan_args(root, server.uri())).await;
+    assert_eq!(code, 0, "the superseding hosted scan should succeed");
+    let wired = std::fs::read_to_string(root.join("package-lock.json")).unwrap();
+    assert!(
+        wired.contains(HOSTED_URL),
+        "the lock must pin the superseding hosted patch; got:\n{wired}"
+    );
 
     let before = socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes(ORIGINAL_INDEX);
     let after = socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes(A_PATCHED_INDEX);
@@ -1558,22 +1572,6 @@ async fn write_superseded_agent_fixture(
         serde_json::to_string_pretty(&manifest).unwrap(),
     )
     .unwrap();
-
-    mock_discovery(server).await;
-    mock_reference(server).await;
-    mock_view(server).await;
-    let code = scan_run(hosted_scan_args(root, server.uri())).await;
-    assert_eq!(code, 0, "the superseding hosted scan should succeed");
-    let wired = std::fs::read_to_string(root.join("package-lock.json")).unwrap();
-    assert!(
-        wired.contains(HOSTED_URL),
-        "the lock must pin the superseding hosted patch; got:\n{wired}"
-    );
-    let manifest = std::fs::read_to_string(root.join(".socket/manifest.json")).unwrap();
-    assert!(
-        manifest.contains(SUPERSEDED_UUID),
-        "the hosted scan leaves the superseded agent record A in place; got:\n{manifest}"
-    );
 
     // What the next `npm ci` (or no reinstall at all) leaves installed.
     std::fs::write(pkg.join("index.js"), installed).unwrap();

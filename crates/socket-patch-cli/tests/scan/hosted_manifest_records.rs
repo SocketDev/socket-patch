@@ -1,0 +1,399 @@
+//! `scan --mode hosted` over a project that agent mode patched: a
+//! `.socket/manifest.json` record that names another patch than the one the
+//! run pins for its package is removed (`hosted_manifest_record_dropped`),
+//! so the `socket-patch apply` of the project's install hook no longer
+//! fails on a package the lockfile installs patched. A record of the
+//! pinned patch itself, and everything else under `.socket/`, stays.
+
+use std::path::{Path, PathBuf};
+
+use wiremock::MockServer;
+
+use crate::common;
+use crate::hosted_fixture::*;
+
+const DROPPED: &str = "hosted_manifest_record_dropped";
+const CLEANUP_FAILED: &str = "hosted_manifest_cleanup_failed";
+
+/// The patch the manifest records where the pin names another one: the
+/// patch agent mode applied before [`UUID`] replaced it.
+const REPLACED_UUID: &str = "33333333-3333-4333-8333-333333333333";
+/// A package the manifest also patches and no hosted run pins.
+const OTHER_PURL: &str = "pkg:npm/covgap-agent-only@2.0.0";
+const OTHER_UUID: &str = "44444444-4444-4444-8444-444444444444";
+
+fn record(uuid: &str, after: &str) -> Value {
+    json!({
+        "uuid": uuid,
+        "exportedAt": "2026-01-01T00:00:00Z",
+        "files": {
+            "package/index.js": {
+                "beforeHash": "a".repeat(64),
+                "afterHash": after,
+            }
+        },
+        "vulnerabilities": {},
+        "description": "agent-mode fixture",
+        "license": "MIT",
+        "tier": "free",
+    })
+}
+
+/// What agent mode left in `project`: a manifest holding `records`, and one
+/// patch file under `.socket/blobs/`. Returns the manifest path.
+fn write_agent_state(project: &Path, records: &[(&str, &str)]) -> PathBuf {
+    let socket_dir = project.join(".socket");
+    let mut patches = serde_json::Map::new();
+    for (purl, uuid) in records {
+        patches.insert((*purl).to_string(), record(uuid, &blob_hash()));
+    }
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    let path = socket_dir.join("manifest.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&json!({ "patches": patches })).unwrap(),
+    )
+    .unwrap();
+    common::write_blob(&socket_dir, &blob_hash(), BLOB);
+    path
+}
+
+const BLOB: &[u8] = b"patched by agent mode\n";
+
+fn blob_hash() -> String {
+    common::git_sha256(BLOB)
+}
+
+fn manifest_of(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Every file under `root` (`node_modules` aside) with its bytes.
+fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name != "node_modules") {
+                    walk(root, &path, out);
+                }
+            } else {
+                let rel = path.strip_prefix(root).unwrap();
+                out.push((
+                    rel.to_string_lossy().replace('\\', "/"),
+                    std::fs::read(&path).unwrap(),
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// The paths whose bytes differ between two [`tree`]s, added and removed
+/// ones included.
+fn changed(before: &[(String, Vec<u8>)], after: &[(String, Vec<u8>)]) -> Vec<String> {
+    let mut paths: Vec<String> = before
+        .iter()
+        .chain(after)
+        .map(|(path, _)| path.clone())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let bytes = |tree: &[(String, Vec<u8>)], path: &str| {
+        tree.iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, bytes)| bytes.clone())
+    };
+    paths.retain(|path| bytes(before, path) != bytes(after, path));
+    paths
+}
+
+async fn hosted_api() -> MockServer {
+    let server = MockServer::start().await;
+    mock_discovery(&server, PURL, UUID).await;
+    mock_granted_reference(&server, UUID, PURL, HOSTED_URL).await;
+    mock_view(&server, UUID, PURL).await;
+    server
+}
+
+fn pinned(project: &Path) -> bool {
+    std::fs::read_to_string(project.join("package-lock.json"))
+        .unwrap()
+        .contains(HOSTED_URL)
+}
+
+/// The record of a patch the pin replaced goes, with a warning that names
+/// it and the file to commit. A record of a package the run does not pin,
+/// the patch files and the lock file of the run are not touched.
+#[tokio::test]
+async fn hosted_scan_drops_the_record_of_the_package_it_pins() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID), (OTHER_PURL, OTHER_UUID)]);
+    let other_before = manifest_of(&manifest)["patches"][OTHER_PURL].clone();
+    let before = tree(root);
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(pinned(root), "{doc:#}");
+    assert_eq!(hosted_pins(&doc).len(), 1, "{doc:#}");
+    assert_eq!(
+        warning_detail(&doc, DROPPED),
+        format!(
+            "1 manifest record removed from .socket/manifest.json, because the lockfiles now \
+             pin another patch for it in hosted mode: {PURL}. Commit .socket/manifest.json \
+             with the lockfiles."
+        )
+    );
+    let after = manifest_of(&manifest);
+    assert_eq!(
+        after["patches"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        [OTHER_PURL],
+        "{after:#}"
+    );
+    assert_eq!(after["patches"][OTHER_PURL], other_before);
+    assert_eq!(
+        changed(&before, &tree(root)),
+        [".npmrc", ".socket/manifest.json", "package-lock.json"],
+        "the patch files and everything else stay"
+    );
+
+    // A second run has nothing left to remove, and says nothing.
+    let settled = tree(root);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(!all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
+    assert_eq!(changed(&settled, &tree(root)), Vec::<String>::new());
+}
+
+/// A record of the very patch the run pins stays, byte for byte: `apply`
+/// finds that patch in the installed copy, and it is the project's local
+/// copy of the pinned patch's record.
+#[tokio::test]
+async fn a_record_of_the_pinned_patch_stays() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let manifest = write_agent_state(root, &[(PURL, UUID)]);
+    let before = std::fs::read(&manifest).unwrap();
+
+    for run in ["--dry-run", "wet"] {
+        let extra: &[&str] = if run == "wet" { &[] } else { &[run] };
+        let (code, doc) = scan_hosted_json(root, &server.uri(), extra, &[]);
+        assert_eq!(code, 0, "{run}: {doc:#}");
+        assert!(
+            !all_codes(&doc).iter().any(|c| c == DROPPED),
+            "{run}: {doc:#}"
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), before, "{run}");
+    }
+    assert!(pinned(root));
+}
+
+/// A manifest that held nothing but the superseded record is left as an
+/// empty manifest, not deleted, and the `apply` an install hook runs next
+/// has nothing to do: exit 0 with no network.
+#[tokio::test]
+async fn an_emptied_manifest_stays_and_apply_has_nothing_to_do() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(pinned(root), "{doc:#}");
+    assert!(
+        warning_detail(&doc, DROPPED).ends_with(
+            "The manifest holds no other patch, so `socket-patch apply` has nothing left to do \
+             in this project."
+        ),
+        "{doc:#}"
+    );
+    assert_eq!(manifest_of(&manifest), json!({ "patches": {} }));
+
+    let (code, stdout, stderr) = common::run_with_env(
+        root,
+        &["apply", "--offline", "--cwd", root.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
+}
+
+/// A project an earlier hosted run already pinned, with the record still in
+/// its manifest: the next hosted run finds the pin in place and removes the
+/// record.
+#[tokio::test]
+async fn a_rescan_of_an_already_pinned_project_drops_the_leftover_record() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(pinned(root), "{doc:#}");
+    let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let before = tree(root);
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
+    assert_eq!(manifest_of(&manifest), json!({ "patches": {} }));
+    assert_eq!(changed(&before, &tree(root)), [".socket/manifest.json"]);
+}
+
+/// A dry run says what it would remove and writes nothing.
+#[tokio::test]
+async fn a_dry_run_previews_the_removal_and_writes_nothing() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let before = tree(root);
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &["--dry-run"], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert_eq!(
+        warning_detail(&doc, DROPPED),
+        format!(
+            "1 manifest record would be removed from .socket/manifest.json, because the \
+             lockfiles would pin another patch for it in hosted mode: {PURL}"
+        )
+    );
+    assert_eq!(changed(&before, &tree(root)), Vec::<String>::new());
+}
+
+/// A package the run could not pin keeps its record: agent mode is still
+/// what patches it.
+#[tokio::test]
+async fn a_package_the_run_does_not_pin_keeps_its_record() {
+    let server = MockServer::start().await;
+    mock_discovery(&server, PURL, UUID).await;
+    // Granted, with no URL to pin.
+    mock_reference_results(
+        &server,
+        json!({ UUID: { "status": "granted", "purl": PURL, "artifacts": [] } }),
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let before = tree(root);
+
+    let (_, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    assert!(!pinned(root), "{doc:#}");
+    assert!(hosted_pins(&doc).is_empty(), "{doc:#}");
+    assert!(!all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
+    assert_eq!(changed(&before, &tree(root)), Vec::<String>::new());
+}
+
+/// A manifest the run cannot read is left as it is and warned about; the
+/// pin still lands and the run still succeeds.
+#[tokio::test]
+async fn an_unreadable_manifest_is_a_warning_and_keeps_its_bytes() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let manifest = root.join(".socket").join("manifest.json");
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::write(&manifest, "{ not a manifest").unwrap();
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(pinned(root), "{doc:#}");
+    assert!(
+        warning_detail(&doc, CLEANUP_FAILED).starts_with("could not read .socket/manifest.json: "),
+        "{doc:#}"
+    );
+    assert!(!all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        "{ not a manifest"
+    );
+}
+
+/// The shape the Socket GitHub app runs: `--cwd` at the repository root
+/// and the project as a PATH. The project's own manifest loses the record;
+/// under the root, nothing changes but that file and the project's lock
+/// wiring, and a root manifest that records the same package is left alone
+/// (the root's lockfile pins nothing).
+#[tokio::test]
+async fn a_project_named_as_a_path_loses_the_record_in_its_own_manifest() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let project = root.join("services").join("api");
+    std::fs::create_dir_all(&project).unwrap();
+    write_npm_project(&project, NAME);
+    let manifest = write_agent_state(&project, &[(PURL, REPLACED_UUID)]);
+    let root_manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let root_manifest_before = std::fs::read(&root_manifest).unwrap();
+    let before = tree(root);
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), &["--", "services/api"], &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(pinned(&project), "{doc:#}");
+    assert!(
+        warning_detail(&doc, DROPPED).contains("removed from .socket/manifest.json,"),
+        "named as the project sees it: {doc:#}"
+    );
+    assert_eq!(manifest_of(&manifest), json!({ "patches": {} }));
+    assert_eq!(std::fs::read(&root_manifest).unwrap(), root_manifest_before);
+    assert_eq!(
+        changed(&before, &tree(root)),
+        [
+            "services/api/.npmrc",
+            "services/api/.socket/manifest.json",
+            "services/api/package-lock.json",
+        ]
+    );
+}
+
+/// Human mode: the removal is a `Warning:` on stderr, `--silent` mutes it,
+/// and the manifest is one of the files the next steps say to commit.
+#[tokio::test]
+async fn the_human_run_warns_and_names_the_manifest_among_the_files_to_commit() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    write_agent_state(root, &[(PURL, REPLACED_UUID), (OTHER_PURL, OTHER_UUID)]);
+
+    let (code, stdout, stderr) = scan_hosted(root, &server.uri(), &[], &[]);
+    assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "Warning: 1 manifest record removed from .socket/manifest.json, because the \
+             lockfiles now pin another patch for it in hosted mode: {PURL}. Commit \
+             .socket/manifest.json with the lockfiles."
+        )),
+        "stderr=\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Commit .npmrc, package-lock.json, and .socket/manifest.json to keep"),
+        "stdout=\n{stdout}"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let (code, stdout, stderr) = scan_hosted(root, &server.uri(), &["--silent"], &[]);
+    assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
+    assert!(!stderr.contains("manifest record"), "stderr=\n{stderr}");
+    assert_eq!(manifest_of(&manifest), json!({ "patches": {} }));
+}

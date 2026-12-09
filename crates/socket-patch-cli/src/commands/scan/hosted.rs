@@ -23,6 +23,7 @@ use socket_patch_core::formats::gem::GemBuild;
 
 use super::{discover_selected, emit_scan, scan_envelope, ScanArgs};
 
+mod manifest_records;
 mod nuget;
 mod pin_changes;
 mod python;
@@ -2549,6 +2550,26 @@ async fn run_redirect_selected_untracked(
         .await
     };
 
+    // An agent-mode manifest record that names another patch than the pin
+    // this run confirmed for its package goes (see `manifest_records`):
+    // `apply` fails on it once the lockfile installs the pinned patch.
+    // Before the in-run VEX, which reads the manifest as this run leaves
+    // it.
+    let manifest_dropped = {
+        // A gem locked as platform builds is pinned through its anchor
+        // patch: a record of that patch is no superseded one either.
+        let pinned: Vec<(&str, &str)> = confirmed
+            .iter()
+            .flat_map(|(purl, uuid)| {
+                let anchor = rewrite.gem_anchor_uuids.get(uuid).map(String::as_str);
+                std::iter::once(uuid.as_str())
+                    .chain(anchor)
+                    .map(move |uuid| (purl.as_str(), uuid))
+            })
+            .collect();
+        manifest_records::boxed_drop_superseded_records(common, &pinned, lock.is_some()).await
+    };
+
     // Cross-mode takeover: a committed vendored ledger (`.socket/vendor/state.json`)
     // may still claim package(s) the lockfiles now pin hosted — their
     // tarballs would then be orphaned and that ledger stale. But the overlap
@@ -2779,6 +2800,7 @@ async fn run_redirect_selected_untracked(
     warnings.extend(unit_warnings);
     warnings.extend(prune_warnings.iter().cloned());
     warnings.extend(workspace_warning);
+    warnings.extend(manifest_dropped.warning);
 
     // Granted, but nothing in the project pins it (no lock entry,
     // unreadable lock, ...): reported per purl (`redirect.patches[]`
@@ -3095,6 +3117,7 @@ async fn run_redirect_selected_untracked(
                     &commit_files,
                     &rewrite.edits,
                     !takeover_migrated.is_empty(),
+                    manifest_dropped.rewritten.as_deref(),
                     gem_refreshed.copies(),
                 )
             };
@@ -3923,6 +3946,7 @@ fn format_next_steps(
     files: &[String],
     edits: &[socket_patch_core::patch::redirect::FileEdit],
     vendored_removed: bool,
+    manifest: Option<&str>,
     gem_copies: GemCopies,
 ) -> Vec<String> {
     if files.is_empty() && !vendored_removed {
@@ -3935,6 +3959,7 @@ fn format_next_steps(
         );
     }
     commit.extend(files.iter().cloned());
+    commit.extend(manifest.map(str::to_string));
     let npm = files
         .iter()
         .any(|f| f == "package-lock.json" || f == "npm-shrinkwrap.json");
@@ -6501,6 +6526,7 @@ mod tests {
             &[],
             &[],
             false,
+            None,
             GemCopies::Untouched
         )
         .is_empty());
@@ -6510,6 +6536,7 @@ mod tests {
                 &["package-lock.json".to_string()],
                 &[],
                 false,
+                None,
                 GemCopies::Untouched
             ),
             vec![
@@ -6528,6 +6555,7 @@ mod tests {
             ],
             &[],
             false,
+            None,
             GemCopies::Untouched,
         );
         assert_eq!(
@@ -6545,7 +6573,7 @@ mod tests {
     fn next_steps_for_bundler_follow_what_became_of_the_installed_gems() {
         let bundler = ["Gemfile".to_string(), "Gemfile.lock".to_string()];
         let steps = |files: &[String], copies| {
-            format_next_steps(std::path::Path::new("."), files, &[], false, copies)
+            format_next_steps(std::path::Path::new("."), files, &[], false, None, copies)
         };
         assert_eq!(
             steps(&bundler, GemCopies::Refreshed),
@@ -6594,6 +6622,7 @@ mod tests {
             &["vlt-lock.json".to_string()],
             &[],
             false,
+            None,
             GemCopies::Untouched,
         );
         assert_eq!(
@@ -6605,6 +6634,7 @@ mod tests {
             &["package-lock.json".to_string()],
             &[],
             false,
+            None,
             GemCopies::Untouched
         )
         .iter()
@@ -6619,6 +6649,7 @@ mod tests {
                 &["pnpm-lock.yaml".to_string()],
                 &[],
                 true,
+                None,
                 GemCopies::Untouched
             )[1],
             "  1. Commit .socket/vendor/ (the removed vendored ledger entries and artifacts) and \
