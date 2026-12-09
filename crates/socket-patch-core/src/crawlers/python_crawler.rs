@@ -398,6 +398,20 @@ fn conda_env_of_site(site: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Whether a directory directly under the project directory `cwd` is a
+/// Python environment: a venv (`pyvenv.cfg`) or a conda prefix
+/// (`conda-meta`). A run that reads a shared interpreter found no
+/// environment for the project, so one seen here is one it did not read:
+/// a venv under a name other than `.venv` / `venv`, in a step that did not
+/// activate it.
+fn holds_an_environment_sync(cwd: &Path) -> bool {
+    list_dir_sync(cwd).iter().any(|entry| {
+        let dir = cwd.join(&entry.name);
+        entry.is_dir(cwd)
+            && (dir.join("pyvenv.cfg").is_file() || is_dir_sync(&dir.join("conda-meta")))
+    })
+}
+
 /// The base interpreter's prefix for a venv whose `pyvenv.cfg` names `home`:
 /// the nearest ancestor of `home` (or of the resolved interpreter in it, for
 /// a symlinked one such as Homebrew's `opt/python@3.X/bin`) holding the
@@ -3764,6 +3778,65 @@ impl PythonCrawler {
         self.sites_with(options, &var).await.1
     }
 
+    /// Of `purls`, the PyPI ones whose package the project at
+    /// `options.cwd` uses at whatever version is installed where the run
+    /// reads: a copy of another version there says the project moved to it.
+    ///
+    /// Every one of them when the project has an environment of its own.
+    /// An interpreter it shares with the rest of the machine holds what
+    /// other projects and the OS installed, so only a declaration ties a
+    /// copy there to this project ([`scope::declared_scope`]): a package
+    /// that is crawled only because the patch manifest records it is left
+    /// out. None of them when the declarations are not all read, or when
+    /// the project directory holds an environment this run did not read
+    /// ([`holds_an_environment_sync`]): the project installs there, and
+    /// the interpreter on `PATH` says nothing of what it uses.
+    pub async fn whose_installed_version_is_the_projects(
+        &self,
+        options: &CrawlerOptions,
+        purls: &[String],
+    ) -> Vec<String> {
+        let var = |name: &str| std::env::var(name).ok();
+        self.whose_installed_version_is_the_projects_with(options, purls, &var)
+            .await
+    }
+
+    /// [`Self::whose_installed_version_is_the_projects`] over an explicit
+    /// environment.
+    async fn whose_installed_version_is_the_projects_with(
+        &self,
+        options: &CrawlerOptions,
+        purls: &[String],
+        var: &impl Fn(&str) -> Option<String>,
+    ) -> Vec<String> {
+        let (sites, shared) = self.sites_with(options, var).await;
+        let cwd = options.cwd.clone();
+        // `None`: an environment of the project's own, where every package
+        // is the project's.
+        let declared = if !shared {
+            None
+        } else if run_blocking(move || holds_an_environment_sync(&cwd)).await {
+            Some(HashSet::new())
+        } else {
+            Some(
+                scope::declared_scope(&options.cwd, &sites)
+                    .await
+                    .unwrap_or_default(),
+            )
+        };
+        purls
+            .iter()
+            .filter(|purl| {
+                crate::utils::purl::parse_pypi_purl(purl).is_some_and(|(name, _)| {
+                    declared
+                        .as_ref()
+                        .is_none_or(|names| names.contains(&canonicalize_pypi_name(&name)))
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Crawl all discovered `site-packages` and return every package found.
     ///
     /// A project with no environment of its own is crawled in the
@@ -4339,6 +4412,54 @@ mod tests {
         assert_eq!(
             find_local_venv_site_packages_with(&project, &no_user).await,
             vec![venv_site, base_site]
+        );
+    }
+
+    /// A venv or a conda prefix directly under the project directory is an
+    /// environment; one deeper down, or a stray file at the root, is not.
+    #[test]
+    fn an_environment_one_level_down_is_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        std::fs::write(project.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::create_dir_all(project.join("tools/env")).unwrap();
+        std::fs::write(project.join("tools/env/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::create_dir_all(project.join("tools/prefix/conda-meta")).unwrap();
+        std::fs::create_dir_all(project.join("docs")).unwrap();
+        std::fs::write(project.join("docs/conda-meta"), "").unwrap();
+        assert!(!holds_an_environment_sync(project));
+        assert!(!holds_an_environment_sync(&project.join("missing")));
+
+        std::fs::create_dir_all(project.join("env")).unwrap();
+        std::fs::write(project.join("env/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        assert!(holds_an_environment_sync(project));
+        std::fs::remove_dir_all(project.join("env")).unwrap();
+        std::fs::create_dir_all(project.join("conda-env/conda-meta")).unwrap();
+        assert!(holds_an_environment_sync(project));
+    }
+
+    /// In an environment of the project's own every installed version is
+    /// the project's, declared or not; another ecosystem's purl is never
+    /// this crawler's to answer for.
+    #[tokio::test]
+    async fn every_package_in_the_projects_own_venv_is_the_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, _, _) = system_site_layout(tmp.path(), "false");
+        std::fs::write(project.join("requirements.txt"), "# no dependencies\n").unwrap();
+        let options = CrawlerOptions {
+            cwd: project,
+            ..Default::default()
+        };
+        let purls = [
+            "pkg:pypi/sp2583-idna@3.7".to_string(),
+            "pkg:npm/left-pad@1.3.0".to_string(),
+            "pkg:pypi/SP2583_Six@1.16.0?artifact_id=abc".to_string(),
+        ];
+        assert_eq!(
+            PythonCrawler::new()
+                .whose_installed_version_is_the_projects_with(&options, &purls, &no_env)
+                .await,
+            [purls[0].clone(), purls[2].clone()]
         );
     }
 

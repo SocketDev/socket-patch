@@ -20,12 +20,11 @@
 //! holds the record's own. A record for a package the project shows no
 //! sign of is not stale; it stays `package_not_installed`. A version found
 //! in a store every project on the machine shares is no such sign
-//! ([`installed_tree_is_the_projects`]), and a global run has no project
-//! to ask.
+//! ([`with_installed_evidence`]), and a global run has no project to ask.
 
 use std::collections::{BTreeSet, HashMap};
 
-use socket_patch_core::crawlers::Ecosystem;
+use socket_patch_core::crawlers::{Ecosystem, PythonCrawler};
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::utils::purl::normalize_purl;
 use socket_patch_core::utils::purl_key::PurlKey;
@@ -338,19 +337,38 @@ pub(crate) fn classify(
     (stale, undecided)
 }
 
-/// Whether an installed copy of another version of `purl`'s package says
-/// the project moved to it: only where a project's packages are installed
-/// in a tree of its own (`node_modules`, a Python environment or the
-/// packages the project declares in a shared interpreter, Composer's
-/// `vendor/`). A gem home, the Cargo registry, the Go module cache, a
-/// Maven or Gradle repository and the NuGet packages folder hold what
-/// every project on the machine installed, so a version found there may
-/// be another project's, and only a lockfile says what this one uses.
-pub(crate) fn installed_tree_is_the_projects(purl: &str) -> bool {
-    matches!(
-        Ecosystem::from_purl(purl),
-        Some(Ecosystem::Npm | Ecosystem::Pypi | Ecosystem::Composer)
-    )
+/// The `purls` for which an installed copy of another version of the
+/// package says the project moved to it: only where a project's packages
+/// are installed in a tree of its own (`node_modules`, a Python
+/// environment, Composer's `vendor/`). A gem home, the Cargo registry, the
+/// Go module cache, a Maven or Gradle repository and the NuGet packages
+/// folder hold what every project on the machine installed, so a version
+/// found there may be another project's, and only a lockfile says what
+/// this one uses.
+///
+/// So does the interpreter a Python project with no environment of its
+/// own installs into. There the copy counts only for a package the project
+/// declares, and for none when the project directory holds an environment
+/// the run did not read
+/// ([`PythonCrawler::whose_installed_version_is_the_projects`]). The
+/// interpreter is asked only when `purls` holds a PyPI one.
+pub(crate) async fn with_installed_evidence(common: &GlobalArgs, purls: &[String]) -> Vec<String> {
+    let of = |ecosystem| {
+        purls
+            .iter()
+            .filter(move |purl| Ecosystem::from_purl(purl) == Some(ecosystem))
+            .cloned()
+    };
+    let pypi: Vec<String> = of(Ecosystem::Pypi).collect();
+    let mut evident: Vec<String> = of(Ecosystem::Npm).chain(of(Ecosystem::Composer)).collect();
+    if !pypi.is_empty() {
+        evident.extend(
+            PythonCrawler::new()
+                .whose_installed_version_is_the_projects(&common.crawler_options(), &pypi)
+                .await,
+        );
+    }
+    evident
 }
 
 /// The `candidates` the project's lockfiles resolve at another version
@@ -382,9 +400,9 @@ pub(crate) async fn stale_by_lock(
 /// matched and no lockfile resolves at their own version (sorted).
 ///
 /// The project's lockfiles are asked first. The installed tree is crawled
-/// only for the candidates no lockfile names, and only in the ecosystems
-/// whose installed tree is the project's own
-/// ([`installed_tree_is_the_projects`]). A global run has no project to
+/// only for the candidates no lockfile names, and only where the installed
+/// tree is the project's own ([`with_installed_evidence`]). A global run
+/// has no project to
 /// ask, and what is installed globally says nothing of the records of the
 /// project in `--cwd`: nothing is stale there. `manifest` and `socket_dir`
 /// tell which of the stale records `scan --prune` keeps
@@ -398,8 +416,8 @@ pub(crate) async fn detect(
     if candidates.is_empty() || common.is_global() {
         return Vec::new();
     }
-    let (mut stale, mut undecided) = stale_by_lock(common, candidates).await;
-    undecided.retain(|purl| installed_tree_is_the_projects(purl));
+    let (mut stale, undecided) = stale_by_lock(common, candidates).await;
+    let undecided = with_installed_evidence(common, &undecided).await;
     if !undecided.is_empty() {
         let ecosystems: Vec<String> = undecided
             .iter()
@@ -552,23 +570,23 @@ mod tests {
     /// own, and a global run has no project: nothing is stale there.
     #[tokio::test]
     async fn shared_stores_and_global_runs_give_no_installed_evidence() {
-        for purl in [
+        let tmp = tempfile::tempdir().unwrap();
+        // Not a Python project: nothing asks the interpreter on `PATH`.
+        let project = common(&["--cwd", tmp.path().to_str().unwrap()]);
+        let own = candidates(&[
             "pkg:npm/a@1.0.0",
-            "pkg:pypi/a@1.0.0",
             "pkg:composer/a/b@1.0.0",
-        ] {
-            assert!(installed_tree_is_the_projects(purl), "{purl}");
-        }
-        for purl in [
+            "pkg:pypi/a@1.0.0",
+        ]);
+        let shared = candidates(&[
             "pkg:gem/a@1.0.0",
             "pkg:cargo/a@1.0.0",
             "pkg:golang/a.example/b@v1.0.0",
             "pkg:maven/a/b@1.0.0",
             "pkg:nuget/a@1.0.0",
-        ] {
-            assert!(!installed_tree_is_the_projects(purl), "{purl}");
-        }
-        let tmp = tempfile::tempdir().unwrap();
+        ]);
+        let every: Vec<String> = shared.iter().chain(&own).cloned().collect();
+        assert_eq!(with_installed_evidence(&project, &every).await, own);
         let global = common(&["--global", "--cwd", tmp.path().to_str().unwrap()]);
         let manifest = PatchManifest::default();
         let found = detect(

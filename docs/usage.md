@@ -422,7 +422,11 @@ package in another interpreter or a tool's environment.
 
 `apply --check` and `scan` name stale patches too, and `--silent` hides the warning.
 A record is stale only when the project's lockfiles or its installed packages hold the
-same package at another version. Packages in a store that other projects share (a gem
+same package at another version. A Python project with no virtualenv of its own is
+read from the interpreter on `PATH`, which other projects share: a package there
+counts only when the project declares it, and not when the project folder holds a
+virtualenv the run didn't read (one that wasn't activated, under a name other than
+`.venv` or `venv`). Packages in a store that other projects share (a gem
 home, the Cargo, Go, Maven, Gradle or NuGet caches) don't count, only a lockfile does
 there, and a `--global` run reports no stale patches. A record for a package the project doesn't have at
 all still fails a run in which no patch matched, since that usually means the wrong
