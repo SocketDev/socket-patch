@@ -259,11 +259,12 @@ async fn an_agent_scan_without_paid_access_keeps_the_recorded_paid_patch() {
 }
 
 /// The project does not hold the recorded patch's files (`.socket/blobs`
-/// is not committed) and the installed copy is the published one. The run
-/// cannot download the paid patch, so it leaves the package as it is: it
-/// neither fails on the download nor swaps in the free patch.
+/// is not committed) and the installed copy is the published one. The
+/// scan re-applies the record as `apply` does, so it fails as `apply`
+/// does when the files cannot be downloaded: it does not swap in the free
+/// patch, and it does not report a package it left unpatched as done.
 #[tokio::test]
-async fn an_agent_scan_leaves_a_kept_patch_it_holds_no_files_for() {
+async fn an_agent_scan_fails_like_apply_when_the_kept_patch_has_no_files() {
     let tmp = project_on_the_paid_patch().await;
     let manifest_before = std::fs::read(tmp.path().join(".socket/manifest.json")).unwrap();
     let free_api = api_without_paid_access(&[PAID_MERGED, FREE_SINGLE]).await;
@@ -272,8 +273,18 @@ async fn an_agent_scan_leaves_a_kept_patch_it_holds_no_files_for() {
 
     let (code, v) = run_json(tmp.path(), &free_api.uri(), &["--mode", "agent"]);
 
-    assert_eq!((code, &v["status"]), (0, &json!("success")), "{v:#}");
-    assert_eq!(events(&v), &[] as &[Value], "{v:#}");
+    assert_eq!((code, &v["status"]), (1, &json!("partialFailure")), "{v:#}");
+    assert_eq!(
+        event_triples(&v)
+            .into_iter()
+            .map(|(_, action, code)| (action, code))
+            .collect::<Vec<_>>(),
+        [
+            ("skipped".to_string(), "already_in_manifest".to_string()),
+            ("failed".to_string(), "sources_download_failed".to_string()),
+        ],
+        "{v:#}"
+    );
     assert_eq!(v["updates"], json!([]), "{v:#}");
     assert_eq!(
         std::fs::read(tmp.path().join(".socket/manifest.json")).unwrap(),
@@ -281,10 +292,36 @@ async fn an_agent_scan_leaves_a_kept_patch_it_holds_no_files_for() {
         "{v:#}"
     );
     assert_eq!(index_js(tmp.path()), "before\n", "{v:#}");
+}
 
-    let (code, stdout, stderr) = run_scan_agent(tmp.path(), &free_api.uri(), &[]);
-    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
-    assert_eq!(index_js(tmp.path()), "before\n");
+/// The recorded patch is a hosted pin, and the run is an agent scan: the
+/// manifest holds nothing to re-apply it from. The row is left out, so
+/// the run neither asks for a patch it cannot download nor applies the
+/// free patch in place over a package the lock pins to the paid one.
+#[tokio::test]
+async fn an_agent_scan_leaves_a_kept_patch_the_manifest_does_not_record() {
+    let free_api = api_without_paid_access(&[PAID_MERGED, FREE_SINGLE]).await;
+    let tmp = minimist_project(b"before\n");
+    seed_hosted_pin(tmp.path(), MINIMIST, PAID);
+    let lock_before = std::fs::read(tmp.path().join("package-lock.json")).unwrap();
+
+    let (code, v) = run_json(tmp.path(), &free_api.uri(), &["--mode", "agent"]);
+
+    assert_eq!((code, &v["status"]), (0, &json!("success")), "{v:#}");
+    assert!(
+        events(&v)
+            .iter()
+            .all(|e| e["uuid"] != FREE && e["uuid"] != PAID && e["action"] != "failed"),
+        "{v:#}"
+    );
+    assert_eq!(v["updates"], json!([]), "{v:#}");
+    assert_eq!(index_js(tmp.path()), "before\n", "{v:#}");
+    assert_eq!(
+        std::fs::read(tmp.path().join("package-lock.json")).unwrap(),
+        lock_before
+    );
+    assert!(!tmp.path().join(".socket/manifest.json").exists(), "{v:#}");
+    assert_eq!(view_gets(&recorded(&free_api).await), 0, "{v:#}");
 }
 
 /// The recorded patch is kept, not frozen: a free patch that outranks it

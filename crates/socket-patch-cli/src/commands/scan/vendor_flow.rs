@@ -882,9 +882,11 @@ async fn run_vendor_json_path(
         recorded,
         batch_failed,
         all_packages_with_patches,
-        super::KeptWriters::Leave,
         Some(&mut *env),
     );
+    // Vendored mode fetches every patch it vendors: a recorded patch the
+    // account cannot download is left out, and its vendored tree stays.
+    let rows = super::writer_rows(rows, &discovered.offers, |_| false);
     // The planning pass: a patch the preflight refuses holds no slot (it
     // still reaches the engine, which reports the refusal).
     let writers = writers_of(&rows);

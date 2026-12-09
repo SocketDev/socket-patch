@@ -711,75 +711,39 @@ fn updates_json(updates: &[discovery::UpdateInfo]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// What a run's writer does with a row that keeps a recorded patch the
-/// account cannot download: the run has nothing to fetch for it.
-#[derive(Clone, Copy)]
-enum KeptWriters<'a> {
-    /// Hosted mode, and a run that only reports: the row stays. A hosted
-    /// pin is left where it is, and the reference lookup says why the run
-    /// could not confirm it.
-    Take,
-    /// Agent mode re-applies the patch from its record, as `apply` does.
-    /// The row stays unless the record's patch files are not in
-    /// `.socket/blobs` (these purls): the apply would have to download
-    /// them, and fail. Such a package is left as it is.
-    Held(&'a HashSet<String>),
-    /// Vendored mode fetches every patch it vendors: the row is left out,
-    /// and the vendored tree stays as it is.
-    Leave,
-}
-
-impl KeptWriters<'_> {
-    fn takes(&self, purl: &str) -> bool {
-        match self {
-            KeptWriters::Take => true,
-            KeptWriters::Held(not_held) => !not_held.contains(purl),
-            KeptWriters::Leave => false,
-        }
-    }
-}
-
-/// The purls of the manifest's records whose patch files `.socket/blobs`
-/// does not hold (see [`KeptWriters::Held`]).
-async fn records_not_held(
-    manifest: Option<&PatchManifest>,
-    socket_dir: &std::path::Path,
-) -> HashSet<String> {
-    let Some(manifest) = manifest else {
-        return HashSet::new();
-    };
-    let missing = socket_patch_core::api::blob_fetcher::get_missing_blobs(
-        manifest,
-        &socket_dir.join("blobs"),
-    )
-    .await;
-    manifest
-        .patches
-        .iter()
-        .filter(|(_, record)| {
-            record
-                .files
-                .values()
-                .any(|file| missing.contains(&file.after_hash))
-        })
-        .map(|(purl, _)| purl.clone())
+/// `rows` for a writer that fetches what it writes. A row may keep a
+/// recorded patch the account cannot download (see [`rollout::classify`]):
+/// the run has nothing to fetch for it, so it stays only where `reconfirms`
+/// says the writer re-confirms that patch from what the project holds.
+/// Every other such row is left out, and its package stays as it is.
+fn writer_rows(
+    rows: Vec<rollout::Row>,
+    offers: &rollout::Offers,
+    reconfirms: impl Fn(&PatchSearchResult) -> bool,
+) -> Vec<rollout::Row> {
+    rows.into_iter()
+        .filter(|row| offers.downloads(&row.writer) || reconfirms(&row.writer))
         .collect()
+}
+
+/// Whether the manifest records `patch` for its purl: what agent mode
+/// re-applies from the record and its blobs, as `apply` does, without
+/// asking the patch service for the patch.
+fn manifest_holds(manifest: Option<&PatchManifest>, patch: &PatchSearchResult) -> bool {
+    manifest
+        .and_then(|m| m.patches.get(&patch.purl))
+        .is_some_and(|record| record.uuid == patch.uuid)
 }
 
 /// Classify the discovered offers against the recorded view (§5.1), note
 /// whether a capped run's data is incomplete, and (JSON) replace the
 /// batch-derived `updates[]` with the by-package UPGRADE rows.
-///
-/// A row may keep a recorded patch the account cannot download (see
-/// [`rollout::classify`]); `kept` says whether this run's writer can take
-/// such a row.
 fn classified_rows(
     stage: &mut rollout::Stage,
     discovered: &Discovered,
     recorded: &rollout::RecordedState<'_>,
     batch_failed: bool,
     packages: &[BatchPackagePatches],
-    kept: KeptWriters<'_>,
     result: Option<&mut Envelope>,
 ) -> Vec<rollout::Row> {
     let failed: Vec<String> = discovered
@@ -788,13 +752,12 @@ fn classified_rows(
         .map(|(purl, _)| purl.clone())
         .collect();
     stage.incomplete = rollout::lookup_incomplete(&recorded.index, &failed, batch_failed);
-    let mut rows = rollout::classify_with(
+    let rows = rollout::classify_with(
         &discovered.offers,
         &recorded.index,
         discovered.gem_builds.as_ref(),
         &stage.project,
     );
-    rows.retain(|row| discovered.offers.downloads(&row.writer) || kept.takes(&row.writer.purl));
     if let Some(env) = result {
         let updates = offer_updates(&rows, discovered, recorded, packages);
         env.set_extra("updates", serde_json::Value::Array(updates_json(&updates)));
@@ -924,10 +887,10 @@ fn print_rollout_human(stage: &rollout::Stage, dry_run: bool, silent: bool, own_
     }
 }
 
-/// The tier filter, then the policy's per-package selection (see
-/// [`ScanPolicy::select`]): scan never prompts, so every package gets its
+/// The tier filter, then the policy's per-package selection: scan never prompts, so every package gets its
 /// top-ranked admitted patch (see `api::ranking`). The listed patches the
-/// account cannot download are never selected and stay known as listed.
+/// account cannot download are never selected and stay known as listed
+/// ([`ScanPolicy::select_listed`]).
 fn select_accessible(
     all_search_results: Vec<PatchSearchResult>,
     can_access_paid_patches: bool,
@@ -3939,7 +3902,6 @@ async fn scan_project(
                         &recorded,
                         lookup_incomplete,
                         &all_packages_with_patches,
-                        KeptWriters::Take,
                         Some(&mut env),
                     );
                 }
@@ -3971,16 +3933,17 @@ async fn scan_project(
                     return code;
                 }
             };
-            let not_held = records_not_held(existing_manifest, &socket_dir).await;
             let rows = classified_rows(
                 &mut stage,
                 &discovered,
                 &recorded,
                 lookup_incomplete,
                 &all_packages_with_patches,
-                KeptWriters::Held(&not_held),
                 Some(&mut env),
             );
+            let rows = writer_rows(rows, &discovered.offers, |patch| {
+                manifest_holds(existing_manifest, patch)
+            });
 
             // Vendor-owned and lockfile-only purls leave the selection as
             // skips BEFORE download (see `partition_agent_selection`); they
@@ -4267,19 +4230,12 @@ async fn scan_project(
         {
             Ok(mut discovered) => {
                 gem_references = std::mem::take(&mut discovered.references);
-                let not_held = records_not_held(existing_manifest, &socket_dir).await;
-                let kept = match args.mode {
-                    Some(ScanMode::Vendored) => KeptWriters::Leave,
-                    Some(ScanMode::Agent) => KeptWriters::Held(&not_held),
-                    Some(ScanMode::Hosted) | None => KeptWriters::Take,
-                };
                 let rows = classified_rows(
                     &mut stage,
                     &discovered,
                     &recorded,
                     lookup_incomplete,
                     &all_packages_with_patches,
-                    kept,
                     None,
                 );
                 updates = offer_updates(&rows, &discovered, &recorded, &all_packages_with_patches);
@@ -4294,7 +4250,17 @@ async fn scan_project(
                     filter,
                     &in_project,
                 );
-                rows
+                match args.mode {
+                    // The pin is left where it is, and the reference
+                    // lookup says why the run could not confirm it. A
+                    // run that only reports writes nothing.
+                    Some(ScanMode::Hosted) | None => rows,
+                    Some(ScanMode::Agent) => writer_rows(rows, &discovered.offers, |patch| {
+                        manifest_holds(existing_manifest, patch)
+                    }),
+                    // Vendored mode fetches every patch it vendors.
+                    Some(ScanMode::Vendored) => writer_rows(rows, &discovered.offers, |_| false),
+                }
             }
             // `discover_selected` already printed the failure to stderr.
             Err((code, _)) => {
