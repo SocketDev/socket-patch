@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 
+use socket_patch_core::crawlers::types::Ecosystem;
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::utils::purl::normalize_purl;
@@ -145,7 +146,7 @@ pub(crate) fn classify(
 /// Nothing on disk tells the two cases apart: such a record is never
 /// called superseded here, and applies as it did before.
 fn is_gem_platform_build(purl: &str) -> bool {
-    purl.starts_with("pkg:gem/")
+    Ecosystem::from_purl(purl) == Some(Ecosystem::Gem)
         && purl.split_once('?').is_some_and(|(_, qualifiers)| {
             qualifiers.split('&').any(|q| q.starts_with("platform="))
         })
