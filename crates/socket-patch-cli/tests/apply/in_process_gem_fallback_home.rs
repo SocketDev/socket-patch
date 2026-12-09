@@ -2523,3 +2523,79 @@ fn a_leftover_copy_under_an_out_of_tree_bundle_path_is_not_judged() {
         "stderr:\n{stderr}"
     );
 }
+
+/// The project's own lock with a byte that is not UTF-8 (a `remote:` whose
+/// path carries a Latin-1 name) still says which version the project runs:
+/// its spec lines are ASCII. The leftover copy is left alone.
+#[test]
+fn a_lock_with_a_byte_that_is_not_utf8_still_names_the_replaced_version() {
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    let mut lock = b"PATH\n  remote: engines/caf\xe9\n  specs:\n    billing (0.1.0)\n\n".to_vec();
+    lock.extend_from_slice(gem_section(&["rack (3.2.0)"]).as_bytes());
+    lock.extend_from_slice(b"PLATFORMS\n  ruby\n\nDEPENDENCIES\n  billing!\n  rack\n");
+    std::fs::write(fx.project.path().join("Gemfile.lock"), lock).unwrap();
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 0, "envelope: {env}");
+    assert_eq!(
+        std::fs::read(fx.store_file.as_ref().unwrap()).unwrap(),
+        ORIGINAL
+    );
+}
+
+/// The search for another Bundler lock must not miss one and then drop a
+/// copy: it goes through a symlinked directory, and when a directory
+/// cannot be listed every copy stays.
+#[test]
+fn a_lock_behind_a_symlink_or_an_unreadable_directory_keeps_the_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let other_lock = format!(
+        "{}PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n",
+        gem_section(&["rack (3.1.0)"])
+    );
+
+    // `gemfiles` is a symlink to a directory outside the project.
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+    let shared = tempfile::tempdir().unwrap();
+    std::fs::write(shared.path().join("rack_3_1.gemfile.lock"), &other_lock).unwrap();
+    std::os::unix::fs::symlink(shared.path(), fx.project.path().join("gemfiles")).unwrap();
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+
+    // A directory that cannot be listed. Root lists it all the same, so
+    // the case says nothing there.
+    let fx = build_fixture(
+        Store::VendorBundle,
+        Home::Installed,
+        ORIGINAL,
+        QUALIFIED_PURL,
+    );
+    write_lock_sections(&fx, &gem_section(&["rack (3.2.0)"]));
+    let closed = fx.project.path().join("gemfiles");
+    std::fs::create_dir_all(&closed).unwrap();
+    std::fs::write(closed.join("rack_3_1.gemfile.lock"), &other_lock).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let listable = std::fs::read_dir(&closed).is_ok();
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    if !listable {
+        assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    }
+}

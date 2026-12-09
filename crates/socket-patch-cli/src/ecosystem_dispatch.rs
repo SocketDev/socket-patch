@@ -1001,9 +1001,9 @@ const OTHER_GEM_LOCK_DIRS: usize = 2_000;
 /// stores themselves) are not searched: an installed gem ships no lock
 /// the project runs under.
 ///
-/// `None` when a lock file could not be read, or the tree is larger than
-/// [`OTHER_GEM_LOCK_DIRS`] directories: some lock may list a version this
-/// did not see.
+/// `None` when a lock file or a searched directory could not be read, or
+/// the tree is larger than [`OTHER_GEM_LOCK_DIRS`] directories: some lock
+/// may list a version this did not see.
 async fn other_gem_lock_versions(cwd: &Path, skip: &[PathBuf]) -> Option<GemLockedVersions> {
     let mut versions = GemLockedVersions::new();
     let mut pending = vec![(cwd.to_path_buf(), 0usize)];
@@ -1013,14 +1013,16 @@ async fn other_gem_lock_versions(cwd: &Path, skip: &[PathBuf]) -> Option<GemLock
         if visited > OTHER_GEM_LOCK_DIRS {
             return None;
         }
-        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
-            continue;
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        // A directory that cannot be listed may hold a lock.
+        let mut entries = tokio::fs::read_dir(&dir).await.ok()?;
+        while let Some(entry) = entries.next_entry().await.ok()? {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let path = entry.path();
-            let Ok(kind) = entry.file_type().await else {
+            // Through a symlink: `gemfiles` may be one. The depth and the
+            // directory count bound a link that loops. A dangling link
+            // names nothing to read.
+            let Ok(kind) = tokio::fs::metadata(&path).await else {
                 continue;
             };
             if kind.is_dir() {

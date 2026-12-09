@@ -149,15 +149,19 @@ pub async fn gem_checkout_sources_in(
 
 /// The versions the Bundler lock bundler loads lists each gem at, by name
 /// ([`locked_versions`](crate::formats::gem::locked_versions)). `None`
-/// when bundler loads no lock here, the file cannot be read as text, or it
-/// is a lock Bundler would refuse: nothing then says which version of a
-/// gem the project runs.
+/// when bundler loads no lock here, the file cannot be read, or it is a
+/// lock Bundler would refuse: nothing then says which version of a gem
+/// the project runs.
+///
+/// The lock is decoded leniently, as [`gem_checkout_sources_in`] decodes
+/// it: gem names and versions are ASCII, so a byte that is not UTF-8 (a
+/// `remote:` whose path carries a Latin-1 name) changes no spec line.
 pub async fn gem_locked_versions_in(
     view: &ProjectView<'_>,
 ) -> Option<std::collections::HashMap<String, std::collections::BTreeSet<String>>> {
     let lock = bundler_loaded_lock_in(view).await?;
-    let text = view.read_text(lock).await.ok()?;
-    crate::formats::gem::locked_versions(&text)
+    let bytes = view.read_bytes(lock).await.ok()?;
+    crate::formats::gem::locked_versions(&String::from_utf8_lossy(&bytes))
 }
 
 /// Why the project's Bundler lock was not inventoried, when it holds gem
