@@ -381,6 +381,10 @@ pub fn has_own_npm_family_lock(root: &Path) -> bool {
 /// `scan_root` itself is never among them, nor is a directory its own
 /// workspace lists. Like [`listing_workspace`] this errs toward "a project
 /// of its own" (a nested clone, a workspace file that cannot be read).
+/// Two directories are left to their workspace though they install from a
+/// lock of their own: a listed member another package manager installs (a
+/// `yarn.lock` in a member of an npm workspace), and a directory below a
+/// Rush root that `rush.json` does not list (an autoinstaller).
 pub async fn npm_projects_below(scan_root: &Path) -> Vec<PathBuf> {
     let is_own_lock = |name: &str| own_npm_family_lock_names().any(|own| own == name);
     let mut projects: Vec<PathBuf> = Vec::new();
