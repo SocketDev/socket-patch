@@ -388,7 +388,9 @@ pub(crate) fn plan_hosted(
             .map(|lock| lock.hits(&fname, &dep.version))
             .collect();
         // The env document's copy of the release, per lock: never
-        // repointed (see the module docs) and named on every path.
+        // repointed (see the module docs). It is named where the release
+        // is pinned or found nowhere else; a release refused for a reason
+        // of its own has only an earlier release's env pin named.
         let env_copies: Vec<(usize, &String, EnvCopy)> = locks
             .iter()
             .enumerate()
@@ -596,6 +598,12 @@ pub(crate) fn plan_hosted(
         // A release an env document locks is named, per lock, beside a
         // pin of the project's entry or in place of "not found".
         let env_warnings = env_copy_warnings(&env_copies, &fname, &dep.version, Some(&matched));
+        // An earlier release's env pin with no pin in any project
+        // document confirms nothing: pnpm does not install it, so the URL
+        // it left in the lock must not count as this run's pin.
+        if !matched_any && env_copies.iter().any(|(.., copy)| *copy == EnvCopy::Pinned) {
+            result.refused_pnpm_uuids.insert(dep.patch_uuid.clone());
+        }
         if !matched_any {
             // A rekey ([`KeyMatch::Rekeyed`]) is read from `text` without
             // folding `pending` in: a resolution splice never touches a key.

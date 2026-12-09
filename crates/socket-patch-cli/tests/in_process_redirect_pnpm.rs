@@ -3193,6 +3193,85 @@ snapshots:
     assert!(skipped, "the patch is skipped: {doc:#}");
 }
 
+/// #2592: a lock a release before it scanned, with the release a config
+/// dependency only. The env document's entry is pinned to the hosted
+/// patch and the project document has no entry of it. A current pnpm does
+/// not install that pin (it refuses to run), so the scan does not report
+/// it as a pin of its own: the patch is skipped, the pin is named with
+/// the rollback that restores it, and no `trustLockfile` is written for
+/// it. The lock is left as it was.
+#[tokio::test]
+#[serial]
+async fn hosted_pnpm_config_dependency_pin_of_an_earlier_release_is_not_confirmed() {
+    let server = MockServer::start().await;
+    mock_discovery(&server).await;
+    mock_reference(&server).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{ "name": "root", "version": "0.0.0", "private": true }"#,
+    )
+    .unwrap();
+    let lock = format!(
+        "---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies:
+      {NAME}:
+        specifier: {VERSION}
+        version: {VERSION}
+
+packages:
+
+  {NAME}@{VERSION}:
+    resolution: {{integrity: {PATCHED_SHA512}, tarball: {HOSTED_URL}}}
+
+snapshots:
+
+  {NAME}@{VERSION}: {{}}
+
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .: {{}}
+"
+    );
+    std::fs::write(root.join("pnpm-lock.yaml"), &lock).unwrap();
+
+    let (code, doc) = run_hosted_json(root, &server.uri());
+    assert_eq!(code, Some(0), "{doc}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap(),
+        lock,
+        "the scan leaves the earlier pin for the rollback"
+    );
+    assert!(
+        !root.join("pnpm-workspace.yaml").exists(),
+        "no trust config for a pin pnpm does not install: {doc:#}"
+    );
+    let named = doc["warnings"].as_array().unwrap().iter().any(|w| {
+        w["code"] == "redirect_pnpm_config_dependency_pinned"
+            && w["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains(&format!("socket-patch rollback {PURL}")))
+    });
+    assert!(named, "the pin and its rollback are named: {doc:#}");
+    assert_eq!(doc["summary"]["applied"], 0, "{doc:#}");
+    let skipped = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["action"] == "skipped" && e["purl"] == PURL);
+    assert!(skipped, "the patch is skipped: {doc:#}");
+}
+
 /// The #935 workspace: member `a` depends on the registry release, member
 /// `b` on the `file:` copy `copy_key` (spelled `spec` in its manifest).
 fn write_file_copy_project(root: &Path, copy_key: &str, copy_entry: &str, spec: &str) {
