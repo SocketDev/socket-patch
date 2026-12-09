@@ -337,6 +337,7 @@ async fn apply_gc_locked(
     };
     let mut prunable = detect_prunable(&manifest, scanned_purls, vendored);
     keep_project_entries(common, &mut prunable).await;
+    keep_entries_locked_below(common, &mut prunable).await;
     let mut kept = keep_patched_cargo_copies(common, &manifest, socket_dir, &mut prunable).await;
     kept.extend(keep_patched_pypi_copies(common, &manifest, socket_dir, &mut prunable).await);
     for purl in &prunable {
@@ -393,6 +394,23 @@ async fn keep_project_entries(common: &GlobalArgs, prunable: &mut Vec<String>) {
     let mut accounted = ctx.lock_resolved().await;
     accounted.extend(installed.iter().map(|pkg| PurlKey::new(&pkg.purl)));
     prunable.retain(|purl| !accounted.contains(&PurlKey::new(purl)));
+}
+
+/// Drop from `prunable` every npm entry the lockfile of a project directory
+/// below `--cwd` resolves (`stale_patch::resolved_below`).
+///
+/// One manifest serves every npm project a crawl from `--cwd` reads. A
+/// project below that is not installed in this checkout (a job that
+/// installs one application of several, a fresh clone) has no copy for
+/// the scan to find, and its lock still resolves the record's version:
+/// the record is what patches that project on its next install. It is not
+/// a stale record either, so no run names this prune for it.
+async fn keep_entries_locked_below(common: &GlobalArgs, prunable: &mut Vec<String>) {
+    if prunable.is_empty() {
+        return;
+    }
+    let in_use = crate::commands::stale_patch::resolved_below(common, prunable).await;
+    prunable.retain(|purl| !in_use.contains(purl));
 }
 
 /// Whether the manifest's project may hold vendored state: the ledger's
@@ -661,6 +679,7 @@ async fn preview_artifact_gc(
     }
     let mut prunable = detect_prunable(&manifest, scanned_purls, vendored);
     keep_project_entries(common, &mut prunable).await;
+    keep_entries_locked_below(common, &mut prunable).await;
     let _ = keep_patched_cargo_copies(common, &manifest, socket_dir, &mut prunable).await;
     let _ = keep_patched_pypi_copies(common, &manifest, socket_dir, &mut prunable).await;
     // The sweep derives the referenced set from this in-memory manifest.
@@ -918,9 +937,8 @@ fn detect_prunable(
 /// name `rollback` (see [`keep_patched_cargo_copies`]). A version the scan
 /// found in a store other projects share (a gem home, a registry or
 /// module cache, a Python interpreter for a package the project does not
-/// declare) counts only when a lockfile of the project resolves it, a
-/// record the lockfile of a project directory below `--cwd` resolves is
-/// not among them, and a global scan, which has no project, names none.
+/// declare) counts only when a lockfile of the project resolves it, and a
+/// global scan, which has no project, names none.
 ///
 /// A scan that does not prune names them with the remedy, as `apply` does
 /// for the ones it skips (see [`crate::commands::stale_patch`]); an entry

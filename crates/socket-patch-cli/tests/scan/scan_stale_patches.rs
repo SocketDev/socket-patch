@@ -95,14 +95,16 @@ async fn a_json_scan_carries_the_stale_record_as_a_warning() {
     );
 }
 
-/// A project below the root whose `package-lock.json` still resolves the
-/// record's `widget@1.0.0`, with nothing installed there yet.
-fn write_project_below_on_the_old_version(root: &std::path::Path) {
+/// A project below the root whose `package-lock.json` resolves `widget`
+/// at `version`, with nothing installed there.
+fn write_project_below(root: &std::path::Path, version: &str) {
     let dir = root.join("app1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("package.json"),
-        r#"{ "name": "app1", "version": "1.0.0", "dependencies": { "widget": "1.0.0" } }"#,
+        format!(
+            r#"{{ "name": "app1", "version": "1.0.0", "dependencies": {{ "widget": "{version}" }} }}"#
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -115,11 +117,11 @@ fn write_project_below_on_the_old_version(root: &std::path::Path) {
             "packages": {
                 "": {
                     "name": "app1", "version": "1.0.0",
-                    "dependencies": { "widget": "1.0.0" }
+                    "dependencies": { "widget": version }
                 },
                 "node_modules/widget": {
-                    "version": "1.0.0",
-                    "resolved": "https://registry.npmjs.org/widget/-/widget-1.0.0.tgz"
+                    "version": version,
+                    "resolved": format!("https://registry.npmjs.org/widget/-/widget-{version}.tgz")
                 }
             }
         }))
@@ -137,7 +139,7 @@ async fn a_scan_keeps_quiet_about_a_record_a_lockfile_below_resolves() {
     let mock = MockServer::start().await;
     mount_empty_batch(&mock).await;
     let tmp = moved_project();
-    write_project_below_on_the_old_version(tmp.path());
+    write_project_below(tmp.path(), "1.0.0");
 
     let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &[]);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
@@ -150,6 +152,38 @@ async fn a_scan_keeps_quiet_about_a_record_a_lockfile_below_resolves() {
     let v = parse_json_envelope(&stdout);
     assert_eq!(code, 0, "{v}\n{stderr}");
     assert!(stale_warnings(&v).is_empty(), "{v}");
+}
+
+/// Such a record is what patches app1 on its next install, so a pruning
+/// scan keeps it, wet and dry. Once app1's lock moves on as well, nothing
+/// in the checkout uses the version and the prune removes the record.
+#[tokio::test]
+async fn a_pruning_scan_keeps_a_record_a_lockfile_below_resolves() {
+    let mock = MockServer::start().await;
+    mount_empty_batch(&mock).await;
+    let tmp = moved_project();
+    write_project_below(tmp.path(), "1.0.0");
+
+    for flags in [
+        &["--prune", "--dry-run"][..],
+        &["--prune"],
+        &["--sync", "--yes"],
+    ] {
+        let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), flags);
+        assert_eq!(code, 0, "{flags:?}: {stdout}\n{stderr}");
+        assert!(!stdout.contains("GC"), "{flags:?}: {stdout}");
+        assert!(!stderr.contains("stale"), "{flags:?}: {stderr}");
+        assert!(
+            read_manifest(tmp.path())["patches"][STALE].is_object(),
+            "{flags:?}: app1/package-lock.json resolves widget@1.0.0"
+        );
+    }
+
+    write_project_below(tmp.path(), "2.0.0");
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--prune"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("GC: pruned 1 manifest entry"), "{stdout}");
+    assert!(read_manifest(tmp.path())["patches"][STALE].is_null());
 }
 
 /// The remedy does what the notice says: the record is gone, the scan

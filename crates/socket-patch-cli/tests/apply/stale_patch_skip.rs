@@ -449,6 +449,25 @@ fn a_lockfile_below_at_another_version_leaves_the_patch_stale() {
     assert_stale_event(&v, "2.0.0 is installed");
 }
 
+/// Control: a lockfile where the crawl never looks (a hidden directory, a
+/// build directory) says nothing. A copy installed there is never patched
+/// by a run from the root, so the record is of no use to it and stays
+/// stale.
+#[test]
+fn a_lockfile_where_the_crawl_does_not_look_leaves_the_patch_stale() {
+    for dir in [".github/actions/lint", "tmp/old"] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_moved_project(tmp.path(), true);
+        write_locked_widget_project(&tmp.path().join(dir), "1.0.0");
+        write_patches(tmp.path(), &[STALE]);
+
+        let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+        let v = parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{dir}: {v}\n{stderr}");
+        assert_stale_event(&v, "the project lockfile resolves 2.0.0");
+    }
+}
+
 const CRATE_STALE: &str = "pkg:cargo/gadget@1.0.0";
 const CRATE_BEFORE: &[u8] = b"pub fn fmt() {}\n";
 const CRATE_AFTER: &[u8] = b"pub fn fmt() {}\npub fn socket_patched() {}\n";
@@ -620,5 +639,38 @@ fn another_version_in_a_shared_cache_is_not_evidence_without_a_lockfile() {
         event_for(&v, CRATE_STALE)["errorCode"],
         "package_not_installed",
         "{v}"
+    );
+}
+
+/// Control: only the npm crawl reads the projects below `--cwd`. A Cargo
+/// run from the root patches the crates the root's lock resolves, so the
+/// lock of a crate below it is no reason to keep the record.
+#[test]
+fn a_cargo_lockfile_below_leaves_the_patch_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cargo_home = write_moved_cargo_project(tmp.path(), None);
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir_all(sub.join("src")).unwrap();
+    std::fs::write(
+        sub.join("Cargo.toml"),
+        "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n\n[dependencies]\ngadget = \"=1.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sub.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"gadget\"\nversion = \"1.0.0\"\nsource = \
+         \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \
+         \"sub\"\nversion = \"0.1.0\"\ndependencies = [\n \"gadget\",\n]\n",
+    )
+    .unwrap();
+    std::fs::write(sub.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let env = [("CARGO_HOME", cargo_home.as_str())];
+
+    let (code, _stdout, stderr) =
+        run_apply(tmp.path(), &["--offline", "--ecosystems", "cargo"], &env);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("  - pkg:cargo/gadget@1.0.0 (the project lockfile resolves 1.1.0)"),
+        "{stderr}"
     );
 }

@@ -24,15 +24,15 @@
 //! in a store every project on the machine shares is no such sign
 //! ([`with_installed_evidence`]), and a global run has no project to ask.
 //!
-//! One manifest may serve several projects: the crawl from `--cwd` reaches
-//! the installed tree of every project directory below it, so the other
-//! version it finds may be one project's while another still uses the
-//! record's. No record is stale while the lockfile of a project directory
-//! below `--cwd` resolves its version ([`confirmed`]).
+//! One manifest may serve several npm projects: the crawl from `--cwd`
+//! reads every `node_modules` below it, so the other version it finds may
+//! be one project's while another still uses the record's. No npm record
+//! is stale while the lockfile of a project directory below `--cwd`
+//! resolves its version ([`resolved_below`]), and `scan --prune` keeps it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use socket_patch_core::crawlers::{Ecosystem, PythonCrawler};
+use socket_patch_core::crawlers::{Ecosystem, NpmCrawler, PythonCrawler};
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::utils::purl::normalize_purl;
 use socket_patch_core::utils::purl_key::PurlKey;
@@ -475,69 +475,61 @@ pub(crate) async fn stale_by_lock(
     classify(candidates, &locked, Evidence::Lockfile)
 }
 
-/// Drop from `stale` each record whose own version the lockfile of a
-/// project directory below `--cwd` resolves: that project still uses the
-/// version the record patches, whatever `--cwd`'s lockfiles or another
-/// project's installed tree hold.
+/// The npm `purls` whose own version the lockfile of a project directory
+/// below `--cwd` resolves: that project still uses the version, whatever
+/// `--cwd`'s lockfiles or another project's installed tree hold.
 ///
-/// The project directories are the ones a bare scan finds below `--cwd`
-/// (`roots_below`: a directory that holds a lockfile, by a walk that
-/// honours git's ignore rules and enters no installed tree and no other
-/// repository), whatever the socket.yml path policy says of them: the
-/// policy picks what a scan patches, and `apply` patches every copy the
-/// crawl finds. Each one's lockfiles are read as `--cwd`'s are
-/// ([`locked_releases`]). When the walk gives up before it has seen the
-/// whole tree, nothing says that no lockfile resolves a record's version,
-/// and none is stale.
-async fn without_resolved_below(common: &GlobalArgs, stale: &mut Vec<StalePatch>) {
-    if stale.is_empty() {
-        return;
-    }
-    let ecosystems: Vec<String> = stale
+/// Only the npm crawl reads the installed trees of the projects below
+/// `--cwd` (every `node_modules` its walk finds); every other crawl reads
+/// what `--cwd`'s own project installs or locks. So the directories asked
+/// are the ones that walk visits and that hold an npm-family lockfile
+/// (`NpmCrawler::lock_dirs_below`): a record one of them resolves is one a
+/// run from `--cwd` patches as soon as that project is installed. Each
+/// one's lockfiles are read as `--cwd`'s are ([`locked_releases`]).
+pub(crate) async fn resolved_below(common: &GlobalArgs, purls: &[String]) -> HashSet<String> {
+    let mut unresolved: Vec<String> = purls
         .iter()
-        .filter_map(|patch| Ecosystem::from_purl(&patch.purl))
-        .map(|ecosystem| ecosystem.cli_name().to_string())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .filter(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Npm))
+        .cloned()
         .collect();
-    let found =
-        crate::hosted_memory::roots::roots_below(&common.cwd, Some(&ecosystems), |_| true).await;
-    if found.truncated {
-        stale.clear();
-        return;
+    let mut resolved = HashSet::new();
+    if unresolved.is_empty() {
+        return resolved;
     }
-    let gems = any_gem(stale.iter().map(|patch| &patch.purl));
-    // `""` is `--cwd` itself, whose lockfiles the verdict already read.
-    for root in found.roots.iter().filter(|root| !root.is_empty()) {
-        if stale.is_empty() {
-            break;
-        }
+    for dir in NpmCrawler::lock_dirs_below(&common.cwd).await {
         let below = GlobalArgs {
-            cwd: common.cwd.join(root),
+            cwd: dir,
             ..common.clone()
         };
-        let locked = locked_releases(&below, gems).await;
-        let purls: Vec<String> = stale.iter().map(|patch| patch.purl.clone()).collect();
-        // What this lock leaves stale or says nothing of. The rest it
-        // resolves at the record's own version.
-        let (other_version, unnamed) = classify(&purls, &locked, Evidence::Lockfile);
-        stale.retain(|patch| {
-            unnamed.contains(&patch.purl) || other_version.iter().any(|o| o.purl == patch.purl)
+        let locked = locked_releases(&below, false).await;
+        // What this lock holds at another version only, and what it says
+        // nothing of. The rest it resolves at the record's own version.
+        let (other_version, unnamed) = classify(&unresolved, &locked, Evidence::Lockfile);
+        let (still, here): (Vec<String>, Vec<String>) = unresolved.into_iter().partition(|purl| {
+            unnamed.contains(purl) || other_version.iter().any(|patch| patch.purl == *purl)
         });
+        resolved.extend(here);
+        unresolved = still;
+        if unresolved.is_empty() {
+            break;
+        }
     }
+    resolved
 }
 
 /// The records of `stale` that stand, sorted and marked: without the ones
-/// a lockfile below `--cwd` resolves ([`without_resolved_below`]), and
-/// with the ones `scan --prune` keeps told apart ([`mark_still_patched`]).
-/// Every stale verdict, of `apply` and of `scan`, goes through here.
+/// a lockfile below `--cwd` resolves ([`resolved_below`]), and with the
+/// ones `scan --prune` keeps told apart ([`mark_still_patched`]). Every
+/// stale verdict, of `apply` and of `scan`, goes through here.
 pub(crate) async fn confirmed(
     common: &GlobalArgs,
     manifest: &PatchManifest,
     socket_dir: &std::path::Path,
     mut stale: Vec<StalePatch>,
 ) -> Vec<StalePatch> {
-    without_resolved_below(common, &mut stale).await;
+    let purls: Vec<String> = stale.iter().map(|patch| patch.purl.clone()).collect();
+    let in_use = resolved_below(common, &purls).await;
+    stale.retain(|patch| !in_use.contains(&patch.purl));
     if stale.is_empty() {
         return stale;
     }
@@ -551,8 +543,8 @@ pub(crate) async fn confirmed(
 ///
 /// The project's lockfiles are asked first. The installed tree is crawled
 /// only for the candidates no lockfile names, and only where the installed
-/// tree is the project's own ([`with_installed_evidence`]). A record the
-/// lockfile of a project directory below `--cwd` resolves is not stale
+/// tree is the project's own ([`with_installed_evidence`]). An npm record
+/// the lockfile of a project directory below `--cwd` resolves is not stale
 /// either way ([`confirmed`]). A global run has no project to
 /// ask, and what is installed globally says nothing of the records of the
 /// project in `--cwd`: nothing is stale there. `manifest` and `socket_dir`
