@@ -5638,11 +5638,14 @@ projects still carry. On a machine without that setting Bundler still installs t
 gem for the machine (`nokogiri-1.18.10-x86_64-linux-gnu`), prints "platform specific gems are
 getting installed, yet the lockfile includes only their generic ruby version", and loads that
 copy. The lock never names it, so for a gem locked that way socket-patch also looks at the
-platform gems Bundler holds: the scan replaces such a copy (and a `vendor/cache` archive of it)
-with the patched gem for that platform, checked against the sha256 the patch registry lists for
-it, and `rollback` and `remove` put the upstream platform gem back, checked against the sha256
+platform gems installed in Bundler's gem homes: the scan replaces such a copy with the patched
+gem for that platform, checked against the sha256 the patch registry lists for it, and
+`rollback` and `remove` put the upstream platform gem back, checked against the sha256
 rubygems.org lists. When no sha256 can be had for it, the copy is left as it is and the run
-warns, naming the files to remove.
+warns, naming the files to remove. A project that does set `force_ruby_platform` (in Bundler's
+config, in `BUNDLE_FORCE_RUBY_PLATFORM`, or as a gem option in the `Gemfile`) loads the ruby
+gem, and platform copies are then left alone. A `vendor/cache` archive of a platform gem the
+lock does not name is not replaced either: run `bundle cache` after the scan to refresh it.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only

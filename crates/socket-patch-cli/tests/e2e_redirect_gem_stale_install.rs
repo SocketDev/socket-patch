@@ -3329,8 +3329,9 @@ async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
     let leaf = format!("{DEP}-{DEP_VERSION}-{PLATFORM}");
     let gem_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
     let archive = home.join("cache").join(format!("{leaf}.gem"));
-    // A committed `bundle cache` of the upstream platform gem: Bundler
-    // installs from it first, and the lock pins no checksum for it.
+    // A committed `bundle cache` of the upstream platform gem. An archive
+    // of a build the lock does not name is the project's to replace: the
+    // run judges the installed copy only.
     let committed = proj
         .join("vendor")
         .join("cache")
@@ -3360,18 +3361,9 @@ async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
         "nothing is left stale: {env}"
     );
     let notes = warnings_with_code(&env, "redirect_gem_install_refreshed");
-    assert_eq!(
-        notes.len(),
-        2,
-        "the install and the committed archive: {env}"
-    );
+    assert_eq!(notes.len(), 1, "the installed copy: {env}");
     assert!(
-        notes
-            .iter()
-            .any(|n| n.contains(&gem_dir.display().to_string()))
-            && notes
-                .iter()
-                .any(|n| n.contains(&committed.display().to_string())),
+        notes[0].contains(&gem_dir.display().to_string()),
         "{notes:?}"
     );
     assert_eq!(installed_lib(&gem_dir), PATCHED_LIB);
@@ -3380,7 +3372,7 @@ async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
         prebuilt,
         "the archive RubyGems reinstalls from is the patched platform gem"
     );
-    assert_eq!(std::fs::read(&committed).unwrap(), prebuilt);
+    assert_eq!(std::fs::read(&committed).unwrap(), upstream);
     let doc = std::fs::read_to_string(&vex_path).expect("VEX written");
     assert!(doc.contains(PURL), "the refreshed copy is attested:\n{doc}");
 
@@ -3430,14 +3422,56 @@ async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
     assert_eq!(std::fs::read(&committed).unwrap(), upstream);
     assert_eq!(
         warnings_with_code(&env, "upstream_gem_install_refreshed").len(),
-        2,
-        "the install and the committed archive: {env}"
+        1,
+        "the installed copy: {env}"
     );
     assert!(
         warnings_with_code(&env, "upstream_gem_stale_cache").is_empty()
             && warnings_with_code(&env, "upstream_gem_stale_install").is_empty(),
         "nothing is left on the patched build: {env}"
     );
+}
+
+/// A project that forces the ruby platform (`force_ruby_platform`, here in
+/// the environment; the same lock) loads the ruby-platform gem. A platform
+/// copy in the gem home is then not one Bundler loads for it: the scan
+/// neither reports nor replaces it, as before #2619.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_platform_copy_under_force_ruby_platform_is_not_judged() {
+    let server = MockServer::start().await;
+    let patched = real_gem(PATCHED_LIB);
+    let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
+    let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+    mount_api_with(
+        &server,
+        None,
+        &sha256_of(&patched),
+        &[(PLATFORM, sha256_of(&prebuilt))],
+    )
+    .await;
+    serve_platform_gem_for_a_ruby_lock(&server, &prebuilt, &upstream).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    write_manifest_pair(&proj);
+    let home = project_home(&proj);
+    install_real_gem(&home, PATCHED_LIB);
+    let platform_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+
+    let uri = server.uri();
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &scan_args(&proj, &uri, &["--json"]),
+        &[("BUNDLE_FORCE_RUBY_PLATFORM", "true")],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert!(
+        stale_warnings(&env).is_empty()
+            && warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "the platform copy is not this project's: {env}"
+    );
+    assert_eq!(installed_lib(&platform_dir), UPSTREAM_LIB);
 }
 
 /// #2619 in a gem home other projects share: the platform copy Bundler

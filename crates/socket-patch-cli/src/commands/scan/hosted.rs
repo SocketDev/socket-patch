@@ -748,12 +748,14 @@ fn stale_cache_gem(purl: &str, cache_path: &Path) -> StaleGem {
 ///   (`nokogiri (1.18.10)` under `PLATFORMS ruby`) is the one case where
 ///   the lock does not say it all: Bundler installs the machine's
 ///   precompiled platform gem for that entry and loads it (#2619). So the
-///   platform builds Bundler holds of such a gem
+///   platform builds Bundler loads of such a gem from its gem homes
 ///   ([`gem_refresh::held_platform_builds`]) are judged as well, each
 ///   against the sha256 the gem's patch registry lists for that build
 ///   ([`ViewFallback::listed_gem_sha`]), which is also what a refresh
 ///   verifies the replacement against. Where the registry does not say,
-///   the archive judges nothing and the view record does.
+///   the archive judges nothing and the view record does; a copy that
+///   holds none of that record's files is unjudged. An archive of such a
+///   build in Bundler's cache dir is not judged.
 async fn gem_stale_install_warnings(
     cwd: &Path,
     global: bool,
@@ -821,7 +823,7 @@ async fn gem_stale_install_warnings(
     let options = CrawlerOptions {
         cwd: cwd.to_path_buf(),
         global,
-        global_prefix: global_prefix.clone(),
+        global_prefix,
     };
     // Only the homes `bundle install` installs into or reuses, including a
     // `.bundle/config` path outside the project, which is refused as a write
@@ -850,7 +852,7 @@ async fn gem_stale_install_warnings(
         })
         .collect();
     let bases: Vec<String> = alone.iter().map(|&index| stripped[index].clone()).collect();
-    let held = gem_refresh::held_platform_builds(cwd, global, global_prefix, &bases, true).await;
+    let held = gem_refresh::held_platform_builds(cwd, &homes, &bases).await;
     let mut named = named;
     for ((&index, base), held) in alone.iter().zip(&bases).zip(held) {
         for build in held {
@@ -923,7 +925,7 @@ async fn gem_stale_install_warnings(
             .find_each_by_purl(&home.gems_dir, &unnamed)
             .await
             .into_iter();
-        let dirs: Vec<Vec<std::path::PathBuf>> = named
+        let mut dirs: Vec<Vec<std::path::PathBuf>> = named
             .iter()
             .zip(&unlocked)
             .map(|(builds, unlocked)| {
@@ -935,6 +937,13 @@ async fn gem_stale_install_warnings(
                 }
             })
             .collect();
+        // A platform build another gem home holds may be a leftover dir
+        // here, which nothing loads.
+        for &index in &alone {
+            if dirs[index].len() > 1 {
+                dirs[index] = gem_refresh::loaded_copies(std::mem::take(&mut dirs[index])).await;
+            }
+        }
         found_per_home.push((dirs, home.project_local));
     }
     let mut dir_state: std::collections::BTreeMap<std::path::PathBuf, DirJudgment> =
@@ -1018,7 +1027,17 @@ async fn gem_stale_install_warnings(
             continue;
         }
         match views.record(uuid).await {
-            Some(record) => entry.record(purl, judge_installed_record(&dir, record).await),
+            Some(record) => {
+                let judged = judge_installed_record(&dir, record).await;
+                // The record is the ruby gem's: a platform build no lock
+                // entry names may ship none of its files (a precompiled
+                // gem has no `ext/` sources), and then nothing judged it.
+                if unnamed_leaves.contains(&entry.leaf) && !judged.patched && !judged.stale_evidence
+                {
+                    entry.unjudged = true;
+                }
+                entry.record(purl, judged);
+            }
             None => entry.unjudged = true,
         }
     }
@@ -1042,20 +1061,23 @@ async fn gem_stale_install_warnings(
             continue;
         }
         let project_cache = app_cache.join(format!("{}.gem", j.leaf));
-        let folded_cache = if j.project_local && project_cache.is_file() {
-            let proven_patched = match (
-                patched_shas(&j.purl, &j.leaf),
-                file_sha256_hex(&project_cache).await,
-            ) {
-                (Some(want), Some(got)) => want.contains(&got),
-                // Unknown sha (or unreadable archive): include it —
-                // removal is safe either way, `bundle install` refetches.
-                _ => false,
+        // (Not for a platform build no lock entry names: its cache-dir
+        // archive is not judged, see below.)
+        let folded_cache =
+            if j.project_local && project_cache.is_file() && !unnamed_leaves.contains(&j.leaf) {
+                let proven_patched = match (
+                    patched_shas(&j.purl, &j.leaf),
+                    file_sha256_hex(&project_cache).await,
+                ) {
+                    (Some(want), Some(got)) => want.contains(&got),
+                    // Unknown sha (or unreadable archive): include it —
+                    // removal is safe either way, `bundle install` refetches.
+                    _ => false,
+                };
+                (!proven_patched).then_some(project_cache)
+            } else {
+                None
             };
-            (!proven_patched).then_some(project_cache)
-        } else {
-            None
-        };
         if let Some(archive) = &folded_cache {
             cache_covered.insert(archive.clone());
         }
@@ -1085,10 +1107,18 @@ async fn gem_stale_install_warnings(
             true => GemBuild::ruby(purl).into_iter().collect(),
             false => named[index].clone(),
         };
-        for (want_shas, cache_path) in builds.iter().filter_map(|build| {
-            let path = app_cache.join(format!("{}.gem", build.leaf));
-            Some((patched_shas(purl, &build.leaf)?, path))
-        }) {
+        // A platform build no lock entry names is judged where it is
+        // installed only: an archive of it in the cache dir is left to
+        // the project (an unwind that cannot verify the upstream gem
+        // would have no warning for it).
+        for (want_shas, cache_path) in builds
+            .iter()
+            .filter(|build| !unnamed_leaves.contains(&build.leaf))
+            .filter_map(|build| {
+                let path = app_cache.join(format!("{}.gem", build.leaf));
+                Some((patched_shas(purl, &build.leaf)?, path))
+            })
+        {
             if cache_covered.contains(&cache_path) || !cache_path.is_file() {
                 continue;
             }
