@@ -3629,6 +3629,11 @@ async fn other_project_gem_copies(
     if !lock_read && checkouts.is_empty() {
         return Vec::new();
     }
+    // The versions the lock lists each gem at: a copy of any other version
+    // is one the project moved off (#2565).
+    let locked = crate::ecosystem_dispatch::gem_locked_versions(&common.cwd)
+        .await
+        .unwrap_or_default();
     let mut found = crate::ecosystem_dispatch::find_all_packages_for_rollback(
         &partition_purls(&candidates, None),
         &common.crawler_options(),
@@ -3683,12 +3688,35 @@ async fn other_project_gem_copies(
                         &source.remote
                     )),
                 ),
-                None => format!(
-                    "gem-env home copy at {} was not patched: Bundler does not load this \
-                     project's gems from that gem home, and the project's lock does not \
-                     list the gem, so it belongs to another project. {remedy}",
-                    path.display()
-                ),
+                None => {
+                    match crate::ecosystem_dispatch::gem_versions_locked_instead(&locked, &purl) {
+                        // The lock lists the gem at another version: Bundler
+                        // activates that one, wherever this copy sits.
+                        Some(versions) => {
+                            let name =
+                                crate::ecosystem_dispatch::gem_name(&purl).unwrap_or_default();
+                            let versions: Vec<String> = versions
+                                .iter()
+                                .map(|version| crate::ui::printable(version))
+                                .collect();
+                            format!(
+                                "the copy at {} was not patched: the project's lock resolves \
+                             {name} at {}, so Bundler loads that version and never this \
+                             copy. `bundle install` leaves the copy of a version the \
+                             project moved off in place, and nothing the project runs \
+                             holds it. {remedy}",
+                                path.display(),
+                                versions.join(", "),
+                            )
+                        }
+                        None => format!(
+                            "gem-env home copy at {} was not patched: Bundler does not load this \
+                         project's gems from that gem home, and the project's lock does not \
+                         list the gem, so it belongs to another project. {remedy}",
+                            path.display()
+                        ),
+                    }
+                }
             };
             Some(OtherProjectCopy { purl, detail })
         })

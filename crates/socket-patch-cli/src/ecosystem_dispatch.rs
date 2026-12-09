@@ -935,6 +935,140 @@ pub(crate) async fn gem_checkout_sources(
     gem_checkout_sources_in(&ProjectView::Disk(cwd)).await
 }
 
+/// The name and version of the gem `purl`, qualifiers dropped; `None` for
+/// a purl of another ecosystem.
+fn gem_name_and_version(purl: &str) -> Option<(&str, &str)> {
+    strip_purl_qualifiers(purl)
+        .strip_prefix("pkg:gem/")
+        .and_then(|coordinate| coordinate.rsplit_once('@'))
+}
+
+/// The versions a Bundler lock lists each gem at, by name.
+pub(crate) type GemLockedVersions = HashMap<String, std::collections::BTreeSet<String>>;
+
+/// The versions the Bundler lock of the project at `cwd` lists each gem
+/// at (`gem_locked_versions_in`). `None` when no lock was read, or it is
+/// one Bundler would refuse: nothing then says which version of a gem the
+/// project runs.
+pub(crate) async fn gem_locked_versions(cwd: &Path) -> Option<GemLockedVersions> {
+    use socket_patch_core::vendor::lock_inventory::{gem_locked_versions_in, ProjectView};
+    gem_locked_versions_in(&ProjectView::Disk(cwd)).await
+}
+
+/// The versions `locked` lists the gem `purl` at, when it lists the gem
+/// and none of them is the purl's own: the project moved off the purl's
+/// version. `None` when the lock does not list the gem at all (nothing
+/// says the project replaced it), or lists the purl's version. A purl
+/// whose version carries a platform (`1.18.9-x86_64-linux`) is listed by
+/// its version's entry.
+pub(crate) fn gem_versions_locked_instead<'a>(
+    locked: &'a GemLockedVersions,
+    purl: &str,
+) -> Option<&'a std::collections::BTreeSet<String>> {
+    let (name, version) = gem_name_and_version(purl)?;
+    let listed = locked.get(name).filter(|listed| !listed.is_empty())?;
+    let is_own = |entry: &String| {
+        version == entry
+            || version
+                .strip_prefix(entry.as_str())
+                .is_some_and(|platform| platform.starts_with('-'))
+    };
+    (!listed.iter().any(is_own)).then_some(listed)
+}
+
+/// The versions every other Bundler lock of the project at `cwd` lists
+/// each gem at: the `*.lock` and `*.locked` files beside the project's
+/// own lock and under `gemfiles/` (`Gemfile.rails7.lock`,
+/// `gemfiles/rails_7.gemfile.lock`: what Appraisal and a hand-kept
+/// `BUNDLE_GEMFILE` matrix write). With one `BUNDLE_PATH` for all of
+/// them, such a gemfile's gems are installed into the same path, and a
+/// run under that gemfile loads them. A file that is no Bundler lock
+/// lists nothing.
+async fn other_gem_lock_versions(cwd: &Path) -> GemLockedVersions {
+    let mut versions = GemLockedVersions::new();
+    for dir in [cwd.to_path_buf(), cwd.join("gemfiles")] {
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !(name.ends_with(".lock") || name.ends_with(".locked")) {
+                continue;
+            }
+            let Ok(text) =
+                socket_patch_core::utils::fs::read_regular_to_string(&entry.path()).await
+            else {
+                continue;
+            };
+            let listed = socket_patch_core::formats::gem::locked_versions(&text);
+            for (gem, listed) in listed.unwrap_or_default() {
+                versions.entry(gem).or_default().extend(listed);
+            }
+        }
+    }
+    versions
+}
+
+/// Drop the copies in the project's own Bundler path (`stores`) of a gem
+/// version the project's lock moved off: the lock lists the gem, and at
+/// other versions only ([`gem_versions_locked_instead`]). `bundle install`
+/// leaves the old version's copy in the path (only `bundle clean` removes
+/// it), and Bundler activates the version the lock lists, so the copy is
+/// not code the project runs (#2565). A purl left with no copy is dropped.
+///
+/// Kept as they were:
+///
+/// - every copy when no lock was read, or Bundler would refuse it;
+/// - a copy of a gem the lock does not list at all;
+/// - a version another Bundler lock of the project lists
+///   ([`other_gem_lock_versions`]): a run under that gemfile loads it;
+/// - a copy outside `stores`. Without a path of the project's own,
+///   Bundler installs into the gem home every project shares, and the
+///   contract counts every copy there as the project's;
+/// - the gems of `disclosed` (see
+///   [`drop_registry_copies_of_checkout_gems`]).
+async fn drop_store_copies_of_replaced_versions(
+    copies: &mut HashMap<String, Vec<PathBuf>>,
+    cwd: &Path,
+    stores: &[PathBuf],
+    disclosed: &HashSet<PurlKey>,
+) {
+    let in_store = |path: &PathBuf| stores.iter().any(|store| path.starts_with(store));
+    if !copies.values().flatten().any(in_store) {
+        return;
+    }
+    let Some(locked) = gem_locked_versions(cwd).await else {
+        return;
+    };
+    let replaced: Vec<String> = copies
+        .iter()
+        .filter(|(purl, paths)| {
+            paths.iter().any(in_store)
+                && !disclosed.contains(&PurlKey::new(purl))
+                && gem_versions_locked_instead(&locked, purl).is_some()
+        })
+        .map(|(purl, _)| purl.clone())
+        .collect();
+    if replaced.is_empty() {
+        return;
+    }
+    let elsewhere = other_gem_lock_versions(cwd).await;
+    for purl in replaced {
+        // The purl's version is one another lock of the project lists.
+        let used_elsewhere = gem_name_and_version(&purl).is_some_and(|(name, _)| {
+            elsewhere.contains_key(name) && gem_versions_locked_instead(&elsewhere, &purl).is_none()
+        });
+        if used_elsewhere {
+            continue;
+        }
+        if let Some(paths) = copies.get_mut(&purl) {
+            paths.retain(|path| !in_store(path));
+        }
+    }
+    copies.retain(|_, paths| !paths.is_empty());
+}
+
 /// Whether `copy` is the gem a `PATH` section with `remote` loads for the
 /// project at `cwd`: the directory itself, or a directory directly below
 /// it. Bundler's path source globs `{,*,*/*}.gemspec` under the remote,
@@ -992,7 +1126,8 @@ async fn drop_registry_copies_of_checkout_gems(
     copies.retain(|_, paths| !paths.is_empty());
 }
 
-/// Drop the gem copies Bundler never loads for a local project. Two kinds:
+/// Drop the gem copies Bundler never loads for a local project. Three
+/// kinds:
 ///
 /// - an installed copy of a gem the project's lock takes from a `GIT` or
 ///   `PATH` section ([`drop_registry_copies_of_checkout_gems`]). The copy
@@ -1000,6 +1135,8 @@ async fn drop_registry_copies_of_checkout_gems(
 ///   moved the gem to that source, or another project's: patching or
 ///   attesting it would vouch for code the project does not run (#2560,
 ///   the gem twin of #506);
+/// - a copy in the project's own Bundler path of a version the lock moved
+///   off ([`drop_store_copies_of_replaced_versions`], #2565);
 /// - a copy in a `gem env` home (the system gems, an rbenv or asdf home,
 ///   `~/.gem`) while the project installs into an explicit or deployment
 ///   `path` (`RubyCrawler::bundler_unused_system_gem_homes`). Bundler
@@ -1040,12 +1177,16 @@ async fn retain_bundler_loaded_gem_copies_disclosing(
     if !copies.keys().any(|p| is_gem(p)) {
         return;
     }
-    // A copy in one of the project's own Bundler stores is always loaded.
-    // With every copy there (a populated `vendor/bundle`, where the crawler
-    // never asked `gem env` either) there is no home to ask it for.
     let stores = RubyCrawler::discover_bundle_stores(&options.cwd)
         .await
         .stores;
+    drop_store_copies_of_replaced_versions(copies, &options.cwd, &stores, disclosed).await;
+    if !copies.keys().any(|p| is_gem(p)) {
+        return;
+    }
+    // Any other copy in one of the project's own Bundler stores is loaded.
+    // With every copy there (a populated `vendor/bundle`, where the crawler
+    // never asked `gem env` either) there is no home to ask it for.
     let in_store = |path: &PathBuf| stores.iter().any(|store| path.starts_with(store));
     if copies
         .iter()
