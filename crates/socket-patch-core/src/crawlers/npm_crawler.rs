@@ -2855,6 +2855,19 @@ fn is_tagged_cache_dir(dir: &Path, listing: &Listing) -> bool {
         .is_ok_and(|()| head == CACHEDIR_TAG_SIGNATURE)
 }
 
+/// Whether `listing` names an npm-family lockfile: a file (or a link to
+/// one) that makes its directory a project root of the format registry
+/// (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, …).
+fn holds_npm_lock(listing: &Listing) -> bool {
+    listing.entries.iter().any(|entry| {
+        entry
+            .file_type
+            .is_some_and(|kind| kind.is_file() || kind.is_symlink())
+            && crate::formats::registry::root_marker(&entry.name_str)
+                .is_some_and(|row| row.ecosystem == "npm")
+    })
+}
+
 /// List `path` (empty when it cannot be read — the walks' long-standing
 /// tolerate-and-skip contract).
 fn list_dir_sync(path: &Path) -> Listing {
@@ -4475,32 +4488,60 @@ impl NpmCrawler {
     }
 
     /// Find `node_modules` in subdirectories (for monorepos / workspaces),
-    /// at any depth, given `dir`'s own listing. Skips symlinks, hidden
-    /// dirs, and well-known non-workspace dirs.
+    /// at any depth, given `dir`'s own listing ([`Self::walk_workspace`]).
+    /// A child whose listing (which the walk needs anyway) proves it has
+    /// no `node_modules` skips the stat; see [`has_node_modules_dir`].
+    fn find_workspace_node_modules(dir: &Path, listing: Listing) -> Vec<PathBuf> {
+        Self::walk_workspace(dir, listing, |dir, listing| {
+            has_node_modules_dir(dir, listing).then(|| dir.join("node_modules"))
+        })
+    }
+
+    /// The directories below `start_path` that hold an npm-family lockfile
+    /// ([`holds_npm_lock`]), among the ones the workspace walk visits
+    /// ([`Self::walk_workspace`]): the project directories whose
+    /// `node_modules` a crawl from `start_path` reads once they are
+    /// installed. `start_path` itself is not among them. In walk order.
+    pub async fn lock_dirs_below(start_path: &Path) -> Vec<PathBuf> {
+        let start = start_path.to_path_buf();
+        run_walk(move || {
+            Self::walk_workspace(&start, list_dir_sync(&start), |dir, listing| {
+                holds_npm_lock(listing).then(|| dir.to_path_buf())
+            })
+        })
+        .await
+    }
+
+    /// What `found` makes of each subdirectory of `dir` the workspace walk
+    /// visits, at any depth, given `dir`'s own listing. `found` is handed
+    /// a visited dir and its listing. Skips symlinks, hidden dirs,
+    /// well-known non-workspace dirs and tagged cache dirs.
     ///
     /// The result is in the sequential depth-first order: children in
-    /// listing order, each contributing its own `node_modules` first and
-    /// then its subtree's. The tree is read one level at a time, each
-    /// level's dirs in parallel, and the order is reassembled from the
-    /// recorded child ranges afterwards — no recursion, so an arbitrarily
-    /// deep directory chain cannot exhaust a thread's stack. A child whose
-    /// listing (which the walk needs anyway) proves it has no
-    /// `node_modules` skips the stat; see [`has_node_modules_dir`].
-    fn find_workspace_node_modules(dir: &Path, listing: Listing) -> Vec<PathBuf> {
-        /// One walked dir: its `node_modules` (if any) and the indices of
-        /// its walked children in `nodes`.
-        struct WalkedDir {
-            node_modules: Option<PathBuf>,
+    /// listing order, each contributing its own find first and then its
+    /// subtree's. The tree is read one level at a time, each level's dirs
+    /// in parallel, and the order is reassembled from the recorded child
+    /// ranges afterwards — no recursion, so an arbitrarily deep directory
+    /// chain cannot exhaust a thread's stack.
+    fn walk_workspace<T: Send>(
+        dir: &Path,
+        listing: Listing,
+        found: impl Fn(&Path, &Listing) -> Option<T> + Sync + Send,
+    ) -> Vec<T> {
+        /// One walked dir: what was found in it (if anything) and the
+        /// indices of its walked children in `nodes`.
+        struct WalkedDir<T> {
+            found: Option<T>,
             children: std::ops::Range<usize>,
         }
 
         // Dirs are numbered in visit order, level by level, so each dir's
         // children occupy a contiguous range of the next level.
-        let mut nodes: Vec<WalkedDir> = Vec::new();
+        let mut nodes: Vec<WalkedDir<T>> = Vec::new();
         let mut level = Self::workspace_children(dir, listing);
         let roots = 0..level.len();
         while !level.is_empty() {
-            let visits: Vec<(Option<PathBuf>, Vec<PathBuf>)> = par_map(level, |full_path| {
+            let visits: Vec<(Option<T>, Vec<PathBuf>)> = par_map(level, |full_path| {
                 let listing = list_dir_sync(&full_path);
                 // A tagged cache directory (a cargo `target/`, a tool's
                 // cache) is pruned whole: neither its `node_modules` nor
@@ -4508,18 +4549,16 @@ impl NpmCrawler {
                 if is_tagged_cache_dir(&full_path, &listing) {
                     return (None, Vec::new());
                 }
-                // Check if this subdirectory has its own node_modules
-                let node_modules = has_node_modules_dir(&full_path, &listing)
-                    .then(|| full_path.join("node_modules"));
-                (node_modules, Self::workspace_children(&full_path, listing))
+                let found = found(&full_path, &listing);
+                (found, Self::workspace_children(&full_path, listing))
             });
             let next_base = nodes.len() + visits.len();
             let mut next_level = Vec::new();
-            for (node_modules, children) in visits {
+            for (found, children) in visits {
                 let start = next_base + next_level.len();
                 next_level.extend(children);
                 nodes.push(WalkedDir {
-                    node_modules,
+                    found,
                     children: start..next_base + next_level.len(),
                 });
             }
@@ -4531,7 +4570,7 @@ impl NpmCrawler {
         let mut stack: Vec<usize> = roots.rev().collect();
         while let Some(index) = stack.pop() {
             let node = &mut nodes[index];
-            results.extend(node.node_modules.take());
+            results.extend(node.found.take());
             stack.extend(node.children.clone().rev());
         }
         results
@@ -6990,6 +7029,64 @@ mod tests {
             )
         });
         assert_eq!(found, expected);
+    }
+
+    /// The lock directories below a root are the ones whose `node_modules`
+    /// the crawl from that root reads: found at any depth, and never in
+    /// the root itself, an installed tree, a hidden or build directory, a
+    /// tagged cache or behind a link. A manifest alone marks none.
+    #[tokio::test]
+    async fn test_lock_dirs_below_are_where_the_workspace_walk_goes() {
+        const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let lock = |rel: &str, name: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(name), b"").unwrap();
+            path
+        };
+        lock("", "package-lock.json");
+        let app = lock("app1", "package-lock.json");
+        let deep = lock("packages/deep/a", "pnpm-lock.yaml");
+        let yarn = lock("services/api", "yarn.lock");
+        let bun = lock("tools/gen", "bun.lockb");
+        // Where the walk does not go.
+        lock("node_modules/dep", "package-lock.json");
+        lock("app1/node_modules/dep", "yarn.lock");
+        lock(".github/actions/lint", "package-lock.json");
+        lock("tmp/old", "package-lock.json");
+        lock("dist/app", "yarn.lock");
+        lock("target/doc", "package-lock.json");
+        std::fs::write(root.join("target/CACHEDIR.TAG"), TAG).unwrap();
+        // No lockfile of the npm family.
+        lock("docs", "package.json");
+        lock("crates/x", "Cargo.lock");
+        // The walk reaches both: the node_modules of each is crawled.
+        for (rel, reached) in [("app1", true), ("tmp/old", false)] {
+            std::fs::create_dir_all(root.join(rel).join("node_modules")).unwrap();
+            let found = NpmCrawler::new()
+                .get_node_modules_paths(&CrawlerOptions {
+                    cwd: root.clone(),
+                    global: false,
+                    global_prefix: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                found.contains(&root.join(rel).join("node_modules")),
+                reached,
+                "{rel}: {found:?}"
+            );
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("app1"), root.join("linked")).unwrap();
+
+        let mut found = NpmCrawler::lock_dirs_below(&root).await;
+        found.sort();
+        let mut want = vec![app, deep, yarn, bun];
+        want.sort();
+        assert_eq!(found, want);
     }
 
     /// A directory carrying a signed `CACHEDIR.TAG` (a cargo `target/`, a
