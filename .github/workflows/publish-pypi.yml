@@ -1,0 +1,166 @@
+name: Publish PyPI
+run-name: "Publish PyPI ${{ inputs.version }}${{ inputs.distinct-id != '' && format(' [{0}]', inputs.distinct-id) || '' }}"
+
+# Publishes the socket-patch wheels (one per platform, each around that
+# platform's release binary) to PyPI for an existing v<version> release.
+# Dispatched two ways, both as a plain workflow_dispatch run:
+#   - by release.yml (scripts/dispatch-publish.sh), as one leg of the
+#     single-dispatch release fan-out — distinct-id carries the release
+#     run's correlation id into this run's name;
+#   - manually (Actions → Publish PyPI → Run workflow), to retry just this
+#     registry after a mid-release failure: fix the cause, enter the release
+#     version, leave distinct-id blank.
+# Every run checks out refs/tags/v<version> and takes the prebuilt binaries
+# from the GitHub release's assets (verified against SHA256SUMS), so a
+# manual retry publishes exactly what the release run would have — no
+# rebuild needed. The GitHub release must already exist with all assets.
+#
+# Idempotent: the upload runs with skip-existing, so re-runs and retries
+# after a partial upload are safe.
+#
+# OIDC trusted publishing: the PyPI project's trusted publisher is keyed on
+# this repo + THIS file's name (publish-pypi.yml) + environment `pypi`.
+# Because this workflow only ever runs as its own top-level
+# workflow_dispatch run (never as a called reusable workflow, which PyPI
+# does not accept as a publisher), the OIDC token's workflow_ref and
+# job_workflow_ref claims both name this file — one registration covers
+# every path, regardless of which claim the registry matches.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (X.Y.Z; the v<version> GitHub release must exist with binaries + SHA256SUMS)'
+        required: true
+        type: string
+      distinct-id:
+        description: 'Correlation id set by release.yml to track its dispatched run — leave blank for manual runs'
+        required: false
+        default: ''
+        type: string
+      sums-digest:
+        description: 'Expected sha256 of the release''s SHA256SUMS asset — set by release.yml to pin the assets to what its build produced; leave blank for manual runs'
+        required: false
+        default: ''
+        type: string
+
+# Serialize same-version runs: the upload is skip-existing but not atomic
+# (13 files), so keep two runs for one version from interleaving. A
+# duplicate (e.g. re-dispatched by a release-run watcher whose `gh run
+# watch` timed out while this run was still going) waits behind the live
+# run and then no-ops. NOTE: the group
+# holds at most ONE waiting run — a further same-version dispatch displaces
+# (cancels) the waiting duplicate, and a watcher following the displaced
+# run reports that as a failure; the publish itself is unaffected (the
+# surviving runs no-op or publish).
+concurrency:
+  group: publish-pypi-${{ inputs.version }}
+
+permissions: {}
+
+jobs:
+  pypi-publish:
+    runs-on: ubuntu-latest
+    # Bounds how long a wedged run (hung registry call) can hold this
+    # workflow's per-version concurrency group before retries can proceed.
+    # (A pending environment approval pauses the run BEFORE the job starts,
+    # so it does not consume this timeout.)
+    timeout-minutes: 45
+    # OIDC trusted publishing scoped to a deployment environment; also lets a
+    # maintainer gate publishing with required reviewers. Auto-created with no
+    # protection rules until configured. NOTE: if required reviewers are ever
+    # configured, a pending approval pauses THIS run while the release run's
+    # watcher counts toward its own timeout-minutes — approve promptly. If
+    # the watcher timed out, re-running it dispatches a NEW run that needs
+    # its own approval before it can no-op; this run is unaffected either way.
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Validate version input
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::'${VERSION}' is not a plain X.Y.Z release version"
+            exit 1
+          fi
+
+      - name: Checkout release tag
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: refs/tags/v${{ inputs.version }}
+          persist-credentials: false
+
+      - name: Verify tag carries the requested version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          CARGO_VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
+          if [ "$CARGO_VERSION" != "$VERSION" ]; then
+            echo "::error::tag v${VERSION} carries workspace version ${CARGO_VERSION} — refusing to publish"
+            exit 1
+          fi
+
+      - name: Download binaries from the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          SUMS_DIGEST: ${{ inputs.sums-digest }}
+        run: |
+          mkdir artifacts
+          gh release download "v${VERSION}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir artifacts \
+            --pattern '*.tar.gz' --pattern '*.zip' --pattern 'SHA256SUMS'
+          cd artifacts
+          # Release assets are mutable (contents:write can clobber them), and
+          # SHA256SUMS is itself an asset of the same release — so when the
+          # release run dispatched us it pinned the sums file by digest,
+          # binding this publish to exactly what that run built (the same
+          # provenance the pre-split inline jobs got from same-run
+          # artifacts). Manual retries leave the pin blank: integrity-only.
+          if [ -n "$SUMS_DIGEST" ]; then
+            echo "${SUMS_DIGEST}  SHA256SUMS" | sha256sum -c -
+          fi
+          # -c also fails on a file that SHA256SUMS lists but the download
+          # missed, so this doubles as a completeness check: the sums file
+          # was generated from the full 14-target artifact set.
+          sha256sum -c SHA256SUMS
+
+      - name: Build the wheels
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          # The wheels' long description is the repository README.
+          cp README.md pypi/socket-patch/README.md
+          # One wheel per release target but Android, which has no wheel
+          # platform tag. The build fails if any target's archive is absent
+          # or the tag's pyproject.toml carries another version.
+          python3 scripts/build-pypi-wheels.py --version "$VERSION" --artifacts artifacts --dist dist
+          ls -l dist
+
+      - name: Smoke-test this runner's wheel
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          # Unpack the wheel for this runner (x86_64 glibc) the way pip
+          # lays it out and run the launcher: it must find the binary, make
+          # it executable and hand over to it, and the binary must be the
+          # release's version.
+          mkdir smoke
+          python3 -m zipfile -e dist/socket_patch-"$VERSION"-py3-none-manylinux_*_x86_64*.whl smoke
+          REPORTED="$(PYTHONPATH=smoke python3 -c 'import socket_patch; socket_patch.main()' --version)"
+          echo "$REPORTED"
+          if [ "$REPORTED" != "socket-patch ${VERSION}" ]; then
+            echo "::error::the wheel's binary reports '${REPORTED}', expected 'socket-patch ${VERSION}'"
+            exit 1
+          fi
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          # Idempotent for re-runs: already-uploaded files skip.
+          skip-existing: true

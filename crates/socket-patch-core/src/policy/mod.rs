@@ -817,8 +817,9 @@ fn ignored_by(matcher: &PathMatcher, subjects: &[(String, bool)]) -> Option<Path
     first_hit
 }
 
-/// The step 5 → 7 seam: every offer per purl (after the tier filter) and
-/// the winner among the admitted ones.
+/// The step 5 → 7 seam: every offer per purl (after the tier filter), the
+/// winner among the admitted ones, and the listed patches the tier filter
+/// took out.
 #[derive(Debug, Clone, Default)]
 pub struct Offers {
     pub unfiltered: BTreeMap<String, Vec<PatchSearchResult>>,
@@ -834,6 +835,22 @@ pub struct Offers {
     /// every build the lock names) picks among the rest only, so every
     /// filter holds for what it picks. Empty without a policy.
     pub refused: BTreeSet<(String, String)>,
+    /// The patches the lookup lists that the caller's tier cannot
+    /// download, per purl, best first. No run selects one. A recorded
+    /// patch among them is still on offer, so it is no patch the lookup
+    /// dropped: the classification keeps it unless the selection
+    /// supersedes it ([`crate::rollout::stage::classify`]). Empty with
+    /// paid access.
+    pub not_downloadable: BTreeMap<String, Vec<PatchSearchResult>>,
+}
+
+impl Offers {
+    /// Whether the run can fetch `patch`: it is not one of the listed
+    /// patches the caller's tier cannot download.
+    pub fn downloads(&self, patch: &PatchSearchResult) -> bool {
+        let listed = self.not_downloadable.get(&patch.purl);
+        !listed.is_some_and(|group| group.iter().any(|p| p.uuid == patch.uuid))
+    }
 }
 
 /// Whether a `--package` spec names the package at `purl`: a purl spec

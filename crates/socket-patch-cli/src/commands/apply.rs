@@ -604,7 +604,8 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
     // copies are no drift.
     let mut superseded_records: Vec<SupersededRecord> = Vec::new();
     if !tree.patches.is_empty() {
-        let (outcome, compiled_conda, left) = verify_installed_tree(&args.common, &tree).await;
+        let (outcome, compiled_conda, other_builds, left) =
+            verify_installed_tree(&args.common, &tree).await;
         superseded_records = left;
         // A copy `apply` skips as not supported yet (a compiled conda
         // build) is not drift: a warning, once per copy, as `apply` gives
@@ -639,7 +640,11 @@ async fn run_check(args: &ApplyArgs, manifest_path: &Path) -> i32 {
                 reason => {
                     let mut detail = format!("{}: {}", failed.purl, describe_check_failure(reason));
                     if reason == NO_MATCHING_VARIANT {
-                        detail.push_str(&no_variant_check_remedy(&args.common, &failed.purl));
+                        detail.push_str(&no_variant_check_remedy(
+                            &args.common,
+                            &failed.purl,
+                            other_builds.get(&failed.purl),
+                        ));
                     }
                     if reason == MULTI_RELEASE_UNPATCHED_COPY {
                         // Which jar, which class, which copy.
@@ -810,6 +815,7 @@ async fn verify_installed_tree(
 ) -> (
     socket_patch_core::vex::VerifyOutcome,
     CompiledCondaCopies,
+    HashMap<String, OtherBuilds>,
     Vec<SupersededRecord>,
 ) {
     use socket_patch_core::crawlers::gradle_cache::expands;
@@ -860,6 +866,9 @@ async fn verify_installed_tree(
             .push(purl.clone());
     }
     let mut unmatched: Vec<FailedPatch> = Vec::new();
+    // By base purl: a gem whose stray copies are all under the records
+    // of other builds alone.
+    let mut other_builds: HashMap<String, OtherBuilds> = HashMap::new();
     let mut mismatched_keys: std::collections::BTreeSet<String> = Default::default();
     // The copies `apply` leaves to a hosted patch the lockfile wires in
     // place of their records, judged by `apply`'s own rule.
@@ -933,6 +942,9 @@ async fn verify_installed_tree(
             copies.insert(key.clone(), paths);
         }
         if !stray.is_empty() {
+            if let Some(builds) = OtherBuilds::of_all(&stray, &variants).await {
+                other_builds.insert(base.clone(), builds);
+            }
             unmatched.push(FailedPatch {
                 purl: base,
                 reason: NO_MATCHING_VARIANT.to_string(),
@@ -1026,7 +1038,7 @@ async fn verify_installed_tree(
             purl,
             reason: "not_applied".to_string(),
         }));
-    (outcome, compiled_conda, left)
+    (outcome, compiled_conda, other_builds, left)
 }
 
 /// How `apply --check` judges the compiled conda builds among a tree's
@@ -1180,8 +1192,22 @@ const MULTI_RELEASE_UNPATCHED_COPY: &str = socket_patch_core::vex::MULTI_RELEASE
 /// `apply --check` report: `apply` leaves such a copy as it is, so the
 /// report's closing `apply` remedy is not for it. A gem names the command
 /// that reinstalls the published gem, and the `apply` (with the check's
-/// own scope) to run after it.
-fn no_variant_check_remedy(common: &GlobalArgs, base_purl: &str) -> String {
+/// own scope) to run after it. A gem copy under the records of
+/// `other_builds` alone names the scan that records its own build's.
+fn no_variant_check_remedy(
+    common: &GlobalArgs,
+    base_purl: &str,
+    other_builds: Option<&OtherBuilds>,
+) -> String {
+    // For a gem copy under the records of other builds alone, what helps
+    // is its own build's record.
+    if let Some(builds) = other_builds {
+        return format!(
+            "; `apply` leaves such a copy as it is. What is installed is {}. {}",
+            builds.sentence(),
+            OtherBuilds::REMEDY
+        );
+    }
     let command = format!("socket-patch apply{}", crate::ui::scope_args(common));
     match gem_pristine_remedy(base_purl, &format!("run `{command}`")) {
         Some(remedy) => format!("; `apply` leaves such a copy as it is. {remedy}"),
@@ -3685,9 +3711,9 @@ struct GemCaveats {
     /// Installed copies whose files match no record of their release
     /// (gem or PyPI). Each has a failed result, keyed by the base purl.
     no_variant: Vec<NoVariantCopy>,
-    /// Gems installed only where Bundler does not load the project's gems
-    /// from, and not in the Bundler lock the project has: skipped. They
-    /// have no result and do not fail the run.
+    /// Gems whose every installed copy is one Bundler does not load for
+    /// the project ([`OtherProjectCopy`]): skipped. They have no result
+    /// and do not fail the run.
     other_project: Vec<OtherProjectCopy>,
     /// Records of any ecosystem whose copy holds the build of a hosted
     /// patch the lockfile wires in their place ([`SupersededRecord`]):
@@ -3757,10 +3783,12 @@ const FALLBACK_HOME_SKIPPED: &str = "gem_fallback_home_skipped";
 /// ([`OtherProjectCopy`]): nothing was applied. Keyed by the manifest key.
 const OTHER_PROJECT_COPY_SKIPPED: &str = "gem_other_project_copy_skipped";
 
-/// One gem `apply` left as it was because its every copy sits in a
-/// `gem env` home Bundler does not load the project's gems from, and the
-/// Bundler lock the project has does not list it: another project's gem
-/// (#2313). A record
+/// One gem `apply` left as it was because Bundler loads none of its
+/// copies for the project. Either its every copy sits in a `gem env` home
+/// Bundler does not load the project's gems from, and the Bundler lock
+/// the project has does not list it: another project's gem (#2313). Or
+/// the lock takes the gem from a `GIT` or `PATH` section, and the copy is
+/// a registry release of it (#2560). A record
 /// for it is one an earlier release wrote when it patched such a copy, or
 /// one a `get` of its purl wrote. It is a `Skipped` event of the patch,
 /// not an apply result, and never fails the run.
@@ -3784,8 +3812,11 @@ impl OtherProjectCopy {
 /// another project's: a Bundler lock was read, and `rollback`'s resolver
 /// finds a copy of them where this run's (`all_packages`, the copies `apply`
 /// writes) found none, so each sits in a `gem env` home Bundler does not
-/// load the project's gems from. The detail holds for a copy an earlier
-/// release patched and for one nothing ever touched.
+/// load the project's gems from. A registry copy of a gem the lock takes
+/// from a `GIT` or `PATH` section is reported here too, with a detail that
+/// names the section: Bundler does not load that copy either. The detail
+/// holds for a copy an earlier release patched and for one nothing ever
+/// touched.
 async fn other_project_gem_copies(
     common: &GlobalArgs,
     unresolved: &[String],
@@ -3808,11 +3839,25 @@ async fn other_project_gem_copies(
     // Only a Bundler lock that was read can say the project does not use
     // a gem. With none (a gem library that commits no lock, a layout whose
     // lock is not read) the gem may be the project's own, not installed in
-    // its path yet: it stays not installed.
+    // its path yet: it stays not installed. A gem a `GIT` or `PATH`
+    // section names was read from the lock, whatever else of it decodes.
     let ctx = crate::commands::context::ProjectContext::new(common);
-    if !ctx.gem_lock_read().await {
+    let lock_read = ctx.gem_lock_read().await;
+    let checkouts = crate::ecosystem_dispatch::gem_checkout_sources(&common.cwd).await;
+    if !lock_read && checkouts.is_empty() {
         return Vec::new();
     }
+    // The versions the lock lists each gem at: a copy of any other version
+    // in the project's own Bundler path is one the project moved off
+    // (#2565).
+    let locked = crate::ecosystem_dispatch::gem_locked_versions(&common.cwd)
+        .await
+        .unwrap_or_default();
+    let locked_instead =
+        |purl: &str| crate::ecosystem_dispatch::gem_versions_locked_instead(&locked, purl);
+    let stores = RubyCrawler::discover_bundle_stores(&common.cwd)
+        .await
+        .stores;
     let mut found = crate::ecosystem_dispatch::find_all_packages_for_rollback(
         &partition_purls(&candidates, None),
         &common.crawler_options(),
@@ -3822,6 +3867,11 @@ async fn other_project_gem_copies(
     candidates
         .into_iter()
         .filter_map(|purl| {
+            let checkout = crate::ecosystem_dispatch::gem_name(&purl)
+                .and_then(|name| checkouts.get(name).map(|source| (name, source)));
+            if checkout.is_none() && !lock_read {
+                return None;
+            }
             let path = found.remove(&purl)?.into_iter().next()?;
             let mut command = format!(
                 "socket-patch rollback {}",
@@ -3833,17 +3883,87 @@ async fn other_project_gem_copies(
                     crate::ui::shell_word(&common.cwd.to_string_lossy())
                 ));
             }
-            let detail = format!(
-                "gem-env home copy at {} was not patched: Bundler does not load this \
-                 project's gems from that gem home, and the project's lock does not list \
-                 the gem, so it belongs to another project. Run `{command}` to remove the \
-                 patch from the manifest; it also restores the copy if an earlier release \
-                 patched it",
-                path.display()
+            // The record is in the manifest the run read: without the flag
+            // the command would act on the manifest of `--cwd`.
+            if common.manifest_path != socket_patch_core::constants::DEFAULT_PATCH_MANIFEST_PATH {
+                command.push_str(&format!(
+                    " --manifest-path {}",
+                    crate::ui::shell_word(&common.manifest_path)
+                ));
+            }
+            let remedy = format!(
+                "Run `{command}` to remove the patch from the manifest; it also restores \
+                 the copy if an earlier release patched it"
             );
+            let detail = match checkout {
+                // The lock lists the gem, from a source no registry copy
+                // stands for (#2560).
+                // The remote is text from the lock: any line of a lock
+                // can carry control characters, and a git remote can
+                // carry a credential (looked for once those are gone).
+                Some((name, source)) => format!(
+                    "the copy at {} was not patched: the project's lock takes {name} from \
+                     its `{}` section ({}), so Bundler loads that source and never this \
+                     copy. The patch is for the registry release of the gem, and nothing \
+                     the project runs holds it. {remedy}",
+                    path.display(),
+                    source.section,
+                    socket_patch_core::utils::redact::redact_url(&crate::ui::printable(
+                        &source.remote
+                    )),
+                ),
+                None => match locked_instead(&purl) {
+                    Some(versions) => {
+                        let in_store = stores.iter().any(|store| path.starts_with(store));
+                        replaced_gem_version_detail(&purl, &path, versions, in_store, &remedy)
+                    }
+                    None => format!(
+                        "gem-env home copy at {} was not patched: Bundler does not load this \
+                         project's gems from that gem home, and the project's lock does not \
+                         list the gem, so it belongs to another project. {remedy}",
+                        path.display()
+                    ),
+                },
+            };
             Some(OtherProjectCopy { purl, detail })
         })
         .collect()
+}
+
+/// Why the copy of the gem `purl` at `path` was not patched, when the
+/// project's lock lists the gem at `versions` and not at the purl's own.
+/// A copy in the project's own Bundler path (`in_store`) is one
+/// `bundle install` left behind when the lock moved to another version;
+/// one in a `gem env` home is another project's.
+fn replaced_gem_version_detail(
+    purl: &str,
+    path: &Path,
+    versions: &std::collections::BTreeSet<String>,
+    in_store: bool,
+    remedy: &str,
+) -> String {
+    let name = crate::ecosystem_dispatch::gem_name(purl).unwrap_or_default();
+    // The versions are text from the lock.
+    let versions: Vec<String> = versions
+        .iter()
+        .map(|version| crate::ui::printable(version))
+        .collect();
+    let versions = versions.join(", ");
+    let copy = path.display();
+    if in_store {
+        format!(
+            "the copy at {copy} was not patched: the project's lock resolves {name} at \
+             {versions}, so Bundler loads that version and never this copy. `bundle install` \
+             leaves the copy of a version the project moved off in place, and nothing the \
+             project runs holds it. {remedy}"
+        )
+    } else {
+        format!(
+            "gem-env home copy at {copy} was not patched: Bundler does not load this \
+             project's gems from that gem home, and the project's lock resolves {name} at \
+             {versions}, so the copy belongs to another project. {remedy}"
+        )
+    }
 }
 
 /// One gem-env fallback-home copy the fan-out skipped best-effort (a
@@ -4440,6 +4560,21 @@ async fn apply_patches_inner(
                         continue;
                     }
 
+                    // A gem record that names another platform than the
+                    // copy's gemspec does is not the copy's when it
+                    // lists a file only the other build holds as
+                    // recorded: the builds of a version share their
+                    // sources, and a record written for one of them
+                    // lists its binaries too (#2520). `--force` asks no
+                    // file, as for the gate below.
+                    if !args.force
+                        && gem_ext::another_builds_record(pkg_path, variant_purl, &patch.files)
+                            .await
+                            .is_some()
+                    {
+                        continue;
+                    }
+
                     // Check the representative file's status (skip when
                     // --force). A mismatch *or* a missing file means this
                     // variant's distribution isn't the one on disk, so skip it —
@@ -5023,6 +5158,37 @@ async fn apply_patches_inner(
     if !args.common.dry_run && eco_in_local_scope(&args.common, Ecosystem::Golang) {
         run_warnings
             .extend(go_sync_warnings(&args.common, &go_pristine_mods, &manifest, &results).await);
+    }
+
+    // A file a patch added to an installed gem is missing from a bootsnap
+    // load path cache written before it, and bootsnap 1.17.0 and older do
+    // not boot the app over such a cache (#2553): remove the project's and
+    // name it.
+    if !args.common.dry_run && !args.common.global && args.common.global_prefix.is_none() {
+        use socket_patch_core::patch::gem_bootsnap;
+        let added: Vec<_> = results
+            .iter()
+            .filter(|result| result.success)
+            .filter_map(|result| Some((result, manifest.patches.get(&result.package_key)?)))
+            .flat_map(|(result, patch)| {
+                gem_bootsnap::added_gem_files(
+                    &result.package_key,
+                    Path::new(&result.package_path),
+                    &patch.files,
+                    &result.files_patched,
+                    result
+                        .files_verified
+                        .iter()
+                        .filter(|v| v.status == VerifyStatus::AlreadyPatched)
+                        .map(|v| v.file.as_str()),
+                )
+            })
+            .collect();
+        if let Some((code, detail)) =
+            gem_bootsnap::clear_stale_load_path_cache(&args.common.cwd, &added).await
+        {
+            run_warnings.push(RunWarning::new(code, detail));
+        }
     }
 
     // Note: `apply` deliberately does NOT garbage-collect unused blobs in
@@ -6010,6 +6176,20 @@ async fn no_variant_reason(
     pkg_path: &Path,
     records: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> NoVariant {
+    // A gem copy under the records of other builds alone: nothing is
+    // wrong with the copy, the manifest lacks its build's record.
+    let (other_builds, others_only) = OtherBuilds::among(pkg_path, records).await;
+    if let Some(builds) = other_builds.as_ref().filter(|_| others_only) {
+        return NoVariant {
+            reason: format!(
+                "no matching variant found: the copy in {} is {}, so it was left as it is. {}",
+                pkg_path.display(),
+                builds.sentence(),
+                OtherBuilds::REMEDY
+            ),
+            other_content: true,
+        };
+    }
     // The file each record is matched by, as the apply loop judged it,
     // where the copy holds it with other content.
     let mut differs: std::collections::BTreeSet<&str> = Default::default();
@@ -6067,6 +6247,22 @@ async fn no_variant_reason(
             other_content,
         };
     }
+    // A gem copy another build's record was kept from is installed, as
+    // its gemspec says, whatever kept the other records from it.
+    if let Some(builds) = other_builds.filter(|_| !other_content) {
+        return NoVariant {
+            reason: format!(
+                "no matching variant found: the copy in {} is the {} of this version, and no \
+                 record of it in the manifest is that build's (the patch of the {} is not: {}), \
+                 so it was left as it is",
+                pkg_path.display(),
+                OtherBuilds::builds(&builds.installed),
+                OtherBuilds::builds(&builds.recorded),
+                builds.evidence
+            ),
+            other_content: true,
+        };
+    }
     if !other_content {
         return NoVariant {
             reason: "no matching variant found".to_string(),
@@ -6101,6 +6297,121 @@ async fn no_variant_reason(
     NoVariant {
         reason,
         other_content,
+    }
+}
+
+/// Gem copies whose release has records in the manifest for other builds
+/// of the version alone
+/// ([`another_builds_record`](gem_ext::another_builds_record)): a manifest
+/// written on a Mac, say, read on a Linux runner. The copies are
+/// installed; what is missing is the record of their own build.
+struct OtherBuilds {
+    /// The platforms the copies' gemspecs name (`ruby` for the source
+    /// gem), sorted.
+    installed: Vec<String>,
+    /// The platforms the release's records name, sorted.
+    recorded: Vec<String>,
+    /// What tells a copy from the first of those builds: the file of its
+    /// record the copy does not hold, or holds as another build's.
+    evidence: String,
+}
+
+impl OtherBuilds {
+    /// What gives the manifest the copies' own record, when their build
+    /// has a patch. The scan runs where the manifest is written, so it
+    /// carries no scope of this run.
+    const REMEDY: &'static str =
+        "Run `socket-patch scan --mode agent --all-releases` where the manifest is written and \
+         commit `.socket/`: the manifest then holds the patch of every build that has one.";
+
+    /// `Some` when every one of `records` is another build's than the
+    /// copy at `pkg_path`, and there is one.
+    async fn of(
+        pkg_path: &Path,
+        records: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Option<Self> {
+        match Self::among(pkg_path, records).await {
+            (builds, true) => builds,
+            _ => None,
+        }
+    }
+
+    /// The ones of `records` that are another build's than the copy at
+    /// `pkg_path` (`None`: there is none), and whether all of them are.
+    async fn among(
+        pkg_path: &Path,
+        records: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> (Option<Self>, bool) {
+        let mut installed = None;
+        let mut all = true;
+        // By platform, so the evidence is the first build's whatever
+        // order the manifest holds the records in.
+        let mut recorded = BTreeMap::new();
+        for (key, files) in records {
+            let Some(another) = gem_ext::another_builds_record(pkg_path, key, files).await else {
+                all = false;
+                continue;
+            };
+            let file = another
+                .file
+                .strip_prefix("package/")
+                .unwrap_or(another.file);
+            let evidence = if another.absent {
+                format!("the copy does not hold {file}")
+            } else {
+                format!("{file} there is another build's")
+            };
+            recorded.insert(another.recorded, evidence);
+            installed = Some(another.installed);
+        }
+        let builds = installed.zip(recorded.values().next().cloned());
+        let builds = builds.map(|(installed, evidence)| Self {
+            installed: vec![installed],
+            evidence,
+            recorded: recorded.into_keys().collect(),
+        });
+        (builds, all)
+    }
+
+    /// "x86_64-linux build", "ruby and x86_64-linux builds".
+    fn builds(platforms: &[String]) -> String {
+        match platforms {
+            [one] => format!("{one} build"),
+            [init @ .., last] => format!("{} and {last} builds", init.join(", ")),
+            [] => "builds".to_string(),
+        }
+    }
+
+    /// [`Self::of`] over every one of `copies`: `Some` when each is such
+    /// a copy. The evidence is the first copy's.
+    async fn of_all(
+        copies: &[PathBuf],
+        records: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Option<Self> {
+        let mut all: Option<Self> = None;
+        for copy in copies {
+            let builds = Self::of(copy, records).await?;
+            match &mut all {
+                Some(all) => all.installed.extend(builds.installed),
+                None => all = Some(builds),
+            }
+        }
+        let mut all = all?;
+        all.installed.sort();
+        all.installed.dedup();
+        Some(all)
+    }
+
+    /// "the x86_64-linux build of this version, and the manifest holds
+    /// the patch of the arm64-darwin build only (the copy does not hold
+    /// lib/nokogiri/3.4/nokogiri.bundle)".
+    fn sentence(&self) -> String {
+        format!(
+            "the {} of this version, and the manifest holds the patch of the {} only ({})",
+            Self::builds(&self.installed),
+            Self::builds(&self.recorded),
+            self.evidence
+        )
     }
 }
 

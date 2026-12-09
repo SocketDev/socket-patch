@@ -379,6 +379,26 @@ Once the required patch data is committed, `socket-patch apply --offline` works
 without downloading it again. `get <identifier> --save-only` records a patch without
 applying it. `apply` skips packages owned by the vendor ledger.
 
+Patch files are kept in `.socket/blobs/`. A project that has them committed under
+`.socket/blob/`, an older folder name, keeps working: `apply` reads the files it needs
+from there, with `--offline` too, and warns on each run until `.socket/blobs/` holds
+them. `repair` copies them there, without the network:
+
+```sh
+socket-patch repair
+```
+
+Commit `.socket/blobs/` afterwards. `repair` leaves `.socket/blob/` as it is; delete
+that folder once `socket-patch apply --offline` runs without the warning. `repair`
+copies the files of every record in the manifest, including a record whose package is
+vendored. That is the one case in which `repair` puts patch files in `.socket/blobs/`
+for a vendored package: it downloads none for it, because the committed artifact is
+the patch.
+
+A project set up that long ago may also hold patches that Socket has since replaced.
+`socket-patch scan` updates those. It stores files only for the patches it replaces,
+so run `repair` as well.
+
 A recorded patch is for one version of a package. When the project moves to another
 version, the record is left with nothing to patch: a stale patch. `apply` skips it
 with a warning and still exits 0, so the hook that runs after every install doesn't
@@ -402,8 +422,15 @@ package in another interpreter or a tool's environment.
 
 `apply --check` and `scan` name stale patches too, and `--silent` hides the warning.
 A record is stale only when the project's lockfiles or its installed packages hold the
-same package at another version. Packages in a store that other projects share (a gem
-home, the Cargo, Go, Maven, Gradle or NuGet caches) don't count, only a lockfile does
+same package at another version. A Python project with no virtualenv of its own is
+read from the interpreter on `PATH`, which other projects share. A package that is
+read there only because the manifest records a patch for it doesn't count (see
+[PyPI: projects without a virtualenv](ecosystems.md#pypi-projects-without-a-virtualenv)),
+and no package there counts while a virtualenv in the project folder that the run
+didn't read (one that wasn't activated, under a name other than `.venv` or `venv`)
+still holds the recorded version. Packages in a store that other projects share (a
+gem home, the Cargo, Go, Maven, Gradle or NuGet caches) don't count, only a lockfile
+does
 there, and a `--global` run reports no stale patches. A record for a package the project doesn't have at
 all still fails a run in which no patch matched, since that usually means the wrong
 directory.
