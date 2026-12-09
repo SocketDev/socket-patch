@@ -6495,6 +6495,40 @@ async fn agent_then_vendored_from(
     proj: &Path,
     remote: &str,
 ) -> (PathBuf, PathBuf) {
+    agent_patch_then_vendored(server, proj, remote, UUID, PATCHED_LIB).await
+}
+
+/// The uuid and the patched lib of an earlier patch of the fixture gem's
+/// release: the one agent mode applied before the patch service replaced
+/// it with the patch the vendored scan takes ([`UUID`], [`PATCHED_LIB`]).
+const EARLIER_UUID: &str = "0e1d2c3b-4a59-4687-9a6b-5c4d3e2f1a0b";
+const EARLIER_LIB: &str =
+    "module StaleProbeGem\n  def self.status\n    \"PATCHED-EARLIER\"\n  end\nend\n";
+
+/// [`agent_then_vendored`] over an earlier patch: agent mode applied
+/// [`EARLIER_UUID`] in place, and the vendored scan vendors the patch that
+/// replaced it. The takeover drops the earlier patch's manifest record,
+/// and the installed copy keeps that patch's files.
+async fn earlier_agent_patch_then_vendored(server: &MockServer, proj: &Path) -> (PathBuf, PathBuf) {
+    agent_patch_then_vendored(
+        server,
+        proj,
+        "https://rubygems.org",
+        EARLIER_UUID,
+        EARLIER_LIB,
+    )
+    .await
+}
+
+/// [`agent_then_vendored_from`], with `agent_uuid` and `agent_lib` as the
+/// patch agent mode applied in place before the vendored scan.
+async fn agent_patch_then_vendored(
+    server: &MockServer,
+    proj: &Path,
+    remote: &str,
+    agent_uuid: &str,
+    agent_lib: &str,
+) -> (PathBuf, PathBuf) {
     let (patched, upstream) = (real_gem(PATCHED_LIB), real_gem(UPSTREAM_LIB));
     mount_api_for(server, None, &sha256_of(&patched)).await;
     serve_upstream_gem(server, &upstream).await;
@@ -6511,7 +6545,7 @@ async fn agent_then_vendored_from(
         .unwrap();
     }
     let home = project_home(proj);
-    let gem_dir = agent_patched_install(proj, &home);
+    let gem_dir = agent_patched_install_of(proj, &home, agent_uuid, agent_lib);
     let archive = home.join("cache").join(format!("{DEP}-{DEP_VERSION}.gem"));
 
     let uri = server.uri();
@@ -6531,7 +6565,7 @@ async fn agent_then_vendored_from(
         stdout.contains("vendor_manifest_record_migrated") && !manifest.contains(PURL),
         "premise: the takeover owns the record now:\n{stdout}\n{manifest}"
     );
-    assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "premise");
+    assert_eq!(installed_lib(&gem_dir), agent_lib, "premise");
     assert_eq!(std::fs::read(&archive).unwrap(), upstream, "premise");
     (gem_dir, archive)
 }
@@ -6601,6 +6635,104 @@ async fn vendored_unwind_restores_an_install_agent_mode_patched() {
             text.contains("upstream_gem_install_refreshed")
                 && !text.contains("upstream_gem_stale_install"),
             "{unwind:?}: {env}"
+        );
+    }
+}
+
+/// #2587: the patch agent mode applied in place was replaced by a newer
+/// patch of the release before the vendored scan, so the takeover vendored
+/// the newer patch and dropped the record of the one in the installed
+/// files. Once the vendored gem is unwound Bundler loads that copy again,
+/// and it holds neither the upstream files nor the vendored patch's. The
+/// unwind puts the upstream gem back all the same, from the upstream
+/// archive RubyGems kept in the gem home.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_unwind_restores_an_install_holding_an_earlier_agent_patch() {
+    for unwind in VENDORED_UNWINDS {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, archive) = earlier_agent_patch_then_vendored(&server, &proj).await;
+        let asked_before = server.received_requests().await.unwrap().len();
+
+        let mut args = unwind.to_vec();
+        args.push("--json");
+        let (code, stdout, stderr) = unwind_run(&proj, &server.uri(), &args);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{unwind:?}: {env}\nstderr:\n{stderr}");
+        let pair = format!(
+            "{}{}",
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap()
+        );
+        assert!(
+            !pair.contains(".socket/vendor/"),
+            "{unwind:?}: the gem is back on its upstream entry:\n{pair}"
+        );
+        assert_eq!(
+            installed_lib(&gem_dir),
+            UPSTREAM_LIB,
+            "{unwind:?}: the installed copy is the upstream build again: {env}"
+        );
+        assert_eq!(
+            std::fs::read(&archive).unwrap(),
+            real_gem(UPSTREAM_LIB),
+            "{unwind:?}: the upstream archive is untouched: {env}"
+        );
+        let fetched = gem_downloads_since(&server, asked_before).await;
+        assert!(fetched.is_empty(), "{unwind:?}: downloaded {fetched:?}");
+        let text = env.to_string();
+        assert!(
+            text.contains("upstream_gem_install_refreshed")
+                && !text.contains("upstream_gem_stale_install"),
+            "{unwind:?}: {env}"
+        );
+    }
+}
+
+/// #2587: such a copy that the unwind may not replace
+/// (`--no-gem-install-refresh`) or cannot (`--offline` with the archive
+/// pruned) is left exactly as it was and named with the files to remove.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_unwind_names_an_install_holding_an_earlier_agent_patch() {
+    for (unwind, opt_out) in VENDORED_UNWINDS
+        .into_iter()
+        .flat_map(|unwind| [(unwind, true), (unwind, false)])
+    {
+        let server = MockServer::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let (gem_dir, archive) = earlier_agent_patch_then_vendored(&server, &proj).await;
+        let home = project_home(&proj);
+        if !opt_out {
+            std::fs::remove_dir_all(archive.parent().unwrap()).unwrap();
+        }
+        let held_before = snapshot(&home);
+
+        let mut args = unwind.to_vec();
+        args.push("--json");
+        args.push(if opt_out {
+            "--no-gem-install-refresh"
+        } else {
+            "--offline"
+        });
+        let (code, stdout, stderr) = unwind_run(&proj, &server.uri(), &args);
+        let env = common::parse_json_envelope(&stdout);
+        let case = format!("{unwind:?} opt_out={opt_out}");
+        assert_eq!(code, 0, "{case}: {env}\nstderr:\n{stderr}");
+        assert!(
+            snapshot(&home) == held_before,
+            "{case}: the gem home changed: {env}"
+        );
+        let text = env.to_string();
+        for needle in ["upstream_gem_stale_install", gem_dir.to_str().unwrap()] {
+            // The envelope JSON-escapes a Windows path's backslashes.
+            let needle = needle.replace('\\', "\\\\");
+            assert!(text.contains(&needle), "{case}: no {needle:?} in {env}");
+        }
+        assert!(
+            !text.contains("upstream_gem_install_refreshed"),
+            "{case}: {env}"
         );
     }
 }
@@ -6861,15 +6993,21 @@ async fn vendored_unwind_reports_the_agent_patched_refresh_in_a_human_run() {
 /// still in the home's `cache/`, and the manifest record (with both blobs)
 /// that proves the patch. Returns the gem dir.
 fn agent_patched_install(proj: &Path, home: &Path) -> PathBuf {
+    agent_patched_install_of(proj, home, UUID, PATCHED_LIB)
+}
+
+/// [`agent_patched_install`], with the patch `uuid` whose patched lib is
+/// `lib` as the one agent mode applied.
+fn agent_patched_install_of(proj: &Path, home: &Path, uuid: &str, lib: &str) -> PathBuf {
     let gem_dir = install_real_gem(home, UPSTREAM_LIB);
-    std::fs::write(gem_dir.join("lib").join("stale_probe_gem.rb"), PATCHED_LIB).unwrap();
+    std::fs::write(gem_dir.join("lib").join("stale_probe_gem.rb"), lib).unwrap();
     common::write_in_place_patch_record(
         &proj.join(".socket"),
         PURL,
-        UUID,
+        uuid,
         "lib/stale_probe_gem.rb",
         UPSTREAM_LIB.as_bytes(),
-        PATCHED_LIB.as_bytes(),
+        lib.as_bytes(),
     );
     // A file of agent mode's own inside the gem dir (a native gem keeps its
     // original build there).
