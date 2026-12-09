@@ -7107,6 +7107,16 @@ fn pipenv_pylock_refusal(path: &str, dep: &DepOverride) -> RewriteWarning {
     }
 }
 
+/// The hosted pnpm warnings about a release the env document of a lock
+/// holds (#2592). They speak of that document, whatever the run did with
+/// the project's own entry, and their wording ("config", "registry",
+/// "patch") can read as another package's name, so a caller that looks
+/// for the warning that explains a package's refusal skips them.
+pub const PNPM_ENV_DOCUMENT_WARNINGS: [&str; 2] = [
+    crate::formats::pnpm::hosted::CONFIG_DEPENDENCY_UNPATCHED,
+    crate::formats::pnpm::hosted::CONFIG_DEPENDENCY_PINNED,
+];
+
 /// The hosted uv advisories for the two wiring shapes uv before 0.5.5 does
 /// not honour (#1569). They accompany a pin that landed, so a caller that
 /// counts or explains refusals skips them.
