@@ -518,7 +518,7 @@ pub async fn gem_vendor_target_preflight(
     plan_gemfile_wiring(&gemfile_text, &lock_text, &name, &version, &copy_rel)
         .and_then(|plan| {
             let after = apply_gemfile_plan(&gemfile_text, &plan);
-            gemspec_merge_refusal(project_root, &after, &lock_text, &name, &version)
+            gemspec_merge_refusal(project_root, &plan, &after, &lock_text, &name, &version)
                 .map_or(Ok(()), Err)
         })
         .err()
@@ -1177,6 +1177,7 @@ fn gem_edits(
     let project_root = prelude.gemfile_path.parent().unwrap_or(Path::new("."));
     if let Some(detail) = gemspec_merge_refusal(
         project_root,
+        &plan,
         &apply_gemfile_plan(&prelude.gemfile_text, &plan),
         &prelude.lock_text,
         name,
@@ -3733,8 +3734,8 @@ fn refuse_append_of_direct_dependency(
 /// Where the Gemfile has a `gemspec` directive, the line goes above it: a
 /// gemspec development dependency on the gem merged into a line below the
 /// directive is refused next ([`gemspec_merge_refusal`]). A Gemfile whose
-/// directives cannot be read gets no such hint, which would not help it:
-/// that refusal cannot tell either way and names hosted mode.
+/// directives cannot be read gets no such hint: what could not be read
+/// may be no directive at all (a variable named `gemspec`).
 fn out_of_sight_declaration_remedy(gemfile_text: &str, name: &str) -> String {
     let above_gemspec = crate::formats::gem::gemspec::gemspec_directives(gemfile_text)
         .is_ok_and(|directives| !directives.is_empty());
@@ -4169,9 +4170,16 @@ fn lock_record_lines(edit: &LockEdit) -> (Vec<String>, Vec<String>) {
 /// `<path>` to `<path>`", verified on 2.7.2 and 4.0.18), so no lock this
 /// backend could write keeps vendored mode's frozen-install promise.
 /// Declared before the directive, the gem keeps its own requirement and
-/// installs frozen: the refusal names that remedy.
+/// installs frozen: the refusal names that remedy, also when the gemspec
+/// could not be read (#2548: a development dependency declared through a
+/// loop may be on any gem). An unreadable gemspec refuses nothing where
+/// the lock answers for it ([`lock_rules_out_a_merge`]), nor a patch
+/// update of a gem that is vendored already ([`GemfilePlan::RewireOurs`]):
+/// the update keeps the gem's version, and so the requirement the pair
+/// already has.
 fn gemspec_merge_refusal(
     project_root: &Path,
+    plan: &GemfilePlan,
     gemfile_after: &str,
     lock: &str,
     name: &str,
@@ -4193,12 +4201,51 @@ fn gemspec_merge_refusal(
              `gemspec` in the Gemfile (bundler then keeps its own requirement), or use hosted \
              mode"
         )),
+        // The gemspec did not say. A patch update of a gem this backend
+        // already vendored writes the requirement the pair has, so it
+        // makes no pair worse; for any other plan the lock may answer.
+        Err(_)
+            if matches!(plan, GemfilePlan::RewireOurs { .. })
+                || lock_rules_out_a_merge(lock, name, version) =>
+        {
+            None
+        }
         Err(why) => Some(format!(
             "cannot tell whether bundler 2.7+ merges a gemspec development dependency on \
              `{name}` into the vendored requirement ({why}), so a frozen install of the \
-             vendored pair is not guaranteed; use hosted mode"
+             vendored pair is not guaranteed; move the `gem \"{name}\"` declaration above \
+             `gemspec` in the Gemfile (bundler then keeps its own requirement, whatever the \
+             gemspec declares), or use hosted mode"
         )),
     }
+}
+
+/// Whether `lock` shows that pinning `name` to exactly `version` changes
+/// nothing a gemspec development dependency could merge into, for a
+/// gemspec that could not be read ([`gemspec_merge_refusal`]):
+///
+/// - `DEPENDENCIES` does not list the gem. Bundler lists every gemspec
+///   development dependency there, so no gemspec declares one on it (a
+///   transitive gem, wired through the managed block).
+/// - `DEPENDENCIES` already lists it as `(= <version>)`, the requirement
+///   the vendored pin writes, and bundler wrote that entry: the Gemfile
+///   itself pins the gem to that version, and whatever bundler made of
+///   the gemspec, the requirement it is merged with stays the same. An
+///   entry with a `!` is a source pin, which a hosted or vendored run may
+///   have written itself, so it proves nothing.
+fn lock_rules_out_a_merge(lock: &str, name: &str, version: &str) -> bool {
+    let mut in_dependencies = false;
+    let mut entries = lock
+        .lines()
+        .filter(|line| {
+            if !line.starts_with(' ') && !line.trim().is_empty() {
+                in_dependencies = line.trim_end() == "DEPENDENCIES";
+            }
+            in_dependencies
+        })
+        .filter(|line| dep_entry_name(line) == Some(name));
+    let exact = format!("{name} (= {version})");
+    entries.all(|entry| entry.trim() == exact)
 }
 
 /// The `*.gemspec` files of the root-relative directory `dir` under
@@ -6531,6 +6578,191 @@ mod tests {
             .await
             .unwrap();
         assert!(wired.contains("\n  rack (= 3.2.6)!\n"), "{wired}");
+    }
+
+    /// #2548: a gemspec that declares a development dependency through a
+    /// loop, or in a call broken after `(`, may declare one on the gem, so
+    /// vendoring refuses before any write (it used to read the gemspec as
+    /// declaring none and wire a pair no frozen install accepts). The
+    /// refusal names the remedy that needs no reading of the gemspec:
+    /// with the `gem` line above `gemspec`, the same project vendors.
+    #[tokio::test]
+    async fn gemspec_dev_dependency_named_in_code_refuses_before_any_write() {
+        let gemfile = "source \"https://rubygems.org\"\n\ngemspec\n\ngem \"puma\"\ngem \"rack\", \"~> 3.1\"\n";
+        let lock = LOCK_DIRECT
+            .replace(
+                "  puma\n  rack (~> 3.1)\n",
+                "  mylib!\n  puma\n  rack (~> 3.1, >= 3)\n",
+            )
+            .replace("2.5.22", "2.7.2");
+        let specs = [
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+             { \"rack\" => \">= 3\" }.each { |n, v| s.add_development_dependency n, v }\nend\n",
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+             %w[rack].each { |g| s.add_development_dependency g }\nend\n",
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  DEV.each do |name, reqs|\n    \
+             s.add_development_dependency(name, *reqs)\n  end\nend\n",
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+             s.add_development_dependency(\n    \"rack\", \">= 3\"\n  )\nend\n",
+        ];
+        for spec in specs {
+            let (_tmp, root, installed, blobs, record) = fixture(gemfile, &lock).await;
+            tokio::fs::write(root.join("mylib.gemspec"), spec)
+                .await
+                .unwrap();
+            let outcome = run_vendor(&root, &blobs, &installed, &record, false).await;
+            let VendorOutcome::Refused { code, detail } = &outcome else {
+                panic!("{spec}: {outcome:?}");
+            };
+            assert_eq!(*code, "gemfile_declaration_not_editable", "{spec}");
+            assert!(
+                detail.contains("cannot tell") && detail.contains("above `gemspec`"),
+                "{spec}: {detail}"
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                    .await
+                    .unwrap(),
+                lock
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                gemfile
+            );
+            assert!(!root.join(".socket/vendor").exists(), "{spec}");
+        }
+
+        // The remedy the refusal names, over the same gemspecs.
+        let before = "source \"https://rubygems.org\"\n\ngem \"puma\"\ngem \"rack\", \"~> 3.1\"\n\ngemspec\n";
+        for spec in specs {
+            let (_tmp, root, installed, blobs, record) = fixture(
+                before,
+                &lock.replace("rack (~> 3.1, >= 3)", "rack (~> 3.1)"),
+            )
+            .await;
+            tokio::fs::write(root.join("mylib.gemspec"), spec)
+                .await
+                .unwrap();
+            let (result, _entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{spec}: vendor failed: {:?}", result.error);
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap();
+            assert!(wired.contains("\n  rack (= 3.2.6)!\n"), "{wired}");
+        }
+
+        // A transitive gem: `DEPENDENCIES` does not list it, so no gemspec
+        // declares a development dependency on it, and the managed block
+        // below `gemspec` merges with nothing.
+        let transitive = "source \"https://rubygems.org\"\n\ngemspec\n\ngem \"puma\"\n";
+        let transitive_lock = LOCK_TRANSITIVE
+            .replace("  puma\n", "  mylib!\n  puma\n")
+            .replace("2.5.22", "2.7.2");
+        for spec in specs {
+            let (_tmp, root, installed, blobs, record) =
+                fixture(transitive, &transitive_lock).await;
+            tokio::fs::write(root.join("mylib.gemspec"), spec)
+                .await
+                .unwrap();
+            let (result, _entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(result.success, "{spec}: vendor failed: {:?}", result.error);
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap();
+            assert!(wired.contains("\n  rack (= 3.2.6)!\n"), "{wired}");
+        }
+
+        // A patch update of that vendored transitive gem (a new uuid for
+        // the same version) keeps the requirement the pair has: the lock
+        // entry is the backend's own `rack (= 3.2.6)!` now, and the update
+        // is not refused for a gemspec that cannot be read.
+        let (_tmp, root, installed, blobs, record) = fixture(transitive, &transitive_lock).await;
+        tokio::fs::write(root.join("mylib.gemspec"), specs[1])
+            .await
+            .unwrap();
+        let (first, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(first.success, "vendor failed: {:?}", first.error);
+        let mut update = record.clone();
+        update.uuid = UUID2.to_string();
+        let (second, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &update, false).await);
+        assert!(second.success, "patch update failed: {:?}", second.error);
+        let rewired = tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap();
+        assert!(
+            rewired.contains(UUID2) && !rewired.contains(UUID),
+            "{rewired}"
+        );
+
+        // A gem the Gemfile itself pins to the vendored requirement, as
+        // the lock bundler wrote says: the pin changes nothing a
+        // development dependency merges with.
+        let pinned = gemfile.replace("\"~> 3.1\"", "\"3.2.6\"");
+        let pinned_lock = lock.replace("rack (~> 3.1, >= 3)", "rack (= 3.2.6)");
+        let (_tmp, root, installed, blobs, record) = fixture(&pinned, &pinned_lock).await;
+        tokio::fs::write(root.join("mylib.gemspec"), specs[1])
+            .await
+            .unwrap();
+        let (result, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "vendor failed: {:?}", result.error);
+
+        // A gemspec whose unreadable call names another gem is no reason
+        // to refuse.
+        let (_tmp, root, installed, blobs, record) = fixture(
+            gemfile,
+            &lock.replace("rack (~> 3.1, >= 3)", "rack (~> 3.1)"),
+        )
+        .await;
+        tokio::fs::write(
+            root.join("mylib.gemspec"),
+            "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+             s.add_development_dependency(\n    \"rake\", RAKE\n  )\nend\n",
+        )
+        .await
+        .unwrap();
+        let (result, _entry, _w) =
+            unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+        assert!(result.success, "vendor failed: {:?}", result.error);
+    }
+
+    #[test]
+    fn the_lock_rules_out_a_merge_for_an_unlisted_or_already_exact_dependency() {
+        let lock = |deps: &str| {
+            format!(
+                "GEM\n  specs:\n    rack (3.2.6)\n\nDEPENDENCIES\n{deps}\nBUNDLED WITH\n   2.7.2\n"
+            )
+        };
+        for (deps, want) in [
+            ("  mylib!\n  puma\n", true),
+            ("  rack (= 3.2.6)\n", true),
+            ("  rack (= 3.2.6)!\n", false),
+            ("  rack\n", false),
+            ("  rack!\n", false),
+            ("  rack (~> 3.1)\n", false),
+            ("  rack (>= 3, = 3.2.6)!\n", false),
+            ("  rack (= 3.2.5)\n", false),
+            ("  rack-test (= 3.2.6)\n", true),
+        ] {
+            assert_eq!(
+                lock_rules_out_a_merge(&lock(deps), "rack", "3.2.6"),
+                want,
+                "{deps}"
+            );
+            assert_eq!(
+                lock_rules_out_a_merge(&lock(deps).replace('\n', "\r\n"), "rack", "3.2.6"),
+                want,
+                "{deps} CRLF"
+            );
+        }
+        // A spec of the same name in a source section is no dependency entry.
+        assert!(lock_rules_out_a_merge(
+            "GEM\n  rack (~> 3.1)\n\nDEPENDENCIES\n  puma\n",
+            "rack",
+            "3.2.6"
+        ));
     }
 
     #[tokio::test]
