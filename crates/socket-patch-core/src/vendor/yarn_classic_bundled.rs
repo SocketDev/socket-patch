@@ -349,19 +349,29 @@ mod tests {
     }
 
     /// node, npm and yarn read a `package.json` that opens with a BOM, so a
-    /// bundle is found whether or not a manifest in it has one.
+    /// bundle is found whether or not a manifest in it has one: the
+    /// bundling package's (where the bundle is named), a bundled package's
+    /// (where its own dependencies are), or a copy's (where its purl is).
     #[tokio::test]
     async fn a_bom_manifest_bundles_like_its_plain_twin() {
-        let bund = r#"{"name":"bund","version":"1.0.0","bundleDependencies":["left-pad"]}"#;
+        const BOM: &str = "\u{feff}";
+        let bund = r#"{"name":"bund","version":"1.0.0","bundleDependencies":["plugin"]}"#;
+        let plugin = r#"{"name":"plugin","version":"1.0.0","dependencies":{"left-pad":"^1.3.0"}}"#;
         let mut found = Vec::new();
-        for (what, parent_bom, copy_bom) in [
-            ("no BOM", "", ""),
-            ("a BOM in the bundling package's manifest", "\u{feff}", ""),
-            ("a BOM in the bundled copy's manifest", "", "\u{feff}"),
+        for (what, bund_bom, plugin_bom, copy_bom) in [
+            ("no BOM", "", "", ""),
+            ("a BOM in the bundling package's manifest", BOM, "", ""),
+            ("a BOM in the bundled package's manifest", "", BOM, ""),
+            ("a BOM in its dependency's manifest", "", "", BOM),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
-            package(root, "node_modules/bund", &format!("{parent_bom}{bund}"));
+            package(root, "node_modules/bund", &format!("{bund_bom}{bund}"));
+            package(
+                root,
+                "node_modules/bund/node_modules/plugin",
+                &format!("{plugin_bom}{plugin}"),
+            );
             package(
                 root,
                 "node_modules/bund/node_modules/left-pad",
@@ -369,10 +379,16 @@ mod tests {
             );
             found.push((what, locations(root).await));
         }
-        let want = [(
-            "pkg:npm/left-pad@1.3.0".to_string(),
-            "node_modules/bund/node_modules/left-pad".to_string(),
-        )];
+        let want = [
+            (
+                "pkg:npm/left-pad@1.3.0".to_string(),
+                "node_modules/bund/node_modules/left-pad".to_string(),
+            ),
+            (
+                "pkg:npm/plugin@1.0.0".to_string(),
+                "node_modules/bund/node_modules/plugin".to_string(),
+            ),
+        ];
         for (what, copies) in &found {
             assert_eq!(copies.as_slice(), want.as_slice(), "{what}: {found:#?}");
         }
