@@ -259,19 +259,19 @@ pub(crate) fn dev_dependency_requirements(
                 if mentions {
                     return Err(unreadable());
                 }
-                let next = lines[n + 1..]
+                let following = lines[n + 1..]
                     .iter()
                     .map(|(_, _, code)| code.trim())
-                    .find(|code| !code.is_empty());
-                match first_argument(after, next) {
+                    .filter(|code| !code.is_empty());
+                match first_argument(after, following) {
                     // Another gem's call, as far as it was read.
                     Some(name) if name != gem => {}
                     Some(_) => return Err(unreadable()),
                     None => {
                         undecided.get_or_insert_with(|| {
                             format!(
-                                "line {} calls `{CALL}` on a gem it does not name as one \
-                                 plain string literal: `{}`",
+                                "line {} may call `{CALL}` on a gem it does not name as \
+                                 one plain string literal: `{}`",
                                 i + 1,
                                 text.trim()
                             )
@@ -302,78 +302,51 @@ pub(crate) fn dev_dependency_requirements(
 
 const CALL: &str = "add_development_dependency";
 
-/// Every `add_development_dependency` call on one line of code: the text
-/// that follows the method's name, the arguments first. A call is the
-/// name as a whole word outside a string, or as a symbol handed to `send`
-/// / `public_send` / `__send__` / `method` (the arguments then follow a
-/// comma). The name inside a string, or as any other symbol
-/// (`respond_to?(:add_development_dependency)`), declares nothing.
-///
-/// A line whose quotes do not pair up cannot say what is inside a string,
-/// so every mention of the name on it is a call.
+/// Every mention of `add_development_dependency` on one line of code
+/// that may be a call: the text that follows the name, a call's
+/// arguments first. Each whole-word mention counts, wherever it stands: a
+/// string or a symbol may be sent (`s.send(:add_development_dependency,
+/// n)`), and a line cannot always say what is inside a string, so a
+/// mention that declares nothing costs a refusal, never a missed
+/// dependency. The one mention that is no call is the symbol a
+/// `respond_to?` test asks about.
 fn dev_calls(code: &str) -> Vec<&str> {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let mut in_code = Vec::new();
-    let mut anywhere = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (at, c) in code.char_indices() {
-        if code[at..].starts_with(CALL)
-            && !code[..at].ends_with(ident)
-            && !code[at + CALL.len()..].starts_with(|c| ident(c) || c == '?' || c == '!')
-        {
-            anywhere.push(at);
-            if quote.is_none() {
-                in_code.push(at);
+    code.match_indices(CALL)
+        .filter_map(|(at, _)| {
+            let (before, after) = (&code[..at], &code[at + CALL.len()..]);
+            if before.ends_with(ident) || after.starts_with(|c| ident(c) || c == '?' || c == '!') {
+                return None;
             }
-        }
-        match quote {
-            Some(_) if escaped => escaped = false,
-            Some(_) if c == '\\' => escaped = true,
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None => {}
-        }
-    }
-    let sites = if quote.is_some() { anywhere } else { in_code };
-    sites
-        .into_iter()
-        .filter_map(|at| {
-            let after = &code[at + CALL.len()..];
-            let before = &code[..at];
-            match before.strip_suffix(':') {
-                // `s::add_development_dependency "x"` is a call too.
-                Some(b) if !b.ends_with(':') => {
-                    let b = b.trim_end();
-                    let b = b.strip_suffix('(').unwrap_or(b).trim_end();
-                    (b.ends_with("send") || b.ends_with("method")).then(|| {
-                        let after = after.trim_start();
-                        after.strip_prefix(',').unwrap_or(after)
-                    })
-                }
-                _ => Some(after),
-            }
+            let asked = before.strip_suffix(':').is_some_and(|b| {
+                let b = b.trim_end();
+                let b = b.strip_suffix('(').unwrap_or(b).trim_end();
+                b.ends_with("respond_to?")
+            });
+            (!asked).then_some(after)
         })
         .collect()
 }
 
 /// The gem an `add_development_dependency` call that [`read_dev_call`]
 /// cannot read names as its first argument, when that argument is one
-/// plain string literal (`"x",`, `(%q<x>.freeze, V)`, `'x' if COND`).
-/// `after` is the call's line from the method name on; a call that breaks
-/// the line before its first argument (after `(`, or with `\`) is read
-/// from `next`, the following line of code. `None` when the first
-/// argument is anything else: a variable, a splat, an interpolated string,
-/// or a literal an operator or method call goes on to change.
-fn first_argument(after: &str, next: Option<&str>) -> Option<String> {
+/// plain string literal and nothing goes on to change it: the literal
+/// ends the argument (`"x",`, `(%q<x>.freeze, V)`), the call (`"x")`), the
+/// statement (`'x' if COND`, `"x" }`) or the line. `after` is the call's
+/// line from the method name on, `following` the lines of code below it:
+/// a call that breaks the line before its first argument (after `(`, or
+/// with `\`) is read from the next one. `None` when the first argument is
+/// anything else: a variable, a splat, an interpolated string, or a
+/// literal an operator or a method call goes on to change, on its line or
+/// the next.
+fn first_argument<'a>(after: &str, mut following: impl Iterator<Item = &'a str>) -> Option<String> {
     fn open(s: &str) -> &str {
         let s = s.trim();
         s.strip_prefix('(').unwrap_or(s).trim_start()
     }
     let mut args = open(after);
     if args.is_empty() || args == "\\" {
-        args = open(next?);
+        args = open(following.next()?);
     }
     let end = match leading_quoted(args) {
         Some((_, rest)) => args.len() - rest.len(),
@@ -394,9 +367,19 @@ fn first_argument(after: &str, next: Option<&str>) -> Option<String> {
     let name = literal(&args[..end])?;
     let rest = &args[end..];
     let rest = rest.strip_prefix(".freeze").unwrap_or(rest).trim_start();
-    // `"a" "b"`, `"a" + b`, `"a".sub(…)`, `"a" * 2`, `"a" << b`, `"%s" % b`,
-    // `"a"[0]`, and a literal continued on the next line.
-    (!rest.starts_with(['"', '\'', '+', '.', '*', '<', '%', '[', '\\'])).then_some(name)
+    let word = |w: &str| {
+        rest.strip_prefix(w)
+            .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+    };
+    let ends = if rest.is_empty() {
+        // A method chain may go on below (`"a"` / `.sub(…)`).
+        !following
+            .next()
+            .is_some_and(|l| l.starts_with('.') || l.starts_with("&."))
+    } else {
+        rest.starts_with([',', ')', ';', '}']) || ["if", "unless", "end"].into_iter().any(word)
+    };
+    ends.then_some(name)
 }
 
 /// The arguments of one `add_development_dependency` call written on one
@@ -726,6 +709,23 @@ mod tests {
             "s.description = 'it''s'; s.add_development_dependency n\n",
             "puts \"don't\"; s::add_development_dependency n\n",
             "s.summary = \"an unclosed quote; s.add_development_dependency n\n",
+            // A string or a symbol may be sent, and what a line holds in a
+            // string is not always knowable: every mention counts.
+            "s.__send__(:add_development_dependency, n)\n",
+            "s.__send__(:add_development_dependency, \"rack\", \">= 3\")\n",
+            "s.send(\"add_development_dependency\", \"rack\", \">= 3\")\n",
+            "s.send(\"add_development_dependency\", n)\n",
+            "s.send(\n  :add_development_dependency, \"rack\", \">= 3\")\n",
+            "s.summary = %q{don't}; s.add_development_dependency n; s.license = %q{it's}\n",
+            "s.summary = %q{don't}; s.add_development_dependency \"rack\", R; s.license = %q{it's}\n",
+            "s.post_install_message = \"moved out of add_development_dependency\"\n",
+            "s.methods.include?(:add_development_dependency)\n",
+            // A literal that an operator or a method call goes on to change.
+            "s.add_development_dependency \"rake\" && NAME\n",
+            "s.add_development_dependency \"rake\"&.sub(\"ke\", \"ck\")\n",
+            "s.add_development_dependency(\"rake\"\n  .sub(\"ke\", \"ck\"))\n",
+            "s.add_development_dependency(\n  \"rake\"\n  .sub(\"ke\", \"ck\"))\n",
+            "s.add_development_dependency \"rake\" =~ /x/ ? A : B\n",
         ] {
             assert!(
                 dev_dependency_requirements(spec, "rack").is_err(),
@@ -758,13 +758,11 @@ mod tests {
             "if s.respond_to?(:add_development_dependency)\nend\n",
             "s.add_development_dependency \"rake\" if RUBY_VERSION >= \"3\"\n",
             "s.add_development_dependency(\"rake\".freeze, *RAKE) unless ENV[\"CI\"]\n",
-            // The name in a string, as a longer word or as a symbol that
-            // is not sent is no call.
-            "s.post_install_message = \"moved out of add_development_dependency\"\n",
-            "s.respond_to?(\"add_development_dependency\")\n",
-            "s.methods.include?(:add_development_dependency)\n",
+            "DEV.each { s.add_development_dependency \"rake\" }\n",
+            "if dev then s.add_development_dependency 'rake', RAKE end\n",
+            // Part of a longer name.
             "add_development_dependency_group = nil\n",
-            "s.send :add_development_dependency, \"rake\", RAKE\n",
+            "s.my_add_development_dependency n\n",
         ] {
             assert_eq!(
                 dev_dependency_requirements(spec, "rack"),

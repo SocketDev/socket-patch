@@ -4179,10 +4179,11 @@ fn gemspec_merge_refusal(
 ///   development dependency there, so no gemspec declares one on it (a
 ///   transitive gem, wired through the managed block).
 /// - `DEPENDENCIES` already lists it as `(= <version>)`, the requirement
-///   the vendored pin writes. Whatever bundler made of the gemspec, the
-///   requirement it is merged with stays the same: a patch update of a
-///   vendored copy, a takeover of a hosted pin, a gem the Gemfile itself
-///   pins to that version.
+///   the vendored pin writes, and bundler wrote that entry: the Gemfile
+///   itself pins the gem to that version, and whatever bundler made of
+///   the gemspec, the requirement it is merged with stays the same. An
+///   entry with a `!` is a source pin, which a hosted or vendored run may
+///   have written itself, so it proves nothing.
 fn lock_rules_out_a_merge(lock: &str, name: &str, version: &str) -> bool {
     let mut in_dependencies = false;
     let mut entries = lock
@@ -4193,10 +4194,9 @@ fn lock_rules_out_a_merge(lock: &str, name: &str, version: &str) -> bool {
             }
             in_dependencies
         })
-        .filter(|line| dep_entry_name(line) == Some(name))
-        .map(|line| line.trim().strip_suffix('!').unwrap_or(line.trim()));
+        .filter(|line| dep_entry_name(line) == Some(name));
     let exact = format!("{name} (= {version})");
-    entries.all(|entry| entry == exact)
+    entries.all(|entry| entry.trim() == exact)
 }
 
 /// The `*.gemspec` files of the root-relative directory `dir` under
@@ -6625,9 +6625,9 @@ mod tests {
             assert!(wired.contains("\n  rack (= 3.2.6)!\n"), "{wired}");
         }
 
-        // A gem the lock already pins to the vendored requirement (a patch
-        // update, a takeover, the Gemfile's own exact pin): the pin changes
-        // nothing a development dependency merges with.
+        // A gem the Gemfile itself pins to the vendored requirement, as
+        // the lock bundler wrote says: the pin changes nothing a
+        // development dependency merges with.
         let pinned = gemfile.replace("\"~> 3.1\"", "\"3.2.6\"");
         let pinned_lock = lock.replace("rack (~> 3.1, >= 3)", "rack (= 3.2.6)");
         let (_tmp, root, installed, blobs, record) = fixture(&pinned, &pinned_lock).await;
@@ -6667,7 +6667,7 @@ mod tests {
         for (deps, want) in [
             ("  mylib!\n  puma\n", true),
             ("  rack (= 3.2.6)\n", true),
-            ("  rack (= 3.2.6)!\n", true),
+            ("  rack (= 3.2.6)!\n", false),
             ("  rack\n", false),
             ("  rack!\n", false),
             ("  rack (~> 3.1)\n", false),
