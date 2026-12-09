@@ -420,6 +420,20 @@ pub(crate) async fn stale_by_lock(
             .iter()
             .map(|purl| PurlKey::new(purl)),
     );
+    // A gem of a `GIT`, `PATH` or `PLUGIN SOURCE` section is left out of
+    // it too, and the lock lists its version all the same: the gem copy
+    // filter goes by every section, and so does this.
+    let is_gem = |purl: &String| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
+    if candidates.iter().any(is_gem) {
+        let listed = crate::ecosystem_dispatch::gem_locked_versions(&common.cwd).await;
+        for (name, versions) in listed.iter().flatten() {
+            locked.extend(
+                versions
+                    .iter()
+                    .map(|version| PurlKey::new(&format!("pkg:gem/{name}@{version}"))),
+            );
+        }
+    }
     classify(candidates, &locked, Evidence::Lockfile)
 }
 

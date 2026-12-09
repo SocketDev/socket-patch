@@ -5722,7 +5722,8 @@ no other:
   it. This applies when the lock lists the gem at other versions only. A copy stays a copy
   `apply` patches when the lock doesn't list the gem at all, when the lock has a merge conflict,
   and when another lock of the project lists the version (`gemfiles/*.gemfile.lock` from
-  Appraisal, a `Gemfile.next.lock`), because a run under that gemfile loads it. In a shared gem
+  Appraisal, a `Gemfile.next.lock`, a nested project's `Gemfile.lock`, up to three directories
+  down), because a run under that gemfile loads it. In a shared gem
   home every copy is still patched, as above.
 
 An agent-mode scan, and `get` by package name or by advisory, select patches by the same rule. A

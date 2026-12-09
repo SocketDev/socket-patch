@@ -508,9 +508,33 @@ pub fn checkout_sources(lock: &str) -> HashMap<String, CheckoutSource> {
 pub fn locked_versions(lock: &str) -> Option<HashMap<String, BTreeSet<String>>> {
     let lock = crate::utils::line_endings::to_lf(lock);
     let parsed = parse(&lock);
-    if !parsed.problems.is_empty() {
-        return None;
-    }
+    parsed.problems.is_empty().then(|| listed(&parsed))
+}
+
+/// Every version a spec line of the Bundler lock text `lock` names a gem
+/// at, by name, whatever else is wrong with the lock: both sides of a
+/// merge conflict count. Empty for a text with no Bundler source section
+/// (another tool's lock file). For a reader that must not miss a version
+/// some lock may resolve; [`locked_versions`] says which version a
+/// project runs.
+pub fn listed_versions(lock: &str) -> HashMap<String, BTreeSet<String>> {
+    let lock = crate::utils::line_endings::to_lf(lock);
+    // A conflict marker sits at column 0, where it would end the section
+    // it is in: without the markers both sides read as one section.
+    let is_marker = |line: &&str| {
+        ["<<<<<<<", "|||||||", "=======", ">>>>>>>"]
+            .iter()
+            .any(|marker| line.starts_with(marker))
+    };
+    let lock: String = lock
+        .split_inclusive('\n')
+        .filter(|line| !is_marker(line))
+        .collect();
+    listed(&parse(&lock))
+}
+
+/// The versions each gem's spec lines name, across the source sections.
+fn listed(parsed: &GemfileLock<'_>) -> HashMap<String, BTreeSet<String>> {
     let mut versions: HashMap<String, BTreeSet<String>> = HashMap::new();
     let specs = parsed
         .sections
@@ -522,7 +546,7 @@ pub fn locked_versions(lock: &str) -> Option<HashMap<String, BTreeSet<String>>> 
             .or_default()
             .insert(spec.version.to_string());
     }
-    Some(versions)
+    versions
 }
 
 impl<'t> GemfileLock<'t> {
@@ -1001,6 +1025,11 @@ mod tests {
                           rack (3.2.8)\n=======\n    rack (3.2.9)\n>>>>>>> topic\n\n\
                           DEPENDENCIES\n  rack\n";
         assert_eq!(locked_versions(conflicted), None);
+        // Read leniently, both sides of the conflict are listed.
+        let lenient = listed_versions(conflicted);
+        let rack: Vec<&str> = lenient["rack"].iter().map(String::as_str).collect();
+        assert_eq!(rack, ["3.2.8", "3.2.9"]);
+        assert!(listed_versions("rack@3.1.0:\n  version \"3.1.0\"\n").is_empty());
         assert_eq!(
             locked_versions("{\"name\": \"not a Bundler lock\"}\n"),
             None
