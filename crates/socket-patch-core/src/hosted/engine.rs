@@ -11,6 +11,8 @@
 //! 3. (caller) the apply lock and the vendored→hosted takeover.
 //! 4. [`read_candidate_files`] → [`wheel_targets`] → (caller) wheel metadata,
 //!    and [`yarn_berry_manifest_targets`] → (caller) served npm manifests.
+//!    [`ReferenceMetadata`] answers each of those targets the references
+//!    state the metadata of, and the caller downloads only the rest.
 //! 5. [`rewrite`] — the rewriters, the pnpm named-registry /
 //!    `trustLockfile` and npm `allow-remote` auto-configs, and the
 //!    per-ecosystem confirmation.
@@ -2716,6 +2718,124 @@ pub fn wheel_targets<'a>(
         }
     }
     out
+}
+
+/// What the patch API's references state about the served archives
+/// themselves, by patch uuid: an npm tarball's own `package.json`
+/// (`npmPackageJson`) and a wheel's core metadata (`pypiWheelMetadata`).
+///
+/// Hosted mode sets a project up from the reference response. The three
+/// lock shapes that read the archive ([`wheel_targets`],
+/// [`yarn_berry_manifest_targets`], [`yarn_classic_artifact_targets`]) read
+/// these fields instead, and download the archive only for a target the
+/// references do not answer: a patch service that sends neither field, a
+/// patch stored without one, or a text the archive's own would be refused
+/// for (#2625). The fields come from the response that states the hash a
+/// download is checked against, so a run that trusts one trusts the other.
+#[derive(Debug, Clone, Default)]
+pub struct ReferenceMetadata {
+    npm_package_json: HashMap<String, String>,
+    pypi_wheel_metadata: HashMap<String, String>,
+}
+
+impl ReferenceMetadata {
+    /// The metadata `references` state, keyed as they are: by patch uuid.
+    pub fn of(references: &HashMap<String, PackageVendorResult>) -> Self {
+        let mut out = Self::default();
+        for (uuid, reference) in references {
+            if let Some(text) = &reference.npm_package_json {
+                out.npm_package_json.insert(uuid.clone(), text.clone());
+            }
+            if let Some(text) = &reference.pypi_wheel_metadata {
+                out.pypi_wheel_metadata.insert(uuid.clone(), text.clone());
+            }
+        }
+        out
+    }
+
+    /// The served tarball's `package.json` text the reference of `dep`
+    /// states, if it is one the tarball's own would be read as.
+    fn npm_manifest(&self, dep: &DepOverride) -> Option<String> {
+        self.npm_package_json
+            .get(&dep.patch_uuid)
+            .and_then(|text| super::npm_manifest::reference_npm_manifest(text))
+    }
+
+    /// Answer `targets` ([`wheel_targets`]) from the references: the
+    /// `[package.metadata]` block of each answered wheel goes into
+    /// `metadata` under its artifact URL, as the caller's own download
+    /// would record it (a wheel with no dependency metadata is answered
+    /// with no block). Returns the targets still to download, in order.
+    pub fn answer_wheels<'a>(
+        &self,
+        targets: Vec<(&'a DepOverride, &'a str)>,
+        metadata: &mut BTreeMap<String, String>,
+    ) -> Vec<(&'a DepOverride, &'a str)> {
+        targets
+            .into_iter()
+            .filter(|(dep, sha256)| {
+                let Some(block) = self
+                    .pypi_wheel_metadata
+                    .get(&dep.patch_uuid)
+                    .and_then(|text| crate::vendor::pypi::reference_wheel_metadata(text, sha256))
+                else {
+                    return true;
+                };
+                if let Some(block) = block {
+                    metadata.insert(dep.artifact_url.clone(), block);
+                }
+                false
+            })
+            .collect()
+    }
+
+    /// Answer `targets` ([`yarn_berry_manifest_targets`]) from the
+    /// references: each answered tarball's `package.json` text goes into
+    /// `manifests` under its artifact URL. Returns the targets still to
+    /// download, in order.
+    pub fn answer_berry_manifests<'a>(
+        &self,
+        targets: Vec<&'a DepOverride>,
+        manifests: &mut BTreeMap<String, String>,
+    ) -> Vec<&'a DepOverride> {
+        targets
+            .into_iter()
+            .filter(|dep| match self.npm_manifest(dep) {
+                Some(manifest) => {
+                    manifests.insert(dep.artifact_url.clone(), manifest);
+                    false
+                }
+                None => true,
+            })
+            .collect()
+    }
+
+    /// Answer `targets` ([`yarn_classic_artifact_targets`]) from the
+    /// references, like [`Self::answer_berry_manifests`]. A classic pin
+    /// also needs the tarball's sha1 (#558), so only a target whose grant
+    /// carries one is answered: the download is the only other source of
+    /// it ([`record_classic_artifact`]).
+    pub fn answer_classic_artifacts<'a>(
+        &self,
+        targets: Vec<&'a DepOverride>,
+        manifests: &mut BTreeMap<String, String>,
+    ) -> Vec<&'a DepOverride> {
+        targets
+            .into_iter()
+            .filter(|dep| {
+                if dep.integrity.sha1.is_none() {
+                    return true;
+                }
+                match self.npm_manifest(dep) {
+                    Some(manifest) => {
+                        manifests.insert(dep.artifact_url.clone(), manifest);
+                        false
+                    }
+                    None => true,
+                }
+            })
+            .collect()
+    }
 }
 
 /// `text` about one hosted artifact made safe to show: every URL in it
@@ -7415,6 +7535,140 @@ mod tests {
             purl: format!("pkg:npm/{name}@{version}"),
             dep,
         }
+    }
+
+    /// #2625: the archive reads are answered from what the references
+    /// state, by patch uuid, and only an unanswered target is left to
+    /// download. A classic pin also needs the grant's sha1; a text the
+    /// archive's own would be refused for answers nothing.
+    #[test]
+    fn reference_metadata_answers_only_the_targets_it_states() {
+        let mut stated = classic_candidate("stated", "1.0.0", Some("s1"));
+        let mut no_sha1 = classic_candidate("no-sha1", "1.0.0", None);
+        let mut unusable = classic_candidate("unusable", "1.0.0", Some("s1"));
+        let mut silent = classic_candidate("silent", "1.0.0", Some("s1"));
+        let mut references = HashMap::new();
+        for (candidate, uuid, field) in [
+            (&mut stated, "u-stated", Some(r#"{"name":"stated"}"#)),
+            (&mut no_sha1, "u-no-sha1", Some(r#"{"name":"no-sha1"}"#)),
+            (&mut unusable, "u-unusable", Some("[]")),
+            (&mut silent, "u-silent", None),
+        ] {
+            candidate.dep.patch_uuid = uuid.into();
+            references.insert(
+                uuid.to_string(),
+                reference(serde_json::json!({ "status": "granted", "npmPackageJson": field })),
+            );
+        }
+        let metadata = ReferenceMetadata::of(&references);
+        let candidates = [stated, no_sha1, unusable, silent];
+        let targets = || candidates.iter().map(|c| &c.dep).collect::<Vec<_>>();
+        let names = |left: Vec<&DepOverride>| -> Vec<String> {
+            left.into_iter().map(|d| d.name.clone()).collect()
+        };
+
+        let mut manifests = BTreeMap::new();
+        assert_eq!(
+            names(metadata.answer_classic_artifacts(targets(), &mut manifests)),
+            ["no-sha1", "unusable", "silent"]
+        );
+        assert_eq!(
+            manifests,
+            BTreeMap::from([(
+                candidates[0].dep.artifact_url.clone(),
+                r#"{"name":"stated"}"#.to_string()
+            )])
+        );
+
+        // A berry pin needs no sha1.
+        let mut manifests = BTreeMap::new();
+        assert_eq!(
+            names(metadata.answer_berry_manifests(targets(), &mut manifests)),
+            ["unusable", "silent"]
+        );
+        assert_eq!(manifests.len(), 2);
+
+        // Nothing stated: every target is left.
+        let mut manifests = BTreeMap::new();
+        let nothing = ReferenceMetadata::default();
+        assert_eq!(
+            nothing
+                .answer_classic_artifacts(targets(), &mut manifests)
+                .len(),
+            4
+        );
+        assert_eq!(
+            nothing
+                .answer_berry_manifests(targets(), &mut manifests)
+                .len(),
+            4
+        );
+        assert!(manifests.is_empty());
+    }
+
+    /// #2625: a wheel whose metadata declares no dependencies is answered
+    /// with no block to record, which is not the same as left to download.
+    #[test]
+    fn reference_metadata_answers_wheels_with_and_without_a_block() {
+        let sha = "a".repeat(64);
+        let wheel = |name: &str, uuid: &str| {
+            let mut dep = grant_dep("pypi", format!("https://h/serve/{GRANT}/{name}.whl"));
+            dep.name = name.into();
+            dep.patch_uuid = uuid.into();
+            dep
+        };
+        let headers = "Metadata-Version: 2.1\nName: x\nVersion: 1.0\n";
+        let deps = [
+            wheel("with-deps", "u-deps"),
+            wheel("no-deps", "u-plain"),
+            wheel("unusable", "u-unusable"),
+            wheel("silent", "u-silent"),
+        ];
+        let references = HashMap::from([
+            (
+                "u-deps".to_string(),
+                reference(serde_json::json!({
+                    "status": "granted",
+                    "pypiWheelMetadata": format!("{headers}Requires-Dist: requests>=2\n"),
+                })),
+            ),
+            (
+                "u-plain".to_string(),
+                reference(serde_json::json!({ "status": "granted", "pypiWheelMetadata": headers })),
+            ),
+            (
+                "u-unusable".to_string(),
+                reference(
+                    serde_json::json!({ "status": "granted", "pypiWheelMetadata": "Name: x\n" }),
+                ),
+            ),
+            (
+                "u-silent".to_string(),
+                reference(serde_json::json!({ "status": "granted", "pypiWheelMetadata": 7 })),
+            ),
+        ]);
+        let metadata = ReferenceMetadata::of(&references);
+        let mut blocks = BTreeMap::new();
+        let left = metadata.answer_wheels(
+            deps.iter().map(|dep| (dep, sha.as_str())).collect(),
+            &mut blocks,
+        );
+        assert_eq!(
+            left.iter()
+                .map(|(d, _)| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["unusable", "silent"]
+        );
+        assert_eq!(
+            blocks.keys().collect::<Vec<_>>(),
+            [&deps[0].artifact_url],
+            "only the wheel with dependency metadata records a block"
+        );
+        assert!(blocks[&deps[0].artifact_url].contains("requests"));
+
+        // A sha256 no lock can pin is the download's to report.
+        let left = metadata.answer_wheels(vec![(&deps[0], "short")], &mut BTreeMap::new());
+        assert_eq!(left.len(), 1);
     }
 
     #[test]

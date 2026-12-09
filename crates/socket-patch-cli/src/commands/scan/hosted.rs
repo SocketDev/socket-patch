@@ -1504,6 +1504,9 @@ async fn run_redirect_selected_untracked(
     // records) would otherwise be silent gaps on a terminal. Inert under
     // --json/--silent and off a terminal.
     let mut status = crate::ui::StatusLine::stderr(common.json, common.silent);
+    // What the references state about the served archives themselves: the
+    // archive reads below are answered from it, and download only the rest.
+    let mut reference_metadata = engine::ReferenceMetadata::default();
 
     if !selected.is_empty() {
         let uuids: Vec<String> = selected.iter().map(|(_, uuid)| uuid.clone()).collect();
@@ -1594,6 +1597,7 @@ async fn run_redirect_selected_untracked(
                 &mut skipped,
                 &mut grant_warnings,
             );
+            reference_metadata = engine::ReferenceMetadata::of(&references);
         }
     }
     // `--patch-mirror-url`: move the grants onto the operator's mirror
@@ -1940,7 +1944,12 @@ async fn run_redirect_selected_untracked(
     // wheel metadata fetch when that probe is certain to be needed.
     let mut pipenv_probe: Option<tokio::task::JoinHandle<Option<u32>>> = None;
     {
-        let wheel_deps = engine::wheel_targets(&candidates, &read.files);
+        // The wheels the references state the metadata of are settled
+        // here, with nothing downloaded (#2625); the rest are fetched.
+        let wheel_deps = reference_metadata.answer_wheels(
+            engine::wheel_targets(&candidates, &read.files),
+            &mut python_metadata,
+        );
         // The only candidates the metadata fetch can still drop are those
         // sharing a fetched wheel's artifact URL. If the rest already
         // target an entry of Pipfile.lock, the Pipenv probe below is certain
@@ -2030,8 +2039,13 @@ async fn run_redirect_selected_untracked(
     // package.json, the way yarn builds a tarball entry (#718). Only the
     // berry entries that carry a `bin:` map need it; a tarball that cannot
     // be fetched or read drops its patch rather than pin an entry yarn
-    // would rewrite on the next install.
-    for dep in engine::yarn_berry_manifest_targets(&candidates, &read.files) {
+    // would rewrite on the next install. The reference states that
+    // package.json for a patch stored with it, and only the others'
+    // tarballs are downloaded (#2625).
+    for dep in reference_metadata.answer_berry_manifests(
+        engine::yarn_berry_manifest_targets(&candidates, &read.files),
+        &mut python_metadata,
+    ) {
         status.set(format!("Fetching hosted package manifest for {}", dep.name));
         match socket_patch_core::hosted::npm_manifest::fetch_hosted_npm_manifest(
             api_client,
@@ -2054,7 +2068,9 @@ async fn run_redirect_selected_untracked(
     // carries none (#558), and its package.json's dependencies must match
     // the lock block's sub-maps, every new descriptor locked (#591). The
     // tarball is checked against the grant's sha512; one that cannot be
-    // fetched, verified or read drops its patch.
+    // fetched, verified or read drops its patch. A grant that carries the
+    // sha1, with a reference that states the package.json, needs no
+    // tarball (#2625).
     // The yarn 1 config layers outside the project (env, user, global and
     // ancestor rc files), and the mirror a yarn run in a workspace member
     // would use (#1115), located the way yarn 1 does: a mirror set in any
@@ -2066,14 +2082,17 @@ async fn run_redirect_selected_untracked(
             .get_or_init(|| resolve_outer_yarn_mirror_for_process(&common.cwd))
             .clone()
     };
-    let classic_targets: Vec<(String, String, DepOverride)> =
-        engine::yarn_classic_artifact_targets(&candidates, &read.files, &yarn_classic_outer())
-            .into_iter()
-            .filter_map(|dep| {
-                let sha512 = dep.integrity.sha512.clone()?;
-                Some((dep.artifact_url.clone(), sha512, dep.clone()))
-            })
-            .collect();
+    let classic_targets: Vec<(String, String, DepOverride)> = reference_metadata
+        .answer_classic_artifacts(
+            engine::yarn_classic_artifact_targets(&candidates, &read.files, &yarn_classic_outer()),
+            &mut python_metadata,
+        )
+        .into_iter()
+        .filter_map(|dep| {
+            let sha512 = dep.integrity.sha512.clone()?;
+            Some((dep.artifact_url.clone(), sha512, dep.clone()))
+        })
+        .collect();
     for (url, sha512, dep) in classic_targets {
         status.set(format!("Fetching hosted tarball for {}", dep.name));
         match socket_patch_core::hosted::npm_manifest::fetch_hosted_classic_artifact(

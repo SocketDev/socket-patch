@@ -151,6 +151,11 @@ pub(crate) struct Planned {
     pub(crate) skipped: Vec<SkippedPatch>,
     pub(crate) pre_warnings: Vec<crate::patch::redirect::RewriteWarning>,
     pub(crate) read: CandidateFiles,
+    /// The archive metadata the references state for this project's
+    /// targets, by artifact URL ([`engine::ReferenceMetadata`]): a wheel's
+    /// `[package.metadata]` block, an npm tarball's `package.json`. The
+    /// three lists below hold only the targets it does not answer.
+    pub(crate) reference_metadata: BTreeMap<String, String>,
     /// `(artifact url, sha256)` of every pypi wheel whose metadata a
     /// native lock rewrite needs.
     pub(crate) wheels: Vec<(String, String)>,
@@ -216,22 +221,38 @@ pub(crate) async fn plan(
         &mut skipped,
         &mut pre_warnings,
     );
-    let wheels = engine::wheel_targets(&candidates, &read.files)
+    // What the references state about the archives is taken from them;
+    // the host downloads only the archives of the targets left (#2625).
+    let stated = engine::ReferenceMetadata::of(references);
+    let mut reference_metadata = BTreeMap::new();
+    let wheels = stated
+        .answer_wheels(
+            engine::wheel_targets(&candidates, &read.files),
+            &mut reference_metadata,
+        )
         .into_iter()
         .map(|(dep, sha256)| (dep.artifact_url.clone(), sha256.to_string()))
         .collect();
-    let npm_manifests = engine::yarn_berry_manifest_targets(&candidates, &read.files)
+    let npm_manifests = stated
+        .answer_berry_manifests(
+            engine::yarn_berry_manifest_targets(&candidates, &read.files),
+            &mut reference_metadata,
+        )
         .into_iter()
         .map(|dep| (dep.artifact_url.clone(), dep.integrity.sha512.clone()))
         .collect();
-    let npm_classic = engine::yarn_classic_artifact_targets(
-        &candidates,
-        &read.files,
-        &OuterYarnMirror::default(),
-    )
-    .into_iter()
-    .filter_map(|dep| Some((dep.artifact_url.clone(), dep.integrity.sha512.clone()?)))
-    .collect();
+    let npm_classic = stated
+        .answer_classic_artifacts(
+            engine::yarn_classic_artifact_targets(
+                &candidates,
+                &read.files,
+                &OuterYarnMirror::default(),
+            ),
+            &mut reference_metadata,
+        )
+        .into_iter()
+        .filter_map(|dep| Some((dep.artifact_url.clone(), dep.integrity.sha512.clone()?)))
+        .collect();
     let gem_indexes = engine::gem_index_targets(&candidates, &read.files);
     Ok(Planned {
         project,
@@ -239,6 +260,7 @@ pub(crate) async fn plan(
         skipped,
         pre_warnings,
         read,
+        reference_metadata,
         wheels,
         npm_manifests,
         npm_classic,
@@ -283,6 +305,7 @@ pub(crate) async fn rewrite(
         mut skipped,
         pre_warnings,
         mut read,
+        reference_metadata,
         wheels,
         npm_manifests,
         npm_classic,
@@ -301,7 +324,7 @@ pub(crate) async fn rewrite(
         .collect();
     engine::record_gem_index(&mut read, &listed);
     let skipped_before = skipped.clone();
-    let mut python_metadata: BTreeMap<String, String> = BTreeMap::new();
+    let mut python_metadata: BTreeMap<String, String> = reference_metadata;
     let mut unavailable: BTreeSet<String> = BTreeSet::new();
     for (url, _) in &wheels {
         match artifact_metadata.get(url) {

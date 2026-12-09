@@ -565,10 +565,12 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   rewritten to the hosted tarball. `resolved` always carries the tarball's
   `#<sha1>` fragment: yarn 1 names its cache slot after it, so a fragmentless
   URL would share the slot of an unpatched copy of the same version and a warm
-  cache would install those bytes (or fail the integrity check). For an entry it
-  hasn't pinned yet (or a grant with no sha1), the scan downloads the served
-  tarball and checks it against the grant's sha512. It pins the sha1 of those
-  bytes when the grant has none, and it compares the tarball's own
+  cache would install those bytes (or fail the integrity check). The scan
+  takes the sha1 from the grant and the tarball's own `package.json` from the
+  Socket API's answer for the patch, and downloads nothing. When that answer
+  has no sha1 or no `package.json` (a patch stored before the API returned
+  them), the scan downloads the served tarball instead, checks it against the
+  grant's sha512 and reads both from those bytes. It compares the
   `package.json` with the lock: yarn 1 installs only the dependencies the lock
   names, so when the patch adds a dependency (or changes a range) that no
   `yarn.lock` block locks, the pin is refused with
@@ -614,8 +616,10 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   mode does the same, and `vendor --revert` puts them back. Hosted `rollback`
   puts the dependency back while the lock still resolves node-gyp; otherwise it
   warns `yarn_berry_node_gyp_unresolved` (run `yarn install` once). For an entry
-  that has a `bin:` map or that implicit dependency, the scan
-  downloads the served tarball to read it. If that download fails, the patch
+  that has a `bin:` map or that implicit dependency, the scan reads that
+  `package.json` from the Socket API's answer for the patch. When the answer
+  has none (a patch stored before the API returned it), the scan downloads
+  the served tarball to read it; if that download fails, the patch
   is skipped as `npm_manifest_unavailable`. A user-authored `resolutions` entry for the package
   is never overwritten (`redirect_yarn_berry_resolutions_conflict`), and
   `.yarnrc.yml`'s `compressionLevel` must stay 0. A range of the package

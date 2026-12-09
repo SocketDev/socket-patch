@@ -210,6 +210,9 @@ frozen, locked, and ordinary installation outcomes separately where supported.
   distribution name, an extra that is not a PEP 508 identifier, a version
   specifier that is not a PEP 440 specifier set, a control character in a
   marker, or a direct reference (`name @ url`). The refusal names the header.
+  Hosted mode reads the headers from the Socket API's answer for the patch
+  and downloads no wheel. When the answer has none (a patch stored before
+  the API returned them), it downloads the wheel and reads them there.
   uv reads these strings back strictly: measured on 0.11.19, a `specifier`
   such as `>=1.26.*`, `>=1.26,`, `~=1`, `>=1.0+local` or `===1.0x`, an
   `extras` entry that is not a name, or a malformed `marker` makes every uv

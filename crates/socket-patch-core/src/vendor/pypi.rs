@@ -93,6 +93,14 @@ pub fn decode_hosted_wheel_metadata(bytes: &[u8], sha256: &str) -> Result<Option
     }
     let metadata = super::pypi_uv::wheel_metadata_text(bytes)
         .ok_or_else(|| "hosted wheel has no readable size-bounded core metadata".to_string())?;
+    render_hosted_wheel_metadata(&metadata)
+}
+
+/// The `[package.metadata]` block a `uv.lock` entry of a hosted wheel
+/// carries (`None` when the wheel declares no dependency metadata), from
+/// the wheel's core metadata text. Only the header block is read: every
+/// line before the first empty one.
+fn render_hosted_wheel_metadata(metadata: &str) -> Result<Option<String>, String> {
     let headers: Vec<_> = metadata
         .lines()
         .take_while(|line| !line.is_empty())
@@ -106,7 +114,7 @@ pub fn decode_hosted_wheel_metadata(bytes: &[u8], sha256: &str) -> Result<Option
             return Err(format!("hosted wheel core metadata is missing {required}"));
         }
     }
-    let rendered = super::pypi_uv::render_package_metadata_block(&metadata).map_err(|why| {
+    let rendered = super::pypi_uv::render_package_metadata_block(metadata).map_err(|why| {
         format!("hosted wheel dependency metadata cannot be represented in a uv lockfile: {why}")
     })?;
     if let Some(rendered) = &rendered {
@@ -115,6 +123,23 @@ pub fn decode_hosted_wheel_metadata(bytes: &[u8], sha256: &str) -> Result<Option
             .map_err(|error| format!("hosted wheel dependency metadata is invalid: {error}"))?;
     }
     Ok(rendered)
+}
+
+/// [`decode_hosted_wheel_metadata`] from the core metadata the patch API's
+/// reference states (`pypiWheelMetadata`: the header block of the served
+/// wheel's `METADATA`), with no wheel downloaded (#2625). `None` for a
+/// text the wheel's own would be refused for (a missing required header,
+/// dependency metadata a `uv.lock` cannot hold): the caller then downloads
+/// the wheel and reports what it finds there, as it does for a reference
+/// that states none.
+///
+/// The reference is also where the sha256 a download is checked against
+/// comes from, so its text is trusted as far as the wheel's would be.
+pub fn reference_wheel_metadata(metadata: &str, sha256: &str) -> Option<Option<String>> {
+    // A sha256 no lock can pin is the download's to report, before it
+    // fetches anything.
+    validate_hosted_wheel_sha256(sha256).ok()?;
+    render_hosted_wheel_metadata(metadata).ok()
 }
 
 pub async fn fetch_hosted_wheel_metadata(
@@ -4966,6 +4991,41 @@ mod tests {
             let sha = hex::encode(Sha256::digest(&bytes));
             assert!(decode_hosted_wheel_metadata(&bytes, &sha).is_err());
         }
+    }
+
+    /// #2625: the header block the patch API's reference states renders
+    /// the block the downloaded wheel renders, and a text the wheel would
+    /// be refused for is left to the download.
+    #[test]
+    fn reference_wheel_metadata_renders_what_the_wheel_renders() {
+        let sha = "a".repeat(64);
+        let headers = "Metadata-Version: 2.1\nName: widget\nVersion: 1.0\nRequires-Dist: requests[socks]>=2; python_version >= '3.9'\nProvides-Extra: secure\n";
+        for body in ["", "\nBody\nRequires-Dist: description-only\n"] {
+            let bytes = metadata_wheel(&format!("{headers}{body}"));
+            let from_wheel =
+                decode_hosted_wheel_metadata(&bytes, &hex::encode(Sha256::digest(&bytes))).unwrap();
+            assert!(from_wheel.is_some());
+            assert_eq!(reference_wheel_metadata(headers, &sha), Some(from_wheel));
+        }
+        // CRLF header lines read the same.
+        assert_eq!(
+            reference_wheel_metadata(&headers.replace('\n', "\r\n"), &sha),
+            reference_wheel_metadata(headers, &sha)
+        );
+        // No dependency metadata is an answer, not a missing one.
+        assert_eq!(
+            reference_wheel_metadata("Metadata-Version: 2.1\nName: widget\nVersion: 1.0\n", &sha),
+            Some(None)
+        );
+        for unusable in [
+            "",
+            "not metadata",
+            "Name: widget\nVersion: 1.0\n",
+            "Metadata-Version: 2.1\nName: widget\nVersion: 1.0\nRequires-Dist: other @ https://example.test/other.whl\n",
+        ] {
+            assert_eq!(reference_wheel_metadata(unusable, &sha), None, "{unusable:?}");
+        }
+        assert_eq!(reference_wheel_metadata(headers, "short"), None);
     }
 
     struct E2eFixture {

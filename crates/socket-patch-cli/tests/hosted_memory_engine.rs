@@ -1541,6 +1541,237 @@ async fn issue_558_yarn_classic_pin_takes_sha1_from_the_served_tarball() {
     }
 }
 
+/// #2625 in the in-memory engine: a reference that states the archive's
+/// metadata (`npmPackageJson`, `pypiWheelMetadata`) answers the three lock
+/// shapes that read the archive, so the provider is asked for no download.
+/// The same reference without the field downloads the archive, and both
+/// runs change the lock to the same bytes.
+#[tokio::test]
+async fn reference_metadata_answers_the_archive_reads_in_memory() {
+    use base64::Engine as _;
+    use sha1::Digest as _;
+    use std::io::Write as _;
+
+    fn tgz(manifest: &str) -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "package/package.json", manifest.as_bytes())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+    let sha512 = |bytes: &[u8]| {
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
+        )
+    };
+    let text = |files: &[(&str, String)]| -> BTreeMap<String, Vec<u8>> {
+        files
+            .iter()
+            .map(|(path, body)| (path.to_string(), body.clone().into_bytes()))
+            .collect()
+    };
+
+    struct Case {
+        purl: &'static str,
+        uuid: &'static str,
+        artifact: &'static str,
+        archive: Vec<u8>,
+        artifacts: Value,
+        stated: (&'static str, &'static str),
+        files: BTreeMap<String, Vec<u8>>,
+        lock: &'static str,
+        pinned: &'static str,
+    }
+
+    let classic_manifest = r#"{"name":"left-pad","version":"1.3.0","dependencies":{"is-odd":"*"},"devDependencies":{"is-odd":"^3.0.0"}}"#;
+    let classic = tgz(classic_manifest);
+    let berry_manifest = r#"{"name":"uuid","version":"9.0.1","bin":"./dist/bin/uuid"}"#;
+    let berry = tgz(berry_manifest);
+    let wheel_headers =
+        "Metadata-Version: 2.1\nName: aaa-pkg\nVersion: 1.0.0\nRequires-Dist: requests>=2\n";
+    let wheel = {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut buf);
+        writer
+            .start_file(
+                "aaa_pkg-1.0.0.dist-info/METADATA",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer
+            .write_all(format!("{wheel_headers}\nA description.\n").as_bytes())
+            .unwrap();
+        writer.finish().unwrap();
+        buf.into_inner()
+    };
+    let cases = [
+        Case {
+            purl: "pkg:npm/left-pad@1.3.0",
+            uuid: "55858558-5585-4558-8558-558558558558",
+            artifact: "/patch/npm/left-pad/1.3.0/tok/55858558-5585-4558-8558-558558558558/left-pad-1.3.0.tgz",
+            artifacts: serde_json::json!([{ "kind": "tarball", "url": "{url}", "integrity": {
+                "sha512": sha512(&classic), "sha1": hex::encode(sha1::Sha1::digest(&classic)),
+            } }]),
+            archive: classic,
+            stated: ("npmPackageJson", classic_manifest),
+            files: text(&[
+                (
+                    "package.json",
+                    "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\",\n  \"packageManager\": \"yarn@1.22.22\",\n  \"dependencies\": {\n    \"left-pad\": \"1.3.0\"\n  }\n}\n".into(),
+                ),
+                (
+                    "yarn.lock",
+                    "# yarn lockfile v1\n\n\nis-odd@^3.0.0:\n  version \"3.0.1\"\n  \
+                     resolved \"https://registry.yarnpkg.com/is-odd/-/is-odd-3.0.1.tgz#65101baf63c59f7b5c3a429e0a4e3d8ca7bd2d0b\"\n  \
+                     integrity sha512-UP==\n\nleft-pad@1.3.0:\n  version \"1.3.0\"\n  \
+                     resolved \"https://registry.yarnpkg.com/left-pad/-/left-pad-1.3.0.tgz#5b8a3a7765dfe001261dde915589e782f8c94d1e\"\n  \
+                     integrity sha512-UP==\n".into(),
+                ),
+            ]),
+            lock: "yarn.lock",
+            pinned: "  dependencies:\n    is-odd \"^3.0.0\"\n",
+        },
+        Case {
+            purl: "pkg:npm/uuid@9.0.1",
+            uuid: "71717171-7171-4171-8171-717171717171",
+            artifact: "/patch/npm/uuid/9.0.1/tok/71717171-7171-4171-8171-717171717171/uuid-9.0.1.tgz",
+            artifacts: serde_json::json!([
+                { "kind": "tarball", "url": "{url}", "integrity": { "sha512": sha512(&berry) } },
+                { "kind": "yarn-berry-zip", "url": "{url}",
+                  "integrity": { "yarnBerry10c0": format!("10c0/{}", "7".repeat(128)) } }
+            ]),
+            archive: berry,
+            stated: ("npmPackageJson", berry_manifest),
+            files: text(&[
+                (
+                    "package.json",
+                    "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"uuid\": \"^9.0.0\"\n  }\n}\n".into(),
+                ),
+                (
+                    "yarn.lock",
+                    format!(
+                        "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\
+                         \"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n  \
+                         dependencies:\n    uuid: \"npm:^9.0.0\"\n  languageName: unknown\n  linkType: soft\n\n\
+                         \"uuid@npm:^9.0.0\":\n  version: 9.0.1\n  resolution: \"uuid@npm:9.0.1\"\n  \
+                         bin:\n    uuid: dist/bin/uuid\n  checksum: 10c0/{}\n  languageName: node\n  \
+                         linkType: hard\n",
+                        "1".repeat(128)
+                    ),
+                ),
+            ]),
+            lock: "yarn.lock",
+            pinned: "  bin:\n    uuid: ./dist/bin/uuid\n",
+        },
+        Case {
+            purl: "pkg:pypi/aaa-pkg@1.0.0",
+            uuid: "11111111-1111-4111-8111-111111111111",
+            artifact: "/patch/pypi/aaa-pkg/1.0.0/tok/11111111-1111-4111-8111-111111111111/aaa_pkg-1.0.0-py3-none-any.whl",
+            artifacts: serde_json::json!([{ "kind": "tarball", "url": "{url}", "integrity": {
+                "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&wheel)),
+            } }]),
+            archive: wheel,
+            stated: ("pypiWheelMetadata", wheel_headers),
+            files: text(&[
+                (
+                    "pyproject.toml",
+                    "[project]\nname = \"fixture\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"aaa-pkg==1.0.0\"]\n".into(),
+                ),
+                (
+                    "uv.lock",
+                    format!(
+                        "version = 1\nrevision = 3\nrequires-python = \">=3.9\"\n\n\
+                         [[package]]\nname = \"aaa-pkg\"\nversion = \"1.0.0\"\n\
+                         source = {{ registry = \"https://pypi.org/simple\" }}\nwheels = [\n    \
+                         {{ url = \"https://files.pythonhosted.org/packages/xx/aaa_pkg-1.0.0-py3-none-any.whl\", hash = \"sha256:{}\" }},\n]\n\n\
+                         [[package]]\nname = \"fixture\"\nversion = \"0.1.0\"\n\
+                         source = {{ virtual = \".\" }}\ndependencies = [\n    {{ name = \"aaa-pkg\" }},\n]\n\n\
+                         [package.metadata]\nrequires-dist = [{{ name = \"aaa-pkg\", specifier = \"==1.0.0\" }}]\n",
+                        "0".repeat(64)
+                    ),
+                ),
+            ]),
+            lock: "uv.lock",
+            pinned: "{ name = \"requests\", specifier = \">=2\" }",
+        },
+    ];
+
+    for case in &cases {
+        let server = MockServer::start().await;
+        let url = format!("{}{}", server.uri(), case.artifact);
+        let mut locks = Vec::new();
+        for stated in [false, true] {
+            server.reset().await;
+            let mut reference = serde_json::json!({
+                "status": "granted",
+                "url": url,
+                "purl": null,
+                "artifacts": serde_json::from_str::<Value>(
+                    &case.artifacts.to_string().replace("{url}", &url),
+                )
+                .unwrap(),
+                "registryOverride": null,
+            });
+            if stated {
+                reference[case.stated.0] = case.stated.1.into();
+            }
+            mount_api(
+                &server,
+                &[common::Patch {
+                    purl: case.purl.into(),
+                    uuid: case.uuid.into(),
+                    reference,
+                }],
+            )
+            .await;
+            Mock::given(method("GET"))
+                .and(path(case.artifact))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(case.archive.clone()))
+                .mount(&server)
+                .await;
+
+            let output = run_engine(&server, build_input(&case.files, &[], options(false))).await;
+            let project = &output.projects[0];
+            assert!(
+                project.error.is_none(),
+                "{}: {:?}",
+                case.purl,
+                project.error
+            );
+            assert_eq!(
+                project.redirected.len(),
+                1,
+                "{} (stated: {stated}): {:?}",
+                case.purl,
+                project.skipped
+            );
+            let downloads = count(&server, "GET", case.artifact).await;
+            if stated {
+                assert_eq!(downloads, 0, "{}: no archive is downloaded", case.purl);
+            } else {
+                assert!(downloads > 0, "{}: the archive is downloaded", case.purl);
+            }
+            let lock = String::from_utf8(engine_changed(&output)[case.lock].clone()).unwrap();
+            assert!(lock.contains(case.pinned), "{}:\n{lock}", case.purl);
+            locks.push(lock);
+        }
+        assert_eq!(
+            locks[0], locks[1],
+            "{}: the reference's metadata writes the lock the archive's does",
+            case.purl
+        );
+    }
+}
+
 /// #734 in memory: with no node_modules in the view, package.json's
 /// `packageManager` is the only pin. pnpm 9.15.9 gets its lock pinned and
 /// no root-only pnpm-workspace.yaml; pnpm 11 still gets the trust scaffold.
