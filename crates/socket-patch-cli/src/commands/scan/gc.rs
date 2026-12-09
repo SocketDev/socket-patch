@@ -917,8 +917,9 @@ fn detect_prunable(
 /// ones the prune keeps for a copy that is still patched are marked, and
 /// name `rollback` (see [`keep_patched_cargo_copies`]). A version the scan
 /// found in a store other projects share (a gem home, a registry or
-/// module cache) counts only when a lockfile of the project resolves it,
-/// and a global scan, which has no project, names none.
+/// module cache, a Python interpreter for a package the project does not
+/// declare) counts only when a lockfile of the project resolves it, and a
+/// global scan, which has no project, names none.
 ///
 /// A scan that does not prune names them with the remedy, as `apply` does
 /// for the ones it skips (see [`crate::commands::stale_patch`]); an entry
@@ -931,7 +932,7 @@ pub(super) async fn stale_records(
     vendored: &HashSet<PurlKey>,
 ) -> Vec<crate::commands::stale_patch::StalePatch> {
     use crate::commands::stale_patch::{
-        classify, installed_tree_is_the_projects, mark_still_patched, stale_by_lock, Evidence,
+        classify, mark_still_patched, stale_by_lock, with_installed_evidence, Evidence,
     };
     if common.is_global() {
         return Vec::new();
@@ -941,10 +942,12 @@ pub(super) async fn stale_records(
     let scanned: Vec<PurlKey> = scanned_purls.iter().map(|p| PurlKey::new(p)).collect();
     // What the scan found in a store other projects share may be another
     // project's version: there, only a lockfile says what this one uses.
-    let (mut stale, shared): (Vec<_>, Vec<_>) = classify(&prunable, &scanned, Evidence::Project)
-        .0
+    let found = classify(&prunable, &scanned, Evidence::Project).0;
+    let purls: Vec<String> = found.iter().map(|patch| patch.purl.clone()).collect();
+    let evident = with_installed_evidence(common, &purls).await;
+    let (mut stale, shared): (Vec<_>, Vec<_>) = found
         .into_iter()
-        .partition(|patch| installed_tree_is_the_projects(&patch.purl));
+        .partition(|patch| evident.contains(&patch.purl));
     if !shared.is_empty() {
         let shared: Vec<String> = shared.into_iter().map(|patch| patch.purl).collect();
         stale.extend(stale_by_lock(common, &shared).await.0);
