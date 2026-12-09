@@ -10,13 +10,15 @@
 //! The lockfile decides what is installed, so `apply` leaves such a record
 //! out of the run under a code of its own ([`SUPERSEDED_BY_HOSTED`]): it
 //! needs none of its files, never fails for it, and `apply --check` does
-//! not call it drift. `rollback`, `remove` and `vex` read the same state
-//! through [`superseded_by_hosted`](super::rollback::superseded_by_hosted).
+//! not call it drift. `rollback` and `remove` read the same state through
+//! [`superseded_by_hosted`], and `vex` reports it as `vex_record_superseded`.
 //!
 //! Only a pin a lockfile installs counts: wiring no lock installs any more
 //! and wiring that cannot be tied to one package release do not. A record
 //! whose own patch is pinned is not superseded: its files are the
 //! installed ones.
+
+use std::collections::HashMap;
 
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::redirect::upstream::HostedPin;
@@ -80,6 +82,33 @@ impl Superseded {
     }
 }
 
+/// Manifest records a live hosted pin has superseded (#933): purl -> the
+/// hosted uuid the lockfiles wire for the same package release, when no
+/// hosted pin for that release carries the record's own uuid. An agent →
+/// hosted migration whose patch was replaced meanwhile leaves exactly this:
+/// record A in the manifest, the lock pinning B. `vex` reports the same
+/// state as `vex_record_superseded`.
+pub(crate) fn superseded_by_hosted(
+    manifest: &PatchManifest,
+    pins: &[HostedPin],
+) -> HashMap<String, String> {
+    manifest
+        .patches
+        .iter()
+        .filter_map(|(purl, record)| {
+            let pkg = PurlKey::new(purl);
+            let same: Vec<&HostedPin> = pins
+                .iter()
+                .filter(|pin| PurlKey::new(&pin.purl) == pkg)
+                .collect();
+            if same.iter().any(|pin| pin.uuid == record.uuid) {
+                return None;
+            }
+            same.first().map(|pin| (purl.clone(), pin.uuid.clone()))
+        })
+        .collect()
+}
+
 /// The records of `manifest` in the run's `--ecosystems` scope that `pins`
 /// supersede, sorted by manifest key.
 pub(crate) fn classify(
@@ -87,7 +116,7 @@ pub(crate) fn classify(
     manifest: &PatchManifest,
     pins: &[HostedPin],
 ) -> Vec<Superseded> {
-    let mut superseded: Vec<Superseded> = super::rollback::superseded_by_hosted(manifest, pins)
+    let mut superseded: Vec<Superseded> = superseded_by_hosted(manifest, pins)
         .into_iter()
         .filter(|(purl, _)| common.purl_ecosystem_selected(purl))
         .filter_map(|(purl, hosted_uuid)| {
@@ -302,6 +331,21 @@ mod tests {
             uuid: uuid.to_string(),
             files: vec!["package-lock.json".to_string()],
         }
+    }
+
+    #[test]
+    fn superseded_by_hosted_needs_a_pin_with_another_uuid() {
+        let manifest = manifest(&[("pkg:npm/foo@1.0.0", "aaaa"), ("pkg:npm/bar@2.0.0", "cccc")]);
+        let pins = vec![
+            pin("pkg:npm/foo@1.0.0", "bbbb"),
+            // bar's hosted pin carries the record's own uuid: not superseded.
+            pin("pkg:npm/bar@2.0.0", "cccc"),
+        ];
+        assert_eq!(
+            superseded_by_hosted(&manifest, &pins),
+            HashMap::from([("pkg:npm/foo@1.0.0".to_string(), "bbbb".to_string())])
+        );
+        assert!(superseded_by_hosted(&manifest, &[]).is_empty());
     }
 
     #[test]

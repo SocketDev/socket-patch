@@ -967,7 +967,7 @@ pub async fn run(args: RemoveArgs) -> i32 {
             &manifest,
             &vendored_keys,
             InnerSelection::Identifier(Some(&target)),
-            &super::rollback::superseded_by_hosted(&manifest, &hosted_pins),
+            &super::hosted_superseded::superseded_by_hosted(&manifest, &hosted_pins),
             &api_client,
         )
         .await;

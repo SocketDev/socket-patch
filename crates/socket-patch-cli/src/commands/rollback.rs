@@ -2674,7 +2674,7 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
         &manifest,
         &vendored_keys,
         selection,
-        &superseded_by_hosted(&manifest, &hosted_pins),
+        &super::hosted_superseded::superseded_by_hosted(&manifest, &hosted_pins),
         &api_client,
     )
     .await;
@@ -3382,7 +3382,7 @@ pub(crate) async fn rollback_patches_inner(
     vendored_keys: &HashSet<PurlKey>,
     selection: InnerSelection<'_>,
     // Manifest purl -> the hosted uuid a live lockfile pin superseded its
-    // record with ([`superseded_by_hosted`]); empty when no hosted pin
+    // record with (`hosted_superseded::superseded_by_hosted`); empty when no hosted pin
     // replaces a recorded patch.
     superseded: &HashMap<String, String>,
     // The run's client, built here only when the blob download below
@@ -4397,35 +4397,8 @@ fn unconsumed_m2_skip(target: &CopyTarget, result: &RollbackResult) -> Option<(S
     })
 }
 
-/// Manifest records a live hosted pin has superseded (#933): purl -> the
-/// hosted uuid the lockfiles wire for the same package release, when no
-/// hosted pin for that release carries the record's own uuid. An agent →
-/// hosted migration whose patch was replaced meanwhile leaves exactly this:
-/// record A in the manifest, the lock pinning B. `vex` reports the same
-/// state as `vex_record_superseded`.
-pub(crate) fn superseded_by_hosted(
-    manifest: &PatchManifest,
-    pins: &[HostedPin],
-) -> HashMap<String, String> {
-    manifest
-        .patches
-        .iter()
-        .filter_map(|(purl, record)| {
-            let pkg = PurlKey::new(purl);
-            let same: Vec<&HostedPin> = pins
-                .iter()
-                .filter(|pin| PurlKey::new(&pin.purl) == pkg)
-                .collect();
-            if same.iter().any(|pin| pin.uuid == record.uuid) {
-                return None;
-            }
-            same.first().map(|pin| (purl.clone(), pin.uuid.clone()))
-        })
-        .collect()
-}
-
 /// The run warning that replaces a failed in-place restore of a manifest
-/// record a live hosted pin superseded ([`superseded_by_hosted`]), when it
+/// record a live hosted pin superseded (`hosted_superseded::superseded_by_hosted`), when it
 /// failed before writing anything because the installed copy holds bytes
 /// that are neither side of the record (the superseding patch's, after a
 /// reinstall), lacks a file, or is a Gradle hash directory this record
@@ -5335,33 +5308,6 @@ mod tests {
                 .await
                 .is_none()
         );
-    }
-
-    #[test]
-    fn superseded_by_hosted_needs_a_pin_with_another_uuid() {
-        let mut manifest = PatchManifest::new();
-        manifest
-            .patches
-            .insert("pkg:npm/foo@1.0.0".to_string(), make_record("aaaa"));
-        manifest
-            .patches
-            .insert("pkg:npm/bar@2.0.0".to_string(), make_record("cccc"));
-        let pin = |purl: &str, uuid: &str| HostedPin {
-            purl: purl.to_string(),
-            uuid: uuid.to_string(),
-            files: vec!["package-lock.json".to_string()],
-        };
-        let pins = vec![
-            pin("pkg:npm/foo@1.0.0", "bbbb"),
-            // bar's hosted pin carries the record's own uuid: not superseded.
-            pin("pkg:npm/bar@2.0.0", "cccc"),
-        ];
-        let map = superseded_by_hosted(&manifest, &pins);
-        assert_eq!(
-            map,
-            HashMap::from([("pkg:npm/foo@1.0.0".to_string(), "bbbb".to_string())])
-        );
-        assert!(superseded_by_hosted(&manifest, &[]).is_empty());
     }
 
     #[test]
