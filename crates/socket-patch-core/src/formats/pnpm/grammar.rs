@@ -97,14 +97,18 @@ pub enum PnpmDocument {
 /// pnpm >= 11 writes the env lockfile as the FIRST document, ahead of the
 /// project lock, and reads it from there (as the vendored planners'
 /// `lines::split_project_document` does). So the env document is told by
-/// position AND content: in a lock of two or more documents, the first one
-/// is [`PnpmDocument::Env`] when its `importers:` carry only
-/// [`ENV_DOC_IMPORTER_FIELDS`] (at least one). Every other document is
+/// position AND content: the first document is [`PnpmDocument::Env`] when
+/// a `---` line closes it and its `importers:` carry only
+/// [`ENV_DOC_IMPORTER_FIELDS`] (at least one). The project lock after that
+/// line may be empty: pnpm writes `---`, the env document, `---` and
+/// nothing more for a project with a config dependency and nothing
+/// installed yet (#2592). Every other document is
 /// [`PnpmDocument::Project`], an env-shaped later one included: no
 /// document can opt out of the project tree's contests, and a crafted lock
 /// cannot hide entries by adding documents, since each one is read. CRLF
 /// reads like LF.
 pub(crate) fn documents(content: &str) -> Vec<(Range<usize>, PnpmDocument)> {
+    // Each span, and whether a `---` line closes it.
     let mut spans = Vec::new();
     let mut start = 0;
     let mut offset = 0;
@@ -115,13 +119,13 @@ pub(crate) fn documents(content: &str) -> Vec<(Range<usize>, PnpmDocument)> {
             .strip_prefix("---")
             .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
         {
-            spans.push(start..offset);
+            spans.push((start..offset, true));
             start = offset + line.len();
         }
         offset += line.len();
     }
-    spans.push(start..content.len());
-    spans.retain(|span| {
+    spans.push((start..content.len(), false));
+    spans.retain(|(span, _)| {
         strip_bom(&content[span.clone()]).lines().any(|line| {
             let line = line.trim();
             !line.is_empty() && !line.starts_with('#')
@@ -130,18 +134,30 @@ pub(crate) fn documents(content: &str) -> Vec<(Range<usize>, PnpmDocument)> {
     if spans.is_empty() {
         return vec![(0..content.len(), PnpmDocument::Project)];
     }
-    let several = spans.len() > 1;
     spans
         .into_iter()
         .enumerate()
-        .map(|(i, span)| {
-            let kind = if several && i == 0 && is_env_document(&content[span.clone()]) {
+        .map(|(i, (span, closed))| {
+            let kind = if i == 0 && closed && is_env_document(&content[span.clone()]) {
                 PnpmDocument::Env
             } else {
                 PnpmDocument::Project
             };
             (span, kind)
         })
+        .collect()
+}
+
+/// The text of each project document of a pnpm lock ([`documents`]): the
+/// lock without pnpm 11+'s env document, which hosted mode never repoints.
+/// A Socket URL a release before #2592 left in that document is not one a
+/// current pnpm installs, so a reader asking what the lock pins reads
+/// these.
+pub(crate) fn project_documents(content: &str) -> Vec<&str> {
+    documents(content)
+        .into_iter()
+        .filter(|(_, kind)| *kind == PnpmDocument::Project)
+        .map(|(span, _)| &content[span])
         .collect()
 }
 

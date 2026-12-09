@@ -13,7 +13,9 @@
 //! cache, a Python package in a shared interpreter), and the record holds
 //! what restores it. For such a record the remedy is the `rollback` that
 //! restores the copy and then drops the record ([`StalePatch::still_patched`]),
-//! with `-g` when the copy is one only a global rollback reaches.
+//! with `-g` when the copy is one only a global rollback reaches. A gem
+//! copy Bundler does not load is the other kind ([`PatchedCopy::Unloaded`]):
+//! the prune counts a gem on disk as installed, whatever the copy holds.
 //!
 //! A record is stale only on evidence: the project's lockfiles or its
 //! installed tree hold the same package at another version, and neither
@@ -61,6 +63,13 @@ pub(crate) enum PatchedCopy {
     /// or a tool's environment, a crate in the registry cache that a
     /// `cargo vendor` directory hides.
     Global,
+    /// `rollback <purl>` with the run's own scope, for a gem copy Bundler
+    /// does not load for the project (the copy of a version the lock moved
+    /// off, another project's copy in a `gem env` home). It may hold the
+    /// patch or not: `scan --prune` counts the gem as installed either
+    /// way and keeps the record, and the rollback restores a copy that
+    /// holds the patch and drops the record of one that does not.
+    Unloaded,
 }
 
 /// A manifest record whose package the project uses at another version.
@@ -100,6 +109,13 @@ impl StalePatch {
     /// and the command that removes the record.
     pub(crate) fn detail(&self, common: &GlobalArgs) -> String {
         let remedy = match self.still_patched {
+            Some(PatchedCopy::Unloaded) => format!(
+                "a copy of {} that Bundler does not load is still on disk, so run `{}` to \
+                 remove the patch from the manifest; it also restores the copy if an earlier \
+                 release patched it",
+                self.version,
+                rollback_command(common, &self.purl, PatchedCopy::Unloaded)
+            ),
             Some(copy) => format!(
                 "a copy of {} on this machine is still patched, so run `{}` to restore it and \
                  remove the patch from the manifest",
@@ -230,12 +246,19 @@ pub(crate) fn notice_lines(stale: &[StalePatch], common: &GlobalArgs) -> Vec<Str
         let Some(copy) = patch.still_patched else {
             continue;
         };
-        lines.push(format!(
-            "A copy of {} on this machine is still patched: run `{}` to restore it and remove \
-             the patch from the manifest.",
-            normalize_purl(&patch.purl),
-            rollback_command(common, &patch.purl, copy)
-        ));
+        let purl = normalize_purl(&patch.purl);
+        let command = rollback_command(common, &patch.purl, copy);
+        lines.push(match copy {
+            PatchedCopy::Unloaded => format!(
+                "A copy of {purl} that Bundler does not load is still on disk: run `{command}` \
+                 to remove the patch from the manifest; it also restores the copy if an \
+                 earlier release patched it."
+            ),
+            PatchedCopy::InScope | PatchedCopy::Global => format!(
+                "A copy of {purl} on this machine is still patched: run `{command}` to restore \
+                 it and remove the patch from the manifest."
+            ),
+        });
     }
     if prunable > 0 {
         lines.push(format!(
@@ -256,6 +279,11 @@ pub(crate) fn notice_lines(stale: &[StalePatch], common: &GlobalArgs) -> Vec<Str
 /// be read to tell) where the project crawl no longer looks, by the very
 /// rule the prune keeps it by, and which `rollback` reaches that copy.
 /// Reads those copies, and only when a Cargo or PyPI record is stale.
+///
+/// A gem record with a copy of its version on disk is marked too
+/// ([`PatchedCopy::Unloaded`]). Only a lockfile makes a gem record stale,
+/// so the copy is one Bundler does not load, and the prune keeps the
+/// record of any gem that is on disk.
 pub(crate) async fn mark_still_patched(
     common: &GlobalArgs,
     manifest: &PatchManifest,
@@ -277,11 +305,28 @@ pub(crate) async fn mark_still_patched(
         );
     }
     let [in_scope, anywhere] = reach;
+    let gems: Vec<String> = purls
+        .iter()
+        .filter(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
+        .cloned()
+        .collect();
+    let unloaded = if gems.is_empty() || common.is_global() {
+        HashMap::new()
+    } else {
+        crate::ecosystem_dispatch::find_all_packages_for_rollback(
+            &crate::ecosystem_dispatch::partition_purls(&gems, None),
+            &options,
+            true,
+        )
+        .await
+    };
     for patch in stale.iter_mut() {
         patch.still_patched = if in_scope.contains(&patch.purl) {
             Some(PatchedCopy::InScope)
         } else if anywhere.contains(&patch.purl) {
             Some(PatchedCopy::Global)
+        } else if unloaded.contains_key(&patch.purl) {
+            Some(PatchedCopy::Unloaded)
         } else {
             None
         };
@@ -375,6 +420,20 @@ pub(crate) async fn stale_by_lock(
             .iter()
             .map(|purl| PurlKey::new(purl)),
     );
+    // A gem of a `GIT`, `PATH` or `PLUGIN SOURCE` section is left out of
+    // it too, and the lock lists its version all the same: the gem copy
+    // filter goes by every section, and so does this.
+    let is_gem = |purl: &String| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem);
+    if candidates.iter().any(is_gem) {
+        let listed = crate::ecosystem_dispatch::gem_locked_versions(&common.cwd).await;
+        for (name, versions) in listed.iter().flatten() {
+            locked.extend(
+                versions
+                    .iter()
+                    .map(|version| PurlKey::new(&format!("pkg:gem/{name}@{version}"))),
+            );
+        }
+    }
     classify(candidates, &locked, Evidence::Lockfile)
 }
 

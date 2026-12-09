@@ -377,3 +377,148 @@ async fn sync_keeps_the_record_of_a_patched_leftover_copy_until_rollback() {
     assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
     assert_eq!(project.manifest_purls(), Vec::<String>::new());
 }
+
+// ── A leftover copy of a version the lock moved off (#2565) ─────────────
+
+/// A project whose lock moved `rack` to 3.2.0, with both versions in its
+/// Bundler path: `bundle install` leaves the 3.1.0 copy behind (only
+/// `bundle clean` removes it). Returns the leftover copy's file, holding
+/// `bytes`.
+fn project_with_a_replaced_version(bytes: &[u8]) -> (GemProject, std::path::PathBuf) {
+    let project = GemProject::new(&["colorize (1.1.0)", "rack (3.2.0)"]);
+    stage_gem(
+        &project.store(),
+        "colorize",
+        "1.1.0",
+        b"module Colorize\nend\n",
+    );
+    stage_gem(&project.store(), "rack", "3.2.0", b"module Rack\nend\n");
+    let file = stage_gem(&project.store(), RACK.name, RACK.version, bytes);
+    (project, file)
+}
+
+/// Bundler loads the version the lock lists, never the leftover copy, and
+/// the apply step leaves that copy alone. So the scan does not take the
+/// old version for an installed package: it is not queried, nothing is
+/// downloaded, recorded or written, and no fix is reported. On `main` the
+/// scan patched the leftover copy and reported the vulnerability fixed.
+#[tokio::test]
+async fn leftover_copy_of_a_replaced_version_is_not_selected() {
+    let (project, leftover) = project_with_a_replaced_version(&RACK.before());
+    let mock = MockServer::start().await;
+    RACK.mount(&mock).await;
+
+    let (code, stdout, stderr) = scan(&project, &mock.uri(), &["--json"]);
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["status"], "success", "envelope: {env}");
+    assert_eq!(
+        env["scannedPackages"], 2,
+        "only the gems the project loads from its path count.\nenvelope: {env}"
+    );
+    assert!(
+        !stdout.contains(&RACK.purl()),
+        "the envelope must not name the leftover copy's version.\nenvelope: {env}"
+    );
+    assert!(batch_queried(&mock, "pkg:gem/rack@3.2.0").await);
+    assert!(
+        !batch_queried(&mock, &RACK.purl()).await,
+        "the leftover copy's version must not be queried"
+    );
+    assert_eq!(view_gets(&mock, RACK.uuid).await, 0);
+    assert_eq!(project.manifest_purls(), Vec::<String>::new());
+    assert_eq!(
+        std::fs::read(&leftover).unwrap(),
+        RACK.before(),
+        "the leftover copy must not be written"
+    );
+
+    // The human run reports no fix.
+    let (code, stdout, stderr) = scan(&project, &mock.uri(), &[]);
+    let out = format!("{stdout}{stderr}");
+    assert_eq!(code, 0, "output={out}");
+    assert!(
+        out.contains("No patches available for installed packages."),
+        "output={out}"
+    );
+    assert!(
+        !out.contains("Patched") && !out.contains("Error:"),
+        "output={out}"
+    );
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
+}
+
+/// The control: the same tree under a lock that still lists 3.1.0 is
+/// selected and patched.
+#[tokio::test]
+async fn copy_of_the_version_the_lock_lists_is_still_selected() {
+    let project = GemProject::new(&["colorize (1.1.0)", "rack (3.1.0)"]);
+    stage_gem(
+        &project.store(),
+        "colorize",
+        "1.1.0",
+        b"module Colorize\nend\n",
+    );
+    let file = stage_gem(&project.store(), RACK.name, RACK.version, &RACK.before());
+    let mock = MockServer::start().await;
+    RACK.mount(&mock).await;
+
+    let (code, stdout, stderr) = scan(&project, &mock.uri(), &["--json", "--yes"]);
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(project.manifest_purls(), vec![RACK.record()]);
+    assert_eq!(std::fs::read(&file).unwrap(), RACK.after());
+}
+
+/// The state a release with the defect left: the leftover copy patched,
+/// and its record in the manifest. `scan --sync` keeps the record (the
+/// copy still holds the patch) and does not write the copy again, and the
+/// `rollback` that `apply` names restores the copy and drops the record.
+#[tokio::test]
+async fn sync_keeps_the_record_of_a_patched_leftover_version_until_rollback() {
+    let (project, leftover) = project_with_a_replaced_version(&RACK.after());
+    // The record as that release wrote it, with both blobs.
+    let (before, after) = (
+        crate::common::git_sha256(&RACK.before()),
+        crate::common::git_sha256(&RACK.after()),
+    );
+    let socket = project.root().join(".socket");
+    crate::common::write_blob(&socket, &before, &RACK.before());
+    crate::common::write_blob(&socket, &after, &RACK.after());
+    std::fs::write(
+        socket.join("manifest.json"),
+        serde_json::to_string_pretty(&serde_json::json!({ "patches": { RACK.record(): {
+            "uuid": RACK.uuid,
+            "exportedAt": "2024-01-01T00:00:00Z",
+            "files": { "lib/rack.rb": { "beforeHash": before, "afterHash": after } },
+            "vulnerabilities": {},
+            "description": "rack",
+            "license": "MIT",
+            "tier": "free",
+        }}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let mock = MockServer::start().await;
+    RACK.mount(&mock).await;
+
+    let api_url = mock.uri();
+    let mut args = vec!["--sync", "--json"];
+    args.extend(api_args(&api_url));
+    let (code, stdout, stderr) = project.run(&["scan"], &args);
+    let env = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(
+        project.manifest_purls(),
+        vec![RACK.record()],
+        "the record must not be pruned while the copy holds the patch.\nenvelope: {env}"
+    );
+    assert!(event_purls(&env, "applied").is_empty(), "envelope: {env}");
+    assert!(!batch_queried(&mock, &RACK.purl()).await);
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.after());
+
+    let (code, stdout, stderr) = project.run(&["rollback", &RACK.purl()], &["--offline", "--json"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(std::fs::read(&leftover).unwrap(), RACK.before());
+    assert_eq!(project.manifest_purls(), Vec::<String>::new());
+}

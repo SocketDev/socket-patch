@@ -973,6 +973,21 @@ mod tests {
             kinds(&two),
             own(&[("a@1.0.0", Project), ("b@1.0.0", Project)])
         );
+        // The env document alone, as pnpm writes it for a project with a
+        // config dependency and nothing installed yet (#2592): the `---`
+        // that closes it tells it, as `split_project_document` reads it.
+        let closed = format!("---\n{env}---\n");
+        for text in [closed.clone(), closed.replace('\n', "\r\n")] {
+            assert_eq!(kinds(&text), own(&[("cfg-dep@2.0.0", Env)]), "{text:?}");
+        }
+        assert_eq!(
+            lines::split_project_document(&closed),
+            Ok((closed.as_str(), ""))
+        );
+        // With no `---` after it, the one document is the project lock.
+        for open in [env.to_string(), format!("---\n{env}")] {
+            assert_eq!(kinds(&open), own(&[("cfg-dep@2.0.0", Project)]), "{open:?}");
+        }
         // A third document is read too, CRLF and a BOM included.
         let three = format!("---\n{env}---\n{}---\n{}", project("a"), project("b"));
         for text in [
