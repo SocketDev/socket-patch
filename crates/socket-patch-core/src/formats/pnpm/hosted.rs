@@ -127,17 +127,27 @@ fn env_copy_warning(
                 ),
             }
         }
-        EnvCopy::Pinned => RewriteWarning {
-            code: CONFIG_DEPENDENCY_PINNED.into(),
-            detail: format!(
-                "the env document of {lock} (pnpm config dependencies, the pinned package \
-                 manager) still pins {fname}@{version} to a hosted patch, as an earlier \
-                 socket-patch release wrote it; {WHY}, so every pnpm command fails there. \
-                 Run `socket-patch rollback pkg:npm/{fname}@{version}` to restore the \
-                 registry entry, then re-run the scan, which leaves the env document as \
-                 pnpm wrote it"
-            ),
-        },
+        EnvCopy::Pinned => {
+            // The rollback is of the release, so it takes the project
+            // document's pin with it, and the scan after it puts that back.
+            let remedy = if pinned_in_project {
+                "restores the registry entry in both documents; then re-run the scan, which \
+                 pins the project's copy again and leaves the env document as pnpm wrote it"
+            } else {
+                "restores the registry entry; then re-run the scan, which leaves the env \
+                 document as pnpm wrote it"
+            };
+            RewriteWarning {
+                code: CONFIG_DEPENDENCY_PINNED.into(),
+                detail: format!(
+                    "the env document of {lock} (pnpm config dependencies, the pinned \
+                     package manager) still pins {fname}@{version} to a hosted patch, as an \
+                     earlier socket-patch release wrote it; {WHY}, so every pnpm command \
+                     fails there. Run `socket-patch rollback pkg:npm/{fname}@{version}`, \
+                     which {remedy}"
+                ),
+            }
+        }
     }
 }
 

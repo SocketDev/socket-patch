@@ -462,6 +462,13 @@ fn an_env_document_pin_of_an_earlier_release_names_its_rollback() {
                 && detail.contains("ERR_PNPM_BAD_CONFIG_DEP"),
             "{detail}"
         );
+        // The rollback takes a pin of the project's copy with it, and
+        // the remedy says the next scan puts that one back.
+        assert_eq!(
+            detail.contains("pins the project's copy again"),
+            depends,
+            "{detail}"
+        );
     }
     // A release the run refuses for a reason of its own (no sha512 here)
     // still has its env pin named.

@@ -4274,7 +4274,12 @@ fn pnpm_trust(
         .iter()
         .map(|o| npm_lock_url_needles(&o.artifact_url))
         .collect();
-    let present = groups_present(&pnpm_lock_texts, &groups);
+    // Of each lock, the project documents the confirmation probe reads.
+    let project_texts: Vec<&str> = pnpm_lock_texts
+        .iter()
+        .flat_map(|text| crate::formats::pnpm::grammar::project_documents(text))
+        .collect();
+    let present = groups_present(&project_texts, &groups);
     let mut hosts: Vec<&str> = npm_overrides
         .iter()
         .zip(present)
@@ -4846,7 +4851,7 @@ fn holds_trust_pin(
     overrides: &[DepOverride],
     owned: &crate::formats::pnpm::named_registries::Owned,
 ) -> bool {
-    use crate::formats::pnpm::PnpmLock;
+    use crate::formats::pnpm::{PnpmDocument, PnpmLock};
 
     let hosted = |tarball: &str| {
         overrides
@@ -4866,8 +4871,12 @@ fn holds_trust_pin(
             .and_then(|at| key[at..].split_once(':'))
             .is_some_and(|(registry, _)| owned.alias(registry))
     };
+    // The project documents alone: `trustLockfile` does not make pnpm
+    // take a tarball in its env document (#2592).
     texts.iter().any(|(_, text)| {
-        PnpmLock::parse(text).packages().iter().any(|package| {
+        let lock = PnpmLock::parse(text);
+        let mut project = lock.packages_of(PnpmDocument::Project);
+        project.any(|package| {
             let tarball = package.resolution.as_ref().and_then(|r| r.tarball());
             tarball.is_some_and(hosted) && !routed(package.key)
         })
