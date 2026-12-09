@@ -21,6 +21,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::common::read_package_json;
 use super::vlt_bundled::{installed_purl, is_package_name, real_package_dirs};
 
 /// A bundled copy found in the installed tree.
@@ -84,7 +85,7 @@ fn bundled_copies_sync(root: &Path) -> BTreeMap<String, BundledCopy> {
             }
             let nested = format!("{package}/node_modules");
             pending.push(nested.clone());
-            let Some(manifest) = read_manifest(root, &package) else {
+            let Some(manifest) = read_package_json(&root.join(&package)) else {
                 continue;
             };
             let names = bundled_names(&manifest);
@@ -135,7 +136,7 @@ fn bundle_closure(root: &Path, nested: &str, names: Vec<String>) -> BTreeSet<Str
         if found.contains(&dir) || !scope_ok || !is_real_dir(root, &dir) {
             continue;
         }
-        if let Some(manifest) = read_manifest(root, &dir) {
+        if let Some(manifest) = read_package_json(&root.join(&dir)) {
             queue.extend(dependency_names(&manifest));
         }
         found.insert(dir);
@@ -236,12 +237,6 @@ fn dependency_names(manifest: &Value) -> Vec<String> {
         .filter_map(|k| manifest.get(*k).and_then(Value::as_object))
         .flat_map(|deps| deps.keys().cloned())
         .collect()
-}
-
-fn read_manifest(root: &Path, dir: &str) -> Option<Value> {
-    let text =
-        crate::utils::fs::read_regular_to_string_sync(&root.join(dir).join("package.json")).ok()?;
-    serde_json::from_str(&text).ok()
 }
 
 /// Whether root-relative `rel` is a directory and not a symlink (a link
@@ -351,5 +346,35 @@ mod tests {
                 "packages/app/node_modules/bund/node_modules/left-pad".to_string()
             )]
         );
+    }
+
+    /// node, npm and yarn read a `package.json` that opens with a BOM, so a
+    /// bundle is found whether or not a manifest in it has one.
+    #[tokio::test]
+    async fn a_bom_manifest_bundles_like_its_plain_twin() {
+        let bund = r#"{"name":"bund","version":"1.0.0","bundleDependencies":["left-pad"]}"#;
+        let mut found = Vec::new();
+        for (what, parent_bom, copy_bom) in [
+            ("no BOM", "", ""),
+            ("a BOM in the bundling package's manifest", "\u{feff}", ""),
+            ("a BOM in the bundled copy's manifest", "", "\u{feff}"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            package(root, "node_modules/bund", &format!("{parent_bom}{bund}"));
+            package(
+                root,
+                "node_modules/bund/node_modules/left-pad",
+                &format!("{copy_bom}{LEFT_PAD}"),
+            );
+            found.push((what, locations(root).await));
+        }
+        let want = [(
+            "pkg:npm/left-pad@1.3.0".to_string(),
+            "node_modules/bund/node_modules/left-pad".to_string(),
+        )];
+        for (what, copies) in &found {
+            assert_eq!(copies.as_slice(), want.as_slice(), "{what}: {found:#?}");
+        }
     }
 }
