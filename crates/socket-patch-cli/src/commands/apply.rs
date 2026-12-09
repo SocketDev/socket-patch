@@ -4023,7 +4023,56 @@ async fn apply_patches_inner(
         .patches
         .retain(|purl, _| target_manifest_purls.contains(purl));
 
-    let staged = match stage_patch_sources(&args.common, &manifest, &socket_dir, client).await? {
+    // Vendor ownership wins for EVERY ecosystem: a purl recorded in
+    // `.socket/vendor/state.json` is managed by the explicit `vendor`
+    // action — apply must not re-patch its installed tree (or repoint a
+    // vendor-owned go `replace` back at `.socket/go-patches/`). Matchable
+    // by ledger key, resolved base purl, or qualifier-stripped key so
+    // release-variant manifest keys (pypi `?artifact_id=`…) hit too;
+    // unreadable state degrades to "nothing vendored" (fail-open), with
+    // the `vendor_state_unreadable` run warning (see `vendor_ownership`).
+    // The ledger owns the PROJECT's copies only: a global apply restores
+    // and patches the global copy even when the cwd project vendors the
+    // same purl (see `project_state_in_scope`), unless that copy is the
+    // project's own NuGet install (#489).
+    // Read before the staging, which must not ask for a vendor-owned
+    // record's files, and not at all for an empty scope.
+    let (vendored_purls, ledger_warning) = if partitioned.is_empty() {
+        (HashSet::new(), None)
+    } else {
+        vendor_ownership(&args.common).await
+    };
+    let (vendor_results, vendor_matched, vendored_bases) =
+        synthesize_vendor_owned_results(&target_manifest_purls, &vendored_purls);
+
+    // A record this run does not apply in place needs none of its patch
+    // files: the vendor-owned ones and, for an ecosystem with release
+    // variants, the siblings their base accounts for (see the loop). A
+    // vendored project commits its artifact, not `.socket/blobs/`, so
+    // staging them failed an `--offline` run that had nothing to apply and
+    // asked the server for them on every other.
+    let not_applied_in_place = |purl: &str| {
+        vendor_matched.contains(purl)
+            || (Ecosystem::from_purl(purl).is_some_and(|e| e.supports_release_variants())
+                && vendored_bases.contains(strip_purl_qualifiers(purl)))
+    };
+    let applied_in_place = (!vendor_matched.is_empty()).then(|| PatchManifest {
+        patches: manifest
+            .patches
+            .iter()
+            .filter(|(purl, _)| !not_applied_in_place(purl))
+            .map(|(purl, record)| (purl.clone(), record.clone()))
+            .collect(),
+        setup: manifest.setup.clone(),
+    });
+    let staged = match stage_patch_sources(
+        &args.common,
+        applied_in_place.as_ref().unwrap_or(&manifest),
+        &socket_dir,
+        client,
+    )
+    .await?
+    {
         StageOutcome::Ready(s) => s,
         StageOutcome::Unavailable => {
             return Ok(ApplyOutcome {
@@ -4032,14 +4081,18 @@ async fn apply_patches_inner(
                 unmatched: Vec::new(),
                 lockfile_only: HashSet::new(),
                 stale: Vec::new(),
-                run_warnings: vec![stage_failure_warning(args.common.offline)],
+                // Beside it, a ledger that could not be read: staging went
+                // by it, so it may be why a record's files were wanted.
+                run_warnings: std::iter::once(stage_failure_warning(args.common.offline))
+                    .chain(ledger_warning)
+                    .collect(),
                 fallback_skips: Vec::new(),
                 unreported: Vec::new(),
                 caveats: GemCaveats::default(),
                 targeted: target_manifest_purls.len(),
                 show_summary: false,
                 nuget: NugetNotes::default(),
-            })
+            });
         }
     };
 
@@ -4087,22 +4140,10 @@ async fn apply_patches_inner(
         });
     }
 
-    // Vendor ownership wins for EVERY ecosystem: a purl recorded in
-    // `.socket/vendor/state.json` is managed by the explicit `vendor`
-    // action — apply must not re-patch its installed tree (or repoint a
-    // vendor-owned go `replace` back at `.socket/go-patches/`). Matchable
-    // by ledger key, resolved base purl, or qualifier-stripped key so
-    // release-variant manifest keys (pypi `?artifact_id=`…) hit too;
-    // unreadable state degrades to "nothing vendored" (fail-open), with
-    // the `vendor_state_unreadable` run warning (see `vendor_ownership`).
-    // The ledger owns the PROJECT's copies only: a global apply restores
-    // and patches the global copy even when the cwd project vendors the
-    // same purl (see `project_state_in_scope`), unless that copy is the
-    // project's own NuGet install (#489).
-    let (vendored_purls, ledger_warning) = vendor_ownership(&args.common).await;
+    // The vendor-owned records (read before the staging above) are
+    // reported first, never attempted.
     let is_vendored = |p: &str| purl_keys_cover(&vendored_purls, p);
-    let (mut results, mut matched_manifest_purls, vendored_bases) =
-        synthesize_vendor_owned_results(&target_manifest_purls, &vendored_purls);
+    let (mut results, mut matched_manifest_purls) = (vendor_results, vendor_matched);
     results.extend(reconcile_failures);
 
     let crawler_options = args.common.crawler_options();
