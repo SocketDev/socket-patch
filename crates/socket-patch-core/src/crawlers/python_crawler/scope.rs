@@ -47,17 +47,19 @@ pub(super) async fn project_scope(cwd: &Path, sites: &[PathBuf]) -> Option<HashS
     Some(scope)
 }
 
-/// The canonical names of the packages the project at `cwd` is known to
-/// declare, and the ones installed in `sites` that those require: the
-/// packages whose copy in `sites` is the version the project uses.
+/// [`project_scope`] for a caller that asks which copies in `sites` are
+/// the version the project uses: the packages the declarations this
+/// module reads name ([`read_declarations`]) and, transitively, the ones
+/// those require.
 ///
-/// Unlike [`project_scope`] this never falls back to "every package". A
-/// package that is in the crawl only because the patch manifest records it
-/// is left out: its copy may be the machine's. Where a declaration is not
-/// read ([`readable_declarations`]) the answer falls short, and it never
-/// names a package the project does not declare.
+/// It never falls back to "every package", and a declaration this module
+/// does not read (a `setup.py`, a tool's own table, a line it cannot
+/// parse) takes away only what it alone names. A package that is in the
+/// crawl only because the patch manifest records it is left out: its copy
+/// may be the machine's.
 pub(super) async fn declared_packages(cwd: &Path, sites: &[PathBuf]) -> HashSet<String> {
-    with_required(readable_declarations(cwd).await, sites).await
+    let view = ProjectView::Disk(cwd);
+    with_required(read_declarations(&view).await.0, sites).await
 }
 
 /// `declared`, and the packages installed in `sites` that they require.
@@ -160,38 +162,38 @@ async fn declared_names(cwd: &Path) -> Option<Declared> {
     if crate::utils::python_lock::python_lock_paths(cwd).is_ok_and(|locks| !locks.is_empty()) {
         return None;
     }
-    let mut names = Declared::new();
-    let mut states_dependencies = false;
-    match view.read_text("pyproject.toml").await {
-        Ok(text) => states_dependencies |= pyproject_declares(&text, &mut names)?,
-        // A read that fails on a file that is there (a link leaving the
-        // repository, which reads as not found) hides its declarations.
-        Err(_) if view.exists_no_follow("pyproject.toml").await => return None,
-        Err(_) => {}
-    }
-    let files = requirements_files(&view).await?;
-    states_dependencies |= !files.is_empty();
-    requirements_declare(&view, files, &mut names).await?;
-    states_dependencies.then_some(names)
+    let (names, complete) = read_declarations(&view).await;
+    complete.then_some(names)
 }
 
-/// The packages the declarations this module reads name, whatever the
-/// project declares elsewhere. "The project declares X" holds as soon as a
-/// requirements file or a `pyproject.toml` table names X, so a `setup.py`
-/// or another manager's lock beside them, which makes [`declared_names`]
-/// give up, takes nothing away. Each file is read up to the first line or
-/// table this module cannot read, and each requirements file on its own.
-async fn readable_declarations(cwd: &Path) -> Declared {
-    let view = ProjectView::Disk(cwd);
+/// The packages the project's `pyproject.toml` and requirements files
+/// name, and whether that is a full statement of what they declare:
+/// `false` when a file, table or line could not be read ([`pyproject_declares`],
+/// [`requirements_declare`]) and when nothing that states dependencies was
+/// found. The names are every one that could be read, either way.
+async fn read_declarations(view: &ProjectView<'_>) -> (Declared, bool) {
     let mut names = Declared::new();
-    if let Ok(text) = view.read_text("pyproject.toml").await {
-        // `None` means the reading stopped: `names` keeps what it found.
-        let _ = pyproject_declares(&text, &mut names);
+    let mut complete = true;
+    let mut states_dependencies = false;
+    match view.read_text("pyproject.toml").await {
+        Ok(text) => match pyproject_declares(&text, &mut names) {
+            Some(states) => states_dependencies |= states,
+            None => complete = false,
+        },
+        // A read that fails on a file that is there (a link leaving the
+        // repository, which reads as not found) hides its declarations.
+        Err(_) => complete &= !view.exists_no_follow("pyproject.toml").await,
     }
-    for file in requirements_files(&view).await.unwrap_or_default() {
-        let _ = requirements_declare(&view, vec![file], &mut names).await;
+    match requirements_files(view).await {
+        Some(files) => {
+            states_dependencies |= !files.is_empty();
+            complete &= requirements_declare(view, files, &mut names)
+                .await
+                .is_some();
+        }
+        None => complete = false,
     }
-    names
+    (names, complete && states_dependencies)
 }
 
 /// The pip requirements files the project keeps: every `*.txt` or `*.in`
@@ -245,7 +247,8 @@ async fn requirements_files(view: &ProjectView<'_>) -> Option<Vec<String>> {
 /// Adds to `names` every package `files` and their `-r` includes name.
 /// `None` when a file cannot be read (a missing or out-of-root include, an
 /// encoding pip's rules do not decode) or holds a line whose package cannot
-/// be told ([`line_declares`]).
+/// be told ([`line_declares`]). The reading goes on past such a file or
+/// line, so `names` holds every package that could be read either way.
 async fn requirements_declare(
     view: &ProjectView<'_>,
     files: Vec<String>,
@@ -253,21 +256,21 @@ async fn requirements_declare(
 ) -> Option<()> {
     let mut visited: HashSet<String> = HashSet::new();
     let mut pending = files;
+    let mut complete = true;
     while let Some(rel) = pending.pop() {
         if !visited.insert(rel.clone()) {
             continue;
         }
-        let content = view
-            .read_bytes(&rel)
-            .await
-            .and_then(decode_requirements)
-            .ok()?;
+        let Ok(content) = view.read_bytes(&rel).await.and_then(decode_requirements) else {
+            complete = false;
+            continue;
+        };
         for line in logical_lines(&content) {
-            line_declares(strip_comment(&line.text), &rel, names)?;
+            complete &= line_declares(strip_comment(&line.text), &rel, names).is_some();
         }
         pending.extend(requirements_includes(&rel, &content));
     }
-    Some(())
+    complete.then_some(())
 }
 
 /// Adds to `names` the package one line (comment stripped) of the
@@ -350,43 +353,52 @@ fn location_declares(location: &str, rel: &str, names: &mut Declared) -> Option<
 /// dependencies. `None` for a file that does not parse, a dependency list
 /// the build backend fills in at build time (`dynamic`), an entry that is
 /// not a PEP 508 requirement, and dependencies kept in a tool's own table
-/// ([`UNREAD_TOOL_TABLES`]).
+/// ([`UNREAD_TOOL_TABLES`]). A file that parses is read to its end, so
+/// `names` holds every requirement that could be read either way.
 fn pyproject_declares(text: &str, names: &mut Declared) -> Option<bool> {
     let document: DocumentMut = text.parse().ok()?;
     let root = document.as_item();
-    let unread = UNREAD_TOOL_TABLES
+    let mut complete = !UNREAD_TOOL_TABLES
         .iter()
         .any(|path| lookup(root, &[&["tool"][..], *path].concat()).is_some());
-    if unread {
-        return None;
-    }
-    if let Some(project) = root.get("project") {
-        let project = project.as_table_like()?;
-        if let Some(dynamic) = project.get("dynamic") {
-            for field in dynamic.as_array()? {
-                if matches!(field.as_str()?, "dependencies" | "optional-dependencies") {
-                    return None;
-                }
-            }
-        }
+    let project = root.get("project");
+    if let Some(project) = project.and_then(Item::as_table_like) {
+        complete &= project.get("dynamic").is_none_or(|dynamic| {
+            dynamic.as_array().is_some_and(|fields| {
+                fields.iter().all(|field| {
+                    field.as_str().is_some_and(|field| {
+                        !matches!(field, "dependencies" | "optional-dependencies")
+                    })
+                })
+            })
+        });
         if let Some(name) = project.get("name").and_then(Item::as_str) {
             declare(names, name, None);
         }
         if let Some(dependencies) = project.get("dependencies") {
-            array_declares(dependencies, names)?;
+            complete &= array_declares(dependencies, names);
         }
         if let Some(optional) = project.get("optional-dependencies") {
-            for (_, extra) in optional.as_table_like()?.iter() {
-                array_declares(extra, names)?;
-            }
+            complete &= tables_declare(optional, names);
         }
+    } else {
+        complete &= project.is_none();
     }
     if let Some(groups) = root.get("dependency-groups") {
-        for (_, group) in groups.as_table_like()?.iter() {
-            array_declares(group, names)?;
-        }
+        complete &= tables_declare(groups, names);
     }
-    Some(root.get("project").is_some() || root.get("dependency-groups").is_some())
+    complete.then_some(project.is_some() || root.get("dependency-groups").is_some())
+}
+
+/// [`array_declares`] over each array of a table (the extras of
+/// `optional-dependencies`, the groups of `dependency-groups`). `false`
+/// when `item` is not a table.
+fn tables_declare(item: &Item, names: &mut Declared) -> bool {
+    item.as_table_like().is_some_and(|table| {
+        table.iter().fold(true, |complete, (_, array)| {
+            array_declares(array, names) && complete
+        })
+    })
 }
 
 /// The item at `path` under `item`, each step through a table.
@@ -397,17 +409,23 @@ fn lookup<'a>(item: &'a Item, path: &[&str]) -> Option<&'a Item> {
 
 /// Adds to `names` the PEP 508 requirements of a TOML array. A PEP 735
 /// `{include-group = "…"}` entry names another group of the same table,
-/// which is read on its own. `None` when `item` is not an array or holds an
-/// entry that is neither.
-fn array_declares(item: &Item, names: &mut Declared) -> Option<()> {
-    for entry in item.as_array()? {
+/// which is read on its own. `false` when `item` is not an array or holds
+/// an entry that is neither; the entries after it are still read.
+fn array_declares(item: &Item, names: &mut Declared) -> bool {
+    let Some(entries) = item.as_array() else {
+        return false;
+    };
+    let mut complete = true;
+    for entry in entries {
         if entry.is_inline_table() {
             continue;
         }
-        let requirement = parse_requirement(entry.as_str()?)?;
-        declare(names, requirement.name, requirement.extras);
+        match entry.as_str().and_then(parse_requirement) {
+            Some(requirement) => declare(names, requirement.name, requirement.extras),
+            None => complete = false,
+        }
     }
-    Some(())
+    complete
 }
 
 /// One requirement of an installed distribution.
@@ -1198,9 +1216,9 @@ line-length = 100
     }
 
     /// What a readable file declares stays declared beside a declaration
-    /// this module does not read, which leaves the crawl unscoped. A file
-    /// that stops being readable part way keeps what came before, and
-    /// does not hide the other files.
+    /// this module does not read, which leaves the crawl unscoped. A line
+    /// or a table that is not read hides nothing else: the reading goes
+    /// on past it.
     #[tokio::test]
     async fn declared_packages_survive_an_unread_declaration() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1212,21 +1230,52 @@ line-length = 100
         install(&site, "certifi", "2026.7.22", &[]);
         let sites = [site];
         assert_eq!(project_scope(&project, &sites).await, None);
-        let flask = HashSet::from(["flask".to_string(), "werkzeug".to_string()]);
-        assert_eq!(declared_packages(&project, &sites).await, flask);
+        let names = |names: &[&str]| -> HashSet<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        assert_eq!(
+            declared_packages(&project, &sites).await,
+            names(&["flask", "werkzeug"])
+        );
 
+        // A line pip expands where it runs, between two that are read.
         write(
             &project,
             "requirements-dev.txt",
-            "certifi\n${PRIVATE_INDEX}/pkg.whl\nidna\n",
+            "certifi\n--extra-index-url https://${PIP_TOKEN}@pypi.example/simple\nidna\n",
         );
-        let mut with_dev = flask.clone();
-        with_dev.insert("certifi".to_string());
-        assert_eq!(declared_packages(&project, &sites).await, with_dev);
+        assert_eq!(
+            declared_packages(&project, &sites).await,
+            names(&["flask", "werkzeug", "certifi", "idna"])
+        );
+
+        // A tool's own table beside the PEP 621 one, a `dynamic` list and
+        // an entry that is no requirement.
+        write(
+            &project,
+            "pyproject.toml",
+            "[project]\nname = \"app\"\ndynamic = [\"optional-dependencies\"]\n\
+             dependencies = [\"six\", 7, \"attrs>=23\"]\n\
+             [dependency-groups]\ndev = [\"pytest\"]\n\
+             [tool.hatch.envs.docs]\ndependencies = [\"sphinx\"]\n",
+        );
+        assert_eq!(
+            declared_packages(&project, &sites).await,
+            names(&["flask", "werkzeug", "certifi", "idna", "app", "six", "attrs", "pytest"])
+        );
+        // The strict reading still gives up on each of them.
+        std::fs::remove_file(project.join("setup.py")).unwrap();
+        assert_eq!(project_scope(&project, &sites).await, None);
+        std::fs::remove_file(project.join("pyproject.toml")).unwrap();
+        assert_eq!(project_scope(&project, &sites).await, None);
+        std::fs::remove_file(project.join("requirements-dev.txt")).unwrap();
+        assert_eq!(
+            project_scope(&project, &sites).await,
+            Some(names(&["flask", "werkzeug"]))
+        );
 
         // Nothing readable declares anything: nothing is known.
         std::fs::remove_file(project.join("requirements.txt")).unwrap();
-        std::fs::remove_file(project.join("requirements-dev.txt")).unwrap();
         assert!(declared_packages(&project, &sites).await.is_empty());
     }
 }

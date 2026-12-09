@@ -404,25 +404,20 @@ fn is_conda_env(dir: &Path) -> bool {
     dir.join("conda-meta").is_dir() && !dir.join("condabin").is_dir()
 }
 
-/// Whether the project directory `cwd` is, or directly holds, a Python
-/// environment that none of `sites` (what the run read) lies in: a venv
-/// (`pyvenv.cfg`) or a conda environment ([`is_conda_env`]). For a run
-/// that reads a shared interpreter this is the project's own environment
-/// left unread: a venv under a name other than `.venv` / `venv`, in a step
-/// that did not activate it.
-fn holds_an_unread_environment_sync(cwd: &Path, sites: &[PathBuf]) -> bool {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let sites: Vec<PathBuf> = sites.iter().map(|site| real(site)).collect();
-    let unread = |dir: &Path| {
-        (dir.join("pyvenv.cfg").is_file() || is_conda_env(dir)) && {
-            let dir = real(dir);
-            !sites.iter().any(|site| site.starts_with(&dir))
-        }
-    };
-    unread(cwd)
-        || list_dir_sync(cwd)
-            .iter()
-            .any(|entry| entry.is_dir(cwd) && unread(&cwd.join(&entry.name)))
+/// The Python environments the project directory `cwd` is, or directly
+/// holds: a venv (`pyvenv.cfg`) or a conda environment ([`is_conda_env`]).
+/// A run that reads a shared interpreter read none of them, or it would
+/// have taken that one for the project's own: a venv under a name other
+/// than `.venv` / `venv`, in a step that did not activate it.
+fn environments_in_sync(cwd: &Path) -> Vec<PathBuf> {
+    let below = list_dir_sync(cwd)
+        .into_iter()
+        .filter(|entry| entry.is_dir(cwd))
+        .map(|entry| cwd.join(entry.name));
+    std::iter::once(cwd.to_path_buf())
+        .chain(below)
+        .filter(|dir| dir.join("pyvenv.cfg").is_file() || is_conda_env(dir))
+        .collect()
 }
 
 /// The base interpreter's prefix for a venv whose `pyvenv.cfg` names `home`:
@@ -3801,10 +3796,10 @@ impl PythonCrawler {
     /// copy there to this project ([`scope::declared_packages`]): a
     /// package that is crawled only because the patch manifest records
     /// it, or that only a declaration this crate does not read names, is
-    /// left out. None of them when the project directory is or holds an
-    /// environment this run did not read
-    /// ([`holds_an_unread_environment_sync`]): the project installs there,
-    /// and the interpreter on `PATH` says nothing of what it uses.
+    /// left out. So is a purl whose own version is installed in an
+    /// environment the project directory is or holds, which this run did
+    /// not read ([`environments_in_sync`]): the project still uses that
+    /// version there, whatever the interpreter on `PATH` holds.
     pub async fn whose_installed_version_is_the_projects(
         &self,
         options: &CrawlerOptions,
@@ -3826,17 +3821,12 @@ impl PythonCrawler {
         let (sites, shared) = self.sites_with(options, var).await;
         // `None`: an environment of the project's own, where every package
         // is the project's.
-        let declared = if !shared {
-            None
+        let declared = if shared {
+            Some(scope::declared_packages(&options.cwd, &sites).await)
         } else {
-            let (cwd, read) = (options.cwd.clone(), sites.clone());
-            if run_blocking(move || holds_an_unread_environment_sync(&cwd, &read)).await {
-                Some(HashSet::new())
-            } else {
-                Some(scope::declared_packages(&options.cwd, &sites).await)
-            }
+            None
         };
-        purls
+        let mut evident: Vec<String> = purls
             .iter()
             .filter(|purl| {
                 crate::utils::purl::parse_pypi_purl(purl).is_some_and(|(name, _)| {
@@ -3846,7 +3836,21 @@ impl PythonCrawler {
                 })
             })
             .cloned()
-            .collect()
+            .collect();
+        if !shared || evident.is_empty() {
+            return evident;
+        }
+        let cwd = options.cwd.clone();
+        for environment in run_blocking(move || environments_in_sync(&cwd)).await {
+            for site in find_site_packages_under(&environment, "site-packages").await {
+                let live = self
+                    .find_by_purls(&site, &evident)
+                    .await
+                    .unwrap_or_default();
+                evident.retain(|purl| !live.contains_key(purl));
+            }
+        }
+        evident
     }
 
     /// Crawl all discovered `site-packages` and return every package found.
@@ -4428,11 +4432,10 @@ mod tests {
     }
 
     /// A venv or a conda environment that is the project directory, or
-    /// sits directly under it, is an environment the run did not read. One
-    /// deeper down, the conda root and the environment the run did read
-    /// are not.
+    /// sits directly under it, is an environment in the project. One
+    /// deeper down and the conda root are not.
     #[test]
-    fn an_unread_environment_in_the_project_directory_is_seen() {
+    fn environments_in_the_project_directory_are_found() {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("project");
         let cfg = "home = /usr/bin\n";
@@ -4441,37 +4444,25 @@ mod tests {
         std::fs::create_dir_all(project.join("tools/prefix/conda-meta")).unwrap();
         std::fs::create_dir_all(project.join("docs")).unwrap();
         std::fs::write(project.join("docs/conda-meta"), "").unwrap();
-        // The conda root, and the interpreter on `PATH` living in it.
         std::fs::create_dir_all(project.join("miniconda3/conda-meta")).unwrap();
         std::fs::create_dir_all(project.join("miniconda3/condabin")).unwrap();
-        let root_site = project.join("miniconda3/lib/python3.12/site-packages");
-        std::fs::create_dir_all(&root_site).unwrap();
-        let read = [root_site];
-        assert!(!holds_an_unread_environment_sync(&project, &read));
-        assert!(!holds_an_unread_environment_sync(
-            &project.join("missing"),
-            &read
-        ));
+        let none: Vec<PathBuf> = Vec::new();
+        assert_eq!(environments_in_sync(&project), none);
+        assert_eq!(environments_in_sync(&project.join("missing")), none);
 
         // A venv under a name the run does not look for.
-        let env_site = project.join("env/lib/python3.12/site-packages");
-        std::fs::create_dir_all(&env_site).unwrap();
+        std::fs::create_dir_all(project.join("env")).unwrap();
         std::fs::write(project.join("env/pyvenv.cfg"), cfg).unwrap();
-        assert!(holds_an_unread_environment_sync(&project, &read));
-        // The same venv once it is what the run read.
-        assert!(!holds_an_unread_environment_sync(&project, &[env_site]));
+        assert_eq!(environments_in_sync(&project), [project.join("env")]);
         std::fs::remove_dir_all(project.join("env")).unwrap();
 
         std::fs::create_dir_all(project.join("conda-env/conda-meta")).unwrap();
-        assert!(holds_an_unread_environment_sync(&project, &read));
+        assert_eq!(environments_in_sync(&project), [project.join("conda-env")]);
         std::fs::remove_dir_all(project.join("conda-env")).unwrap();
 
-        // `python -m venv .`: the project directory is the venv, and the
-        // run read an interpreter outside it.
-        let system_site = tmp.path().join("usr/lib/python3/dist-packages");
-        std::fs::create_dir_all(&system_site).unwrap();
+        // `python -m venv .`: the project directory is the venv.
         std::fs::write(project.join("pyvenv.cfg"), cfg).unwrap();
-        assert!(holds_an_unread_environment_sync(&project, &[system_site]));
+        assert_eq!(environments_in_sync(&project), [project.clone()]);
     }
 
     /// In an environment of the project's own every installed version is

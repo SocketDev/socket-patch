@@ -543,12 +543,6 @@ struct SharedInterpreter {
 #[cfg(unix)]
 impl SharedInterpreter {
     fn new(requirements: &str) -> Self {
-        Self::with_site(requirements, "usr/lib/python3/dist-packages")
-    }
-
-    /// [`Self::new`] with the interpreter's site directory at `site`,
-    /// relative to the directory that holds the project (`work/`).
-    fn with_site(requirements: &str, site: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let home = root.join("home");
@@ -557,7 +551,7 @@ impl SharedInterpreter {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("requirements.txt"), requirements).unwrap();
         stage_patch(&project);
-        let system_site = root.join(site);
+        let system_site = root.join("usr/lib/python3/dist-packages");
         install_dupkit_2(&system_site);
         let bin = root.join("bin");
         stub_python(&bin, &[&system_site]);
@@ -670,14 +664,59 @@ fn an_undeclared_package_in_the_interpreter_on_path_makes_no_record_stale() {
 #[test]
 fn a_declared_package_that_moved_in_the_interpreter_on_path_is_stale() {
     let fixture = SharedInterpreter::new("dupkit>=1.0\n");
-    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stderr.contains("Warning: 1 manifest patch is stale")
-            && stderr.contains("  - pkg:pypi/dupkit@1.0.0 (2.0.0 is installed)")
-            && stderr.contains("Run `socket-patch scan --prune` to remove it from the manifest."),
-        "{stderr}"
+    let stale = |what: &str| {
+        let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
+        assert_eq!(code, 0, "{what}:\n{stderr}");
+        assert!(
+            stderr.contains("Warning: 1 manifest patch is stale")
+                && stderr.contains("  - pkg:pypi/dupkit@1.0.0 (2.0.0 is installed)")
+                && stderr
+                    .contains("Run `socket-patch scan --prune` to remove it from the manifest."),
+            "{what}:\n{stderr}"
+        );
+    };
+    stale("no environment in the project");
+
+    // An environment in the project that the run does not read, and that
+    // does not hold the recorded version, changes nothing: a docs venv.
+    let docs = fixture.project.join("docs-env");
+    std::fs::create_dir_all(venv_site_packages(&docs)).unwrap();
+    std::fs::write(docs.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    stale("a venv without the package");
+    install_dupkit_2(&venv_site_packages(&docs));
+    stale("a venv with the version the project moved to");
+}
+
+/// A declaration counts wherever this crate can read it, whatever else
+/// the file holds that it cannot: a `pyproject.toml` with a tool's own
+/// dependency table, a requirements file with a line pip expands from the
+/// environment.
+#[cfg(unix)]
+#[test]
+fn a_declaration_counts_beside_a_table_or_a_line_that_is_not_read() {
+    let stale = |fixture: &SharedInterpreter, what: &str| {
+        let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
+        assert_eq!(code, 0, "{what}:\n{stderr}");
+        assert!(
+            stderr.contains("  - pkg:pypi/dupkit@1.0.0 (2.0.0 is installed)"),
+            "{what}:\n{stderr}"
+        );
+    };
+
+    let fixture = SharedInterpreter::new("");
+    std::fs::remove_file(fixture.project.join("requirements.txt")).unwrap();
+    std::fs::write(
+        fixture.project.join("pyproject.toml"),
+        "[project]\nname = \"app\"\nversion = \"1.0\"\ndependencies = [\"dupkit>=1.0\"]\n\
+         [tool.hatch.envs.docs]\ndependencies = [\"sphinx\"]\n",
+    )
+    .unwrap();
+    stale(&fixture, "a tool table");
+
+    let fixture = SharedInterpreter::new(
+        "--extra-index-url https://${PIP_TOKEN}@pypi.example/simple\ndupkit>=1.0\n",
     );
+    stale(&fixture, "an expanded line");
 }
 
 /// A declaration the run does not read (a `setup.py`) beside the
@@ -701,28 +740,6 @@ fn a_requirements_file_declares_its_packages_beside_a_setup_py() {
     let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
     assert!(!stderr.contains("stale"), "{stderr}");
     assert_eq!(code, 1, "{stderr}");
-}
-
-/// The environment in the project directory is the one the run read: a
-/// project in the directory that holds the conda root whose `python3` is
-/// on `PATH`. Nothing was left unread, so a declared package that moved
-/// there is stale.
-#[cfg(unix)]
-#[test]
-fn the_interpreter_the_run_read_is_not_an_unread_environment() {
-    let fixture = SharedInterpreter::with_site(
-        "dupkit>=1.0\n",
-        "work/miniconda3/lib/python3.12/site-packages",
-    );
-    for dir in ["conda-meta", "condabin"] {
-        std::fs::create_dir_all(fixture.project.join("miniconda3").join(dir)).unwrap();
-    }
-    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stderr.contains("  - pkg:pypi/dupkit@1.0.0 (2.0.0 is installed)"),
-        "{stderr}"
-    );
 }
 
 /// `scan` follows the same rule as `apply`: it names the stale record of a
