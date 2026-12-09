@@ -24,6 +24,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 PYPI_DIR = ROOT / "pypi" / "socket-patch"
 BUILDER = ROOT / "scripts" / "build-pypi-wheels.py"
+GLIBC_GATE = ROOT / "scripts" / "check-glibc-floor.py"
 
 
 def load(name, path):
@@ -117,10 +118,12 @@ class GlibcRequirementTests(unittest.TestCase):
                 self.assertEqual(wheels.glibc_requirement(elf(requirements, wide, little)), (2, 28),
                                  (wide, little))
 
-    def test_a_weak_requirement_and_other_libraries_versions_are_not_counted(self):
-        weak = elf([("libc.so.6", [("GLIBC_2.17", 0), ("GLIBC_2.34", 0x2)]),
+    def test_a_weak_requirement_counts_and_other_libraries_versions_do_not(self):
+        # glibc 2.17 fails to bind a symbol whose version it lacks even when
+        # the linker flagged the requirement weak (0x2).
+        weak = elf([("libc.so.6", [("GLIBC_2.17", 0), ("GLIBC_2.18", 0x2)]),
                     ("libstdc++.so.6", [("GLIBCXX_3.4.30", 0)])])
-        self.assertEqual(wheels.glibc_requirement(weak), (2, 17))
+        self.assertEqual(wheels.glibc_requirement(weak), (2, 18))
 
     def test_a_binary_with_no_version_requirements_has_none(self):
         self.assertIsNone(wheels.glibc_requirement(elf([])))
@@ -129,6 +132,19 @@ class GlibcRequirementTests(unittest.TestCase):
     def test_a_file_that_is_not_elf_is_refused(self):
         with self.assertRaisesRegex(ValueError, "not an ELF binary"):
             wheels.glibc_requirement(b"MZ\x90\0" + b"\0" * 64)
+
+    def test_a_cut_off_elf_file_is_refused(self):
+        for length in (7, 40, len(GLIBC_2_18) - 20):
+            with self.assertRaisesRegex(ValueError, "truncated or malformed ELF"):
+                wheels.glibc_requirement(GLIBC_2_18[:length])
+
+    def test_a_glibc_requirement_that_is_no_version_number_is_refused(self):
+        # glibc before 2.36 refuses a binary that names GLIBC_ABI_DT_RELR.
+        relr = elf([("libc.so.6", [("GLIBC_2.17", 0), ("GLIBC_ABI_DT_RELR", 0)])])
+        with self.assertRaisesRegex(ValueError, "GLIBC_ABI_DT_RELR is not a version number"):
+            wheels.glibc_requirement(relr)
+        with self.assertRaisesRegex(ValueError, "GLIBC_PRIVATE is not a version number"):
+            wheels.manylinux_tag(elf([("libc.so.6", [("GLIBC_PRIVATE", 0)])]), "x86_64")
 
     def test_the_tag_names_the_required_glibc_and_never_one_below_the_floor(self):
         self.assertEqual(wheels.manylinux_tag(GLIBC_2_18, "x86_64"), "manylinux_2_18_x86_64")
@@ -140,6 +156,80 @@ class GlibcRequirementTests(unittest.TestCase):
                          "manylinux_2_17_armv7l.manylinux2014_armv7l")
         with self.assertRaisesRegex(ValueError, "names no glibc version"):
             wheels.manylinux_tag(elf([]), "i686")
+
+
+class GlibcFloorGateTests(unittest.TestCase):
+    """scripts/check-glibc-floor.py, which the release build runs on each
+    glibc binary before anything is tagged."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def binary(self, name, body):
+        path = Path(self.tmp.name) / name
+        path.write_bytes(body)
+        return str(path)
+
+    def gate(self, *paths):
+        return subprocess.run([sys.executable, "-B", str(GLIBC_GATE), *paths], capture_output=True, text=True)
+
+    def test_a_binary_that_starts_on_the_floor_passes(self):
+        older = elf([("libc.so.6", [("GLIBC_2.4", 0)])], wide=False)
+        proc = self.gate(self.binary("at-floor", GLIBC_2_17), self.binary("older", older))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("at-floor: needs glibc 2.17", proc.stdout)
+        self.assertIn("older: needs glibc 2.4", proc.stdout)
+
+    def test_a_binary_that_needs_a_newer_glibc_fails(self):
+        # 5.2.0's case, and the same requirement flagged weak.
+        weak = elf([("libc.so.6", [("GLIBC_2.17", 0), ("GLIBC_2.18", 0x2)])])
+        for body in (GLIBC_2_18, weak):
+            proc = self.gate(self.binary("newer", body))
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("newer: needs glibc 2.18, and must start on glibc 2.17", proc.stderr)
+
+    def test_every_binary_is_checked_and_one_failure_fails_the_run(self):
+        proc = self.gate(self.binary("cut-off", GLIBC_2_17[:7]),
+                         self.binary("good", GLIBC_2_17), self.binary("bad", GLIBC_2_18),
+                         self.binary("worse", elf([("libc.so.6", [("GLIBC_2.34", 0)])])))
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("good: needs glibc 2.17", proc.stdout)
+        self.assertIn("bad: needs glibc 2.18", proc.stderr)
+        self.assertIn("worse: needs glibc 2.34", proc.stderr)
+
+    def test_a_file_that_is_no_glibc_binary_fails(self):
+        cases = [
+            (self.binary("static", elf([])), "names no glibc version"),
+            (self.binary("windows.exe", b"MZ\x90\0" + b"\0" * 64), "not an ELF binary"),
+            (self.binary("cut-off", GLIBC_2_17[:7]), "truncated or malformed ELF"),
+            (self.binary("relr", elf([("libc.so.6", [("GLIBC_2.17", 0), ("GLIBC_ABI_DT_RELR", 0)])])),
+             "GLIBC_ABI_DT_RELR is not a version number"),
+            (str(Path(self.tmp.name) / "absent"), "No such file"),
+        ]
+        for path, problem in cases:
+            proc = self.gate(path)
+            self.assertEqual(proc.returncode, 1, path)
+            self.assertIn(problem, proc.stderr)
+
+    def test_the_release_build_runs_the_gate_on_every_glibc_target(self):
+        release = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+        step = re.search(
+            r"- name: Check the glibc floor\n\s+if: (.+)\n(?:\s+#.*\n)*"
+            r"\s+run: python3 scripts/check-glibc-floor\.py target/\$\{\{ matrix\.target \}\}/release/socket-patch\n",
+            release)
+        self.assertIsNotNone(step, "release.yml has no glibc floor step")
+        suffixes = tuple(re.findall(r"endsWith\(matrix\.target, '([^']+)'\)", step.group(1)))
+        for target, info in wheels.TARGETS.items():
+            self.assertEqual(target.endswith(suffixes), "manylinux_arch" in info, target)
+        # The step sits in the build job, which the tag job waits for.
+        self.assertLess(release.index("Check the glibc floor"), release.index("\n  tag:\n"))
+
+    def test_no_binary_named_is_a_usage_error(self):
+        proc = self.gate()
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("usage: check-glibc-floor.py", proc.stderr)
 
 
 def release_archives(directory, skip=()):

@@ -141,17 +141,45 @@ jobs:
           python3 scripts/build-pypi-wheels.py --version "$VERSION" --artifacts artifacts --dist dist
           ls -l dist
 
+      - name: Set up Python for the smoke test (attempt 1)
+        # Two attempts with a capped download, as in ci.yml. This runs
+        # after the release is tagged, so a failed fetch of the Python
+        # build would leave the release without wheels until a retry.
+        id: setup-python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        timeout-minutes: 4
+        continue-on-error: true
+        with:
+          python-version: '3.12.10' # exact (scripts/check-tool-pins.py)
+
+      - name: Set up Python for the smoke test (attempt 2)
+        if: steps.setup-python.outcome != 'success'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        timeout-minutes: 4
+        with:
+          python-version: '3.12.10' # exact (scripts/check-tool-pins.py)
+
       - name: Smoke-test this runner's wheel
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          # Unpack the wheel for this runner (x86_64 glibc) the way pip
-          # lays it out and run the launcher: it must find the binary, make
-          # it executable and hand over to it, and the binary must be the
-          # release's version.
-          mkdir smoke
-          python3 -m zipfile -e dist/socket_patch-"$VERSION"-py3-none-manylinux_*_x86_64*.whl smoke
-          REPORTED="$(PYTHONPATH=smoke python3 -c 'import socket_patch; socket_patch.main()' --version)"
+          # Install the wheel for this runner (x86_64 glibc) with pip, as a
+          # user does, and nothing from the network.
+          python3 -m venv smoke
+          smoke/bin/python -m pip install --quiet --no-index --no-deps \
+            dist/socket_patch-"$VERSION"-py3-none-manylinux_*_x86_64*.whl
+          # pip must install the binary executable for everyone: 4.0.0's
+          # wheels lost the bit, so a root install could not be run by
+          # another user. Checked before the launcher runs, because the
+          # launcher repairs the bit for the file's owner.
+          BINARY="$(smoke/bin/python -c 'import os, socket_patch; print(os.path.join(os.path.dirname(socket_patch.__file__), "bin", "socket-patch"))')"
+          if [ -z "$(find "$BINARY" -perm -111)" ]; then
+            echo "::error::pip installed $(stat -c '%A %n' "$BINARY") without its execute bits"
+            exit 1
+          fi
+          # The console script must hand over to the binary, and the binary
+          # must be the release's version.
+          REPORTED="$(smoke/bin/socket-patch --version)"
           echo "$REPORTED"
           if [ "$REPORTED" != "socket-patch ${VERSION}" ]; then
             echo "::error::the wheel's binary reports '${REPORTED}', expected 'socket-patch ${VERSION}'"

@@ -6596,6 +6596,11 @@ Prebuilt binaries are published for:
 | Windows | x86_64, ARM64, i686 |
 | Android | ARM64 |
 
+Linux binaries come in two builds per architecture. The glibc build starts on
+glibc 2.17 (RHEL 7) and later from 5.2.1; the x86_64, ARM64 and i686 builds of
+5.2.0 need glibc 2.18. The musl build is statically linked and needs no libc
+on the system.
+
 ## Existing project patches
 
 Socket Patch treats declared project patches as a separate source of ownership.
