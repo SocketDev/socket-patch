@@ -29,8 +29,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
-use socket_patch_core::manifest::operations::{read_manifest, remove_manifest_records};
-use socket_patch_core::manifest::schema::PatchManifest;
+use socket_patch_core::manifest::operations::{manifest_record_uuids, remove_manifest_records};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::patch::redirect::RewriteResult;
 use socket_patch_core::utils::purl_key::PurlKey;
@@ -49,9 +48,9 @@ pub(in crate::commands::scan) const CLEANUP_FAILED: &str = "hosted_manifest_clea
 pub(super) struct Dropped {
     /// What it removed (on a dry run: would remove), or why it could not.
     pub(super) warning: Option<RunWarning>,
-    /// The manifest, as the user names it, when this run rewrote it: a
-    /// file to commit with the lockfiles.
-    pub(super) rewritten: Option<String>,
+    /// The manifest, as the user names it, and how many records went,
+    /// when this run rewrote it: a file to commit with the lockfiles.
+    pub(super) rewritten: Option<(String, usize)>,
 }
 
 /// The pins whose superseded records go, as `(purl, uuid)`: every pin the
@@ -84,23 +83,41 @@ pub(super) fn superseding_pins<'a>(
         .collect()
 }
 
-/// The manifest keys to remove, sorted: every record of a package release
-/// the run confirmed hosted that names another patch than the pin.
-/// `pinned` is [`superseding_pins`]. Releases are compared as [`PurlKey`],
-/// so a release variant's record goes with its release: the rule
-/// `rollback` and `remove` apply to a superseded record.
-fn records_to_drop(manifest: &PatchManifest, pinned: &[(&str, &str)]) -> Vec<String> {
+/// The manifest keys to remove, sorted: the records of a package release
+/// the run confirmed hosted that name another patch than the pin.
+/// `records` is the manifest's `(purl, uuid)` list, `pinned` is
+/// [`superseding_pins`].
+///
+/// A record goes when no patch its release is pinned through is its own
+/// (releases compared as [`PurlKey`], which is how a gem's platform builds
+/// and the patch the lock names all count for one release), and then:
+///
+/// - a record of the release as a whole (no qualifier) goes;
+/// - a record of one release variant (`?artifact_id=…`, `?platform=…`)
+///   goes only when that same variant is pinned. Each variant has a patch
+///   of its own, so a pin of another variant, or of the release as a
+///   whole, does not show that this record's patch was replaced: it may be
+///   the current patch of a build the lockfile does not list. `apply`
+///   leaves such a record out of its run when the pin supersedes it.
+fn records_to_drop(records: &[(String, String)], pinned: &[(&str, &str)]) -> Vec<String> {
     let mut patches: HashMap<PurlKey, Vec<&str>> = HashMap::new();
     for (purl, uuid) in pinned {
         patches.entry(PurlKey::new(purl)).or_default().push(uuid);
     }
-    let mut keys: Vec<String> = manifest
-        .patches
+    let is_variant = |purl: &str| purl.contains(['?', '#']);
+    let variant_pinned = |purl: &str| {
+        let variant = PurlKey::qualified(purl);
+        pinned
+            .iter()
+            .any(|(pin, _)| PurlKey::qualified(pin) == variant)
+    };
+    let mut keys: Vec<String> = records
         .iter()
-        .filter(|(purl, record)| {
+        .filter(|(purl, uuid)| {
             patches
                 .get(&PurlKey::new(purl))
-                .is_some_and(|uuids| !uuids.contains(&record.uuid.as_str()))
+                .is_some_and(|uuids| !uuids.contains(&uuid.as_str()))
+                && (!is_variant(purl) || variant_pinned(purl))
         })
         .map(|(purl, _)| purl.clone())
         .collect();
@@ -184,13 +201,22 @@ fn dropped_detail(shown: &str, dropped: &[String], emptied: bool, dry_run: bool)
 /// from missing). Best-effort: a manifest that cannot be read or rewritten
 /// keeps its records and is a warning, never a run error.
 ///
+/// Only the scanned project's own manifest, `<--cwd>/.socket/manifest.json`,
+/// is touched. A `--manifest-path` elsewhere may be one file several
+/// scanned projects share (each is scanned with its own `--cwd` and under
+/// its own apply lock): a pin in one project says nothing about the copy
+/// another still patches from that record, so such a manifest is left as
+/// it is.
+///
+/// The records are read as JSON, not through the schema: a field this
+/// version does not know, on this record or another, does not stop the
+/// removal.
+///
 /// `after`: a discovery that describes the lockfiles as the run leaves
 /// them, when the run already has one; without it they are walked here,
 /// and only when the manifest holds a record to drop ([`deciding_pins`]).
 /// `locked`: the run holds the apply lock, without which a wet run writes
-/// nothing. The manifest is `--cwd`'s own: `scan` and `get` refuse a
-/// hosted run with a `--manifest-path` in another project
-/// (`foreign_manifest_conflict`).
+/// nothing.
 async fn drop_superseded_records(
     common: &GlobalArgs,
     pinned: &[(&str, &str)],
@@ -205,9 +231,12 @@ async fn drop_superseded_records(
         return Dropped::default();
     }
     let manifest_path = common.resolved_manifest_path();
+    if manifest_path != own_manifest_path(common) {
+        return Dropped::default();
+    }
     let shown = shown(common, &manifest_path);
-    let manifest = match read_manifest(&manifest_path).await {
-        Ok(Some(manifest)) => manifest,
+    let records = match manifest_record_uuids(&manifest_path).await {
+        Ok(Some(records)) => records,
         Ok(None) => return Dropped::default(),
         Err(e) => {
             return failed(format!(
@@ -216,7 +245,7 @@ async fn drop_superseded_records(
             ));
         }
     };
-    if records_to_drop(&manifest, pinned).is_empty() {
+    if records_to_drop(&records, pinned).is_empty() {
         return Dropped::default();
     }
     // Only now the lockfile walk, when no discovery already made describes
@@ -230,11 +259,11 @@ async fn drop_superseded_records(
             &fresh
         }
     };
-    let dropped = records_to_drop(&manifest, &deciding_pins(pinned, after));
+    let dropped = records_to_drop(&records, &deciding_pins(pinned, after));
     if dropped.is_empty() {
         return Dropped::default();
     }
-    let mut emptied = dropped.len() == manifest.patches.len();
+    let mut emptied = dropped.len() == records.len();
     if !common.dry_run {
         // As JSON, not through the schema: the records that stay keep
         // every value the file had, so the change is a removal alone.
@@ -253,8 +282,13 @@ async fn drop_superseded_records(
             RECORD_DROPPED,
             dropped_detail(&shown, &dropped, emptied, common.dry_run),
         )),
-        rewritten: (!common.dry_run).then_some(shown),
+        rewritten: (!common.dry_run).then_some((shown, dropped.len())),
     }
+}
+
+/// The scanned project's own manifest: the default path under `--cwd`.
+fn own_manifest_path(common: &GlobalArgs) -> std::path::PathBuf {
+    common.cwd.join(".socket").join("manifest.json")
 }
 
 /// [`drop_superseded_records`] behind a `Box`, so its frame stays off the
@@ -272,30 +306,17 @@ pub(super) fn boxed_drop_superseded_records<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use socket_patch_core::manifest::schema::PatchRecord;
 
     const PINNED: &str = "11111111-1111-4111-8111-111111111111";
     const REPLACED: &str = "22222222-2222-4222-8222-222222222222";
     const ANCHOR: &str = "33333333-3333-4333-8333-333333333333";
     const FOREIGN: &str = "44444444-4444-4444-8444-444444444444";
 
-    fn manifest(records: &[(&str, &str)]) -> PatchManifest {
-        let mut manifest = PatchManifest::new();
-        for (purl, uuid) in records {
-            manifest.patches.insert(
-                (*purl).to_string(),
-                PatchRecord {
-                    uuid: (*uuid).to_string(),
-                    exported_at: String::new(),
-                    files: HashMap::new(),
-                    vulnerabilities: HashMap::new(),
-                    description: String::new(),
-                    license: String::new(),
-                    tier: "free".to_string(),
-                },
-            );
-        }
-        manifest
+    fn manifest(records: &[(&str, &str)]) -> Vec<(String, String)> {
+        records
+            .iter()
+            .map(|(purl, uuid)| ((*purl).to_string(), (*uuid).to_string()))
+            .collect()
     }
 
     fn pinned<'a>(purls: &[&'a str]) -> Vec<(&'a str, &'a str)> {
@@ -322,15 +343,24 @@ mod tests {
         assert!(records_to_drop(&manifest, &[]).is_empty());
     }
 
+    /// A record of the release as a whole goes with any pin of the
+    /// release. A record of one variant goes only when that variant is the
+    /// one pinned: a pin of another variant, or of the release as a whole,
+    /// does not show that the record's own patch was replaced.
     #[test]
-    fn a_release_variant_record_goes_with_its_release() {
+    fn a_variant_record_goes_only_when_its_own_variant_is_pinned() {
         let manifest = manifest(&[
             ("pkg:pypi/typing_extensions@4.0.0?artifact_id=abc", REPLACED),
+            ("pkg:pypi/six@1.16.0?artifact_id=wheel", REPLACED),
+            ("pkg:pypi/six@1.16.0?artifact_id=sdist", REPLACED),
             ("pkg:gem/padlock@1.2.0", REPLACED),
+            ("pkg:gem/padlock@1.2.0?platform=x86_64-linux", REPLACED),
+            ("pkg:gem/padlock@1.2.0?platform=java", REPLACED),
             ("pkg:gem/kept@1.2.0", PINNED),
         ]);
         let pins = pinned(&[
             "pkg:pypi/typing-extensions@4.0.0",
+            "pkg:pypi/six@1.16.0?artifact_id=wheel",
             "pkg:gem/padlock@1.2.0?platform=x86_64-linux",
             "pkg:gem/kept@1.2.0?platform=x86_64-linux",
         ]);
@@ -338,7 +368,8 @@ mod tests {
             records_to_drop(&manifest, &pins),
             [
                 "pkg:gem/padlock@1.2.0",
-                "pkg:pypi/typing_extensions@4.0.0?artifact_id=abc"
+                "pkg:gem/padlock@1.2.0?platform=x86_64-linux",
+                "pkg:pypi/six@1.16.0?artifact_id=wheel",
             ]
         );
     }
@@ -391,6 +422,54 @@ mod tests {
             superseding_pins(&gem, &rewrite),
             [(gem[0].0.as_str(), PINNED), (gem[0].0.as_str(), ANCHOR)]
         );
+    }
+
+    /// A pin decides only while the lockfile walk attests it: one the walk
+    /// withholds (its own lock installs an unpatched copy of the release
+    /// beside it) or marks as bypassed leaves the record in place.
+    #[test]
+    fn a_pin_the_lockfile_walk_does_not_attest_decides_nothing() {
+        use socket_patch_core::vex::discover::{PatchedRef, Unattested, UnattestedKind};
+
+        const PURL: &str = "pkg:npm/left-pad@1.3.0";
+        let hosted_ref = || {
+            PatchedRef::hosted(
+                PURL.to_string(),
+                PINNED.to_string(),
+                "package-lock.json",
+                None,
+                None,
+                false,
+            )
+        };
+        let pinned = [(PURL, PINNED)];
+
+        let attested = Discovery {
+            refs: vec![hosted_ref()],
+            ..Discovery::default()
+        };
+        assert_eq!(deciding_pins(&pinned, &attested), pinned);
+
+        // Withheld: the walk reads the pin but keeps it out of `refs`.
+        assert!(deciding_pins(&pinned, &Discovery::default()).is_empty());
+
+        let bypassed = Discovery {
+            refs: vec![hosted_ref()],
+            unattested: vec![Unattested {
+                purl: PURL.to_string(),
+                uuid: PINNED.to_string(),
+                file: "npm-shrinkwrap.json".into(),
+                detail: String::new(),
+                kind: UnattestedKind::NpmShrinkwrapOnly,
+            }],
+            ..Discovery::default()
+        };
+        assert!(deciding_pins(&pinned, &bypassed).is_empty());
+
+        // A release pinned through two patches stays whole when the walk
+        // attests either of them.
+        let both = [(PURL, PINNED), (PURL, ANCHOR)];
+        assert_eq!(deciding_pins(&both, &attested), both);
     }
 
     #[test]

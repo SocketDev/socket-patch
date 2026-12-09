@@ -156,9 +156,10 @@ pub(crate) fn next_steps_restored() -> Vec<String> {
 /// agent-mode manifest (it removed a record a hosted pin superseded): the
 /// commit alone, since the lockfiles and the installed packages are as
 /// they were.
-pub(crate) fn next_steps_manifest_record_removed(manifest: &str) -> Vec<String> {
+pub(crate) fn next_steps_manifest_record_removed(manifest: &str, removed: usize) -> Vec<String> {
     numbered_next_steps(&[format!(
-        "Commit {manifest}: this run removed a record from it."
+        "Commit {manifest}: this run removed {} from it.",
+        plural(removed, "record", "records")
     )])
 }
 

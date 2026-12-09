@@ -120,6 +120,53 @@ pub async fn write_manifest(
     crate::utils::fs::atomic_write_bytes_preserving_mode(path, content.as_bytes()).await
 }
 
+/// The manifest at `path` as a JSON document, with the text it was read
+/// from. `Ok(None)` when there is no file; `InvalidData` when it is not a
+/// JSON object holding a `patches` object.
+async fn read_manifest_document(
+    path: &Path,
+) -> Result<Option<(String, serde_json::Value)>, std::io::Error> {
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    let text = match crate::utils::fs::read_regular_to_string(path).await {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let document: serde_json::Value = serde_json::from_str(crate::formats::text::strip_bom(&text))
+        .map_err(|e| invalid(e.to_string()))?;
+    if !document
+        .get("patches")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(invalid("the manifest has no `patches` object".to_string()));
+    }
+    Ok(Some((text, document)))
+}
+
+/// The `(purl, uuid)` of every record of the manifest at `path`, in the
+/// file's order, read as JSON and not through the schema: a record this
+/// version's schema rejects is still listed, and one without a `uuid`
+/// string is left out. For a caller that only decides which records to
+/// take out ([`remove_manifest_records`]), which a field it does not know
+/// on some other record must not stop. `Ok(None)` when there is no
+/// manifest; `InvalidData` as [`remove_manifest_records`].
+pub async fn manifest_record_uuids(
+    path: impl AsRef<Path>,
+) -> Result<Option<Vec<(String, String)>>, std::io::Error> {
+    let Some((_, document)) = read_manifest_document(path.as_ref()).await? else {
+        return Ok(None);
+    };
+    let records = document["patches"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(purl, record)| {
+            Some((purl.clone(), record.get("uuid")?.as_str()?.to_string()))
+        })
+        .collect();
+    Ok(Some(records))
+}
+
 /// Remove the records `purls` name from the manifest at `path`, and change
 /// nothing else in it. Returns whether the manifest holds no patch any more.
 ///
@@ -132,29 +179,45 @@ pub async fn write_manifest(
 /// whose change must be a removal and nothing else (one a reviewer, or a
 /// service that accepts only removals from this file, checks) uses this.
 ///
+/// What is kept is each value as JSON, not the file's bytes: the document
+/// is written back as two-space JSON, with the file's byte-order mark and
+/// final newline when it had them, so a file formatted otherwise is
+/// reformatted, and a number or string escape may be spelled differently.
+///
 /// A manifest that is not a JSON object with a `patches` object is
-/// `InvalidData`; a purl the manifest does not hold is ignored. The write
-/// is atomic and keeps the file's mode, as [`write_manifest`]'s.
+/// `InvalidData`, a missing one `NotFound`; a purl the manifest does not
+/// hold is ignored. The write is atomic and keeps the file's mode, as
+/// [`write_manifest`]'s.
 pub async fn remove_manifest_records(
     path: impl AsRef<Path>,
     purls: &[String],
 ) -> Result<bool, std::io::Error> {
     let path = path.as_ref();
     let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
-    let text = crate::utils::fs::read_regular_to_string(path).await?;
-    let mut document: serde_json::Value =
-        serde_json::from_str(crate::formats::text::strip_bom(&text))
-            .map_err(|e| invalid(e.to_string()))?;
-    let patches = document
+    let Some((text, mut document)) = read_manifest_document(path).await? else {
+        return Err(std::io::ErrorKind::NotFound.into());
+    };
+    let Some(patches) = document
         .get_mut("patches")
         .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| invalid("the manifest has no `patches` object".to_string()))?;
+    else {
+        return Err(invalid("the manifest has no `patches` object".to_string()));
+    };
     for purl in purls {
         // `shift_remove`: the records that stay keep their order.
         patches.shift_remove(purl);
     }
     let emptied = patches.is_empty();
-    let content = serde_json::to_string_pretty(&document).map_err(|e| invalid(e.to_string()))?;
+    let body = serde_json::to_string_pretty(&document).map_err(|e| invalid(e.to_string()))?;
+    let (bom, _) = crate::formats::text::split_bom(&text);
+    let newline = if text.ends_with("\r\n") {
+        "\r\n"
+    } else if text.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    let content = format!("{bom}{body}{newline}");
     crate::utils::fs::atomic_write_bytes_preserving_mode(path, content.as_bytes()).await?;
     Ok(emptied)
 }
@@ -555,6 +618,51 @@ mod tests {
         );
     }
 
+    /// A byte-order mark and a final newline stay, and the records are
+    /// listed without the schema: one it rejects is listed, one with no
+    /// uuid is not.
+    #[tokio::test]
+    async fn remove_manifest_records_keeps_the_bom_and_the_final_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        assert!(manifest_record_uuids(&path).await.unwrap().is_none());
+        let body = serde_json::json!({
+            "patches": {
+                "pkg:npm/a@1.0.0": { "uuid": "u-a", "fromANewerRelease": {} },
+                "pkg:npm/b@1.0.0": { "uuid": 7 },
+                "pkg:npm/c@1.0.0": { "uuid": "u-c" }
+            }
+        });
+        let text = format!(
+            "\u{feff}{}\r\n",
+            serde_json::to_string_pretty(&body).unwrap()
+        );
+        tokio::fs::write(&path, &text).await.unwrap();
+        assert!(read_manifest(&path).await.is_err(), "the schema rejects it");
+        assert_eq!(
+            manifest_record_uuids(&path).await.unwrap().unwrap(),
+            [
+                ("pkg:npm/a@1.0.0".to_string(), "u-a".to_string()),
+                ("pkg:npm/c@1.0.0".to_string(), "u-c".to_string()),
+            ]
+        );
+
+        let gone = ["pkg:npm/c@1.0.0".to_string()];
+        assert!(!remove_manifest_records(&path, &gone).await.unwrap());
+        let mut expected = body.clone();
+        expected["patches"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("pkg:npm/c@1.0.0");
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            format!(
+                "\u{feff}{}\r\n",
+                serde_json::to_string_pretty(&expected).unwrap()
+            )
+        );
+    }
+
     #[tokio::test]
     async fn remove_manifest_records_refuses_a_document_without_patches() {
         let dir = tempfile::tempdir().unwrap();
@@ -562,6 +670,8 @@ mod tests {
         for text in ["[]", "{\"patches\": []}", "not json"] {
             tokio::fs::write(&path, text).await.unwrap();
             let err = remove_manifest_records(&path, &[]).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{text}");
+            let err = manifest_record_uuids(&path).await.unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{text}");
             assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), text);
         }

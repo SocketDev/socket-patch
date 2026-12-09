@@ -3128,7 +3128,10 @@ async fn run_redirect_selected_untracked(
                     &commit_files,
                     &rewrite.edits,
                     !takeover_migrated.is_empty(),
-                    manifest_dropped.rewritten.as_deref(),
+                    manifest_dropped
+                        .rewritten
+                        .as_ref()
+                        .map(|(path, removed)| (path.as_str(), *removed)),
                     gem_refreshed.copies(),
                 )
             };
@@ -3957,13 +3960,15 @@ fn format_next_steps(
     files: &[String],
     edits: &[socket_patch_core::patch::redirect::FileEdit],
     vendored_removed: bool,
-    manifest: Option<&str>,
+    manifest: Option<(&str, usize)>,
     gem_copies: GemCopies,
 ) -> Vec<String> {
     if files.is_empty() && !vendored_removed {
         // The lockfiles and the installed packages are as they were: the
         // commit alone.
-        return manifest.map_or_else(Vec::new, crate::ui::next_steps_manifest_record_removed);
+        return manifest.map_or_else(Vec::new, |(path, removed)| {
+            crate::ui::next_steps_manifest_record_removed(path, removed)
+        });
     }
     let mut commit: Vec<String> = Vec::new();
     if vendored_removed {
@@ -3972,7 +3977,7 @@ fn format_next_steps(
         );
     }
     // Ahead of the lockfiles, so a long list never folds it into "N more".
-    commit.extend(manifest.map(str::to_string));
+    commit.extend(manifest.map(|(path, _)| path.to_string()));
     commit.extend(files.iter().cloned());
     let npm = files
         .iter()

@@ -266,6 +266,34 @@ async fn a_pin_the_lockfile_walk_does_not_read_keeps_the_record() {
     assert_eq!(std::fs::read(&manifest).unwrap(), before);
 }
 
+/// Only the scanned project's own manifest is rewritten. A manifest named
+/// with `--manifest-path` outside the project's `.socket/` may be shared
+/// by several scanned projects, and a pin in one says nothing about the
+/// copy another still patches from the record.
+#[tokio::test]
+async fn a_manifest_named_elsewhere_keeps_its_records() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let own = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let shared = root.join("patches.json");
+    std::fs::rename(&own, &shared).unwrap();
+    let before = std::fs::read(&shared).unwrap();
+
+    let shared_arg = shared.to_string_lossy().into_owned();
+    let (code, doc) = scan_hosted_json(
+        root,
+        &server.uri(),
+        &[ORIGIN[0], ORIGIN[1], "--manifest-path", &shared_arg],
+        &[],
+    );
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(pinned(root), "{doc:#}");
+    assert!(!all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
+    assert_eq!(std::fs::read(&shared).unwrap(), before);
+}
+
 /// A record of the very patch the run pins stays, byte for byte: `apply`
 /// finds that patch in the installed copy, and it is the project's local
 /// copy of the pinned patch's record.
@@ -526,7 +554,7 @@ async fn the_human_run_warns_and_names_the_manifest_among_the_files_to_commit() 
     assert_eq!(code, 0, "stdout=\n{stdout}\nstderr=\n{stderr}");
     assert!(
         stdout.contains(
-            "Next steps:\n  1. Commit .socket/manifest.json: this run removed a record from it.\n"
+            "Next steps:\n  1. Commit .socket/manifest.json: this run removed 1 record from it.\n"
         ),
         "stdout=\n{stdout}"
     );
