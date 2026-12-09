@@ -390,30 +390,12 @@ socket-patch repair
 ```
 
 Commit `.socket/blobs/` afterwards. `repair` leaves `.socket/blob/` as it is; delete
-that folder once `socket-patch apply --offline` runs without the warning. Neither
-command reads the folder for a record whose package is vendored: the committed
-artifact is the patch, so `apply` needs none of that record's files and `repair`
-copies none.
-
-A project set up that long ago may also hold patches that Socket has since replaced.
-`socket-patch scan` updates those. It stores files only for the patches it replaces,
-so run `repair` as well.
-
-Patch files are kept in `.socket/blobs/`. A project that has them committed under
-`.socket/blob/`, an older folder name, keeps working: `apply` reads the files it needs
-from there, with `--offline` too, and warns on each run until `.socket/blobs/` holds
-them. `repair` copies them there, without the network:
-
-```sh
-socket-patch repair
-```
-
-Commit `.socket/blobs/` afterwards. `repair` leaves `.socket/blob/` as it is; delete
 that folder once `socket-patch apply --offline` runs without the warning. `repair`
 copies the files of every record in the manifest, including a record whose package is
 vendored. That is the one case in which `repair` puts patch files in `.socket/blobs/`
 for a vendored package: it downloads none for it, because the committed artifact is
-the patch.
+the patch. `apply` reads such a record's files only in a `--global` run, which patches
+copies the project's vendored artifact does not cover.
 
 A project set up that long ago may also hold patches that Socket has since replaced.
 `socket-patch scan` updates those. It stores files only for the patches it replaces,
@@ -456,7 +438,9 @@ the record has nothing to apply to. `apply` skips it with a warning and still ex
 sync. The warning names both patches and the lockfile. To clear it, delete the
 record's entry from `.socket/manifest.json`; `rollback` and `remove` would take the
 hosted patch out of the lockfile as well. A record whose own patch is the one the
-lockfile pins applies as before.
+lockfile pins applies as before. So does a record beside a pin that may not decide
+what is installed (one `vex` would not attest), and a record of one platform build
+of a gem.
 
 Deno uses agent mode. Cargo agent patches can affect a shared registry cache; so
 do Maven ones in `~/.m2` and the Coursier and Ivy caches sbt, Mill and

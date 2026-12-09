@@ -438,6 +438,32 @@ fn a_pin_beside_a_bundled_copy_of_the_release_supersedes_nothing() {
     );
 }
 
+/// A pin a build may bypass supersedes nothing either. npm 12 does not
+/// read a shrinkwrap that has no `package-lock.json` beside it and
+/// installs the package from the registry, so the record may still have
+/// that copy to patch: it applies as it did before.
+#[test]
+fn a_pin_only_a_shrinkwrap_holds_supersedes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (left_pad, _) = project(tmp.path(), &hosted_url(HOSTED), MM_BEFORE, true);
+    stage_blob(tmp.path(), &git_sha256(RECORDED_AFTER), RECORDED_AFTER);
+    std::fs::rename(
+        tmp.path().join("package-lock.json"),
+        tmp.path().join("npm-shrinkwrap.json"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    assert!(
+        !stdout.contains("superseded_by_hosted"),
+        "exit {code}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&left_pad).unwrap(),
+        RECORDED_AFTER,
+        "exit {code}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
 /// A refused run names the superseded record as well, `--check` included:
 /// the record beside it is why the run is refused, not this one.
 #[test]

@@ -24,6 +24,7 @@ use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::utils::purl::normalize_purl;
 use socket_patch_core::utils::purl_key::PurlKey;
+use socket_patch_core::vex::discover::PatchedRef;
 
 use crate::args::GlobalArgs;
 use crate::json_envelope::{PatchAction, PatchEvent, RunWarning};
@@ -118,7 +119,7 @@ pub(crate) fn classify(
 ) -> Vec<Superseded> {
     let mut superseded: Vec<Superseded> = superseded_by_hosted(manifest, pins)
         .into_iter()
-        .filter(|(purl, _)| common.purl_ecosystem_selected(purl))
+        .filter(|(purl, _)| common.purl_ecosystem_selected(purl) && !is_gem_platform_build(purl))
         .filter_map(|(purl, hosted_uuid)| {
             let key = PurlKey::new(&purl);
             let pin = pins
@@ -135,6 +136,19 @@ pub(crate) fn classify(
         .collect();
     superseded.sort_by(|a, b| a.purl.cmp(&b.purl));
     superseded
+}
+
+/// Whether `purl` is a record of one platform build of a gem
+/// (`pkg:gem/…?platform=…`). Each build of a fix has a patch of its own,
+/// while the lockfile names one patch for the gem (the fix's source
+/// patch), so the uuids differ also when the pin is the record's own fix.
+/// Nothing on disk tells the two cases apart: such a record is never
+/// called superseded here, and applies as it did before.
+fn is_gem_platform_build(purl: &str) -> bool {
+    purl.starts_with("pkg:gem/")
+        && purl.split_once('?').is_some_and(|(_, qualifiers)| {
+            qualifiers.split('&').any(|q| q.starts_with("platform="))
+        })
 }
 
 /// The records of `manifest` that a hosted pin of the project's lockfiles
@@ -170,10 +184,22 @@ pub(crate) async fn detect(common: &GlobalArgs, manifest: &PatchManifest) -> Vec
     }
     // Only the pins that decide the install: not one with an unpatched
     // copy of the release installed beside it, nor a lock entry the
-    // package manager's next resolve drops (`Discovery::shadowed`). A
-    // record beside such a pin may still have a copy to patch.
+    // package manager's next resolve drops (`Discovery::shadowed`), nor
+    // one whose wiring a build may bypass (`Discovery::unattested`: a
+    // shrinkwrap npm 12 does not read, a `deno.lock` beside the npm lock).
+    // A record beside such a pin may still have a copy to patch.
     let discovery = super::discover_wiring(common, &root).await;
-    classify(common, manifest, &HostedPin::from_refs(&discovery.refs))
+    let decides = |r: &&PatchedRef| {
+        !discovery
+            .unattested
+            .iter()
+            .any(|mark| mark.uuid == r.uuid && PurlKey::same(&mark.purl, &r.purl))
+    };
+    classify(
+        common,
+        manifest,
+        &HostedPin::from_refs(discovery.refs.iter().filter(decides)),
+    )
 }
 
 /// A file larger than this is not searched: no lockfile is this large.
@@ -212,21 +238,29 @@ fn patch_server_hosts(common: &GlobalArgs) -> Vec<String> {
     hosts
 }
 
-/// Whether a file directly in `root` names one of `hosts`. A hosted pin is
-/// a URL on a patch server, written in the project's lockfile or beside it
-/// (`.npmrc`, `Gemfile`, `pyproject.toml`), so a project none of whose own
-/// files names one is taken to have no pin. The bytes are only searched,
-/// a chunk at a time and without regard to letter case: no file is parsed
-/// or held whole, and nothing outside `root` or below it is opened. A pin
-/// written only in a file below `root` (a Rush `common/config/rush/` lock,
-/// a workspace member's own lockfile) is therefore not seen, and its record
-/// applies as it did before this module existed.
+/// Whether a file directly in `root`, or hosted Gradle's index under its
+/// `.socket/`, names one of `hosts`. A hosted pin is a URL on a patch
+/// server, written in the project's lockfile or beside it (`.npmrc`,
+/// `Gemfile`, `pyproject.toml`), so a project none of whose own files
+/// names one is taken to have no pin. The bytes are only searched, a chunk
+/// at a time and without regard to letter case: no file is parsed or held
+/// whole, and nothing else outside `root` or below it is opened. A pin
+/// written only in another file below `root` (a Rush `common/config/rush/`
+/// lock, a workspace member's own lockfile, a Maven parent pom in a
+/// subdirectory) is therefore not seen, and its record applies as it did
+/// before this module existed.
 fn names_a_patch_server(root: &std::path::Path, hosts: &[String]) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
     };
-    entries.filter_map(Result::ok).any(|entry| {
-        let path = entry.path();
+    // Hosted Gradle keeps its URLs in an index of its own under
+    // `.socket/`; the root settings file only applies a script from there.
+    let gradle_index = root.join(socket_patch_core::patch::redirect::gradle::HOSTED_INDEX_REL);
+    let entries = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .chain(std::iter::once(gradle_index));
+    entries.into_iter().any(|path| {
         // Through a link, as the lockfile readers read it.
         let searched = std::fs::metadata(&path)
             .is_ok_and(|meta| meta.is_file() && meta.len() <= SEARCHED_FILE_LIMIT);
@@ -243,8 +277,10 @@ fn names_a_host(mut file: impl std::io::Read, hosts: &[String]) -> bool {
     let mut held = 0;
     loop {
         let read = match file.read(&mut window[held..]) {
-            Ok(0) | Err(_) => return false,
+            Ok(0) => return false,
             Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
         };
         let filled = held + read;
         window[held..filled].make_ascii_lowercase();
@@ -431,6 +467,50 @@ mod tests {
             .starts_with("pkg:npm/left-pad@1.3.0: The hosted patch 22222222"));
     }
 
+    /// A record of one platform build of a gem has its build's patch,
+    /// while the lockfile names the fix's source patch: the uuids differ
+    /// also when the pin is the record's own fix, so it is never called
+    /// superseded. A gem record without a platform is judged as any other.
+    #[test]
+    fn a_platform_build_record_of_a_gem_is_never_superseded() {
+        let manifest = manifest(&[
+            ("pkg:gem/nokogiri@1.18.10?platform=arm64-darwin", RECORDED),
+            ("pkg:gem/rack@3.1.0", RECORDED),
+        ]);
+        let pins = [
+            pin("pkg:gem/nokogiri@1.18.10", HOSTED),
+            pin("pkg:gem/rack@3.1.0", HOSTED),
+        ];
+        let found = classify(&common(&[]), &manifest, &pins);
+        assert_eq!(
+            found.iter().map(|s| s.purl.as_str()).collect::<Vec<_>>(),
+            ["pkg:gem/rack@3.1.0"]
+        );
+        assert!(is_gem_platform_build("pkg:gem/a@1?x=1&platform=java"));
+        assert!(!is_gem_platform_build("pkg:npm/a@1?platform=java"));
+        assert!(!is_gem_platform_build("pkg:gem/platform=a@1"));
+    }
+
+    /// Hosted Gradle writes its URLs to an index under `.socket/`, not to
+    /// a file directly in the project.
+    #[test]
+    fn the_gradle_hosted_index_is_searched_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = patch_server_hosts(&common(&[]));
+        std::fs::write(
+            tmp.path().join("settings.gradle"),
+            "apply from: '.socket/gradle/socket-hosted.settings.gradle'\n",
+        )
+        .unwrap();
+        assert!(!names_a_patch_server(tmp.path(), &hosts));
+        let index = tmp
+            .path()
+            .join(socket_patch_core::patch::redirect::gradle::HOSTED_INDEX_REL);
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::write(&index, "g:a:1.0\thttps://patch.socket.dev/patch/maven/x\n").unwrap();
+        assert!(names_a_patch_server(tmp.path(), &hosts));
+    }
+
     #[test]
     fn a_patch_server_is_looked_for_in_the_projects_own_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -500,6 +580,25 @@ mod tests {
             assert!(names_a_host(OneByte(&text), &hosts), "split {split}");
             assert!(names_a_host(&text[..], &hosts), "split {split}");
         }
+    }
+
+    /// A read that was interrupted is tried again, not taken for the end.
+    #[test]
+    fn an_interrupted_read_is_retried() {
+        struct Interrupted<'a>(bool, &'a [u8]);
+        impl std::io::Read for Interrupted<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.1.read(buf)
+            }
+        }
+        let hosts = ["patch.socket.dev".to_string()];
+        assert!(names_a_host(
+            Interrupted(false, b"https://patch.socket.dev/"),
+            &hosts
+        ));
     }
 
     /// A reader that yields one byte per read.
