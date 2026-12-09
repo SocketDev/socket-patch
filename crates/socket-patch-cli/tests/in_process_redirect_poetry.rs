@@ -297,6 +297,69 @@ async fn lock_only_poetry_project_redirects_attests_rescans_and_rolls_back() {
     assert_no_ledger(tmp.path());
 }
 
+/// What agent mode left: one manifest record for the wheel of the release
+/// (a PyPI record always names its artifact), at patch `uuid`.
+fn write_agent_record(root: &Path, uuid: &str) -> std::path::PathBuf {
+    let dir = root.join(".socket");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("manifest.json");
+    let manifest = serde_json::json!({ "patches": { RECORD_PURL: {
+        "uuid": uuid,
+        "exportedAt": "2026-01-01T00:00:00Z",
+        "files": { "urllib3/response.py": {
+            "beforeHash": compute_git_sha256_from_bytes(UPSTREAM),
+            "afterHash": compute_git_sha256_from_bytes(PATCHED),
+        } },
+        "vulnerabilities": {},
+        "description": "agent-mode fixture",
+        "license": "MIT",
+        "tier": "free",
+    } } });
+    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    path
+}
+
+/// The hosted scan of [`hosted_args`], with the fixture's host named as the
+/// operator's patch server so the lockfile walk attests the pin.
+fn hosted_args_on_the_fixture_host(cwd: &Path, api_url: String) -> ScanArgs {
+    let mut args = hosted_args(cwd, api_url, None);
+    args.common.patch_server_url = Some("https://patch.test".to_string());
+    args
+}
+
+/// A hosted pin names the PyPI release and the agent-mode record names one
+/// artifact of it: the record of a patch the pin replaced goes with the pin
+/// all the same, and a record of the pinned patch stays.
+#[tokio::test]
+#[serial]
+async fn a_release_pin_removes_the_artifact_record_of_a_replaced_patch() {
+    const REPLACED: &str = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a";
+    let server = MockServer::start().await;
+    mock_api(&server).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_project(tmp.path());
+    let manifest = write_agent_record(tmp.path(), REPLACED);
+    let code = run(hosted_args_on_the_fixture_host(tmp.path(), server.uri())).await;
+    assert_eq!(code, 0);
+    assert!(read(&tmp.path().join("poetry.lock")).contains(HOSTED_URL));
+    let after: serde_json::Value = serde_json::from_str(&read(&manifest)).unwrap();
+    assert_eq!(after, serde_json::json!({ "patches": {} }), "{after}");
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_project(tmp.path());
+    let manifest = write_agent_record(tmp.path(), UUID);
+    let before = read(&manifest);
+    let code = run(hosted_args_on_the_fixture_host(tmp.path(), server.uri())).await;
+    assert_eq!(code, 0);
+    assert!(read(&tmp.path().join("poetry.lock")).contains(HOSTED_URL));
+    assert_eq!(
+        read(&manifest),
+        before,
+        "a record of the pinned patch stays"
+    );
+}
+
 /// What `poetry lock --no-update` on Poetry 1.1 / 1.2 does to a redirected
 /// lock-1.1 unit: keeps `[package.source]`, drops the inserted package-level
 /// `files` line, and re-lays the `[metadata.files]` entry from the CLI's

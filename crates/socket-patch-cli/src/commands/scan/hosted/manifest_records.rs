@@ -29,6 +29,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
+use socket_patch_core::crawlers::types::Ecosystem;
 use socket_patch_core::manifest::operations::{manifest_record_uuids, remove_manifest_records};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::patch::redirect::RewriteResult;
@@ -93,18 +94,24 @@ pub(super) fn superseding_pins<'a>(
 /// and the patch the lock names all count for one release), and then:
 ///
 /// - a record of the release as a whole (no qualifier) goes;
-/// - a record of one release variant (`?artifact_id=…`, `?platform=…`)
-///   goes only when that same variant is pinned. Each variant has a patch
-///   of its own, so a pin of another variant, or of the release as a
-///   whole, does not show that this record's patch was replaced: it may be
-///   the current patch of a build the lockfile does not list. `apply`
-///   leaves such a record out of its run when the pin supersedes it.
+/// - a PyPI record goes, whichever artifact it names (`?artifact_id=…`,
+///   as every PyPI record does). A PyPI pin names the release: it points
+///   the lock's entry at one Socket artifact, so no other artifact of the
+///   release installs from that lockfile;
+/// - a record of one release variant in another ecosystem (a gem
+///   `?platform=…` build, a Maven `?classifier=…` jar) goes only when
+///   that same variant is pinned. Each variant has a patch of its own and
+///   installs beside the others, so a pin of another variant, or of the
+///   release as a whole, does not show that this record's patch was
+///   replaced: it may be the current patch of a build the lockfile does
+///   not list.
 fn records_to_drop(records: &[(String, String)], pinned: &[(&str, &str)]) -> Vec<String> {
     let mut patches: HashMap<PurlKey, Vec<&str>> = HashMap::new();
     for (purl, uuid) in pinned {
         patches.entry(PurlKey::new(purl)).or_default().push(uuid);
     }
     let is_variant = |purl: &str| purl.contains(['?', '#']);
+    let pin_covers_the_release = |purl: &str| Ecosystem::from_purl(purl) == Some(Ecosystem::Pypi);
     let variant_pinned = |purl: &str| {
         let variant = PurlKey::qualified(purl);
         pinned
@@ -117,7 +124,7 @@ fn records_to_drop(records: &[(String, String)], pinned: &[(&str, &str)]) -> Vec
             patches
                 .get(&PurlKey::new(purl))
                 .is_some_and(|uuids| !uuids.contains(&uuid.as_str()))
-                && (!is_variant(purl) || variant_pinned(purl))
+                && (!is_variant(purl) || pin_covers_the_release(purl) || variant_pinned(purl))
         })
         .map(|(purl, _)| purl.clone())
         .collect();
@@ -344,32 +351,42 @@ mod tests {
     }
 
     /// A record of the release as a whole goes with any pin of the
-    /// release. A record of one variant goes only when that variant is the
-    /// one pinned: a pin of another variant, or of the release as a whole,
-    /// does not show that the record's own patch was replaced.
+    /// release, and so does a PyPI record, whose pin names the release
+    /// whichever artifact the record names. A record of one variant in
+    /// another ecosystem goes only when that variant is the one pinned: a
+    /// pin of another variant, or of the release as a whole, does not show
+    /// that the record's own patch was replaced.
     #[test]
-    fn a_variant_record_goes_only_when_its_own_variant_is_pinned() {
+    fn a_variant_record_goes_with_its_own_variant_and_a_pypi_record_with_its_release() {
         let manifest = manifest(&[
             ("pkg:pypi/typing_extensions@4.0.0?artifact_id=abc", REPLACED),
             ("pkg:pypi/six@1.16.0?artifact_id=wheel", REPLACED),
             ("pkg:pypi/six@1.16.0?artifact_id=sdist", REPLACED),
+            ("pkg:pypi/kept@1.0.0?artifact_id=wheel", PINNED),
             ("pkg:gem/padlock@1.2.0", REPLACED),
             ("pkg:gem/padlock@1.2.0?platform=x86_64-linux", REPLACED),
             ("pkg:gem/padlock@1.2.0?platform=java", REPLACED),
             ("pkg:gem/kept@1.2.0", PINNED),
+            ("pkg:gem/whole@1.0.0?platform=java", REPLACED),
+            ("pkg:maven/g/a@1.0.0?classifier=sources", REPLACED),
         ]);
         let pins = pinned(&[
             "pkg:pypi/typing-extensions@4.0.0",
-            "pkg:pypi/six@1.16.0?artifact_id=wheel",
+            "pkg:pypi/six@1.16.0",
+            "pkg:pypi/kept@1.0.0",
             "pkg:gem/padlock@1.2.0?platform=x86_64-linux",
             "pkg:gem/kept@1.2.0?platform=x86_64-linux",
+            "pkg:gem/whole@1.0.0",
+            "pkg:maven/g/a@1.0.0",
         ]);
         assert_eq!(
             records_to_drop(&manifest, &pins),
             [
                 "pkg:gem/padlock@1.2.0",
                 "pkg:gem/padlock@1.2.0?platform=x86_64-linux",
+                "pkg:pypi/six@1.16.0?artifact_id=sdist",
                 "pkg:pypi/six@1.16.0?artifact_id=wheel",
+                "pkg:pypi/typing_extensions@4.0.0?artifact_id=abc",
             ]
         );
     }
