@@ -1153,6 +1153,17 @@ async fn refresh_stale_gems(
         Source::PatchServer(api_client)
     };
     let pass = gem_refresh::attempt(&first.gems, wanted, &source, &policy, direction).await;
+    // A replaced install that gained a file is missing it in a bootsnap
+    // load path cache from before this run, and bootsnap 1.17.0 and older
+    // do not boot the app over such a cache (#2605): remove the project's
+    // and name it, as an agent-mode `apply` does. Before the second probe,
+    // which may wait on the patch API: a run cut short there has replaced
+    // the gem, and a re-scan finds nothing to replace.
+    let bootsnap_warning = if !common.dry_run && !common.global && common.global_prefix.is_none() {
+        pass.clear_stale_bootsnap_cache(&common.cwd).await
+    } else {
+        None
+    };
     let mut outcome = if pass.changed(&policy) {
         gem_stale_install_warnings(
             &common.cwd,
@@ -1173,6 +1184,10 @@ async fn refresh_stale_gems(
         .iter()
         .map(|(code, detail)| serde_json::json!({ "code": code, "detail": detail }))
         .collect();
+    outcome.warnings.extend(
+        bootsnap_warning
+            .map(|(code, detail)| serde_json::json!({ "code": code, "detail": detail })),
+    );
     if common.dry_run {
         outcome.stale_purls.clear();
         outcome.unjudged_purls.clear();

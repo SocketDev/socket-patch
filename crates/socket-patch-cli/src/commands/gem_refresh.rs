@@ -14,6 +14,7 @@ use socket_patch_core::crawlers::ruby_crawler::is_default_gem_copy;
 use socket_patch_core::crawlers::Ecosystem;
 use socket_patch_core::formats::gem::GemBuild;
 use socket_patch_core::manifest::schema::PatchRecord;
+use socket_patch_core::patch::gem_bootsnap::AddedFile;
 use socket_patch_core::patch::gem_ext::RubyEnv;
 use socket_patch_core::patch::gem_refresh::{refresh, Source, Target, Wanted};
 
@@ -213,6 +214,9 @@ pub(crate) struct Attempt {
     /// The gem-home archives among the targets: the upstream archive
     /// beside an install patched in place ([`StaleGem::in_place`]).
     in_place: BTreeSet<PathBuf>,
+    /// The files an install replaced with the patched build holds that the
+    /// copy before it did not.
+    added: Vec<AddedFile>,
 }
 
 impl Attempt {
@@ -239,6 +243,45 @@ impl Attempt {
             Target::CacheArchive(path) => self.in_place.contains(path),
         })
     }
+
+    /// Remove the bootsnap load path cache of the project at `root` when
+    /// the pass put a file into an installed gem that the copy before it
+    /// did not hold, and return the run warning that says so (#2605).
+    /// bootsnap lists a gem directory once, and a refresh replaces the gem
+    /// in that directory, as an agent-mode patch writes into it: the rules
+    /// are [`gem_bootsnap::clear_stale_load_path_cache`]'s.
+    ///
+    /// [`gem_bootsnap::clear_stale_load_path_cache`]: socket_patch_core::patch::gem_bootsnap::clear_stale_load_path_cache
+    pub(crate) async fn clear_stale_bootsnap_cache(
+        &self,
+        root: &Path,
+    ) -> Option<(&'static str, String)> {
+        socket_patch_core::patch::gem_bootsnap::clear_stale_load_path_cache(root, &self.added).await
+    }
+}
+
+/// The files under the gem dir `dir`, relative to it. A symlink is a file
+/// here, whatever it points at, and a directory that cannot be read lists
+/// nothing.
+async fn gem_files(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut files = BTreeSet::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel) = pending.pop() {
+        let Ok(mut entries) = tokio::fs::read_dir(dir.join(&rel)).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = rel.join(entry.file_name());
+            match entry.file_type().await {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(_) => {
+                    files.insert(path);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    files
 }
 
 /// One leaf's part of a pass: the archive, and each target with the purl
@@ -334,10 +377,35 @@ pub(crate) async fn attempt(
             };
             wanted.on_disk.extend(path);
         }
+        // What each install holds now, to tell what the patched build
+        // adds. The upstream build an unwind puts back adds nothing: a
+        // patch changes files and adds them, and removes none.
+        let mut before = Vec::with_capacity(targets.len());
+        for target in &targets {
+            before.push(match target {
+                Target::Installed(dir) if direction == Direction::Patched => {
+                    Some(gem_files(dir).await)
+                }
+                _ => None,
+            });
+        }
         let outcomes = refresh(&wanted, &targets, source, &policy.ruby).await;
-        for ((target, purl), outcome) in targets.into_iter().zip(purls).zip(outcomes) {
+        for (((target, purl), outcome), before) in
+            targets.into_iter().zip(purls).zip(outcomes).zip(before)
+        {
             match outcome {
-                Ok(()) => out.refreshed.push((purl.to_string(), target)),
+                Ok(()) => {
+                    if let (Target::Installed(dir), Some(before)) = (&target, before) {
+                        out.added
+                            .extend(gem_files(dir).await.difference(&before).map(|rel| {
+                                AddedFile {
+                                    path: dir.join(rel),
+                                    written: true,
+                                }
+                            }));
+                    }
+                    out.refreshed.push((purl.to_string(), target))
+                }
                 Err(why) => {
                     out.left
                         .insert(target.path().to_path_buf(), Why::Failed(why));

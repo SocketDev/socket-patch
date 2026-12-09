@@ -1,10 +1,12 @@
 //! bootsnap's load path cache after an in-place gem patch that adds a file
-//! (#2553).
+//! (#2553), or a hosted refresh that replaces an installed gem with a
+//! patched build that holds one (#2605).
 //!
 //! bootsnap keeps a list of the files of every load path directory in
 //! `<cache dir>/bootsnap/load-path-cache`. A directory under a gem home is
 //! "stable" to it: listed once and never looked at again, because an
-//! installed gem does not change. Agent mode changes one in place. When a
+//! installed gem does not change. Agent mode changes one in place, and the
+//! hosted refresh replaces one in the same directory. When a
 //! patch adds a file and the patched code loads it, an app that boots over
 //! a cache from before the patch does not find it. Up to bootsnap 1.17.0
 //! a feature the cache does not hold raises `LoadError` outside development
