@@ -377,8 +377,7 @@ socket-patch apply
 
 Once the required patch data is committed, `socket-patch apply --offline` works
 without downloading it again. `get <identifier> --save-only` records a patch without
-applying it. `apply` skips packages owned by the vendor ledger, and needs none of
-their patch files.
+applying it. `apply` skips packages owned by the vendor ledger.
 
 Patch files are kept in `.socket/blobs/`. A project that has them committed under
 `.socket/blob/`, an older folder name, keeps working: `apply` reads the files it needs
@@ -394,8 +393,7 @@ that folder once `socket-patch apply --offline` runs without the warning. `repai
 copies the files of every record in the manifest, including a record whose package is
 vendored. That is the one case in which `repair` puts patch files in `.socket/blobs/`
 for a vendored package: it downloads none for it, because the committed artifact is
-the patch. `apply` reads such a record's files only in a `--global` run, which patches
-copies the project's vendored artifact does not cover.
+the patch.
 
 A project set up that long ago may also hold patches that Socket has since replaced.
 `socket-patch scan` updates those. It stores files only for the patches it replaces,
@@ -424,23 +422,18 @@ package in another interpreter or a tool's environment.
 
 `apply --check` and `scan` name stale patches too, and `--silent` hides the warning.
 A record is stale only when the project's lockfiles or its installed packages hold the
-same package at another version. Packages in a store that other projects share (a gem
-home, the Cargo, Go, Maven, Gradle or NuGet caches) don't count, only a lockfile does
+same package at another version. A Python project with no virtualenv of its own is
+read from the interpreter on `PATH`, which other projects share. A package that is
+read there only because the manifest records a patch for it doesn't count (see
+[PyPI: projects without a virtualenv](ecosystems.md#pypi-projects-without-a-virtualenv)),
+and no package there counts while a virtualenv in the project folder that the run
+didn't read (one that wasn't activated, under a name other than `.venv` or `venv`)
+still holds the recorded version. Packages in a store that other projects share (a
+gem home, the Cargo, Go, Maven, Gradle or NuGet caches) don't count, only a lockfile
+does
 there, and a `--global` run reports no stale patches. A record for a package the project doesn't have at
 all still fails a run in which no patch matched, since that usually means the wrong
 directory.
-
-A record can also be left behind when a package moves to a hosted patch. When a
-lockfile pins a hosted patch for a package and `.socket/manifest.json` still records
-another patch for the same version, an install brings the hosted patch's files and
-the record has nothing to apply to. `apply` skips it with a warning and still exits
-0, downloads none of its files, and `apply --check` doesn't report it as out of
-sync. The warning names both patches and the lockfile. To clear it, delete the
-record's entry from `.socket/manifest.json`; `rollback` and `remove` would take the
-hosted patch out of the lockfile as well. A record whose own patch is the one the
-lockfile pins applies as before. So does a record beside a pin that may not decide
-what is installed (one `vex` would not attest), and a record of one platform build
-of a gem (not the `ruby` platform) or one classifier jar of a Maven release.
 
 Deno uses agent mode. Cargo agent patches can affect a shared registry cache; so
 do Maven ones in `~/.m2` and the Coursier and Ivy caches sbt, Mill and

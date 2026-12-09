@@ -3887,43 +3887,6 @@ mod tests {
         assert!(env.error.is_none());
     }
 
-    /// A record the nested apply skipped because the lockfile pins another
-    /// patch of the release in hosted mode is `skipped` under that code for
-    /// the caller as well: never `applied`, never a failure of the run.
-    #[test]
-    fn record_apply_outcome_reports_a_record_a_hosted_pin_replaced_as_skipped() {
-        use crate::commands::hosted_superseded::SUPERSEDED_BY_HOSTED;
-        let mut env = Envelope::new(JsonCommand::Get);
-        let purl = "pkg:npm/left-pad@1.3.0";
-        let detail = "The hosted patch bbbbbbbb pinned in package-lock.json replaces it";
-        let report = ApplyRunReport {
-            skipped: vec![PatchEvent::new(EventAction::Skipped, purl)
-                .with_uuid("ua")
-                .with_reason(SUPERSEDED_BY_HOSTED, detail)],
-            warnings: vec![RunWarning {
-                code: SUPERSEDED_BY_HOSTED.to_string(),
-                detail: format!("{purl}: {detail}"),
-            }],
-            ..ApplyRunReport::default()
-        };
-        let recs = recorded(&[(purl, "ua")]);
-        record_apply_outcome(&mut env, &recs, Some(&report), |_| None);
-        assert_eq!(
-            outcomes(&env),
-            vec![o("skipped", purl, "ua", SUPERSEDED_BY_HOSTED)]
-        );
-        assert_eq!(env.events[0].reason.as_deref(), Some(detail));
-        assert_eq!(env.status, Status::Success);
-        assert_eq!(env.summary.applied, 0);
-        assert_eq!(
-            env.warnings
-                .iter()
-                .map(|w| w.code.as_str())
-                .collect::<Vec<_>>(),
-            vec![SUPERSEDED_BY_HOSTED]
-        );
-    }
-
     /// An incomplete patch (its files written, its compiled part not in
     /// effect) reaches the caller as a failure of the nested apply under
     /// its own code: the recorded patch is `failed` with that code and the

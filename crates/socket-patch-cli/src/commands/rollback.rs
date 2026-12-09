@@ -26,6 +26,7 @@ use std::time::Duration;
 use crate::args::{apply_env_toggles, is_local_go, parse_bool_flag, GlobalArgs, RunApiClient};
 use crate::commands::hosted_unwind::{run_hosted_leg, HostedLegOutcome, WRITE_FAILURE_KEY};
 use crate::commands::lock_cli::acquire_or_emit;
+use crate::commands::superseded_record::superseded_by_hosted;
 use crate::commands::vendored_backend::{
     KeepCause, RevertedEntry, VendorRevertStep, VendoredBackend,
 };
@@ -2674,7 +2675,7 @@ async fn run_project(args: RollbackArgs, below: BelowNotes) -> i32 {
         &manifest,
         &vendored_keys,
         selection,
-        &super::hosted_superseded::superseded_by_hosted(&manifest, &hosted_pins),
+        &superseded_by_hosted(&manifest, &hosted_pins),
         &api_client,
     )
     .await;
@@ -3382,7 +3383,7 @@ pub(crate) async fn rollback_patches_inner(
     vendored_keys: &HashSet<PurlKey>,
     selection: InnerSelection<'_>,
     // Manifest purl -> the hosted uuid a live lockfile pin superseded its
-    // record with (`hosted_superseded::superseded_by_hosted`); empty when no hosted pin
+    // record with ([`superseded_by_hosted`]); empty when no hosted pin
     // replaces a recorded patch.
     superseded: &HashMap<String, String>,
     // The run's client, built here only when the blob download below
@@ -4398,7 +4399,7 @@ fn unconsumed_m2_skip(target: &CopyTarget, result: &RollbackResult) -> Option<(S
 }
 
 /// The run warning that replaces a failed in-place restore of a manifest
-/// record a live hosted pin superseded (`hosted_superseded::superseded_by_hosted`), when it
+/// record a live hosted pin superseded ([`superseded_by_hosted`]), when it
 /// failed before writing anything because the installed copy holds bytes
 /// that are neither side of the record (the superseding patch's, after a
 /// reinstall), lacks a file, or is a Gradle hash directory this record
@@ -5308,6 +5309,33 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn superseded_by_hosted_needs_a_pin_with_another_uuid() {
+        let mut manifest = PatchManifest::new();
+        manifest
+            .patches
+            .insert("pkg:npm/foo@1.0.0".to_string(), make_record("aaaa"));
+        manifest
+            .patches
+            .insert("pkg:npm/bar@2.0.0".to_string(), make_record("cccc"));
+        let pin = |purl: &str, uuid: &str| HostedPin {
+            purl: purl.to_string(),
+            uuid: uuid.to_string(),
+            files: vec!["package-lock.json".to_string()],
+        };
+        let pins = vec![
+            pin("pkg:npm/foo@1.0.0", "bbbb"),
+            // bar's hosted pin carries the record's own uuid: not superseded.
+            pin("pkg:npm/bar@2.0.0", "cccc"),
+        ];
+        let map = superseded_by_hosted(&manifest, &pins);
+        assert_eq!(
+            map,
+            HashMap::from([("pkg:npm/foo@1.0.0".to_string(), "bbbb".to_string())])
+        );
+        assert!(superseded_by_hosted(&manifest, &[]).is_empty());
     }
 
     #[test]

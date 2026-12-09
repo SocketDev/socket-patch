@@ -1366,12 +1366,9 @@ async fn repair_copies_legacy_folder_blobs_of_a_vendored_record() {
     let legacy = tmp.path().join(".socket/blob").join(&hash);
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     std::fs::write(&legacy, AFTER).unwrap();
-    // A project `apply` stages nothing for a vendored record, so it does
-    // not read the folder. A global one does (the ledger owns the
-    // project's copies alone), which is why `repair` still copies.
     assert!(
-        !apply_warns(tmp.path()),
-        "a project apply needs none of a vendored record's files"
+        apply_warns(tmp.path()),
+        "apply reads a vendored record's files from the legacy folder and says so"
     );
 
     // A dry run reports the copy and makes none.

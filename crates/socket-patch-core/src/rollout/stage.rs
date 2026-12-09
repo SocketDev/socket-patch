@@ -60,23 +60,38 @@ pub const ROLLOUT_REFERENCE_FAILED: &str = "rollout_reference_failed";
 /// `skipped[].reason` of a deferred row.
 pub const ROLLOUT_DEFERRED: &str = "rollout_deferred";
 
-/// Group the by-package records per purl into the step 5 → 7 seam (work
-/// item A's [`Offers`]), dropping paid patches the org cannot download, and
-/// take the top-ranked offer per purl.
-pub fn offers_from_results(results: &[PatchSearchResult], can_access_paid: bool) -> Offers {
-    let mut unfiltered: BTreeMap<String, Vec<PatchSearchResult>> = BTreeMap::new();
-    for p in results {
-        if can_access_paid || p.tier == "free" {
-            unfiltered
-                .entry(p.purl.clone())
-                .or_default()
-                .push(p.clone());
-        }
+/// The tier filter, for every selection: the patches of a lookup the
+/// caller can download (every patch with paid access, the free ones
+/// without), and the rest. The rest are never selected, and stay known as
+/// listed ([`Offers::not_downloadable`], through [`group_by_purl`]).
+pub fn split_by_tier(
+    results: Vec<PatchSearchResult>,
+    can_access_paid: bool,
+) -> (Vec<PatchSearchResult>, Vec<PatchSearchResult>) {
+    results
+        .into_iter()
+        .partition(|p| can_access_paid || p.tier == "free")
+}
+
+/// `patches` per purl, best first, each uuid once.
+pub fn group_by_purl(patches: Vec<PatchSearchResult>) -> BTreeMap<String, Vec<PatchSearchResult>> {
+    let mut groups: BTreeMap<String, Vec<PatchSearchResult>> = BTreeMap::new();
+    for p in patches {
+        groups.entry(p.purl.clone()).or_default().push(p);
     }
-    for group in unfiltered.values_mut() {
+    for group in groups.values_mut() {
         group.sort_by(cmp_search_results);
         group.dedup_by(|a, b| a.uuid == b.uuid);
     }
+    groups
+}
+
+/// Group the by-package records per purl into the step 5 → 7 seam (work
+/// item A's [`Offers`]), setting aside the paid patches the org cannot
+/// download, and take the top-ranked offer per purl.
+pub fn offers_from_results(results: &[PatchSearchResult], can_access_paid: bool) -> Offers {
+    let (downloadable, rest) = split_by_tier(results.to_vec(), can_access_paid);
+    let unfiltered = group_by_purl(downloadable);
     let selected = unfiltered
         .iter()
         .filter_map(|(purl, group)| group.first().map(|p| (purl.clone(), p.clone())))
@@ -86,6 +101,7 @@ pub fn offers_from_results(results: &[PatchSearchResult], can_access_paid: bool)
         selected,
         withheld: BTreeSet::new(),
         refused: BTreeSet::new(),
+        not_downloadable: group_by_purl(rest),
     }
 }
 
@@ -196,6 +212,13 @@ impl RecordedIndex {
 
 /// Classify every selected purl of one project root (§5.1). `recorded` is
 /// the merged view (manifest > hosted pins > vendor ledger).
+///
+/// A recorded patch the lookup still lists and the caller's tier cannot
+/// download ([`Offers::not_downloadable`]) is no patch the lookup dropped:
+/// it is kept like any other recorded patch the selection does not
+/// supersede, and the row's writer is that patch. No run can fetch such a
+/// writer ([`Offers::downloads`]), so it goes only to a writer that
+/// re-confirms a patch from what the project already holds.
 pub fn classify(offers: &Offers, recorded: &RecordedIndex, project: &str) -> Vec<Row> {
     classify_with(offers, recorded, None, project)
 }
@@ -227,6 +250,11 @@ pub fn classify_with(
                 .get(purl)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let not_downloadable = offers
+                .not_downloadable
+                .get(purl)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let (class, writer) = if let Some(class) = gem_builds.and_then(|g| g.get(purl)) {
                 (class.clone(), selected.clone())
             } else if uuids.is_empty() {
@@ -240,11 +268,18 @@ pub fn classify_with(
                 // when it does not outrank it.
                 let withheld = !offers.withheld.is_empty()
                     && offers.withheld.contains(&(purl.clone(), old.clone()));
+                let keeps = |prior: &PatchSearchResult| {
+                    !withheld && !search_result_supersedes(selected, prior)
+                };
                 match offered.iter().find(|p| p.uuid == old) {
-                    Some(prior) if !withheld && !search_result_supersedes(selected, prior) => {
-                        (Recorded::Kept { uuid: old }, prior.clone())
-                    }
-                    _ => (Recorded::Superseded { old_uuid: old }, selected.clone()),
+                    Some(prior) if keeps(prior) => (Recorded::Kept { uuid: old }, prior.clone()),
+                    Some(_) => (Recorded::Superseded { old_uuid: old }, selected.clone()),
+                    None => match not_downloadable.iter().find(|p| p.uuid == old) {
+                        Some(prior) if keeps(prior) => {
+                            (Recorded::Kept { uuid: old }, prior.clone())
+                        }
+                        _ => (Recorded::Superseded { old_uuid: old }, selected.clone()),
+                    },
                 }
             };
             Row {
@@ -818,8 +853,7 @@ mod tests {
                 vec![recorded_offer.clone(), selected.clone()],
             )]),
             selected: BTreeMap::from([(purl.to_string(), selected.clone())]),
-            withheld: BTreeSet::new(),
-            refused: BTreeSet::new(),
+            ..Offers::default()
         };
         let recorded = manifest(&[(purl, "old")]);
         let index = RecordedIndex::new(Some(&recorded), &[]);
@@ -855,6 +889,75 @@ mod tests {
         // The row is ranked by everything the selected patch fixes.
         assert_eq!(rows[0].candidate.severity_order, 1);
         assert_eq!(rows[0].candidate.advisory_count, 2);
+    }
+
+    /// A project on a paid patch, classified for a caller without paid
+    /// access: the lookup still lists the recorded patch, so it is kept
+    /// like any recorded patch, and only a patch that outranks it on a
+    /// real rung replaces it. The kept row's writer is the recorded patch,
+    /// which the run cannot fetch.
+    #[test]
+    fn a_recorded_patch_the_caller_cannot_download_is_kept_unless_superseded() {
+        let purl = "pkg:npm/a@1";
+        let on = "2026-03-01T00:00:00Z";
+        let mut merged = offer(purl, "merged", on, &["critical", "high"]);
+        merged.tier = "paid".into();
+        let single = offer(purl, "single", "2026-01-01T00:00:00Z", &["critical"]);
+        let recorded = manifest(&[(purl, "merged")]);
+        let index = RecordedIndex::new(Some(&recorded), &[]);
+        let kept = Recorded::Kept {
+            uuid: "merged".into(),
+        };
+        let superseded = Recorded::Superseded {
+            old_uuid: "merged".into(),
+        };
+
+        // With paid access the recorded patch is the selection.
+        let listed = vec![merged.clone(), single.clone()];
+        let rows = classify(&offers_from_results(&listed, true), &index, "");
+        assert_eq!(rows[0].candidate.recorded, Recorded::Same);
+
+        // Without it the free patch is selected, and fixes less.
+        let free = offers_from_results(&listed, false);
+        assert_eq!(free.selected[purl].uuid, "single");
+        assert_eq!(free.not_downloadable[purl][0].uuid, "merged");
+        assert!(free.downloads(&single) && !free.downloads(&merged));
+        let rows = classify(&free, &index, "");
+        assert_eq!(
+            rows[0].candidate.recorded, kept,
+            "a caller without paid access replaced the recorded patch"
+        );
+        assert_eq!(rows[0].writer.uuid, "merged");
+        // So is it beside a sibling that ties it on every real rung.
+        let twin = offer(purl, "a-twin", on, &["critical", "high"]);
+        let tied = offers_from_results(&[merged.clone(), twin], false);
+        assert_eq!(classify(&tied, &index, "")[0].candidate.recorded, kept);
+
+        // A free patch that fixes more replaces it.
+        let better = offer(purl, "better", on, &["critical", "high", "high"]);
+        let rows = classify(
+            &offers_from_results(&[merged.clone(), better], false),
+            &index,
+            "",
+        );
+        assert_eq!(rows[0].candidate.recorded, superseded);
+        assert_eq!(rows[0].writer.uuid, "better");
+
+        // So does any patch once the selection filter withholds the
+        // recorded one, or once the lookup no longer lists it.
+        let mut filtered = offers_from_results(&listed, false);
+        filtered.withheld.insert((purl.into(), "merged".into()));
+        let rows = classify(&filtered, &index, "");
+        assert_eq!(rows[0].candidate.recorded, superseded);
+        let unlisted = offers_from_results(std::slice::from_ref(&single), false);
+        let rows = classify(&unlisted, &index, "");
+        assert_eq!(rows[0].candidate.recorded, superseded);
+        assert_eq!(rows[0].writer.uuid, "single");
+
+        // A package with no record takes the free patch as before.
+        let rows = classify(&free, &RecordedIndex::default(), "");
+        assert_eq!(rows[0].candidate.recorded, Recorded::None);
+        assert_eq!(rows[0].writer.uuid, "single");
     }
 
     #[test]

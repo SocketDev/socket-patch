@@ -4033,9 +4033,16 @@ fn a_jar_the_patch_replaces_whole_is_written_and_attested() {
 #[test]
 fn a_record_qualified_for_a_platform_is_applied_whole_on_a_java_gem() {
     // A file the copy does not hold: the usual failure, nothing written.
-    for purl in [
-        JAVA_PLATFORM_PURL,
-        "pkg:gem/sp_native@1.0.0?platform=x86_64-linux",
+    // Under the copy's own record it is that record's failure. A record
+    // that names another platform is not the copy's at all (#2520): the
+    // copy fails as matching no record, under the base purl.
+    for (purl, event_purl, cause) in [
+        (JAVA_PLATFORM_PURL, JAVA_PLATFORM_PURL, "file_not_found"),
+        (
+            "pkg:gem/sp_native@1.0.0?platform=x86_64-linux",
+            "pkg:gem/sp_native@1.0.0",
+            "no_matching_variant",
+        ),
     ] {
         let gem = JavaGem::new();
         gem.record(
@@ -4052,7 +4059,12 @@ fn a_record_qualified_for_a_platform_is_applied_whole_on_a_java_gem() {
         for args in [&["apply", "--json"][..], &["apply", "--json", "--dry-run"]] {
             let (code, stdout, stderr) = gem.run(args);
             assert_eq!(code, 1, "{purl} {args:?}: {stdout}\n{stderr}");
-            assert_eq!(gem.event(&stdout, purl).0, "failed", "{purl}: {stdout}");
+            assert_eq!(
+                gem.event(&stdout, event_purl).0,
+                "failed",
+                "{purl}: {stdout}"
+            );
+            assert!(stdout.contains(cause), "{purl} {args:?}: {stdout}");
             assert!(
                 stdout.contains("zz_not_in_this_gem.rb"),
                 "{purl} {args:?}: the missing file is named: {stdout}"
