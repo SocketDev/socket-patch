@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled Poetry bug-hunt routine (label pm:poetry).
 
-Last run: 2026-12-07 (run 34), main `cd7c5c5` (v5.2.0 + two gem-only commits), latest release v5.2.0, newest Poetry 2.5.2.
+Last run: 2026-12-09 (run 35), main `331865b`, latest release v5.2.0, newest Poetry 2.5.2 (this run used 2.4.3).
 
-Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373, #2426. Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
+Compacted in run 29 from a 54 KB file. The per-run cell tables for runs 1–28 and the old known-non-bug list are in this file's git history on `bughunt/ledger` (commit `9326906`) and in `entries/poetry/`. Open bughunt issues: #2320, #2373, #2426, #2634. Closed since run 28: #450, #1105, #1184, #1589, #1615, #1635 (all fixed). #1114 (arch-audit, not bughunt) is still open, though #2229 says it fixes it.
 
 ## Coverage matrix
 
@@ -11,6 +11,8 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 | Workflow | Agent | Hosted | Vendored |
 | --- | --- | --- | --- |
 | Warm venv, `installer.modern-installation = false` (1.4–1.8) | n/a | fail #2373 | fail #2373 |
+| Agent stale record after `poetry add` upgrade (#2515), marker-forked lock, shared PATH interpreter (#2603) | apply / `--check` pass 2.4.3 (2026-12-09); `vex` fail #2634 | n/a | n/a |
+| Agent record superseded by a lock-wired hosted patch (#2593): apply, `--check`, `list`, rollback | pass 2.4.3, hand-wired url source (2026-12-09) | pass 2.4.3 (2026-12-09) | n/a |
 | Agent-mode `.dist-info/RECORD` rewrite (#2417): apply, re-apply, rollback byte-identical, `poetry add` upgrade / `remove` / `sync --without` drop the added file, `vex` | pass 1.3.2 (pip), 1.8.5 (modern + `modern-installation = false`, CRLF), 2.5.2 (in-project, out-of-tree, `python -m venv` with `lib64` link, `installer.no-binary`), PyYAML / python-dateutil dist-info names; v5.1.0-patched env warns every run without the before-blob, repairs with it (2026-12-03) | n/a | n/a |
 | Common path: scan, re-scan, fresh install, import check, `vex`, rollback, reinstall | pass 2.5.2 in-project + default out-of-tree env (2026-11-27) | pass 1.1.15, 1.3.2 (2026-12-07), 1.8.5, 2.5.2 (2026-12-05), PEP 621 `package-mode = false` + `poetry export` 2.5.2 (2026-12-07); rollback advice wrong on 1.1–1.3: fail #2320 | pass 1.1.15, 1.3.2, 2.5.2, PEP 621 2.5.2 (2026-12-07), 1.8.5 incl. `vendor --check` (2026-12-05); revert advice wrong on 1.1–1.3: fail #2320 |
 | Paths with space / unicode / `#`; out-of-tree env names (case, dots, >42 chars), symlinked cwd, relative `virtualenvs.path` | pass 2.5.2 (2026-12-05) | pass 2.5.2 (2026-12-07) | pass 2.5.2 (2026-12-05) |
@@ -31,10 +33,10 @@ Linux only (macOS / Windows probes are switched off; see INSTRUCTIONS.md). The m
 
 ## Backlog
 
-1. Re-check #2320, #2373 and #2426 once fixed (1.1.15 / 1.3.2 rollback; 1.4.2 / 1.8.5 with `modern-installation = false`, hosted and vendored, warm venv). For #2373 also measure the rollback direction.
+1. Re-check #2320, #2373, #2426 and #2634 once fixed (#2426 re-run 2026-12-09, still open) (1.1.15 / 1.3.2 rollback; 1.4.2 / 1.8.5 with `modern-installation = false`, hosted and vendored, warm venv). For #2373 also measure the rollback direction.
 2. Remaining pre-release cells: cross-scope rollback (#450), supersede A → B and `remove` of one of two packages, Poetry 0.12 refusal on main. The mock is ~70 lines of Python on the org routes (`--org test-org --api-token fake`; see the r34 entry); its PyPI stub must list the sdist too, or hosted rollback drops it.
 3. Lead (r29), not filed: since #2243, a PyPI patch's VEX product keeps `?artifact_id=…` (by design). If Grype / Trivy compare qualifiers, the document suppresses nothing for PyPI findings. r32: the grype binary downloads from GitHub, but its DB host (grype.anchore.io) is refused by the proxy, so still blocked.
-4. Agent-mode common path on 1.8.5 on main (agent RECORD cells passed r32), and `poetry install --sync` / `sync` on a warm venv after hosted rollback on 1.8.5.
+4. #2634 follow-up once the API mock is rebuilt: confirm `scan --prune` clears `vex`, and `apply --vex` beside a stale record. Agent-mode common path on 1.8.5 on main (agent RECORD cells passed r32), and `poetry install --sync` / `sync` on a warm venv after hosted rollback on 1.8.5.
 5. Lead (r24): Poetry 2 `[tool.poetry.requires-plugins]` installs plugins into `<project>/.poetry/plugins`, which no mode crawls. Needs a maintainer call on scope.
 6. Lead (r14): with `virtualenvs.create = false`, the project fallback patches the system interpreter's dpkg-owned copy. Needs a maintainer call.
 7. Hosted with a default / primary mirror source on 1.8.5 and 2.5.2 (refusal wording, re-check on main).
