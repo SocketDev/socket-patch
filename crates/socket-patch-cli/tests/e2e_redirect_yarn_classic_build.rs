@@ -1800,6 +1800,17 @@ async fn bundled_copy_is_named_and_not_attested(bom: &str) {
         Some(installed_orig.clone()),
         "fixture: yarn must unpack the bundled copy from bund's tarball"
     );
+    for manifest in [
+        proj.join("node_modules/bund/package.json"),
+        bundled.join("package.json"),
+    ] {
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(
+            text.starts_with(bom),
+            "fixture: yarn must unpack {} as the tarball holds it",
+            manifest.display()
+        );
+    }
 
     let patched: Vec<u8> = [MARKER.as_bytes(), &installed_orig].concat();
     let tgz_path = tmp.path().join("patched.tgz");
