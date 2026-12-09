@@ -3107,14 +3107,15 @@ async fn hosted_pnpm_file_tarball_copy_is_named() {
     .await;
 }
 
-/// #2009: the registry release is a pnpm config dependency (the env
+/// #2592: the registry release is a pnpm config dependency (the env
 /// lockfile document) and the project document installs only a `file:`
-/// copy of the same `name@version`. The scan pins the config dependency,
-/// and names the project's copy with `redirect_copy_unpatched`, since a
-/// VEX statement covers the release, not one install tree.
+/// copy of the same `name@version`. The scan leaves the env document as
+/// pnpm wrote it (a current pnpm refuses to run over a config dependency
+/// whose tarball is not the registry's), pins nothing, and names the
+/// config dependency with `redirect_pnpm_config_dependency_unpatched`.
 #[tokio::test]
 #[serial]
-async fn hosted_pnpm_config_dependency_names_the_projects_file_copy() {
+async fn hosted_pnpm_config_dependency_is_left_on_the_registry() {
     let server = MockServer::start().await;
     mock_discovery(&server).await;
     mock_reference(&server).await;
@@ -3170,18 +3171,26 @@ snapshots:
     )
     .unwrap();
 
+    let lock_before = std::fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
+
     let (code, doc) = run_hosted_json(root, &server.uri());
     assert_eq!(code, Some(0), "{doc}");
-    let lock = std::fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
-    assert!(
-        lock.contains(&format!("tarball: {HOSTED_URL}")),
-        "the config dependency is pinned: {lock}"
+    assert_eq!(
+        std::fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap(),
+        lock_before,
+        "the config dependency is not pinned"
     );
-    let text = doc.to_string();
-    assert!(
-        text.contains("redirect_copy_unpatched") && text.contains(&format!("`{NAME}@{copy_key}`")),
-        "the project's copy is named: {doc:#}"
-    );
+    let named = doc["warnings"].as_array().unwrap().iter().any(|w| {
+        w["code"] == "redirect_pnpm_config_dependency_unpatched"
+            && w["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains(&format!("{NAME}@{VERSION}")))
+    });
+    assert!(named, "the config dependency is named: {doc:#}");
+    let skipped = doc["events"].as_array().unwrap().iter().any(|e| {
+        e["action"] == "skipped" && e["purl"] == format!("pkg:npm/{NAME}@{VERSION}").as_str()
+    });
+    assert!(skipped, "the patch is skipped: {doc:#}");
 }
 
 /// The #935 workspace: member `a` depends on the registry release, member
