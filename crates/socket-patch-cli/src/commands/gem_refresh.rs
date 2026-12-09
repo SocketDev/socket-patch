@@ -1289,45 +1289,73 @@ struct Build {
     sha256: Option<String>,
 }
 
-/// Whether the installed `copy` holds bytes a patch of its gem left there:
-/// its gem has a record in `records`, and a file that record lists is in
-/// the copy with content other than its pre-patch content
-/// ([`is_patch_content`]). `false` for a gem with no record.
+/// Whether the installed `copy` holds bytes a patch of its gem left there.
+/// Its gem has a record in `records`, and either
 ///
-/// The files need not be the record's own patched ones. The record is the
-/// patch that was vendored, and agent mode may have applied an earlier
+/// - every file the record lists hashes to its `afterHash` (the copy holds
+///   the record's patch), or
+/// - a source file the record changes is in the copy with content other
+///   than its pre-patch content ([`is_patch_content`]).
+///
+/// So the files need not be the record's own patched ones. The record is
+/// the patch that was vendored, and agent mode may have applied an earlier
 /// patch of the release before the vendored scan took the gem over: the
 /// takeover drops that patch's record and keeps its files (#2587). Either
 /// way the copy is not the upstream build, and no record is left that
 /// could undo it.
+///
+/// `false` for a gem with no record.
 async fn holds_patch(copy: &InstalledCopy, records: &BTreeMap<String, PatchRecord>) -> bool {
     use socket_patch_core::patch::apply::verify_file_content;
 
     let Some(record) = records.get(&copy.purl) else {
         return false;
     };
+    if socket_patch_core::vex::verify::judge_installed_record(&copy.dir, record)
+        .await
+        .patched
+    {
+        return true;
+    }
     for (name, info) in &record.files {
-        if is_patch_content(&verify_file_content(&copy.dir, name, info).await, info) {
+        if is_patch_content(
+            name,
+            info,
+            &verify_file_content(&copy.dir, name, info).await,
+        ) {
             return true;
         }
     }
     false
 }
 
-/// Whether `verified` (what [`verify_file_content`] found of a record's
-/// file `info` in an installed gem) is a file that is there and is not in
-/// its pre-patch state: it hashes to something other than its
-/// `beforeHash`, or the patch adds it. A file that is missing or cannot
-/// be read says nothing: a precompiled platform gem ships no source for
-/// its extension.
+/// Whether `verified` (what [`verify_file_content`] found of the record
+/// file `name`, `info`, in an installed gem) is a file that is there and
+/// is not in its pre-patch state: it hashes to something other than its
+/// `beforeHash`, or the patch adds it.
+///
+/// Three kinds of file say nothing:
+///
+/// - one that is missing or cannot be read (a precompiled platform gem
+///   ships no source for its extension);
+/// - one whose entry fixes its permissions alone, which has the upstream
+///   content before and after;
+/// - compiled code (a shared library, a jar, a class file). The record is
+///   kept by gem, not by build, and a record written for one precompiled
+///   build lists that build's binaries: another build's copy holds other
+///   bytes at the same path without ever having been patched.
 ///
 /// [`verify_file_content`]: socket_patch_core::patch::apply::verify_file_content
 fn is_patch_content(
-    verified: &socket_patch_core::patch::apply::VerifyResult,
+    name: &str,
     info: &socket_patch_core::manifest::schema::PatchFileInfo,
+    verified: &socket_patch_core::patch::apply::VerifyResult,
 ) -> bool {
     use socket_patch_core::patch::apply::VerifyStatus;
 
+    if info.is_permissions_only() || socket_patch_core::patch::gem_ext::is_compiled_code(name) {
+        return false;
+    }
     // `Ready` is the pre-patch content, or a file the patch adds that is
     // missing or there with other content.
     let pre_patch = verified.status == VerifyStatus::Ready && !info.before_hash.is_empty();
@@ -2047,6 +2075,42 @@ mod tests {
         // A changed file that is gone says nothing.
         std::fs::remove_file(&lib).unwrap();
         assert!(!holds_patch(&copy, &records).await, "a missing file");
+
+        // Nor does an entry for the permissions alone, whose file has the
+        // upstream content, or another build's binary: a record of the
+        // `x86_64-linux` gem judged on the `aarch64-linux` copy.
+        std::fs::write(&lib, b"before").unwrap();
+        std::fs::write(dir.join("lib").join("rack.so"), b"aarch64 code").unwrap();
+        std::fs::write(dir.join("lib").join("tool"), b"script").unwrap();
+        let mut mode_only = info(b"script", b"script");
+        mode_only.mode = Some(serde_json::from_str("\"0755\"").unwrap());
+        assert!(mode_only.is_permissions_only(), "fixture");
+        let platform = PatchRecord {
+            files: [
+                ("lib/rack.rb".to_string(), info(b"before", b"after")),
+                (
+                    "lib/rack.so".to_string(),
+                    info(b"x86_64 code", b"patched x86_64 code"),
+                ),
+                ("lib/tool".to_string(), mode_only),
+            ]
+            .into(),
+            ..records[purl].clone()
+        };
+        let mut records = BTreeMap::from([(purl.to_string(), platform)]);
+        assert!(
+            !holds_patch(&copy, &records).await,
+            "an upstream copy of another build"
+        );
+        std::fs::write(&lib, b"an earlier patch").unwrap();
+        assert!(holds_patch(&copy, &records).await, "its Ruby file");
+
+        // A copy that holds every file of the record's patch is the old
+        // rule, binaries included.
+        records.get_mut(purl).unwrap().files.remove("lib/tool");
+        std::fs::write(&lib, b"after").unwrap();
+        std::fs::write(dir.join("lib").join("rack.so"), b"patched x86_64 code").unwrap();
+        assert!(holds_patch(&copy, &records).await, "the record's patch");
     }
 
     fn policy(root: &Path, enabled: bool, shared: bool, dry_run: bool) -> Policy {
