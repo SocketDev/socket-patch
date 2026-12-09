@@ -28,8 +28,7 @@ Switching a project from agent mode to hosted mode (`scan --mode hosted`) leaves
 `.socket/manifest.json` in place. Where the hosted patch pinned for a package is
 not the one the manifest records, the run removes that record and says so
 (`hosted_manifest_record_dropped`): otherwise the `socket-patch apply` in your
-install hook would warn about it on every install, or fail where the older patch's
-files are no longer available. Commit
+install hook would warn about it on every install (5.2.0 and older fail on it). Commit
 `.socket/manifest.json` with the lockfiles. A record of the same patch stays, and
 `apply` reports it as already patched. A record also stays when the pin may not
 decide what is installed (one `vex` would not attest). When the manifest ends up with no patches,
