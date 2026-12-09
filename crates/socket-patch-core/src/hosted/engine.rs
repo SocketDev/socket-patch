@@ -2814,7 +2814,7 @@ impl ReferenceMetadata {
     /// references, like [`Self::answer_berry_manifests`]. A classic pin
     /// also needs the tarball's sha1 (#558), so only a target whose grant
     /// carries one is answered: the download is the only other source of
-    /// it ([`record_classic_artifact`]).
+    /// it ([`record_classic_artifact`]). An empty sha1 is none.
     pub fn answer_classic_artifacts<'a>(
         &self,
         targets: Vec<&'a DepOverride>,
@@ -2823,7 +2823,7 @@ impl ReferenceMetadata {
         targets
             .into_iter()
             .filter(|dep| {
-                if dep.integrity.sha1.is_none() {
+                if !grants_sha1(dep) {
                     return true;
                 }
                 match self.npm_manifest(dep) {
@@ -2836,6 +2836,12 @@ impl ReferenceMetadata {
             })
             .collect()
     }
+}
+
+/// Whether the grant of `dep` carries the tarball's sha1. An empty one is
+/// none: it would pin `resolved "<url>#"`, the fragmentless URL of #558.
+fn grants_sha1(dep: &DepOverride) -> bool {
+    dep.integrity.sha1.as_deref().is_some_and(|s| !s.is_empty())
 }
 
 /// `text` about one hosted artifact made safe to show: every URL in it
@@ -3014,7 +3020,7 @@ pub fn record_classic_artifact(
 ) {
     for candidate in candidates
         .iter_mut()
-        .filter(|c| c.dep.artifact_url == url && c.dep.integrity.sha1.is_none())
+        .filter(|c| c.dep.artifact_url == url && !grants_sha1(&c.dep))
     {
         candidate.dep.integrity.sha1 = Some(artifact.sha1.clone());
     }
@@ -7545,12 +7551,18 @@ mod tests {
     fn reference_metadata_answers_only_the_targets_it_states() {
         let mut stated = classic_candidate("stated", "1.0.0", Some("s1"));
         let mut no_sha1 = classic_candidate("no-sha1", "1.0.0", None);
+        let mut empty_sha1 = classic_candidate("empty-sha1", "1.0.0", Some(""));
         let mut unusable = classic_candidate("unusable", "1.0.0", Some("s1"));
         let mut silent = classic_candidate("silent", "1.0.0", Some("s1"));
         let mut references = HashMap::new();
         for (candidate, uuid, field) in [
             (&mut stated, "u-stated", Some(r#"{"name":"stated"}"#)),
             (&mut no_sha1, "u-no-sha1", Some(r#"{"name":"no-sha1"}"#)),
+            (
+                &mut empty_sha1,
+                "u-empty-sha1",
+                Some(r#"{"name":"empty-sha1"}"#),
+            ),
             (&mut unusable, "u-unusable", Some("[]")),
             (&mut silent, "u-silent", None),
         ] {
@@ -7561,7 +7573,7 @@ mod tests {
             );
         }
         let metadata = ReferenceMetadata::of(&references);
-        let candidates = [stated, no_sha1, unusable, silent];
+        let mut candidates = [stated, no_sha1, empty_sha1, unusable, silent];
         let targets = || candidates.iter().map(|c| &c.dep).collect::<Vec<_>>();
         let names = |left: Vec<&DepOverride>| -> Vec<String> {
             left.into_iter().map(|d| d.name.clone()).collect()
@@ -7570,7 +7582,7 @@ mod tests {
         let mut manifests = BTreeMap::new();
         assert_eq!(
             names(metadata.answer_classic_artifacts(targets(), &mut manifests)),
-            ["no-sha1", "unusable", "silent"]
+            ["no-sha1", "empty-sha1", "unusable", "silent"]
         );
         assert_eq!(
             manifests,
@@ -7586,7 +7598,7 @@ mod tests {
             names(metadata.answer_berry_manifests(targets(), &mut manifests)),
             ["unusable", "silent"]
         );
-        assert_eq!(manifests.len(), 2);
+        assert_eq!(manifests.len(), 3);
 
         // Nothing stated: every target is left.
         let mut manifests = BTreeMap::new();
@@ -7595,15 +7607,39 @@ mod tests {
             nothing
                 .answer_classic_artifacts(targets(), &mut manifests)
                 .len(),
-            4
+            5
         );
         assert_eq!(
             nothing
                 .answer_berry_manifests(targets(), &mut manifests)
                 .len(),
-            4
+            5
         );
         assert!(manifests.is_empty());
+
+        // The download fills the sha1 an empty grant left out, as it does
+        // for a grant with none, and never replaces a granted one.
+        let artifact = crate::hosted::npm_manifest::HostedClassicArtifact {
+            sha1: "from-the-tarball".into(),
+            manifest: "{}".into(),
+        };
+        for candidate in &mut candidates {
+            let url = candidate.dep.artifact_url.clone();
+            record_classic_artifact(
+                std::slice::from_mut(candidate),
+                &mut manifests,
+                &url,
+                &artifact,
+            );
+        }
+        let sha1s: Vec<&str> = candidates
+            .iter()
+            .map(|c| c.dep.integrity.sha1.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            sha1s,
+            ["s1", "from-the-tarball", "from-the-tarball", "s1", "s1"]
+        );
     }
 
     /// #2625: a wheel whose metadata declares no dependencies is answered

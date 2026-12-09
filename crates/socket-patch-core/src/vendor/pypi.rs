@@ -129,9 +129,10 @@ fn render_hosted_wheel_metadata(metadata: &str) -> Result<Option<String>, String
 /// reference states (`pypiWheelMetadata`: the header block of the served
 /// wheel's `METADATA`), with no wheel downloaded (#2625). `None` for a
 /// text the wheel's own would be refused for (a missing required header,
-/// dependency metadata a `uv.lock` cannot hold): the caller then downloads
-/// the wheel and reports what it finds there, as it does for a reference
-/// that states none.
+/// dependency metadata a `uv.lock` cannot hold, more text than a wheel's
+/// `METADATA` is read up to): the caller then downloads the wheel and
+/// reports what it finds there, as it does for a reference that states
+/// none.
 ///
 /// The reference is also where the sha256 a download is checked against
 /// comes from, so its text is trusted as far as the wheel's would be.
@@ -139,6 +140,9 @@ pub fn reference_wheel_metadata(metadata: &str, sha256: &str) -> Option<Option<S
     // A sha256 no lock can pin is the download's to report, before it
     // fetches anything.
     validate_hosted_wheel_sha256(sha256).ok()?;
+    if metadata.len() as u64 > super::pypi_uv::MAX_WHEEL_METADATA_BYTES {
+        return None;
+    }
     render_hosted_wheel_metadata(metadata).ok()
 }
 
@@ -5026,6 +5030,12 @@ mod tests {
             assert_eq!(reference_wheel_metadata(unusable, &sha), None, "{unusable:?}");
         }
         assert_eq!(reference_wheel_metadata(headers, "short"), None);
+        // The bound a wheel's own METADATA is read under.
+        let oversized = format!(
+            "{headers}Description: {}\n",
+            "x".repeat(super::super::pypi_uv::MAX_WHEEL_METADATA_BYTES as usize)
+        );
+        assert_eq!(reference_wheel_metadata(&oversized, &sha), None);
     }
 
     struct E2eFixture {

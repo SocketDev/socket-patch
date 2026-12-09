@@ -570,7 +570,8 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   Socket API's answer for the patch, and downloads nothing. When that answer
   has no sha1 or no `package.json` (a patch stored before the API returned
   them), the scan downloads the served tarball instead, checks it against the
-  grant's sha512 and reads both from those bytes. It compares the
+  grant's sha512 and reads the `package.json` from those bytes; it pins their
+  sha1 only when the grant has none. It compares the
   `package.json` with the lock: yarn 1 installs only the dependencies the lock
   names, so when the patch adds a dependency (or changes a range) that no
   `yarn.lock` block locks, the pin is refused with

@@ -180,6 +180,7 @@ pub(crate) async fn plan(
     unreadable: BTreeSet<String>,
     selected: &[(String, String)],
     references: &HashMap<String, PackageVendorResult>,
+    stated: &engine::ReferenceMetadata,
 ) -> Result<Planned, Refusal> {
     let mut skipped: Vec<SkippedPatch> = Vec::new();
     let mut pre_warnings = Vec::new();
@@ -221,9 +222,9 @@ pub(crate) async fn plan(
         &mut skipped,
         &mut pre_warnings,
     );
-    // What the references state about the archives is taken from them;
-    // the host downloads only the archives of the targets left (#2625).
-    let stated = engine::ReferenceMetadata::of(references);
+    // What the references state about the archives (`stated`, built once
+    // for the run) is taken from them; the host downloads only the
+    // archives of the targets left (#2625).
     let mut reference_metadata = BTreeMap::new();
     let wheels = stated
         .answer_wheels(

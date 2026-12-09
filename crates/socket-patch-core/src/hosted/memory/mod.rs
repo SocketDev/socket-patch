@@ -1122,6 +1122,8 @@ async fn engine(
     }
     phases.mark("references");
 
+    // Read once for the run: every project looks its own candidates up.
+    let stated = crate::hosted::engine::ReferenceMetadata::of(&references);
     let mut planned: Vec<(usize, Planned)> = Vec::new();
     for (index, state) in states.iter_mut().enumerate() {
         if state.error.is_some() {
@@ -1132,7 +1134,7 @@ async fn engine(
             continue;
         };
         let unreadable = std::mem::take(&mut state.unreadable);
-        match stages::plan(project, unreadable, &state.selected, &references).await {
+        match stages::plan(project, unreadable, &state.selected, &references, &stated).await {
             Ok(plan) => planned.push((index, plan)),
             Err(refusal) => state.error = Some(ProjectError::from(refusal)),
         }
