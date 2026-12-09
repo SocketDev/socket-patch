@@ -543,6 +543,12 @@ struct SharedInterpreter {
 #[cfg(unix)]
 impl SharedInterpreter {
     fn new(requirements: &str) -> Self {
+        Self::with_site(requirements, "usr/lib/python3/dist-packages")
+    }
+
+    /// [`Self::new`] with the interpreter's site directory at `site`,
+    /// relative to the directory that holds the project (`work/`).
+    fn with_site(requirements: &str, site: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let home = root.join("home");
@@ -551,7 +557,7 @@ impl SharedInterpreter {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("requirements.txt"), requirements).unwrap();
         stage_patch(&project);
-        let system_site = root.join("usr/lib/python3/dist-packages");
+        let system_site = root.join(site);
         install_dupkit_2(&system_site);
         let bin = root.join("bin");
         stub_python(&bin, &[&system_site]);
@@ -670,6 +676,51 @@ fn a_declared_package_that_moved_in_the_interpreter_on_path_is_stale() {
         stderr.contains("Warning: 1 manifest patch is stale")
             && stderr.contains("  - pkg:pypi/dupkit@1.0.0 (2.0.0 is installed)")
             && stderr.contains("Run `socket-patch scan --prune` to remove it from the manifest."),
+        "{stderr}"
+    );
+}
+
+/// A declaration the run does not read (a `setup.py`) beside the
+/// requirements file takes nothing away from what that file declares: the
+/// record of a package it names is stale as before. A package only the
+/// `setup.py` could name is not known to be the project's.
+#[cfg(unix)]
+#[test]
+fn a_requirements_file_declares_its_packages_beside_a_setup_py() {
+    let fixture = SharedInterpreter::new("dupkit>=1.0\n");
+    std::fs::write(fixture.project.join("setup.py"), "").unwrap();
+    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("  - pkg:pypi/dupkit@1.0.0 (2.0.0 is installed)"),
+        "{stderr}"
+    );
+
+    let fixture = SharedInterpreter::new("# no dependencies\n");
+    std::fs::write(fixture.project.join("setup.py"), "").unwrap();
+    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
+    assert!(!stderr.contains("stale"), "{stderr}");
+    assert_eq!(code, 1, "{stderr}");
+}
+
+/// The environment in the project directory is the one the run read: a
+/// project in the directory that holds the conda root whose `python3` is
+/// on `PATH`. Nothing was left unread, so a declared package that moved
+/// there is stale.
+#[cfg(unix)]
+#[test]
+fn the_interpreter_the_run_read_is_not_an_unread_environment() {
+    let fixture = SharedInterpreter::with_site(
+        "dupkit>=1.0\n",
+        "work/miniconda3/lib/python3.12/site-packages",
+    );
+    for dir in ["conda-meta", "condabin"] {
+        std::fs::create_dir_all(fixture.project.join("miniconda3").join(dir)).unwrap();
+    }
+    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("  - pkg:pypi/dupkit@1.0.0 (2.0.0 is installed)"),
         "{stderr}"
     );
 }

@@ -42,21 +42,28 @@ use crate::vendor::pypi_requirements::{
 /// dependencies in a way this module does not read in full, or in no place
 /// this module reads; the crawl then stays unscoped.
 pub(super) async fn project_scope(cwd: &Path, sites: &[PathBuf]) -> Option<HashSet<String>> {
-    let mut scope = declared_scope(cwd, sites).await?;
+    let mut scope = with_required(declared_names(cwd).await?, sites).await;
     scope.extend(recorded_names(cwd).await);
     Some(scope)
 }
 
-/// [`project_scope`] without the packages only the patch manifest names:
-/// the ones the project declares and, transitively, the ones those
-/// require. These are the packages whose copy in `sites` is the version
-/// the project uses. A recorded package that nothing declares is in the
-/// crawl so that its patch is kept up to date, but the copy found there
-/// may be the machine's.
-pub(super) async fn declared_scope(cwd: &Path, sites: &[PathBuf]) -> Option<HashSet<String>> {
-    let declared = declared_names(cwd).await?;
+/// The canonical names of the packages the project at `cwd` is known to
+/// declare, and the ones installed in `sites` that those require: the
+/// packages whose copy in `sites` is the version the project uses.
+///
+/// Unlike [`project_scope`] this never falls back to "every package". A
+/// package that is in the crawl only because the patch manifest records it
+/// is left out: its copy may be the machine's. Where a declaration is not
+/// read ([`readable_declarations`]) the answer falls short, and it never
+/// names a package the project does not declare.
+pub(super) async fn declared_packages(cwd: &Path, sites: &[PathBuf]) -> HashSet<String> {
+    with_required(readable_declarations(cwd).await, sites).await
+}
+
+/// `declared`, and the packages installed in `sites` that they require.
+async fn with_required(declared: Declared, sites: &[PathBuf]) -> HashSet<String> {
     let sites = sites.to_vec();
-    Some(run_blocking(move || required_closure(declared, &sites)).await)
+    run_blocking(move || required_closure(declared, &sites)).await
 }
 
 /// The canonical names of the PyPI packages the project's patch manifest
@@ -166,6 +173,25 @@ async fn declared_names(cwd: &Path) -> Option<Declared> {
     states_dependencies |= !files.is_empty();
     requirements_declare(&view, files, &mut names).await?;
     states_dependencies.then_some(names)
+}
+
+/// The packages the declarations this module reads name, whatever the
+/// project declares elsewhere. "The project declares X" holds as soon as a
+/// requirements file or a `pyproject.toml` table names X, so a `setup.py`
+/// or another manager's lock beside them, which makes [`declared_names`]
+/// give up, takes nothing away. Each file is read up to the first line or
+/// table this module cannot read, and each requirements file on its own.
+async fn readable_declarations(cwd: &Path) -> Declared {
+    let view = ProjectView::Disk(cwd);
+    let mut names = Declared::new();
+    if let Ok(text) = view.read_text("pyproject.toml").await {
+        // `None` means the reading stopped: `names` keeps what it found.
+        let _ = pyproject_declares(&text, &mut names);
+    }
+    for file in requirements_files(&view).await.unwrap_or_default() {
+        let _ = requirements_declare(&view, vec![file], &mut names).await;
+    }
+    names
 }
 
 /// The pip requirements files the project keeps: every `*.txt` or `*.in`
@@ -1166,8 +1192,41 @@ line-length = 100
         // The record puts the package in the crawl. It does not make the
         // copy found there the version the project uses.
         assert_eq!(
-            declared_scope(&project, &[site]).await.unwrap(),
+            declared_packages(&project, &[site]).await,
             HashSet::from(["flask".to_string()])
         );
+    }
+
+    /// What a readable file declares stays declared beside a declaration
+    /// this module does not read, which leaves the crawl unscoped. A file
+    /// that stops being readable part way keeps what came before, and
+    /// does not hide the other files.
+    #[tokio::test]
+    async fn declared_packages_survive_an_unread_declaration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (project, site) = (tmp.path().join("project"), tmp.path().join("site"));
+        write(&project, "requirements.txt", "flask\n");
+        write(&project, "setup.py", "");
+        install(&site, "Flask", "3.0.0", &["Werkzeug>=3.0.0"]);
+        install(&site, "werkzeug", "3.0.1", &[]);
+        install(&site, "certifi", "2026.7.22", &[]);
+        let sites = [site];
+        assert_eq!(project_scope(&project, &sites).await, None);
+        let flask = HashSet::from(["flask".to_string(), "werkzeug".to_string()]);
+        assert_eq!(declared_packages(&project, &sites).await, flask);
+
+        write(
+            &project,
+            "requirements-dev.txt",
+            "certifi\n${PRIVATE_INDEX}/pkg.whl\nidna\n",
+        );
+        let mut with_dev = flask.clone();
+        with_dev.insert("certifi".to_string());
+        assert_eq!(declared_packages(&project, &sites).await, with_dev);
+
+        // Nothing readable declares anything: nothing is known.
+        std::fs::remove_file(project.join("requirements.txt")).unwrap();
+        std::fs::remove_file(project.join("requirements-dev.txt")).unwrap();
+        assert!(declared_packages(&project, &sites).await.is_empty());
     }
 }

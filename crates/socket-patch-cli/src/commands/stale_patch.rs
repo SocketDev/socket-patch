@@ -347,11 +347,11 @@ pub(crate) fn classify(
 /// this one uses.
 ///
 /// So does the interpreter a Python project with no environment of its
-/// own installs into. There the copy counts only for a package the project
-/// declares, and for none when the project directory holds an environment
-/// the run did not read
-/// ([`PythonCrawler::whose_installed_version_is_the_projects`]). The
-/// interpreter is asked only when `purls` holds a PyPI one.
+/// own installs into. There the copy counts only for a package a
+/// requirements file or `pyproject.toml` of the project declares, and for
+/// none when the project directory is or holds an environment the run did
+/// not read ([`PythonCrawler::whose_installed_version_is_the_projects`]).
+/// The interpreter is asked only when `purls` holds a PyPI one.
 pub(crate) async fn with_installed_evidence(common: &GlobalArgs, purls: &[String]) -> Vec<String> {
     let of = |ecosystem| {
         purls
