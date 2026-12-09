@@ -513,3 +513,222 @@ fn an_empty_scan_says_when_installed_packages_were_left_out_as_undeclared() {
     let (_, stdout, _) = scan();
     assert!(!stdout.contains("No packages found"), "{stdout}");
 }
+
+/// Install `dupkit 2.0.0` into `site`: the version a project moved to, or
+/// one the rest of the machine installed.
+#[cfg(unix)]
+fn install_dupkit_2(site: &Path) {
+    let dist = site.join("dupkit-2.0.0.dist-info");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(
+        dist.join("METADATA"),
+        "Metadata-Version: 2.1\nName: dupkit\nVersion: 2.0.0\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(site.join("dupkit")).unwrap();
+    std::fs::write(site.join(FILE), ORIGINAL).unwrap();
+}
+
+/// A project with a record for `dupkit 1.0.0`, read from an interpreter on
+/// `PATH` that holds `dupkit 2.0.0` and is shared with the rest of the
+/// machine.
+#[cfg(unix)]
+struct SharedInterpreter {
+    _tmp: tempfile::TempDir,
+    project: PathBuf,
+    path: String,
+    home: String,
+}
+
+#[cfg(unix)]
+impl SharedInterpreter {
+    fn new(requirements: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let project = root.join("work");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("requirements.txt"), requirements).unwrap();
+        stage_patch(&project);
+        let system_site = root.join("usr/lib/python3/dist-packages");
+        install_dupkit_2(&system_site);
+        let bin = root.join("bin");
+        stub_python(&bin, &[&system_site]);
+        Self {
+            path: format!("{}:/usr/bin:/bin", bin.display()),
+            home: home.to_str().unwrap().to_string(),
+            project,
+            _tmp: tmp,
+        }
+    }
+
+    /// A venv of the project under `env/`, a name the run does not look
+    /// for, holding the `dupkit 1.0.0` the record patches. Returns the
+    /// module file the patch rewrites.
+    fn with_venv_under_env(&self) -> PathBuf {
+        let venv = self.project.join("env");
+        let module = install_dupkit(&venv_site_packages(&venv));
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.0\n",
+        )
+        .unwrap();
+        module
+    }
+
+    fn run(&self, args: &[&str], extra: &[(&str, &str)]) -> (i32, String, String) {
+        let mut env = vec![("PATH", self.path.as_str()), ("HOME", self.home.as_str())];
+        env.extend_from_slice(extra);
+        run(&self.project, args, &env)
+    }
+}
+
+#[cfg(unix)]
+const NOT_INSTALLED: &str = "Error: The targeted manifest patch matched no installed package";
+
+/// #2583: the project's venv is under `env/` and the step did not activate
+/// it, so the run reads the interpreter on `PATH`, which the rest of the
+/// machine shares. Another version of a recorded package there is no sign
+/// the project moved: its venv still holds the recorded one. `apply` must
+/// not call the record stale and name the prune that deletes it. It fails
+/// as it does when nothing is installed, which names the real cause. With
+/// the venv activated the same record is applied.
+#[cfg(unix)]
+#[test]
+fn another_version_in_the_interpreter_on_path_leaves_the_record_of_an_unread_venv() {
+    for requirements in ["# no dependencies\n", "dupkit>=1.0\n"] {
+        let fixture = SharedInterpreter::new(requirements);
+        let venv_copy = fixture.with_venv_under_env();
+
+        let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
+        assert!(
+            !stderr.contains("stale") && !stderr.contains("scan --prune"),
+            "{requirements:?}: the record is not stale:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(NOT_INSTALLED),
+            "{requirements:?}:\n{stderr}"
+        );
+        assert_eq!(code, 1, "{requirements:?}:\n{stderr}");
+
+        let (code, stdout, stderr) = fixture.run(&["apply", "--offline", "--json"], &[]);
+        assert_eq!(code, 1, "{requirements:?}:\n{stdout}\n{stderr}");
+        let json = envelope(&stdout, &stderr);
+        let events = json["events"].as_array().cloned().unwrap_or_default();
+        assert!(
+            events.iter().any(|e| e["purl"] == PURL
+                && e["action"] == "skipped"
+                && e["errorCode"] == "package_not_installed"),
+            "{requirements:?}: {json:#}"
+        );
+
+        let (code, stdout, stderr) = fixture.run(&["apply", "--check", "--offline"], &[]);
+        assert_eq!(code, 0, "{requirements:?}:\n{stdout}\n{stderr}");
+        assert!(
+            !stderr.contains("stale") && !stdout.contains("stale"),
+            "{requirements:?}:\n{stdout}\n{stderr}"
+        );
+
+        // The record is live: the venv's copy is what it patches.
+        let venv = fixture.project.join("env");
+        let (code, stdout, stderr) = fixture.run(
+            &["apply", "--offline"],
+            &[("VIRTUAL_ENV", venv.to_str().unwrap())],
+        );
+        assert_eq!(code, 0, "{requirements:?}:\n{stdout}\n{stderr}");
+        assert_eq!(std::fs::read(&venv_copy).unwrap(), PATCHED);
+    }
+}
+
+/// A package the project does not declare is in the scan of a shared
+/// interpreter only because the manifest records a patch for it. Its
+/// version there may be the machine's, so the record is not its own
+/// evidence of being stale: with no venv anywhere, the record stays "not
+/// installed".
+#[cfg(unix)]
+#[test]
+fn an_undeclared_package_in_the_interpreter_on_path_makes_no_record_stale() {
+    let fixture = SharedInterpreter::new("# no dependencies\n");
+    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
+    assert!(!stderr.contains("stale"), "{stderr}");
+    assert!(stderr.contains(NOT_INSTALLED), "{stderr}");
+    assert_eq!(code, 1, "{stderr}");
+}
+
+/// The case the stale skip is for: a project with no environment of its
+/// own declares the package, installs into the interpreter on `PATH`, and
+/// has moved to another version there. The record is stale, the run does
+/// not fail, and the prune is the remedy.
+#[cfg(unix)]
+#[test]
+fn a_declared_package_that_moved_in_the_interpreter_on_path_is_stale() {
+    let fixture = SharedInterpreter::new("dupkit>=1.0\n");
+    let (code, _stdout, stderr) = fixture.run(&["apply", "--offline"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("Warning: 1 manifest patch is stale")
+            && stderr.contains("  - pkg:pypi/dupkit@1.0.0 (2.0.0 is installed)")
+            && stderr.contains("Run `socket-patch scan --prune` to remove it from the manifest."),
+        "{stderr}"
+    );
+}
+
+/// `scan` follows the same rule as `apply`: it names the stale record of a
+/// declared package that moved in the interpreter on `PATH`, and names
+/// none for an undeclared package or beside a venv the run did not read.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scan_takes_stale_evidence_from_the_interpreter_on_path_as_apply_does() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v0/orgs/test-org/patches/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "packages": [],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(&mock)
+        .await;
+    let uri = mock.uri();
+    let scan = |fixture: &SharedInterpreter| {
+        fixture.run(
+            &[
+                "scan",
+                "--ecosystems",
+                "pypi",
+                "--api-url",
+                &uri,
+                "--api-token",
+                "fake-token-for-test",
+                "--org",
+                "test-org",
+            ],
+            &[],
+        )
+    };
+
+    let moved = SharedInterpreter::new("dupkit>=1.0\n");
+    let (code, stdout, stderr) = scan(&moved);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("  - pkg:pypi/dupkit@1.0.0 (the project uses 2.0.0)")
+            && stderr.contains("Run `socket-patch scan --prune --ecosystems pypi`"),
+        "{stderr}"
+    );
+
+    let undeclared = SharedInterpreter::new("# no dependencies\n");
+    let (code, stdout, stderr) = scan(&undeclared);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(!stderr.contains("stale"), "undeclared:\n{stderr}");
+
+    for requirements in ["# no dependencies\n", "dupkit>=1.0\n"] {
+        let unread = SharedInterpreter::new(requirements);
+        unread.with_venv_under_env();
+        let (code, stdout, stderr) = scan(&unread);
+        assert_eq!(code, 0, "{stdout}\n{stderr}");
+        assert!(!stderr.contains("stale"), "{requirements:?}:\n{stderr}");
+    }
+}
