@@ -19,6 +19,7 @@ use socket_patch_core::api::blob_fetcher::{
     fetch_blobs_replacing, get_missing_blobs, legacy_dir_exists, read_legacy_blob,
     FetchMissingBlobsResult, LEGACY_BLOBS_DIR,
 };
+use socket_patch_core::crawlers::Ecosystem;
 use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::patch::apply::PatchSources;
 use tempfile::TempDir;
@@ -211,6 +212,12 @@ fn patches_without_source<'m>(
 /// project whose packages were all in order. A copy the record still
 /// applies to fails by name, and the other records are applied.
 ///
+/// A Go record is never let through. A project's Go patch is a copy
+/// under `.socket/go-patches/` that `apply` builds from the patch files
+/// and wires into `go.mod`, not an installed copy it can find already
+/// holding another build, so without the files there is nothing to skip
+/// on. (Nor a Maven record, which is never superseded this way.)
+///
 /// The lockfiles are read only when a record lacks a source.
 async fn needing_sources<'m>(
     no_source: Vec<&'m str>,
@@ -220,14 +227,25 @@ async fn needing_sources<'m>(
     let Some(superseded) = superseded else {
         return no_source;
     };
-    if no_source.is_empty() {
+    let asked: Vec<&str> = no_source
+        .iter()
+        .copied()
+        .filter(|purl| may_go_without_sources(purl))
+        .collect();
+    if asked.is_empty() {
         return no_source;
     }
-    let tolerated = superseded.among(manifest, &no_source).await;
+    let tolerated = superseded.among(manifest, &asked).await;
     no_source
         .into_iter()
         .filter(|purl| !tolerated.contains_key(*purl))
         .collect()
+}
+
+/// Whether the record `purl` is of a kind [`needing_sources`] may let
+/// through when a hosted patch superseded it.
+fn may_go_without_sources(purl: &str) -> bool {
+    Ecosystem::from_purl(purl) != Some(Ecosystem::Golang)
 }
 
 /// Mirror `src`'s files into `dst` by hardlink (copy fallback). Pre-seeds the
@@ -439,6 +457,17 @@ mod tests {
             },
         );
         manifest
+    }
+
+    /// A Go record always needs its patch files: its patched copy is
+    /// built from them.
+    #[test]
+    fn a_go_record_never_goes_without_its_sources() {
+        assert!(!may_go_without_sources(
+            "pkg:golang/github.com/gin-gonic/gin@v1.9.1"
+        ));
+        assert!(may_go_without_sources("pkg:npm/left-pad@1.3.0"));
+        assert!(may_go_without_sources("pkg:gem/rack@3.1.0?platform=ruby"));
     }
 
     fn offline_args() -> GlobalArgs {
