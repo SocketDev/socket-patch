@@ -1401,9 +1401,12 @@ report it `package_not_installed` and `vex` omits it. The download narrowing of 
 leaves it out. When every patch of the gem on offer was written for another platform, nothing is
 recorded for the gem, the run does not fail because of it, and a `release_narrowing` warning says
 that no patch is for the platform of the installed gem. `--all-releases` records it all the same.
-`rollback` still tries every record of a copy that none of them matches, so a record an earlier
-version applied to such a copy is undone. A copy whose gem home has no gemspec for it does not
-say which gem it is, and is matched by its files.
+`rollback` still undoes such a record where an earlier version wrote it to the copy: it tries
+every record of a copy that none of them matches, and beside a record that is the copy's it
+takes one that left a file of its own there (a file that no record of the copy lists holds its
+patched content). A copy whose gem home has no gemspec for it does not say which gem it is, and
+is matched by its files. A gem home that holds several builds of one version (`x-1.0/` beside
+`x-1.0-x86_64-linux/`) is narrowed on every one of them, so each build's own patch is recorded.
 
 **A platform record that brings its binaries.** A record for a precompiled copy's own platform
 that replaces or adds a shared library (`.so`, `.bundle`, `.dylib`, `.dll`) is the diff of the

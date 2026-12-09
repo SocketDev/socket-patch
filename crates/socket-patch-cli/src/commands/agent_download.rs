@@ -542,8 +542,9 @@ pub(crate) async fn filter_to_installed_releases(
     // splits them by ecosystem, so no filter is needed.
     let partitioned = partition_purls(&all_qualified, None);
     // Every copy: a Maven base can sit in `~/.m2` and in each Gradle cache,
-    // with different classifiers in each (narrowing takes a variant any copy
-    // holds); the other ecosystems narrow on their first copy, as before.
+    // with different classifiers in each, and a gem home can hold several
+    // builds of one version (narrowing takes a variant any copy holds);
+    // PyPI narrows on its first copy, as before.
     let paths = find_all_packages_for_rollback(&partitioned, crawler_options, true).await;
 
     // Every installed base's variant views, fetched concurrently (at most
@@ -582,13 +583,16 @@ pub(crate) async fn filter_to_installed_releases(
 
     for (base, variants) in multi {
         // Any variant's resolved paths work — they all map to the same
-        // installed package directories.
+        // installed package directories. A gem is narrowed on every copy,
+        // like a Maven base: one gem home can hold several builds of the
+        // version (`x-1.0/` beside `x-1.0-x86_64-linux/`), and each build
+        // takes the patch written for it.
         let pkg_paths = variants
             .iter()
             .find_map(|s| paths.get(&s.purl))
             .filter(|p| !p.is_empty())
             .map(|p| {
-                if base.starts_with("pkg:maven/") {
+                if base.starts_with("pkg:maven/") || base.starts_with("pkg:gem/") {
                     p.clone()
                 } else {
                     p[..1].to_vec()
@@ -702,8 +706,7 @@ pub(crate) use socket_patch_core::api::ranking::sort_by_purl;
 /// (`?platform=java`), not for the `ruby` platform's.
 fn names_gem_platform(purl: &str) -> bool {
     Ecosystem::from_purl(purl) == Some(Ecosystem::Gem)
-        && socket_patch_core::utils::purl::purl_qualifier(purl, "platform")
-            .is_some_and(|platform| !platform.eq_ignore_ascii_case("ruby"))
+        && socket_patch_core::utils::purl::gem_platform_qualifier(purl).is_some()
 }
 
 /// The narrowing's line for a gem whose every offered patch (`offered` of

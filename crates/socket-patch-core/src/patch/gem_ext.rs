@@ -5412,16 +5412,20 @@ pub async fn copy_is_of_record_platform(pkg_path: &Path, key: &str) -> bool {
 /// applied, they are missing or hold other bytes, and the patch fails on
 /// a copy the ruby-platform record patches. Every reader that picks
 /// records for a copy asks this before it asks a file (`scan`, `apply`,
-/// `apply --check`, `vex`, `rollback`). `rollback` still tries every
-/// record of a copy none of them matches, so a record an earlier version
-/// applied to such a copy can be undone.
+/// `apply --check`, `vex`, `rollback`). `rollback` still undoes one that
+/// an earlier version wrote to such a copy: it tries every record of a
+/// copy none of them matches, and takes one that left a file of its own
+/// there
+/// ([`other_platform_records_written`](crate::patch::apply::other_platform_records_written)).
 ///
 /// `false` when the gemspec cannot say: a dir that is no RubyGems
 /// install, or a copy whose gemspec is unreadable or names another gem
 /// than its dir. The files decide for such a copy, as before.
 pub async fn record_is_of_another_platform(pkg_path: &Path, key: &str) -> bool {
     use crate::crawlers::types::Ecosystem;
-    if Ecosystem::from_purl(key) != Some(Ecosystem::Gem) || is_ruby_platform_record(key) {
+    if Ecosystem::from_purl(key) != Some(Ecosystem::Gem)
+        || crate::utils::purl::gem_platform_qualifier(key).is_none()
+    {
         return false;
     }
     let Some(copy) = GemCopy::of(pkg_path) else {

@@ -16,11 +16,16 @@
 //!     patch alone: the other platform's record fails nothing.
 //!   * a copy of the patch's own platform takes it, whichever way its
 //!     platform is spelled (`x86_64-linux`, `x86_64-linux-gnu`).
+//!   * two builds of the version in one gem home each take their own
+//!     patch.
+//!   * `rollback` undoes another platform's record that an earlier
+//!     version wrote to the copy.
 
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use serial_test::serial;
+use socket_patch_cli::commands::rollback::{run as rollback_run, RollbackArgs};
 use socket_patch_cli::commands::scan::{run as scan_run, ScanArgs};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -365,4 +370,99 @@ async fn musl_copy_does_not_take_the_glibc_patch() {
         SO_BEFORE,
         "the musl gem's compiled file is left as it is"
     );
+}
+
+/// One gem home can hold the source build beside a platform gem of the
+/// same version. Each takes the patch written for it, so both patches
+/// are recorded.
+#[tokio::test]
+#[serial]
+async fn two_builds_in_one_home_each_take_their_own_patch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ruby_dir = install_gem(tmp.path(), None);
+    let linux_dir = install_gem(tmp.path(), Some(LINUX));
+    let server = service(true, LINUX).await;
+
+    let code = scan_run(scan_args(tmp.path(), server.uri(), false)).await;
+    assert_eq!(code, 0);
+    assert_eq!(manifest_keys(tmp.path()), [base_purl(), linux_purl()]);
+    for dir in [&ruby_dir, &linux_dir] {
+        assert_eq!(
+            std::fs::read(dir.join("lib/nokogiri.rb")).unwrap(),
+            RUBY_AFTER,
+            "{}",
+            dir.display()
+        );
+    }
+    assert_eq!(std::fs::read(linux_dir.join(SO_PATH)).unwrap(), SO_AFTER);
+    assert!(!ruby_dir.join(SO_PATH).exists());
+}
+
+fn rollback_args(cwd: &Path, api_url: String) -> RollbackArgs {
+    RollbackArgs {
+        targets: Vec::new(),
+        preserve_state: false,
+        common: socket_patch_cli::args::GlobalArgs {
+            cwd: cwd.to_path_buf(),
+            org: Some(ORG.to_string()),
+            api_url: Some(api_url),
+            api_token: Some("fake".to_string()),
+            json: true,
+            ecosystems: Some(vec!["gem".to_string()]),
+            ..socket_patch_cli::args::GlobalArgs::default()
+        },
+    }
+}
+
+/// An earlier version matched the glibc record to a musl copy by the file
+/// the gems share, and under `--force` wrote its compiled file there.
+/// `rollback` still undoes that record with the copy's own: the file is
+/// not left behind with no record to restore it.
+#[tokio::test]
+#[serial]
+async fn rollback_undoes_another_platforms_record_an_earlier_version_wrote() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let gem_dir = install_gem(tmp.path(), Some("x86_64-linux-musl"));
+    let server = service(true, "x86_64-linux-gnu").await;
+
+    // Both records in the manifest, the ruby one applied.
+    let code = scan_run(scan_args(tmp.path(), server.uri(), true)).await;
+    assert_eq!(code, 0);
+    assert_eq!(std::fs::read(gem_dir.join(SO_PATH)).unwrap(), SO_BEFORE);
+    // What the earlier version's forced apply of the glibc record left.
+    std::fs::write(gem_dir.join(SO_PATH), SO_AFTER).unwrap();
+
+    let code = rollback_run(rollback_args(tmp.path(), server.uri())).await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        std::fs::read(gem_dir.join("lib/nokogiri.rb")).unwrap(),
+        RUBY_BEFORE
+    );
+    assert_eq!(
+        std::fs::read(gem_dir.join(SO_PATH)).unwrap(),
+        SO_BEFORE,
+        "the glibc record's file is restored too"
+    );
+}
+
+/// The other platform's record that wrote nothing to the copy is not
+/// rolled back there: its compiled file is the copy's own, untouched.
+#[tokio::test]
+#[serial]
+async fn rollback_leaves_another_platforms_unwritten_record_alone() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let gem_dir = install_gem(tmp.path(), Some("arm64-darwin"));
+    let server = service(true, LINUX).await;
+
+    let code = scan_run(scan_args(tmp.path(), server.uri(), true)).await;
+    assert_eq!(code, 0);
+    assert_eq!(manifest_keys(tmp.path()), [base_purl(), linux_purl()]);
+
+    let code = rollback_run(rollback_args(tmp.path(), server.uri())).await;
+    assert_eq!(code, 0, "the linux record fails nothing");
+    assert_eq!(
+        std::fs::read(gem_dir.join("lib/nokogiri.rb")).unwrap(),
+        RUBY_BEFORE
+    );
+    assert!(!gem_dir.join(SO_PATH).exists());
 }

@@ -6,7 +6,7 @@ use socket_patch_core::manifest::operations::{
     get_before_hash_blobs, manifest_exists, read_manifest, write_manifest,
 };
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
-use socket_patch_core::patch::apply::select_installed_variants;
+use socket_patch_core::patch::apply::{other_platform_records_written, select_installed_variants};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::patch::rollback::{
     cannot_rollback_error, rollback_package_patch, verify_file_rollback, RollbackResult,
@@ -3720,10 +3720,13 @@ pub(crate) async fn rollback_patches_inner(
         let mut chosen: Vec<(&PathBuf, Vec<&str>)> = Vec::new();
         let mut unmatched: Vec<&PathBuf> = Vec::new();
         for path in &paths {
-            let matched = select_installed_variants(path, &candidates).await;
+            let mut matched = select_installed_variants(path, &candidates).await;
             if matched.is_empty() {
                 unmatched.push(path);
             } else {
+                // A record of another platform's gem that an earlier
+                // version wrote to this copy is undone with the copy's own.
+                matched.extend(other_platform_records_written(path, &candidates, &matched).await);
                 chosen.push((path, matched.iter().map(|&i| candidates[i].0).collect()));
             }
         }
