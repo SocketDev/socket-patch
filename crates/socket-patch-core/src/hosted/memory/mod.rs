@@ -1486,8 +1486,8 @@ fn policy_error_output(
 
 /// The tier filter, the severity floor and the per-package ranking (the
 /// disk `ScanPolicy::select_listed` without a recorded view, which the
-/// in-memory engine does not read yet). With `patches.enabled: false` nothing is
-/// selected and every candidate is reported `policy_disabled`.
+/// in-memory engine does not read yet). With `patches.enabled: false`
+/// nothing is selected and every candidate is reported `policy_disabled`.
 fn select_with_policy(
     policy: &SelectionPolicy,
     results: Vec<PatchSearchResult>,

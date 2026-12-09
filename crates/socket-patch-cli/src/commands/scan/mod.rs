@@ -887,10 +887,11 @@ fn print_rollout_human(stage: &rollout::Stage, dry_run: bool, silent: bool, own_
     }
 }
 
-/// The tier filter, then the policy's per-package selection: scan never prompts, so every package gets its
-/// top-ranked admitted patch (see `api::ranking`). The listed patches the
-/// account cannot download are never selected and stay known as listed
-/// ([`ScanPolicy::select_listed`]).
+/// The tier filter, then the policy's per-package selection (see
+/// [`ScanPolicy::select_listed`]): scan never prompts, so every package
+/// gets its top-ranked admitted patch (see `api::ranking`). The listed
+/// patches the account cannot download are never selected, and stay known
+/// as listed.
 fn select_accessible(
     all_search_results: Vec<PatchSearchResult>,
     can_access_paid_patches: bool,
