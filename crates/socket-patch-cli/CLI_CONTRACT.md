@@ -2215,7 +2215,9 @@ worse, lets a warm cache silently serve unpatched bytes):
     argument, each other positional is one string, no argument is a splat or a `**opts`, and the
     Gemfile has no `gemspec` directive. Hosted mode refuses the same line: write the argument as
     a literal (a version string, or `key: value` options), or use agent mode. A last `*splat`
-    is still dropped as version requirements.
+    is still dropped as version requirements. The check reads the line the rewrite takes,
+    whatever Ruby stands above it (a message printed with `puts %(…)` or a heredoc); a line
+    whose arguments it cannot read is refused with the same code.
   * **No credentials (NuGet).** The `nuget.config` snapshots are recorded without the config's
     credentials: everything inside `<packageSourceCredentials>` and `<apikeys>`, the `value` of an
     `<add>` whose key mentions a password, and the `user:secret` of a source URL are replaced by

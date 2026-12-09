@@ -148,6 +148,20 @@ impl Declaration {
     /// directive of `text` can have added a requirement of its own to the
     /// entry.
     pub(crate) fn unaccounted_last<'t>(&self, text: &'t str, lock_entry: &str) -> Option<&'t str> {
+        let gemspec = super::gemspec::gemspec_directives(text)
+            .map_or(true, |directives| !directives.is_empty());
+        self.unaccounted_last_given(text, lock_entry, gemspec)
+    }
+
+    /// [`Self::unaccounted_last`] for a declaration read from `text` that
+    /// is part of a manifest: `gemspec` is whether a `gemspec` directive
+    /// of that manifest can have added a requirement to the entry.
+    pub(crate) fn unaccounted_last_given<'t>(
+        &self,
+        text: &'t str,
+        lock_entry: &str,
+        gemspec: bool,
+    ) -> Option<&'t str> {
         let opaque = self.opaque_last(text)?;
         let positionals = self.positionals().count();
         let literals = self
@@ -159,8 +173,6 @@ impl Declaration {
         let requirements = lock_entry
             .split_once(" (")
             .map_or(0, |(_, list)| list.split(", ").count());
-        let gemspec = super::gemspec::gemspec_directives(text)
-            .map_or(true, |directives| !directives.is_empty());
         let splat = self.args.iter().any(|arg| arg.kind == ArgKind::Dynamic);
         (literals + 1 != positionals || requirements != positionals || gemspec || splat)
             .then_some(opaque)
