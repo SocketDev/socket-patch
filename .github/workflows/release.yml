@@ -197,9 +197,21 @@ jobs:
         if: matrix.build-tool == 'cross'
         run: cross build --release -p socket-patch-cli --target ${{ matrix.target }}
 
-      - name: Set up Python (zigbuild)
+      - name: Set up Python (zigbuild, attempt 1)
+        # Two attempts with a capped download, as in ci.yml: a failed
+        # fetch of the Python build should not fail a release leg.
+        id: setup-python
         if: matrix.build-tool == 'zigbuild'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        timeout-minutes: 4
+        continue-on-error: true
+        with:
+          python-version: '3.12.10' # exact (scripts/check-tool-pins.py)
+
+      - name: Set up Python (zigbuild, attempt 2)
+        if: matrix.build-tool == 'zigbuild' && steps.setup-python.outcome != 'success'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        timeout-minutes: 4
         with:
           python-version: '3.12.10' # exact (scripts/check-tool-pins.py)
 
@@ -207,10 +219,12 @@ jobs:
         if: matrix.build-tool == 'zigbuild'
         # cargo-zigbuild and the zig it links with, from PyPI at exact
         # versions with every file's hash pinned. The venv's bin directory
-        # goes on PATH: cargo-zigbuild finds zig as `python3 -m ziglang`.
+        # goes on PATH: cargo-zigbuild finds zig as `python3 -m ziglang`,
+        # and the retry script installs with the `python` it finds there.
         run: |
           python3 -m venv "$RUNNER_TEMP/zigbuild"
-          "$RUNNER_TEMP/zigbuild/bin/python" -m pip install --require-hashes -r scripts/zigbuild-requirements.txt
+          export PATH="$RUNNER_TEMP/zigbuild/bin:$PATH"
+          scripts/pip-install-retry.sh --require-hashes -r scripts/zigbuild-requirements.txt
           echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
 
       - name: Build (zigbuild)

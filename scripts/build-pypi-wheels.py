@@ -150,7 +150,18 @@ def glibc_requirement(binary: bytes):
     A requirement the linker marked weak counts like any other. glibc 2.17
     lets the missing version pass, then fails to bind the symbol that names
     it: "symbol ..., version GLIBC_2.18 not defined in file libc.so.6".
+
+    A `GLIBC_` requirement that is not a version number, such as
+    `GLIBC_ABI_DT_RELR` (which glibc before 2.36 refuses), has no place on
+    that scale, so it is an error and not a guess.
     """
+    try:
+        return _glibc_requirement(binary)
+    except (struct.error, IndexError) as e:
+        raise ValueError(f"truncated or malformed ELF file ({e})") from e
+
+
+def _glibc_requirement(binary: bytes):
     if binary[:4] != b"\x7fELF":
         raise ValueError("not an ELF binary")
     wide = {1: False, 2: True}.get(binary[4])
@@ -192,7 +203,10 @@ def glibc_requirement(binary: bytes):
             aux = need + aux_offset
             for _ in range(aux_count):
                 _hash, _flags, _other, name, next_aux = unpack("IHHII", aux)
-                m = _GLIBC_VERSION.match(string(strings, name))
+                required = string(strings, name)
+                m = _GLIBC_VERSION.match(required)
+                if required.startswith("GLIBC_") and not m:
+                    raise ValueError(f"glibc requirement {required} is not a version number")
                 if m:
                     version = (int(m.group(1)), int(m.group(2)))
                     newest = version if newest is None else max(newest, version)

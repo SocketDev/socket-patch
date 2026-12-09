@@ -141,8 +141,21 @@ jobs:
           python3 scripts/build-pypi-wheels.py --version "$VERSION" --artifacts artifacts --dist dist
           ls -l dist
 
-      - name: Set up Python for the smoke test
+      - name: Set up Python for the smoke test (attempt 1)
+        # Two attempts with a capped download, as in ci.yml. This runs
+        # after the release is tagged, so a failed fetch of the Python
+        # build would leave the release without wheels until a retry.
+        id: setup-python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        timeout-minutes: 4
+        continue-on-error: true
+        with:
+          python-version: '3.12.10' # exact (scripts/check-tool-pins.py)
+
+      - name: Set up Python for the smoke test (attempt 2)
+        if: steps.setup-python.outcome != 'success'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        timeout-minutes: 4
         with:
           python-version: '3.12.10' # exact (scripts/check-tool-pins.py)
 

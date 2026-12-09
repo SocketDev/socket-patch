@@ -133,6 +133,19 @@ class GlibcRequirementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not an ELF binary"):
             wheels.glibc_requirement(b"MZ\x90\0" + b"\0" * 64)
 
+    def test_a_cut_off_elf_file_is_refused(self):
+        for length in (7, 40, len(GLIBC_2_18) - 20):
+            with self.assertRaisesRegex(ValueError, "truncated or malformed ELF"):
+                wheels.glibc_requirement(GLIBC_2_18[:length])
+
+    def test_a_glibc_requirement_that_is_no_version_number_is_refused(self):
+        # glibc before 2.36 refuses a binary that names GLIBC_ABI_DT_RELR.
+        relr = elf([("libc.so.6", [("GLIBC_2.17", 0), ("GLIBC_ABI_DT_RELR", 0)])])
+        with self.assertRaisesRegex(ValueError, "GLIBC_ABI_DT_RELR is not a version number"):
+            wheels.glibc_requirement(relr)
+        with self.assertRaisesRegex(ValueError, "GLIBC_PRIVATE is not a version number"):
+            wheels.manylinux_tag(elf([("libc.so.6", [("GLIBC_PRIVATE", 0)])]), "x86_64")
+
     def test_the_tag_names_the_required_glibc_and_never_one_below_the_floor(self):
         self.assertEqual(wheels.manylinux_tag(GLIBC_2_18, "x86_64"), "manylinux_2_18_x86_64")
         # At the floor the wheel also carries the alias an old pip knows.
@@ -177,9 +190,11 @@ class GlibcFloorGateTests(unittest.TestCase):
             self.assertIn("newer: needs glibc 2.18, and must start on glibc 2.17", proc.stderr)
 
     def test_every_binary_is_checked_and_one_failure_fails_the_run(self):
-        proc = self.gate(self.binary("good", GLIBC_2_17), self.binary("bad", GLIBC_2_18),
+        proc = self.gate(self.binary("cut-off", GLIBC_2_17[:7]),
+                         self.binary("good", GLIBC_2_17), self.binary("bad", GLIBC_2_18),
                          self.binary("worse", elf([("libc.so.6", [("GLIBC_2.34", 0)])])))
         self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("Traceback", proc.stderr)
         self.assertIn("good: needs glibc 2.17", proc.stdout)
         self.assertIn("bad: needs glibc 2.18", proc.stderr)
         self.assertIn("worse: needs glibc 2.34", proc.stderr)
@@ -188,6 +203,9 @@ class GlibcFloorGateTests(unittest.TestCase):
         cases = [
             (self.binary("static", elf([])), "names no glibc version"),
             (self.binary("windows.exe", b"MZ\x90\0" + b"\0" * 64), "not an ELF binary"),
+            (self.binary("cut-off", GLIBC_2_17[:7]), "truncated or malformed ELF"),
+            (self.binary("relr", elf([("libc.so.6", [("GLIBC_2.17", 0), ("GLIBC_ABI_DT_RELR", 0)])])),
+             "GLIBC_ABI_DT_RELR is not a version number"),
             (str(Path(self.tmp.name) / "absent"), "No such file"),
         ]
         for path, problem in cases:
