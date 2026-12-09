@@ -3843,11 +3843,19 @@ impl PythonCrawler {
         let cwd = options.cwd.clone();
         for environment in run_blocking(move || environments_in_sync(&cwd)).await {
             for site in find_site_packages_under(&environment, "site-packages").await {
-                let live = self
-                    .find_by_purls(&site, &evident)
-                    .await
-                    .unwrap_or_default();
-                evident.retain(|purl| !live.contains_key(purl));
+                // Each purl on its own: several of them can be variants
+                // of one release, and a release has more than one spelling.
+                let held = list_dist_info_packages(&site).await;
+                evident.retain(|purl| {
+                    !crate::utils::purl::parse_pypi_purl(purl).is_some_and(|(name, version)| {
+                        let name = canonicalize_pypi_name(&name);
+                        held.iter().any(|(held_name, held_version)| {
+                            *held_name == name
+                                && (*held_version == version
+                                    || crate::utils::pep440::versions_equal(&version, held_version))
+                        })
+                    })
+                });
             }
         }
         evident

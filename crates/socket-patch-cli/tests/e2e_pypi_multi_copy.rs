@@ -641,6 +641,47 @@ fn another_version_in_the_interpreter_on_path_leaves_the_record_of_an_unread_ven
     }
 }
 
+/// A manifest can hold several records for one release: a variant per
+/// distribution, each under a qualified purl, in any spelling of the
+/// version. The copy in the venv the run did not read keeps every one of
+/// them live, not only the last one looked up.
+#[cfg(unix)]
+#[test]
+fn every_variant_of_a_release_an_unread_venv_holds_stays_live() {
+    let fixture = SharedInterpreter::new("dupkit>=1.0\n");
+    fixture.with_venv_under_env();
+    let path = fixture.project.join(".socket/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let patches = manifest["patches"].as_object_mut().unwrap();
+    let record = patches.remove(PURL).unwrap();
+    let variants = [
+        "pkg:pypi/dupkit@1.0.0?artifact_id=aaaa",
+        "pkg:pypi/dupkit@1.0.0?artifact_id=bbbb",
+        "pkg:pypi/Dupkit@1.0?artifact_id=cccc",
+    ];
+    for variant in variants {
+        patches.insert(variant.to_string(), record.clone());
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+    let (code, stdout, stderr) = fixture.run(&["apply", "--offline", "--json"], &[]);
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    let json = envelope(&stdout, &stderr);
+    let events = json["events"].as_array().cloned().unwrap_or_default();
+    for variant in variants {
+        assert!(
+            events.iter().any(|e| e["purl"] == variant
+                && e["action"] == "skipped"
+                && e["errorCode"] == "package_not_installed"),
+            "{variant}: {json:#}"
+        );
+    }
+    assert!(
+        !events.iter().any(|e| e["errorCode"] == "patch_stale"),
+        "{json:#}"
+    );
+}
+
 /// A package the project does not declare is in the scan of a shared
 /// interpreter only because the manifest records a patch for it. Its
 /// version there may be the machine's, so the record is not its own
