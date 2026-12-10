@@ -3055,8 +3055,16 @@ fn gem_vendor_gemspec_dev_dependency_named_in_code_refuses_or_installs_frozen() 
         )
     };
     let version = purl.rsplit('@').next().unwrap();
+    // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into `.bundle/config`
+    // on each frozen install below, and would then run the next premise
+    // install frozen too (#2648: it refused the exact pin's changed
+    // Gemfile). A developer's unfrozen install runs from the committed
+    // config.
+    let bundle_config = proj.join(".bundle/config");
+    let committed_config = std::fs::read(&bundle_config).unwrap();
 
     for declaration in declarations {
+        std::fs::write(&bundle_config, &committed_config).unwrap();
         if bundler.at_least(2, 7) {
             gemspec_library_declaring(&proj, after, declaration);
             let lock_before = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
@@ -3164,6 +3172,7 @@ fn gem_vendor_gemspec_dev_dependency_named_in_code_refuses_or_installs_frozen() 
     // bundler wrote already reads `rack (= <version>)`.
     let pinned =
         format!("source \"https://rubygems.org\"\n\ngemspec\n\ngem \"rack\", \"{version}\"\n");
+    std::fs::write(&bundle_config, &committed_config).unwrap();
     gemspec_library_declaring(
         &proj,
         &pinned,
