@@ -429,71 +429,116 @@ async fn a_downloaded_newer_patch_applies_over_one_written_from_the_legacy_folde
     );
 }
 
+/// What stands in `.socket/blob/` for the bytes of an installed file.
+#[derive(Clone, Copy)]
+enum Legacy {
+    Intact,
+    Absent,
+    Corrupt,
+    #[cfg(unix)]
+    LinkedEntry,
+    #[cfg(unix)]
+    LinkedFolder,
+}
+
+/// `apply` of the newer patch over a locally edited file, with `legacy`
+/// standing in the legacy folder for the edit's bytes: the exit code, the
+/// file afterwards and stderr. With `api`, the newer patch's file is not
+/// stored and is downloaded from there, so the run reads from a staged
+/// overlay; without, it is in `.socket/blobs/` and the run is offline.
+fn apply_over_a_local_edit(legacy: Legacy, api: Option<&str>) -> (i32, Vec<u8>, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    // Where a link leads: outside the project.
+    #[cfg(unix)]
+    let outside = tempfile::tempdir().unwrap();
+    let index = project(tmp.path());
+    std::fs::write(&index, MM_LOCAL).unwrap();
+    record_newer_patch(tmp.path());
+    let hash = git_sha256(MM_LOCAL);
+    let dir = tmp.path().join(".socket").join("blob");
+    match legacy {
+        Legacy::Intact => drop(write_legacy_blob(tmp.path(), &hash, MM_LOCAL)),
+        Legacy::Absent => std::fs::create_dir_all(&dir).unwrap(),
+        Legacy::Corrupt => drop(write_legacy_blob(tmp.path(), &hash, b"other bytes\n")),
+        #[cfg(unix)]
+        Legacy::LinkedEntry => {
+            std::fs::write(outside.path().join(&hash), MM_LOCAL).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(outside.path().join(&hash), dir.join(&hash)).unwrap();
+        }
+        #[cfg(unix)]
+        Legacy::LinkedFolder => {
+            std::fs::write(outside.path().join(&hash), MM_LOCAL).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+        }
+    }
+    let (code, _, stderr) = match api {
+        Some(uri) => run_apply(
+            tmp.path(),
+            &[],
+            &[
+                ("SOCKET_API_URL", uri),
+                ("SOCKET_API_TOKEN", "fake-token-for-test"),
+                ("SOCKET_ORG_SLUG", "test-org"),
+            ],
+        ),
+        None => {
+            stage_blob(tmp.path(), &git_sha256(NEWER), NEWER);
+            run_apply(tmp.path(), &["--offline"], &[])
+        }
+    };
+    (code, std::fs::read(&index).unwrap(), stderr)
+}
+
 /// Only an intact entry of the legacy folder vouches for a file. A local
 /// edit is refused as before when the folder has no entry named for it,
 /// when the entry's bytes are not the ones its name says, and when the
-/// entry or the folder is a link.
-#[test]
-fn a_file_the_legacy_folder_does_not_vouch_for_stays_a_local_edit() {
-    /// What stands in `.socket/blob/` for the installed file's bytes.
-    enum Legacy {
-        Intact,
-        Absent,
-        Corrupt,
-        #[cfg(unix)]
-        LinkedEntry,
-        #[cfg(unix)]
-        LinkedFolder,
-    }
-    let run = |legacy: Legacy| {
-        let tmp = tempfile::tempdir().unwrap();
-        // Where a link leads: outside the project.
-        #[cfg(unix)]
-        let outside = tempfile::tempdir().unwrap();
-        let index = project(tmp.path());
-        std::fs::write(&index, MM_LOCAL).unwrap();
-        record_newer_patch(tmp.path());
-        stage_blob(tmp.path(), &git_sha256(NEWER), NEWER);
-        let hash = git_sha256(MM_LOCAL);
-        let dir = tmp.path().join(".socket").join("blob");
-        match legacy {
-            Legacy::Intact => drop(write_legacy_blob(tmp.path(), &hash, MM_LOCAL)),
-            Legacy::Absent => std::fs::create_dir_all(&dir).unwrap(),
-            Legacy::Corrupt => drop(write_legacy_blob(tmp.path(), &hash, b"other bytes\n")),
-            #[cfg(unix)]
-            Legacy::LinkedEntry => {
-                std::fs::write(outside.path().join(&hash), MM_LOCAL).unwrap();
-                std::fs::create_dir_all(&dir).unwrap();
-                std::os::unix::fs::symlink(outside.path().join(&hash), dir.join(&hash)).unwrap();
-            }
-            #[cfg(unix)]
-            Legacy::LinkedFolder => {
-                std::fs::write(outside.path().join(&hash), MM_LOCAL).unwrap();
-                std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
-            }
-        }
-        let (code, _, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
-        (code, std::fs::read(&index).unwrap(), stderr)
-    };
+/// entry or the folder is a link. The same holds for a run that downloads
+/// the newer patch's file and so reads the folder through its staged
+/// mirror.
+#[tokio::test]
+async fn a_file_the_legacy_folder_does_not_vouch_for_stays_a_local_edit() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    // The control: bytes the folder does hold are overwritten.
-    let (code, content, stderr) = run(Legacy::Intact);
-    assert_eq!((code, content.as_slice()), (0, NEWER), "{stderr}");
-
-    let refused = |legacy: Legacy, what: &str| {
-        let (code, content, stderr) = run(legacy);
-        assert_eq!(code, 1, "{what}: {stderr}");
-        assert_eq!(content, MM_LOCAL, "{what}: the edit is kept");
-        assert!(
-            stderr.contains("File hash does not match expected value"),
-            "{what}: {stderr}"
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(NEWER.to_vec()))
+        .mount(&mock)
+        .await;
+    let rows: &[(Legacy, &str)] = &[
+        (Legacy::Absent, "no entry"),
+        (Legacy::Corrupt, "an entry holding other bytes"),
+        #[cfg(unix)]
+        (Legacy::LinkedEntry, "a linked entry"),
+        #[cfg(unix)]
+        (Legacy::LinkedFolder, "a linked folder"),
+    ];
+    for staged in [false, true] {
+        let run = |legacy: Legacy| {
+            let api = staged.then(|| mock.uri());
+            tokio::task::spawn_blocking(move || apply_over_a_local_edit(legacy, api.as_deref()))
+        };
+        // The control: bytes the folder does hold are overwritten.
+        let (code, content, stderr) = run(Legacy::Intact).await.unwrap();
+        assert_eq!(
+            (code, content.as_slice()),
+            (0, NEWER),
+            "staged: {staged}: {stderr}"
         );
-    };
-    refused(Legacy::Absent, "no entry");
-    refused(Legacy::Corrupt, "an entry holding other bytes");
-    #[cfg(unix)]
-    {
-        refused(Legacy::LinkedEntry, "a linked entry");
-        refused(Legacy::LinkedFolder, "a linked folder");
+        assert_eq!(stderr.contains("Downloaded 1 blob"), staged, "{stderr}");
+
+        for (legacy, what) in rows {
+            let (code, content, stderr) = run(*legacy).await.unwrap();
+            assert_eq!(code, 1, "{what}, staged: {staged}: {stderr}");
+            assert_eq!(
+                content, MM_LOCAL,
+                "{what}, staged: {staged}: the edit is kept"
+            );
+            assert!(
+                stderr.contains("File hash does not match expected value"),
+                "{what}, staged: {staged}: {stderr}"
+            );
+        }
     }
 }
