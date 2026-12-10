@@ -934,6 +934,63 @@ async fn scan_global_prune_keeps_a_gem_the_project_locks_only_as_platform_builds
     assert_eq!(blob_count(&project), 4, "the kept records keep their blobs");
 }
 
+/// The project's npm lock names a package only as the copy a dependency
+/// ships in its own tarball (`inBundle: true`). The lock still resolves
+/// that copy, so a global prune keeps its record like any other
+/// lockfile-listed entry of the project (#2610).
+#[tokio::test]
+#[serial]
+async fn scan_global_prune_keeps_a_copy_a_dependency_of_the_project_bundles() {
+    let server = MockServer::start().await;
+    mock_batch_empty(&server).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    write_root_package_json(&project);
+    std::fs::write(
+        project.join("package-lock.json"),
+        r#"{ "name": "in-proc-scan-test", "version": "0.0.0", "lockfileVersion": 3,
+            "packages": {
+              "": { "name": "in-proc-scan-test", "version": "0.0.0",
+                "devDependencies": { "host": "file:host-1.0.0.tgz" } },
+              "node_modules/host": { "version": "1.0.0", "resolved": "file:host-1.0.0.tgz",
+                "bundleDependencies": ["bundled-only"], "dev": true,
+                "dependencies": { "bundled-only": "1.3.0" } },
+              "node_modules/host/node_modules/bundled-only": { "version": "1.3.0",
+                "dev": true, "inBundle": true }
+            } }"#,
+    )
+    .unwrap();
+    write_record_with_blobs(
+        &project,
+        &[
+            "pkg:npm/bundled-only@1.3.0",
+            "pkg:npm/bundled-only@1.2.0",
+            "pkg:npm/installed-nowhere@1.0.0",
+        ],
+    );
+    let global_root = tmp.path().join("global/lib");
+    write_npm_package(&global_root, "global-pkg", "2.0.0");
+    let global = global_root.join("node_modules");
+
+    for dry_run in [true, false] {
+        let mut args = default_args(&project);
+        args.common.api_url = Some(server.uri());
+        args.common.global_prefix = Some(global.clone());
+        args.common.dry_run = dry_run;
+        args.prune = true;
+        assert_eq!(run_scrubbed(args).await, 0);
+    }
+
+    assert_eq!(
+        manifest_purls(&project),
+        ["pkg:npm/bundled-only@1.3.0"],
+        "a global prune keeps the copy the project's lock names, at its version"
+    );
+    assert_eq!(blob_count(&project), 2, "the kept record keeps its blobs");
+}
+
 /// A prune whose manifest rewrite fails has pruned nothing: the manifest on
 /// disk still names every entry, so their blobs must survive the sweep.
 #[cfg(unix)]
