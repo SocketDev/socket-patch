@@ -875,6 +875,133 @@ async fn scan_vendor_fetch_failure_reports_error() {
     );
 }
 
+/// A second installed package beside [`write_fixture`]'s left-pad, in the
+/// lock and in `node_modules`.
+fn add_is_number(root: &Path) {
+    let lock_path = root.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&lock_path).unwrap()).unwrap();
+    lock["packages"][""]["dependencies"]["is-number"] = "^7.0.0".into();
+    lock["packages"]["node_modules/is-number"] = serde_json::json!({
+        "version": "7.0.0",
+        "resolved": "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+        "integrity": "sha512-orig==",
+        "license": "MIT"
+    });
+    let mut lock_bytes = serde_json::to_vec_pretty(&lock).unwrap();
+    lock_bytes.push(b'\n');
+    std::fs::write(lock_path, lock_bytes).unwrap();
+    let pkg = root.join("node_modules/is-number");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"is-number","version":"7.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(pkg.join("index.js"), BEFORE).unwrap();
+}
+
+/// [`mount_patch_api`], with a second patch on offer (for is-number) whose
+/// view the service fails to serve.
+async fn mount_patch_api_with_one_failing_view_of_two(mock: &MockServer) {
+    let offer = |purl: &str, uuid: &str| {
+        serde_json::json!({
+            "purl": purl,
+            "patches": [{
+                "uuid": uuid,
+                "purl": purl,
+                "tier": "free",
+                "cveIds": ["CVE-2026-0001"],
+                "ghsaIds": [],
+                "severity": "high",
+                "title": "vendor target"
+            }]
+        })
+    };
+    // Ahead of the one-package discovery `mount_patch_api` mounts.
+    Mock::given(method("POST"))
+        .and(path(format!("/v0/orgs/{ORG_SLUG}/patches/batch")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "packages": [offer(PURL, UUID), offer("pkg:npm/is-number@7.0.0", NEW_UUID)],
+            "canAccessPaidPatches": false,
+        })))
+        .with_priority(1)
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v0/orgs/{ORG_SLUG}/patches/by-package/pkg%3Anpm%2Fis-number%407.0.0"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "patches": [{
+                "uuid": NEW_UUID,
+                "purl": "pkg:npm/is-number@7.0.0",
+                "publishedAt": "2026-01-01T00:00:00Z",
+                "description": "Vendor patch",
+                "license": "MIT",
+                "tier": "free",
+                "vulnerabilities": {}
+            }],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v0/orgs/{ORG_SLUG}/patches/view/{NEW_UUID}")))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(mock)
+        .await;
+    mount_patch_api(mock, UUID).await;
+}
+
+/// The closing line counts a patch the download phase failed beside the
+/// package the run vendored, as the `--json` summary of the same run does
+/// (#2589): it said `Vendored 1 package.` over an exit of 1.
+#[tokio::test]
+async fn scan_vendor_closing_line_counts_a_failed_download() {
+    let argv = |uri: &str, json: bool| {
+        let mut argv = vec!["scan", "--mode", "vendored", "--yes"];
+        if json {
+            argv.push("--json");
+        }
+        argv.extend(["--api-token", "fake-token", "--org", ORG_SLUG, "--api-url"]);
+        argv.into_iter()
+            .map(str::to_string)
+            .chain([uri.to_string()])
+            .collect::<Vec<_>>()
+    };
+    let run = |root: &Path, argv: Vec<String>| {
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        run_cli_env(root, &argv, &[])
+    };
+
+    let mock = MockServer::start().await;
+    mount_patch_api_with_one_failing_view_of_two(&mock).await;
+    let tmp = tempfile::tempdir().unwrap();
+    write_fixture(tmp.path());
+    add_is_number(tmp.path());
+    let (code, stdout, stderr) = run(tmp.path(), argv(&mock.uri(), false));
+    assert_eq!(code, 1, "stdout={stdout}; stderr={stderr}");
+    assert!(
+        stderr.contains("  [fail] pkg:npm/is-number@7.0.0 "),
+        "stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Vendored 1 package; 1 failed.\n"),
+        "stdout={stdout}; stderr={stderr}"
+    );
+
+    // The same run under `--json`, on a fresh project.
+    let tmp = tempfile::tempdir().unwrap();
+    write_fixture(tmp.path());
+    add_is_number(tmp.path());
+    let (code, stdout, stderr) = run(tmp.path(), argv(&mock.uri(), true));
+    assert_eq!(code, 1, "stdout={stdout}; stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(v["summary"]["applied"], 1, "envelope={v}");
+    assert_eq!(v["summary"]["failed"], 1, "envelope={v}");
+}
+
 #[tokio::test]
 async fn scan_mode_sync_conflicts_are_usage_errors() {
     // --sync means --mode agent --prune, so it conflicts with any other mode.
