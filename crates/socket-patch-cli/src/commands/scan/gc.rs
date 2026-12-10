@@ -337,6 +337,7 @@ async fn apply_gc_locked(
     };
     let mut prunable = detect_prunable(&manifest, scanned_purls, vendored);
     keep_project_entries(common, &mut prunable).await;
+    keep_entries_locked_below(common, &mut prunable).await;
     let mut kept = keep_patched_cargo_copies(common, &manifest, socket_dir, &mut prunable).await;
     kept.extend(keep_patched_pypi_copies(common, &manifest, socket_dir, &mut prunable).await);
     for purl in &prunable {
@@ -393,6 +394,23 @@ async fn keep_project_entries(common: &GlobalArgs, prunable: &mut Vec<String>) {
     let mut accounted = ctx.lock_resolved().await;
     accounted.extend(installed.iter().map(|pkg| PurlKey::new(&pkg.purl)));
     prunable.retain(|purl| !accounted.contains(&PurlKey::new(purl)));
+}
+
+/// Drop from `prunable` every npm entry the lockfile of a project directory
+/// below `--cwd` resolves (`stale_patch::resolved_below`).
+///
+/// One manifest serves every npm project a crawl from `--cwd` reads. A
+/// project below that is not installed in this checkout (a job that
+/// installs one application of several, a fresh clone) has no copy for
+/// the scan to find, and its lock still resolves the record's version:
+/// the record is what patches that project on its next install. It is not
+/// a stale record either, so no run names this prune for it.
+async fn keep_entries_locked_below(common: &GlobalArgs, prunable: &mut Vec<String>) {
+    if prunable.is_empty() {
+        return;
+    }
+    let in_use = crate::commands::stale_patch::resolved_below(common, prunable).await;
+    prunable.retain(|purl| !in_use.contains(purl));
 }
 
 /// Whether the manifest's project may hold vendored state: the ledger's
@@ -661,6 +679,7 @@ async fn preview_artifact_gc(
     }
     let mut prunable = detect_prunable(&manifest, scanned_purls, vendored);
     keep_project_entries(common, &mut prunable).await;
+    keep_entries_locked_below(common, &mut prunable).await;
     let _ = keep_patched_cargo_copies(common, &manifest, socket_dir, &mut prunable).await;
     let _ = keep_patched_pypi_copies(common, &manifest, socket_dir, &mut prunable).await;
     // The sweep derives the referenced set from this in-memory manifest.
@@ -932,7 +951,7 @@ pub(super) async fn stale_records(
     vendored: &HashSet<PurlKey>,
 ) -> Vec<crate::commands::stale_patch::StalePatch> {
     use crate::commands::stale_patch::{
-        classify, mark_still_patched, stale_by_lock, with_installed_evidence, Evidence,
+        classify, confirmed, stale_by_lock, with_installed_evidence, Evidence,
     };
     if common.is_global() {
         return Vec::new();
@@ -951,12 +970,8 @@ pub(super) async fn stale_records(
     if !shared.is_empty() {
         let shared: Vec<String> = shared.into_iter().map(|patch| patch.purl).collect();
         stale.extend(stale_by_lock(common, &shared).await.0);
-        stale.sort_by(|a, b| a.purl.cmp(&b.purl));
     }
-    if !stale.is_empty() {
-        mark_still_patched(common, manifest, socket_dir, &mut stale).await;
-    }
-    stale
+    confirmed(common, manifest, socket_dir, stale).await
 }
 
 #[cfg(test)]

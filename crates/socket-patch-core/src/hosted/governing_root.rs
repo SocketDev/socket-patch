@@ -354,14 +354,50 @@ async fn pnpm_lock_elsewhere(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Whether the project directory is its own npm-family lock root: it holds
-/// a lock the rewriters read, or is a Rush repo (Rush keeps its locks under
-/// common/config, read by the rewriter).
+/// The file names that make a directory its own npm-family lock root: a
+/// lock the rewriters read, or Rush's `rush.json` (Rush keeps its locks
+/// under common/config, read by the rewriter).
+fn own_npm_family_lock_names() -> impl Iterator<Item = &'static str> {
+    npm_lock_files().chain(EXTRA_OWN_LOCKS).chain(["rush.json"])
+}
+
+/// Whether the project directory is its own npm-family lock root
+/// ([`own_npm_family_lock_names`]).
 pub fn has_own_npm_family_lock(root: &Path) -> bool {
-    npm_lock_files()
-        .chain(EXTRA_OWN_LOCKS)
-        .any(|name| root.join(name).exists())
-        || root.join("rush.json").exists()
+    own_npm_family_lock_names().any(|name| root.join(name).exists())
+}
+
+/// The npm-family projects below `scan_root` whose installed trees a crawl
+/// from it reads, each with a lock of its own somewhere inside: for every
+/// directory the crawl's walk visits (`NpmCrawler::dirs_below_holding`:
+/// none inside an installed tree, a hidden or build directory, or a tagged
+/// cache) that is its own lock root ([`has_own_npm_family_lock`]), the
+/// project that installs it. That is the directory itself, or, while a
+/// workspace at or below `scan_root` lists it, that workspace's root
+/// ([`listing_workspace`]): a member is installed from its workspace, so a
+/// lock it kept from before it joined is one nothing installs from, and a
+/// lock pnpm does read there is read with the workspace root's.
+///
+/// `scan_root` itself is never among them, nor is a directory its own
+/// workspace lists. Like [`listing_workspace`] this errs toward "a project
+/// of its own" (a nested clone, a workspace file that cannot be read).
+/// Two directories are left to their workspace though they install from a
+/// lock of their own: a listed member another package manager installs (a
+/// `yarn.lock` in a member of an npm workspace), and a directory below a
+/// Rush root that `rush.json` does not list (an autoinstaller).
+pub async fn npm_projects_below(scan_root: &Path) -> Vec<PathBuf> {
+    let is_own_lock = |name: &str| own_npm_family_lock_names().any(|own| own == name);
+    let mut projects: Vec<PathBuf> = Vec::new();
+    for dir in crate::crawlers::NpmCrawler::dirs_below_holding(scan_root, is_own_lock).await {
+        let mut project = dir;
+        while let Some(workspace) = listing_workspace(scan_root, &project).await {
+            project = workspace;
+        }
+        if project != scan_root && !projects.contains(&project) {
+            projects.push(project);
+        }
+    }
+    projects
 }
 
 /// Lock families of the package managers that read `package.json`
@@ -1534,6 +1570,65 @@ mod tests {
         refusal(&ProjectView::Disk(dir), &[candidate(ecosystem)], true)
             .await
             .map(|r| r.code)
+    }
+
+    /// The projects below a scan root are the ones its crawl reads that
+    /// install from a lock of their own: an independent npm or yarn
+    /// project at any depth, a nested clone, and a workspace below the
+    /// root in place of its members. Neither a member of the root's own
+    /// workspace, whatever lock it kept, nor a lock in a directory the
+    /// crawl's walk prunes.
+    #[tokio::test]
+    async fn npm_projects_below_are_the_projects_the_crawl_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        );
+        write(root, "pnpm-workspace.yaml", "packages:\n  - 'apps/*'\n");
+        write(root, "package-lock.json", "{}");
+        write(root, "tools/x/package.json", r#"{"name":"x"}"#);
+        write(root, "tools/x/package-lock.json", "{}");
+        write(root, "examples/y/yarn.lock", "");
+        // A nested clone is a project of its own.
+        write(root, "functions/package-lock.json", "{}");
+        std::fs::create_dir_all(root.join("functions/.git")).unwrap();
+        // Members of the root's workspace: one lockless, one with a lock
+        // of the root's family, one with a lock of another family.
+        write(root, "packages/a/package.json", r#"{"name":"a"}"#);
+        write(root, "packages/b/package.json", r#"{"name":"b"}"#);
+        write(root, "packages/b/package-lock.json", "{}");
+        write(root, "apps/c/package.json", r#"{"name":"c"}"#);
+        write(root, "apps/c/package-lock.json", "{}");
+        // A workspace below the root stands for its members, once.
+        write(
+            root,
+            "web/package.json",
+            r#"{"name":"web","workspaces":["sites/*"]}"#,
+        );
+        write(root, "web/yarn.lock", "");
+        write(root, "web/sites/one/package.json", r#"{"name":"one"}"#);
+        write(root, "web/sites/one/package-lock.json", "{}");
+        write(root, "web/sites/two/package.json", r#"{"name":"two"}"#);
+        write(root, "web/sites/two/package-lock.json", "{}");
+        // Where the crawl's walk does not go.
+        write(root, ".github/actions/lint/package-lock.json", "{}");
+        write(root, "tmp/old/package-lock.json", "{}");
+        write(root, "node_modules/dep/package-lock.json", "{}");
+
+        let mut found = npm_projects_below(root).await;
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                root.join("examples/y"),
+                root.join("functions"),
+                root.join("tools/x"),
+                root.join("web"),
+            ]
+        );
     }
 
     /// #1534: a crawled copy belongs to the deepest directory below the

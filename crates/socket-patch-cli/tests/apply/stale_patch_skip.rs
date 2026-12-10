@@ -311,6 +311,185 @@ fn check_reports_a_stale_patch_and_stays_in_sync() {
     assert!(stdout.trim().is_empty() && stderr.trim().is_empty());
 }
 
+/// A project in `dir` whose `package-lock.json` resolves `widget` at
+/// `version`. Nothing is installed.
+fn write_locked_widget_project(dir: &Path, version: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        format!(
+            r#"{{ "name": "sub", "version": "1.0.0", "dependencies": {{ "widget": "{version}" }} }}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        serde_json::to_vec_pretty(&json!({
+            "name": "sub",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "sub", "version": "1.0.0",
+                    "dependencies": { "widget": version }
+                },
+                "node_modules/widget": {
+                    "version": version,
+                    "resolved": format!("https://registry.npmjs.org/widget/-/widget-{version}.tgz")
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// One manifest at the root of a checkout with two projects below it and
+/// no workspace: `app1` locks `widget@1.0.0` and is not installed yet,
+/// `app2` has `widget@2.0.0` installed. The root manifest records the
+/// patch for 1.0.0.
+fn write_two_projects_below(root: &Path) {
+    write_locked_widget_project(&root.join("app1"), "1.0.0");
+    let app2 = root.join("app2");
+    write_locked_widget_project(&app2, "2.0.0");
+    install_npm_pkg(&app2, "widget", "2.0.0", Some(MM_BEFORE));
+    write_patches(root, &[STALE]);
+}
+
+/// The copy the crawl finds in `app2` is another project's. `app1`'s lock
+/// still resolves the record's version, so the record is not stale and no
+/// run names the command that would delete it. It stays not installed:
+/// the all-miss run fails and points at the install.
+#[test]
+fn a_lockfile_below_that_resolves_the_records_version_keeps_it_from_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_two_projects_below(tmp.path());
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    let ev = event_for(&v, STALE);
+    assert_eq!(
+        ev["errorCode"], "package_not_installed",
+        "app1/package-lock.json resolves widget@1.0.0; {v}\n{stderr}"
+    );
+    assert_eq!(code, 1, "{v}\n{stderr}");
+    assert_eq!(v["status"], "partialFailure", "{v}");
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert!(
+        !stderr.contains("stale") && !stderr.contains("scan --prune"),
+        "the remedy would delete a patch app1 needs; {stderr}"
+    );
+    assert!(
+        stderr.contains("Error: The targeted manifest patch matched no installed package")
+            && stderr.contains("Check that the packages are installed"),
+        "{stderr}"
+    );
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--check"], &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "Patches are in sync (0 patches checked; 1 patch not installed, skipped)."
+    );
+    assert!(!stderr.contains("stale"), "{stderr}");
+
+    // Once app1 is installed the record is what patches it.
+    install_npm_pkg(&tmp.path().join("app1"), "widget", "1.0.0", Some(MM_BEFORE));
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(
+        std::fs::read(tmp.path().join("app1/node_modules/widget/index.js")).unwrap(),
+        MM_AFTER
+    );
+}
+
+/// The same when the root is a project with a lock of its own: its lock
+/// resolves 2.0.0, and the lock of `functions/` below it resolves the
+/// record's 1.0.0. The root's lock alone does not make the record stale.
+#[test]
+fn a_lockfile_below_outweighs_the_root_lockfile() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), true);
+    write_locked_widget_project(&tmp.path().join("functions"), "1.0.0");
+    write_patches(tmp.path(), &[STALE, LIVE]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_eq!(event_for(&v, LIVE)["action"], "applied", "{v}");
+    assert_eq!(
+        event_for(&v, STALE)["errorCode"],
+        "package_not_installed",
+        "functions/package-lock.json resolves widget@1.0.0; {v}"
+    );
+
+    let (code, _stdout, stderr) = run_apply(tmp.path(), &["--offline"], &[]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        !stderr.contains("stale") && !stderr.contains("scan --prune"),
+        "{stderr}"
+    );
+}
+
+/// Control: a lockfile below that resolves another version only is no
+/// reason to keep the record. Every lockfile and the installed tree agree
+/// that the checkout moved off 1.0.0.
+#[test]
+fn a_lockfile_below_at_another_version_leaves_the_patch_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_two_projects_below(tmp.path());
+    write_locked_widget_project(&tmp.path().join("app1"), "3.0.0");
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_stale_event(&v, "2.0.0 is installed");
+}
+
+/// Control: a lockfile where the crawl never looks (a hidden directory, a
+/// build directory) says nothing. A copy installed there is never patched
+/// by a run from the root, so the record is of no use to it and stays
+/// stale.
+#[test]
+fn a_lockfile_where_the_crawl_does_not_look_leaves_the_patch_stale() {
+    for dir in [".github/actions/lint", "tmp/old"] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_moved_project(tmp.path(), true);
+        write_locked_widget_project(&tmp.path().join(dir), "1.0.0");
+        write_patches(tmp.path(), &[STALE]);
+
+        let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+        let v = parse_json_envelope(&stdout);
+        assert_eq!(code, 0, "{dir}: {v}\n{stderr}");
+        assert_stale_event(&v, "the project lockfile resolves 2.0.0");
+    }
+}
+
+/// Control: the lock a workspace member kept from before it joined the
+/// workspace is one npm never reads. The member is installed from the
+/// root's lock, which resolves 2.0.0, so the record is stale.
+#[test]
+fn a_workspace_members_leftover_lockfile_leaves_the_patch_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_moved_project(tmp.path(), true);
+    std::fs::write(
+        tmp.path().join("package.json"),
+        r#"{ "name": "app", "version": "1.0.0", "workspaces": ["packages/*"],
+             "dependencies": { "widget": "2.0.0", "gadget": "1.0.0" } }"#,
+    )
+    .unwrap();
+    write_locked_widget_project(&tmp.path().join("packages/foo"), "1.0.0");
+    write_patches(tmp.path(), &[STALE]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    assert_stale_event(&v, "the project lockfile resolves 2.0.0");
+}
+
 const CRATE_STALE: &str = "pkg:cargo/gadget@1.0.0";
 const CRATE_BEFORE: &[u8] = b"pub fn fmt() {}\n";
 const CRATE_AFTER: &[u8] = b"pub fn fmt() {}\npub fn socket_patched() {}\n";
@@ -482,5 +661,38 @@ fn another_version_in_a_shared_cache_is_not_evidence_without_a_lockfile() {
         event_for(&v, CRATE_STALE)["errorCode"],
         "package_not_installed",
         "{v}"
+    );
+}
+
+/// Control: only the npm crawl reads the projects below `--cwd`. A Cargo
+/// run from the root patches the crates the root's lock resolves, so the
+/// lock of a crate below it is no reason to keep the record.
+#[test]
+fn a_cargo_lockfile_below_leaves_the_patch_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cargo_home = write_moved_cargo_project(tmp.path(), None);
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir_all(sub.join("src")).unwrap();
+    std::fs::write(
+        sub.join("Cargo.toml"),
+        "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n\n[dependencies]\ngadget = \"=1.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sub.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = \"gadget\"\nversion = \"1.0.0\"\nsource = \
+         \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \
+         \"sub\"\nversion = \"0.1.0\"\ndependencies = [\n \"gadget\",\n]\n",
+    )
+    .unwrap();
+    std::fs::write(sub.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let env = [("CARGO_HOME", cargo_home.as_str())];
+
+    let (code, _stdout, stderr) =
+        run_apply(tmp.path(), &["--offline", "--ecosystems", "cargo"], &env);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("  - pkg:cargo/gadget@1.0.0 (the project lockfile resolves 1.1.0)"),
+        "{stderr}"
     );
 }
