@@ -97,11 +97,13 @@ pub(crate) const PNPM_OVERRIDE_UNDECLARED: &str = "the lock records the override
 /// [`Discovery::pnpm_tarball_dropped`] finds the diagnostic by it.
 pub(crate) const PNPM_TARBALL_DROPPED: &str = "records no tarball for it";
 
-/// What the diagnostic of a vendored pnpm entry says of a `resolution:`
-/// map the lock grammar refuses ([`pnpm_entry_ref`]);
-/// [`Discovery::pnpm_resolution_unread`] finds the diagnostic by it.
-pub(crate) const PNPM_RESOLUTION_UNREAD: &str =
-    "a resolution that is not a flat pnpm resolution map";
+/// What a diagnostic calls a `resolution:` map the lock grammar refuses.
+const PNPM_MAP_NOT_FLAT: &str = "a resolution that is not a flat pnpm resolution map";
+
+/// What only the diagnostic of a withheld vendored pnpm entry says of such
+/// a map ([`pnpm_unread_entry`]); [`Discovery::pnpm_resolution_unread`]
+/// finds the diagnostic by it.
+pub(crate) const PNPM_RESOLUTION_UNREAD: &str = "what pnpm installs from the entry is not known";
 
 /// How the diagnostic of a hosted pnpm pin whose registry route the
 /// workspace file does not declare starts, after the lock's name
@@ -2025,19 +2027,42 @@ fn pnpm_file_copy(package: &PnpmPackage<'_>, directory: bool) -> Option<PnpmFile
 }
 
 /// What a `packages:` entry's `resolution:` map pins, as `(integrity,
-/// tarball, re-flowed)`: read from the map pnpm writes, or from that map
-/// as a formatter re-flows it onto the lines under its key. Prettier does
-/// that to every entry of a `pnpm-lock.yaml`, and pnpm installs from the
-/// result (#2551). `None` for a map neither reader takes. Each entry is
-/// classified the same either way, so the copies of a release a formatted
-/// lock installs are still seen beside its wiring.
-fn pnpm_pins<'p>(package: &'p PnpmPackage<'_>) -> Option<(Option<&'p str>, Option<&'p str>, bool)> {
-    match &package.resolution {
-        Some(resolution) => Some((resolution.integrity(), resolution.tarball(), false)),
-        None => package
-            .reflowed_resolution()
-            .map(|(integrity, tarball)| (integrity, tarball, true)),
+/// tarball, how it was read)`: read from the map pnpm writes, or from that
+/// map as a formatter re-flows it onto the lines under its key. Prettier
+/// does that to every entry of a `pnpm-lock.yaml`, and pnpm installs from
+/// the result (#2551). `None` for a map neither reader takes. Each entry
+/// is classified the same either way, so the copies of a release a
+/// formatted lock installs are still seen beside its wiring.
+fn pnpm_pins<'p>(
+    package: &'p PnpmPackage<'_>,
+) -> Option<(Option<&'p str>, Option<&'p str>, Reflowed)> {
+    if let Some(resolution) = &package.resolution {
+        return Some((resolution.integrity(), resolution.tarball(), Reflowed::No));
     }
+    let fields = package.reflowed_resolution()?;
+    let field = |name: &str| fields.iter().find(|(key, _)| *key == name).map(|(_, v)| *v);
+    let pins_only = fields
+        .iter()
+        .all(|(key, _)| matches!(*key, "integrity" | "tarball"));
+    let how = if pins_only {
+        Reflowed::Pins
+    } else {
+        Reflowed::More
+    };
+    Some((field("integrity"), field("tarball"), how))
+}
+
+/// Whether [`pnpm_pins`] read a re-flowed map, and what the map holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reflowed {
+    /// The map pnpm writes, on the key line or as a block.
+    No,
+    /// A re-flowed map of an `integrity`, a `tarball`, or both.
+    Pins,
+    /// A re-flowed map with another field (`type`, `directory`, `commit`):
+    /// what a git or directory entry has, and not what a vendored backend
+    /// writes.
+    More,
 }
 
 /// A `packages:` entry whose `resolution:` map the lock grammar refuses
@@ -2072,11 +2097,11 @@ fn pnpm_unread_entry(
             file,
             format!(
                 "{label}: packages entry {key:?} names the vendored artifact of patch {} \
-                 through {PNPM_RESOLUTION_UNREAD} (pnpm writes the map on one line; a \
-                 formatter or an edit can leave it in a shape socket-patch does not read), \
-                 so what pnpm installs from the entry is not known; not counted. Re-run \
-                 `socket-patch scan --mode vendored` or `socket-patch vendor` to write the \
-                 entry again, and commit the lock",
+                 through {PNPM_MAP_NOT_FLAT} (pnpm writes the map on one line; a formatter \
+                 or an edit can leave it in a shape socket-patch does not read), so \
+                 {PNPM_RESOLUTION_UNREAD}; not counted. Re-run `socket-patch scan --mode \
+                 vendored` or `socket-patch vendor` to write the entry again, and commit \
+                 the lock",
                 vref.uuid
             ),
         );
@@ -2091,7 +2116,7 @@ fn pnpm_unread_entry(
             file,
             format!(
                 "{label}: packages entry {key:?} references a Socket patch through \
-                 {PNPM_RESOLUTION_UNREAD}; it is ignored"
+                 {PNPM_MAP_NOT_FLAT}; it is ignored"
             ),
         );
     }
@@ -2161,9 +2186,14 @@ fn pnpm_entry_ref(
         .filter(|sri| is_sri_pin(sri))
         .map(|sri| LockIntegrity::Sri(sri.to_string()));
     let located = ctx.locate(tarball, LocateOpts::LITERAL_CHECKED);
-    if let Some(vref) = located.vendored {
+    if located.vendored.is_some() && reflowed == Reflowed::More {
+        // Not the map a vendored backend writes: pnpm picks what it
+        // fetches by the map's `type` first, so the tarball beside it does
+        // not say what installs.
+        pnpm_unread_entry(ctx, tree, package, out);
+    } else if let Some(vref) = located.vendored {
         pnpm_vendored_ref(tree, package, tarball, &vref, integrity, out);
-    } else if reflowed && located.hosted.is_some() {
+    } else if reflowed != Reflowed::No && located.hosted.is_some() {
         // The hosted rewrites splice a map where pnpm wrote it and refuse
         // the re-flowed layout; a pin in it is no ref here either.
         out.diag(
@@ -2171,7 +2201,7 @@ fn pnpm_entry_ref(
             file,
             format!(
                 "{label}: packages entry {key:?} references a Socket patch through \
-                 {PNPM_RESOLUTION_UNREAD}; it is ignored"
+                 {PNPM_MAP_NOT_FLAT}; it is ignored"
             ),
         );
     } else if located.decorated_leaf {
@@ -5911,6 +5941,12 @@ mod tests {
              tarball: file:{rel},\n      }}\n"
         );
         let anchored = format!("    resolution: &pin {{integrity: {SRI}, tarball: file:{rel}}}\n");
+        // A re-flowed map with a field a vendored backend never writes:
+        // pnpm fetches by `type` first, so the tarball does not decide.
+        let typed = format!(
+            "    resolution:\n      {{\n        integrity: {SRI},\n        tarball: file:{rel},\n        \
+             type: directory,\n        directory: ../other,\n      }}\n"
+        );
         // The same anchored map under the registry key: the artifact is
         // named in the map alone.
         let registry_keyed = wired
@@ -5919,6 +5955,7 @@ mod tests {
         for unread in [
             wired.replace(&flat, &commented),
             wired.replace(&flat, &anchored),
+            wired.replace(&flat, &typed),
             registry_keyed,
         ] {
             assert_ne!(unread, wired);

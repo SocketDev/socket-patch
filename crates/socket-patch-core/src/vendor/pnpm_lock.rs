@@ -2852,8 +2852,7 @@ fn edit_packages<L: EditLines>(
         // line this run writes or by that map as a formatter re-flows it
         // onto the lines under its key, which pnpm installs from (#2551).
         let in_sync = original_lines.iter().any(|l| l == &expected_resolution)
-            || crate::formats::pnpm::fragment_reflowed_resolution(&original_lines)
-                == Some((Some(ctx.integrity.to_string()), Some(ctx.spec.to_string())));
+            || crate::formats::pnpm::fragment_is_reflowed(&original_lines, ctx.integrity, ctx.spec);
         if block.key == new_key && in_sync {
             return Ok(false); // (only the exact version moves: done)
         }

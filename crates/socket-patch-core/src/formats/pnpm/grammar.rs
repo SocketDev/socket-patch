@@ -466,8 +466,8 @@ fn flat_fields(parts: Vec<&str>) -> Option<Vec<(&str, &str)>> {
     (!fields.is_empty()).then_some(fields)
 }
 
-/// What a `resolution:` map pins when it is written as a flow map on the
-/// lines under its key: `(integrity, tarball)`, each unquoted.
+/// The fields of a `resolution:` map written as a flow map on the lines
+/// under its key, in the map's order, each value unquoted.
 ///
 /// A YAML formatter makes this of a map longer than its line width.
 /// Prettier 3.8.1 does it to every entry of a `pnpm-lock.yaml` (it formats
@@ -482,17 +482,16 @@ fn flat_fields(parts: Vec<&str>) -> Option<Vec<(&str, &str)>> {
 ///       }
 /// ```
 ///
-/// This is for the readers of vendored wiring, which only ask what the
-/// entry installs. [`resolution`] goes on refusing the layout: the hosted
-/// pin, its registry route and its undo splice a map in place, and were
-/// captured against the map pnpm writes.
+/// This is for the readers that only ask what an entry installs: lockfile
+/// discovery, which classifies every entry of a formatted lock by it, and
+/// the vendored writer's in-sync check. [`resolution`] goes on refusing
+/// the layout: the hosted pin, its registry route and its undo splice a
+/// map in place, and were captured against the map pnpm writes.
 ///
 /// Flat string mapping only, as there, and nothing guessed: every field is
 /// `key: value` on one line, a quote wraps a whole value, and a comment is
 /// refused. YAML allows one comma after the last field; Prettier writes it.
-pub(crate) fn reflowed_resolution<'a>(
-    entry: &Entry<'a>,
-) -> Option<(Option<&'a str>, Option<&'a str>)> {
+pub(crate) fn reflowed_resolution<'a>(entry: &Entry<'a>) -> Option<Vec<(&'a str, &'a str)>> {
     let mut lines = entry.body.split_inclusive('\n');
     let mut offset = 0;
     // The one `resolution:` key, with nothing after it on its line.
@@ -554,13 +553,12 @@ pub(crate) fn reflowed_resolution<'a>(
         return None;
     }
     let fields = flat_fields(parts)?;
-    let field = |name: &str| {
+    Some(
         fields
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| unquote(value))
-    };
-    Some((field("integrity"), field("tarball")))
+            .into_iter()
+            .map(|(key, value)| (key, unquote(value)))
+            .collect(),
+    )
 }
 
 /// Flat string mapping only. Aliases, nested values, duplicate keys and
@@ -667,7 +665,7 @@ mod tests {
             let entries_of_pinned = entries(&pinned);
             assert_eq!(
                 reflowed_resolution(&entries_of_pinned[0]),
-                Some((Some("sha512-AA=="), Some(TARBALL))),
+                Some(vec![("integrity", "sha512-AA=="), ("tarball", TARBALL)]),
                 "{newline:?}"
             );
             assert!(resolution(&entries_of_pinned[0]).is_none());
@@ -680,7 +678,7 @@ mod tests {
             ));
             assert_eq!(
                 reflowed_resolution(&entries(&bare)[0]),
-                Some((Some("sha512-UP=="), None))
+                Some(vec![("integrity", "sha512-UP==")])
             );
         }
         // Other line breaks, quotes and no comma after the last field.
@@ -690,7 +688,11 @@ mod tests {
         ));
         assert_eq!(
             reflowed_resolution(&entries(&lock)[0]),
-            Some((Some("sha512-AA=="), Some(TARBALL)))
+            Some(vec![
+                ("integrity", "sha512-AA=="),
+                ("tarball", TARBALL),
+                ("type", "x")
+            ])
         );
         // A block map (lockfile 5.x) is not this layout either.
         let lock = lock_with("    resolution:\n      integrity: sha512-AA==\n");

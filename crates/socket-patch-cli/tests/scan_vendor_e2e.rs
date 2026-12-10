@@ -1692,7 +1692,8 @@ async fn a_vendored_pnpm_lock_a_formatter_reflowed_is_still_vendored() {
     vendored_pnpm_project(root, &mock.uri());
 
     let lock_path = root.join("pnpm-lock.yaml");
-    let formatted = reflow_like_prettier(&std::fs::read_to_string(&lock_path).unwrap());
+    let vendored = std::fs::read_to_string(&lock_path).unwrap();
+    let formatted = reflow_like_prettier(&vendored);
     assert!(
         formatted.contains("    resolution:\n      {\n        integrity: "),
         "{formatted}"
@@ -1735,6 +1736,16 @@ async fn a_vendored_pnpm_lock_a_formatter_reflowed_is_still_vendored() {
         "{v}"
     );
     unchanged("scan --prune");
+
+    // A re-flowed map with a field the vendored entry never has is not the
+    // entry in sync: the scan writes its own entry again, on one line, as
+    // it does for such a map on the key line.
+    let typed = formatted.replace(",\n      }\n", ",\n        type: directory,\n      }\n");
+    assert_ne!(typed, formatted);
+    std::fs::write(&lock_path, &typed).unwrap();
+    let (code, stdout, stderr) = run_scan_vendor(root, &mock.uri(), &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), vendored);
 }
 
 /// #2551: a vendored entry whose `resolution:` map the lock grammar
