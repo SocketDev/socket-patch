@@ -256,7 +256,17 @@ pub fn classify_with(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let (class, writer) = if let Some(class) = gem_builds.and_then(|g| g.get(purl)) {
-                (class.clone(), selected.clone())
+                // A build kept on a patch of the recorded fix takes that
+                // patch as its writer, as a kept row below does.
+                let writer = match class {
+                    Recorded::Kept { uuid } => offered
+                        .iter()
+                        .chain(not_downloadable)
+                        .find(|p| p.uuid == *uuid)
+                        .unwrap_or(selected),
+                    _ => selected,
+                };
+                (class.clone(), writer.clone())
             } else if uuids.is_empty() {
                 (Recorded::None, selected.clone())
             } else if uuids.contains(&selected.uuid) {

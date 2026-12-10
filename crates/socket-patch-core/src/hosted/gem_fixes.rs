@@ -33,7 +33,9 @@
 //!    project is already on, unless the fix the ruby-platform selection
 //!    rules rank first supersedes it; else that first-ranked fix. The
 //!    builds' rows are then classified together: all already in place, or
-//!    all an upgrade.
+//!    all an upgrade. A recorded fix the lookup still lists and the
+//!    caller's tier cannot download counts as the fix the project is on
+//!    too: the gem leaves it only for a fix that supersedes it.
 //!
 //! When no fix covers every locked build the selection is left as it is,
 //! and the mode's own writer leaves the gem alone and says which builds
@@ -245,6 +247,37 @@ impl GemLock {
         admitted
     }
 
+    /// The patches of the fix a project records for `gem` that the lookup
+    /// lists and the caller's tier cannot download
+    /// ([`Offers::not_downloadable`]), as `(patch purl, patch)`: of the
+    /// builds the lock names and of the ruby gem (the fix's source). A
+    /// patch is of the recorded fix when the project records its uuid
+    /// (`pinned`), or its reference says it was built from the fix's
+    /// source (`recorded_fix`); a refused reference may not say.
+    fn listed_recorded<'o>(
+        offers: &'o Offers,
+        gem: &(String, String),
+        locked: &LockedGem,
+        pinned: &[String],
+        recorded_fix: Option<&str>,
+        references: &HashMap<String, PackageVendorResult>,
+    ) -> Vec<(&'o str, &'o PatchSearchResult)> {
+        let of_fix = |patch: &&PatchSearchResult| {
+            pinned.contains(&patch.uuid)
+                || recorded_fix.is_some_and(|fix| family_of(&patch.uuid, references) == fix)
+        };
+        offers
+            .not_downloadable
+            .iter()
+            .filter(|(purl, _)| {
+                gem_of(purl).is_some_and(|(of, platform)| {
+                    of == *gem && (platform.is_none() || locked.names(platform.as_deref()))
+                })
+            })
+            .filter_map(|(purl, group)| Some((purl.as_str(), group.iter().find(of_fix)?)))
+            .collect()
+    }
+
     /// The gems of `offers` the lock names as platform builds, each with
     /// the patch purls of the builds it names: `(platform, purl)`, the
     /// ruby-platform gem's (`None`) included whether the lock names it or
@@ -305,7 +338,9 @@ impl GemLock {
     /// which fix the project is on, also when it is no longer among the
     /// offers (its platform left the lock, or a filter refuses it now);
     /// for a gem with something recorded, every offer of a locked build is
-    /// asked about, refused ones too, since a recorded fix is kept whole.
+    /// asked about, refused ones too, since a recorded fix is kept whole,
+    /// and so is every listed patch the caller's tier cannot download: the
+    /// recorded fix may be among those.
     /// Sorted. Empty for a project with no such gem, which then costs no
     /// request.
     pub fn reference_uuids(&self, offers: &Offers, recorded: &RecordedIndex) -> Vec<String> {
@@ -321,7 +356,8 @@ impl GemLock {
                 uuids.extend(Self::admitted(offers, purl).iter().map(|o| o.uuid.clone()));
                 if !pinned.is_empty() {
                     let every = offers.unfiltered.get(purl).into_iter().flatten();
-                    uuids.extend(every.map(|offer| offer.uuid.clone()));
+                    let listed = offers.not_downloadable.get(purl).into_iter().flatten();
+                    uuids.extend(every.chain(listed).map(|offer| offer.uuid.clone()));
                 }
             }
             uuids.extend(pinned.iter().cloned());
@@ -342,6 +378,12 @@ impl GemLock {
     /// (`recorded`): [`Recorded::Same`] when what the run takes for the
     /// build is of the recorded fix, else a move from it. A gem with
     /// nothing recorded has no entry and is classified as any package is.
+    ///
+    /// A gem whose recorded fix the lookup lists and the caller's tier
+    /// cannot download ([`Offers::not_downloadable`]) stays on it unless
+    /// the fix the run would take supersedes it: each row with a listed
+    /// patch of that fix is [`Recorded::Kept`] on it, and the rest leave
+    /// the selection.
     pub fn choose(
         &self,
         offers: &mut Offers,
@@ -351,6 +393,9 @@ impl GemLock {
         let mut classes: HashMap<String, Recorded> = HashMap::new();
         let mut chosen: Vec<(String, PatchSearchResult)> = Vec::new();
         let mut unrelated_sources = Vec::new();
+        // The rows of a gem kept on a fix the caller cannot download that
+        // have no patch of that fix to keep.
+        let mut left: Vec<String> = Vec::new();
         for (gem, purls) in self.platform_locked(offers) {
             let locked = &self.gems[&gem];
             // The usable patches of each locked build, best first, with
@@ -444,6 +489,65 @@ impl GemLock {
                 (None, Some(first)) => Some(first),
                 (None, None) => Some(complete[0]),
             };
+            // The recorded fix, where the lookup still lists it and the
+            // caller's tier cannot download it: no patch the lookup
+            // dropped. The gem moves off it only to a fix that supersedes
+            // it, as a package classified by its own purl does
+            // (`classify_with`); otherwise it stays as it is.
+            let listed = Self::listed_recorded(
+                offers,
+                &gem,
+                locked,
+                pinned,
+                recorded_fix.as_deref(),
+                references,
+            );
+            let prior = listed
+                .iter()
+                .find(|(_, patch)| pinned.contains(&patch.uuid))
+                .or(listed.first());
+            let stays = prior.is_some_and(|(at, prior)| {
+                let withheld = listed.iter().any(|(purl, patch)| {
+                    let key = (purl.to_string(), patch.uuid.clone());
+                    offers.withheld.contains(&key)
+                });
+                // What the run would take in its place: the settled fix's
+                // patch for the same gem where it has one, else the patch
+                // the fix is compared by; with no fix settled, what the
+                // ranking takes.
+                let rival = match fix {
+                    Some(fix) => builds
+                        .iter()
+                        .filter(|(purl, _)| purl == at)
+                        .flat_map(|(_, patches)| patches)
+                        .find(|(_, family)| *family == fix)
+                        .map(|(offer, _)| *offer)
+                        .or_else(|| patch_of(fix)),
+                    None => offers.selected.get(*at).or_else(|| {
+                        let (purl, _) = builds.first()?;
+                        offers.selected.get(*purl)
+                    }),
+                };
+                !withheld && !rival.is_some_and(|rival| search_result_supersedes(rival, prior))
+            });
+            if stays {
+                // Each row of the gem keeps the recorded fix's patch. The
+                // run cannot fetch it, so only a writer that re-confirms
+                // what the project holds takes the row. A row whose patch
+                // of that fix is not known has nothing to keep, and
+                // leaves the selection: the gem is not moved build by
+                // build.
+                for (_, purl) in &purls {
+                    match listed.iter().find(|(at, _)| at == purl) {
+                        Some((_, patch)) => {
+                            let uuid = patch.uuid.clone();
+                            classes.insert(purl.to_string(), Recorded::Kept { uuid });
+                        }
+                        None => left.push(purl.to_string()),
+                    }
+                }
+                continue;
+            }
             // A recorded package keeps its patch where no filter admits
             // another: the fix the project is on is kept whole, its
             // patches of the locked builds with it, also the ones a filter
@@ -542,8 +646,8 @@ impl GemLock {
                 }
             }
         }
-        for source in unrelated_sources {
-            offers.selected.remove(&source);
+        for purl in unrelated_sources.into_iter().chain(left) {
+            offers.selected.remove(&purl);
         }
         offers.selected.extend(chosen);
         classes
@@ -1183,6 +1287,130 @@ mod tests {
         let classes = lock.choose(&mut offers, &both_fixes(), &on_a);
         assert_eq!(classes.get(LINUX), Some(&moved));
         assert_eq!(classes.get(DARWIN), None);
+    }
+
+    /// `fix` as a paid one.
+    fn paid(fix: Vec<PatchSearchResult>) -> Vec<PatchSearchResult> {
+        let paid = |mut patch: PatchSearchResult| {
+            patch.tier = "paid".to_string();
+            patch
+        };
+        fix.into_iter().map(paid).collect()
+    }
+
+    /// What a caller without paid access is offered when `paid_fix` is
+    /// paid and `free_fix` free: the free fix to take, the paid one listed.
+    fn offers_without_paid_access(
+        paid_fix: Vec<PatchSearchResult>,
+        free_fix: Vec<PatchSearchResult>,
+    ) -> Offers {
+        let listed: Vec<PatchSearchResult> = paid(paid_fix).into_iter().chain(free_fix).collect();
+        offers_from_results(&listed, false)
+    }
+
+    /// The references such a caller is answered: the free fix B granted,
+    /// the paid fix A refused, with or without the patch each was built
+    /// from.
+    fn fix_a_refused(names_source: bool) -> HashMap<String, PackageVendorResult> {
+        let source = names_source.then_some(SRC_A);
+        let mut references = granted(&[(B_LINUX, Some(SRC_B)), (B_DARWIN, Some(SRC_B))]);
+        references.insert(SRC_A.to_string(), reference("forbidden", None));
+        references.insert(A_LINUX.to_string(), reference("forbidden", source));
+        references.insert(A_DARWIN.to_string(), reference("forbidden", source));
+        references
+    }
+
+    fn kept(uuid: &str) -> Recorded {
+        Recorded::Kept {
+            uuid: uuid.to_string(),
+        }
+    }
+
+    /// A recorded fix the lookup still lists and the caller's tier cannot
+    /// download is no fix the lookup dropped. A free fix that does not
+    /// supersede it (fix B is older than fix A, for the same advisory)
+    /// leaves the gem on it: each row keeps the recorded fix's patch, which
+    /// the run cannot fetch.
+    #[tokio::test]
+    async fn a_recorded_fix_the_caller_cannot_download_is_kept() {
+        let base = "pkg:gem/nokogiri@1.19.3".to_string();
+        let on_a = RecordedIndex::new(None, &[(base.clone(), SRC_A.to_string())]);
+        let mut offers = offers_without_paid_access(fix_a(), fix_b());
+        let lock = lock_of(&PLATFORM_ONLY, &offers).await;
+        lock.narrow(&mut offers);
+
+        // The listed patches of the locked builds are asked about with
+        // the offers: a refused reference may still name its fix.
+        let asked = lock.reference_uuids(&offers, &on_a);
+        for uuid in [SRC_A, A_LINUX, A_DARWIN, B_LINUX, B_DARWIN] {
+            assert!(asked.iter().any(|a| a == uuid), "{uuid} in {asked:?}");
+        }
+
+        let classes = lock.choose(&mut offers, &fix_a_refused(true), &on_a);
+        assert_eq!(classes.get(RUBY), Some(&kept(SRC_A)));
+        assert_eq!(classes.get(LINUX), Some(&kept(A_LINUX)));
+        assert_eq!(classes.get(DARWIN), Some(&kept(A_DARWIN)));
+        let rows = crate::rollout::stage::classify_with(&offers, &on_a, Some(&classes), "");
+        let writers: Vec<&str> = rows.iter().map(|row| row.writer.uuid.as_str()).collect();
+        assert_eq!(writers, [A_DARWIN, SRC_A, A_LINUX]);
+        assert!(rows.iter().all(|row| !offers.downloads(&row.writer)));
+
+        // A refused reference that names no source: the recorded patch
+        // itself is listed, and that settles the gem. The builds' rows
+        // have no patch known to be of that fix, and leave the selection.
+        let mut offers = offers_without_paid_access(fix_a(), fix_b());
+        lock.narrow(&mut offers);
+        let classes = lock.choose(&mut offers, &fix_a_refused(false), &on_a);
+        assert_eq!(classes.get(RUBY), Some(&kept(SRC_A)));
+        assert_eq!(classes.len(), 1, "{classes:?}");
+        assert_eq!(uuids_of(&offers), [SRC_B]);
+
+        // The same for a project on a build's own registry of the fix.
+        let on_member = RecordedIndex::new(None, &[(base, A_DARWIN.to_string())]);
+        let mut offers = offers_without_paid_access(fix_a(), fix_b());
+        lock.narrow(&mut offers);
+        let classes = lock.choose(&mut offers, &fix_a_refused(false), &on_member);
+        assert_eq!(classes.get(DARWIN), Some(&kept(A_DARWIN)));
+        assert_eq!(classes.len(), 1, "{classes:?}");
+        assert_eq!(uuids_of(&offers), [B_DARWIN]);
+    }
+
+    /// Such a fix still gives way to a free fix that supersedes it (fix A
+    /// is newer than fix B), and to any free fix once the selection filter
+    /// withholds it.
+    #[tokio::test]
+    async fn a_recorded_fix_the_caller_cannot_download_gives_way_to_a_better_one() {
+        let base = "pkg:gem/nokogiri@1.19.3".to_string();
+        let on_b = RecordedIndex::new(None, &[(base.clone(), SRC_B.to_string())]);
+        let mut references = granted(&[(A_LINUX, Some(SRC_A)), (A_DARWIN, Some(SRC_A))]);
+        for uuid in [SRC_B, B_LINUX, B_DARWIN] {
+            references.insert(uuid.to_string(), reference("forbidden", None));
+        }
+        let moved = Recorded::Superseded {
+            old_uuid: SRC_B.to_string(),
+        };
+        let mut offers = offers_without_paid_access(fix_b(), fix_a());
+        let lock = lock_of(&PLATFORM_ONLY, &offers).await;
+        lock.narrow(&mut offers);
+        let classes = lock.choose(&mut offers, &references, &on_b);
+        assert_eq!(classes.get(LINUX), Some(&moved));
+        assert_eq!(classes.get(DARWIN), Some(&moved));
+        assert_eq!(uuids_of(&offers), [A_DARWIN, SRC_A, A_LINUX]);
+
+        // Withheld: nothing the recorded fix fixes needs a fix.
+        let on_a = RecordedIndex::new(None, &[(base, SRC_A.to_string())]);
+        let moved = Recorded::Superseded {
+            old_uuid: SRC_A.to_string(),
+        };
+        let mut offers = offers_without_paid_access(fix_a(), fix_b());
+        lock.narrow(&mut offers);
+        offers
+            .withheld
+            .insert((RUBY.to_string(), SRC_A.to_string()));
+        let classes = lock.choose(&mut offers, &fix_a_refused(true), &on_a);
+        assert_eq!(classes.get(LINUX), Some(&moved));
+        assert_eq!(classes.get(DARWIN), Some(&moved));
+        assert_eq!(uuids_of(&offers), [B_DARWIN, SRC_B, B_LINUX]);
     }
 
     /// The patches of platform gems the lock does not name leave the
