@@ -23,13 +23,15 @@ Linux only (the probe workflows are off). Cells dated before 2026-11-11, or unda
 ## Backlog
 
 1. #2658 variants: `get --mode vendored` over an agent patch; a `cargo vendor` project (shadowed registry); two index dirs; check whether the ledger entry's embedded `record` alone is enough for a restore.
-2. Re-run the agent common path by hand with a real cargo home on 1.93.1 and 1.97.0 (`scan`, `apply`, `apply --check`, `vex`, `rollback`, `scan --sync` after a bump; #1278 keep message), since only the suites covered it this run.
-3. Agent with a `cargo vendor` dir, custom dir, member cwd (#338 fixed 2026-10-12): verify on v5.2+.
-4. Agent with two index dirs (#339 fixed 2026-10-11) on 1.84.1 + 1.93.1 sharing a CARGO_HOME.
-5. `HOME` unset (#1135 fixed): agent and `-g`.
-6. Hosted in a `cargo vendor` project (#455 fixed): still refused on v5.2+?
-7. Old-toolchain vendored: `+1.41` / 1.45, lock v1–v2, the vendored workspace shape.
-8. #2510 / #2507 / #2577 (open, not bughunt): don't re-file; look for adjacent cases only.
+2. Hosted pin on a crate that is published to crates.io (a maintainer saw this by hand on 2026-12-10, release 5.2.0, cargo 1.93.1, macOS; no issue covered it then). A package with a direct dependency, `description` and `license` set: `cargo publish --dry-run --no-verify` passes. After `scan --mode hosted` pins the dependency (`registry = "socket-patch-<uuid>"` in `Cargo.toml`) the same command fails: "crates cannot be published to crates.io with dependencies sourced from other registries". After `scan --mode vendored` it still passes. Reproduce on main, then check what the scan says about it, what `docs/ecosystems.md` promises, and whether `publish = false` changes anything. File it if the scan breaks publishing without a word.
+3. Vendored dry run from a workspace member (same hand run, 2026-12-10). In a member's directory of a workspace with `[workspace.dependencies]`, `scan --mode vendored --dry-run` says "Would download and vendor 1 patch", and the real `scan --mode vendored` then refuses with exit 1 ("is a member of the cargo workspace rooted at ..."). The hosted dry run from the same directory refuses as the real run does (`cargo_manifest_not_workspace_root`). The member has no lock of its own, so the scan lists more packages there than at the root: that part is #2577, don't re-file it.
+4. Re-run the agent common path by hand with a real cargo home on 1.93.1 and 1.97.0 (`scan`, `apply`, `apply --check`, `vex`, `rollback`, `scan --sync` after a bump; #1278 keep message), since only the suites covered it this run.
+5. Agent with a `cargo vendor` dir, custom dir, member cwd (#338 fixed 2026-10-12): verify on v5.2+.
+6. Agent with two index dirs (#339 fixed 2026-10-11) on 1.84.1 + 1.93.1 sharing a CARGO_HOME.
+7. `HOME` unset (#1135 fixed): agent and `-g`.
+8. Hosted in a `cargo vendor` project (#455 fixed): still refused on v5.2+?
+9. Old-toolchain vendored: `+1.41` / 1.45, lock v1–v2, the vendored workspace shape.
+10. #2510 / #2507 / #2577 (open, not bughunt): don't re-file; look for adjacent cases only.
 
 ## Known non-bugs
 
