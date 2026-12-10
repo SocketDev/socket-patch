@@ -591,6 +591,64 @@ async fn scan_agent_json_mismatch_overwrite_reaches_the_apply_block() {
     );
 }
 
+/// `scan --mode agent` over a tree an earlier patch is applied to replaces
+/// it with the newer patch the service lists, whichever folder holds the
+/// earlier patch's file: `.socket/blobs/`, or the `.socket/blob/` of the
+/// older commit layout that `apply` patched the tree from (#2585). The
+/// overwrite is reported as it is for any content a Socket patch wrote.
+#[tokio::test]
+async fn scan_agent_replaces_a_patch_applied_from_either_blob_folder() {
+    use crate::common::git_sha256;
+
+    const EARLIER: &[u8] = b"earlier patch\n";
+    let mut outcomes = Vec::new();
+    for layout in ["blobs", "blob"] {
+        let mock = MockServer::start().await;
+        mount_one_patch_api(&mock, MINIMIST, b"before\n").await;
+        let tmp = minimist_project(EARLIER);
+        let socket = tmp.path().join(".socket");
+        std::fs::create_dir_all(socket.join(layout)).unwrap();
+        std::fs::write(socket.join(layout).join(git_sha256(EARLIER)), EARLIER).unwrap();
+        std::fs::write(
+            socket.join("manifest.json"),
+            serde_json::json!({ "patches": { MINIMIST: {
+                "uuid": OLD_UUID,
+                "exportedAt": "2023-01-01T00:00:00Z",
+                "files": { "package/index.js": {
+                    "beforeHash": git_sha256(b"before\n"),
+                    "afterHash": git_sha256(EARLIER),
+                } },
+                "vulnerabilities": {},
+                "description": "the earlier patch",
+                "license": "MIT",
+                "tier": "free",
+            } } })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (code, v) = run_json(tmp.path(), &mock.uri(), &["--mode", "agent"]);
+        let installed = std::fs::read(tmp.path().join("node_modules/minimist/index.js")).unwrap();
+        outcomes.push((
+            layout,
+            code,
+            v["summary"]["applied"].as_u64(),
+            warning_codes(&v).contains(&"content_mismatch_overwritten".to_string()),
+            installed == b"after\n",
+            read_manifest(tmp.path())["patches"][MINIMIST]["uuid"] == UUID,
+        ));
+    }
+    assert_eq!(
+        outcomes,
+        [
+            ("blobs", 0, Some(1), true, true, true),
+            ("blob", 0, Some(1), true, true, true)
+        ],
+        "(folder of the earlier patch's file, exit code, applied, overwrite warning, \
+         newer patch installed, newer patch recorded)"
+    );
+}
+
 /// An in-place apply over LIVE hosted wiring (a lockfile still resolving
 /// the purl to the hosted patch server) proceeds, and warns that the
 /// conversion did not complete.

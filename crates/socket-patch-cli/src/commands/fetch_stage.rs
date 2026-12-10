@@ -283,6 +283,16 @@ pub(crate) async fn stage_patch_sources(
         .await
         .map_err(|e| e.to_string())?;
     overlay_dir(&socket_blobs_path, &staged.blobs).await;
+    // The legacy folder is mirrored beside the staged blobs, as it sits
+    // beside the cache: that is where the pipeline looks for content an
+    // earlier patch wrote (`PatchSources::legacy_blobs_path`).
+    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
+    if legacy_dir_exists(&legacy_dir).await {
+        let mirror = staged.blobs.with_file_name(LEGACY_BLOBS_DIR);
+        if tokio::fs::create_dir(&mirror).await.is_ok() {
+            overlay_dir(&legacy_dir, &mirror).await;
+        }
+    }
 
     // The first point this run needs the network: the client's advisories
     // print here, ahead of the status line, and not at all on a run that
