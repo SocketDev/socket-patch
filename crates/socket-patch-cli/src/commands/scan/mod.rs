@@ -2745,10 +2745,25 @@ async fn scan_project(
     // delete every other ecosystem's entries. Lockfile-only purls are
     // included so a wiped node_modules does not prune them, and so are the
     // gems an agent run left out of the crawl above.
+    //
+    // So is a copy a dependency of the project bundles. It has no place in
+    // the supplement above (no rewire reaches it, so no run asks about one
+    // that is not installed), and the npm lock names it all the same: its
+    // record is what patches it on the next install of its bundler. A
+    // global scan reads no project lock, and a crawl that skipped npm
+    // judges no npm record.
+    let npm_crawled =
+        crawl_scope.is_none_or(|only| only.iter().any(|name| name == Ecosystem::Npm.cli_name()));
+    let lock_bundled = if npm_crawled && !args.common.is_global() {
+        boxed(|| ctx.npm_bundled_purls()).await
+    } else {
+        Vec::new()
+    };
     let scanned_purls: HashSet<String> = all_crawled
         .iter()
         .map(|p| p.purl.clone())
         .chain(unloaded_gems)
+        .chain(lock_bundled)
         .collect();
 
     // Vendor-ledger purl keys, shared by the prune exemption (a vendored

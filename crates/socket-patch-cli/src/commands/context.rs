@@ -101,19 +101,37 @@ impl<'a> ProjectContext<'a> {
         .await
     }
 
+    /// The copies the project's npm lock names only inside a dependency's
+    /// bundle, which [`Self::locks`] leaves out (see
+    /// `npm_bundled_purls_in`): read through the same snapshot, so the
+    /// lock is the one the inventory saw.
+    pub(crate) async fn npm_bundled_purls(&self) -> Vec<String> {
+        socket_patch_core::vendor::lock_inventory::npm_bundled_purls_in(&ProjectView::Snapshot(
+            &self.snapshot,
+        ))
+        .await
+    }
+
     /// The releases the project's locks resolve: every entry of
-    /// [`Self::locks`], and the gems of
-    /// [`Self::gem_platform_only_purls`], which that inventory leaves out
-    /// though the lock names them. What is in here and not installed was
-    /// left out by the package manager on this host, not lost.
+    /// [`Self::locks`], and what that inventory leaves out though the lock
+    /// names it, the gems of [`Self::gem_platform_only_purls`] and the
+    /// bundled copies of [`Self::npm_bundled_purls`]. What is in here and
+    /// not installed was left out by the package manager on this host, not
+    /// lost.
+    ///
+    /// The one set behind every question of whether a record's release is
+    /// still the project's: the calm skip of `apply`, the stale rule
+    /// (`stale_patch::locked_releases`) and the prunes of `scan`.
     pub(crate) async fn lock_resolved(&self) -> HashSet<PurlKey> {
         let locks = self.locks().await;
         let platform_gems = self.gem_platform_only_purls().await;
+        let bundled = self.npm_bundled_purls().await;
         locks
             .entries
             .iter()
             .map(|entry| entry.purl.as_str())
             .chain(platform_gems.iter().map(String::as_str))
+            .chain(bundled.iter().map(String::as_str))
             .map(PurlKey::new)
             .collect()
     }
