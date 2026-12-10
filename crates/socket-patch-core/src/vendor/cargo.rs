@@ -585,22 +585,48 @@ async fn lock_source_refusal(
     None
 }
 
-/// The cargo backend's locked-version refusal of `record` — `Cargo.lock`
-/// does not resolve the patched version — when it is the first refusal
-/// [`vendor_cargo_crate`] raises (its coordinate and in-tree `vendor/`
-/// checks come first), as `(code, detail)` in the backend's own words. It
-/// reads nothing of the patch, so a vendored run consults it before it
-/// fetches views and pristine sources.
-pub async fn lock_text_refusal(
+/// The refusal the cargo backend raises for `record` before it asks the
+/// patch service, as `(code, detail)` in the backend's own words: every
+/// [`cargo_prelude`] refusal (the coordinates, an in-tree `cargo vendor`
+/// copy, the locked version and its single source, the workspace-root
+/// manifest, a user-authored `[patch]` entry), then a lock entry resolved
+/// outside crates.io and one the vendored copy's version tag cannot be
+/// written into. Each is decided from the project's files alone and reads
+/// nothing of the patch, so a vendored run consults it before it fetches
+/// views and pristine sources, a dry run previews it, and the rollout plan
+/// gives such a crate no slot (#2554).
+///
+/// A live hosted redirect leaves the two lock checks out, as the backend's
+/// own dry run does: the wet run restores the crates.io entry first, so its
+/// lock is not this one.
+pub async fn preflight_refusal(
     purl: &str,
     project_root: &Path,
     record: &PatchRecord,
 ) -> Option<(&'static str, String)> {
-    match cargo_prelude(purl, project_root, record).await {
-        Err(VendorOutcome::Refused {
-            code: code @ "locked_version_mismatch",
-            detail,
-        }) => Some((code, detail)),
+    if let Err(VendorOutcome::Refused { code, detail }) =
+        cargo_prelude(purl, project_root, record).await
+    {
+        return Some((code, detail));
+    }
+    let (name, version) = parse_cargo_purl(purl)?;
+    let (name, version) = (name.as_ref(), version.as_ref());
+    if hosted_redirect_residue(project_root, name, version)
+        .await
+        .is_some()
+    {
+        return None;
+    }
+    let refusal = match lock_source_refusal(project_root, name, version).await {
+        Some(refusal) => Some(refusal),
+        None => {
+            lock_tag_preflight(project_root, name, version, &record.uuid)
+                .await
+                .1
+        }
+    };
+    match refusal {
+        Some(VendorOutcome::Refused { code, detail }) => Some((code, detail)),
         _ => None,
     }
 }
@@ -3542,30 +3568,91 @@ mod tests {
         ))
     }
 
-    /// The locked-version refusal is exactly the backend's own — code and
-    /// words — and only when it is the first refusal the backend raises:
-    /// an in-tree `cargo vendor` copy refuses first, and is not lock text.
+    /// The pre-download refusal is exactly the backend's own — code and
+    /// words — for every refusal the backend raises before it asks the
+    /// patch service, wet or dry: a version the lock does not resolve, an
+    /// in-tree `cargo vendor` copy, a workspace member's directory, a
+    /// user-authored `[patch]` entry and a lock entry resolved outside
+    /// crates.io. It reads nothing of the patch: the record the callers
+    /// pass before any view is fetched (no files) answers the same.
+    /// REGRESSION (#2554): only the locked version was answered, so a dry
+    /// run said "Would download and vendor 1 patch" from a member's
+    /// directory and for a git-sourced crate, the wet run refused both, and
+    /// a capped rollout gave each a slot on every run.
     #[tokio::test]
-    async fn lock_text_refusal_is_the_backends_first_refusal() {
-        let (dir, blobs, pristine, record) = fixture().await;
-        let root = dir.path();
-        assert_eq!(lock_text_refusal(PURL, root, &record).await, None);
-        for purl in ["pkg:cargo/cfg-if@9.9.9", "pkg:cargo/absent@1.0.0"] {
-            let early = lock_text_refusal(purl, root, &record).await;
-            let VendorOutcome::Refused { code, detail } =
-                run_vendor(purl, root, &blobs, &pristine, &record, false).await
-            else {
-                panic!("the backend must refuse {purl}");
+    async fn preflight_refusal_is_every_refusal_before_the_service() {
+        let (dir, _, _, record) = fixture().await;
+        assert_eq!(preflight_refusal(PURL, dir.path(), &record).await, None);
+
+        type Shape = fn(&Path) -> PathBuf;
+        let shapes: [(&str, &str, Shape); 6] = [
+            (
+                "locked_version_mismatch",
+                "pkg:cargo/cfg-if@9.9.9",
+                |root| root.to_path_buf(),
+            ),
+            (
+                "locked_version_mismatch",
+                "pkg:cargo/absent@1.0.0",
+                |root| root.to_path_buf(),
+            ),
+            ("already_vendored_in_tree", PURL, |root| {
+                std::fs::create_dir_all(root.join("vendor/cfg-if-1.0.4")).unwrap();
+                std::fs::write(
+                    root.join("vendor/cfg-if-1.0.4/Cargo.toml"),
+                    "[package]\nname = \"cfg-if\"\nversion = \"1.0.4\"\n",
+                )
+                .unwrap();
+                root.to_path_buf()
+            }),
+            (NOT_WORKSPACE_ROOT, PURL, |root| {
+                let member = root.join("m");
+                std::fs::create_dir_all(&member).unwrap();
+                std::fs::rename(root.join("Cargo.toml"), member.join("Cargo.toml")).unwrap();
+                std::fs::remove_file(root.join("Cargo.lock")).unwrap();
+                std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"m\"]\n")
+                    .unwrap();
+                member
+            }),
+            ("user_authored_patch_entry", PURL, |root| {
+                std::fs::create_dir_all(root.join(".cargo")).unwrap();
+                std::fs::write(
+                    root.join(".cargo/config.toml"),
+                    "[patch.crates-io]\ncfg-if = { path = \"../my-fork\" }\n",
+                )
+                .unwrap();
+                root.to_path_buf()
+            }),
+            ("vendor_source_unsupported", PURL, |root| {
+                let lock =
+                    lock_body().replace(SOURCE, "git+https://example.com/fork/cfg-if#abc123");
+                std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+                root.to_path_buf()
+            }),
+        ];
+        for (want, purl, shape) in shapes {
+            let (dir, blobs, pristine, record) = fixture().await;
+            let project = shape(dir.path());
+            let early = preflight_refusal(purl, &project, &record).await;
+            assert_eq!(early.as_ref().map(|(code, _)| *code), Some(want), "{purl}");
+            for dry_run in [true, false] {
+                let VendorOutcome::Refused { code, detail } =
+                    run_vendor(purl, &project, &blobs, &pristine, &record, dry_run).await
+                else {
+                    panic!("the backend must refuse {purl} ({want}, dry_run={dry_run})");
+                };
+                assert_eq!(early, Some((code, detail)), "{want}, dry_run={dry_run}");
+            }
+            let unread = PatchRecord {
+                files: HashMap::new(),
+                ..record
             };
-            assert_eq!(code, "locked_version_mismatch");
-            assert_eq!(early, Some((code, detail)), "{purl}");
+            assert_eq!(
+                preflight_refusal(purl, &project, &unread).await,
+                early,
+                "{want}: the answer must not depend on the patch's files"
+            );
         }
-        std::fs::create_dir_all(root.join("vendor/cfg-if-9.9.9")).unwrap();
-        assert_eq!(
-            lock_text_refusal("pkg:cargo/cfg-if@9.9.9", root, &record).await,
-            None,
-            "an earlier, non-lock refusal keeps the loop's own path"
-        );
     }
 
     /// The download plan's gate names exactly the crates whose vendor call

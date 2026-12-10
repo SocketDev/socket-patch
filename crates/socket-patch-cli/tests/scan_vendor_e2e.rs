@@ -3891,6 +3891,161 @@ snapshots:
         assert_no_registry_request(&mock).await;
     }
 
+    /// A crate's unpacked copy in the registry cache of `cargo_home`.
+    fn write_registry_crate(cargo_home: &Path, name: &str, version: &str) {
+        let krate = cargo_home.join(format!(
+            "registry/src/index.crates.io-6f17d22bba15001f/{name}-{version}"
+        ));
+        std::fs::create_dir_all(krate.join("src")).unwrap();
+        std::fs::write(krate.join("src/lib.rs"), BEFORE).unwrap();
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n"),
+        )
+        .unwrap();
+    }
+
+    /// Every refusal the cargo backend raises before it asks the patch
+    /// service is decided before the view, and previewed by the dry run
+    /// (#2554). REGRESSION: only `locked_version_mismatch` was. From a
+    /// workspace member's directory the dry run said "Would download and
+    /// vendor 1 patch" and the wet run refused; a crate the lock resolves
+    /// from a git source took the one slot of a capped rollout on every
+    /// run, and the crate ranked below it was never vendored.
+    #[tokio::test]
+    async fn cargo_previews_every_refusal_decided_before_the_service() {
+        const CFG_IF: &str = "pkg:cargo/cfg-if@1.0.4";
+        const ITOA: &str = "pkg:cargo/itoa@1.0.17";
+        let mock = MockServer::start().await;
+        mount_patch_api(
+            &mock,
+            &[(CFG_IF, UUID_Y), (ITOA, UUID_Z)],
+            "package/src/lib.rs",
+        )
+        .await;
+        let uri = mock.uri();
+        let registry = format!("{uri}/registry");
+        let event = |v: &serde_json::Value, purl: &str| -> (String, String) {
+            let events: Vec<&serde_json::Value> = v["events"]
+                .as_array()
+                .expect("events")
+                .iter()
+                .filter(|e| e["purl"] == purl)
+                .collect();
+            assert_eq!(events.len(), 1, "one event for {purl}: {v}");
+            (
+                events[0]["action"].as_str().unwrap_or_default().to_string(),
+                events[0]["errorCode"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        };
+        let refused = |code: &str| ("skipped".to_string(), code.to_string());
+
+        // A workspace member's directory: cargo reads `[patch]` from the
+        // root manifest only.
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, home) = write_cargo_scope_fixture(tmp.path());
+        write_registry_crate(Path::new(&home), "cfg-if", "1.0.4");
+        let member = root.join("m");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::rename(root.join("Cargo.toml"), member.join("Cargo.toml")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"m\"]\n").unwrap();
+        let env = [
+            ("CARGO_HOME", home.as_str()),
+            ("SOCKET_CRATES_REGISTRY", registry.as_str()),
+        ];
+        let v = run_json(
+            &member,
+            &api_argv(&uri, &["scan", "--mode", "vendored", "--dry-run"]),
+            &env,
+        );
+        assert_eq!(
+            event(&v, CFG_IF),
+            refused("cargo_manifest_not_workspace_root"),
+            "{v}"
+        );
+        let v = run_json(
+            &member,
+            &api_argv(&uri, &["scan", "--mode", "vendored"]),
+            &env,
+        );
+        assert_eq!(
+            event(&v, CFG_IF),
+            (
+                "failed".to_string(),
+                "cargo_manifest_not_workspace_root".to_string()
+            ),
+            "{v}"
+        );
+        assert!(
+            !viewed_uuids(&mock).await.contains(&UUID_Y.to_string()),
+            "a refused crate's view is never fetched"
+        );
+        assert!(!member.join(".socket").exists() && !root.join(".socket").exists());
+
+        // A capped rollout: the lock resolves cfg-if from a git source,
+        // which vendored mode refuses; itoa, ranked below it, takes the
+        // slot.
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, home) = write_cargo_scope_fixture(tmp.path());
+        for (name, version) in [("cfg-if", "1.0.4"), ("itoa", "1.0.17")] {
+            write_registry_crate(Path::new(&home), name, version);
+        }
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+             cfg-if = { git = \"https://example.com/fork/cfg-if\" }\nitoa = \"1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Cargo.lock"),
+            format!(
+                "version = 4\n\n\
+                 [[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\n \"cfg-if\",\n \"itoa\",\n]\n\n\
+                 [[package]]\nname = \"cfg-if\"\nversion = \"1.0.4\"\n\
+                 source = \"git+https://example.com/fork/cfg-if#abc123\"\n\n\
+                 [[package]]\nname = \"itoa\"\nversion = \"1.0.17\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 checksum = \"{}\"\n",
+                "9".repeat(64)
+            ),
+        )
+        .unwrap();
+        let env = [
+            ("CARGO_HOME", home.as_str()),
+            ("SOCKET_CRATES_REGISTRY", registry.as_str()),
+        ];
+        let v = run_json(
+            &root,
+            &api_argv(
+                &uri,
+                &[
+                    "scan",
+                    "--mode",
+                    "vendored",
+                    "--dry-run",
+                    "--max-new-patches",
+                    "1",
+                ],
+            ),
+            &env,
+        );
+        assert_eq!(
+            event(&v, CFG_IF),
+            refused("vendor_source_unsupported"),
+            "{v}"
+        );
+        assert_eq!(event(&v, ITOA).0, "verified", "{v}");
+        assert_eq!(
+            (&v["rollout"]["counts"]["new"], &v["rollout"]["deferred"]),
+            (&serde_json::json!(1), &serde_json::json!([])),
+            "itoa takes the slot and nothing waits behind the refused crate: {v}"
+        );
+    }
+
     /// #1197: pnpm 7–11 keep a removed package's `.pnpm/<name>@<version>`
     /// entry for up to 7 days (pnpm 12 an upgraded-away one until `pnpm
     /// prune`). Nothing links to it and neither lock has it, so the
