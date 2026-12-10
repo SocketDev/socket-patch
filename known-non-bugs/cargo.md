@@ -1,0 +1,46 @@
+# Cargo: ruled out, do not re-file
+
+Moved from state/cargo.md on 2026-12-10 (runs 1–17), then one line per newly ruled-out item.
+
+- `patches-api.socket.dev` is blocked by the sandbox proxy (403). Use a local `--proxy-url` stand-in or the repo's wiremock harnesses.
+- A hosted dependency declared with dotted keys (`cfg-if.version = "1.0.4"`) is skipped with `redirect_cargo_toml_dep_unrewritable`, with nothing rewritten. It's a loud, documented-by-warning limitation.
+- `vendor` / `--mode vendored` refuses `already_vendored_in_tree` when `vendor/<crate>` exists: intended. What's wrong is only the hard-coded `vendor/` detection (#338).
+- `cargo vendor -q DIR` prints no source-replacement snippet, so write `.cargo/config.toml` by hand in fixtures.
+- Release 3.3.0's `apply` doesn't accept the hand-staged manifest (`partialFailure`), so it can't be compared.
+- (superseded in run 16) `apply --check` was Go-only. Since #1029 it verifies cargo agent patches too: drift is `not_applied`, exit 1, and an uninstalled crate is skipped as `package_not_installed`.
+- (v5) `setup` was removed, and agent-mode `vex` attests cargo patches without any `setup.manual` declaration. The old `ecosystem_not_setup` note no longer applies.
+- `[patch."sparse+https://index.crates.io/"]` isn't honoured by cargo 1.93, so ignoring it is correct. The git-URL alias is refused (`cargo_manifest_patch_source_alias`), which is also correct.
+- An "unpatched" build right after `cargo vendor` re-runs or re-applies is usually cargo's rlib cache (#387). Run `cargo clean -p <crate>` before judging.
+- `vex -g` without `--product` exits 2 ("Could not auto-detect a top-level product PURL"): expected, since a global scope has no project PURL.
+- `scan -g --mode hosted` / `--global-prefix … --mode hosted` / `SOCKET_GLOBAL=1 scan --mode hosted` exit 2 by design.
+- Hosted `remove` / `rollback` with the crates.io index unreachable fails with `hosted_revert_failed` and leaves the files intact: correct, loud behaviour.
+- `-g` patches `$CARGO_HOME/registry/src`, not binaries already built by `cargo install`. That's inherent to cargo.
+- (superseded in run 17) A local agent scan crawled the whole shared registry cache. Since #1205 it crawls only the lock's registry crates; a project with no lock, a bad lock or `vendor/` still walks.
+- (v5) `vendor --offline` with no committed artifact refuses `vendor_service_offline_conflict`: artifacts come from the service (`--vendor-source service` is the default, and local building was removed). Use the `tests/prebuilt_common` fixture server for vendored cells.
+- `repair` / GC deletes local beforeHash blobs, so a later `rollback --offline` fails loudly with "Before blob not found". That's by design: `cleanup_unused_blobs` keeps only afterHash blobs, and before-blobs are fetched on demand.
+- Hosted `cfg-if = { path = …, version = "1.0.4" }` (a path dependency with a version) is refused with `redirect_cargo_toml_dep_unrewritable`: correct.
+- Hosted with a legacy `[replace] "cfg-if:1.0.4" = { path = … }` is refused with `redirect_cargo_lock_pkg_ambiguous`, with nothing rewritten: correct (run 6).
+- `scan -g` / `apply -g` write `.socket/manifest.json` at `--cwd`: by design, since the manifest lives at `--cwd` and `rollback -g` drops those records (run 7).
+- Vendored with a URL-spelled `[patch]` or an ancestor/config `[patch]` of the patched crate is already covered by repo e2e tests (`cargo_url_spelled_crates_io_patch_table_is_refused`, `cargo_ancestor_config_patch_cannot_silently_shadow_the_vendored_copy`).
+- A hosted git **direct** dependency is refused with `redirect_cargo_toml_dep_unrewritable`: correct.
+- Hosted `remove` turns a user's `cfg-if = { version = "1.0.4" }` (an inline table holding only `version`) into the shorthand `cfg-if = "1.0.4"`. That's by design: v5 keeps no ledger, and CLI_CONTRACT ("Hosted unwind coverage", cargo) says the shorthand the rewriter produced collapses back. The two spellings mean the same thing to cargo (run 8).
+- A hosted dependency spelled with a single-quoted literal (`cfg-if = '1.0.4'`) is refused loudly with `redirect_cargo_toml_dep_unrewritable` ("unsupported dependency-entry spelling"), with nothing rewritten. It's a loud limitation, like the dotted-key spelling (run 8).
+- Hosted `remove` in a mirror-only environment: the upstream restore always queries `index.crates.io` (or `SOCKET_CRATES_INDEX`) and doesn't follow `[source]` replacement. An unreachable index fails loudly with `hosted_revert_failed` and changes nothing, as documented (run 9).
+- `vendor -g` / `--revert -g` / `--check -g` exit 2 with `global_scope_unsupported` by design (#498/#499, run 9).
+- A stale `[[patch.unused]]` left in `Cargo.lock` after a `[patch]` entry is removed is tolerated by `--locked` on cargo 1.56.1, 1.84.1 and 1.93.1. The next plain build drops it, which is cargo normalising its own lock. Cosmetic (run 11).
+- An agent apply on a `cargo vendor --versioned-dirs` tree finds `vendor/<name>-<version>` correctly (run 11).
+- Hosted `list` shows nothing unless the pin's origin is `patch.socket.dev` or `--patch-server-url` / `SOCKET_PATCH_SERVER_URL`: documented (run 13).
+- The hosted restore lowercases the crates.io sparse-index path, so uppercase crate names (`Inflector`) restore correctly (run 13).
+- Hosted with a symlinked `.cargo/` **directory** writes the registry block into the link target. The symlink guard is documented as leaf-only: a stage-and-rename inside the target dir doesn't replace a link. A symlinked `.cargo/config.toml`, `Cargo.toml` or `Cargo.lock` is refused (run 14).
+- The hosted / vendored workspace-root check doesn't stop its ancestor walk at `$CARGO_HOME` as cargo does. That only matters for a project inside `CARGO_HOME`, so it isn't filed (run 14).
+- `[registry] default` affects only publish/login, not dependency resolution, so there is no hosted alt-registry case (run 14).
+- A hosted → vendored takeover that the cargo vendored backend refuses (`already_vendored_in_tree`, `vendor_prebuilt_required`, `locked_multi_source_conflict`) keeps the hosted pin byte-identical and exits 1: correct since #963 (run 15).
+- In this sandbox the CLI's own HTTP client can't reach index.crates.io through the proxy (even with `SSL_CERT_FILE`), so a hosted `remove` / `rollback` fails with `hosted_revert_failed`. Point `SOCKET_CRATES_INDEX` at a local sparse mirror of the pristine checksums (run 16).
+- `cargo --manifest-path <dir>/Cargo.toml` run from another cwd ignores `<dir>/.cargo/config*`, because cargo reads config from the cwd. Always `cd` into the fresh checkout for hosted oracle builds (run 16).
+- `scan --offline` refuses outright ("strict airgap"), so `scan --prune` cells need a patch-API stand-in (run 16).
+- After `--prune` reverts a dropped vendored dependency, a `[[patch.unused]]` for the tagged version is left in `Cargo.lock`. `--locked` builds, and cargo drops it on the next relock. Cosmetic (run 16).
+- `scan --sync` / `--prune` whose crawl finds 0 packages skips the manifest GC by design (`PRUNE_SKIPPED_EMPTY`), so a project whose only dependency was removed keeps its entry (run 17).
+- The public-proxy stand-in must answer `GET /patch/by-package/<purl>` too, or `apply.found` is 0 (run 17).
+- 2026-12-10: On cargo 1.74.1, `e2e_vendor_cargo_build::cargo_vendor_two_versions_of_one_crate_locked_build` fails "zero crate downloads" only because cargo 1.74 writes `registry/CACHEDIR.TAG` into an empty CARGO_HOME during an offline build. The fresh checkout builds patched. A harness artifact, not a CLI bug.
+- 2026-12-10: On cargo 1.74.1, `e2e_redirect_cargo_shapes::cargo_hosted_contested_by_a_later_crates_io_copy` fails because its pkgid spec `registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5` doesn't match on cargo 1.74. A harness limitation (like the 1.56 `name@ver` one), not a CLI bug.
+- 2026-12-10: Standalone `vendor` over an agent patch, then `rollback` without the before blob staged, fails with "Before blob could not be downloaded" in the sandbox (patches-api blocked). Stage the before blob. With it, the cache is restored (#336 path passes).
