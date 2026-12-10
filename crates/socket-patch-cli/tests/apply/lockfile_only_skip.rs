@@ -312,6 +312,30 @@ fn a_record_no_bundle_names_is_still_stale() {
     assert_eq!(event_for(&v, BUNDLED)["errorCode"], "patch_stale", "{v}");
 }
 
+/// The bundled copy is a version the lock resolves like any other: a
+/// record for another version of the package, which nothing installs or
+/// locks, is stale by it, as it is under a lock that lists the bundled
+/// copy as an entry of its own (Bun's).
+#[test]
+fn a_record_for_another_version_than_the_bundles_is_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_bundled_omit_dev_project(tmp.path(), None);
+    write_patches(tmp.path(), &["pkg:npm/left-pad@1.0.0"]);
+
+    let (code, stdout, stderr) = run_apply(tmp.path(), &["--offline", "--json"], &[]);
+    let v = parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{v}\n{stderr}");
+    let ev = event_for(&v, "pkg:npm/left-pad@1.0.0");
+    assert_eq!(ev["errorCode"], "patch_stale", "{ev}");
+    assert!(
+        ev["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the project lockfile resolves 1.3.0"),
+        "{ev}"
+    );
+}
+
 /// Control: a purl the lock does NOT resolve still fails the all-miss run,
 /// and the error lists only that purl (the lock-resolved one is a skip).
 #[test]

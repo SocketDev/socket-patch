@@ -278,9 +278,11 @@ async fn inventory_npm_router_lock_raw_in(
 /// inventory, as it adds the gems of `gem_platform_only_purls_in`.
 ///
 /// Only from the lock the router reads: a `package-lock.json` left beside
-/// another manager's lock installs nothing. The router is asked only once
-/// the lock is known to bundle something, so a project without such a
-/// lock pays for no second inventory.
+/// another manager's lock installs nothing. The router reads the lock its
+/// probe names, so the probe answers without a second inventory; only
+/// where the probe refuses does the router fall back to a sibling lock,
+/// and then its own answer is taken. Neither is asked before the lock is
+/// known to bundle something.
 ///
 /// Empty for every other lock family, none of which marks a bundled copy
 /// with its version: Bun's lock lists one as an entry of its own, which
@@ -291,9 +293,17 @@ pub async fn npm_bundled_purls_in(view: &ProjectView<'_>) -> Vec<String> {
     if bundled.is_empty() {
         return bundled;
     }
-    match inventory_npm_router_lock_raw_in(view).await {
-        Ok(Some((NpmLockFlavor::PackageLock, _))) => bundled,
-        _ => Vec::new(),
+    let npm_governs = match detect_npm_lock_flavor_in(view).await {
+        Ok((flavor, _)) => flavor == NpmLockFlavor::PackageLock,
+        Err(_) => matches!(
+            inventory_npm_router_lock_raw_in(view).await,
+            Ok(Some((NpmLockFlavor::PackageLock, _)))
+        ),
+    };
+    if npm_governs {
+        bundled
+    } else {
+        Vec::new()
     }
 }
 

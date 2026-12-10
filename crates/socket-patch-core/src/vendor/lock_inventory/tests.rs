@@ -266,6 +266,17 @@ async fn bundled_copies_come_from_the_lock_the_inventory_reads() {
     )
     .await;
     assert!(npm_bundled_purls_in(&view).await.is_empty(), "pnpm governs");
+
+    // A pnpm lock the probe refuses beside the live npm lock (a pnpm to
+    // npm migration): the router falls back to the npm lock, and so do
+    // its bundled copies.
+    write(tmp.path(), "pnpm-lock.yaml", PNPM_LOCK_V53_STALE).await;
+    let (flavor, _) = inventory_npm_lock(tmp.path()).await.unwrap().unwrap();
+    assert_eq!(flavor, NpmLockFlavor::PackageLock);
+    assert_eq!(
+        npm_bundled_purls_in(&view).await,
+        ["pkg:npm/left-pad@1.3.0"]
+    );
     tokio::fs::remove_file(tmp.path().join("pnpm-lock.yaml"))
         .await
         .unwrap();
