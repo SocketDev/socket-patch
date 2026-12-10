@@ -285,7 +285,9 @@ pub(crate) async fn stage_patch_sources(
     overlay_dir(&socket_blobs_path, &staged.blobs).await;
     // The legacy folder is mirrored beside the staged blobs, as it sits
     // beside the cache: that is where the pipeline looks for content an
-    // earlier patch wrote (`PatchSources::legacy_blobs_path`).
+    // earlier patch wrote (`PatchSources::legacy_blobs_path`). An entry
+    // that could not be mirrored vouches for nothing, and the file it
+    // would have vouched for is refused as a local edit.
     let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
     if legacy_dir_exists(&legacy_dir).await {
         let mirror = staged.blobs.with_file_name(LEGACY_BLOBS_DIR);

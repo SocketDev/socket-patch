@@ -111,16 +111,22 @@ pub struct PatchSources<'a> {
 
 impl<'a> PatchSources<'a> {
     /// The legacy blob folder that goes with `blobs_path`: its sibling
-    /// [`LEGACY_BLOBS_DIR`], as `.socket/blob` is to `.socket/blobs`. A
-    /// caller that stages `blobs_path` elsewhere mirrors the folder beside
-    /// it. Patched bytes are never read through this path (the caller
-    /// hands those over in `mem_blobs`); it only tells whether a file
-    /// holds what an earlier patch wrote (`is_socket_content`).
+    /// [`LEGACY_BLOBS_DIR`], as `.socket/blob` is to `.socket/blobs`.
+    /// `None` unless `blobs_path` is a directory named `blobs`, so a
+    /// caller that keeps its blobs in a bare temporary directory is never
+    /// answered from whatever sits beside that. A caller that stages
+    /// `blobs_path` elsewhere mirrors the folder beside it.
+    ///
+    /// Patched bytes are never read through this path (the caller hands
+    /// those over in `mem_blobs`); it only tells whether a file holds
+    /// what an earlier patch wrote (`is_socket_content`).
     ///
     /// [`LEGACY_BLOBS_DIR`]: crate::api::blob_fetcher::LEGACY_BLOBS_DIR
     fn legacy_blobs_path(&self) -> Option<PathBuf> {
-        let socket_dir = self.blobs_path.parent()?;
-        Some(socket_dir.join(crate::api::blob_fetcher::LEGACY_BLOBS_DIR))
+        (self.blobs_path.file_name()? == "blobs").then(|| {
+            self.blobs_path
+                .with_file_name(crate::api::blob_fetcher::LEGACY_BLOBS_DIR)
+        })
     }
 
     /// Construct a `PatchSources` that only knows about the on-disk
@@ -4229,6 +4235,25 @@ mod tests {
         let result = run().await;
         assert!(!result.success);
         assert_eq!(tokio::fs::read(&target).await.unwrap(), torn);
+
+        // Only beside a directory named `blobs`: the same entry beside a
+        // blob directory of another name is not asked.
+        let bare = socket_dir.path().join("staged");
+        tokio::fs::rename(&blobs_dir, &bare).await.unwrap();
+        let sources = PatchSources::blobs_only(&bare);
+        tokio::fs::write(&target, previous).await.unwrap();
+        let result = apply_package_patch(
+            crate::utils::repo_root::ReadScope::Workspace,
+            "pkg:npm/test@1.0.0",
+            pkg_dir.path(),
+            &files,
+            &sources,
+            false,
+            MismatchPolicy::SocketContent,
+        )
+        .await;
+        assert!(!result.success);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), previous);
     }
 
     /// beforeHash mismatch across the three policies: the DEFAULT (Warn)

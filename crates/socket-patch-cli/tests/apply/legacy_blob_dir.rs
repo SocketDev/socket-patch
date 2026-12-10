@@ -447,6 +447,8 @@ fn a_file_the_legacy_folder_does_not_vouch_for_stays_a_local_edit() {
     }
     let run = |legacy: Legacy| {
         let tmp = tempfile::tempdir().unwrap();
+        // Where a link leads: outside the project.
+        #[cfg(unix)]
         let outside = tempfile::tempdir().unwrap();
         let index = project(tmp.path());
         std::fs::write(&index, MM_LOCAL).unwrap();
