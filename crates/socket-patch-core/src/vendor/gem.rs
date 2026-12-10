@@ -517,9 +517,15 @@ pub async fn gem_vendor_target_preflight(
     };
     plan_gemfile_wiring(&gemfile_text, &lock_text, &name, &version, &copy_rel)
         .and_then(|plan| {
-            let after = apply_gemfile_plan(&gemfile_text, &plan);
-            gemspec_merge_refusal(project_root, &plan, &after, &lock_text, &name, &version)
-                .map_or(Ok(()), Err)
+            gemspec_merge_refusal(
+                project_root,
+                &plan,
+                &gemfile_text,
+                &lock_text,
+                &name,
+                &version,
+            )
+            .map_or(Ok(()), Err)
         })
         .err()
         .map(|detail| (GEMFILE_DECLARATION_NOT_EDITABLE, detail))
@@ -1178,7 +1184,7 @@ fn gem_edits(
     if let Some(detail) = gemspec_merge_refusal(
         project_root,
         &plan,
-        &apply_gemfile_plan(&prelude.gemfile_text, &plan),
+        &prelude.gemfile_text,
         &prelude.lock_text,
         name,
         version,
@@ -4162,8 +4168,9 @@ fn lock_record_lines(edit: &LockEdit) -> (Vec<String>, Vec<String>) {
     (original, new)
 }
 
-/// Why vendored mode must not wire `name`@`version` into the Gemfile as
-/// `plan` leaves it (`gemfile_after`), if it must not (#985). Bundler 2.7+
+/// Why vendored mode must not wire `name`@`version` into the Gemfile
+/// (`gemfile_before`, with `lock` the pair bundler wrote) as `plan` leaves
+/// it, if it must not (#985). Bundler 2.7+
 /// folds a `gemspec` development dependency on the gem into a `gem` line
 /// that follows the directive. For a path gem bundler then rejects even
 /// the lock it writes itself under frozen/deployment mode ("rack from
@@ -4172,7 +4179,9 @@ fn lock_record_lines(edit: &LockEdit) -> (Vec<String>, Vec<String>) {
 /// Declared before the directive, the gem keeps its own requirement and
 /// installs frozen: the refusal names that remedy, also when the gemspec
 /// could not be read (#2548: a development dependency declared through a
-/// loop may be on any gem). An unreadable gemspec refuses nothing where
+/// loop may be on any gem), and when the gemspec's text states none but
+/// the lock shows one merged (#2644: a development dependency declared in
+/// a file the gemspec loads). An unreadable gemspec refuses nothing where
 /// the lock answers for it ([`lock_rules_out_a_merge`]), nor a patch
 /// update of a gem that is vendored already ([`GemfilePlan::RewireOurs`]):
 /// the update keeps the gem's version, and so the requirement the pair
@@ -4180,11 +4189,12 @@ fn lock_record_lines(edit: &LockEdit) -> (Vec<String>, Vec<String>) {
 fn gemspec_merge_refusal(
     project_root: &Path,
     plan: &GemfilePlan,
-    gemfile_after: &str,
+    gemfile_before: &str,
     lock: &str,
     name: &str,
     version: &str,
 ) -> Option<String> {
+    let gemfile_after = &apply_gemfile_plan(gemfile_before, plan);
     match crate::formats::gem::gemspec::locked_exact_requirement(
         gemfile_after,
         lock,
@@ -4192,7 +4202,31 @@ fn gemspec_merge_refusal(
         version,
         &mut |dir| gemspec_listing(project_root, dir),
     ) {
-        Ok(requirement) if requirement == format!("= {version}") => None,
+        // The gemspec's text states no development dependency on the gem.
+        // One it declares out of that text (in a file it loads, by pushing
+        // onto `dependencies`) is merged all the same, and the lock
+        // bundler wrote shows the merged requirement (#2644).
+        Ok(requirement) if requirement == format!("= {version}") => {
+            let shown =
+                crate::formats::gem::gemspec::merge_the_lock_shows(gemfile_before, lock, name)?;
+            let stated = match shown.stated.as_slice() {
+                [none] if none == ">= 0" => "no requirement".to_string(),
+                stated => format!("`{}`", stated.join(", ")),
+            };
+            let requirement =
+                crate::formats::gem::gemspec::merged_exact_requirement(&shown.merged, version);
+            Some(format!(
+                "Gemfile.lock lists `{}` where the Gemfile's `gem \"{name}\"` line states \
+                 {stated}: the rest is a development dependency on `{name}` that the gemspec \
+                 the `gemspec` directive loads declares outside its own text (in a file it \
+                 loads, or in code), so bundler 2.7+ locks the vendored gem as `{name} \
+                 ({requirement})!` and then rejects that lock under frozen/deployment mode (a \
+                 bundler limitation for path gems); move the `gem \"{name}\"` declaration above \
+                 `gemspec` in the Gemfile (bundler then keeps its own requirement), or use hosted \
+                 mode",
+                shown.entry
+            ))
+        }
         Ok(requirement) => Some(format!(
             "the gemspec the Gemfile's `gemspec` directive loads declares a development \
              dependency on `{name}`, so bundler 2.7+ locks the vendored gem as `{name} \
@@ -6788,7 +6822,7 @@ mod tests {
             ),
             (
                 LOADED,
-                "gem(\"rack\", [\">= 3.1\", \"< 4\"], require: false)",
+                "gem \"rack\", [\">= 3.1\", \"< 4\"], require: false",
                 "rack (>= 3.1, >= 3, < 4)",
                 "rack (>= 3, = 3.2.6)!",
             ),
@@ -6850,11 +6884,6 @@ mod tests {
             (gemfile("gem \"rack\", \"~> 3.2\""), lock("rack (~> 3.1)")),
             (
                 gemfile("gem \"rack\", \"~> 3.2\""),
-                lock("rack (~> 3.1, >= 3)"),
-            ),
-            // A requirement that is not a literal is not compared.
-            (
-                gemfile("gem \"rack\", RACK_VERSION"),
                 lock("rack (~> 3.1, >= 3)"),
             ),
             // Bundler < 2.7 never merges.

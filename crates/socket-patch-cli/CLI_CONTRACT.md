@@ -2287,6 +2287,18 @@ worse, lets a warm cache silently serve unpatched bytes):
     is still dropped as version requirements. The check reads the line the rewrite takes,
     whatever Ruby stands above it (a message printed with `puts %(…)` or a heredoc); a line
     whose arguments it cannot read is refused with the same code.
+  * **Gem below `gemspec`.** Bundler 2.7+ merges a gemspec's development dependency on a gem into
+    a `gem` line for it that stands below the Gemfile's `gemspec` directive, and rejects the lock
+    of such a `path:` gem under frozen / deployment mode. Vendored mode refuses the gem
+    (`gemfile_declaration_not_editable`, before any write) and names the remedy, the `gem` line
+    above `gemspec`, in three cases. The gemspec's text (read, never run) declares the
+    dependency. A call in that text may declare one on any gem (a loop, a splat), and the lock
+    does not rule it out. Or the text declares none and the lock's `DEPENDENCIES` entry for the
+    gem (one without `!`) states every requirement of the `gem` line and at least one more: a
+    dependency declared in a file the gemspec loads, or pushed onto `dependencies`, shows only
+    there. An entry that lacks a requirement of the line is a lock behind its Gemfile and shows
+    nothing. A development dependency declared outside the gemspec's text with the line's own
+    requirement leaves no trace in the lock and is not refused.
   * **No credentials (NuGet).** The `nuget.config` snapshots are recorded without the config's
     credentials: everything inside `<packageSourceCredentials>` and `<apikeys>`, the `value` of an
     `<add>` whose key mentions a password, and the `user:secret` of a source URL are replaced by

@@ -494,16 +494,180 @@ pub(crate) fn locked_exact_requirement(
             merged = Some(reqs);
         }
     }
-    let Some(mut reqs) = merged else {
-        return Ok(exact);
-    };
+    Ok(match merged {
+        Some(reqs) => merged_exact_requirement(&reqs, version),
+        None => exact,
+    })
+}
+
+/// What a lock says of a development dependency the gemspec's text does
+/// not state ([`merge_the_lock_shows`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockedMerge {
+    /// The lock's `DEPENDENCIES` entry, as written (`rack (~> 3.1, >= 3)`).
+    pub(crate) entry: String,
+    /// The requirements the Gemfile's own `gem` line states (`[">= 0"]`
+    /// for none).
+    pub(crate) stated: Vec<String>,
+    /// The requirements of the entry that the line does not state: the
+    /// development dependency's.
+    pub(crate) merged: Vec<String>,
+}
+
+/// The development dependency on `name` that `lock` shows bundler 2.7+
+/// merged into the Gemfile's `gem` line, for a gemspec whose text states
+/// none (#2644: it may declare one in a file it loads, or by pushing onto
+/// `dependencies`). `gemfile` and `lock` are the pair bundler wrote,
+/// before any pin. Bundler locks the union of the two requirement lists,
+/// so the merge shows as a `DEPENDENCIES` entry that states every
+/// requirement of the line and at least one more.
+///
+/// `None` when nothing shows a merge: bundler < 2.7, no `gemspec`
+/// directive above the declaration, an entry with a `!` (a source pin, not
+/// what bundler made of the requirements), an entry that states what the
+/// line states, an entry that lacks a requirement of the line (the lock is
+/// behind the Gemfile and says nothing of it), or a line whose
+/// requirements are not literals on that one line. A development
+/// dependency with the line's own requirement leaves no trace in the lock
+/// and is not seen here.
+pub(crate) fn merge_the_lock_shows(gemfile: &str, lock: &str, name: &str) -> Option<LockedMerge> {
+    if !bundler_merges_dev_dependencies(lock) {
+        return None;
+    }
+    let (line, stated) = code_lines(gemfile).find_map(|(line, _, code)| {
+        crate::vendor::gem::gem_declaration_any(code.trim_start())
+            .filter(|d| d.name == name)
+            .map(|d| (line, declared_requirements(d.rest, d.paren)))
+    })?;
+    let stated = stated?;
+    let above: String = gemfile.lines().take(line).flat_map(|l| [l, "\n"]).collect();
+    // A directive that cannot be read is still a directive.
+    if gemspec_directives(&above).is_ok_and(|directives| directives.is_empty()) {
+        return None;
+    }
+    let (entry, locked) = locked_requirements(lock, name)?;
+    if !stated.iter().all(|req| locked.contains(req)) {
+        return None;
+    }
+    let merged: Vec<String> = locked
+        .into_iter()
+        .filter(|req| !stated.contains(req))
+        .collect();
+    (!merged.is_empty()).then_some(LockedMerge {
+        entry,
+        stated,
+        merged,
+    })
+}
+
+/// The requirement list bundler locks for the exact pin of `version` once
+/// `merged`, a development dependency's requirements, is merged into it:
+/// what [`locked_exact_requirement`] answers for a gemspec it can read.
+pub(crate) fn merged_exact_requirement(merged: &[String], version: &str) -> String {
     // `Dependency.new(name, gemspec.as_list + gemfile.as_list)`: duplicates
     // dropped, then `to_lock` sorts the spellings and reverses them.
-    reqs.push(exact);
+    let mut reqs = merged.to_vec();
+    reqs.push(format!("= {version}"));
     reqs.sort();
     reqs.dedup();
     reqs.reverse();
-    Ok(reqs.join(", "))
+    reqs.join(", ")
+}
+
+/// The requirements a `gem` declaration states, as the lock spells them,
+/// from the text after the gem's name (`rest`; `paren` for the call form
+/// `gem("x", …)`): the string and array arguments before the first
+/// option, `[">= 0"]` for none. `None` when one is not a literal, or the
+/// declaration goes on past the line.
+fn declared_requirements(rest: &str, paren: bool) -> Option<Vec<String>> {
+    let code = code_of(rest)?.trim();
+    let code = code.trim_end_matches(';').trim_end();
+    let code = match paren {
+        true => code.strip_suffix(')')?,
+        false => code,
+    };
+    let mut reqs = Vec::new();
+    if !code.trim().is_empty() {
+        let args = split_args(code.trim_start().strip_prefix(',')?)?;
+        for (_, arg) in args {
+            let arg = arg.trim();
+            if arg.is_empty() {
+                // A trailing comma: the declaration continues below.
+                return None;
+            }
+            if option(arg).is_some() {
+                break;
+            }
+            let items = match arg.strip_prefix('[') {
+                Some(list) => split_args(list.strip_suffix(']')?)?,
+                None => vec![(0, arg)],
+            };
+            for (_, item) in items {
+                if !item.trim().is_empty() {
+                    reqs.push(locked_spelling(&normalize_requirement(&literal(item)?)?));
+                }
+            }
+        }
+    }
+    if reqs.is_empty() {
+        reqs.push(">= 0".to_string());
+    }
+    Some(reqs)
+}
+
+/// A normalized requirement as a lock states it: `Gem::Version` reads a
+/// `-` as `.pre.` (`>= 3.0.0-rc1` locks as `>= 3.0.0.pre.rc1`).
+fn locked_spelling(req: &str) -> String {
+    req.replace('-', ".pre.")
+}
+
+/// The one `DEPENDENCIES` entry of `lock` for `name` that bundler derived
+/// from requirements alone (no `!`): the entry as written, and its
+/// requirements (`[">= 0"]` for an entry that states none). `None` when
+/// the gem has no such entry, or more than one.
+fn locked_requirements(lock: &str, name: &str) -> Option<(String, Vec<String>)> {
+    let mut in_dependencies = false;
+    let mut found = None;
+    for line in lock.lines().map(str::trim_end) {
+        if !line.starts_with(' ') {
+            if !line.is_empty() {
+                in_dependencies = line == "DEPENDENCIES";
+            }
+            continue;
+        }
+        let Some(entry) = line.strip_prefix("  ").filter(|_| in_dependencies) else {
+            continue;
+        };
+        let reqs = match entry.strip_prefix(name) {
+            Some("") => Some(""),
+            Some(tail) => tail
+                .strip_prefix(" (")
+                .and_then(|reqs| reqs.strip_suffix(')')),
+            None => None,
+        };
+        let Some(reqs) = reqs else {
+            // Another gem's entry, or this gem's with a `!`.
+            if entry.strip_prefix(name).is_some_and(|tail| {
+                tail.starts_with('!') || (tail.starts_with(" (") && tail.ends_with('!'))
+            }) {
+                return None;
+            }
+            continue;
+        };
+        if found.is_some() {
+            return None;
+        }
+        let mut list: Vec<String> = reqs
+            .split(',')
+            .map(|req| req.trim().to_string())
+            .filter(|req| !req.is_empty())
+            .collect();
+        if list.is_empty() {
+            list.push(">= 0".to_string());
+        }
+        found = Some((entry.to_string(), list));
+    }
+    found
 }
 
 #[cfg(test)]
@@ -889,6 +1053,171 @@ mod tests {
                 locked_exact_requirement(gemfile, LOCK_27, "vuln-gem", "1.0.0", &mut f).is_err(),
                 "{listing:?}"
             );
+        }
+    }
+
+    /// #2644: the lock bundler wrote shows a development dependency the
+    /// gemspec's text does not state, as an entry with every requirement
+    /// of the Gemfile's line and at least one more.
+    #[test]
+    fn the_lock_shows_a_merge_the_gemspec_text_does_not() {
+        let gemfile = |rack: &str| format!("source \"https://rubygems.org\"\ngemspec\n{rack}\n");
+        let lock = |entry: &str| {
+            format!(
+                "GEM\n  specs:\n    rack (3.2.6)\n\nDEPENDENCIES\n  mylib!\n  {entry}\n  \
+                 rack-test (~> 2.0, >= 1)\n\nBUNDLED WITH\n   2.7.2\n"
+            )
+        };
+        let shown = |rack: &str, entry: &str| {
+            let (gemfile, lock) = (gemfile(rack), lock(entry));
+            let shown = merge_the_lock_shows(&gemfile, &lock, "rack");
+            assert_eq!(
+                merge_the_lock_shows(
+                    &gemfile.replace('\n', "\r\n"),
+                    &lock.replace('\n', "\r\n"),
+                    "rack"
+                ),
+                shown,
+                "{rack} / {entry} CRLF"
+            );
+            shown.map(|m| {
+                assert_eq!(m.entry, entry);
+                (m.stated.join(", "), m.merged.join(", "))
+            })
+        };
+        let merge = |stated: &str, merged: &str| Some((stated.to_string(), merged.to_string()));
+        for (rack, entry, want) in [
+            (
+                "gem \"rack\", \"~> 3.1\"",
+                "rack (~> 3.1, >= 3)",
+                merge("~> 3.1", ">= 3"),
+            ),
+            (
+                "gem 'rack', '~>3.1', require: false # dev",
+                "rack (~> 3.1, >= 0)",
+                merge("~> 3.1", ">= 0"),
+            ),
+            (
+                "gem \"rack\", \"3.2.6\";",
+                "rack (~> 3.0, = 3.2.6)",
+                merge("= 3.2.6", "~> 3.0"),
+            ),
+            (
+                "gem \"rack\"",
+                "rack (~> 3.0, >= 0)",
+                merge(">= 0", "~> 3.0"),
+            ),
+            (
+                "gem \"rack\", :require => false",
+                "rack (~> 3.0, >= 0)",
+                merge(">= 0", "~> 3.0"),
+            ),
+            (
+                "gem(\"rack\", [\">= 3.1\", \"< 4\"], group: :test)",
+                "rack (>= 3.1, >= 3, < 4)",
+                merge(">= 3.1, < 4", ">= 3"),
+            ),
+            (
+                "gem \"rack\", \">= 3.1\", \"< 4\"",
+                "rack (~> 3.2, >= 3.1, < 4)",
+                merge(">= 3.1, < 4", "~> 3.2"),
+            ),
+            (
+                "gem \"rack\", \">= 3.2.0-rc1\"",
+                "rack (>= 3.2.0.pre.rc1, >= 3)",
+                merge(">= 3.2.0.pre.rc1", ">= 3"),
+            ),
+            // The entry states what the line states.
+            ("gem \"rack\", \"~> 3.1\"", "rack (~> 3.1)", None),
+            ("gem \"rack\"", "rack", None),
+            (
+                "gem \"rack\", \">= 3.1\", \"< 4\"",
+                "rack (>= 3.1, < 4)",
+                None,
+            ),
+            (
+                "gem \"rack\", \">= 3.2.0-rc1\"",
+                "rack (>= 3.2.0.pre.rc1)",
+                None,
+            ),
+            // A lock behind the Gemfile says nothing of a merge.
+            ("gem \"rack\", \"~> 3.2\"", "rack (~> 3.1, >= 3)", None),
+            ("gem \"rack\", \"~> 3.2\"", "rack", None),
+            // A source pin is not what bundler made of the requirements.
+            ("gem \"rack\", \"~> 3.1\"", "rack (~> 3.1, >= 3)!", None),
+            ("gem \"rack\"", "rack!", None),
+            // Requirements that are not literals on the one line.
+            ("gem \"rack\", RACK", "rack (~> 3.1, >= 3)", None),
+            ("gem \"rack\", *RACK", "rack (~> 3.1, >= 3)", None),
+            ("gem \"rack\", \"~> 3.1\",", "rack (~> 3.1, >= 3)", None),
+            (
+                "gem \"rack\", \"~> 3.1\" if RUBY_VERSION >= \"3\"",
+                "rack (~> 3.1, >= 3)",
+                None,
+            ),
+            // The lock has no entry for the gem, or two.
+            ("gem \"rack\", \"~> 3.1\"", "puma", None),
+            (
+                "gem \"rack\", \"~> 3.1\"",
+                "rack (~> 3.1, >= 3)\n  rack (~> 3.1, >= 2)",
+                None,
+            ),
+        ] {
+            if entry.contains('\n') {
+                let (gemfile, lock) = (gemfile(rack), lock(entry));
+                assert_eq!(merge_the_lock_shows(&gemfile, &lock, "rack"), None);
+                continue;
+            }
+            assert_eq!(shown(rack, entry), want, "{rack} / {entry}");
+        }
+
+        let merged = lock("rack (~> 3.1, >= 3)");
+        // A declaration above the directive keeps its own requirement, and
+        // a Gemfile with no directive merges nothing.
+        for gemfile in [
+            "gem \"rack\", \"~> 3.1\"\ngemspec\n",
+            "gem \"rack\", \"~> 3.1\"\n",
+            "# gemspec\ngem \"rack\", \"~> 3.1\"\n",
+            "gemspec\n",
+        ] {
+            assert_eq!(merge_the_lock_shows(gemfile, &merged, "rack"), None);
+        }
+        // A directive that cannot be read is still one.
+        assert!(merge_the_lock_shows(
+            "gemspec path: DIR\ngem \"rack\", \"~> 3.1\"\n",
+            &merged,
+            "rack"
+        )
+        .is_some());
+        // Bundler < 2.7 never merges.
+        assert_eq!(
+            merge_the_lock_shows(
+                &gemfile("gem \"rack\", \"~> 3.1\""),
+                &merged.replace("2.7.2", "2.6.9"),
+                "rack"
+            ),
+            None
+        );
+        // A spec of the same name in a source section is no entry.
+        assert_eq!(
+            merge_the_lock_shows(
+                &gemfile("gem \"rack\", \"~> 3.1\""),
+                "GEM\n  rack (~> 3.1, >= 3)\n\nDEPENDENCIES\n  puma\n\nBUNDLED WITH\n   2.7.2\n",
+                "rack"
+            ),
+            None
+        );
+
+        // What bundler locks for the exact pin once the rest is merged in.
+        for (merged, want) in [
+            (vec![">= 3"], ">= 3, = 3.2.6"),
+            (vec!["~> 3.0"], "~> 3.0, = 3.2.6"),
+            (vec![">= 0"], ">= 0, = 3.2.6"),
+            (vec![">= 3", "< 4"], ">= 3, = 3.2.6, < 4"),
+            (vec!["= 3.2.6", ">= 3"], ">= 3, = 3.2.6"),
+        ] {
+            let merged: Vec<String> = merged.into_iter().map(str::to_string).collect();
+            assert_eq!(merged_exact_requirement(&merged, "3.2.6"), want);
         }
     }
 }
