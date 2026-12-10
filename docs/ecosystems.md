@@ -4101,13 +4101,15 @@ sharing a `CARGO_HOME` each build their own copy. `apply`, `apply --check`, `vex
 attesting the patch.
 
 Nothing deletes a crate from the cache when the project stops using it, so the
-manifest record stays the only way to restore that copy: `rollback` (and `remove`)
-also restore it after the crate was moved to vendored mode, and `scan --prune` /
-`--sync` keep the record of a crate the lock no longer resolves while its cache copy
-is still patched (`cargo_cache_patch_kept`; `socket-patch rollback <purl>` restores
-the copy and drops the record). `scan --mode vendored` keeps the record for the same
-reason when it vendors a crate that agent mode patched in the cache, and reports it
-under the same code; the other records it vendors move to the vendor ledger.
+patch record stays the only way to restore that copy. `scan --mode vendored` moves the
+record to the vendor ledger and leaves the cache copy as it is. `rollback`, `remove`
+and `vendor --revert` restore that copy before they undo the vendored patch
+(`cargo_cache_copy_restored`), and download the original files when `.socket/blobs`
+no longer holds them. When the files can't be had (`--offline`, or the patch API is
+unreachable) the undo fails and leaves the vendored patch in place: run it again
+online. `scan --prune` / `--sync` keep the record of a crate the lock no longer
+resolves while its cache copy is still patched (`cargo_cache_patch_kept`;
+`socket-patch rollback <purl>` restores the copy and drops the record).
 
 Cargo never re-checks a registry or `cargo vendor` crate's source files: it reuses the
 crate's compiled artifacts while the package id is unchanged. So after `apply` or
