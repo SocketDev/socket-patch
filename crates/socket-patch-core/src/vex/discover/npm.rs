@@ -5733,6 +5733,49 @@ mod tests {
         assert!(directory.pnpm_tarball_dropped(UUID_B).is_none());
     }
 
+    /// A YAML formatter re-flows the entry's `resolution:` map over several
+    /// lines (Prettier 3.8.1 does this to `pnpm-lock.yaml`, which it does
+    /// not ignore). pnpm 10.28 and 11.29 install the vendored tarball from
+    /// such a lock and leave it as it is. The prune GC must keep the ledger
+    /// entry of a package the lock still routes to the artifact.
+    #[tokio::test]
+    async fn pnpm_entry_with_a_reflowed_resolution_is_kept_by_the_prune_gc() {
+        let rel = format!(".socket/vendor/npm/{UUID_B}/left-pad-1.3.0.tgz");
+        let entry: crate::vendor::state::VendorEntry = serde_json::from_value(serde_json::json!({
+            "ecosystem": "npm",
+            "basePurl": "pkg:npm/left-pad@1.3.0",
+            "uuid": UUID_B,
+            "artifact": { "path": rel, "sha256": "" },
+            "wiring": [{ "file": "pnpm-lock.yaml", "kind": "lock", "action": "added" }],
+        }))
+        .unwrap();
+        let p = Project::new();
+        p.write(
+            "package.json",
+            format!(r#"{{"name":"app","pnpm":{{"overrides":{{"left-pad@1.3.0":"file:{rel}"}}}}}}"#),
+        );
+        let wired = pnpm_vendored_lock("");
+        let flat = format!("    resolution: {{integrity: {SRI}, tarball: file:{rel}}}\n");
+        let reflowed = format!(
+            "    resolution:\n      {{\n        integrity: {SRI},\n        tarball: file:{rel},\n      }}\n"
+        );
+        let formatted = wired.replace(&flat, &reflowed);
+        assert_ne!(formatted, wired);
+
+        // The control: pnpm's own spelling is in use.
+        p.write("pnpm-lock.yaml", &wired);
+        let live = p.discover().await;
+        assert_eq!(live.vendor_entry_in_use(p.root(), &entry).await, Some(true));
+
+        p.write("pnpm-lock.yaml", &formatted);
+        let out = p.discover().await;
+        assert_ne!(
+            out.vendor_entry_in_use(p.root(), &entry).await,
+            Some(false),
+            "the prune GC reverts a patch whose lock entry pnpm still installs"
+        );
+    }
+
     /// Which pnpm reads the overrides comes from the pins package.json
     /// commits, read conservatively, then from what only one generation of
     /// pnpm writes into a lock (#2382). Committed files only: the same
