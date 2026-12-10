@@ -947,8 +947,9 @@ async fn restore_berry(
         };
         let dist = &found.dist;
         // The patch host's checksum is checked against the document the
-        // entry is rebuilt from: the registry yarn resolves the package
-        // against is the only one this restore needs (#2652).
+        // entry is rebuilt from: when that document carries the archive's
+        // integrity, the registry yarn resolves the package against is the
+        // only one this restore asks (#2652).
         let checksum = match ctx
             .client
             .npm_berry_checksum(
