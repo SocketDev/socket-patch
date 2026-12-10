@@ -57,6 +57,11 @@ use super::{
 /// vendor ledger now owns (detached entry with an embedded record) was
 /// dropped — the ledger is the single owner of vendored state.
 const VENDOR_MANIFEST_RECORD_MIGRATED: &str = "vendor_manifest_record_migrated";
+/// Run-level warning: a Cargo record the migration above would have moved
+/// was kept, because the crate's copy in the shared registry cache is still
+/// patched and the record is what restores it. `scan --prune` reports the
+/// record it keeps for the same reason under this code.
+const CARGO_CACHE_PATCH_KEPT: &str = "cargo_cache_patch_kept";
 /// Run-level warning: the migration above could not read or rewrite the
 /// manifest (or the ledger); the legacy records were left in place.
 const VENDOR_MANIFEST_MIGRATION_FAILED: &str = "vendor_manifest_migration_failed";
@@ -781,22 +786,57 @@ async fn migrate_legacy_manifest_records(
             continue;
         }
         let base = PurlKey::new(&entry.base_purl);
-        let keys: Vec<String> = manifest
-            .patches
-            .keys()
-            .filter(|k| *k == &key || *k == purl || PurlKey::new(k) == base)
-            .cloned()
-            .collect();
-        for k in keys {
-            manifest.patches.remove(&k);
-            dropped.push(k);
-        }
+        dropped.extend(
+            manifest
+                .patches
+                .keys()
+                .filter(|k| *k == &key || *k == purl || PurlKey::new(k) == base)
+                .cloned(),
+        );
+    }
+    dropped.sort();
+    dropped.dedup();
+    // Except a Cargo record whose copy in the shared registry cache still
+    // carries the agent-mode patch (#2658). Vendoring never touches that
+    // copy, cargo never unpacks the crate again, and the record names the
+    // only before-blobs that can restore it: `rollback` and `remove` read
+    // it there (#336). The rule is the one `scan --prune` keeps such a
+    // record by.
+    let blobs = manifest_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("blobs");
+    let kept = crate::ecosystem_dispatch::cargo_copies_still_patched(
+        &manifest,
+        dropped.iter(),
+        &common.crawler_options(),
+        &blobs,
+        true,
+    )
+    .await;
+    dropped.retain(|purl| !kept.contains(purl));
+    if !kept.is_empty() {
+        push_run_warning(
+            env,
+            common,
+            CARGO_CACHE_PATCH_KEPT,
+            format!(
+                "kept {} in {} for a crate that is vendored now: its copy in the shared \
+                 Cargo registry cache still holds the patch applied in agent mode (or could \
+                 not be read to tell), and the record is the only way to restore that copy; \
+                 `socket-patch rollback` or `socket-patch remove` of the crate restores it: {}",
+                plural(kept.len(), "manifest record", "manifest records"),
+                manifest_path.display(),
+                kept.join(", ")
+            ),
+        );
     }
     if dropped.is_empty() {
         return;
     }
-    dropped.sort();
-    dropped.dedup();
+    for key in &dropped {
+        manifest.patches.remove(key);
+    }
     match write_manifest(manifest_path, &manifest).await {
         Ok(()) => push_run_warning(
             env,

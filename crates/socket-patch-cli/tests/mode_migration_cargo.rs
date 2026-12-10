@@ -271,6 +271,20 @@ async fn mount_hosted_mocks(
     orig: &[u8],
     patched: &[u8],
 ) -> String {
+    mount_patch_mocks(server, UUID_H, purl, version, crate_bytes, orig, patched).await
+}
+
+/// [`mount_hosted_mocks`] offering the patch as `uuid`: with [`UUID_V`], the
+/// patch a staged agent-mode record already names.
+async fn mount_patch_mocks(
+    server: &MockServer,
+    uuid: &str,
+    purl: &str,
+    version: &str,
+    crate_bytes: &[u8],
+    orig: &[u8],
+    patched: &[u8],
+) -> String {
     prebuilt_common::mount_download(
         server,
         purl,
@@ -286,10 +300,10 @@ async fn mount_hosted_mocks(
     );
     // Production-shaped index path: manifest-less VEX reads the hosted
     // uuid out of the lock's `source` (with `--patch-server-url`).
-    let index_rel = format!("/patch-registry/cargo/{TOKEN}/{UUID_H}/index");
+    let index_rel = format!("/patch-registry/cargo/{TOKEN}/{uuid}/index");
     let index_url = format!("sparse+{}{index_rel}/", server.uri());
     let hosted_url = format!(
-        "{}/patch/cargo/{DEP}/{version}/{TOKEN}/{UUID_H}/{DEP}-{version}.crate",
+        "{}/patch/cargo/{DEP}/{version}/{TOKEN}/{uuid}/{DEP}-{version}.crate",
         server.uri()
     );
     Mock::given(method("POST"))
@@ -298,7 +312,7 @@ async fn mount_hosted_mocks(
             "packages": [{
                 "purl": purl,
                 "patches": [{
-                    "uuid": UUID_H, "purl": purl, "tier": "free",
+                    "uuid": uuid, "purl": purl, "tier": "free",
                     "cveIds": [], "ghsaIds": [], "severity": "high",
                     "title": "cargo migration fixture"
                 }]
@@ -313,7 +327,7 @@ async fn mount_hosted_mocks(
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "patches": [{
-                "uuid": UUID_H, "purl": purl,
+                "uuid": uuid, "purl": purl,
                 "publishedAt": "2026-01-01T00:00:00Z",
                 "description": "x", "license": "MIT", "tier": "free",
                 "vulnerabilities": {}
@@ -326,7 +340,7 @@ async fn mount_hosted_mocks(
         .and(path(format!("/v0/orgs/{ORG}/patches/package")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "results": {
-                UUID_H: {
+                uuid: {
                     "status": "granted",
                     "url": hosted_url,
                     "purl": purl,
@@ -352,9 +366,9 @@ async fn mount_hosted_mocks(
         .mount(server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/v0/orgs/{ORG}/patches/view/{UUID_H}")))
+        .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "uuid": UUID_H,
+            "uuid": uuid,
             "purl": purl,
             "publishedAt": "2026-01-01T00:00:00Z",
             "files": {
@@ -394,7 +408,7 @@ async fn mount_hosted_mocks(
     // The granted artifact itself (what a `vendor` eject downloads).
     Mock::given(method("GET"))
         .and(path(format!(
-            "/patch/cargo/{DEP}/{version}/{TOKEN}/{UUID_H}/{DEP}-{version}.crate"
+            "/patch/cargo/{DEP}/{version}/{TOKEN}/{uuid}/{DEP}-{version}.crate"
         )))
         .respond_with(
             ResponseTemplate::new(200)
@@ -1520,6 +1534,134 @@ async fn takeover_over_unrewritable_spelling_keeps_vendored() {
         assert_build_ok(
             &format!("{tag}: fresh cargo build --locked"),
             &cargo(&fresh, &["build", "--locked", "-q"], &home),
+        );
+    }
+}
+
+/// An agent-mode patch leaves the crate's copy in the shared registry cache
+/// patched, and `scan --mode vendored` then takes the crate over. The
+/// manifest record stays while that copy is patched: it names the only
+/// before-blobs that can restore it, and cargo never unpacks the crate
+/// again. Each way of undoing the patch then restores the cache copy, so
+/// another project on the machine that locks the crate builds the upstream
+/// source again.
+///
+/// REGRESSION (#2658): the takeover moved the record to the vendor ledger.
+/// `rollback`, `remove` and `vendor --revert` + `rollback` all exited 0 with
+/// the cache copy still patched and nothing left to restore it from.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_then_vendored_takeover_keeps_the_cache_copy_restorable() {
+    for undo in ["rollback", "remove", "vendor-revert"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
+            return;
+        };
+        let purl = format!("pkg:cargo/{DEP}@{version}");
+        let lib = crate_dir.join("src/lib.rs");
+        let orig = std::fs::read(&lib).unwrap();
+        let patched: Vec<u8> = [orig.as_slice(), PATCH_SUFFIX.as_bytes()].concat();
+
+        // Agent mode: the record, both blobs, and the cache copy patched.
+        stage_patch(&proj, &purl, &orig, &patched);
+        std::fs::write(proj.join(".socket/blobs").join(git_sha256(&orig)), &orig).unwrap();
+        let (code, stdout, stderr) = run_socket(&proj, &["apply", "--offline"], &cargo_home);
+        assert_eq!(code, 0, "{undo}: apply failed: {stdout}\n{stderr}");
+        assert_eq!(std::fs::read(&lib).unwrap(), patched, "{undo}: applied");
+
+        // The vendored takeover of the same patch.
+        let server = MockServer::start().await;
+        let crate_bytes =
+            build_patched_crate(&tmp.path().join("stage"), &crate_dir, &version, &patched);
+        mount_patch_mocks(
+            &server,
+            UUID_V,
+            &purl,
+            &version,
+            &crate_bytes,
+            &orig,
+            &patched,
+        )
+        .await;
+        let uri = server.uri();
+        let (code, stdout, stderr) = run_socket(
+            &proj,
+            &[
+                "scan",
+                "--mode",
+                "vendored",
+                "--json",
+                "--yes",
+                "--api-url",
+                &uri,
+                "--org",
+                ORG,
+                "--api-token",
+                "fake",
+                "--patch-server-url",
+                &uri,
+            ],
+            &cargo_home,
+        );
+        assert_eq!(code, 0, "{undo}: vendored scan failed: {stdout}\n{stderr}");
+        assert!(vendor_ledger_claims(&proj, &purl), "{undo}: vendored");
+        let env: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
+        let codes: Vec<&str> = env["warnings"]
+            .as_array()
+            .map(|w| w.iter().filter_map(|w| w["code"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            codes.contains(&"cargo_cache_patch_kept")
+                && !codes.contains(&"vendor_manifest_record_migrated"),
+            "{undo}: the record stays, and the run says why: {env}"
+        );
+        assert!(
+            read(&proj, ".socket/manifest.json").contains(&purl),
+            "{undo}: the manifest record is the cache copy's way back"
+        );
+        assert_eq!(
+            std::fs::read(&lib).unwrap(),
+            patched,
+            "{undo}: vendoring leaves the cache copy as it was"
+        );
+
+        let steps: &[&[&str]] = match undo {
+            "rollback" => &[&["rollback", "--yes"]],
+            "remove" => &[&["remove", purl.as_str(), "--yes"]],
+            _ => &[&["vendor", "--revert"], &["rollback", "--yes"]],
+        };
+        for step in steps {
+            let (code, stdout, stderr) = run_socket(&proj, step, &cargo_home);
+            assert_eq!(code, 0, "{undo}: {step:?} failed: {stdout}\n{stderr}");
+        }
+        assert_eq!(
+            std::fs::read(&lib).unwrap(),
+            orig,
+            "{undo}: the shared cache copy is the upstream source again"
+        );
+        assert!(!vendor_ledger_claims(&proj, &purl), "{undo}: unvendored");
+
+        // Another project on the machine that locks the same crate: it
+        // compiles the cache copy, where the patch's marker is gone.
+        let sibling = tmp.path().join("sibling");
+        std::fs::create_dir_all(sibling.join("src")).unwrap();
+        std::fs::write(
+            sibling.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\n{DEP} = \"={version}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            sibling.join("src/main.rs"),
+            "fn main() { println!(\"{}\", cfg_if::socket_patched()); }\n",
+        )
+        .unwrap();
+        let build = cargo(&sibling, &["build", "-q", "--offline"], &cargo_home);
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(
+            !build.status.success() && stderr.contains("socket_patched"),
+            "{undo}: a sibling project must not link the patch's marker: {stderr}"
         );
     }
 }

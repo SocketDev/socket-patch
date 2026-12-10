@@ -4105,7 +4105,9 @@ manifest record stays the only way to restore that copy: `rollback` (and `remove
 also restore it after the crate was moved to vendored mode, and `scan --prune` /
 `--sync` keep the record of a crate the lock no longer resolves while its cache copy
 is still patched (`cargo_cache_patch_kept`; `socket-patch rollback <purl>` restores
-the copy and drops the record).
+the copy and drops the record). `scan --mode vendored` keeps the record for the same
+reason when it vendors a crate that agent mode patched in the cache, and reports it
+under the same code; the other records it vendors move to the vendor ledger.
 
 Cargo never re-checks a registry or `cargo vendor` crate's source files: it reuses the
 crate's compiled artifacts while the package id is unchanged. So after `apply` or
