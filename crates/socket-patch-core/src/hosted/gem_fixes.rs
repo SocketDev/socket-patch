@@ -502,34 +502,46 @@ impl GemLock {
                 recorded_fix.as_deref(),
                 references,
             );
-            let prior = listed
-                .iter()
-                .find(|(_, patch)| pinned.contains(&patch.uuid))
-                .or(listed.first());
-            let stays = prior.is_some_and(|(at, prior)| {
-                let withheld = listed.iter().any(|(purl, patch)| {
-                    let key = (purl.to_string(), patch.uuid.clone());
-                    offers.withheld.contains(&key)
-                });
-                // What the run would take in its place: the settled fix's
-                // patch for the same gem where it has one, else the patch
-                // the fix is compared by; with no fix settled, what the
-                // ranking takes.
-                let rival = match fix {
-                    Some(fix) => builds
-                        .iter()
-                        .filter(|(purl, _)| purl == at)
-                        .flat_map(|(_, patches)| patches)
-                        .find(|(_, family)| *family == fix)
-                        .map(|(offer, _)| *offer)
-                        .or_else(|| patch_of(fix)),
-                    None => offers.selected.get(*at).or_else(|| {
-                        let (purl, _) = builds.first()?;
-                        offers.selected.get(*purl)
-                    }),
-                };
-                !withheld && !rival.is_some_and(|rival| search_result_supersedes(rival, prior))
+            let withheld = listed.iter().any(|(purl, patch)| {
+                let key = (purl.to_string(), patch.uuid.clone());
+                offers.withheld.contains(&key)
             });
+            // What the run would take for the gem of a patch purl: the
+            // settled fix's patch of it; with no fix settled, what the
+            // ranking takes.
+            let rival_at = |purl: &str| match fix {
+                Some(fix) => builds
+                    .iter()
+                    .filter(|(at, _)| *at == purl)
+                    .flat_map(|(_, patches)| patches)
+                    .find(|(_, family)| *family == fix)
+                    .map(|(offer, _)| *offer)
+                    .or_else(|| {
+                        let mut sources = ruby.iter().copied();
+                        sources.find(|offer| offer.purl == purl && offer.uuid == fix)
+                    }),
+                None => offers.selected.get(purl),
+            };
+            // The two fixes are compared like for like, as `supersedes`
+            // pairs them: by their patches of the ruby gem (the sources)
+            // where the run has both, else by their patches of the first
+            // locked build it has both of. A platform gem's patch is
+            // published at another time than its source, so a patch of
+            // one gem says nothing about a patch of another. With no gem
+            // to compare them by, nothing is known to supersede the
+            // recorded fix.
+            let rival = listed
+                .iter()
+                .filter_map(|(at, prior)| {
+                    let (_, platform) = gem_of(at)?;
+                    let same_gem = purls.iter().filter(|(of, _)| *of == platform);
+                    let rival = same_gem.filter_map(|(_, purl)| rival_at(purl)).next()?;
+                    Some((platform.is_some(), *prior, rival))
+                })
+                .min_by_key(|(of_build, _, _)| *of_build);
+            let stays = !listed.is_empty()
+                && !withheld
+                && !rival.is_some_and(|(_, prior, rival)| search_result_supersedes(rival, prior));
             if stays {
                 // Each row of the gem keeps the recorded fix's patch. The
                 // run cannot fetch it, so only a writer that re-confirms
@@ -1373,6 +1385,38 @@ mod tests {
         assert_eq!(classes.get(DARWIN), Some(&kept(A_DARWIN)));
         assert_eq!(classes.len(), 1, "{classes:?}");
         assert_eq!(uuids_of(&offers), [B_DARWIN]);
+    }
+
+    /// The two fixes are compared by their patches of one gem. A free fix
+    /// with no patch of the ruby gem on offer, whose builds were published
+    /// after the recorded fix's source and before its builds, does not
+    /// supersede it: a build's date is not set against a source's.
+    #[tokio::test]
+    async fn a_free_fix_is_compared_with_the_recorded_one_build_for_build() {
+        let base = "pkg:gem/nokogiri@1.19.3".to_string();
+        let on_a = RecordedIndex::new(None, &[(base, SRC_A.to_string())]);
+        let between = "2026-01-01T12:00:00Z";
+        let builds_of_b = || {
+            vec![
+                patch(B_LINUX, LINUX, between, &["GHSA-a"]),
+                patch(B_DARWIN, DARWIN, between, &["GHSA-a"]),
+            ]
+        };
+        let mut offers = offers_without_paid_access(fix_a(), builds_of_b());
+        let lock = lock_of(&PLATFORM_ONLY, &offers).await;
+        lock.narrow(&mut offers);
+        let classes = lock.choose(&mut offers, &fix_a_refused(true), &on_a);
+        assert_eq!(classes.get(LINUX), Some(&kept(A_LINUX)));
+        assert_eq!(classes.get(DARWIN), Some(&kept(A_DARWIN)));
+
+        // With no gem to compare the two fixes by (the refused references
+        // name no source, so only the recorded source patch is known),
+        // nothing is known to supersede the recorded fix: the gem stays.
+        let mut offers = offers_without_paid_access(fix_a(), builds_of_b());
+        lock.narrow(&mut offers);
+        let classes = lock.choose(&mut offers, &fix_a_refused(false), &on_a);
+        assert!(classes.is_empty(), "{classes:?}");
+        assert!(offers.selected.is_empty(), "{:?}", uuids_of(&offers));
     }
 
     /// Such a fix still gives way to a free fix that supersedes it (fix A
