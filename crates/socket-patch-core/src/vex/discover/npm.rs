@@ -1972,10 +1972,10 @@ pub(crate) async fn pnpm_lock_file_copies(
         // As `pnpm_entry_ref` classifies them: an entry without a tarball
         // is a directory copy; one with a tarball is a copy unless it is a
         // Socket wiring (or one discovery rejects as such).
-        let Some(resolution) = &package.resolution else {
+        let Some((_, tarball, _)) = pnpm_pins(package) else {
             continue;
         };
-        let directory = match resolution.tarball() {
+        let directory = match tarball {
             None => true,
             Some(tarball) => {
                 let located = ctx.locate(tarball, LocateOpts::LITERAL_CHECKED);
@@ -2024,6 +2024,79 @@ fn pnpm_file_copy(package: &PnpmPackage<'_>, directory: bool) -> Option<PnpmFile
     })
 }
 
+/// What a `packages:` entry's `resolution:` map pins, as `(integrity,
+/// tarball, re-flowed)`: read from the map pnpm writes, or from that map
+/// as a formatter re-flows it onto the lines under its key. Prettier does
+/// that to every entry of a `pnpm-lock.yaml`, and pnpm installs from the
+/// result (#2551). `None` for a map neither reader takes. Each entry is
+/// classified the same either way, so the copies of a release a formatted
+/// lock installs are still seen beside its wiring.
+fn pnpm_pins<'p>(package: &'p PnpmPackage<'_>) -> Option<(Option<&'p str>, Option<&'p str>, bool)> {
+    match &package.resolution {
+        Some(resolution) => Some((resolution.integrity(), resolution.tarball(), false)),
+        None => package
+            .reflowed_resolution()
+            .map(|(integrity, tarball)| (integrity, tarball, true)),
+    }
+}
+
+/// A `packages:` entry whose `resolution:` map the lock grammar refuses
+/// (an anchor, a comment, a layout no measured tool writes).
+///
+/// When the entry names a vendored artifact, by its key or in the map's
+/// text, that this reader cannot read the map does not show that pnpm
+/// cannot, so the entry is not gone. In a lock that can wire a vendored
+/// artifact it is withheld: not attested, kept by the prune, and written
+/// again by the next vendored run. An entry with no map at all is not one
+/// pnpm installs from. Any other map that names a Socket patch is
+/// diagnosed and ignored.
+fn pnpm_unread_entry(
+    ctx: &DiscoverCtx<'_>,
+    tree: &PnpmTree<'_>,
+    package: &PnpmPackage<'_>,
+    out: &mut Discovery,
+) {
+    let (file, label, key) = (tree.file, &tree.label, package.key);
+    let tokens = package.resolution_tokens();
+    let vendored = match classify_pnpm_key(key) {
+        PnpmKey::V9File { path, .. } | PnpmKey::LegacyFile { path } => {
+            ctx.locate(path, LocateOpts::LITERAL_CHECKED).vendored
+        }
+        PnpmKey::Registry { .. } | PnpmKey::Other => None,
+    }
+    .or_else(|| tokens.iter().find_map(|token| vendor_ref(token)))
+    .filter(|_| !tokens.is_empty() && pnpm_lock_wires_vendored(tree));
+    if let Some(vref) = vendored {
+        out.diag(
+            DIAG_REF_INVALID,
+            file,
+            format!(
+                "{label}: packages entry {key:?} names the vendored artifact of patch {} \
+                 through {PNPM_RESOLUTION_UNREAD} (pnpm writes the map on one line; a \
+                 formatter or an edit can leave it in a shape socket-patch does not read), \
+                 so what pnpm installs from the entry is not known; not counted. Re-run \
+                 `socket-patch scan --mode vendored` or `socket-patch vendor` to write the \
+                 entry again, and commit the lock",
+                vref.uuid
+            ),
+        );
+        out.withheld.push(super::Recognized {
+            uuid: vref.uuid,
+            mode: WiringMode::Vendored,
+            file: PathBuf::from(file),
+        });
+    } else if resolution_is_socket_shaped(ctx, package) {
+        out.diag(
+            DIAG_REF_INVALID,
+            file,
+            format!(
+                "{label}: packages entry {key:?} references a Socket patch through \
+                 {PNPM_RESOLUTION_UNREAD}; it is ignored"
+            ),
+        );
+    }
+}
+
 /// Classify one `packages:` entry and push its ref, if any.
 fn pnpm_entry_ref(
     ctx: &DiscoverCtx<'_>,
@@ -2035,68 +2108,11 @@ fn pnpm_entry_ref(
 ) {
     let (file, label) = (tree.file, &tree.label);
     let key = package.key;
-    let Some(resolution) = &package.resolution else {
-        // A formatter re-flows a map this long onto the lines under its
-        // key (Prettier does it to `pnpm-lock.yaml`), and pnpm installs the
-        // vendored tarball from it: the entry is the ref its one-line
-        // spelling is (#2551). Vendored wiring only: a hosted pin in that
-        // layout stays refused below, as the hosted rewrites refuse it.
-        if let Some((integrity, Some(tarball))) = package.reflowed_resolution() {
-            if let Some(vref) = ctx.locate(tarball, LocateOpts::LITERAL_CHECKED).vendored {
-                let integrity = integrity
-                    .filter(|sri| is_sri_pin(sri))
-                    .map(|sri| LockIntegrity::Sri(sri.to_string()));
-                return pnpm_vendored_ref(tree, package, tarball, &vref, integrity, out);
-            }
-        }
-        // The entry names a vendored artifact, by its key or in a map the
-        // grammar refuses (an anchor, a comment, a layout no measured tool
-        // writes). That this reader cannot read the map does not show that
-        // pnpm cannot, so the entry is not gone. In a lock that can wire a
-        // vendored artifact it is withheld: not attested, kept by the
-        // prune, and written again by the next vendored run. An entry with
-        // no map at all is not one pnpm installs from.
-        let tokens = package.resolution_tokens();
-        let vendored = match classify_pnpm_key(key) {
-            PnpmKey::V9File { path, .. } | PnpmKey::LegacyFile { path } => {
-                ctx.locate(path, LocateOpts::LITERAL_CHECKED).vendored
-            }
-            PnpmKey::Registry { .. } | PnpmKey::Other => None,
-        }
-        .or_else(|| tokens.iter().find_map(|token| vendor_ref(token)))
-        .filter(|_| !tokens.is_empty() && pnpm_lock_wires_vendored(tree));
-        if let Some(vref) = vendored {
-            out.diag(
-                DIAG_REF_INVALID,
-                file,
-                format!(
-                    "{label}: packages entry {key:?} names the vendored artifact of patch {} \
-                     through {PNPM_RESOLUTION_UNREAD} (pnpm writes the map on one line; a \
-                     formatter or an edit can leave it in a shape socket-patch does not \
-                     read), so what pnpm installs from the entry is not known; not counted. \
-                     Re-run `socket-patch scan --mode vendored` or `socket-patch vendor` to \
-                     write the entry again, and commit the lock",
-                    vref.uuid
-                ),
-            );
-            out.withheld.push(super::Recognized {
-                uuid: vref.uuid,
-                mode: WiringMode::Vendored,
-                file: PathBuf::from(file),
-            });
-        } else if resolution_is_socket_shaped(ctx, package) {
-            out.diag(
-                DIAG_REF_INVALID,
-                file,
-                format!(
-                    "{label}: packages entry {key:?} references a Socket patch through \
-                     {PNPM_RESOLUTION_UNREAD}; it is ignored"
-                ),
-            );
-        }
+    let Some((integrity, tarball, reflowed)) = pnpm_pins(package) else {
+        pnpm_unread_entry(ctx, tree, package, out);
         return;
     };
-    let Some(tarball) = resolution.tarball() else {
+    let Some(tarball) = tarball else {
         // The entry of a vendored tarball, by its key, with an integrity
         // and no tarball: what pnpm 11.0.0 to 11.0.2 write when they
         // resolve a `file:` tarball themselves (11.0.3 and later, and pnpm
@@ -2112,7 +2128,7 @@ fn pnpm_entry_ref(
             }
             PnpmKey::Registry { .. } | PnpmKey::Other => None,
         };
-        if let Some(vref) = vendored.filter(|_| resolution.integrity().is_some()) {
+        if let Some(vref) = vendored.filter(|_| integrity.is_some()) {
             out.diag(
                 DIAG_REF_INVALID,
                 file,
@@ -2141,13 +2157,23 @@ fn pnpm_entry_ref(
         record_pnpm_other_copy(tree, package, out);
         return;
     };
-    let integrity = resolution
-        .integrity()
+    let integrity = integrity
         .filter(|sri| is_sri_pin(sri))
         .map(|sri| LockIntegrity::Sri(sri.to_string()));
     let located = ctx.locate(tarball, LocateOpts::LITERAL_CHECKED);
     if let Some(vref) = located.vendored {
         pnpm_vendored_ref(tree, package, tarball, &vref, integrity, out);
+    } else if reflowed && located.hosted.is_some() {
+        // The hosted rewrites splice a map where pnpm wrote it and refuse
+        // the re-flowed layout; a pin in it is no ref here either.
+        out.diag(
+            DIAG_REF_INVALID,
+            file,
+            format!(
+                "{label}: packages entry {key:?} references a Socket patch through \
+                 {PNPM_RESOLUTION_UNREAD}; it is ignored"
+            ),
+        );
     } else if located.decorated_leaf {
         // pnpm fetches the literal file (`#` / `::` included).
         out.diag(
@@ -5936,12 +5962,112 @@ mod tests {
 
         // A member's own lock resolves a root-relative path against the
         // member's directory, so its entry is not this artifact's wiring,
-        // unread or not.
-        p.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        // unread or not: diagnosed and ignored, nothing withheld.
+        let p = Project::new();
+        p.write(
+            "pnpm-workspace.yaml",
+            "packages:\n  - 'packages/*'\nsharedWorkspaceLockfile: false\n",
+        );
+        p.write("packages/a/package.json", "{}");
         p.write("packages/a/pnpm-lock.yaml", wired.replace(&flat, &anchored));
-        let member = p.discover().await;
+        let member = run(&p).await;
+        assert_refs(&member, &[]);
+        assert!(
+            matches!(member.diagnostics.as_slice(), [d] if d.code == DIAG_REF_INVALID
+                && d.file == Path::new("packages/a/pnpm-lock.yaml")
+                && d.detail.contains("it is ignored")),
+            "{:#?}",
+            member.diagnostics
+        );
         assert!(member.withheld.is_empty(), "{:#?}", member.withheld);
         assert!(member.pnpm_resolution_unread(UUID_B).is_none());
+    }
+
+    /// Prettier re-flows the map of every entry, not the vendored one
+    /// alone. Each entry is classified as its one-line spelling is, so a
+    /// copy of the vendored release that the lock also installs still
+    /// withholds the ref, and a tarball-less vendored entry keeps its own
+    /// diagnosis (#2551). With the vendored entry alone read, `vex` would
+    /// attest a package whose unpatched copy the build also installs.
+    #[tokio::test]
+    async fn pnpm_formatted_lock_classifies_every_entry_as_its_one_line_spelling() {
+        const SHA: &str = "ff8e7ba8b4122829cf66125ca8445cac7f073bce";
+        let rel = format!(".socket/vendor/npm/{UUID_B}/left-pad-1.3.0.tgz");
+        // Each map on the key line goes onto the lines under it.
+        let reflow = |lock: &str| -> String {
+            lock.split_inclusive('\n')
+                .map(|line| {
+                    let inner = line
+                        .trim_end_matches('\n')
+                        .strip_prefix("    resolution: {")
+                        .and_then(|rest| rest.strip_suffix('}'));
+                    match inner {
+                        Some(inner) => {
+                            let fields: String = inner
+                                .split(", ")
+                                .map(|field| format!("        {field},\n"))
+                                .collect();
+                            format!("    resolution:\n      {{\n{fields}      }}\n")
+                        }
+                        None => line.to_string(),
+                    }
+                })
+                .collect()
+        };
+        let wired = pnpm_vendored_lock("");
+        let with = |entry: &str| wired.replace("\nsnapshots:", &format!("\n{entry}\nsnapshots:"));
+        let registry = format!("  is-odd@3.0.1:\n    resolution: {{integrity: {SRI}}}\n");
+        let git = format!(
+            "  left-pad@git+https://git@github.com:stevemao/left-pad.git#{SHA}:\n    \
+             resolution: {{commit: {SHA}, repo: git@github.com:stevemao/left-pad.git, type: git}}\n    \
+             version: 1.3.0\n"
+        );
+        let dropped = wired.replace(&format!(", tarball: file:{rel}"), "");
+        // (the lock, whether the vendored entry is a ref)
+        for (lock, live, what) in [
+            (with(&registry), true, "beside a registry entry"),
+            (with(&git), false, "beside a git copy of the release"),
+            (dropped, false, "the vendored entry without its tarball"),
+        ] {
+            let formatted = reflow(&lock);
+            assert!(
+                formatted != lock && !formatted.contains("    resolution: {"),
+                "{what}: every map is re-flowed"
+            );
+            let p = Project::new();
+            p.write(
+                "package.json",
+                format!(
+                    r#"{{"name":"app","pnpm":{{"overrides":{{"left-pad@1.3.0":"file:{rel}"}}}}}}"#
+                ),
+            );
+            let summary = |out: &Discovery| {
+                (
+                    out.refs
+                        .iter()
+                        .map(|r| (r.purl.clone(), r.uuid.clone(), r.locked_integrity.clone()))
+                        .collect::<Vec<_>>(),
+                    out.shadowed.len(),
+                    out.unattested.len(),
+                    out.withheld.len(),
+                    out.unpatched_copies.len(),
+                    out.elsewhere
+                        .iter()
+                        .map(|e| e.purl.clone())
+                        .collect::<Vec<_>>(),
+                    out.diagnostics
+                        .iter()
+                        .map(|d| (d.code, d.detail.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            p.write("pnpm-lock.yaml", &lock);
+            let plain = p.discover().await;
+            assert_eq!(plain.refs.len() == 1, live, "{what}: {plain:#?}");
+            p.write("pnpm-lock.yaml", &formatted);
+            let out = p.discover().await;
+            assert_eq!(summary(&out), summary(&plain), "{what}");
+        }
     }
 
     /// The re-flowed layout is read for vendored wiring only. A hosted pin
