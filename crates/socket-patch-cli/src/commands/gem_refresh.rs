@@ -1208,10 +1208,11 @@ enum Scope {
 /// judged either, and every installed copy of it is listed.
 ///
 /// `records` holds the patch record of each gem that has one to judge by
-/// (a vendored unwind's ledger entry). An installed copy whose files are
-/// that record's patched ones is stale whatever its archive says, and
-/// whether or not `upstream` has its purl: agent mode patched it in place
-/// beside the upstream archive (#2093).
+/// (a vendored unwind's ledger entry). An installed copy that holds a
+/// patch's bytes in that record's files ([`holds_patch`]) is stale
+/// whatever its archive says, and whether or not `upstream` has its purl:
+/// agent mode patched it in place beside the upstream archive (#2093,
+/// #2587).
 async fn stale_after_restore(
     common: &GlobalArgs,
     named: &BTreeMap<String, Vec<GemBuild>>,
@@ -1288,18 +1289,80 @@ struct Build {
     sha256: Option<String>,
 }
 
-/// Whether the files of the installed `copy` are the patched ones of its
-/// gem's record in `records`: every file the record lists hashes to its
-/// `afterHash`. `false` for a gem with no record.
+/// Whether the installed `copy` holds bytes a patch of its gem left there.
+/// Its gem has a record in `records`, and either
+///
+/// - every file the record lists hashes to its `afterHash` (the copy holds
+///   the record's patch), or
+/// - a source file the record changes is in the copy with content other
+///   than its pre-patch content ([`is_patch_content`]).
+///
+/// So the files need not be the record's own patched ones. The record is
+/// the patch that was vendored, and agent mode may have applied an earlier
+/// patch of the release before the vendored scan took the gem over: the
+/// takeover drops that patch's record and keeps its files (#2587). Either
+/// way the copy is not the upstream build, and no record is left that
+/// could undo it.
+///
+/// `false` for a gem with no record.
 async fn holds_patch(copy: &InstalledCopy, records: &BTreeMap<String, PatchRecord>) -> bool {
-    match records.get(&copy.purl) {
-        Some(record) => {
-            socket_patch_core::vex::verify::judge_installed_record(&copy.dir, record)
-                .await
-                .patched
-        }
-        None => false,
+    use socket_patch_core::patch::apply::verify_file_content;
+
+    let Some(record) = records.get(&copy.purl) else {
+        return false;
+    };
+    if socket_patch_core::vex::verify::judge_installed_record(&copy.dir, record)
+        .await
+        .patched
+    {
+        return true;
     }
+    for (name, info) in &record.files {
+        if is_patch_content(
+            name,
+            info,
+            &verify_file_content(&copy.dir, name, info).await,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `verified` (what [`verify_file_content`] found of the record
+/// file `name`, `info`, in an installed gem) is a file that is there and
+/// is not in its pre-patch state: it hashes to something other than its
+/// `beforeHash`, or the patch adds it.
+///
+/// Three kinds of file say nothing:
+///
+/// - one that is missing or cannot be read (a precompiled platform gem
+///   ships no source for its extension);
+/// - one whose entry has the same content before and after (it fixes the
+///   permissions alone, or changes nothing), which is the upstream content;
+/// - compiled code (a shared library, a jar, a class file). The record is
+///   kept by gem, not by build, and a record written for one precompiled
+///   build lists that build's binaries: another build's copy holds other
+///   bytes at the same path without ever having been patched.
+///
+/// [`verify_file_content`]: socket_patch_core::patch::apply::verify_file_content
+fn is_patch_content(
+    name: &str,
+    info: &socket_patch_core::manifest::schema::PatchFileInfo,
+    verified: &socket_patch_core::patch::apply::VerifyResult,
+) -> bool {
+    use socket_patch_core::patch::apply::VerifyStatus;
+
+    // An entry with one hash on both sides changes no byte, with a `mode`
+    // (permissions alone) or without one.
+    let same_content = info.before_hash == info.after_hash;
+    if same_content || socket_patch_core::patch::gem_ext::is_compiled_code(name) {
+        return false;
+    }
+    // `Ready` is the pre-patch content, or a file the patch adds that is
+    // missing or there with other content.
+    let pre_patch = verified.status == VerifyStatus::Ready && !info.before_hash.is_empty();
+    verified.current_hash.is_some() && !pre_patch
 }
 
 /// What an unwind's refresh did, for [`crate::commands::hosted_unwind`]
@@ -1521,8 +1584,10 @@ impl PinJudge<'_> {
 /// the takeover moved its manifest record into the vendor ledger and kept
 /// the patched files, so once the ledger entry is gone nothing else could
 /// undo them (#2093). `records` is each unwound gem's ledger record, by
-/// purl; a copy whose files are the record's patched ones is such a copy,
-/// whatever archive its gem home holds.
+/// purl; a copy that holds a patch's bytes in the record's files
+/// ([`holds_patch`]: the record's patch, or an earlier one of the release
+/// that it replaced, #2587) is such a copy, whatever archive its gem home
+/// holds.
 /// Those copies are brought back to the upstream gem exactly as
 /// [`after_restore`] does it. An archive in Bundler's cache dir is not
 /// touched: the vendored unwind names it (`upstream_gem_stale_cache`).
@@ -1940,6 +2005,119 @@ mod tests {
         }
         std::fs::remove_file(dir.join("a.rb")).unwrap();
         assert!(!is_unpatched(dir, &changed).await, "a missing file");
+    }
+
+    /// #2587: what marks an installed gem as holding a patch's bytes. A
+    /// file the record lists is there and is not in its pre-patch state,
+    /// whether or not its content is the record's own.
+    #[tokio::test]
+    async fn holds_patch_is_any_record_file_out_of_its_pre_patch_state() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
+        use socket_patch_core::manifest::schema::PatchFileInfo;
+
+        let info = |before: &[u8], after: &[u8]| PatchFileInfo {
+            before_hash: if before.is_empty() {
+                String::new()
+            } else {
+                hash(before)
+            },
+            after_hash: hash(after),
+            mode: None,
+        };
+        let purl = "pkg:gem/rack@3.1.24";
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("rack-3.1.24");
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        let copy = InstalledCopy {
+            purl: purl.to_string(),
+            leaf: "rack-3.1.24".to_string(),
+            dir: dir.clone(),
+            project_local: true,
+            archive: tmp.path().join("cache").join("rack-3.1.24.gem"),
+        };
+        let record = PatchRecord {
+            uuid: "u".into(),
+            exported_at: String::new(),
+            files: [
+                ("lib/rack.rb".to_string(), info(b"before", b"after")),
+                ("ext/rack.c".to_string(), info(b"source", b"patched source")),
+                ("lib/new.rb".to_string(), info(b"", b"added")),
+            ]
+            .into(),
+            vulnerabilities: Default::default(),
+            description: String::new(),
+            license: String::new(),
+            tier: String::new(),
+        };
+        let records = BTreeMap::from([(purl.to_string(), record)]);
+        let lib = dir.join("lib").join("rack.rb");
+
+        // The upstream build: the changed file at its pre-patch content,
+        // the added file absent, and a file this build does not ship.
+        std::fs::write(&lib, b"before").unwrap();
+        assert!(!holds_patch(&copy, &records).await, "upstream");
+        assert!(
+            !holds_patch(&copy, &BTreeMap::new()).await,
+            "a gem with no record is not judged"
+        );
+
+        // The record's patch, an earlier patch of the release, an edit.
+        for content in [&b"after"[..], b"an earlier patch", b"edited"] {
+            std::fs::write(&lib, content).unwrap();
+            assert!(holds_patch(&copy, &records).await, "{content:?}");
+        }
+
+        // A file the patch adds, with its content or any other.
+        std::fs::write(&lib, b"before").unwrap();
+        for content in [&b"added"[..], b"an earlier patch's"] {
+            std::fs::write(dir.join("lib").join("new.rb"), content).unwrap();
+            assert!(holds_patch(&copy, &records).await, "{content:?}");
+        }
+        std::fs::remove_file(dir.join("lib").join("new.rb")).unwrap();
+
+        // A changed file that is gone says nothing.
+        std::fs::remove_file(&lib).unwrap();
+        assert!(!holds_patch(&copy, &records).await, "a missing file");
+
+        // Nor does an entry for the permissions alone, whose file has the
+        // upstream content, or another build's binary: a record of the
+        // `x86_64-linux` gem judged on the `aarch64-linux` copy.
+        std::fs::write(&lib, b"before").unwrap();
+        std::fs::write(dir.join("lib").join("rack.so"), b"aarch64 code").unwrap();
+        std::fs::write(dir.join("lib").join("tool"), b"script").unwrap();
+        std::fs::write(dir.join("lib").join("same"), b"same").unwrap();
+        let mut mode_only = info(b"script", b"script");
+        mode_only.mode = Some(serde_json::from_str("\"0755\"").unwrap());
+        assert!(mode_only.is_permissions_only(), "fixture");
+        let platform = PatchRecord {
+            files: [
+                ("lib/rack.rb".to_string(), info(b"before", b"after")),
+                (
+                    "lib/rack.so".to_string(),
+                    info(b"x86_64 code", b"patched x86_64 code"),
+                ),
+                ("lib/tool".to_string(), mode_only),
+                // The same content on both sides, with no `mode`.
+                ("lib/same".to_string(), info(b"same", b"same")),
+            ]
+            .into(),
+            ..records[purl].clone()
+        };
+        let mut records = BTreeMap::from([(purl.to_string(), platform)]);
+        assert!(
+            !holds_patch(&copy, &records).await,
+            "an upstream copy of another build"
+        );
+        std::fs::write(&lib, b"an earlier patch").unwrap();
+        assert!(holds_patch(&copy, &records).await, "its Ruby file");
+
+        // A copy that holds every file of the record's patch is the old
+        // rule, binaries included.
+        records.get_mut(purl).unwrap().files.remove("lib/tool");
+        records.get_mut(purl).unwrap().files.remove("lib/same");
+        std::fs::write(&lib, b"after").unwrap();
+        std::fs::write(dir.join("lib").join("rack.so"), b"patched x86_64 code").unwrap();
+        assert!(holds_patch(&copy, &records).await, "the record's patch");
     }
 
     fn policy(root: &Path, enabled: bool, shared: bool, dry_run: bool) -> Policy {

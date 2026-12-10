@@ -5633,7 +5633,12 @@ puts the upstream gem back there too (for a gem locked as precompiled platform g
 platform gem of the build that is installed). The same holds for a gem that agent mode patched in place
 before `scan --mode vendored` (or `get --mode vendored`) took it over: the unwind reinstalls the
 upstream gem over the patched files in the project's own gem home, and warns about a copy it
-leaves (a shared gem home, `--no-gem-install-refresh`). A gem that was only ever vendored still
+leaves (a shared gem home, `--no-gem-install-refresh`). That covers a copy that holds an earlier
+patch than the one that was vendored (the patch service replaced the patch between the two
+scans): any source file the vendored patch changes that is in the copy with content other than
+the upstream gem's marks the copy. A file of those that you edited by hand marks it too, and the
+reinstall replaces the whole gem directory, as `bundle pristine` does. A gem that was only ever
+vendored still
 has the upstream build installed, and its unwind changes nothing in the gem home. When
 `rollback` can prove that (the installed copy's archive in the gem home is the upstream gem
 from rubygems.org, and the files the patch changes are unpatched), it does not count the gem in

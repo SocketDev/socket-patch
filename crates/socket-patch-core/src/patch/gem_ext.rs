@@ -845,6 +845,16 @@ fn is_compiled_jvm_code(path: &str) -> bool {
     })
 }
 
+/// Whether a gem file path is compiled code, which is one build's alone:
+/// a shared library by name, a jar or a class file. The builds of a gem
+/// version share their Ruby and C sources and differ in these, so a
+/// record written for one build says nothing about such a file in the
+/// copy of another.
+pub fn is_compiled_code(path: &str) -> bool {
+    let path = normalize_file_path(path);
+    is_library_name(leaf_of(path), None) || is_compiled_jvm_code(path)
+}
+
 /// The files of the record `key` (a manifest purl) that keep a JVM copy of
 /// `platform` from running the patch: the sources and build files of its
 /// jars ([`is_jvm_build_input`]), sorted, which nothing here compiles.
