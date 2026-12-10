@@ -1778,7 +1778,8 @@ pub struct BundleStoreDiscovery {
     /// order (local config > env > standalone `bundle/` > default
     /// `vendor/bundle`). Copies found
     /// under these are the PRIMARY class in apply's multi-copy fan-out;
-    /// paths outside them are `gem env` fallback-home copies.
+    /// paths outside them are copies in a `gem env` fallback home or in
+    /// one of `shadowed_env_stores`.
     pub stores: Vec<PathBuf>,
     /// The `gems/` stores under an env `BUNDLE_PATH` that the app config's
     /// `path` shadows (#2531), less any that is also one of `stores`.
@@ -2616,23 +2617,19 @@ fn resolve_bundle_path(root: &Path, value: &Path, home: Option<&Path>) -> PathBu
 }
 
 /// Whether two resolved install roots are one directory: equal once made
-/// absolute and lexically normalized (a relative `--cwd` leaves a config
-/// value's `..` in front of the root), or the same directory on disk
-/// behind a link.
+/// absolute and lexically normalized (under a relative `--cwd` a config
+/// value's `..` stays in front of the root, and a `path` of `.` resolves
+/// to the empty path), or the same directory on disk behind a link.
 fn is_same_root(a: &Path, b: &Path) -> bool {
-    let absolute = |p: &Path| {
-        std::path::absolute(p)
-            .ok()
-            .and_then(|p| normalize_lexically(&p))
-            .unwrap_or_else(|| p.to_path_buf())
-    };
-    absolute(a) == absolute(b)
+    use crate::utils::relpath::absolute_lexically;
+    absolute_lexically(a) == absolute_lexically(b)
         || matches!(
             (std::fs::canonicalize(a), std::fs::canonicalize(b)),
             (Ok(a), Ok(b)) if a == b
         )
 }
 
+/// Resolve a CONFIG-sourced `BUNDLE_PATH` value (bundler's app config file
 /// — typically a committed `.bundle/config`) into an install root, or
 /// `None` when the containment policy refuses it.
 ///
@@ -4119,12 +4116,13 @@ mod tests {
         assert!(ignoring.shadowed_env_stores.is_empty());
     }
 
-    /// #2531: only an app-config `path` shadows the env `BUNDLE_PATH`. A
-    /// config with an empty `path`, or with a `path.system` or
-    /// `disable_shared_gems` that keeps Bundler off the system gems,
-    /// leaves the env root a store: Bundler 2.0 and older read the
-    /// environment's path past such a config, and a store dropped by
-    /// mistake is a loaded copy nothing patches or judges.
+    /// #2531: only an app-config `path` that names a root shadows the env
+    /// `BUNDLE_PATH`. A config with a `path.system` or
+    /// `disable_shared_gems` that keeps Bundler off the system gems leaves
+    /// the env root a store: Bundler 2.0 and older read the environment's
+    /// path past such a config, and a store dropped by mistake is a loaded
+    /// copy nothing patches or judges. An empty `path` names no root, and
+    /// the discovery reads it as unset, as it did before.
     #[tokio::test]
     async fn app_config_without_a_path_leaves_the_env_bundle_path_a_store() {
         for config in [
@@ -4153,9 +4151,14 @@ mod tests {
     /// config's `..` stays in front of it, and either may go through a
     /// link.
     #[test]
+    #[serial_test::serial]
     fn same_root_is_told_across_spellings() {
         let cwd = std::env::current_dir().unwrap();
         let parent = cwd.parent().unwrap();
+        // A config `path` of `.` under `--cwd .` resolves to the empty
+        // path.
+        assert!(is_same_root(Path::new(""), &cwd));
+        assert!(!is_same_root(Path::new(""), parent));
         assert!(is_same_root(
             Path::new("../shared-gems"),
             &parent.join("shared-gems")
