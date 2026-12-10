@@ -1810,17 +1810,7 @@ impl Discovery {
     /// the dead claim say what is missing instead of saying nothing wires
     /// the artifact.
     pub fn pnpm_override_undeclared(&self, uuid: &str) -> Option<&Diag> {
-        self.withheld
-            .iter()
-            .filter(|w| w.uuid == uuid && w.mode == WiringMode::Vendored)
-            .find_map(|w| {
-                self.diagnostics.iter().find(|d| {
-                    d.code == DIAG_REF_INVALID
-                        && d.file == w.file
-                        && d.detail.contains(npm::PNPM_OVERRIDE_UNDECLARED)
-                        && d.detail.contains(uuid)
-                })
-            })
+        self.pnpm_withheld_diag(uuid, npm::PNPM_OVERRIDE_UNDECLARED)
     }
 
     /// The diagnostic of a vendored pnpm lock entry of patch `uuid` that
@@ -1828,6 +1818,21 @@ impl Discovery {
     /// (`npm::PNPM_TARBALL_DROPPED`: pnpm 11.0.0 to 11.0.2 write it so):
     /// it names the lock, what an install of it does, and the remedy.
     pub fn pnpm_tarball_dropped(&self, uuid: &str) -> Option<&Diag> {
+        self.pnpm_withheld_diag(uuid, npm::PNPM_TARBALL_DROPPED)
+    }
+
+    /// The diagnostic of a pnpm lock entry that names the vendored
+    /// artifact of patch `uuid` and was withheld because the lock grammar
+    /// refuses its `resolution:` map (`npm::PNPM_RESOLUTION_UNREAD`): it
+    /// names the lock and the entry, and the remedy.
+    pub fn pnpm_resolution_unread(&self, uuid: &str) -> Option<&Diag> {
+        self.pnpm_withheld_diag(uuid, npm::PNPM_RESOLUTION_UNREAD)
+    }
+
+    /// The [`DIAG_REF_INVALID`] diagnostic that says why a pnpm lock's
+    /// vendored wiring of patch `uuid` was withheld: the one in the
+    /// withheld file whose text carries `marker` and the uuid.
+    fn pnpm_withheld_diag(&self, uuid: &str, marker: &str) -> Option<&Diag> {
         self.withheld
             .iter()
             .filter(|w| w.uuid == uuid && w.mode == WiringMode::Vendored)
@@ -1835,7 +1840,7 @@ impl Discovery {
                 self.diagnostics.iter().find(|d| {
                     d.code == DIAG_REF_INVALID
                         && d.file == w.file
-                        && d.detail.contains(npm::PNPM_TARBALL_DROPPED)
+                        && d.detail.contains(marker)
                         && d.detail.contains(uuid)
                 })
             })

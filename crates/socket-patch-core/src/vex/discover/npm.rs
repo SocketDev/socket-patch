@@ -97,6 +97,12 @@ pub(crate) const PNPM_OVERRIDE_UNDECLARED: &str = "the lock records the override
 /// [`Discovery::pnpm_tarball_dropped`] finds the diagnostic by it.
 pub(crate) const PNPM_TARBALL_DROPPED: &str = "records no tarball for it";
 
+/// What the diagnostic of a vendored pnpm entry says of a `resolution:`
+/// map the lock grammar refuses ([`pnpm_entry_ref`]);
+/// [`Discovery::pnpm_resolution_unread`] finds the diagnostic by it.
+pub(crate) const PNPM_RESOLUTION_UNREAD: &str =
+    "a resolution that is not a flat pnpm resolution map";
+
 /// How the diagnostic of a hosted pnpm pin whose registry route the
 /// workspace file does not declare starts, after the lock's name
 /// ([`confirm_pnpm_routes`]).
@@ -2030,13 +2036,45 @@ fn pnpm_entry_ref(
     let (file, label) = (tree.file, &tree.label);
     let key = package.key;
     let Some(resolution) = &package.resolution else {
-        if resolution_is_socket_shaped(ctx, package) {
+        // The entry names a vendored artifact, by its key or in a map the
+        // grammar refuses (an anchor, a nested value, a layout no measured
+        // tool writes). That this reader cannot read the map does not show
+        // that pnpm cannot, so the entry is not gone. It is withheld: not
+        // attested, kept by the prune, and written again by the next
+        // vendored run.
+        let vendored = match classify_pnpm_key(key) {
+            PnpmKey::V9File { path, .. } | PnpmKey::LegacyFile { path } => {
+                ctx.locate(path, LocateOpts::LITERAL_CHECKED).vendored
+            }
+            PnpmKey::Registry { .. } | PnpmKey::Other => None,
+        }
+        .or_else(|| package.resolution_tokens().into_iter().find_map(vendor_ref));
+        if let Some(vref) = vendored {
             out.diag(
                 DIAG_REF_INVALID,
                 file,
                 format!(
-                    "{label}: packages entry {key:?} references a Socket patch through a \
-                     resolution that is not a flat pnpm resolution map; it is ignored"
+                    "{label}: packages entry {key:?} names the vendored artifact of patch {} \
+                     through {PNPM_RESOLUTION_UNREAD} (pnpm writes the map on one line; a \
+                     formatter or an edit can leave it in a shape socket-patch does not \
+                     read), so what pnpm installs from the entry is not known; not counted. \
+                     Re-run `socket-patch scan --mode vendored` or `socket-patch vendor` to \
+                     write the entry again, and commit the lock",
+                    vref.uuid
+                ),
+            );
+            out.withheld.push(super::Recognized {
+                uuid: vref.uuid,
+                mode: WiringMode::Vendored,
+                file: PathBuf::from(file),
+            });
+        } else if resolution_is_socket_shaped(ctx, package) {
+            out.diag(
+                DIAG_REF_INVALID,
+                file,
+                format!(
+                    "{label}: packages entry {key:?} references a Socket patch through \
+                     {PNPM_RESOLUTION_UNREAD}; it is ignored"
                 ),
             );
         }
@@ -5736,10 +5774,12 @@ mod tests {
     /// A YAML formatter re-flows the entry's `resolution:` map over several
     /// lines (Prettier 3.8.1 does this to `pnpm-lock.yaml`, which it does
     /// not ignore). pnpm 10.28 and 11.29 install the vendored tarball from
-    /// such a lock and leave it as it is. The prune GC must keep the ledger
-    /// entry of a package the lock still routes to the artifact.
+    /// such a lock and leave it as it is. The entry was read as no wiring:
+    /// `scan --prune` reverted the patch, `vendor --check` said the
+    /// dependency was removed, and `vex` left the package out (#2551). It
+    /// is the ref pnpm's own spelling is.
     #[tokio::test]
-    async fn pnpm_entry_with_a_reflowed_resolution_is_kept_by_the_prune_gc() {
+    async fn pnpm_entry_with_a_reflowed_resolution_is_a_ref() {
         let rel = format!(".socket/vendor/npm/{UUID_B}/left-pad-1.3.0.tgz");
         let entry: crate::vendor::state::VendorEntry = serde_json::from_value(serde_json::json!({
             "ecosystem": "npm",
@@ -5774,6 +5814,107 @@ mod tests {
             Some(false),
             "the prune GC reverts a patch whose lock entry pnpm still installs"
         );
+        assert_refs(
+            &out,
+            &[("pkg:npm/left-pad@1.3.0", UUID_B, WiringMode::Vendored)],
+        );
+        assert!(out.vendor_entry_live(p.root(), &entry).await);
+        assert_eq!(out.vendor_entry_in_use(p.root(), &entry).await, Some(true));
+        assert!(
+            out.diagnostics.is_empty() && out.withheld.is_empty(),
+            "{out:#?}"
+        );
+        // The integrity the ref carries is the one the lock pins.
+        assert_eq!(
+            out.refs[0].locked_integrity,
+            Some(LockIntegrity::Sri(SRI.to_string())),
+            "{:#?}",
+            out.refs
+        );
+        assert_eq!(out.refs[0].locked_integrity, live.refs[0].locked_integrity);
+    }
+
+    /// An entry that names a vendored artifact through a `resolution:` map
+    /// the lock grammar refuses (a comment inside a re-flowed map, an
+    /// anchor on the map; pnpm 10.28 installs the vendored tarball from
+    /// both) is unread, not removed. It was read as no wiring at all, so
+    /// `scan --prune` reverted the patch and `vendor --check` named the
+    /// prune as the remedy (#2551). It is dead to the liveness gate and
+    /// still wiring to the prune GC, as the entry without its tarball is,
+    /// with a reason that names the entry and the remedy.
+    #[tokio::test]
+    async fn pnpm_entry_with_an_unread_resolution_is_dead_but_kept_by_the_prune_gc() {
+        let rel = format!(".socket/vendor/npm/{UUID_B}/left-pad-1.3.0.tgz");
+        let entry: crate::vendor::state::VendorEntry = serde_json::from_value(serde_json::json!({
+            "ecosystem": "npm",
+            "basePurl": "pkg:npm/left-pad@1.3.0",
+            "uuid": UUID_B,
+            "artifact": { "path": rel, "sha256": "" },
+            "wiring": [{ "file": "pnpm-lock.yaml", "kind": "lock", "action": "added" }],
+        }))
+        .unwrap();
+        let p = Project::new();
+        p.write(
+            "package.json",
+            format!(r#"{{"name":"app","pnpm":{{"overrides":{{"left-pad@1.3.0":"file:{rel}"}}}}}}"#),
+        );
+        let wired = pnpm_vendored_lock("");
+        let flat = format!("    resolution: {{integrity: {SRI}, tarball: file:{rel}}}\n");
+        let commented = format!(
+            "    resolution:\n      {{\n        # vendored\n        integrity: {SRI},\n        \
+             tarball: file:{rel},\n      }}\n"
+        );
+        let anchored = format!("    resolution: &pin {{integrity: {SRI}, tarball: file:{rel}}}\n");
+        // The same anchored map under the registry key: the artifact is
+        // named in the map alone.
+        let registry_keyed = wired
+            .replace(&flat, &anchored)
+            .replace(&format!("  left-pad@file:{rel}:"), "  left-pad@1.3.0:");
+        for unread in [
+            wired.replace(&flat, &commented),
+            wired.replace(&flat, &anchored),
+            registry_keyed,
+        ] {
+            assert_ne!(unread, wired);
+            p.write("pnpm-lock.yaml", &unread);
+            let dead = p.discover().await;
+            assert_refs(&dead, &[]);
+            assert!(!dead.vendor_entry_live(p.root(), &entry).await, "{unread}");
+            assert_eq!(
+                dead.vendor_entry_in_use(p.root(), &entry).await,
+                Some(true),
+                "{unread}"
+            );
+            assert_eq!(dead.withheld.len(), 1, "{unread}");
+            assert!(dead.pnpm_tarball_dropped(UUID_B).is_none());
+            let detail = &dead
+                .pnpm_resolution_unread(UUID_B)
+                .expect("the entry's own diagnostic")
+                .detail;
+            for part in [
+                "pnpm-lock.yaml: packages entry",
+                UUID_B,
+                "a resolution that is not a flat pnpm resolution map",
+                "socket-patch scan --mode vendored",
+            ] {
+                assert!(detail.contains(part), "{part:?} is missing: {detail}");
+            }
+        }
+
+        // An unread map that names no vendored artifact is no wiring: a
+        // hosted url is diagnosed and nothing is withheld, as before.
+        let url = hosted_url("npm", "left-pad", "1.3.0", UUID_A, "left-pad-1.3.0.tgz");
+        p.write(
+            "pnpm-lock.yaml",
+            format!(
+                "lockfileVersion: '9.0'\n\npackages:\n\n  left-pad@1.3.0:\n    resolution: &pin \
+                 {{integrity: {SRI}, tarball: {url}}}\n"
+            ),
+        );
+        let hosted = p.discover().await;
+        assert_eq!(diag_codes(&hosted), vec![DIAG_REF_INVALID]);
+        assert!(hosted.withheld.is_empty(), "{:#?}", hosted.withheld);
+        assert!(hosted.pnpm_resolution_unread(UUID_A).is_none());
     }
 
     /// Which pnpm reads the overrides comes from the pins package.json
