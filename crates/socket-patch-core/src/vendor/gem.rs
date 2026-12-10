@@ -6728,6 +6728,160 @@ mod tests {
         assert!(result.success, "vendor failed: {:?}", result.error);
     }
 
+    /// #2644: a development dependency the gemspec's own text does not
+    /// state (declared in a file the gemspec loads, or pushed onto
+    /// `dependencies`) reads as none, yet bundler merges it, and the lock
+    /// bundler wrote says so: its `DEPENDENCIES` entry states a requirement
+    /// the Gemfile's line does not. Vendoring refuses before any write and
+    /// names the remedy (it used to wire a pair no frozen install accepts).
+    #[tokio::test]
+    async fn gemspec_dev_dependency_only_the_lock_shows_refuses_before_any_write() {
+        const LOADED: &str = "require_relative \"dev_deps\"\nGem::Specification.new do |s|\n  \
+                              s.name = \"mylib\"\n  DevDeps.add(s)\nend\n";
+        const EVALED: &str = "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+                              eval File.read(File.join(__dir__, \"deps.rb\"))\nend\n";
+        const PUSHED: &str = "Gem::Specification.new do |s|\n  s.name = \"mylib\"\n  \
+                              s.dependencies << Gem::Dependency.new(\"rack\", \"~> 3.0\", :development)\nend\n";
+        let gemfile = |rack: &str| {
+            format!("source \"https://rubygems.org\"\n\ngemspec\n\ngem \"puma\"\n{rack}\n")
+        };
+        let lock = |entry: &str| {
+            LOCK_DIRECT
+                .replace(
+                    "  puma\n  rack (~> 3.1)\n",
+                    &format!("  mylib!\n  puma\n  {entry}\n"),
+                )
+                .replace("2.5.22", "2.7.2")
+        };
+        // (gemspec, the Gemfile's line, bundler's entry, the vendored lock
+        // entry bundler would want)
+        let merged = [
+            (
+                LOADED,
+                "gem \"rack\", \"~> 3.1\"",
+                "rack (~> 3.1, ~> 3.0)",
+                "rack (~> 3.0, = 3.2.6)!",
+            ),
+            (
+                LOADED,
+                "gem \"rack\", \"~> 3.1\"",
+                "rack (~> 3.1, >= 0)",
+                "rack (>= 0, = 3.2.6)!",
+            ),
+            (
+                EVALED,
+                "gem \"rack\", \"3.2.6\"",
+                "rack (~> 3.0, = 3.2.6)",
+                "rack (~> 3.0, = 3.2.6)!",
+            ),
+            (
+                PUSHED,
+                "gem 'rack', '3.2.6' # pinned",
+                "rack (~> 3.0, = 3.2.6)",
+                "rack (~> 3.0, = 3.2.6)!",
+            ),
+            (
+                PUSHED,
+                "gem \"rack\"",
+                "rack (~> 3.0, >= 0)",
+                "rack (~> 3.0, = 3.2.6)!",
+            ),
+            (
+                LOADED,
+                "gem(\"rack\", [\">= 3.1\", \"< 4\"], require: false)",
+                "rack (>= 3.1, >= 3, < 4)",
+                "rack (>= 3, = 3.2.6)!",
+            ),
+        ];
+        for (spec, rack, entry, wanted) in merged {
+            for crlf in [false, true] {
+                let eol = |text: String| match crlf {
+                    true => text.replace('\n', "\r\n"),
+                    false => text,
+                };
+                let (gemfile, lock) = (eol(gemfile(rack)), eol(lock(entry)));
+                let (_tmp, root, installed, blobs, record) = fixture(&gemfile, &lock).await;
+                tokio::fs::write(root.join("mylib.gemspec"), spec)
+                    .await
+                    .unwrap();
+                let outcome = run_vendor(&root, &blobs, &installed, &record, false).await;
+                let VendorOutcome::Refused { code, detail } = &outcome else {
+                    panic!("{rack} / {entry} (crlf: {crlf}): {outcome:?}");
+                };
+                assert_eq!(*code, "gemfile_declaration_not_editable", "{rack}");
+                assert!(
+                    detail.contains(&format!("`{entry}`"))
+                        && detail.contains(&format!("`{wanted}`"))
+                        && detail.contains("above `gemspec`"),
+                    "{rack} / {entry}: {detail}"
+                );
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                        .await
+                        .unwrap(),
+                    lock
+                );
+                assert_eq!(
+                    tokio::fs::read_to_string(root.join(GEMFILE)).await.unwrap(),
+                    gemfile
+                );
+                assert!(!root.join(".socket/vendor").exists(), "{rack}");
+            }
+        }
+
+        // Nothing the lock shows as merged is refused.
+        let above = "source \"https://rubygems.org\"\n\ngem \"puma\"\ngem \"rack\", \"~> 3.1\"\n\ngemspec\n";
+        let vendored = [
+            // The remedy: the `gem` line above `gemspec`.
+            (above.to_string(), lock("rack (~> 3.1)")),
+            // The entry states what the line states (a development
+            // dependency with that same requirement leaves no trace).
+            (gemfile("gem \"rack\", \"~> 3.1\""), lock("rack (~> 3.1)")),
+            (gemfile("gem \"rack\""), lock("rack")),
+            (
+                gemfile("gem \"rack\", \">= 3.1\", \"< 4\""),
+                lock("rack (>= 3.1, < 4)"),
+            ),
+            (
+                gemfile("gem \"rack\", \">= 3.2.0-rc1\""),
+                lock("rack (>= 3.2.0.pre.rc1)"),
+            ),
+            // A lock that is behind the Gemfile shows no merge.
+            (gemfile("gem \"rack\", \"~> 3.2\""), lock("rack (~> 3.1)")),
+            (
+                gemfile("gem \"rack\", \"~> 3.2\""),
+                lock("rack (~> 3.1, >= 3)"),
+            ),
+            // A requirement that is not a literal is not compared.
+            (
+                gemfile("gem \"rack\", RACK_VERSION"),
+                lock("rack (~> 3.1, >= 3)"),
+            ),
+            // Bundler < 2.7 never merges.
+            (
+                gemfile("gem \"rack\", \"~> 3.1\""),
+                lock("rack (~> 3.1, ~> 3.0)").replace("2.7.2", "2.6.9"),
+            ),
+        ];
+        for (gemfile, lock) in vendored {
+            let (_tmp, root, installed, blobs, record) = fixture(&gemfile, &lock).await;
+            tokio::fs::write(root.join("mylib.gemspec"), LOADED)
+                .await
+                .unwrap();
+            let (result, _entry, _w) =
+                unwrap_done(run_vendor(&root, &blobs, &installed, &record, false).await);
+            assert!(
+                result.success,
+                "{gemfile}\n{lock}\nvendor failed: {:?}",
+                result.error
+            );
+            let wired = tokio::fs::read_to_string(root.join(GEMFILE_LOCK))
+                .await
+                .unwrap();
+            assert!(wired.contains("\n  rack (= 3.2.6)!\n"), "{wired}");
+        }
+    }
+
     #[test]
     fn the_lock_rules_out_a_merge_for_an_unlisted_or_already_exact_dependency() {
         let lock = |deps: &str| {
