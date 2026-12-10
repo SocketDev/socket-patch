@@ -1014,9 +1014,9 @@ pub async fn service_preflight(
     }
 }
 
-/// The lock-text refusals among `candidates` (purls with the uuid of the
-/// patch to vendor): each purl its backend refuses on the project's lock
-/// and manifest text alone, with the backend's `(code, detail)` — the npm
+/// The refusals among `candidates` (purls with the uuid of the patch to
+/// vendor) that a backend decides from the project's files alone: each
+/// such purl with the backend's `(code, detail)` — the npm
 /// package-lock, pnpm, yarn classic and yarn berry gates
 /// ([`npm_flavor::lock_text_refusals`])
 /// and every refusal cargo raises before it asks the patch service

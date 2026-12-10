@@ -3572,8 +3572,9 @@ mod tests {
     /// words — for every refusal the backend raises before it asks the
     /// patch service, wet or dry: a version the lock does not resolve, an
     /// in-tree `cargo vendor` copy, a workspace member's directory, a
-    /// user-authored `[patch]` entry and a lock entry resolved outside
-    /// crates.io. It reads nothing of the patch: the record the callers
+    /// user-authored `[patch]` entry, a lock entry resolved outside
+    /// crates.io or from two sources, and one the version tag cannot be
+    /// written into. It reads nothing of the patch: the record the callers
     /// pass before any view is fetched (no files) answers the same.
     /// REGRESSION (#2554): only the locked version was answered, so a dry
     /// run said "Would download and vendor 1 patch" from a member's
@@ -3585,7 +3586,7 @@ mod tests {
         assert_eq!(preflight_refusal(PURL, dir.path(), &record).await, None);
 
         type Shape = fn(&Path) -> PathBuf;
-        let shapes: [(&str, &str, Shape); 6] = [
+        let shapes: [(&str, &str, Shape); 8] = [
             (
                 "locked_version_mismatch",
                 "pkg:cargo/cfg-if@9.9.9",
@@ -3626,6 +3627,25 @@ mod tests {
             ("vendor_source_unsupported", PURL, |root| {
                 let lock =
                     lock_body().replace(SOURCE, "git+https://example.com/fork/cfg-if#abc123");
+                std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+                root.to_path_buf()
+            }),
+            ("locked_multi_source_conflict", PURL, |root| {
+                let lock = format!(
+                    "[[package]]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nsource = \"{SOURCE}\"\n\
+                     checksum = \"{CHECKSUM}\"\n\n[[package]]\nname = \"cfg-if\"\n\
+                     version = \"1.0.4\"\nsource = \"git+https://example.com/fork/cfg-if#abcdef\"\n"
+                );
+                std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+                root.to_path_buf()
+            }),
+            (LOCK_UNTAGGABLE, PURL, |root| {
+                let lock = format!(
+                    "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \
+                     \"cfg-if 1.0.4 ({SOURCE})\",\n]\nreplace = \"cfg-if 1.0.4 ({SOURCE})\"\n\n\
+                     [[package]]\nname = \"cfg-if\"\nversion = \"1.0.4\"\nsource = \"{SOURCE}\"\n\n\
+                     [metadata]\n\"checksum cfg-if 1.0.4 ({SOURCE})\" = \"{CHECKSUM}\"\n"
+                );
                 std::fs::write(root.join("Cargo.lock"), lock).unwrap();
                 root.to_path_buf()
             }),

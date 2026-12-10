@@ -3807,13 +3807,15 @@ snapshots:
         (root, cargo_home.to_string_lossy().into_owned())
     }
 
-    /// cargo's `locked_version_mismatch` is refused before the view only
-    /// for a crate installed at the unlocked version (the loop hands it to
-    /// the backend); a crate the lock does not resolve and nothing
-    /// installed keeps the loop's `package_not_installed` skip — on
-    /// `scan --mode vendored` and on exact-purl `get --mode vendored`.
+    /// cargo's `locked_version_mismatch` is refused before the view for a
+    /// crate installed at the unlocked version and for one the lock does not
+    /// resolve and nothing installed, on `scan --mode vendored` and on
+    /// exact-purl `get --mode vendored`. The vendor loop hands every cargo
+    /// candidate to its backend, so neither is a `package_not_installed`
+    /// skip: before #2554 the second one's view was fetched, it was
+    /// downloaded, and the backend then failed it with the same code.
     #[tokio::test]
-    async fn cargo_refuses_early_only_an_installed_crate() {
+    async fn cargo_refuses_before_the_view_installed_or_not() {
         let mock = MockServer::start().await;
         mount_patch_api(&mock, &CARGO_SCOPE, "package/src/lib.rs").await;
         let registry = format!("{}/registry", mock.uri());
@@ -3823,6 +3825,18 @@ snapshots:
                 ("CARGO_HOME".to_string(), home.to_string()),
                 ("SOCKET_CRATES_REGISTRY".to_string(), registry.clone()),
             ]
+        };
+        let refused_early = |v: &serde_json::Value, purl: &str| {
+            let record = record_for(v, purl);
+            assert_eq!(
+                (&record["action"], &record["errorCode"]),
+                (
+                    &serde_json::json!("failed"),
+                    &serde_json::json!("locked_version_mismatch")
+                ),
+                "{purl}: {v}"
+            );
+            assert!(events_for(v, purl).is_empty(), "{purl}: {v}");
         };
 
         let tmp = tempfile::tempdir().unwrap();
@@ -3834,59 +3848,26 @@ snapshots:
             &api_argv(&uri, &["scan", "--mode", "vendored"]),
             &env,
         );
-        let dl = &v;
-        let installed = record_for(dl, CARGO_SCOPE[0].0);
-        assert_eq!(
-            (&installed["action"], &installed["errorCode"]),
-            (
-                &serde_json::json!("failed"),
-                &serde_json::json!("locked_version_mismatch")
-            ),
-            "{v}"
-        );
-        assert!(events_for(&v, CARGO_SCOPE[0].0).is_empty(), "{v}");
-        assert_eq!(
-            record_for(dl, CARGO_SCOPE[1].0)["action"],
-            "downloaded",
-            "{v}"
-        );
-        assert_eq!(
-            events_for(&v, CARGO_SCOPE[1].0),
-            vec![("failed", "locked_version_mismatch")],
-            "{v}"
-        );
-        assert_eq!(viewed_uuids(&mock).await, vec![UUID_Z.to_string()]);
+        for (purl, _) in CARGO_SCOPE {
+            refused_early(&v, purl);
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let (root, home) = write_cargo_scope_fixture(tmp.path());
         let env = env_for(&home);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let v = run_json(
-            &root,
-            &api_argv(&uri, &["get", CARGO_SCOPE[1].0, "--mode", "vendored"]),
-            &env,
-        );
-        assert_eq!(
-            record_for(&v, CARGO_SCOPE[1].0)["action"],
-            "downloaded",
-            "{v}"
-        );
-        assert_eq!(
-            events_for(&v, CARGO_SCOPE[1].0),
-            vec![("failed", "locked_version_mismatch")],
-            "{v}"
-        );
-        let v = run_json(
-            &root,
-            &api_argv(&uri, &["get", CARGO_SCOPE[0].0, "--mode", "vendored"]),
-            &env,
-        );
-        let installed = record_for(&v, CARGO_SCOPE[0].0);
-        assert_eq!(installed["errorCode"], "locked_version_mismatch", "{v}");
+        for (purl, _) in CARGO_SCOPE {
+            let v = run_json(
+                &root,
+                &api_argv(&uri, &["get", purl, "--mode", "vendored"]),
+                &env,
+            );
+            refused_early(&v, purl);
+        }
         assert_eq!(
             viewed_uuids(&mock).await,
-            vec![UUID_Z.to_string(), UUID_Z.to_string()],
-            "the installed crate's view is never fetched"
+            Vec::<String>::new(),
+            "a refused crate's view is never fetched"
         );
         assert_no_registry_request(&mock).await;
     }
@@ -3979,6 +3960,17 @@ snapshots:
             ),
             "{v}"
         );
+        // An exact-purl `get` previews the same refusal.
+        let v = run_json(
+            &member,
+            &api_argv(&uri, &["get", CFG_IF, "--mode", "vendored", "--dry-run"]),
+            &env,
+        );
+        assert_eq!(
+            event(&v, CFG_IF),
+            refused("cargo_manifest_not_workspace_root"),
+            "{v}"
+        );
         assert!(
             !viewed_uuids(&mock).await.contains(&UUID_Y.to_string()),
             "a refused crate's view is never fetched"
@@ -3990,9 +3982,9 @@ snapshots:
         // slot.
         let tmp = tempfile::tempdir().unwrap();
         let (root, home) = write_cargo_scope_fixture(tmp.path());
-        for (name, version) in [("cfg-if", "1.0.4"), ("itoa", "1.0.17")] {
-            write_registry_crate(Path::new(&home), name, version);
-        }
+        // cargo unpacks a git crate under `git/checkouts`: the registry
+        // cache holds itoa only.
+        write_registry_crate(Path::new(&home), "itoa", "1.0.17");
         std::fs::write(
             root.join("Cargo.toml"),
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
