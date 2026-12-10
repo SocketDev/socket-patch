@@ -1090,6 +1090,46 @@ fn rollback_restores_a_home_copy_an_earlier_run_patched() {
     );
 }
 
+/// A copy in an env `BUNDLE_PATH` home that the app config's `path`
+/// shadows, patched by a release that still took that home for the
+/// project's (#2531): `apply` leaves it as it is and says nothing of it,
+/// and `rollback` restores it with the project's copy.
+#[test]
+fn rollback_restores_a_shadowed_env_bundle_path_copy_an_earlier_run_patched() {
+    let patched = patched_bytes();
+    let fx = build_fixture(Store::Explicit, Home::Installed, ORIGINAL, QUALIFIED_PURL);
+    let root = fx.project.path();
+    let env_file = fx.store_file.as_ref().unwrap();
+    std::fs::write(env_file, &patched).unwrap();
+    std::fs::create_dir_all(root.join(".bundle")).unwrap();
+    std::fs::write(
+        root.join(".bundle").join("config"),
+        "---\nBUNDLE_PATH: \"vendor/gems\"\n",
+    )
+    .unwrap();
+    let config_file = stage_copy(&root.join("vendor").join("gems"), ORIGINAL);
+
+    let (code, stdout, stderr) = run_apply(&fx, &[]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        !format!("{stdout}{stderr}")
+            .contains(&fx.bundle_path.as_ref().unwrap().display().to_string()),
+        "apply does not mention the shadowed home.\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert_eq!(std::fs::read(&config_file).unwrap(), patched);
+    assert_eq!(std::fs::read(env_file).unwrap(), patched);
+
+    let (code, stdout, stderr) = run_command(&fx, &["rollback"], &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read(env_file).unwrap(),
+        ORIGINAL,
+        "the shadowed home's copy must be restored.\nenvelope: {env}"
+    );
+    assert_eq!(std::fs::read(&config_file).unwrap(), ORIGINAL);
+}
+
 /// A copy in the `gem env` home that an earlier release patched BESIDE
 /// the project's own copy stays patched, and `apply` says nothing of it.
 /// `rollback --preserve-state` restores both and keeps the record, and
