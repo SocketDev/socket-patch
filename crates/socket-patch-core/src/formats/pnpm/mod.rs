@@ -88,6 +88,14 @@ impl<'a> PnpmPackage<'a> {
             .filter(|token| !token.is_empty())
             .collect()
     }
+
+    /// The `(integrity, tarball)` of the entry's `resolution:` map when a
+    /// formatter put the map on the lines under its key
+    /// ([`grammar::reflowed_resolution`]): `resolution` is `None` for such
+    /// an entry, and only a reader of vendored wiring asks for this.
+    pub(crate) fn reflowed_resolution(&self) -> Option<(Option<&'a str>, Option<&'a str>)> {
+        grammar::reflowed_resolution(&self.entry)
+    }
 }
 
 /// Every `packages:` entry of a pnpm lock text, in lock order, each tagged
@@ -148,6 +156,21 @@ pub(crate) fn fragment_resolution(block: &[String]) -> Option<(Option<String>, O
         resolution.integrity().map(str::to_string),
         resolution.tarball().map(str::to_string),
     ))
+}
+
+/// [`fragment_resolution`] of a block whose `resolution:` map a formatter
+/// put on the lines under its key ([`PnpmPackage::reflowed_resolution`]);
+/// `None` for any other block.
+pub(crate) fn fragment_reflowed_resolution(
+    block: &[String],
+) -> Option<(Option<String>, Option<String>)> {
+    let text = format!("packages:\n{}\n", block.join("\n"));
+    let packages = pnpm_packages(&text, Resolve::Yes);
+    let [package] = packages.as_slice() else {
+        return None;
+    };
+    let (integrity, tarball) = package.reflowed_resolution()?;
+    Some((integrity.map(str::to_string), tarball.map(str::to_string)))
 }
 
 /// How a pnpm packages key names its package.

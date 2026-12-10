@@ -295,53 +295,8 @@ pub(crate) fn hosted_suffix<'a>(key: &'a str, name: &str, version: &str) -> Opti
 pub(crate) struct Resolution<'a> {
     pub range: Range<usize>,
     pub fields: Vec<(&'a str, &'a str)>,
-    layout: Layout<'a>,
+    block: bool,
     newline: &'static str,
-}
-
-/// How a `resolution:` map is written, which a rewrite of it keeps.
-#[derive(Clone, Copy)]
-enum Layout<'a> {
-    /// `resolution: {integrity: …}` on the key line: what pnpm writes.
-    Flow,
-    /// One `key: value` line per field under the key (lockfile 5.1 / 5.2).
-    Block,
-    /// A flow map on the lines under the key: what a YAML formatter makes
-    /// of a map longer than its line width (Prettier, which formats
-    /// `pnpm-lock.yaml` unless the project ignores it). pnpm reads it as
-    /// the same map and leaves it as it is. The indentation is the brace
-    /// line's; a rewrite puts each field two spaces deeper with a comma
-    /// after it, the way Prettier does:
-    ///
-    /// ```yaml
-    ///     resolution:
-    ///       {
-    ///         integrity: sha512-…,
-    ///       }
-    /// ```
-    FlowLines(&'a str),
-}
-
-impl Resolution<'_> {
-    /// `fields` (each `key: value`) in this map's layout: the text that
-    /// replaces `range`.
-    fn render(&self, fields: &[String]) -> String {
-        let newline = self.newline;
-        match self.layout {
-            Layout::Flow => format!("{{{}}}", fields.join(", ")),
-            Layout::Block => format!(
-                "{newline}      {}",
-                fields.join(&format!("{newline}      "))
-            ),
-            Layout::FlowLines(indent) => {
-                let lines: String = fields
-                    .iter()
-                    .map(|field| format!("{newline}{indent}  {field},"))
-                    .collect();
-                format!("{newline}{indent}{{{lines}{newline}{indent}}}")
-            }
-        }
-    }
 }
 
 impl<'a> Resolution<'a> {
@@ -384,7 +339,15 @@ impl<'a> Resolution<'a> {
                 .filter(|(k, _)| !matches!(*k, "integrity" | "tarball"))
                 .map(|(k, v)| format!("{k}: {v}")),
         );
-        self.render(&fields)
+        if self.block {
+            format!(
+                "{}      {}",
+                self.newline,
+                fields.join(&format!("{}      ", self.newline))
+            )
+        } else {
+            format!("{{{}}}", fields.join(", "))
+        }
     }
 }
 
@@ -409,7 +372,15 @@ impl Resolution<'_> {
                 .filter(|(k, _)| !matches!(*k, "integrity" | "tarball"))
                 .map(|(k, v)| format!("{k}: {v}")),
         );
-        self.render(&fields)
+        if self.block {
+            format!(
+                "{}      {}",
+                self.newline,
+                fields.join(&format!("{}      ", self.newline))
+            )
+        } else {
+            format!("{{{}}}", fields.join(", "))
+        }
     }
 }
 
@@ -474,9 +445,126 @@ fn flow_parts(inner: &str) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-/// Flat string mapping only, in one of the three layouts of [`Layout`].
-/// Aliases, nested values, duplicate keys and malformed mappings are
-/// refused, never guessed or partially replaced.
+/// Each `key: value` part as a field; `None` unless every part is one, with
+/// a plain key, a value that is no alias, tag or collection, and no key
+/// given twice.
+fn flat_fields(parts: Vec<&str>) -> Option<Vec<(&str, &str)>> {
+    let mut fields = Vec::new();
+    for part in parts {
+        let (key, value) = part.split_once(':')?;
+        let value = value.trim();
+        if key.is_empty()
+            || !key.bytes().all(|c| c.is_ascii_alphanumeric())
+            || value.is_empty()
+            || value.starts_with(['&', '*', '!', '{', '['])
+            || fields.iter().any(|(k, _)| *k == key)
+        {
+            return None;
+        }
+        fields.push((key, value));
+    }
+    (!fields.is_empty()).then_some(fields)
+}
+
+/// What a `resolution:` map pins when it is written as a flow map on the
+/// lines under its key: `(integrity, tarball)`, each unquoted.
+///
+/// A YAML formatter makes this of a map longer than its line width.
+/// Prettier 3.8.1 does it to every entry of a `pnpm-lock.yaml` (it formats
+/// the file unless the project ignores it), and pnpm 10.28 and 11.29
+/// install from the result and leave it as it is:
+///
+/// ```yaml
+///     resolution:
+///       {
+///         integrity: sha512-…,
+///         tarball: file:.socket/vendor/npm/<uuid>/<name>-<version>.tgz,
+///       }
+/// ```
+///
+/// This is for the readers of vendored wiring, which only ask what the
+/// entry installs. [`resolution`] goes on refusing the layout: the hosted
+/// pin, its registry route and its undo splice a map in place, and were
+/// captured against the map pnpm writes.
+///
+/// Flat string mapping only, as there, and nothing guessed: every field is
+/// `key: value` on one line, a quote wraps a whole value, and a comment is
+/// refused. YAML allows one comma after the last field; Prettier writes it.
+pub(crate) fn reflowed_resolution<'a>(
+    entry: &Entry<'a>,
+) -> Option<(Option<&'a str>, Option<&'a str>)> {
+    let mut lines = entry.body.split_inclusive('\n');
+    let mut offset = 0;
+    // The one `resolution:` key, with nothing after it on its line.
+    let from = loop {
+        let line = lines.next()?;
+        offset += line.len();
+        if let Some(value) = line
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix(RESOLUTION_KEY)
+        {
+            if !value.trim().is_empty() {
+                return None;
+            }
+            break offset;
+        }
+    };
+    if lines.clone().any(|line| line.starts_with(RESOLUTION_KEY)) {
+        return None;
+    }
+    // Every line under the key, up to a blank or shallower one. As for a
+    // block map, a blank or a comment cannot hide another field.
+    let len: usize = lines
+        .clone()
+        .take_while(|line| line.starts_with("     ") && !line.trim().is_empty())
+        .map(str::len)
+        .sum();
+    let rest = &entry.body[from + len..];
+    if rest
+        .lines()
+        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .is_some_and(|line| line.starts_with("     "))
+    {
+        return None;
+    }
+    let map = entry.body[from..from + len].trim();
+    let mut parts = flow_parts(map.strip_prefix('{')?.strip_suffix('}')?)?;
+    if parts.len() > 1 && parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
+    }
+    let one_line_field = |part: &&str| {
+        let Some((_, value)) = part.split_once(':') else {
+            return false;
+        };
+        let spaced = value.starts_with([' ', '\t']);
+        let value = value.trim();
+        let quoted = match value.chars().next() {
+            Some(q @ ('\'' | '"')) => {
+                value.len() >= 2 && value.ends_with(q) && !value[1..value.len() - 1].contains(q)
+            }
+            _ => !value.contains(['\'', '"']),
+        };
+        spaced
+            && quoted
+            && !part.contains(['\r', '\n'])
+            && !part.contains(" #")
+            && !part.contains("\t#")
+    };
+    if !parts.iter().all(one_line_field) {
+        return None;
+    }
+    let fields = flat_fields(parts)?;
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| unquote(value))
+    };
+    Some((field("integrity"), field("tarball")))
+}
+
+/// Flat string mapping only. Aliases, nested values, duplicate keys and
+/// malformed mappings are refused, never guessed or partially replaced.
 pub(crate) fn resolution<'a>(entry: &Entry<'a>) -> Option<Resolution<'a>> {
     let mut offset = entry.offset;
     let mut lines = entry.body.split_inclusive('\n').peekable();
@@ -491,44 +579,10 @@ pub(crate) fn resolution<'a>(entry: &Entry<'a>) -> Option<Resolution<'a>> {
         if lines.clone().any(|line| line.starts_with(RESOLUTION_KEY)) {
             return None;
         }
-        let under = value.trim().is_empty();
-        let reflowed = under
-            && lines
-                .peek()
-                .is_some_and(|child| child.trim_start().starts_with('{'));
+        let block = value.trim().is_empty();
         let mut parts = Vec::new();
         let range;
-        let layout;
-        if reflowed {
-            // Every line under the key, up to a blank or shallower one.
-            let from = offset - entry.offset;
-            let mut len = 0;
-            while let Some(child) = lines.peek() {
-                if !child.starts_with("     ") || child.trim().is_empty() {
-                    break;
-                }
-                len += child.len();
-                lines.next();
-            }
-            let map = entry.body[from..from + len].trim_end();
-            let indent = &map[..map.len() - map.trim_start().len()];
-            let inner = map[indent.len()..].strip_prefix('{')?.strip_suffix('}')?;
-            parts = flow_parts(inner)?;
-            // YAML allows one comma after the last field; Prettier writes it.
-            if parts.len() > 1 && parts.last().is_some_and(|part| part.is_empty()) {
-                parts.pop();
-            }
-            // A field is one line, and a comment is not part of its value.
-            if !indent.bytes().all(|b| b == b' ')
-                || parts.iter().any(|part| {
-                    part.contains(['\r', '\n']) || part.contains(" #") || part.contains("\t#")
-                })
-            {
-                return None;
-            }
-            range = start + RESOLUTION_KEY.len()..offset + map.len();
-            layout = Layout::FlowLines(indent);
-        } else if under {
+        if block {
             let begin = start + RESOLUTION_KEY.len();
             let mut end = begin;
             while let Some(child) = lines.peek() {
@@ -541,47 +595,28 @@ pub(crate) fn resolution<'a>(entry: &Entry<'a>) -> Option<Resolution<'a>> {
                 offset += child.len();
                 lines.next();
             }
+            // A blank/comment cannot hide another mapping field. Otherwise
+            // a later tarball key could override the one we just inserted.
+            if lines
+                .clone()
+                .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                .is_some_and(|line| line.starts_with("     "))
+            {
+                return None;
+            }
             range = begin..end;
-            layout = Layout::Block;
         } else {
             let value = value.trim();
             let inner = value.strip_prefix('{')?.strip_suffix('}')?;
             parts = flow_parts(inner)?;
             let begin = start + text.find('{')?;
             range = begin..begin + value.len();
-            layout = Layout::Flow;
         }
-        // A blank/comment cannot hide another mapping field. Otherwise
-        // a later tarball key could override the one we just inserted.
-        if under
-            && lines
-                .clone()
-                .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
-                .is_some_and(|line| line.starts_with("     "))
-        {
-            return None;
-        }
-        let mut fields = Vec::new();
-        for part in parts {
-            let (key, value) = part.split_once(':')?;
-            let value = value.trim();
-            if key.is_empty()
-                || !key.bytes().all(|c| c.is_ascii_alphanumeric())
-                || value.is_empty()
-                || value.starts_with(['&', '*', '!', '{', '['])
-                || fields.iter().any(|(k, _)| *k == key)
-            {
-                return None;
-            }
-            fields.push((key, value));
-        }
-        if fields.is_empty() {
-            return None;
-        }
+        let fields = flat_fields(parts)?;
         return Some(Resolution {
             range,
             fields,
-            layout,
+            block,
             newline: if line.ends_with("\r\n") { "\r\n" } else { "\n" },
         });
     }
@@ -613,96 +648,63 @@ mod tests {
         )
     }
 
-    /// `lock` with the text of `resolution`'s range replaced.
-    fn splice(lock: &str, resolution: &Resolution<'_>, text: &str) -> String {
-        let range = &resolution.range;
-        format!("{}{text}{}", &lock[..range.start], &lock[range.end..])
-    }
-
-    const URL: &str = "https://registry.example/left-pad/-/left-pad-1.3.0.tgz";
+    const TARBALL: &str =
+        "file:.socket/vendor/npm/9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f/a-1.0.0.tgz";
 
     /// Prettier re-flows a `resolution:` map longer than its line width
     /// onto the lines under the key (measured with Prettier 3.8.1 on locks
     /// pnpm 10.28 wrote; pnpm installs from the result and leaves it so).
-    /// It reads as the map pnpm wrote, and a rewrite keeps the layout, so
-    /// a pin and its restore give the formatted lock back byte for byte.
+    /// The read-only reader gives what the map pins. The reader the hosted
+    /// rewrites splice by refuses the layout, as before.
     #[test]
-    fn resolution_reads_a_map_a_formatter_reflowed() {
+    fn a_map_a_formatter_reflowed_is_read_and_not_spliced() {
         for newline in ["\n", "\r\n"] {
             let eol = |text: String| text.replace('\n', newline);
-            let flat = eol(lock_with(&format!(
-                "    resolution: {{integrity: sha512-AA==, tarball: {URL}}}\n"
-            )));
             let pinned = eol(lock_with(&format!(
                 "    resolution:\n      {{\n        integrity: sha512-AA==,\n        \
-                 tarball: {URL},\n      }}\n"
+                 tarball: {TARBALL},\n      }}\n"
             )));
+            let entries_of_pinned = entries(&pinned);
+            assert_eq!(
+                reflowed_resolution(&entries_of_pinned[0]),
+                Some((Some("sha512-AA=="), Some(TARBALL))),
+                "{newline:?}"
+            );
+            assert!(resolution(&entries_of_pinned[0]).is_none());
+            // The entry after it is pnpm's own spelling: not this layout.
+            assert_eq!(reflowed_resolution(&entries_of_pinned[1]), None);
+            assert!(resolution(&entries_of_pinned[1]).is_some());
+
             let bare = eol(lock_with(
                 "    resolution:\n      {\n        integrity: sha512-UP==,\n      }\n",
             ));
-
-            let flat_entries = entries(&flat);
-            let entries_of_pinned = entries(&pinned);
-            let read = resolution(&entries_of_pinned[0]).expect("the re-flowed map");
-            assert_eq!(read.fields, resolution(&flat_entries[0]).unwrap().fields);
-            assert_eq!(read.integrity(), Some("sha512-AA=="));
-            assert_eq!(read.tarball(), Some(URL));
             assert_eq!(
-                &pinned[read.range.clone()],
-                eol(format!(
-                    "\n      {{\n        integrity: sha512-AA==,\n        tarball: {URL},\n      }}"
-                ))
-            );
-            // The entry after it is still read.
-            assert_eq!(
-                resolution(&entries_of_pinned[1]).unwrap().integrity(),
-                Some("sha512-BB==")
-            );
-
-            assert_eq!(
-                splice(&pinned, &read, &read.rewrite("sha512-AA==", URL)),
-                pinned
-            );
-            assert_eq!(splice(&pinned, &read, &read.restore("sha512-UP==")), bare);
-            let entries_of_bare = entries(&bare);
-            let read = resolution(&entries_of_bare[0]).expect("the restored map");
-            assert_eq!(read.fields, [("integrity", "sha512-UP==")]);
-            assert_eq!(
-                splice(&bare, &read, &read.rewrite("sha512-AA==", URL)),
-                pinned
+                reflowed_resolution(&entries(&bare)[0]),
+                Some((Some("sha512-UP=="), None))
             );
         }
-    }
-
-    /// Any flow map on the lines under the key reads the same, whatever
-    /// its line breaks, quotes and last comma; a rewrite puts it in
-    /// Prettier's layout at the indentation of its opening brace.
-    #[test]
-    fn resolution_reads_other_layouts_of_a_reflowed_map() {
+        // Other line breaks, quotes and no comma after the last field.
         let lock = lock_with(&format!(
-            "    resolution:\n        {{ integrity: \"sha512-AA==\",\n          tarball: '{URL}',\n          \
+            "    resolution:\n        {{ integrity: \"sha512-AA==\",\n          tarball: '{TARBALL}',\n          \
              type: x }}\n"
         ));
-        let entries = entries(&lock);
-        let read = resolution(&entries[0]).expect("the map");
-        assert_eq!(read.integrity(), Some("sha512-AA=="));
-        assert_eq!(read.tarball(), Some(URL));
         assert_eq!(
-            splice(&lock, &read, &read.restore("sha512-UP==")),
-            lock_with(
-                "    resolution:\n        {\n          integrity: sha512-UP==,\n          \
-                 type: x,\n        }\n"
-            )
+            reflowed_resolution(&entries(&lock)[0]),
+            Some((Some("sha512-AA=="), Some(TARBALL)))
         );
+        // A block map (lockfile 5.x) is not this layout either.
+        let lock = lock_with("    resolution:\n      integrity: sha512-AA==\n");
+        assert_eq!(reflowed_resolution(&entries(&lock)[0]), None);
+        assert!(resolution(&entries(&lock)[0]).is_some());
     }
 
     /// A map on the lines under the key that is not one flat flow map of
-    /// one-line fields is refused, as on the key line: nothing is guessed.
+    /// one-line `key: value` fields is refused: nothing is guessed.
     #[test]
-    fn resolution_refuses_a_reflowed_map_it_cannot_read_whole() {
+    fn a_reflowed_map_that_cannot_be_read_whole_is_refused() {
         let refused = |lines: &str| {
             let lock = lock_with(&format!("    resolution:\n{lines}"));
-            assert!(resolution(&entries(&lock)[0]).is_none(), "{lines:?}");
+            assert_eq!(reflowed_resolution(&entries(&lock)[0]), None, "{lines:?}");
         };
         // A comment, on its own line or after a value.
         refused("      {\n        # pinned\n        integrity: sha512-AA==,\n      }\n");
@@ -718,6 +720,13 @@ mod tests {
         // A value that goes on over a line break, and a quote left open.
         refused("      {\n        integrity: sha512-AA==\n        tarball: x,\n      }\n");
         refused("      {\n        integrity: 'sha512-AA==,\n      }\n");
+        // What YAML reads as one key with no value, or as a plain scalar
+        // with a quote inside it.
+        refused("      {\n        integrity:sha512-AA==,\n      }\n");
+        refused(
+            "      {\n        integrity: sha512-AA==,\n        tarball: a'b, c: 'd,\n      }\n",
+        );
+        refused("      {\n        integrity: sha512'AA'==,\n      }\n");
         // More than the one comma YAML allows after the last field.
         refused("      {\n        integrity: sha512-AA==,,\n      }\n");
         refused("      {\n        ,\n      }\n");
@@ -728,23 +737,13 @@ mod tests {
         refused("      {\n        integrity: sha512-AA==,\n      }\n\n      tarball: x\n");
         // A brace no deeper than the key's own fields is not its value.
         refused("    {\n      integrity: sha512-AA==,\n    }\n");
-        refused("\t{\n        integrity: sha512-AA==,\n      }\n");
-
-        // The map on the key line is read as before: one line, no comma
-        // after its last field.
-        for (line, read) in [
-            ("{ integrity: sha512-AA== }", true),
-            ("{integrity: sha512-AA==,}", false),
-            ("{integrity: sha512-AA==,", false),
-            ("&a {integrity: sha512-AA==}", false),
-        ] {
-            let lock = lock_with(&format!("    resolution: {line}\n"));
-            assert_eq!(resolution(&entries(&lock)[0]).is_some(), read, "{line:?}");
-        }
-        // An anchor ahead of a map on the lines under the key.
+        // A second `resolution:` key, and a map that starts on the key line.
+        refused("      {\n        integrity: sha512-AA==,\n      }\n    resolution: {integrity: sha512-BB==}\n");
+        let lock = lock_with("    resolution: {\n        integrity: sha512-AA==,\n      }\n");
+        assert_eq!(reflowed_resolution(&entries(&lock)[0]), None);
         let lock =
             lock_with("    resolution: &a\n      {\n        integrity: sha512-AA==,\n      }\n");
-        assert!(resolution(&entries(&lock)[0]).is_none());
+        assert_eq!(reflowed_resolution(&entries(&lock)[0]), None);
     }
 
     /// Every spelling of `bundledDependencies:` real pnpm writes (block

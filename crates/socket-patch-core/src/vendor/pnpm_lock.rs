@@ -2849,11 +2849,10 @@ fn edit_packages<L: EditLines>(
             ctx.integrity, ctx.spec
         );
         // In sync: the entry is ours and resolves to this artifact, by the
-        // line this run writes or by a map the lock grammar reads as that
-        // line (a formatter re-flows a map this long onto the lines under
-        // its key, and pnpm installs from it, #2551).
+        // line this run writes or by that map as a formatter re-flows it
+        // onto the lines under its key, which pnpm installs from (#2551).
         let in_sync = original_lines.iter().any(|l| l == &expected_resolution)
-            || crate::formats::pnpm::fragment_resolution(&original_lines)
+            || crate::formats::pnpm::fragment_reflowed_resolution(&original_lines)
                 == Some((Some(ctx.integrity.to_string()), Some(ctx.spec.to_string())));
         if block.key == new_key && in_sync {
             return Ok(false); // (only the exact version moves: done)
