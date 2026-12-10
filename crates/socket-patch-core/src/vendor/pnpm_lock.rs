@@ -2848,8 +2848,15 @@ fn edit_packages<L: EditLines>(
             "    resolution: {{integrity: {}, tarball: {}}}",
             ctx.integrity, ctx.spec
         );
-        if block.key == new_key && original_lines.iter().any(|l| l == &expected_resolution) {
-            return Ok(false); // in sync (only the exact version moves: done)
+        // In sync: the entry is ours and resolves to this artifact, by the
+        // line this run writes or by a map the lock grammar reads as that
+        // line (a formatter re-flows a map this long onto the lines under
+        // its key, and pnpm installs from it, #2551).
+        let in_sync = original_lines.iter().any(|l| l == &expected_resolution)
+            || crate::formats::pnpm::fragment_resolution(&original_lines)
+                == Some((Some(ctx.integrity.to_string()), Some(ctx.spec.to_string())));
+        if block.key == new_key && in_sync {
+            return Ok(false); // (only the exact version moves: done)
         }
         // Rebuild the block (registry → ours, or stale-ours → current).
         let mut new_lines = Vec::with_capacity(original_lines.len() + 1);
