@@ -123,7 +123,7 @@ impl<'a> ProjectContext<'a> {
     /// still the project's: the calm skip of `apply`, the stale rule
     /// (`stale_patch::locked_releases`), a global scan's prune, and a
     /// project scan's prune and stale notice, which judge against what
-    /// the scan found and this set (`scanned_purls` in `run_scan`).
+    /// the scan found and this set (`scanned_purls` in `scan_project`).
     pub(crate) async fn lock_resolved(&self) -> HashSet<PurlKey> {
         let locks = self.locks().await;
         let platform_gems = self.gem_platform_only_purls().await;
