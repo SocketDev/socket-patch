@@ -185,6 +185,19 @@ fn patches_without_source<'m>(
 /// Mirror `src`'s files into `dst` by hardlink (copy fallback). Pre-seeds the
 /// overlay tempdir with everything already cached so only the gap downloads.
 async fn overlay_dir(src: &Path, dst: &Path) {
+    overlay_entries(src, dst, |_| true).await;
+}
+
+/// Whether a legacy-folder entry is named for a blob hash. The pipeline
+/// asks the mirror for nothing else, and the folder is the user's: with
+/// the manifest outside `.socket/` it is a directory of the project.
+fn is_blob_entry(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(socket_patch_core::patch::apply::is_valid_blob_hash)
+}
+
+/// [`overlay_dir`] for the files of `src` whose name `keep` accepts.
+async fn overlay_entries(src: &Path, dst: &Path, keep: impl Fn(&std::ffi::OsStr) -> bool) {
     let mut entries = match tokio::fs::read_dir(src).await {
         Ok(e) => e,
         Err(_) => return,
@@ -194,7 +207,7 @@ async fn overlay_dir(src: &Path, dst: &Path) {
             Ok(t) => t,
             Err(_) => continue,
         };
-        if !file_type.is_file() {
+        if !file_type.is_file() || !keep(&entry.file_name()) {
             continue;
         }
         let from = entry.path();
@@ -283,6 +296,18 @@ pub(crate) async fn stage_patch_sources(
         .await
         .map_err(|e| e.to_string())?;
     overlay_dir(&socket_blobs_path, &staged.blobs).await;
+    // The legacy folder is mirrored beside the staged blobs, as it sits
+    // beside the cache: that is where the pipeline looks for content an
+    // earlier patch wrote (`PatchSources::legacy_blobs_path`). An entry
+    // that could not be mirrored vouches for nothing, and the file it
+    // would have vouched for is refused as a local edit.
+    let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
+    if legacy_dir_exists(&legacy_dir).await {
+        let mirror = staged.blobs.with_file_name(LEGACY_BLOBS_DIR);
+        if tokio::fs::create_dir(&mirror).await.is_ok() {
+            overlay_entries(&legacy_dir, &mirror, is_blob_entry).await;
+        }
+    }
 
     // The first point this run needs the network: the client's advisories
     // print here, ahead of the status line, and not at all on a run that
@@ -666,6 +691,29 @@ mod tests {
             "proof the copy arm ran: only a write-through-the-link copy \
              creates the link target"
         );
+    }
+
+    /// The legacy folder's mirror takes the entries named for a blob hash
+    /// and leaves the rest of the folder where it is.
+    #[tokio::test]
+    async fn the_legacy_mirror_takes_only_entries_named_for_a_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("blob");
+        let dst = tmp.path().join("mirror");
+        std::fs::create_dir_all(src.join("b".repeat(64))).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join(HASH), b"a patch file").unwrap();
+        std::fs::write(src.join("README.md"), b"not a patch file").unwrap();
+        std::fs::write(src.join(&HASH[..63]), b"not a blob name").unwrap();
+
+        overlay_entries(&src, &dst, is_blob_entry).await;
+
+        let mirrored: Vec<_> = std::fs::read_dir(&dst)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(mirrored, [HASH]);
+        assert_eq!(std::fs::read(dst.join(HASH)).unwrap(), b"a patch file");
     }
 }
 

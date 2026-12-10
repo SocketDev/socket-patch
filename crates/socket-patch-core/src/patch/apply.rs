@@ -62,9 +62,10 @@ pub enum MismatchPolicy {
     Strict,
     /// [`MismatchPolicy::Strict`], except content a Socket patch wrote
     /// earlier is overwritten like [`MismatchPolicy::Warn`]: a file whose
-    /// hash names a stored blob (`.socket/blobs/<afterHash>`) holds another
-    /// Socket patch's output, as after an update from one patch to a newer
-    /// one for the same release, so no local change is lost (the CLI default).
+    /// hash names a stored blob (`.socket/blobs/<afterHash>`, or an intact
+    /// entry of the legacy `.socket/blob/`) holds another Socket patch's
+    /// output, as after an update from one patch to a newer one for the
+    /// same release, so no local change is lost (the CLI default).
     SocketContent,
     /// [`MismatchPolicy::Warn`] PLUS missing pre-existing files are
     /// skipped instead of failing (`--force`).
@@ -100,6 +101,7 @@ impl AppliedVia {
 /// `blobs_path` is always required; `mem_blobs` is consulted first.
 #[derive(Debug, Clone, Copy)]
 pub struct PatchSources<'a> {
+    /// The blob directory: `.socket/blobs`, or a staged mirror of it.
     pub blobs_path: &'a Path,
     /// In-memory blob overlay (`afterHash` → patched bytes), consulted
     /// BEFORE the on-disk blob dir. The vendor flows stage their patch
@@ -109,6 +111,25 @@ pub struct PatchSources<'a> {
 }
 
 impl<'a> PatchSources<'a> {
+    /// The legacy blob folder that goes with `blobs_path`: its sibling
+    /// [`LEGACY_BLOBS_DIR`], as `.socket/blob` is to `.socket/blobs`.
+    /// `None` unless `blobs_path` is a directory named `blobs`, so a
+    /// caller that keeps its blobs in a bare temporary directory is never
+    /// answered from whatever sits beside that. A caller that stages
+    /// `blobs_path` elsewhere mirrors the folder beside it.
+    ///
+    /// Patched bytes are never read through this path (the caller hands
+    /// those over in `mem_blobs`); it only tells whether a file holds
+    /// what an earlier patch wrote (`is_socket_content`).
+    ///
+    /// [`LEGACY_BLOBS_DIR`]: crate::api::blob_fetcher::LEGACY_BLOBS_DIR
+    fn legacy_blobs_path(&self) -> Option<PathBuf> {
+        (self.blobs_path.file_name()? == "blobs").then(|| {
+            self.blobs_path
+                .with_file_name(crate::api::blob_fetcher::LEGACY_BLOBS_DIR)
+        })
+    }
+
     /// Construct a `PatchSources` that only knows about the on-disk
     /// per-file blob directory. All remaining callers are same-crate
     /// tests, hence the `cfg(test)` gate.
@@ -2925,15 +2946,35 @@ pub async fn gem_copy_holds_earlier_patch(
 
 /// Whether `hash` (a file's current content hash) names a blob Socket
 /// stored: content some Socket patch wrote, not a local edit.
+///
+/// Stored means anywhere a run reads patch files from: the in-memory
+/// blobs, `blobs_path`, or the legacy folder beside it
+/// ([`PatchSources::legacy_blobs_path`]). A project in the older commit
+/// layout holds an earlier patch's file only in that folder, and `apply`
+/// patched the tree from it, so a newer patch goes over that output as it
+/// does over one applied from `blobs_path`. The legacy entry counts on
+/// the terms a run reads it on ([`read_legacy_blob`]): a regular file,
+/// not a link, whose bytes hash to its name.
+///
+/// [`read_legacy_blob`]: crate::api::blob_fetcher::read_legacy_blob
 async fn is_socket_content(sources: &PatchSources<'_>, hash: Option<&str>) -> bool {
     let Some(hash) = hash.filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
         return false;
     };
-    sources.mem_blobs.is_some_and(|m| m.contains_key(hash))
+    if sources.mem_blobs.is_some_and(|m| m.contains_key(hash))
         || tokio::fs::symlink_metadata(sources.blobs_path.join(hash))
             .await
             .is_ok_and(|m| m.is_file())
+    {
+        return true;
+    }
+    match sources.legacy_blobs_path() {
+        Some(legacy) => crate::api::blob_fetcher::read_legacy_blob(&legacy, hash)
+            .await
+            .is_some(),
+        None => false,
+    }
 }
 
 /// The on-disk blob source — read `blobs_path/<hash>` fail-closed.
@@ -4123,6 +4164,97 @@ mod tests {
         let result = run().await;
         assert!(!result.success);
         assert_eq!(tokio::fs::read(&target).await.unwrap(), local);
+    }
+
+    /// The legacy folder beside `blobs_path` holds Socket content too: a
+    /// file an earlier patch wrote is overwritten when that folder holds
+    /// its bytes, and only then. An entry whose bytes are not the ones its
+    /// name says vouches for nothing.
+    #[tokio::test]
+    async fn socket_content_policy_knows_the_legacy_folder_beside_blobs() {
+        use crate::api::blob_fetcher::LEGACY_BLOBS_DIR;
+
+        let pkg_dir = tempfile::tempdir().unwrap();
+        let socket_dir = tempfile::tempdir().unwrap();
+        let blobs_dir = socket_dir.path().join("blobs");
+        let legacy_dir = socket_dir.path().join(LEGACY_BLOBS_DIR);
+        tokio::fs::create_dir(&blobs_dir).await.unwrap();
+        tokio::fs::create_dir(&legacy_dir).await.unwrap();
+        let patched = b"new socket patch";
+        let after_hash = compute_git_sha256_from_bytes(patched);
+        tokio::fs::write(blobs_dir.join(&after_hash), patched)
+            .await
+            .unwrap();
+        let previous = b"old socket patch";
+        tokio::fs::write(
+            legacy_dir.join(compute_git_sha256_from_bytes(previous)),
+            previous,
+        )
+        .await
+        .unwrap();
+        let torn = b"a local edit";
+        tokio::fs::write(
+            legacy_dir.join(compute_git_sha256_from_bytes(torn)),
+            b"not the bytes the name says",
+        )
+        .await
+        .unwrap();
+        let mut files = HashMap::new();
+        files.insert(
+            "index.js".to_string(),
+            PatchFileInfo {
+                before_hash: "aaaa".to_string(),
+                after_hash,
+                mode: None,
+            },
+        );
+        let target = pkg_dir.path().join("index.js");
+        let sources = PatchSources::blobs_only(&blobs_dir);
+        let run = || {
+            apply_package_patch(
+                crate::utils::repo_root::ReadScope::Workspace,
+                "pkg:npm/test@1.0.0",
+                pkg_dir.path(),
+                &files,
+                &sources,
+                false,
+                MismatchPolicy::SocketContent,
+            )
+        };
+
+        tokio::fs::write(&target, previous).await.unwrap();
+        let result = run().await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), patched);
+        let v = &result.files_verified[0];
+        assert!(
+            v.expected_hash.is_some() && v.current_hash != v.expected_hash,
+            "the overwrite keeps its warning signature"
+        );
+
+        tokio::fs::write(&target, torn).await.unwrap();
+        let result = run().await;
+        assert!(!result.success);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), torn);
+
+        // Only beside a directory named `blobs`: the same entry beside a
+        // blob directory of another name is not asked.
+        let bare = socket_dir.path().join("staged");
+        tokio::fs::rename(&blobs_dir, &bare).await.unwrap();
+        let sources = PatchSources::blobs_only(&bare);
+        tokio::fs::write(&target, previous).await.unwrap();
+        let result = apply_package_patch(
+            crate::utils::repo_root::ReadScope::Workspace,
+            "pkg:npm/test@1.0.0",
+            pkg_dir.path(),
+            &files,
+            &sources,
+            false,
+            MismatchPolicy::SocketContent,
+        )
+        .await;
+        assert!(!result.success);
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), previous);
     }
 
     /// beforeHash mismatch across the three policies: the DEFAULT (Warn)
