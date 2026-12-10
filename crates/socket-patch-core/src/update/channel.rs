@@ -15,6 +15,7 @@
 //! table-testable across platforms without touching process state.
 
 use crate::formats::yarn::berry_gates::{YARNRC, YARN_LOCK};
+use crate::vendor::common::read_package_json;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -543,12 +544,6 @@ fn yarn_lock_head(dir: &Path) -> Option<String> {
     let mut head = Vec::new();
     file.take(4096).read_to_end(&mut head).ok()?;
     Some(String::from_utf8_lossy(&head).into_owned())
-}
-
-/// The parsed `package.json` in `dir`, if it reads as JSON.
-fn read_package_json(dir: &Path) -> Option<serde_json::Value> {
-    let text = crate::utils::fs::read_regular_to_string_sync(&dir.join("package.json")).ok()?;
-    serde_json::from_str(crate::formats::text::strip_bom(&text)).ok()
 }
 
 /// Whether a `package.json` declares workspaces: its `workspaces` field
