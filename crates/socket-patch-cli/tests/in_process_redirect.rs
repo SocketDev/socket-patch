@@ -5456,17 +5456,39 @@ async fn cargo_transitive_only_crate_is_refused_loudly_and_not_attested() {
             && detail.contains("--mode vendored"),
         "{detail}"
     );
-    // Vendored mode is the only remedy that works. The warning used to add
-    // "or declare it directly and re-run"; a user who did was refused again
-    // (`redirect_cargo_transitive_dependents`), because the crate that pulls
-    // cfg-if in still depends on it (#2659).
+    // The warning names the crate that pulls cfg-if in, and vendored mode
+    // as the only remedy. It used to add "or declare it directly and
+    // re-run" (#2659).
     assert!(
-        !detail.contains("declare it directly") && !detail.contains("re-run"),
-        "the warning names a remedy the next scan refuses: {detail}"
+        detail.contains("a pin would not reach log 0.4.20 (registry)")
+            && !detail.contains("or declare it directly"),
+        "{detail}"
     );
     assert_eq!(
         std::fs::read(tmp.path().join("Cargo.lock")).unwrap(),
         lock_before
+    );
+
+    // What that remedy led to: with cfg-if declared, the scan refuses it
+    // again, because log still depends on it.
+    let mut declared = String::from_utf8(toml_before).unwrap();
+    declared.push_str("cfg-if = \"1.0.0\"\n");
+    std::fs::write(tmp.path().join("Cargo.toml"), &declared).unwrap();
+    let env = run_redirect_subprocess(tmp.path(), &server.uri());
+    assert_eq!(vlt_hosted_common::redirected(&env), 0, "{env}");
+    let codes: Vec<&str> = env["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["code"].as_str())
+        .collect();
+    assert!(
+        codes.contains(&"redirect_cargo_transitive_dependents"),
+        "{env}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Cargo.toml")).unwrap(),
+        declared
     );
 }
 
