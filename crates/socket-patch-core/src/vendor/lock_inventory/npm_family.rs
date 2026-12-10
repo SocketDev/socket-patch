@@ -18,7 +18,9 @@ use super::bun::{
 };
 #[cfg(test)]
 use super::dedup_prefer_integrity;
-use super::npm::{invalid_package_lock_in, inventory_package_lock_in};
+use super::npm::{
+    invalid_package_lock_in, inventory_package_lock_in, package_lock_bundled_purls_in,
+};
 use super::pnpm::{
     inventory_pnpm_lock_in, inventory_pnpm_lock_rel_in, inventory_pnpm_member_locks_in,
     inventory_rush_pnpm_locks_in, is_rush,
@@ -264,6 +266,27 @@ async fn inventory_npm_router_lock_raw_in(
         NpmLockFlavor::RushPnpm => None,
     };
     Ok(raw.map(|raw| (flavor, guard_npm(raw))))
+}
+
+/// The releases the project's npm lock names only as copies a dependency
+/// bundles (`"inBundle": true` beneath a package that lists them in
+/// `bundleDependencies`), which [`inventory_npm_lock`] leaves out. The lock
+/// resolves them all the same: such a copy is on disk whenever its
+/// bundling package is installed, and a record for it is not lost while
+/// the lock names it (a devDependency's bundle under `npm ci --omit=dev`).
+/// What asks whether the locks still resolve a release adds these to the
+/// inventory, as it adds the gems of `gem_platform_only_purls_in`.
+///
+/// Only from the lock the router reads: a `package-lock.json` left beside
+/// another manager's lock installs nothing. Empty for every other lock
+/// family. Bun's and Yarn classic's locks list a bundled copy as an entry of its
+/// own, which the inventory holds, and pnpm's names a bundle without its
+/// version, so there is no release to add.
+pub async fn npm_bundled_purls_in(view: &ProjectView<'_>) -> Vec<String> {
+    match inventory_npm_router_lock_raw_in(view).await {
+        Ok(Some((NpmLockFlavor::PackageLock, _))) => package_lock_bundled_purls_in(view).await,
+        _ => Vec::new(),
+    }
 }
 
 /// The live sibling lock a version-refused root `pnpm-lock.yaml` may be
