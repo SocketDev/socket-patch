@@ -1786,7 +1786,12 @@ the model is **not uniform** today:
   *Gem install roots (a refinement of "cwd-only", not an exception to the one-project model):* the
   crawler probes the project's Bundler install roots in **bundler's own precedence order** — the app
   config file's `BUNDLE_PATH:` (`$BUNDLE_APP_CONFIG/config`, else `<cwd>/.bundle/config` — what
-  `bundle config set --local path` records), then the **`BUNDLE_PATH` environment variable**, then the
+  `bundle config set --local path` records), then the **`BUNDLE_PATH` environment variable** (only
+  when the environment is the tier Bundler reads the path from: an app config that sets `path`,
+  `path.system` or `disable_shared_gems`, even to an empty or false value, shadows it, and the gem
+  home it names is then not the project's — not crawled, not judged by `vex` or the hosted
+  stale-install check, not written by `apply`; the one exception is a value naming the same root as
+  an app-config path the containment rule below skipped), then the
   **standalone `<cwd>/bundle`** tree when it holds `bundle/bundler/setup.rb` (what `bundle install
   --standalone` writes and the app loads; bundler 4 records no config for it), then **`<cwd>/.bundle`**
   when no Bundler tier sets a path or a truthy `path.system` (Bundler's base path under

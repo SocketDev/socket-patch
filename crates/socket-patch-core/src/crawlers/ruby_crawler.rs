@@ -397,7 +397,9 @@ impl RubyCrawler {
     /// 2. `$BUNDLE_PATH` — bundler's explicit install root (a relative
     ///    value resolves against the project root, matching
     ///    `Bundler.bundle_path`; a leading `~` expands against home).
-    ///    Trusted as-is: it is the user's own environment.
+    ///    Trusted as-is: it is the user's own environment. Only when the
+    ///    env tier decides the path: an app config that sets `path`,
+    ///    `path.system` or `disable_shared_gems` shadows it (#2531).
     /// 3. `<cwd>/bundle` when it holds `bundler/setup.rb` — the tree
     ///    `bundle install --standalone` writes and the app loads through
     ///    that script. Bundler 2 also recorded it as `BUNDLE_PATH:
@@ -535,8 +537,30 @@ impl RubyCrawler {
                     }
                 }
             }
-            if let Some(v) = bundle_path_env.filter(|v| !v.is_empty() && !uses_system_gems) {
-                roots.push(resolve_bundle_path(cwd, Path::new(v), home));
+            // The env `BUNDLE_PATH` is Bundler's install root only when
+            // the env tier is the deciding one. A `path`, `path.system` or
+            // `disable_shared_gems` in the app config shadows it (even an
+            // empty or false one), and the gem home it names is then one
+            // this project never loads: a Docker image's
+            // `ENV BUNDLE_PATH=/gems` under `bundle config set --local path
+            // vendor/bundle`. Read as a store, its upstream copy fails
+            // `vex` and the hosted stale-install check for good, and agent
+            // `apply` writes a home that only other projects load (#2531).
+            //
+            // One shadowed value still counts: the root the app config
+            // itself names. That is how the user vouches for a config path
+            // the containment guard refused
+            // ([`config_path_ignored_warning`] names it as the remedy), and
+            // Bundler installs there.
+            let env_decides = path_tier
+                .as_ref()
+                .is_some_and(|(level, _)| *level == BundlerPathLevel::Env);
+            if let Some(root) = bundle_path_env
+                .filter(|v| !v.is_empty() && !uses_system_gems)
+                .map(|v| resolve_bundle_path(cwd, Path::new(v), home))
+                .filter(|root| env_decides || skipped_config_root.as_ref() == Some(root))
+            {
+                roots.push(root);
             }
             let standalone_root = cwd.join("bundle");
             if is_file(&standalone_root.join("bundler").join("setup.rb")).await {
@@ -4082,7 +4106,19 @@ mod tests {
         )
         .await;
         assert!(discovery.stores.is_empty(), "{:?}", discovery.stores);
-        assert_eq!(discovery.skipped_config_root, Some(outside));
+        assert_eq!(discovery.skipped_config_root, Some(outside.clone()));
+
+        // An env `BUNDLE_PATH` naming the refused root is the user vouching
+        // for it (the remedy the refusal's warning names): a store again.
+        let vouched = RubyCrawler::discover_bundle_stores_with_env(
+            &root,
+            Some(outside.as_os_str()),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(vouched.stores, vec![outside_store.clone()]);
 
         let crawler = RubyCrawler::new();
         let options = CrawlerOptions {

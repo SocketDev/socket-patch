@@ -298,6 +298,55 @@ fn explicit_path_leaves_the_gem_env_home_copy_alone() {
     assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
 }
 
+/// `bundle config set --local path vendor/gems` on a machine that exports
+/// `BUNDLE_PATH` (a Docker image's `ENV BUNDLE_PATH=/gems`): Bundler reads
+/// the app config first and never loads the environment's gem home for
+/// this project. Only the copy under the config's path is written and
+/// checked; the environment's copy is other projects' (#2531).
+#[test]
+fn app_config_path_leaves_the_shadowed_env_bundle_path_copy_alone() {
+    let fx = build_fixture(Store::Explicit, Home::Installed, ORIGINAL, QUALIFIED_PURL);
+    let root = fx.project.path();
+    let env_file = fx.store_file.as_ref().unwrap();
+    std::fs::create_dir_all(root.join(".bundle")).unwrap();
+    std::fs::write(
+        root.join(".bundle").join("config"),
+        "---\nBUNDLE_PATH: \"vendor/gems\"\n",
+    )
+    .unwrap();
+    let config_file = stage_copy(&root.join("vendor").join("gems"), ORIGINAL);
+
+    let (code, stdout, stderr) = run_apply(&fx, &["--json"]);
+    let env = parse_env(&stdout);
+    assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+    assert_eq!(env["summary"]["applied"], 1, "envelope: {env}");
+    assert_eq!(
+        std::fs::read(&config_file).unwrap(),
+        patched_bytes(),
+        "the copy under the app config's path must be patched"
+    );
+    assert_eq!(
+        std::fs::read(env_file).unwrap(),
+        ORIGINAL,
+        "the copy in the shadowed BUNDLE_PATH home must be left untouched"
+    );
+    assert_eq!(std::fs::read(&fx.home_file).unwrap(), ORIGINAL);
+    assert!(
+        !stdout.contains(&fx.bundle_path.as_ref().unwrap().display().to_string()),
+        "no event names the shadowed home.\nenvelope: {env}"
+    );
+
+    // The upstream copy left in the shadowed home does not put the
+    // project out of sync.
+    let (code, stdout, stderr) = run_apply(&fx, &["--check"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+
+    let (code, stdout, stderr) = run_command(&fx, &["rollback"], &["--json"]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(std::fs::read(&config_file).unwrap(), ORIGINAL);
+    assert_eq!(std::fs::read(env_file).unwrap(), ORIGINAL);
+}
+
 /// The human render of the same run: one patched package, one summary
 /// line, and no line about the home copy.
 #[test]
