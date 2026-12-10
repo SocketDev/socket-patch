@@ -121,7 +121,9 @@ impl<'a> ProjectContext<'a> {
     ///
     /// The one set behind every question of whether a record's release is
     /// still the project's: the calm skip of `apply`, the stale rule
-    /// (`stale_patch::locked_releases`) and the prunes of `scan`.
+    /// (`stale_patch::locked_releases`), a global scan's prune, and a
+    /// project scan's prune and stale notice, which judge against what
+    /// the scan found and this set (`scanned_purls` in `run_scan`).
     pub(crate) async fn lock_resolved(&self) -> HashSet<PurlKey> {
         let locks = self.locks().await;
         let platform_gems = self.gem_platform_only_purls().await;

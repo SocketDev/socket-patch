@@ -2746,24 +2746,37 @@ async fn scan_project(
     // included so a wiped node_modules does not prune them, and so are the
     // gems an agent run left out of the crawl above.
     //
-    // So is a copy a dependency of the project bundles. It has no place in
-    // the supplement above (no rewire reaches it, so no run asks about one
-    // that is not installed), and the npm lock names it all the same: its
-    // record is what patches it on the next install of its bundler. A
-    // global scan reads no project lock, and a crawl that skipped npm
-    // judges no npm record.
-    let npm_crawled =
-        crawl_scope.is_none_or(|only| only.iter().any(|name| name == Ecosystem::Npm.cli_name()));
-    let lock_bundled = if npm_crawled && !args.common.is_global() {
-        boxed(|| ctx.npm_bundled_purls()).await
-    } else {
+    // So is every release the project's lockfiles resolve: the set the
+    // calm skip of `apply` and the stale rule go by
+    // (`ProjectContext::lock_resolved`), so a record `apply` skips as
+    // lockfile-only is never one this run prunes or calls stale. The
+    // supplement above already put the ones with no installed copy in
+    // `all_crawled`, except a copy a dependency bundles: it has no place
+    // there (no rewire reaches it, so no run asks about one that is not
+    // installed), and the npm lock names it all the same. A global scan
+    // reads no project lock, and no crawl judges a lock entry of an
+    // ecosystem it skipped.
+    let lock_resolved: Vec<String> = if args.common.is_global() {
         Vec::new()
+    } else {
+        let in_crawl_scope = |purl: &str| {
+            crawl_scope.is_none_or(|only| {
+                Ecosystem::from_purl(purl)
+                    .is_some_and(|eco| only.iter().any(|name| name == eco.cli_name()))
+            })
+        };
+        boxed(|| ctx.lock_resolved())
+            .await
+            .into_iter()
+            .map(PurlKey::into_string)
+            .filter(|purl| in_crawl_scope(purl))
+            .collect()
     };
     let scanned_purls: HashSet<String> = all_crawled
         .iter()
         .map(|p| p.purl.clone())
         .chain(unloaded_gems)
-        .chain(lock_bundled)
+        .chain(lock_resolved)
         .collect();
 
     // Vendor-ledger purl keys, shared by the prune exemption (a vendored
