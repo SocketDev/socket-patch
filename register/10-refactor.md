@@ -3,15 +3,15 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-10 · 176 charter runs · `main` at 955992f._
+_Updated 2026-12-10 · 177 charter runs · `main` at 19f77cf._
 
 ### In flight
 | PR | Issue | State |
 |---|---|---|
-| #2636 | #2615 | ready, approved |
 | #2656 | #2610 | ready |
+| #2660 | #2652 | ready |
 
-**Next PR:** #2572, #2590, #2591, #2578 to #2580, #2562 with #2331, #2557, #2552, #2551, #2554 with #2479, #2555, #2573, #2538, #2542, #2546, #2532, #2543, #2549, #2550, #2525 to #2527, #2519, #2513, #2516, #2536, #2537, #2450, #2547 and #2413's second point, #2348 (Cargo, Go, Composer), #2512, #2490 with #2489, #2494, #2498, #2501, #2503 to #2507, #2509, #2474, #2380, #2387, #2359, #2362, #2360, #2375, #2305, #2308, #2310, #2312, #2314, #2355, #2364, #2367, #2377, #2330, #2332, #2290, #2299, #2327 with #2334, #2318, #2351, #2321, #2286 with #2466 to #2469, #2472, #2477, #2315, #2336, #2337, #2345, #2339, #2349, #2361, #2630, #2629, #2637 and #2640 (after #2636), #2645, #2649, #2650, #2652, #2653, #2654. Then the low and test-only lists: entry 12-09 05:00Z. #2455. #2612. #2618. #2643. #2277, #2297, #2309, #2340, #2347, #2366, #2475, #2480, #2496, #2523, #2541, #2561, #2577, #2601, #2635 and #2657 await an answer. Contract sentences for #2393, #2396, #2427, #2453, #2458, #2598, #2583, #2576: due. #2592's old env pin unwind: unblocked. #2607: claimed elsewhere. #2623: see #2620 first.
+**Next PR:** #2572, #2590, #2591, #2578 to #2580, #2562 with #2331, #2557, #2552, #2551, #2554 with #2479, #2555, #2573, #2538, #2542, #2546, #2532, #2543, #2549, #2550, #2525 to #2527, #2519, #2513, #2516, #2536, #2537, #2450, #2547 and #2413's second point, #2348 (Cargo, Go, Composer), #2512, #2490 with #2489, #2494, #2498, #2501, #2503 to #2507, #2509, #2474, #2380, #2387, #2359, #2362, #2360, #2375, #2305, #2308, #2310, #2312, #2314, #2355, #2364, #2367, #2377, #2330, #2332, #2290, #2299, #2327 with #2334, #2318, #2351, #2321, #2286 with #2466 to #2469, #2472, #2477, #2315, #2336, #2337, #2345, #2339, #2349, #2361, #2630, #2629, #2637, #2640, #2645, #2649, #2650, #2653, #2654. Then the low and test-only lists: entry 12-09 05:00Z. #2455. #2612. #2618. #2643. #2277, #2297, #2309, #2340, #2347, #2366, #2475, #2480, #2496, #2523, #2541, #2561, #2577, #2601, #2635 and #2657 await an answer. Contract sentences for #2393, #2396, #2427, #2453, #2458, #2598, #2583, #2576: due. #2592's old env pin unwind: unblocked. #2607: claimed elsewhere. #2623: see #2620 first.
 
 ### Merged
 | PR | Fixed |
@@ -19,25 +19,25 @@ _Updated 2026-12-10 · 176 charter runs · `main` at 955992f._
 | 11 PRs, #2390 to #2461 | #2301 (cleanup deleted user files); #2378, #2382, #2404, #2403, #2381, #2439 (false `not_affected`); #2414 (a Go undo unpatched the build); #2413's workspace half; #2287, #2448 (printed credentials) |
 | #2564, #2567, #2571 | #2560 (unloaded gem copies patched, attested); #2539 (vendored npm prereleases misread); #2534 (false `not_affected`, Hatch) |
 | #2600, #2603, #2606 | #2598 (a paid patch replaced without paid access); #2583 (a live PyPI patch called stale); #2592 (a pinned pnpm config dependency) |
-| #2632, #2638 | #2576 (a false stale, a lockfile below); #2585 (a legacy-blob patch not replaced) |
+| #2632, #2638, #2636 | #2576 (a false stale, a lockfile below); #2585 (a legacy-blob patch not replaced); #2615 (a BOM hid a bundled copy) |
 
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
 | 193 leads, L01 to L526 | — | in the entries | rejected (190) or already fixed (L05, L11, L12) |
-| 28 leads, L04 to L432, and #2448 | — | named in the PRs | fixed (21 PRs, #2261 to #2638) |
-| L450, L459 | — | #2610, #2615 | in PR #2656, #2636 |
+| 29 leads, L04 to L459, and #2448 | — | named in the PRs | fixed (22 PRs, #2261 to #2638) |
+| L450, L523 | — | #2610, #2652 | in PR #2656, #2660 |
 | L528 | hosted, vendored: an installed bundled copy counted as not the project's | CLI `scan/mod.rs`, `in_project` | to verify |
 | 61 leads, L119 to L490 | — | in the entries | filed as comments, #905, #2312 to #2592 |
 | 56 leads, L08 to L439 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112 need a decision; the contract allows L27 to L29, L32, L35, L45. L130, L131: #2419 |
 | other leads, L06 to L527 | — | in the issues | filed #2259 to #2657; L22: #1910: in Next PR |
 
-Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter. #2614 fixed (#2617); L471 fixed (#2593); #2548 fixed (#2604), its rest is #2644 (in #2646, not the routine's). All open at 12-10 17Z seen.
+Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter. #2614 fixed (#2617); L471 fixed (#2593); #2548 fixed (#2604), its rest is #2644 (in #2646, not the routine's). All open at 12-10 19Z seen.
 
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| agent undo, prune, broken inputs, plain output; `--json`, `--silent`; hosted on 20 tools (undo, 7 registries, opt-outs, lock shapes), vendored 8; patch API failing, proxies, block pages; newer patches, patch ranking, tiers, withdrawn pins, lock pins; linked `.socket/` stores, installs, hard links; gems: native, refresh, added files, platform records, Gemfile readers, `gemspec`, `gems.rb`, lock sections, leftover copies, cache; copy each tool loads; VEX flags, product detection, PURLs, `--grype-config`, `--vex` after a failure; lock, drift flags, orders (berry, vlt, Rush), `--preserve-state`; version, range, tarball, jar readers; pnpm route cleanup, build approvals, overrides per reader, 10 maps, lock off, 7 and 8 locks, env doc; PyPI installs in place, editable; pip requirement files, directory, `pip freeze`; Go: env, directives, crawl scope, stale records, old graphs, `go.mod` edits, readers, pre-modules, pseudo-versions; undo, prune across scopes, caches, unread locks, absent ecosystems; Yarn 1 (git, link, file), berry, vlt shapes; a replaced patch in the `.socket/blob/` layout; npm 12 `allowScripts` per policy layer, install strategy; berry entry fields, mirror undo, its remedy, yarn 4.0 to 4.19; a bundled copy after a production install on npm, pnpm, Bun, Yarn 1 | 11-25 to 12-10 | 332b3e8 to 955992f | PRs, issues; rest clean |
+| agent undo, prune, broken inputs, plain output; `--json`, `--silent`; hosted on 20 tools (undo, 7 registries, opt-outs, lock shapes), vendored 8; patch API failing, proxies, block pages; newer patches, patch ranking, tiers, withdrawn pins, lock pins; linked `.socket/` stores, installs, hard links; gems: native, refresh, added files, platform records, Gemfile readers, `gemspec`, `gems.rb`, lock sections, leftover copies, cache; copy each tool loads; VEX flags, product detection, PURLs, `--grype-config`, `--vex` after a failure; lock, drift flags, orders (berry, vlt), `--preserve-state`; version, range, jar readers; pnpm route cleanup, build approvals, overrides per reader, 10 maps, lock off, 7 and 8 locks, env doc; PyPI installs in place, editable; pip requirement files, `pip freeze`; Go: env, directives, crawl scope, stale records, `go.mod` edits, readers, pseudo-versions; undo, prune across scopes, caches, unread locks, absent ecosystems; Yarn 1 (git, link, file), berry, vlt shapes; npm 12 `allowScripts` per policy layer, install strategy; berry entry fields, mirror undo, its checksum check per registry document, its remedy, yarn 4.0 to 4.19; a bundled copy after a production install on npm, pnpm, Bun, Yarn 1 | 11-25 to 12-10 | 332b3e8 to 19f77cf | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once, no `CARGO_TARGET_DIR`.
@@ -58,7 +58,7 @@ Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as f
 - Pick an area by a "not run" line no later entry ran, a header's or the contract's claim, new merges (`bughunt` issues first), a parser guessing what its caller holds, a rewired file's other readers, the project's own build, a flag or source file no entry names, kind of tool or arms a fix's `match` left out, one mode's warning, an old fix's twin, a merged fix of a filed issue; a repair's state, under each record; a success path twice, a lock-reading guard with no lock, a scope fix one directory up, a caller with less access. Probe each level of a rule in each store; a command's twin on one state, per scope; the bare command after a mode move; a rule's contract verbs, an everyday command and a refusal across backends; a port of a tool's matcher under each config layer and install strategy.
 - A narrower crawl is a prune hazard: run `scan --sync` and `apply --check` where only `main` finds a package, after a bump in each shared cache, over each unreadable lock, with one ecosystem absent, after a production install.
 - Before filing lock-reader drift, read `docs/design/lock-model-divergences.md`. Give each rewriter every source its tool writes, generated files, the tool's lock and regenerate, `--check` after each, in both modes. Follow a printed remedy to its end with the real tool, with and without a manifest, offline, verbatim after `--cwd`, in a checkout with a lock, in a tree whose projects read two stores, then the check again, into each mode it names, ask which file loads, rerun the refusing command, then an agent scan under another patch. Declare a dependency as `add` writes it and by tag, in a member and a dependency.
-- An issue's test may call what production does not. Hand-pin a lock as the tool writes it, integrity too. Run a rule fix's test through every writer of `Recorded`, and a stale-rule fix for a project below `--cwd`. Refetch the ledger before numbering leads.
+- An issue's test may call what production does not; its planned fix is a lead too (#2652's refused mirrors `main` restored). Hand-pin a lock as the tool writes it, integrity too. Run a rule fix's test through every writer of `Recorded`, and a stale-rule fix for a project below `--cwd`. Refetch the ledger before numbering leads.
 - Nothing pushed names a model (`Assisted-by: Claude Code`). Re-check PRs mid-run. `main` wants threads resolved. At the PR cap, run the open PRs' "Not run" rows on their builds (`git fetch origin pull/<n>/head:<name>`).
 - A check that reads more files: the crawl's own walk, then who installs each directory (`listing_workspace`).
 - A `PatchSources` field: 23 literals, one in `gem_ext.rs`. The apply overlay is a second copy of each blob store: run every row through a download. No rebuild during a full CLI run (`tail --pid`).
