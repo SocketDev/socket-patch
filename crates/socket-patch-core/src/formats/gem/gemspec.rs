@@ -510,8 +510,13 @@ pub(crate) struct LockedMerge {
     /// for none).
     pub(crate) stated: Vec<String>,
     /// The requirements of the entry that the line does not state: the
-    /// development dependency's.
+    /// development dependency's, as far as the entry tells them apart.
     pub(crate) merged: Vec<String>,
+    /// The entry lacks a requirement of the line, so the lock is behind
+    /// the Gemfile, and it still states more requirements than the line:
+    /// `merged` may hold what an earlier line stated, a development
+    /// dependency's requirements, or both.
+    pub(crate) behind: bool,
 }
 
 /// The development dependency on `name` that `lock` shows bundler 2.7+
@@ -520,13 +525,15 @@ pub(crate) struct LockedMerge {
 /// `dependencies`). `gemfile` and `lock` are the pair bundler wrote,
 /// before any pin. Bundler locks the union of the two requirement lists,
 /// so the merge shows as a `DEPENDENCIES` entry that states every
-/// requirement of the line and at least one more.
+/// requirement of the line and at least one more. An entry that lacks a
+/// requirement of the line was written for another Gemfile; one that
+/// still states more requirements than the line may hold a merge
+/// ([`LockedMerge::behind`]).
 ///
 /// `None` when nothing shows a merge: bundler < 2.7, no `gemspec`
 /// directive above the declaration, an entry with a `!` (a source pin, not
 /// what bundler made of the requirements), an entry that states what the
-/// line states, an entry that lacks a requirement of the line (the lock is
-/// behind the Gemfile and says nothing of it), or a line whose
+/// line states or no more requirements than it, or a line whose
 /// requirements are not literals on that one line. A development
 /// dependency with the line's own requirement leaves no trace in the lock
 /// and is not seen here.
@@ -546,7 +553,8 @@ pub(crate) fn merge_the_lock_shows(gemfile: &str, lock: &str, name: &str) -> Opt
         return None;
     }
     let (entry, locked) = locked_requirements(lock, name)?;
-    if !stated.iter().all(|req| locked.contains(req)) {
+    let behind = !stated.iter().all(|req| locked.contains(req));
+    if behind && locked.len() <= stated.len() {
         return None;
     }
     let merged: Vec<String> = locked
@@ -557,6 +565,7 @@ pub(crate) fn merge_the_lock_shows(gemfile: &str, lock: &str, name: &str) -> Opt
         entry,
         stated,
         merged,
+        behind,
     })
 }
 
@@ -595,7 +604,8 @@ fn declared_requirements(rest: &str, paren: bool) -> Option<Vec<String>> {
                 // A trailing comma: the declaration continues below.
                 return None;
             }
-            if option(arg).is_some() {
+            // `Rack::REQS` is a constant, not the option `Rack:`.
+            if option(arg).is_some_and(|(_, value)| !value.starts_with(':')) {
                 break;
             }
             let items = match arg.strip_prefix('[') {
@@ -1082,6 +1092,7 @@ mod tests {
             );
             shown.map(|m| {
                 assert_eq!(m.entry, entry);
+                assert!(!m.behind, "{rack} / {entry}");
                 (m.stated.join(", "), m.merged.join(", "))
             })
         };
@@ -1140,15 +1151,26 @@ mod tests {
                 "rack (>= 3.2.0.pre.rc1)",
                 None,
             ),
-            // A lock behind the Gemfile says nothing of a merge.
-            ("gem \"rack\", \"~> 3.2\"", "rack (~> 3.1, >= 3)", None),
+            // A lock behind the Gemfile that states no more requirements
+            // than the line says nothing of a merge.
+            ("gem \"rack\", \"~> 3.2\"", "rack (~> 3.1)", None),
             ("gem \"rack\", \"~> 3.2\"", "rack", None),
+            (
+                "gem \"rack\", \">= 3.2\", \"< 4\"",
+                "rack (>= 3.1, < 4)",
+                None,
+            ),
             // A source pin is not what bundler made of the requirements.
             ("gem \"rack\", \"~> 3.1\"", "rack (~> 3.1, >= 3)!", None),
             ("gem \"rack\"", "rack!", None),
             // Requirements that are not literals on the one line.
             ("gem \"rack\", RACK", "rack (~> 3.1, >= 3)", None),
             ("gem \"rack\", *RACK", "rack (~> 3.1, >= 3)", None),
+            (
+                "gem \"rack\", Rack::REQS, require: false",
+                "rack (~> 3.1, >= 0)",
+                None,
+            ),
             ("gem \"rack\", \"~> 3.1\",", "rack (~> 3.1, >= 3)", None),
             (
                 "gem \"rack\", \"~> 3.1\" if RUBY_VERSION >= \"3\"",
@@ -1169,6 +1191,31 @@ mod tests {
                 continue;
             }
             assert_eq!(shown(rack, entry), want, "{rack} / {entry}");
+        }
+
+        // A lock behind the Gemfile that states more requirements than the
+        // line may hold a merge.
+        for (rack, entry, rest) in [
+            (
+                "gem \"rack\", \"~> 3.2\"",
+                "rack (~> 3.1, >= 3)",
+                "~> 3.1, >= 3",
+            ),
+            (
+                "gem \"rack\", \"~> 3.2\"",
+                "rack (~> 3.1, >= 0)",
+                "~> 3.1, >= 0",
+            ),
+            (
+                "gem \"rack\", \">= 3.2\", \"< 4\"",
+                "rack (>= 3.1, >= 3, < 4)",
+                ">= 3.1, >= 3",
+            ),
+        ] {
+            let shown = merge_the_lock_shows(&gemfile(rack), &lock(entry), "rack")
+                .unwrap_or_else(|| panic!("{rack} / {entry}"));
+            assert!(shown.behind, "{rack} / {entry}");
+            assert_eq!(shown.merged.join(", "), rest, "{rack} / {entry}");
         }
 
         let merged = lock("rack (~> 3.1, >= 3)");

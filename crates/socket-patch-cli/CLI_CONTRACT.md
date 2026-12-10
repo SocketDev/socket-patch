@@ -2296,9 +2296,12 @@ worse, lets a warm cache silently serve unpatched bytes):
     does not rule it out. Or the text declares none and the lock's `DEPENDENCIES` entry for the
     gem (one without `!`) states every requirement of the `gem` line and at least one more: a
     dependency declared in a file the gemspec loads, or pushed onto `dependencies`, shows only
-    there. An entry that lacks a requirement of the line is a lock behind its Gemfile and shows
-    nothing. A development dependency declared outside the gemspec's text with the line's own
-    requirement leaves no trace in the lock and is not refused.
+    there. An entry that lacks a requirement of the line was written for an earlier Gemfile: when
+    it still states more requirements than the line, the refusal says the lock is behind the
+    Gemfile and names `bundle lock` first; otherwise it shows nothing. Not refused: a development
+    dependency declared outside the gemspec's text with the line's own requirement (no trace in
+    the lock), one on exactly the vendored version (the pin already states it), and a `gem` line
+    whose requirements are not string literals on that line (not compared with the lock).
   * **No credentials (NuGet).** The `nuget.config` snapshots are recorded without the config's
     credentials: everything inside `<packageSourceCredentials>` and `<apikeys>`, the `value` of an
     `<add>` whose key mentions a password, and the `user:secret` of a source URL are replaced by
