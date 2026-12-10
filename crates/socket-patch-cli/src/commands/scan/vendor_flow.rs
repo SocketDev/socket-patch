@@ -37,9 +37,7 @@ use crate::commands::lock_cli::lock_failure;
 use crate::commands::vendor::{
     note_classic_migration_risk, symlinked_wiring_warnings, track_outcomes_for_vendor,
 };
-use crate::commands::vendored_backend::{
-    records_manifest, ApplyRequest, ClosingLines, VendoredBackend,
-};
+use crate::commands::vendored_backend::{records_manifest, ApplyRequest, Closing, VendoredBackend};
 use crate::ecosystem_dispatch::NpmCrawlSnapshot;
 use crate::json_envelope::{
     Command as EnvelopeCommand, Envelope, EnvelopeError, PatchAction, PatchEvent, RunWarning,
@@ -524,9 +522,12 @@ pub(crate) struct VendorStep<'a> {
     /// name beside the ones it vendored.
     pub(crate) download_failures: Vec<socket_patch_core::telemetry::PatchOutcome>,
     pub(crate) telemetry_auth: &'a TelemetryAuth,
-    /// Lines for the human close to print under its summary line (see
-    /// [`VendoredBackend::with_closing_lines`]).
-    pub(crate) closing_lines: Option<&'a ClosingLines<'a>>,
+    /// What the step's human close takes from this run (see
+    /// [`VendoredBackend::with_closing`]): the lines under its summary
+    /// line, and how many packages the download phase failed or refused
+    /// a patch of (`DetachedDownload::failed_packages`), which the summary
+    /// line counts.
+    pub(crate) closing: Closing<'a>,
 }
 
 /// The one vendored-apply entry of `scan --mode vendored` (JSON and
@@ -558,7 +559,7 @@ async fn run_vendor_step(step: VendorStep<'_>) -> VendorStepResult {
         download_errors,
         download_failures,
         telemetry_auth,
-        closing_lines,
+        closing,
     } = step;
     // The records' patches, for the telemetry of a run whose events name
     // packages only.
@@ -573,7 +574,7 @@ async fn run_vendor_step(step: VendorStep<'_>) -> VendorStepResult {
         use_public_proxy,
         report_empty,
         prior,
-        closing_lines,
+        closing,
     )
     .await;
     match &outcome {
@@ -628,7 +629,7 @@ async fn vendor_under_lock(
     use_public_proxy: bool,
     report_empty: bool,
     prior: Option<&NpmCrawlSnapshot>,
-    closing_lines: Option<&ClosingLines<'_>>,
+    closing: Closing<'_>,
 ) -> VendorStepResult {
     let mut env = Envelope::new(EnvelopeCommand::Vendor);
     env.dry_run = common.dry_run;
@@ -661,7 +662,7 @@ async fn vendor_under_lock(
     // `scan --mode vendored` and `vendor` commit byte-identical artifacts.
     let service = common.vendor_service_config(Some(client), use_public_proxy);
     let applied = VendoredBackend::new(common, Some(&service))
-        .with_closing_lines(closing_lines)
+        .with_closing(closing)
         .apply(
             ApplyRequest {
                 manifest: &manifest,
@@ -937,6 +938,7 @@ async fn run_vendor_json_path(
     let download =
         boxed_download_patch_records(&selected, &params, api_client, HashMap::new(), prior).await;
     let download_failures = download.failed_outcomes();
+    let failed_before = download.failed_packages();
     let (dl_code, _, records) = download.into_envelope(env);
 
     // 2) The vendor engine, under the same lock as apply/vendor (a no-op
@@ -952,7 +954,10 @@ async fn run_vendor_json_path(
         download_errors: dl_code != 0,
         download_failures,
         telemetry_auth,
-        closing_lines: None,
+        closing: Closing {
+            lines: None,
+            failed_before,
+        },
     })
     .await
     {
@@ -1039,6 +1044,7 @@ async fn run_vendor_interactive_path(
     let download =
         boxed_download_patch_records(selected, params, api_client, prefetched, prior).await;
     let download_failures = download.failed_outcomes();
+    let failed_before = download.failed_packages();
     let (dl_code, records) = (download.code, download.records);
     // Patches the download phase could not get (it reported each one).
     let download_failed = download.failed as u64;
@@ -1077,7 +1083,10 @@ async fn run_vendor_interactive_path(
         download_errors: dl_code != 0,
         download_failures,
         telemetry_auth,
-        closing_lines: Some(&closing_lines),
+        closing: Closing {
+            lines: Some(&closing_lines),
+            failed_before,
+        },
     })
     .await
     {

@@ -3886,6 +3886,110 @@ async fn scan_vendor_gem_lock_refusal_is_reported_once_per_gem() {
     );
 }
 
+/// The closing line of a vendored scan counts a gem the lock check refused
+/// beside the gem the run vendored, as the `--json` summary of the same
+/// run does (#2589): the refusal is made before the vendor step, and the
+/// line said `Vendored 1 package.` over two patched gems and an exit of 1.
+#[tokio::test]
+async fn scan_vendor_gem_closing_line_counts_a_lock_refusal() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    const OTHER_PURL: &str = "pkg:gem/other-gem@2.0.0";
+    const OTHER_PATCH_PURL: &str = "pkg:gem/other-gem@2.0.0?platform=ruby";
+    // demo-gem is vendorable; other-gem is locked as its ruby gem beside a
+    // platform gem, which vendored mode refuses.
+    const LOCK: &str = "GEM\n  remote: https://rubygems.org/\n  specs:\n    demo-gem (1.0.0)\n    other-gem (2.0.0)\n    other-gem (2.0.0-x86_64-linux)\n\nPLATFORMS\n  ruby\n  x86_64-linux\n\nDEPENDENCIES\n  demo-gem (~> 1.0)\n  other-gem (= 2.0.0)\n\nBUNDLED WITH\n   4.1.1\n";
+    let project = || {
+        let fx = gem_fixture();
+        let gemfile = format!("{GEM_GEMFILE}gem \"other-gem\", \"2.0.0\"\n");
+        std::fs::write(fx.gemfile_path(), gemfile).unwrap();
+        std::fs::write(fx.lock_path(), LOCK).unwrap();
+        let home = fx.root().join("vendor/bundle/ruby/3.4.0");
+        std::fs::create_dir_all(home.join("gems/other-gem-2.0.0/lib")).unwrap();
+        std::fs::write(home.join("gems/other-gem-2.0.0/lib/other_gem.rb"), GEM_ORIG).unwrap();
+        std::fs::write(
+            home.join("specifications/other-gem-2.0.0.gemspec"),
+            GEM_GEMSPEC
+                .replace("demo-gem", "other-gem")
+                .replace("1.0.0", "2.0.0"),
+        )
+        .unwrap();
+        fx
+    };
+
+    let mock = wiremock::MockServer::start().await;
+    let offer = |purl: &str, patch_purl: &str, uuid: &str| {
+        json!({
+            "purl": purl,
+            "patches": [{
+                "uuid": uuid,
+                "purl": patch_purl,
+                "tier": "free",
+                "cveIds": ["CVE-2026-0002"],
+                "ghsaIds": [],
+                "severity": "high",
+                "title": "gem vendor target"
+            }]
+        })
+    };
+    // Ahead of the one-gem discovery `mount_gem_patch_api` mounts. No view
+    // of other-gem's patch is mounted: a refused gem's is never asked for.
+    Mock::given(method("POST"))
+        .and(path("/v0/orgs/test-org/patches/batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "packages": [
+                offer(GEM_PURL, GEM_PURL_QUALIFIED, GEM_UUID),
+                offer(OTHER_PURL, OTHER_PATCH_PURL, GEM_UUID2),
+            ],
+            "canAccessPaidPatches": false,
+        })))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/v0/orgs/test-org/patches/by-package/pkg%3Agem%2Fother-gem%402.0.0",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "patches": [{
+                "uuid": GEM_UUID2,
+                "purl": OTHER_PATCH_PURL,
+                "publishedAt": "2026-01-01T00:00:00Z",
+                "description": "gem vendor patch",
+                "license": "MIT",
+                "tier": "free",
+                "vulnerabilities": {}
+            }],
+            "canAccessPaidPatches": false,
+        })))
+        .mount(&mock)
+        .await;
+    mount_gem_patch_api(&mock, GEM_PURL_QUALIFIED).await;
+    let uri = mock.uri();
+
+    let fx = project();
+    let (code, stdout, stderr) = run_cli(fx.root(), &scan_vendor_argv(fx.root(), &uri), &[]);
+    assert_eq!(code, 1, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "[error] {OTHER_PATCH_PURL} (platform_gem_unsupported)"
+        )),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Vendored 1 package; 1 failed.\n"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(fx.vendored_lib().exists(), "demo-gem is vendored");
+
+    // What `--json` reports for the same run, on a fresh project.
+    let fx = project();
+    let (code, env) = run_scan_vendor(fx.root(), &uri, &[]);
+    assert_eq!(code, 1, "{env:#}");
+    assert_eq!(env["summary"]["applied"], 1, "{env:#}");
+    assert_eq!(env["summary"]["failed"], 1, "{env:#}");
+}
+
 /// A gem `scan --mode vendored` run at patch A, then the bytes of the
 /// files that wiring owns: Gemfile, lock, ledger and the vendored lib.
 async fn gem_vendored_at_a() -> (GemFixture, [Vec<u8>; 4]) {
