@@ -34,6 +34,15 @@ pub(crate) struct NpmDist {
     pub node_gyp: bool,
 }
 
+impl NpmDist {
+    /// Whether `dist.integrity` holds `integrity`, one SRI hash.
+    fn carries_integrity(&self, integrity: &str) -> bool {
+        self.integrity
+            .as_deref()
+            .is_some_and(|s| s.split_whitespace().any(|v| v == integrity))
+    }
+}
+
 /// A Go module version's two go.sum hashes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GoSums {
@@ -257,11 +266,13 @@ pub(crate) struct UpstreamClient {
     permits: Semaphore,
     offline: bool,
     npm: RegistryCache<NpmDist>,
-    /// The upstream Berry checksums already checked, by (name, version, the
-    /// `dist.tarball` each was checked against): one run restores every
-    /// project below the root, and two of them can resolve a package
-    /// against different registries.
-    npm_berry: Mutex<HashMap<(String, String, String), Result<String, String>>>,
+    /// The patch service's upstream metadata of a version, checked for
+    /// shape: the checksum yarn berry writes for the registry archive, and
+    /// that archive's sha512 SRI.
+    npm_berry: Cache<(String, String)>,
+    /// Whether the default registry vouches for the archive that metadata
+    /// describes ([`Self::default_registry_vouches`]).
+    npm_berry_default: Cache<()>,
     cargo: Cache<String>,
     go: Cache<GoSums>,
     rubygems: Cache<String>,
@@ -289,6 +300,7 @@ impl UpstreamClient {
             offline,
             npm: Mutex::default(),
             npm_berry: Mutex::default(),
+            npm_berry_default: Mutex::default(),
             cargo: Mutex::default(),
             go: Mutex::default(),
             rubygems: Mutex::default(),
@@ -438,13 +450,13 @@ impl UpstreamClient {
 
     /// The checksum yarn berry writes for the registry archive of
     /// `name@version`: the one the patch service's upstream metadata
-    /// (`<origin>/upstream/npm/<uuid>.json`) supplies, once the registry
-    /// vouches for the archive that metadata describes. `dist` is the
-    /// version document the lock entry is rebuilt from, so the check asks
-    /// the registry the project resolves the package against and no other
-    /// (#2652). Its integrity is compared with the metadata's; a document
-    /// that does not carry that integrity has its `dist.tarball` downloaded
-    /// and checked against both.
+    /// supplies, once a registry vouches for the archive that metadata
+    /// describes. `dist` is the version document the lock entry is rebuilt
+    /// from. When it carries the metadata's integrity, the registry the
+    /// project resolves the package against has vouched, and no other is
+    /// asked (#2652). A document that does not carry it (a mirror that
+    /// drops `dist.integrity` or serves its own build) leaves the question
+    /// to the default registry, as before.
     pub(crate) async fn npm_berry_checksum(
         &self,
         uuid: &str,
@@ -456,7 +468,25 @@ impl UpstreamClient {
         if self.offline {
             return Err(OFFLINE.into());
         }
-        let key = (name.to_string(), version.to_string(), dist.tarball.clone());
+        let (checksum, integrity) = self.npm_berry_metadata(uuid, name, version, origin).await?;
+        if !dist.carries_integrity(&integrity) {
+            self.default_registry_vouches(name, version, &integrity)
+                .await?;
+        }
+        Ok(checksum)
+    }
+
+    /// The patch service's upstream metadata of `name@version`
+    /// (`<origin>/upstream/npm/<uuid>.json`): the checksum yarn berry
+    /// writes for the registry archive, and that archive's sha512 SRI.
+    async fn npm_berry_metadata(
+        &self,
+        uuid: &str,
+        name: &str,
+        version: &str,
+        origin: &str,
+    ) -> Result<(String, String), String> {
+        let key = (name.to_string(), version.to_string());
         if let Some(hit) = self.npm_berry.lock().await.get(&key) {
             return hit.clone();
         }
@@ -483,22 +513,31 @@ impl UpstreamClient {
             {
                 return Err("upstream checksum metadata has invalid SHA-512 integrity".into());
             }
-            if !dist
-                .integrity
-                .as_deref()
-                .is_some_and(|s| s.split_whitespace().any(|v| v == integrity))
-            {
+            Ok((checksum.to_string(), integrity.to_string()))
+        }
+        .await;
+        self.npm_berry.lock().await.insert(key, result.clone());
+        result
+    }
+
+    /// Whether the default registry's archive of `name@version` is the one
+    /// `integrity` (a sha512 SRI) describes: its version document says so,
+    /// or the archive that document advertises hashes to it.
+    async fn default_registry_vouches(
+        &self,
+        name: &str,
+        version: &str,
+        integrity: &str,
+    ) -> Result<(), String> {
+        let key = (name.to_string(), version.to_string());
+        if let Some(hit) = self.npm_berry_default.lock().await.get(&key) {
+            return hit.clone();
+        }
+        let result = async {
+            let dist = self.npm_dist(name, version).await?;
+            if !dist.carries_integrity(integrity) {
                 let bytes = self.download(&dist.tarball).await?;
-                // `integrity` is one well-formed sha512 (checked above), so
-                // the only failure is other bytes: a registry that serves
-                // its own build of the version.
-                crate::vendor::registry_fetch::verify_sri(&bytes, integrity).map_err(|_| {
-                    format!(
-                        "{} is not the archive the patch service's upstream checksum \
-                         describes (its sha512 is not {integrity})",
-                        crate::utils::redact::redact_url(&dist.tarball)
-                    )
-                })?;
+                crate::vendor::registry_fetch::verify_sri(&bytes, integrity)?;
                 if let Some(sri) = dist.integrity.as_deref() {
                     crate::vendor::registry_fetch::verify_sri(&bytes, sri)?;
                 } else if let Some(sha1) = dist.shasum.as_deref() {
@@ -509,10 +548,13 @@ impl UpstreamClient {
                     return Err("the registry supplied no archive integrity".into());
                 }
             }
-            Ok(checksum.to_string())
+            Ok(())
         }
         .await;
-        self.npm_berry.lock().await.insert(key, result.clone());
+        self.npm_berry_default
+            .lock()
+            .await
+            .insert(key, result.clone());
         result
     }
 
@@ -1300,7 +1342,9 @@ mod tests {
         }
     }
 
+    // The npm cache key reads `SOCKET_NPM_REGISTRY`, which serial tests set.
     #[tokio::test]
+    #[serial_test::serial]
     async fn berry_metadata_is_registry_anchored_without_repacking() {
         use base64::Engine as _;
         use sha2::Digest as _;
@@ -1334,6 +1378,10 @@ mod tests {
                 bin: Default::default(),
                 node_gyp: false,
             };
+            client.npm.lock().await.insert(
+                (npm_registry_base(), None, "left-pad".into(), "1.3.0".into()),
+                Ok(dist.clone()),
+            );
             for _ in 0..2 {
                 assert_eq!(
                     client
@@ -1346,13 +1394,17 @@ mod tests {
         }
     }
 
-    /// #2652: the check reads the version document it is handed and asks
-    /// no registry for another, and what one registry's document vouched
-    /// for is not reused for another registry's: a run restores every
-    /// project below the root, and two of them can resolve one package
-    /// against different registries.
+    /// #2652: a version document that carries the metadata's integrity
+    /// vouches by itself, so the registry the project resolves the package
+    /// against is the only one asked. A document that does not carry it (a
+    /// mirror that drops `dist.integrity`, or serves its own build) leaves
+    /// the question to the default registry, as before. Each document is
+    /// judged for itself: a run restores every project below the root, and
+    /// two of them can resolve one package against different registries.
+    // The npm cache key reads `SOCKET_NPM_REGISTRY`, which serial tests set.
     #[tokio::test]
-    async fn berry_metadata_is_checked_against_each_registry_document() {
+    #[serial_test::serial]
+    async fn berry_metadata_asks_the_default_registry_only_for_a_document_that_cannot_vouch() {
         use base64::Engine as _;
         use sha2::Digest as _;
         use wiremock::matchers::{method, path};
@@ -1370,40 +1422,66 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        // A second registry that serves other bytes for the same version.
-        Mock::given(method("GET"))
-            .and(path("/repacked/left-pad-1.3.0.tgz"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"repacked".as_slice()))
-            .mount(&server)
-            .await;
-        let dist = |tarball: &str, integrity: &str| NpmDist {
-            tarball: format!("{}{tarball}", server.uri()),
-            integrity: Some(integrity.to_string()),
-            shasum: None,
+        let document = |integrity: Option<&str>| NpmDist {
+            tarball: format!("{}/mirror/left-pad-1.3.0.tgz", server.uri()),
+            integrity: integrity.map(str::to_string),
+            shasum: Some("0".repeat(40)),
             bin: Default::default(),
             node_gyp: false,
         };
-        let client = UpstreamClient::new(false);
-        let same = dist("/mirror/left-pad-1.3.0.tgz", &integrity);
-        assert_eq!(
-            client
-                .npm_berry_checksum("uuid", "left-pad", "1.3.0", &same, &server.uri())
-                .await,
-            Ok(checksum),
-            "the document carries the metadata's integrity"
-        );
-        let other = dist("/repacked/left-pad-1.3.0.tgz", "sha512-other");
-        assert_eq!(
-            client
-                .npm_berry_checksum("uuid", "left-pad", "1.3.0", &other, &server.uri())
-                .await,
-            Err(format!(
-                "{}/repacked/left-pad-1.3.0.tgz is not the archive the patch service's \
-                 upstream checksum describes (its sha512 is not {integrity})",
-                server.uri()
-            )),
-            "a registry that serves other bytes is not vouched for by the first one's check"
-        );
+        let vouching = document(Some(&integrity));
+        let own_build = document(Some("sha512-other"));
+        let no_integrity = document(None);
+        const UNREACHABLE: &str = "the default registry cannot be reached";
+        for (default_registry, order) in [
+            // The default registry cannot be reached: only the document
+            // that vouches is restored, whichever is asked first.
+            (
+                Err(UNREACHABLE.to_string()),
+                [
+                    (&vouching, Ok(&checksum)),
+                    (&own_build, Err(UNREACHABLE)),
+                    (&no_integrity, Err(UNREACHABLE)),
+                    (&vouching, Ok(&checksum)),
+                ],
+            ),
+            (
+                Err(UNREACHABLE.to_string()),
+                [
+                    (&no_integrity, Err(UNREACHABLE)),
+                    (&vouching, Ok(&checksum)),
+                    (&own_build, Err(UNREACHABLE)),
+                    (&vouching, Ok(&checksum)),
+                ],
+            ),
+            // It can, and its document vouches: every document is restored.
+            (
+                Ok(vouching.clone()),
+                [
+                    (&own_build, Ok(&checksum)),
+                    (&no_integrity, Ok(&checksum)),
+                    (&vouching, Ok(&checksum)),
+                    (&own_build, Ok(&checksum)),
+                ],
+            ),
+        ] {
+            let client = UpstreamClient::new(false);
+            client.npm.lock().await.insert(
+                (npm_registry_base(), None, "left-pad".into(), "1.3.0".into()),
+                default_registry,
+            );
+            for (dist, want) in order {
+                assert_eq!(
+                    client
+                        .npm_berry_checksum("uuid", "left-pad", "1.3.0", dist, &server.uri())
+                        .await,
+                    want.cloned().map_err(str::to_string),
+                    "a document with the integrity {:?}",
+                    dist.integrity
+                );
+            }
+        }
+        // No tarball is read, and the metadata once per run.
         let asked: Vec<String> = server
             .received_requests()
             .await
@@ -1411,18 +1489,12 @@ mod tests {
             .iter()
             .map(|r| r.url.path().to_string())
             .collect();
-        assert_eq!(
-            asked,
-            [
-                "/upstream/npm/uuid.json",
-                "/upstream/npm/uuid.json",
-                "/repacked/left-pad-1.3.0.tgz"
-            ],
-            "no version document is read, and only the second registry's tarball"
-        );
+        assert_eq!(asked, ["/upstream/npm/uuid.json"; 3]);
     }
 
+    // The npm cache key reads `SOCKET_NPM_REGISTRY`, which serial tests set.
     #[tokio::test]
+    #[serial_test::serial]
     async fn berry_metadata_refuses_wrong_identity_integrity_and_unavailable_service() {
         use base64::Engine as _;
         use sha2::Digest as _;
@@ -1467,6 +1539,10 @@ mod tests {
                 bin: Default::default(),
                 node_gyp: false,
             };
+            client.npm.lock().await.insert(
+                (npm_registry_base(), None, "left-pad".into(), "1.3.0".into()),
+                Ok(dist.clone()),
+            );
             assert!(
                 client
                     .npm_berry_checksum("uuid", "left-pad", "1.3.0", &dist, &server.uri())
