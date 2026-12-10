@@ -145,6 +145,29 @@ async fn refresh_restored_gems(
 /// gem refresh had replaced installed copies with their upstream builds.
 pub(crate) const GEM_REFRESHED_UNRESTORED: &str = "upstream_gem_refreshed_restore_unwritten";
 
+/// The detail of [`GEM_REFRESHED_UNRESTORED`]. `half_applied` is the files
+/// a failed flush left in their restored state; the run's error names each
+/// of them, so this only stops short of saying that nothing was written.
+fn unrestored_detail(half_applied: &[String]) -> String {
+    const REMEDY: &str = "once the error above is dealt with, run the same command again to \
+                          finish the restore, or run `socket-patch scan` to put the patched gems \
+                          back";
+    if half_applied.is_empty() {
+        format!(
+            "the restored Gemfile and lock were not written, and the gems this run already \
+             replaced now hold their upstream builds while the project's files still pin the \
+             patched ones: {REMEDY}"
+        )
+    } else {
+        format!(
+            "the restore was only partly written ({} left in the restored state, see the error \
+             above), and the gems this run already replaced now hold their upstream builds: \
+             {REMEDY}",
+            half_applied.join(", ")
+        )
+    }
+}
+
 /// Report what [`refresh_restored_gems`] did. A human run prints what was
 /// refreshed as progress lines and gets ONE warning for the gems still on
 /// their patched build; `--json` carries a note per refreshed
@@ -160,24 +183,33 @@ pub(crate) const GEM_REFRESHED_UNRESTORED: &str = "upstream_gem_refreshed_restor
 /// the error is dealt with. The copies it left alone are not reported:
 /// they hold the build the pins name, and their remedy (remove the files,
 /// `bundle install`) is for a gem that is back on its upstream entry.
+///
+/// `half_applied` is the files a failed flush wrote and could not put back
+/// ([`RestoreOutcome::half_applied`]): the warning then does not say that
+/// nothing was written.
+///
+/// [`RestoreOutcome::half_applied`]: socket_patch_core::patch::redirect::upstream::RestoreOutcome::half_applied
 fn report_refreshed_gems(
     common: &GlobalArgs,
     refresh: crate::commands::gem_refresh::RestoreRefresh,
     restored: bool,
+    half_applied: &[String],
     out: &mut HostedLegOutcome,
 ) {
     use crate::commands::gem_refresh::Direction;
     use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
 
     let mut report = refresh.report;
+    // Whether or not the restore was then written: the archive is the
+    // upstream gem now, and the advisory calls it a patched one to delete.
+    out.warnings.retain(|(code, detail)| {
+        code != GEM_STALE_CACHE
+            || !refresh
+                .replaced_archives
+                .iter()
+                .any(|path| detail.contains(&path.display().to_string()))
+    });
     if restored {
-        out.warnings.retain(|(code, detail)| {
-            code != GEM_STALE_CACHE
-                || !refresh
-                    .replaced_archives
-                    .iter()
-                    .any(|path| detail.contains(&path.display().to_string()))
-        });
         out.refreshed_installs = refresh.refreshed_installs;
     } else {
         // A dry run replaced nothing, and its preview is of a restore the
@@ -189,15 +221,9 @@ fn report_refreshed_gems(
         report.warnings.retain(|(code, _)| *code == refreshed);
         report.summary = None;
         if !report.warnings.is_empty() {
-            report.warnings.push((
-                GEM_REFRESHED_UNRESTORED,
-                "the restored Gemfile and lock were not written, and the gems this run \
-                 already replaced now hold their upstream builds while the project's files \
-                 still pin the patched ones: once the error above is dealt with, run the same \
-                 command again to finish the restore, or run `socket-patch scan` to put the \
-                 patched gems back"
-                    .to_string(),
-            ));
+            report
+                .warnings
+                .push((GEM_REFRESHED_UNRESTORED, unrestored_detail(half_applied)));
         }
     }
     if common.json {
@@ -388,7 +414,13 @@ pub(crate) async fn run_hosted_leg(
     // After a failed flush: what it replaced under pins that are still
     // there.
     if let Some(refresh) = gem_refresh {
-        report_refreshed_gems(common, refresh, outcome.flush_error.is_none(), &mut out);
+        report_refreshed_gems(
+            common,
+            refresh,
+            outcome.flush_error.is_none(),
+            &outcome.half_applied,
+            &mut out,
+        );
     }
     let unwound: Vec<_> = vlt_targets
         .into_iter()
@@ -409,6 +441,34 @@ pub(crate) async fn run_hosted_leg(
 #[cfg(test)]
 mod tests {
     use super::patch_server_origins_of;
+
+    /// The warning of a restore that failed after the gem refresh says
+    /// "not written" only when no file was: a flush that could not put a
+    /// written file back names the files left restored instead.
+    #[test]
+    fn the_unrestored_warning_does_not_call_a_half_written_restore_unwritten() {
+        let unwritten = super::unrestored_detail(&[]);
+        assert!(unwritten.contains("were not written"), "{unwritten}");
+        assert!(
+            unwritten.contains("still pin the patched ones"),
+            "{unwritten}"
+        );
+        let half = super::unrestored_detail(&["Gemfile".to_string()]);
+        assert!(
+            !half.contains("not written") && !half.contains("still pin"),
+            "{half}"
+        );
+        assert!(
+            half.contains("Gemfile left in the restored state"),
+            "{half}"
+        );
+        for detail in [&unwritten, &half] {
+            assert!(
+                detail.contains("run the same command again to finish the restore"),
+                "{detail}"
+            );
+        }
+    }
 
     /// The list every reader recognizes hosted pins against: the patch
     /// server as given, the mirror as a mirror's base, and with a mirror

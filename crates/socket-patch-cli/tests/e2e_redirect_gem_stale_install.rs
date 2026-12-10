@@ -8451,6 +8451,14 @@ async fn hosted_unwind_refused_after_the_gem_refresh_says_what_it_replaced() {
         write_manifest_pair(&proj);
         let home = project_home(&proj);
         let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+        // An archive in Bundler's cache dir: the scan makes it the patched
+        // gem, and the unwind's refresh the upstream one again.
+        let committed = proj
+            .join("vendor")
+            .join("cache")
+            .join(format!("{DEP}-{DEP_VERSION}.gem"));
+        std::fs::create_dir_all(committed.parent().unwrap()).unwrap();
+        std::fs::write(&committed, &upstream).unwrap();
         Mock::given(method("GET"))
             .and(path(format!("/upstream/info/{DEP}")))
             .respond_with(ResponseTemplate::new(200).set_body_string(format!(
@@ -8511,6 +8519,14 @@ async fn hosted_unwind_refused_after_the_gem_refresh_says_what_it_replaced() {
             !format!("{stdout}{stderr}").contains("is back on its upstream registry entry")
                 && !format!("{stdout}{stderr}").contains("upstream_gem_stale_install"),
             "{command:?}: nothing was restored:\n{stdout}\n{stderr}"
+        );
+        // The archive the refresh replaced is not called a patched one
+        // either (the restore's own `upstream_gem_stale_cache`).
+        assert_eq!(std::fs::read(&committed).unwrap(), upstream, "{command:?}");
+        assert!(
+            !format!("{stdout}{stderr}").contains("upstream_gem_stale_cache")
+                && !format!("{stdout}{stderr}").contains("non-upstream"),
+            "{command:?}: no stale archive is left:\n{stdout}\n{stderr}"
         );
         if json {
             let env: serde_json::Value = serde_json::from_str(&stdout)
