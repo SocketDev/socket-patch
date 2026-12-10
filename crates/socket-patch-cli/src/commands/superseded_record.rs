@@ -22,6 +22,14 @@
 //! rule, so the check never calls a copy in sync that `apply` would patch
 //! or fail.
 //!
+//! A superseded record's patch files are not required either. The patch
+//! it names was replaced, so its files are often neither committed nor
+//! served any more, and the skip reads none of them: the staging gate
+//! (`fetch_stage`) lets such a record through without them
+//! ([`Superseded::among`]). A copy the record still applies to then fails
+//! for want of them, by name, with what puts it right
+//! ([`without_files_remedy`]).
+//!
 //! Maven records are left out: their copies are patched and checked by
 //! rules of their own.
 
@@ -95,17 +103,22 @@ pub(crate) fn superseded_by_hosted(
         .patches
         .iter()
         .filter_map(|(purl, record)| {
-            let pkg = PurlKey::new(purl);
-            let same: Vec<&HostedPin> = pins
-                .iter()
-                .filter(|pin| PurlKey::new(&pin.purl) == pkg)
-                .collect();
-            if same.iter().any(|pin| pin.uuid == record.uuid) {
-                return None;
-            }
-            same.first().map(|pin| (purl.clone(), pin.uuid.clone()))
+            wired_in_place_of(purl, &record.uuid, pins).map(|wired| (purl.clone(), wired))
         })
         .collect()
+}
+
+/// The hosted uuid `pins` wire in place of the record `purl` of patch
+/// `uuid`: the first pin of the same package release, when none of them
+/// carries `uuid`.
+fn wired_in_place_of(purl: &str, uuid: &str, pins: &[HostedPin]) -> Option<String> {
+    let pkg = PurlKey::new(purl);
+    let mut same = pins
+        .iter()
+        .filter(|pin| PurlKey::new(&pin.purl) == pkg)
+        .peekable();
+    let first = same.peek()?.uuid.clone();
+    (!same.any(|pin| pin.uuid == uuid)).then_some(first)
 }
 
 /// The text of the warning of the record `purl` skipped for `reason` (its
@@ -152,47 +165,76 @@ pub(crate) async fn unmatched_copy_holds_another_build(
     false
 }
 
+/// What to do about a copy a superseded record still applies to when the
+/// record's patch files could not be had: the sentence after its error.
+/// `wired` is the hosted patch the lockfiles install in its place.
+pub(crate) fn without_files_remedy(wired: &str) -> String {
+    format!(
+        "The lockfile wires the hosted patch {wired} for this package: installing the \
+         project's packages again replaces a copy the lockfile installs, and `socket-patch \
+         repair` downloads the recorded patch's files for any other"
+    )
+}
+
 /// Whether `result` failed in verification, before anything was written.
 pub(crate) fn failed_unwritten(result: &ApplyResult) -> bool {
     !result.success && result.files_patched.is_empty()
 }
 
 /// The manifest's superseded records, read from the project's lockfiles
-/// the first time a failure asks. A run with no such failure reads no
-/// lockfile for it.
+/// the first time a failure, or a record with no patch file, asks. A run
+/// with neither reads no lockfile for it.
 pub(crate) struct Superseded<'a> {
     common: &'a GlobalArgs,
-    /// Manifest key -> the hosted uuid wired in its place.
-    wired: Option<HashMap<String, String>>,
+    /// The hosted pins the project's lockfiles install, once read.
+    pins: Option<Vec<HostedPin>>,
 }
 
 impl<'a> Superseded<'a> {
     pub(crate) fn new(common: &'a GlobalArgs) -> Self {
-        Self {
-            common,
-            wired: None,
-        }
+        Self { common, pins: None }
     }
 
-    async fn wired(&mut self, manifest: &PatchManifest) -> &HashMap<String, String> {
-        if self.wired.is_none() {
+    async fn pins(&mut self) -> &[HostedPin] {
+        if self.pins.is_none() {
             // A global run targets no project, so it asks no lockfile.
-            let wired = if crate::commands::project_state_in_scope(self.common) {
-                let pins = Box::pin(crate::commands::hosted_inventory(
+            let pins = if crate::commands::project_state_in_scope(self.common) {
+                Box::pin(crate::commands::hosted_inventory(
                     self.common,
                     &self.common.project_root(),
                 ))
                 .await
                 // Only what a lock installs: leftover wiring that no lock
                 // installs any more (`stale`) supersedes nothing.
-                .pins;
-                superseded_by_hosted(manifest, &pins)
+                .pins
             } else {
-                HashMap::new()
+                Vec::new()
             };
-            self.wired = Some(wired);
+            self.pins = Some(pins);
         }
-        self.wired.as_ref().expect("set above")
+        self.pins.as_deref().expect("set above")
+    }
+
+    /// The records of `keys` (manifest keys) that a hosted pin superseded,
+    /// each with the uuid wired in its place. Never a Maven record, and
+    /// nothing in a global run. No lockfile is read for no key.
+    pub(crate) async fn among(
+        &mut self,
+        manifest: &PatchManifest,
+        keys: &[&str],
+    ) -> HashMap<String, String> {
+        let maven = |key: &&&str| Ecosystem::from_purl(key) == Some(Ecosystem::Maven);
+        let keys: Vec<&str> = keys.iter().filter(|key| !maven(key)).copied().collect();
+        if keys.is_empty() {
+            return HashMap::new();
+        }
+        let pins = self.pins().await;
+        keys.into_iter()
+            .filter_map(|key| {
+                let record = manifest.patches.get(key)?;
+                wired_in_place_of(key, &record.uuid, pins).map(|wired| (key.to_string(), wired))
+            })
+            .collect()
     }
 
     /// The skip of each of `keys` (records of `manifest`, one release's)
@@ -210,7 +252,7 @@ impl<'a> Superseded<'a> {
         if keys.is_empty() || keys.iter().any(maven) {
             return Vec::new();
         }
-        let wired = self.wired(manifest).await;
+        let wired = self.among(manifest, keys).await;
         if !keys.iter().all(|key| wired.contains_key(*key)) {
             return Vec::new();
         }
@@ -254,6 +296,38 @@ mod tests {
         assert!(warning
             .detail
             .starts_with("pkg:gem/rack@3.1.0?platform=ruby: the recorded patch is superseded"));
+    }
+
+    /// A pin of the release at another patch is wired in place of the
+    /// record, whatever qualifier the record's purl carries; a pin of the
+    /// record's own patch, of another release or of none is not.
+    #[test]
+    fn a_pin_of_the_release_at_another_patch_is_wired_in_place() {
+        let pin = |purl: &str, uuid: &str| HostedPin {
+            purl: purl.to_string(),
+            uuid: uuid.to_string(),
+            files: vec!["Gemfile.lock".to_string()],
+        };
+        let pins = [
+            pin("pkg:gem/rack@3.1.0", "bbbb"),
+            pin("pkg:gem/rack@3.1.0", "cccc"),
+        ];
+        let wired = |purl: &str, uuid: &str| wired_in_place_of(purl, uuid, &pins);
+        assert_eq!(wired("pkg:gem/rack@3.1.0", "aaaa").as_deref(), Some("bbbb"));
+        assert_eq!(
+            wired("pkg:gem/rack@3.1.0?platform=ruby", "aaaa").as_deref(),
+            Some("bbbb")
+        );
+        assert_eq!(wired("pkg:gem/rack@3.1.0", "cccc"), None, "its own patch");
+        assert_eq!(wired("pkg:gem/rack@3.1.1", "aaaa"), None, "another release");
+        assert_eq!(wired_in_place_of("pkg:gem/rack@3.1.0", "aaaa", &[]), None);
+    }
+
+    #[test]
+    fn the_remedy_ends_an_error_and_names_the_wired_patch() {
+        let remedy = without_files_remedy("bbbb");
+        assert!(remedy.starts_with("The lockfile wires the hosted patch bbbb "));
+        assert!(remedy.contains("`socket-patch repair`"));
     }
 
     fn info(before: &[u8], after: &[u8]) -> PatchFileInfo {

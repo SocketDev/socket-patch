@@ -377,7 +377,9 @@ socket-patch apply
 
 Once the required patch data is committed, `socket-patch apply --offline` works
 without downloading it again. `get <identifier> --save-only` records a patch without
-applying it. `apply` skips packages owned by the vendor ledger.
+applying it. `apply` skips packages owned by the vendor ledger and needs none of
+their patch files, so `apply --offline` works in a vendored project that commits no
+`.socket/blobs/`.
 
 Patch files are kept in `.socket/blobs/`. A project that has them committed under
 `.socket/blob/`, an older folder name, keeps working: `apply` reads the files it needs
@@ -393,7 +395,8 @@ that folder once `socket-patch apply --offline` runs without the warning. `repai
 copies the files of every record in the manifest, including a record whose package is
 vendored. That is the one case in which `repair` puts patch files in `.socket/blobs/`
 for a vendored package: it downloads none for it, because the committed artifact is
-the patch.
+the patch. `apply` reads such a record's files only in a `--global` run, which patches
+copies the project's vendored artifact does not cover.
 
 A project set up that long ago may also hold patches that Socket has since replaced.
 `socket-patch scan` updates those. It stores files only for the patches it replaces,

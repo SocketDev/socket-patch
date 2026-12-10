@@ -37,14 +37,14 @@ const SUPERSEDED: &str = "patch_superseded";
 /// The agent-mode record's patch (A).
 const RECORD_UUID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 /// The patch the lockfile wires (B).
-const WIRED_UUID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+pub(crate) const WIRED_UUID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const TOKEN: &str = "11111111-1111-4111-8111-111111111111";
 
 fn gem_a_patched() -> Vec<u8> {
     [GEM_PRISTINE, b"\n# SOCKET-PATCHED rack\n"].concat()
 }
 
-fn gem_b_patched() -> Vec<u8> {
+pub(crate) fn gem_b_patched() -> Vec<u8> {
     [GEM_PRISTINE, b"\n# SOCKET-PATCHED-V2 rack\n"].concat()
 }
 
@@ -52,7 +52,7 @@ fn gem_b_patched() -> Vec<u8> {
 /// `rack 3.1.0`: the Gemfile and lock name the patch registry, the
 /// manifest still holds the `?platform=ruby` record of patch A, and the
 /// project's own `vendor/bundle` holds `installed`. Returns the gem file.
-fn hosted_gem_project(root: &Path, wired: &str, installed: &[u8]) -> PathBuf {
+pub(crate) fn hosted_gem_project(root: &Path, wired: &str, installed: &[u8]) -> PathBuf {
     let file = install_gem(root, "rack-3.1.0", "lib/rack.rb", installed);
     let patched = gem_a_patched();
     write_manifest(

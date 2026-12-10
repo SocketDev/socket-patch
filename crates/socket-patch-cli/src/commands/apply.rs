@@ -4023,7 +4023,61 @@ async fn apply_patches_inner(
         .patches
         .retain(|purl, _| target_manifest_purls.contains(purl));
 
-    let staged = match stage_patch_sources(&args.common, &manifest, &socket_dir, client).await? {
+    // Vendor ownership wins for EVERY ecosystem: a purl recorded in
+    // `.socket/vendor/state.json` is managed by the explicit `vendor`
+    // action — apply must not re-patch its installed tree (or repoint a
+    // vendor-owned go `replace` back at `.socket/go-patches/`). Matchable
+    // by ledger key, resolved base purl, or qualifier-stripped key so
+    // release-variant manifest keys (pypi `?artifact_id=`…) hit too;
+    // unreadable state degrades to "nothing vendored" (fail-open), with
+    // the `vendor_state_unreadable` run warning (see `vendor_ownership`).
+    // The ledger owns the PROJECT's copies only: a global apply restores
+    // and patches the global copy even when the cwd project vendors the
+    // same purl (see `project_state_in_scope`), unless that copy is the
+    // project's own NuGet install (#489).
+    // Read before the staging, which must not ask for a vendor-owned
+    // record's files, and not at all for an empty scope.
+    let (vendored_purls, ledger_warning) = if partitioned.is_empty() {
+        (HashSet::new(), None)
+    } else {
+        vendor_ownership(&args.common).await
+    };
+    let (vendor_results, vendor_matched, vendored_bases) =
+        synthesize_vendor_owned_results(&target_manifest_purls, &vendored_purls);
+
+    // A record this run does not apply in place needs none of its patch
+    // files: the vendor-owned ones and, for an ecosystem with release
+    // variants, the siblings their base accounts for (see the loop). A
+    // vendored project commits its artifact, not `.socket/blobs/`, so
+    // staging them failed an `--offline` run that had nothing to apply and
+    // asked the server for them on every other.
+    let not_applied_in_place = |purl: &str| {
+        vendor_matched.contains(purl)
+            || (Ecosystem::from_purl(purl).is_some_and(|e| e.supports_release_variants())
+                && vendored_bases.contains(strip_purl_qualifiers(purl)))
+    };
+    let applied_in_place = (!vendor_matched.is_empty()).then(|| PatchManifest {
+        patches: manifest
+            .patches
+            .iter()
+            .filter(|(purl, _)| !not_applied_in_place(purl))
+            .map(|(purl, record)| (purl.clone(), record.clone()))
+            .collect(),
+        setup: manifest.setup.clone(),
+    });
+    // The records a lockfile-wired hosted patch superseded, read on the
+    // first record with no patch file or failure that such a patch's
+    // build would explain.
+    let mut superseded = Superseded::new(&args.common);
+    let staged = match stage_patch_sources(
+        &args.common,
+        applied_in_place.as_ref().unwrap_or(&manifest),
+        &socket_dir,
+        client,
+        Some(&mut superseded),
+    )
+    .await?
+    {
         StageOutcome::Ready(s) => s,
         StageOutcome::Unavailable => {
             return Ok(ApplyOutcome {
@@ -4032,14 +4086,18 @@ async fn apply_patches_inner(
                 unmatched: Vec::new(),
                 lockfile_only: HashSet::new(),
                 stale: Vec::new(),
-                run_warnings: vec![stage_failure_warning(args.common.offline)],
+                // Beside it, a ledger that could not be read: staging went
+                // by it, so it may be why a record's files were wanted.
+                run_warnings: std::iter::once(stage_failure_warning(args.common.offline))
+                    .chain(ledger_warning)
+                    .collect(),
                 fallback_skips: Vec::new(),
                 unreported: Vec::new(),
                 caveats: GemCaveats::default(),
                 targeted: target_manifest_purls.len(),
                 show_summary: false,
                 nuget: NugetNotes::default(),
-            })
+            });
         }
     };
 
@@ -4087,22 +4145,10 @@ async fn apply_patches_inner(
         });
     }
 
-    // Vendor ownership wins for EVERY ecosystem: a purl recorded in
-    // `.socket/vendor/state.json` is managed by the explicit `vendor`
-    // action — apply must not re-patch its installed tree (or repoint a
-    // vendor-owned go `replace` back at `.socket/go-patches/`). Matchable
-    // by ledger key, resolved base purl, or qualifier-stripped key so
-    // release-variant manifest keys (pypi `?artifact_id=`…) hit too;
-    // unreadable state degrades to "nothing vendored" (fail-open), with
-    // the `vendor_state_unreadable` run warning (see `vendor_ownership`).
-    // The ledger owns the PROJECT's copies only: a global apply restores
-    // and patches the global copy even when the cwd project vendors the
-    // same purl (see `project_state_in_scope`), unless that copy is the
-    // project's own NuGet install (#489).
-    let (vendored_purls, ledger_warning) = vendor_ownership(&args.common).await;
+    // The vendor-owned records (read before the staging above) are
+    // reported first, never attempted.
     let is_vendored = |p: &str| purl_keys_cover(&vendored_purls, p);
-    let (mut results, mut matched_manifest_purls, vendored_bases) =
-        synthesize_vendor_owned_results(&target_manifest_purls, &vendored_purls);
+    let (mut results, mut matched_manifest_purls) = (vendor_results, vendor_matched);
     results.extend(reconcile_failures);
 
     let crawler_options = args.common.crawler_options();
@@ -4162,9 +4208,6 @@ async fn apply_patches_inner(
     let mut fallback_skips: Vec<FallbackHomeSkip> = Vec::new();
     let mut unreported: Vec<(String, ApplyFailureCause)> = Vec::new();
     let mut caveats = GemCaveats::default();
-    // The records a lockfile-wired hosted patch superseded, read on the
-    // first failure that such a patch's build would explain.
-    let mut superseded = Superseded::new(&args.common);
     let mut nuget = NugetNotes::default();
     let mut go_pristine_mods: HashMap<String, PathBuf> = HashMap::new();
 
@@ -5188,6 +5231,72 @@ async fn apply_patches_inner(
             gem_bootsnap::clear_stale_load_path_cache(&args.common.cwd, &added).await
         {
             run_warnings.push(RunWarning::new(code, detail));
+        }
+    }
+
+    // A superseded record sat out the staging gate without its patch
+    // files (see `fetch_stage`). A dry run reads no patch file, so it
+    // would call a copy the record still applies to patchable: fail it
+    // for the file the write would not find.
+    if args.common.dry_run {
+        for result in results.iter_mut().filter(|r| r.success) {
+            let Some(record) = manifest.patches.get(&result.package_key) else {
+                continue;
+            };
+            let lacking = result
+                .files_verified
+                .iter()
+                .filter(|v| v.status == VerifyStatus::Ready && !v.permissions_only)
+                .find_map(|v| {
+                    let hash = &record.files.get(&v.file)?.after_hash;
+                    staged.lacks(hash).then(|| (v.file.clone(), hash.clone()))
+                });
+            if let Some((file, hash)) = lacking {
+                result.success = false;
+                result.cause = Some(ApplyFailureCause::BlobMissing);
+                let error = format!(
+                    "Cannot apply patch: {file} - Failed to read blob {hash}: it is not in \
+                     `.socket/blobs/` and could not be downloaded"
+                );
+                // Errors print even under --silent.
+                if args.prints_errors() {
+                    eprintln!("{}", format_patch_failure(&result.package_key, &error));
+                }
+                result.error = Some(error);
+                has_errors = true;
+            }
+        }
+    }
+
+    // A copy such a record still applies to failed for want of its patch
+    // files. Its error names a blob; say what puts the copy right.
+    let lacking: Vec<&str> = results
+        .iter()
+        .filter(|r| !r.success && r.cause == Some(ApplyFailureCause::BlobMissing))
+        .map(|r| r.package_key.as_str())
+        .collect();
+    if !lacking.is_empty() {
+        let wired = superseded.among(&manifest, &lacking).await;
+        let mut noted = HashSet::new();
+        for result in results.iter_mut().filter(|r| !r.success) {
+            if result.cause != Some(ApplyFailureCause::BlobMissing) {
+                continue;
+            }
+            let (Some(uuid), Some(error)) = (wired.get(&result.package_key), result.error.as_mut())
+            else {
+                continue;
+            };
+            let remedy = superseded_record::without_files_remedy(uuid);
+            // The copy's `Error:` line is printed already: the remedy
+            // follows it, once per record.
+            if args.prints_errors()
+                && !args.common.silent
+                && noted.insert(result.package_key.clone())
+            {
+                eprintln!("Note: {}: {remedy}", normalize_purl(&result.package_key));
+            }
+            error.push_str(". ");
+            error.push_str(&remedy);
         }
     }
 
