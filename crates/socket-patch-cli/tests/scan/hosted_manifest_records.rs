@@ -474,6 +474,36 @@ async fn an_unreadable_manifest_is_a_warning_and_keeps_its_bytes() {
     );
 }
 
+/// A manifest that is a symbolic link (one file several projects share)
+/// keeps its records and stays a link: the atomic rewrite would replace the
+/// link with a regular file and leave the records in its target.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_manifest_is_a_warning_and_stays_a_link() {
+    let server = hosted_api().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_npm_project(root, NAME);
+    let manifest = write_agent_state(root, &[(PURL, REPLACED_UUID)]);
+    let shared = root.join("shared-manifest.json");
+    std::fs::rename(&manifest, &shared).unwrap();
+    std::os::unix::fs::symlink("../shared-manifest.json", &manifest).unwrap();
+    let before = std::fs::read(&shared).unwrap();
+
+    let (code, doc) = scan_hosted_json(root, &server.uri(), ORIGIN, &[]);
+    assert_eq!(code, 0, "{doc:#}");
+    assert!(pinned(root), "{doc:#}");
+    assert_eq!(
+        warning_detail(&doc, CLEANUP_FAILED),
+        format!(
+            ".socket/manifest.json is a symbolic link; the records of {PURL} were left in place"
+        )
+    );
+    assert!(!all_codes(&doc).iter().any(|c| c == DROPPED), "{doc:#}");
+    assert!(manifest.is_symlink());
+    assert_eq!(std::fs::read(&shared).unwrap(), before);
+}
+
 /// The shape the Socket GitHub app runs: `--cwd` at the repository root
 /// and the project as a PATH. The project's own manifest loses the record;
 /// under the root, nothing changes but that file and the project's lock

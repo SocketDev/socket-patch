@@ -285,6 +285,15 @@ async fn drop_superseded_records(
     if dropped.is_empty() {
         return Dropped::default();
     }
+    // A symlinked manifest may be shared with other projects, and the
+    // atomic rewrite would replace the link with a regular file: it keeps
+    // its records, in a preview too.
+    if socket_patch_core::utils::fs::is_symlink(&manifest_path).await {
+        return failed(format!(
+            "{shown} is a symbolic link; the records of {} were left in place",
+            dropped.join(", ")
+        ));
+    }
     let mut emptied = dropped.len() == records.len();
     if !common.dry_run {
         // As JSON, not through the schema: the records that stay keep

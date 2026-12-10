@@ -187,13 +187,21 @@ pub async fn manifest_record_uuids(
 /// A manifest that is not a JSON object with a `patches` object is
 /// `InvalidData`, a missing one `NotFound`; a purl the manifest does not
 /// hold is ignored. The write is atomic and keeps the file's mode, as
-/// [`write_manifest`]'s.
+/// [`write_manifest`]'s. A manifest that is itself a symbolic link is
+/// `InvalidInput` and left as it is: the rename would replace the link with
+/// a regular file and leave the records in its target.
 pub async fn remove_manifest_records(
     path: impl AsRef<Path>,
     purls: &[String],
 ) -> Result<bool, std::io::Error> {
     let path = path.as_ref();
     let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    if crate::utils::fs::is_symlink(path).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the manifest is a symbolic link",
+        ));
+    }
     let Some((text, mut document)) = read_manifest_document(path).await? else {
         return Err(std::io::ErrorKind::NotFound.into());
     };
@@ -661,6 +669,24 @@ mod tests {
                 serde_json::to_string_pretty(&expected).unwrap()
             )
         );
+    }
+
+    /// A symlinked manifest is refused, not replaced by a regular file:
+    /// the link and its target keep their bytes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_manifest_records_refuses_a_symlinked_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shared.json");
+        let path = dir.path().join("manifest.json");
+        let text = "{\"patches\": {\"pkg:npm/a@1.0.0\": {\"uuid\": \"u-a\"}}}\n";
+        tokio::fs::write(&target, text).await.unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let gone = ["pkg:npm/a@1.0.0".to_string()];
+        let err = remove_manifest_records(&path, &gone).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(path.is_symlink());
+        assert_eq!(tokio::fs::read_to_string(&target).await.unwrap(), text);
     }
 
     #[tokio::test]
