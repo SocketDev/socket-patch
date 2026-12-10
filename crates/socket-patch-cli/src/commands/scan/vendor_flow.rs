@@ -524,8 +524,9 @@ pub(crate) struct VendorStep<'a> {
     pub(crate) telemetry_auth: &'a TelemetryAuth,
     /// What the step's human close takes from this run (see
     /// [`VendoredBackend::with_closing`]): the lines under its summary
-    /// line, and how many patches the download phase failed or refused
-    /// (`DetachedDownload::failed`), which the summary line counts.
+    /// line, and how many packages the download phase failed or refused
+    /// a patch of (`DetachedDownload::failed_packages`), which the summary
+    /// line counts.
     pub(crate) closing: Closing<'a>,
 }
 
@@ -937,7 +938,8 @@ async fn run_vendor_json_path(
     let download =
         boxed_download_patch_records(&selected, &params, api_client, HashMap::new(), prior).await;
     let download_failures = download.failed_outcomes();
-    let (dl_code, dl_failed, records) = download.into_envelope(env);
+    let failed_before = download.failed_packages();
+    let (dl_code, _, records) = download.into_envelope(env);
 
     // 2) The vendor engine, under the same lock as apply/vendor (a no-op
     //    that creates nothing when there is nothing to vendor).
@@ -954,7 +956,7 @@ async fn run_vendor_json_path(
         telemetry_auth,
         closing: Closing {
             lines: None,
-            failed_before: dl_failed as u32,
+            failed_before,
         },
     })
     .await
@@ -1042,6 +1044,7 @@ async fn run_vendor_interactive_path(
     let download =
         boxed_download_patch_records(selected, params, api_client, prefetched, prior).await;
     let download_failures = download.failed_outcomes();
+    let failed_before = download.failed_packages();
     let (dl_code, records) = (download.code, download.records);
     // Patches the download phase could not get (it reported each one).
     let download_failed = download.failed as u64;
@@ -1082,7 +1085,7 @@ async fn run_vendor_interactive_path(
         telemetry_auth,
         closing: Closing {
             lines: Some(&closing_lines),
-            failed_before: download_failed as u32,
+            failed_before,
         },
     })
     .await

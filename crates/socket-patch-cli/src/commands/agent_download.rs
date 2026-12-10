@@ -1747,6 +1747,21 @@ impl DetachedDownload {
         )
     }
 
+    /// How many packages the phase failed a patch of: what the vendor
+    /// step's summary line, which counts packages, adds to its own
+    /// failures. Several failed patches of one release (a gem's platform
+    /// builds, a PyPI release's distributions) are one package.
+    pub(crate) fn failed_packages(&self) -> u32 {
+        let packages: std::collections::HashSet<&str> = self
+            .events
+            .iter()
+            .filter(|event| event.action == EventAction::Failed)
+            .filter_map(|event| event.purl.as_deref())
+            .map(socket_patch_core::utils::purl::strip_purl_qualifiers)
+            .collect();
+        packages.len() as u32
+    }
+
     /// Fold the phase's events and warnings into `env` (records via
     /// [`Envelope::record`], so `summary` and `status` follow) and hand back
     /// the exit code and the records.
@@ -2834,6 +2849,27 @@ pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vendor step's summary line counts packages: the failed patches
+    /// of one release are one failed package, and only failures count.
+    #[test]
+    fn failed_packages_counts_each_release_once() {
+        let failed = |purl: &str| PatchEvent::new(EventAction::Failed, purl).with_error("x", "y");
+        let download = DetachedDownload {
+            code: 1,
+            events: vec![
+                failed("pkg:gem/nokogiri@1.18.10?platform=x86_64-linux"),
+                failed("pkg:gem/nokogiri@1.18.10?platform=arm64-darwin"),
+                failed("pkg:npm/is-number@7.0.0"),
+                PatchEvent::new(EventAction::Skipped, "pkg:gem/rack@3.1.8")
+                    .with_reason("gem_version_not_locked", "not locked"),
+            ],
+            warnings: Vec::new(),
+            failed: 3,
+            records: HashMap::new(),
+        };
+        assert_eq!(download.failed_packages(), 2);
+    }
 
     fn steps(recorded: &[&str], root: &Path) -> Vec<String> {
         next_steps(recorded, &root.join(".socket"), root, false)

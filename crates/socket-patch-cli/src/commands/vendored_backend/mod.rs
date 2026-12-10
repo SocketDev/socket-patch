@@ -65,9 +65,10 @@ pub(crate) struct Closing<'a> {
     /// Lines to print under the summary line. `scan --mode vendored` uses
     /// it to say which advisories each vendored patch fixes.
     pub(crate) lines: Option<&'a ClosingLines<'a>>,
-    /// Patches the command failed or refused before the vendor step (its
-    /// download phase): they never reach the step, and the summary line
-    /// counts them as failed beside the step's own failures.
+    /// Packages the command failed or refused a patch of before the vendor
+    /// step (in its download phase): those patches never reach the step,
+    /// and the summary line counts the packages as failed beside the
+    /// step's own failures.
     pub(crate) failed_before: u32,
 }
 

@@ -1007,12 +1007,13 @@ impl VendorTally {
         }
     }
 
-    /// The tally of a run whose command failed or refused `patches`
-    /// patches before the vendor step (`scan --mode vendored`'s download
-    /// phase: a lock refusal, a patch that did not download). The step's
-    /// envelope holds no event for them, and the run did fail them (#2589).
-    fn with_failed_before(mut self, patches: u32) -> Self {
-        self.failed += patches;
+    /// The tally of a run whose command failed or refused a patch of
+    /// `packages` packages before the vendor step (`scan --mode
+    /// vendored`'s download phase: a lock refusal, a patch that did not
+    /// download). The step's envelope holds no event for them, and the run
+    /// did fail them (#2589).
+    fn with_failed_before(mut self, packages: u32) -> Self {
+        self.failed += packages;
         self
     }
 }
@@ -5541,7 +5542,7 @@ pub(crate) async fn vendor_records_reusing(
     has_errors
 }
 
-/// The human close of a vendor run: the summary line (the patches the
+/// The human close of a vendor run: the summary line (the packages the
 /// driving command failed before the vendor step counted in,
 /// `closing.failed_before`), the caller's `closing.lines` for the packages
 /// the run vendored or found already vendored, then — when something was
@@ -9945,12 +9946,12 @@ mod ui_format_tests {
         assert!(line.ends_with("Commit them with the rest of .socket/vendor/"));
     }
 
-    /// The patches the driving command failed before the vendor step
+    /// The packages the driving command failed before the vendor step
     /// (#2589) count as failed in the summary line, whatever the step
     /// itself reports: beside a vendored package, beside the step's own
     /// failure, and over a run that otherwise found everything in place.
     #[test]
-    fn tally_counts_the_patches_failed_before_the_vendor_step() {
+    fn tally_counts_the_packages_failed_before_the_vendor_step() {
         let line = |env: &Envelope, failed_before: u32| {
             let tally = VendorTally::from_envelope(env, false, 0).with_failed_before(failed_before);
             format_vendor_summary(false, &tally)
