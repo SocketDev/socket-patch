@@ -8291,3 +8291,122 @@ async fn refresh_keeps_a_bootsnap_cache_that_is_not_at_risk() {
         );
     }
 }
+
+/// #2500: a hosted `rollback` or `remove` stopped while it brings the
+/// installed gem back to the upstream build (a download here; minutes of
+/// native build for puma or nokogiri) must leave a project the next run
+/// can finish. The unwind refreshes the gem home first and writes the
+/// restored `Gemfile` and `Gemfile.lock` last, so a killed run leaves the
+/// hosted pins where they were: the app still loads the patch its lock
+/// names, and the same command run again restores the pair and the gem.
+/// Written the other way round, the pair was already upstream when the
+/// run died, no command found anything to undo, and `bundle pristine`
+/// failed on the checksum of the patched archive.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_unwind_killed_during_the_gem_refresh_is_finished_by_the_next_run() {
+    use std::time::{Duration, Instant};
+    for command in HOSTED_UNWINDS {
+        let server = MockServer::start().await;
+        let (patched, upstream) = (real_gem(PATCHED_LIB), real_gem(UPSTREAM_LIB));
+        mount_api_for(&server, None, &sha256_of(&patched)).await;
+        serve_patched_gem(&server, patched.clone()).await;
+        // The upstream gem's download hangs: the refresh is under way for
+        // as long as the run lives.
+        let download = format!("/upstream/gems/{DEP}-{DEP_VERSION}.gem");
+        Mock::given(method("GET"))
+            .and(path(format!("/upstream/info/{DEP}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "---\n{DEP_VERSION} |checksum:{}\n",
+                sha256_of(&upstream)
+            )))
+            .mount(&server)
+            .await;
+        let hung = Mock::given(method("GET"))
+            .and(path(download.clone()))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(300)))
+            .mount_as_scoped(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        let home = project_home(&proj);
+        let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+        let cache = home
+            .join("cache")
+            .join(format!("{DEP}-{DEP_VERSION}.gem"));
+        let uri = server.uri();
+        let (code, _, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        assert_eq!(code, 0, "{command:?}: {stderr}");
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{command:?}: premise");
+        std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+        let pair = |proj: &Path| {
+            ["Gemfile", "Gemfile.lock"].map(|file| std::fs::read_to_string(proj.join(file)).unwrap())
+        };
+        let hosted = pair(&proj);
+
+        // The run, killed once it waits for the upstream gem.
+        let mut cmd = common::hermetic_command(&common::binary());
+        common::jvm_env::isolate_cli(&mut cmd);
+        cmd.args(command)
+            .args(["--cwd", proj.to_str().unwrap()])
+            .args(["--api-url", &uri, "--org", ORG, "--api-token", "fake"])
+            .args(["--patch-server-url", &uri])
+            .current_dir(&proj)
+            .env("SOCKET_RUBYGEMS_URL", format!("{uri}/upstream"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn socket-patch");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let asked = server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|request| request.url.path() == download);
+            if asked {
+                break;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("{command:?}: the run exited ({status}) before it refreshed the gem");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{command:?}: the refresh never started"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // The killed run owes everything, and the project says so: the
+        // pins are still in the pair, over the patched gem they name.
+        assert_eq!(
+            pair(&proj),
+            hosted,
+            "{command:?}: the killed run left the hosted pair as it was"
+        );
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{command:?}");
+
+        // The same command again finishes the job.
+        drop(hung);
+        serve_upstream_gem(&server, &upstream).await;
+        let (code, stdout, stderr) = unwind_run(&proj, &uri, command);
+        assert_eq!(code, 0, "{command:?}:\n{stdout}\n{stderr}");
+        let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+        assert!(
+            !lock.contains("/patch-registry/"),
+            "{command:?}: the lock is back on upstream:\n{lock}"
+        );
+        assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB, "{command:?}");
+        assert_eq!(std::fs::read(&cache).unwrap(), upstream, "{command:?}");
+        assert!(
+            !home.join(".socket-patch-refresh").exists(),
+            "{command:?}: no stage directory is left in the gem home"
+        );
+    }
+}
