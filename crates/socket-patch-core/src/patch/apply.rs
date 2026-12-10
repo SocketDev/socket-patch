@@ -62,9 +62,10 @@ pub enum MismatchPolicy {
     Strict,
     /// [`MismatchPolicy::Strict`], except content a Socket patch wrote
     /// earlier is overwritten like [`MismatchPolicy::Warn`]: a file whose
-    /// hash names a stored blob (`.socket/blobs/<afterHash>`) holds another
-    /// Socket patch's output, as after an update from one patch to a newer
-    /// one for the same release, so no local change is lost (the CLI default).
+    /// hash names a stored blob (`.socket/blobs/<afterHash>`, or an intact
+    /// entry of the legacy `.socket/blob/`) holds another Socket patch's
+    /// output, as after an update from one patch to a newer one for the
+    /// same release, so no local change is lost (the CLI default).
     SocketContent,
     /// [`MismatchPolicy::Warn`] PLUS missing pre-existing files are
     /// skipped instead of failing (`--force`).
