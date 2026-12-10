@@ -98,14 +98,18 @@ pub(crate) fn patch_server_origins_of(
 
 /// The gem leg of the unwind's installed-tree care (the "Gem stale-install
 /// guard" section of CLI_CONTRACT.md, in the upstream direction): refresh
-/// what [`crate::commands::gem_refresh::after_restore`] may, then report.
+/// what [`crate::commands::gem_refresh::after_restore`] may. `resolved` is
+/// the restore before its flush: the refresh reads the restored lock from
+/// the staged text and runs while the project's files still hold the hosted
+/// pins. A run stopped in it (a native gem compiles for minutes) therefore
+/// leaves pins the next `rollback` or `remove` finds, and that run does the
+/// refresh again; were the files restored first, the gem home would keep
+/// the patched gems under a lock that no longer names them, with nothing
+/// left to undo (#2500).
+///
 /// An installed copy with no archive in its gem home is judged by the
 /// record of the patch its pin named (#2092), fetched through `api`.
-/// A human run prints what was refreshed as progress lines and gets ONE
-/// warning for the gems still on their patched build; `--json` carries a
-/// note per refreshed materialization and a warning per stale one. An
-/// archive in Bundler's cache dir the refresh replaced no longer needs the
-/// restore's own `upstream_gem_stale_cache` advisory.
+/// `None` when the restore puts no gem back.
 ///
 /// Only this leg refreshes, because only its callers leave the gem on its
 /// upstream entry. A hosted → vendored takeover restores the pins itself
@@ -115,17 +119,14 @@ pub(crate) fn patch_server_origins_of(
 /// unpatched, at the cost of a registry download vendored mode never needs.
 async fn refresh_restored_gems(
     common: &GlobalArgs,
-    outcome: &socket_patch_core::patch::redirect::upstream::RestoreOutcome,
-    out: &mut HostedLegOutcome,
+    resolved: &socket_patch_core::patch::redirect::upstream::Resolved<'_>,
     api: &RunApiClient,
-) {
-    use crate::commands::gem_refresh::{after_restore, Direction};
-    use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
-
+) -> Option<crate::commands::gem_refresh::RestoreRefresh> {
     // Each restored gem with the patches it was pinned to.
     let mut pins: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    for pin in outcome
-        .restored()
+    for pin in resolved
+        .pins
+        .iter()
         .filter(|pin| pin.purl.starts_with("pkg:gem/"))
     {
         pins.entry(pin.purl.clone())
@@ -133,9 +134,27 @@ async fn refresh_restored_gems(
             .push(pin.uuid.clone());
     }
     if pins.is_empty() {
-        return;
+        return None;
     }
-    let refresh = after_restore(common, &outcome.staged_text, &pins, api).await;
+    Some(
+        crate::commands::gem_refresh::after_restore(common, resolved.staged_text, &pins, api).await,
+    )
+}
+
+/// Report what [`refresh_restored_gems`] did. A human run prints what was
+/// refreshed as progress lines and gets ONE warning for the gems still on
+/// their patched build; `--json` carries a note per refreshed
+/// materialization and a warning per stale one. An archive in Bundler's
+/// cache dir the refresh replaced no longer needs the restore's own
+/// `upstream_gem_stale_cache` advisory.
+fn report_refreshed_gems(
+    common: &GlobalArgs,
+    refresh: crate::commands::gem_refresh::RestoreRefresh,
+    out: &mut HostedLegOutcome,
+) {
+    use crate::commands::gem_refresh::Direction;
+    use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
+
     out.warnings.retain(|(code, detail)| {
         code != GEM_STALE_CACHE
             || !refresh
@@ -179,7 +198,7 @@ pub(crate) async fn run_hosted_leg(
     api: &RunApiClient,
 ) -> HostedLegOutcome {
     use socket_patch_core::patch::redirect::upstream::{
-        restore_upstream, PinStatus, RestoreOptions,
+        restore_upstream_with, PinStatus, RestoreOptions,
     };
     // The pins are the manifest's project's: restore them there.
     let rooted = common.at_project_root();
@@ -220,7 +239,15 @@ pub(crate) async fn run_hosted_leg(
     } else {
         socket_patch_core::vendor::bun_lock::live_user_patch_keys(&common.cwd).await
     };
-    let outcome = restore_upstream(&common.cwd, pins, &opts).await;
+    // Bundler keeps a gem it already holds whatever source the lock
+    // names: bring the project's installed copies and cached archives of
+    // the restored gems back to the upstream gem. This runs before the
+    // restored files are written (see `refresh_restored_gems`).
+    let mut gem_refresh = None;
+    let outcome = restore_upstream_with(&common.cwd, pins, &opts, async |resolved| {
+        gem_refresh = refresh_restored_gems(common, resolved, api).await;
+    })
+    .await;
     for pin in &outcome.pins {
         match &pin.status {
             PinStatus::Restored => {
@@ -311,11 +338,12 @@ pub(crate) async fn run_hosted_leg(
         if let Some(detail) = advisory(&common.cwd, &unwound).await {
             out.warnings.push((HOSTED_CODE.to_string(), detail));
         }
-        // Bundler keeps a gem it already holds whatever source the lock
-        // names: bring the project's installed copies and cached archives
-        // of the restored gems back to the upstream gem, and say what is
-        // still the patched build.
-        refresh_restored_gems(common, &outcome, &mut out, api).await;
+    }
+    // What the gem refresh replaced, and what is still the patched build.
+    // Said after a failed flush as well: the refresh ran before it, and
+    // the gem home is as the report describes.
+    if let Some(refresh) = gem_refresh {
+        report_refreshed_gems(common, refresh, &mut out);
     }
     let unwound: Vec<_> = vlt_targets
         .into_iter()

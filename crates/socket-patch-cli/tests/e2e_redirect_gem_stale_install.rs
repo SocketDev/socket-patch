@@ -8333,9 +8333,7 @@ async fn hosted_unwind_killed_during_the_gem_refresh_is_finished_by_the_next_run
         write_manifest_pair(&proj);
         let home = project_home(&proj);
         let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
-        let cache = home
-            .join("cache")
-            .join(format!("{DEP}-{DEP_VERSION}.gem"));
+        let cache = home.join("cache").join(format!("{DEP}-{DEP_VERSION}.gem"));
         let uri = server.uri();
         let (code, _, stderr) =
             common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
@@ -8343,7 +8341,8 @@ async fn hosted_unwind_killed_during_the_gem_refresh_is_finished_by_the_next_run
         assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{command:?}: premise");
         std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
         let pair = |proj: &Path| {
-            ["Gemfile", "Gemfile.lock"].map(|file| std::fs::read_to_string(proj.join(file)).unwrap())
+            ["Gemfile", "Gemfile.lock"]
+                .map(|file| std::fs::read_to_string(proj.join(file)).unwrap())
         };
         let hosted = pair(&proj);
 

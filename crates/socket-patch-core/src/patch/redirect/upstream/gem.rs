@@ -3002,6 +3002,115 @@ mod tests {
         (tmp, r.warnings)
     }
 
+    /// #2500: the caller's work between the restore's checks and its
+    /// writes (the gem refresh) sees the restored lock in the staged text
+    /// while the project's files still hold the hosted pins, so a run that
+    /// dies in it leaves pins the next unwind finds. A dry run gives it the
+    /// same view and writes nothing after it.
+    #[tokio::test]
+    async fn before_flush_runs_over_the_hosted_files_with_the_restored_lock_staged() {
+        use super::super::{restore_upstream_with, PinStatus, RestoreOptions};
+        for dry_run in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let hosted = hosted_pair(false, "");
+            for (rel, text) in &hosted {
+                std::fs::write(root.join(rel), text).unwrap();
+            }
+            let on_disk = || -> BTreeMap<String, String> {
+                hosted
+                    .keys()
+                    .map(|rel| {
+                        (
+                            rel.clone(),
+                            std::fs::read_to_string(root.join(rel)).unwrap(),
+                        )
+                    })
+                    .collect()
+            };
+            let pins = [HostedPin {
+                purl: "pkg:gem/rails@7.0.0".into(),
+                uuid: UUID.into(),
+                files: vec!["Gemfile".into(), "Gemfile.lock".into()],
+            }];
+            let opts = RestoreOptions {
+                dry_run,
+                offline: true,
+                ..RestoreOptions::default()
+            };
+            let mut ran = 0;
+            let outcome = restore_upstream_with(root, &pins, &opts, async |resolved| {
+                ran += 1;
+                assert_eq!(resolved.pins, [&pins[0]], "dry_run {dry_run}");
+                let lock = resolved.staged_text["Gemfile.lock"].as_deref().unwrap();
+                assert!(!lock.contains(IDX), "the staged lock is restored: {lock}");
+                assert_eq!(on_disk(), hosted, "nothing is written yet");
+            })
+            .await;
+            assert_eq!(ran, 1, "dry_run {dry_run}");
+            assert_eq!(outcome.flush_error, None, "dry_run {dry_run}");
+            assert_eq!(outcome.pins[0].status, PinStatus::Restored);
+            if dry_run {
+                assert_eq!(on_disk(), hosted, "a dry run writes nothing");
+            } else {
+                let lock = &on_disk()["Gemfile.lock"];
+                assert!(!lock.contains(IDX), "the lock is restored: {lock}");
+            }
+        }
+    }
+
+    /// The flush writes only over the bytes its check read, and the work
+    /// before it can take minutes: a file edited meanwhile is refused, not
+    /// written over, and no file is changed. The flush's checks that fail
+    /// up front keep the work from running at all.
+    #[tokio::test]
+    async fn an_edit_made_before_the_flush_is_not_written_over() {
+        use super::super::{restore_upstream_with, PinStatus, RestoreOptions};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let hosted = hosted_pair(false, "");
+        for (rel, text) in &hosted {
+            std::fs::write(root.join(rel), text).unwrap();
+        }
+        let pins = [HostedPin {
+            purl: "pkg:gem/rails@7.0.0".into(),
+            uuid: UUID.into(),
+            files: vec!["Gemfile".into(), "Gemfile.lock".into()],
+        }];
+        let opts = RestoreOptions {
+            offline: true,
+            ..RestoreOptions::default()
+        };
+        let edited = format!("{}gem \"rake\"\n", hosted["Gemfile"]);
+        let outcome = restore_upstream_with(root, &pins, &opts, async |_| {
+            std::fs::write(root.join("Gemfile"), &edited).unwrap();
+        })
+        .await;
+        assert!(outcome.flush_error.is_some(), "{outcome:?}");
+        assert_eq!(outcome.pins[0].status, PinStatus::Unwritten);
+        assert!(outcome.half_applied.is_empty(), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile")).unwrap(),
+            edited
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("Gemfile.lock")).unwrap(),
+            hosted["Gemfile.lock"]
+        );
+
+        // A flush the checks refuse up front: the work is not started.
+        #[cfg(unix)]
+        {
+            std::fs::write(root.join("Gemfile"), &hosted["Gemfile"]).unwrap();
+            std::fs::rename(root.join("Gemfile.lock"), root.join("real.lock")).unwrap();
+            std::os::unix::fs::symlink("real.lock", root.join("Gemfile.lock")).unwrap();
+            let mut ran = false;
+            let outcome = restore_upstream_with(root, &pins, &opts, async |_| ran = true).await;
+            assert!(outcome.flush_error.is_some(), "{outcome:?}");
+            assert!(!ran, "the refused flush's work did not run");
+        }
+    }
+
     fn stale_cache<'w>(warnings: &'w [(&'static str, String)]) -> Vec<&'w str> {
         warnings
             .iter()

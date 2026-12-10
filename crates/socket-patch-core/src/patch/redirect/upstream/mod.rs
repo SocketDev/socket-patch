@@ -1017,6 +1017,39 @@ pub async fn restore_upstream(
     pins: &[HostedPin],
     opts: &RestoreOptions,
 ) -> RestoreOutcome {
+    restore_upstream_with(root, pins, opts, async |_: &Resolved<'_>| {}).await
+}
+
+/// A restore that resolved its pins and checked its files, and has written
+/// nothing yet: what [`restore_upstream_with`] shows its caller.
+#[derive(Debug)]
+pub struct Resolved<'a> {
+    /// The pins the flush restores, in input order (those not refused).
+    pub pins: Vec<&'a HostedPin>,
+    /// [`RestoreOutcome::staged_text`], as the flush is about to write it.
+    pub staged_text: &'a BTreeMap<String, Option<String>>,
+}
+
+/// [`restore_upstream`], with `before_flush` run once every pin resolved
+/// and every file passed the flush's checks, before the first file is
+/// written (on a dry run: where the writes would start). It is not run
+/// when the checks refuse the flush.
+///
+/// For the work that has to follow the restored files and can be stopped
+/// part-way (the gem refresh: a download and, for a native gem, minutes of
+/// compiling). Done here, a run that dies in it leaves the hosted pins in
+/// the project's files, so the next unwind finds them and does the work
+/// again. Done after the flush, the files would already name the upstream
+/// entries and nothing would say the work is owed (#2500).
+///
+/// The files are checked again after `before_flush`, so an edit made
+/// while it ran is refused like one made before it.
+pub async fn restore_upstream_with(
+    root: &Path,
+    pins: &[HostedPin],
+    opts: &RestoreOptions,
+    before_flush: impl AsyncFnOnce(&Resolved<'_>),
+) -> RestoreOutcome {
     let client = UpstreamClient::new(opts.offline);
     let ctx = Ctx {
         client: &client,
@@ -1078,11 +1111,26 @@ pub async fn restore_upstream(
     let (flush_error, half_applied) =
         match preflight(root, view.pending(&changed, &changed_bytes)).await {
             Err(refused) => (Some(refused), Vec::new()),
-            Ok(_) if opts.dry_run => (None, Vec::new()),
-            Ok(checked) => match flush(&checked).await {
-                Ok(()) => (None, Vec::new()),
-                Err(failed) => (Some(failed.message), failed.left),
-            },
+            Ok(_) => {
+                let resolved = Resolved {
+                    pins: pins
+                        .iter()
+                        .filter(|pin| !refused.contains_key(&pin.uuid))
+                        .collect(),
+                    staged_text: &changed,
+                };
+                before_flush(&resolved).await;
+                // Checked again: `before_flush` can take minutes, and the
+                // flush writes only over the bytes its check read.
+                match preflight(root, view.pending(&changed, &changed_bytes)).await {
+                    Err(refused) => (Some(refused), Vec::new()),
+                    Ok(_) if opts.dry_run => (None, Vec::new()),
+                    Ok(checked) => match flush(&checked).await {
+                        Ok(()) => (None, Vec::new()),
+                        Err(failed) => (Some(failed.message), failed.left),
+                    },
+                }
+            }
         };
 
     let mut pins_out = Vec::with_capacity(pins.len());

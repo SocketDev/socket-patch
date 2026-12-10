@@ -5589,7 +5589,12 @@ They are replaced with the patched `.gem` the lock pins, checked against that sh
 with a native extension is installed into a staging directory by RubyGems, with the Ruby that
 owns the installed copy, and swapped in once it has compiled; with no such Ruby, or with
 `--no-gem-native-rebuild`, it is left alone. After the scan `bundle exec` runs the patched code,
-and every kind of reinstall keeps it. `rollback` and `remove` do the same with the upstream gem.
+and every kind of reinstall keeps it. `rollback` and `remove` do the same with the upstream gem,
+in the other order: they replace the installed copies first and write the restored `Gemfile` and
+`Gemfile.lock` last. A `rollback` or `remove` that is stopped part-way (Ctrl-C or a cancelled CI
+job during a native build) therefore leaves the patch wired in the project's files. Run the same
+command again and it finishes: it replaces the copies that are still patched and restores the
+pair.
 That holds in a gem home with no `cache/` directory too (Bundler 4.1's `prune` setting, an image
 that deletes it, `gem cleanup`): with no archive to compare, the installed files are checked
 against the patch itself, in both directions. If the patch can't be looked up during a `rollback`
