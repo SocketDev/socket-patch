@@ -1990,6 +1990,11 @@ fn gem_vendor_refuses_an_eval_gemfile_direct_dep() {
         !proj.join(".socket/vendor/gem").exists(),
         "no vendored copy is written"
     );
+    // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into `.bundle/config`
+    // on the frozen install below; the install after the remedy runs from
+    // the committed config, as a developer's does.
+    let bundle_config = proj.join(".bundle/config");
+    let committed_config = std::fs::read(&bundle_config).unwrap();
     for frozen in [false, true] {
         let install = bundle(&proj, &["install"], frozen);
         assert!(
@@ -1998,6 +2003,7 @@ fn gem_vendor_refuses_an_eval_gemfile_direct_dep() {
             String::from_utf8_lossy(&install.stderr)
         );
     }
+    std::fs::write(&bundle_config, &committed_config).unwrap();
 
     // #2151: the refusal names its way out, and following it works. The
     // literal line takes the hidden declaration's place: left next to it,
