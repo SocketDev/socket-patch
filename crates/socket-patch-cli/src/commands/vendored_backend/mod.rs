@@ -50,13 +50,26 @@ pub(crate) struct VendoredBackend<'a> {
     /// lockfile wiring they record always belong to one project.
     pub(crate) common: std::borrow::Cow<'a, GlobalArgs>,
     pub(crate) service: Option<&'a VendorServiceConfig>,
-    /// See [`VendoredBackend::with_closing_lines`].
-    pub(crate) closing_lines: Option<&'a ClosingLines<'a>>,
+    /// See [`VendoredBackend::with_closing`].
+    pub(crate) closing: Closing<'a>,
 }
 
 /// Lines for the human close of a vendor run to print under its summary
 /// line, given the purls the run vendored or found already vendored.
 pub(crate) type ClosingLines<'a> = dyn Fn(&[&str]) -> Vec<String> + Sync + 'a;
+
+/// What the human close of a vendor run takes from the command that drove
+/// the run (`scan` / `get --mode vendored`), beside the run's own events.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Closing<'a> {
+    /// Lines to print under the summary line. `scan --mode vendored` uses
+    /// it to say which advisories each vendored patch fixes.
+    pub(crate) lines: Option<&'a ClosingLines<'a>>,
+    /// Patches the command failed or refused before the vendor step (its
+    /// download phase): they never reach the step, and the summary line
+    /// counts them as failed beside the step's own failures.
+    pub(crate) failed_before: u32,
+}
 
 /// What [`VendoredBackend::apply`] vendors.
 pub(crate) struct ApplyRequest<'a> {
@@ -89,15 +102,14 @@ impl<'a> VendoredBackend<'a> {
         Self {
             common: common.at_project_root(),
             service,
-            closing_lines: None,
+            closing: Closing::default(),
         }
     }
 
-    /// Have [`VendoredBackend::apply`]'s human close print what `lines`
-    /// returns under its summary line. `scan --mode vendored` uses it to
-    /// say which advisories each vendored patch fixes.
-    pub(crate) fn with_closing_lines(mut self, lines: Option<&'a ClosingLines<'a>>) -> Self {
-        self.closing_lines = lines;
+    /// Hand [`VendoredBackend::apply`]'s human close what the driving
+    /// command knows (see [`Closing`]).
+    pub(crate) fn with_closing(mut self, closing: Closing<'a>) -> Self {
+        self.closing = closing;
         self
     }
 
@@ -139,7 +151,7 @@ impl<'a> VendoredBackend<'a> {
             req.ledger,
             req.prior,
             req.eject,
-            self.closing_lines,
+            self.closing,
         ))
         .await
     }

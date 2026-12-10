@@ -2840,7 +2840,7 @@ async fn run_get_vendored(
         .await
     };
     let download_failures = download.failed_outcomes();
-    let (dl_code, _, records) = download.into_envelope(&mut env);
+    let (dl_code, dl_failed, records) = download.into_envelope(&mut env);
 
     // The vendor step (scan's, verbatim): apply lock, in-memory staging
     // seeded with the blobs fetched above, the engine over exactly the
@@ -2858,7 +2858,10 @@ async fn run_get_vendored(
         download_errors: dl_code != 0,
         download_failures,
         telemetry_auth: telemetry,
-        closing_lines: None,
+        closing: super::vendored_backend::Closing {
+            lines: None,
+            failed_before: dl_failed as u32,
+        },
     })
     .await
     {
