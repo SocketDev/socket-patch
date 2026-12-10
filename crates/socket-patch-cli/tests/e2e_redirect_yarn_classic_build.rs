@@ -1694,6 +1694,21 @@ async fn classic_outside_root_copy_under_another_name_is_named_and_not_attested(
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn classic_bundled_copy_is_named_and_not_attested() {
+    bundled_copy_is_named_and_not_attested("").await;
+}
+
+/// #2615: the same when the `package.json` of `bund` and of its bundled
+/// copy each open with a UTF-8 BOM. Node and yarn 1 read past it, so the
+/// tree holds the same unpatched copy.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn classic_bundled_copy_under_bom_manifests_is_named_and_not_attested() {
+    bundled_copy_is_named_and_not_attested("\u{feff}").await;
+}
+
+/// The bundled-copy scenario of #758, with `bom` written ahead of the
+/// `package.json` of `bund` and of the copy it bundles.
+async fn bundled_copy_is_named_and_not_attested(bom: &str) {
     if !require_yarn_classic("e2e_redirect_yarn_classic_build (bundled copy)", |c| {
         cache_env::isolate(c);
     }) {
@@ -1739,11 +1754,22 @@ async fn classic_bundled_copy_is_named_and_not_attested() {
     // The bundling parent: its tarball carries left-pad in its own
     // node_modules, as `npm pack` writes a bundleDependencies package.
     let bundsrc = tmp.path().join("bundsrc");
-    copy_dir_recursive(&installed_dir, &bundsrc.join("node_modules").join(DEP));
+    let bundled_src = bundsrc.join("node_modules").join(DEP);
+    copy_dir_recursive(&installed_dir, &bundled_src);
+    let copy_manifest = std::fs::read_to_string(bundled_src.join("package.json")).unwrap();
+    assert!(
+        !copy_manifest.starts_with('\u{feff}'),
+        "fixture: the registry's {DEP} manifest has no BOM of its own"
+    );
+    std::fs::write(
+        bundled_src.join("package.json"),
+        format!("{bom}{copy_manifest}"),
+    )
+    .unwrap();
     std::fs::write(
         bundsrc.join("package.json"),
         format!(
-            r#"{{"name":"bund","version":"1.0.0","main":"index.js","dependencies":{{"{DEP}":"{DEP_VERSION}"}},"bundledDependencies":["{DEP}"]}}"#
+            r#"{bom}{{"name":"bund","version":"1.0.0","main":"index.js","dependencies":{{"{DEP}":"{DEP_VERSION}"}},"bundledDependencies":["{DEP}"]}}"#
         ),
     )
     .unwrap();
@@ -1774,6 +1800,17 @@ async fn classic_bundled_copy_is_named_and_not_attested() {
         Some(installed_orig.clone()),
         "fixture: yarn must unpack the bundled copy from bund's tarball"
     );
+    for manifest in [
+        proj.join("node_modules/bund/package.json"),
+        bundled.join("package.json"),
+    ] {
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        assert!(
+            text.starts_with(bom),
+            "fixture: yarn must unpack {} as the tarball holds it",
+            manifest.display()
+        );
+    }
 
     let patched: Vec<u8> = [MARKER.as_bytes(), &installed_orig].concat();
     let tgz_path = tmp.path().join("patched.tgz");

@@ -178,6 +178,15 @@ pub(crate) fn parse_json_text(text: &str) -> serde_json::Result<Value> {
     serde_json::from_str(strip_bom(text))
 }
 
+/// `<dir>/package.json`, read past a leading BOM as node, npm, pnpm and
+/// yarn read the manifest of a package directory ([`parse_json_text`]).
+/// `None` when the file is missing, is not a regular file, is not UTF-8
+/// or is not JSON. Blocking.
+pub(crate) fn read_package_json(dir: &Path) -> Option<Value> {
+    let text = crate::utils::fs::read_regular_to_string_sync(&dir.join("package.json")).ok()?;
+    parse_json_text(&text).ok()
+}
+
 /// The byte layout a re-serialized JSON manifest keeps from the text it
 /// replaces, so a vendor edit and its revert change nothing but the edited
 /// keys: the leading UTF-8 BOM, the indent unit ([`detect_indent`]), the
@@ -910,6 +919,25 @@ mod tests {
     use super::*;
 
     use crate::hash::git_sha256::compute_git_sha256_from_bytes;
+
+    /// #2615: one leading BOM is encoding, as for node and npm; whatever
+    /// else a strict JSON parser refuses is no manifest.
+    #[test]
+    fn read_package_json_skips_one_bom_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            std::fs::write(tmp.path().join("package.json"), text).unwrap();
+            read_package_json(tmp.path())
+        };
+        let manifest = serde_json::json!({"name": "x", "version": "1.0.0"});
+        let text = manifest.to_string();
+        assert_eq!(read(&text), Some(manifest.clone()));
+        assert_eq!(read(&format!("\u{feff}{text}")), Some(manifest));
+        assert_eq!(read(&format!("\u{feff}\u{feff}{text}")), None);
+        assert_eq!(read(&format!("// a comment\n{text}")), None);
+        assert_eq!(read(""), None);
+        assert_eq!(read_package_json(&tmp.path().join("missing")), None);
+    }
 
     /// #2287: a refusal quotes lock text (a Cargo source, a yarn lock key,
     /// a registry URL), and lands on the terminal, in CI logs and in the
