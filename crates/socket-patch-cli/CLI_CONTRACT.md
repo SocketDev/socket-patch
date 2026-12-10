@@ -1786,7 +1786,13 @@ the model is **not uniform** today:
   *Gem install roots (a refinement of "cwd-only", not an exception to the one-project model):* the
   crawler probes the project's Bundler install roots in **bundler's own precedence order** — the app
   config file's `BUNDLE_PATH:` (`$BUNDLE_APP_CONFIG/config`, else `<cwd>/.bundle/config` — what
-  `bundle config set --local path` records), then the **`BUNDLE_PATH` environment variable**, then the
+  `bundle config set --local path` records), then the **`BUNDLE_PATH` environment variable** (not
+  when the app config sets a `path` naming another directory: Bundler reads the app config first,
+  so the gem home the environment names is not the project's. It is then treated like a `gem env`
+  home under an explicit path: `apply` does not write it, `vex`, `apply --check` and the hosted
+  stale-install check do not judge it, and `rollback` / `remove` still restore a copy there that
+  holds the patch. A value naming the app config's own directory, however spelled, is that
+  root), then the
   **standalone `<cwd>/bundle`** tree when it holds `bundle/bundler/setup.rb` (what `bundle install
   --standalone` writes and the app loads; bundler 4 records no config for it), then **`<cwd>/.bundle`**
   when no Bundler tier sets a path or a truthy `path.system` (Bundler's base path under
@@ -1799,7 +1805,7 @@ the model is **not uniform** today:
   outside the project root is skipped** (`BUNDLE_PATH__SYSTEM: "true"` likewise drops the recorded
   path, as bundler itself ignores it). The skip is surfaced per the run-warning conventions: a
   `gem_bundle_config_path_ignored` entry in the run-level `warnings[]` of `scan`/`apply` `--json`
-  envelopes (detail names the config value and the env-`BUNDLE_PATH` remedy), and one stderr
+  envelopes (detail names the config value and the remedy: `BUNDLE_PATH` in the environment set to the same path), and one stderr
   `Warning: …` line on the human path, gated on `!--silent`
   (`--silent` = errors only). The skip is about WRITES only: bundler still installs into and loads
   from that root, so the read-only verifiers — the hosted gem stale-install probe and `vex`'s

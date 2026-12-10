@@ -5705,7 +5705,11 @@ no other:
 - With a Bundler `path` (`bundle config set --local path vendor/gems`, `BUNDLE_PATH`) or
   deployment mode, Bundler installs the project's gems into that path, and `apply` patches them
   there. A copy of the same gem version in a shared gem home is left alone: Bundler never loads it
-  for this project, and another project may. Two kinds of gem are the exception, because Bundler
+  for this project, and another project may. The same goes for the gem home a `BUNDLE_PATH` in
+  the environment names when the project's `.bundle/config` sets a `path` of its own: Bundler
+  reads the project's config first, so that gem home is not the project's. `apply` does not
+  write it, and `vex`, `apply --check` and the hosted check for unpatched installed gems do not
+  judge it. Two kinds of gem are the exception, because Bundler
   loads them from the gem home they are installed in under any path, so `apply` patches them
   there: a default gem, one Ruby ships as part of itself (`json`, `uri`, `set`), and Bundler
   (every installed version of it). A bundled gem (`rexml`, `rake`) is an ordinary gem that Ruby

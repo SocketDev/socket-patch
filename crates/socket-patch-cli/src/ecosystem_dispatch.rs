@@ -1182,7 +1182,9 @@ async fn drop_registry_copies_of_checkout_gems(
 ///   off ([`drop_store_copies_of_replaced_versions`], #2565);
 /// - a copy in a `gem env` home (the system gems, an rbenv or asdf home,
 ///   `~/.gem`) while the project installs into an explicit or deployment
-///   `path` (`RubyCrawler::bundler_unused_system_gem_homes`). Bundler
+///   `path`, or in the gem home an env `BUNDLE_PATH` names while the app
+///   config's `path` shadows it (#2531)
+///   (`RubyCrawler::bundler_unused_system_gem_homes`). Bundler
 ///   fetches every non-default gem into that path, so such a copy belongs
 ///   to other projects on the machine: patching it would change their code
 ///   and nothing this project runs (#2313), and an unpatched one must not
@@ -1220,9 +1222,9 @@ async fn retain_bundler_loaded_gem_copies_disclosing(
     if !copies.keys().any(|p| is_gem(p)) {
         return;
     }
-    let stores = RubyCrawler::discover_bundle_stores(&options.cwd)
-        .await
-        .stores;
+    let discovery = RubyCrawler::discover_bundle_stores(&options.cwd).await;
+    let stores = discovery.stores;
+    let shadowed = discovery.shadowed_env_stores;
     drop_store_copies_of_replaced_versions(copies, &options.cwd, &stores, disclosed).await;
     if !copies.keys().any(|p| is_gem(p)) {
         return;
@@ -1238,7 +1240,20 @@ async fn retain_bundler_loaded_gem_copies_disclosing(
     {
         return;
     }
-    let unused = RubyCrawler.bundler_unused_system_gem_homes(options).await;
+    // A copy outside the stores is in a `gem env` home, or in an env
+    // `BUNDLE_PATH` home the app config's `path` shadows (#2531). With
+    // every such copy in a shadowed home, that list is the whole answer
+    // and `gem env` is not asked.
+    let in_shadowed = |path: &PathBuf| shadowed.iter().any(|home| path.starts_with(home));
+    let unused = if copies
+        .iter()
+        .filter(|(purl, _)| is_gem(purl))
+        .all(|(_, paths)| paths.iter().all(|path| in_store(path) || in_shadowed(path)))
+    {
+        shadowed.clone()
+    } else {
+        RubyCrawler.bundler_unused_system_gem_homes(options).await
+    };
     if unused.is_empty() {
         return;
     }

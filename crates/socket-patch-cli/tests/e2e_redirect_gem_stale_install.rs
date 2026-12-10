@@ -2340,6 +2340,104 @@ async fn gem_hosted_standalone_vex_ignores_unused_system_home_copy() {
     }
 }
 
+/// #2531: `BUNDLE_PATH` is exported on the machine (a Docker image's
+/// `ENV BUNDLE_PATH=/gems`) and the project's app config sets a `path` of
+/// its own, as after the remedy the stale-install warning prints
+/// (`bundle config set --local path vendor/bundle`). Bundler reads the app
+/// config first and never loads the environment's gem home for this
+/// project, so the upstream copy there is not stale for it: no warning,
+/// the same run's `--vex` attests the purl, and so does a standalone
+/// `vex`.
+///
+/// The control, the same machine without the app config, still warns about
+/// that home and attests nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn gem_hosted_app_config_path_ignores_the_shadowed_env_bundle_path_home() {
+    use vex_e2e_common::{
+        assert_attested, assert_not_attested, run_vex, strip_ledgers, strip_manifest, Marker,
+        VexRun,
+    };
+    let server = MockServer::start().await;
+    mount_api(&server, None).await;
+    let bin = vex_e2e_common::binary();
+    let vulns: &[(&str, &[&str])] = &[(GHSA, &["CVE-2026-4444"])];
+
+    for shadowed in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        if shadowed {
+            std::fs::create_dir_all(proj.join(".bundle")).unwrap();
+            std::fs::write(
+                proj.join(".bundle").join("config"),
+                "---\nBUNDLE_PATH: \"vendor/bundle\"\n",
+            )
+            .unwrap();
+        }
+        // The environment's gem home holds the upstream gem. No `gem` is on
+        // `PATH`, so no `gem env` home is in play.
+        let env_home = tmp.path().join("env-gems");
+        let env_copy = stage_system_home_copy(&env_home, &tmp.path().join("unused-bin"));
+        let bin_dir = tmp.path().join("empty-bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bundle_path = env_home.to_str().unwrap();
+
+        let (code, env, stderr, vex_path) = hosted_vex_scan_with_gem_on_path(
+            &proj,
+            &server.uri(),
+            &bin_dir,
+            &[("BUNDLE_PATH", bundle_path)],
+        );
+        let warnings = stale_warnings(&env);
+        if shadowed {
+            assert!(
+                warnings.is_empty(),
+                "bundler never loads {} under the app config's path: {env}",
+                env_copy.display()
+            );
+            assert_eq!(code, 0, "envelope: {env}\nstderr:\n{stderr}");
+            let doc = std::fs::read_to_string(&vex_path).expect("VEX written");
+            assert!(doc.contains(PURL), "purl not attested:\n{doc}");
+        } else {
+            assert_eq!(warnings.len(), 1, "control: {env}");
+            assert!(
+                warnings[0].contains(&env_copy.display().to_string()),
+                "control: {warnings:?}"
+            );
+            assert_ne!(code, 0, "control: envelope: {env}\nstderr:\n{stderr}");
+            assert!(!vex_path.exists(), "control: no VEX document");
+        }
+
+        // Standalone `vex` over the committed state, after the install that
+        // converges the lock.
+        strip_manifest(&proj);
+        strip_ledgers(&proj);
+        std::fs::write(proj.join("Gemfile.lock"), converged_lock(&server.uri())).unwrap();
+        let run = VexRun {
+            api_url: Some(server.uri()),
+            api_token: Some("fake".into()),
+            org: Some(ORG.into()),
+            patch_server_url: Some(server.uri()),
+            product: Some("pkg:gem/app@1.0.0".into()),
+            envs: vec![
+                ("PATH".into(), bin_dir.clone().into_os_string()),
+                ("BUNDLE_PATH".into(), env_home.clone().into_os_string()),
+            ],
+            ..VexRun::default()
+        };
+        let out = run_vex(&bin, &proj, &run);
+        if shadowed {
+            assert_eq!(out.code, Some(0), "{out}");
+            assert_attested(out.doc(), PURL, UUID, Marker::Redirected, vulns);
+        } else {
+            assert_eq!(out.code, Some(1), "control: {out}");
+            assert_not_attested(&out.envelope, PURL, "not_applied");
+        }
+    }
+}
+
 // ── refresh ───────────────────────────────────────────────────────────
 
 /// A real `.gem` of the fixture gem whose `lib/stale_probe_gem.rb` is
