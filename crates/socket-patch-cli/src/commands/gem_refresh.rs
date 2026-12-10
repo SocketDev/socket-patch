@@ -1,6 +1,7 @@
 //! The gem stale-install refresh as the commands run it: after a hosted
 //! redirect (`scan` / `get --mode hosted`) or its unwind (`rollback`,
-//! `remove`, a withdrawn-patch restore), the gems Bundler already holds for
+//! `remove`, a withdrawn-patch restore; there, just before the restored
+//! files are written), the gems Bundler already holds for
 //! the project are brought to what the lock now pins
 //! ([`socket_patch_core::patch::gem_refresh`]), and whatever is still stale
 //! is reported: one `--json` warning per materialization, one human warning
@@ -1384,10 +1385,12 @@ pub(crate) struct RestoreRefresh {
     pub(crate) upstream_installs: BTreeSet<String>,
 }
 
-/// After a hosted unwind restored the gems of `pins` to their upstream
+/// As a hosted unwind restores the gems of `pins` to their upstream
 /// entries: bring their installed copies and cached archives back to the
-/// upstream gem, and report what is still the patched build. `staged` is
-/// the restore's staged text (the restored lock). Only installed copies
+/// upstream gem, and report what is still the patched build. It runs
+/// before the restored files are written (#2500, see
+/// `hosted_unwind::refresh_restored_gems`), so `staged`, the restore's
+/// staged text, is where the restored lock is read. Only installed copies
 /// are reported as still stale here: the restore itself names an archive
 /// left in Bundler's cache dir (`upstream_gem_stale_cache`).
 ///

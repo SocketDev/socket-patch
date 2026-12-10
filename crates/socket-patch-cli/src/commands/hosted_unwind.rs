@@ -141,29 +141,65 @@ async fn refresh_restored_gems(
     )
 }
 
+/// The warning of a restore whose files could not be written after the
+/// gem refresh had replaced installed copies with their upstream builds.
+pub(crate) const GEM_REFRESHED_UNRESTORED: &str = "upstream_gem_refreshed_restore_unwritten";
+
 /// Report what [`refresh_restored_gems`] did. A human run prints what was
 /// refreshed as progress lines and gets ONE warning for the gems still on
 /// their patched build; `--json` carries a note per refreshed
 /// materialization and a warning per stale one. An archive in Bundler's
 /// cache dir the refresh replaced no longer needs the restore's own
 /// `upstream_gem_stale_cache` advisory.
+///
+/// `restored` is false when the flush that follows the refresh failed (a
+/// file edited while a gem compiled, a write error): the project's files
+/// still pin the patches. What the refresh replaced is still said, with
+/// one warning that those copies are the upstream builds under pins that
+/// name the patched ones, and that the same command finishes the job once
+/// the error is dealt with. The copies it left alone are not reported:
+/// they hold the build the pins name, and their remedy (remove the files,
+/// `bundle install`) is for a gem that is back on its upstream entry.
 fn report_refreshed_gems(
     common: &GlobalArgs,
     refresh: crate::commands::gem_refresh::RestoreRefresh,
+    restored: bool,
     out: &mut HostedLegOutcome,
 ) {
     use crate::commands::gem_refresh::Direction;
     use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
 
-    out.warnings.retain(|(code, detail)| {
-        code != GEM_STALE_CACHE
-            || !refresh
-                .replaced_archives
-                .iter()
-                .any(|path| detail.contains(&path.display().to_string()))
-    });
-    out.refreshed_installs = refresh.refreshed_installs;
-    let report = refresh.report;
+    let mut report = refresh.report;
+    if restored {
+        out.warnings.retain(|(code, detail)| {
+            code != GEM_STALE_CACHE
+                || !refresh
+                    .replaced_archives
+                    .iter()
+                    .any(|path| detail.contains(&path.display().to_string()))
+        });
+        out.refreshed_installs = refresh.refreshed_installs;
+    } else {
+        // A dry run replaced nothing, and its preview is of a restore the
+        // flush's checks refuse.
+        if common.dry_run {
+            return;
+        }
+        let refreshed = Direction::Upstream.refreshed_code();
+        report.warnings.retain(|(code, _)| *code == refreshed);
+        report.summary = None;
+        if !report.warnings.is_empty() {
+            report.warnings.push((
+                GEM_REFRESHED_UNRESTORED,
+                "the restored Gemfile and lock were not written, and the gems this run \
+                 already replaced now hold their upstream builds while the project's files \
+                 still pin the patched ones: once the error above is dealt with, run the same \
+                 command again to finish the restore, or run `socket-patch scan` to put the \
+                 patched gems back"
+                    .to_string(),
+            ));
+        }
+    }
     if common.json {
         out.warnings.extend(
             report
@@ -183,6 +219,15 @@ fn report_refreshed_gems(
             Direction::Upstream.stale_code().to_string(),
             summary.paragraph(),
         ));
+    }
+    if !restored {
+        out.warnings.extend(
+            report
+                .warnings
+                .into_iter()
+                .filter(|(code, _)| *code == GEM_REFRESHED_UNRESTORED)
+                .map(|(code, detail)| (code.to_string(), detail)),
+        );
     }
 }
 
@@ -340,10 +385,10 @@ pub(crate) async fn run_hosted_leg(
         }
     }
     // What the gem refresh replaced, and what is still the patched build.
-    // Said after a failed flush as well: the refresh ran before it, and
-    // the gem home is as the report describes.
+    // After a failed flush: what it replaced under pins that are still
+    // there.
     if let Some(refresh) = gem_refresh {
-        report_refreshed_gems(common, refresh, &mut out);
+        report_refreshed_gems(common, refresh, outcome.flush_error.is_none(), &mut out);
     }
     let unwound: Vec<_> = vlt_targets
         .into_iter()

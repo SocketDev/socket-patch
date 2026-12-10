@@ -5592,9 +5592,13 @@ owns the installed copy, and swapped in once it has compiled; with no such Ruby,
 and every kind of reinstall keeps it. `rollback` and `remove` do the same with the upstream gem,
 in the other order: they replace the installed copies first and write the restored `Gemfile` and
 `Gemfile.lock` last. A `rollback` or `remove` that is stopped part-way (Ctrl-C or a cancelled CI
-job during a native build) therefore leaves the patch wired in the project's files. Run the same
-command again and it finishes: it replaces the copies that are still patched and restores the
-pair.
+job during a native build) therefore leaves the patch wired in the project's files, over gems
+that are partly replaced: the ones it got to are the upstream builds, the others still the
+patched ones. Run the same command again and it finishes: it replaces the copies that are still
+patched and restores the pair. To keep the patches instead, run `socket-patch scan`, which puts
+the patched gems back. The same holds when the pair can't be written after the gems were
+replaced (a `Gemfile` edited during the build): the run fails, says which gems it replaced
+(`upstream_gem_refreshed_restore_unwritten`), and the next run finishes.
 That holds in a gem home with no `cache/` directory too (Bundler 4.1's `prune` setting, an image
 that deletes it, `gem cleanup`): with no archive to compare, the installed files are checked
 against the patch itself, in both directions. If the patch can't be looked up during a `rollback`

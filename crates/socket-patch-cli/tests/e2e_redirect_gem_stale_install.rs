@@ -8409,3 +8409,133 @@ async fn hosted_unwind_killed_during_the_gem_refresh_is_finished_by_the_next_run
         );
     }
 }
+
+/// The upstream gem's download, which appends `line` to `gemfile` before
+/// it answers: an edit made while the unwind refreshes the gem home.
+struct EditsGemfile {
+    gemfile: PathBuf,
+    line: &'static str,
+    gem: Vec<u8>,
+}
+
+impl wiremock::Respond for EditsGemfile {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        let mut text = std::fs::read_to_string(&self.gemfile).unwrap();
+        if !text.contains(self.line) {
+            text.push_str(self.line);
+            std::fs::write(&self.gemfile, text).unwrap();
+        }
+        ResponseTemplate::new(200).set_body_raw(self.gem.clone(), "application/octet-stream")
+    }
+}
+
+/// The refresh runs before the restored files are written (#2500), so the
+/// write can still be refused after it: here the `Gemfile` is edited while
+/// the upstream gem downloads. The run fails without writing over the
+/// edit, and says what it left: the gem it replaced is the upstream build
+/// under a lock that still pins the patch, and the same command finishes.
+/// It does not call the gem "back on its upstream registry entry". The
+/// second run restores the pair, keeps the edit, and has nothing left to
+/// refresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_unwind_refused_after_the_gem_refresh_says_what_it_replaced() {
+    const EDIT: &str = "gem \"rake\"\n";
+    for (command, json) in [(HOSTED_UNWINDS[0], true), (HOSTED_UNWINDS[1], false)] {
+        let server = MockServer::start().await;
+        let (patched, upstream) = (real_gem(PATCHED_LIB), real_gem(UPSTREAM_LIB));
+        mount_api_for(&server, None, &sha256_of(&patched)).await;
+        serve_patched_gem(&server, patched.clone()).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        let home = project_home(&proj);
+        let gem_dir = install_real_gem(&home, UPSTREAM_LIB);
+        Mock::given(method("GET"))
+            .and(path(format!("/upstream/info/{DEP}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "---\n{DEP_VERSION} |checksum:{}\n",
+                sha256_of(&upstream)
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/upstream/gems/{DEP}-{DEP_VERSION}.gem")))
+            .respond_with(EditsGemfile {
+                gemfile: proj.join("Gemfile"),
+                line: EDIT,
+                gem: upstream.clone(),
+            })
+            .mount(&server)
+            .await;
+        let uri = server.uri();
+        let (code, _, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        assert_eq!(code, 0, "{command:?}: {stderr}");
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB, "{command:?}: premise");
+        std::fs::write(proj.join("Gemfile.lock"), converged_lock(&uri)).unwrap();
+        let hosted_gemfile = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+
+        let mut args = command.to_vec();
+        if json {
+            args.push("--json");
+        }
+        let (code, stdout, stderr) = unwind_run(&proj, &uri, &args);
+        assert_eq!(code, 1, "{command:?}:\n{stdout}\n{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile")).unwrap(),
+            format!("{hosted_gemfile}{EDIT}"),
+            "{command:?}: the edit is not written over"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap(),
+            converged_lock(&uri),
+            "{command:?}: the lock still pins the patch"
+        );
+        assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB, "{command:?}");
+        let said = if json { &stdout } else { &stderr };
+        assert!(
+            said.contains("changed on disk"),
+            "{command:?}: the refusal:\n{stdout}\n{stderr}"
+        );
+        for needle in [
+            "now hold their upstream builds while the project's files still pin the patched ones",
+            "run the same command again to finish the restore",
+        ] {
+            assert!(
+                said.contains(needle),
+                "{command:?}: missing {needle:?}:\n{stdout}\n{stderr}"
+            );
+        }
+        assert!(
+            !format!("{stdout}{stderr}").contains("is back on its upstream registry entry")
+                && !format!("{stdout}{stderr}").contains("upstream_gem_stale_install"),
+            "{command:?}: nothing was restored:\n{stdout}\n{stderr}"
+        );
+        if json {
+            let env: serde_json::Value = serde_json::from_str(&stdout)
+                .unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}\n{stderr}"));
+            assert_eq!(
+                details_with_code(&env, "upstream_gem_refreshed_restore_unwritten").len(),
+                1,
+                "{env}"
+            );
+            assert!(
+                !details_with_code(&env, "upstream_gem_install_refreshed").is_empty(),
+                "what the run replaced is still listed: {env}"
+            );
+        }
+
+        // The same command again: the pair is restored around the edit.
+        let (code, stdout, stderr) = unwind_run(&proj, &uri, command);
+        assert_eq!(code, 0, "{command:?}:\n{stdout}\n{stderr}");
+        let gemfile = std::fs::read_to_string(proj.join("Gemfile")).unwrap();
+        assert!(
+            gemfile.ends_with(EDIT) && !gemfile.contains("/patch-registry/"),
+            "{command:?}:\n{gemfile}"
+        );
+        let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
+        assert!(!lock.contains("/patch-registry/"), "{command:?}:\n{lock}");
+        assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB, "{command:?}");
+    }
+}
