@@ -12,7 +12,7 @@ _Updated 2026-12-10 · 168 charter runs · `main` at 331865b._
 | #2636 | #2615 | ready |
 | #2638 | #2585 | ready |
 
-**Next PR:** #2610 (after #2632), #2572, #2590, #2591, #2578 to #2580, #2562 with #2331, #2557, #2552, #2551, #2554 with #2479, #2555, #2573, #2538, #2542, #2546, #2532, #2543, #2548 to #2550, #2525 to #2527, #2519, #2513, #2516, #2536, #2537, #2450, #2547 and #2413's second point, #2348 (Cargo, Go, Composer), #2512, #2490 with #2489, #2494, #2498, #2501, #2503 to #2507, #2509, #2474, #2380, #2387, #2359, #2362, #2360, #2375, #2305, #2308, #2310, #2312, #2314, #2355, #2364, #2367, #2377, #2330, #2332, #2290, #2299, #2327 with #2334, #2318, #2351, #2321, #2286 with #2466 to #2469, #2472, #2477, #2315, #2336, #2337, #2345, #2339, #2349, #2361, #2630, #2629 and #2637. Then the low and test-only lists: entry 12-09 05:00Z. #2455. #2612. #2618. #2277, #2297, #2309, #2340, #2347, #2366, #2475, #2480, #2496, #2523, #2541, #2561, #2577, #2601 and #2635 await an answer. Contract sentences for #2393, #2396, #2427, #2453, #2458, #2598, #2583, #2576: due. #2592's old env pin unwind and #2607: unblocked. #2623: see #2620 first.
+**Next PR:** #2610 (after #2632), #2572, #2590, #2591, #2578 to #2580, #2562 with #2331, #2557, #2552, #2551, #2554 with #2479, #2555, #2573, #2538, #2542, #2546, #2532, #2543, #2548 to #2550, #2525 to #2527, #2519, #2513, #2516, #2536, #2537, #2450, #2547 and #2413's second point, #2348 (Cargo, Go, Composer), #2512, #2490 with #2489, #2494, #2498, #2501, #2503 to #2507, #2509, #2474, #2380, #2387, #2359, #2362, #2360, #2375, #2305, #2308, #2310, #2312, #2314, #2355, #2364, #2367, #2377, #2330, #2332, #2290, #2299, #2327 with #2334, #2318, #2351, #2321, #2286 with #2466 to #2469, #2472, #2477, #2315, #2336, #2337, #2345, #2339, #2349, #2361, #2630, #2629, #2637 and #2640 (after #2636). Then the low and test-only lists: entry 12-09 05:00Z. #2455. #2612. #2618. #2277, #2297, #2309, #2340, #2347, #2366, #2475, #2480, #2496, #2523, #2541, #2561, #2577, #2601 and #2635 await an answer. Contract sentences for #2393, #2396, #2427, #2453, #2458, #2598, #2583, #2576: due. #2592's old env pin unwind and #2607: unblocked. #2623: see #2620 first.
 
 ### Merged
 | PR | Fixed |
@@ -27,11 +27,9 @@ _Updated 2026-12-10 · 168 charter runs · `main` at 331865b._
 | 172 leads, L01 to L484 | — | in the entries | rejected (169) or already fixed (L05, L11, L12) |
 | 25 leads, L04 to L432, and #2448 | — | named in the PRs | fixed (19 PRs, #2261 to #2606) |
 | L404, L409, L410, L459 | — | #2576, #2585, #2615 | in PR #2632, #2638, #2636 |
-| L485 | the bundled-copy walk stops at its entry budget, silently | core `vendor/yarn_classic_bundled.rs` | to verify |
-| L486 | the in-memory engine reads `.socket/manifest.json` with no BOM rule | core `hosted/memory/mod.rs` | to verify |
-| 60 leads, L119 to L490 | — | in the entries | filed as comments, #905, #2312 to #2592 |
+| 61 leads, L119 to L490 | — | in the entries | filed as comments, #905, #2312 to #2592 |
 | 56 leads, L08 to L439 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112 need a decision; the contract allows L27 to L29, L32, L35, L45. L130, L131: #2419 |
-| other leads, L06 to L491 | — | in the issues | filed #2259 to #2637; L22: #1910: in Next PR |
+| other leads, L06 to L491 | — | in the issues | filed #2259 to #2640; L22: #1910: in Next PR |
 
 Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter. #2614 fixed (#2617); L471 fixed (#2593). All open at 12-09 23Z seen.
 
