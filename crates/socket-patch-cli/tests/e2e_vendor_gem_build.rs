@@ -1990,6 +1990,11 @@ fn gem_vendor_refuses_an_eval_gemfile_direct_dep() {
         !proj.join(".socket/vendor/gem").exists(),
         "no vendored copy is written"
     );
+    // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into `.bundle/config`
+    // on the frozen install below; the install after the remedy runs from
+    // the committed config, as a developer's does.
+    let bundle_config = proj.join(".bundle/config");
+    let committed_config = std::fs::read(&bundle_config).unwrap();
     for frozen in [false, true] {
         let install = bundle(&proj, &["install"], frozen);
         assert!(
@@ -1998,6 +2003,7 @@ fn gem_vendor_refuses_an_eval_gemfile_direct_dep() {
             String::from_utf8_lossy(&install.stderr)
         );
     }
+    std::fs::write(&bundle_config, &committed_config).unwrap();
 
     // #2151: the refusal names its way out, and following it works. The
     // literal line takes the hidden declaration's place: left next to it,
@@ -3055,8 +3061,16 @@ fn gem_vendor_gemspec_dev_dependency_named_in_code_refuses_or_installs_frozen() 
         )
     };
     let version = purl.rsplit('@').next().unwrap();
+    // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into `.bundle/config`
+    // on each frozen install below, and would then run the next premise
+    // install frozen too (#2648: it refused the exact pin's changed
+    // Gemfile). A developer's unfrozen install runs from the committed
+    // config.
+    let bundle_config = proj.join(".bundle/config");
+    let committed_config = std::fs::read(&bundle_config).unwrap();
 
     for declaration in declarations {
+        std::fs::write(&bundle_config, &committed_config).unwrap();
         if bundler.at_least(2, 7) {
             gemspec_library_declaring(&proj, after, declaration);
             let lock_before = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
@@ -3164,6 +3178,7 @@ fn gem_vendor_gemspec_dev_dependency_named_in_code_refuses_or_installs_frozen() 
     // bundler wrote already reads `rack (= <version>)`.
     let pinned =
         format!("source \"https://rubygems.org\"\n\ngemspec\n\ngem \"rack\", \"{version}\"\n");
+    std::fs::write(&bundle_config, &committed_config).unwrap();
     gemspec_library_declaring(
         &proj,
         &pinned,
