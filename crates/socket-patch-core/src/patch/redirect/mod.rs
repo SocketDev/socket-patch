@@ -2694,6 +2694,12 @@ pub(crate) fn is_cargo_member_manifest_key(key: &str) -> bool {
 /// dependency: a `registry = "…"` pin reaches only the declaration it sits
 /// on, so hosted mode cannot redirect it at all — say so, and name the mode
 /// that can (vendored `[patch.crates-io]` applies to the whole graph).
+///
+/// Vendored mode is the ONLY remedy to name. Declaring the crate does not
+/// make it pinnable: the package that pulls it in is no manifest of this
+/// project (one would have declared it), so it stays a dependent the pin
+/// cannot reach and the next run refuses the crate as
+/// `redirect_cargo_transitive_dependents` (#2659).
 fn cargo_not_declared_detail(
     crate_name: &str,
     version: &str,
@@ -2710,9 +2716,9 @@ fn cargo_not_declared_detail(
         format!(
             "{crate_name}@{version} is a transitive-only dependency (Cargo.lock resolves it, \
              but no [dependencies] entry in {scope} declares it); hosted mode can pin only \
-             direct dependencies, so it was NOT redirected and stays unpatched — patch it with \
-             `socket-patch scan --mode vendored`, or declare it directly and re-run \
-             (nothing rewritten)"
+             direct dependencies, and declaring it would not help (the crate that pulls it in \
+             would still resolve it from crates.io), so it was NOT redirected and stays \
+             unpatched — patch it with `socket-patch scan --mode vendored` (nothing rewritten)"
         )
     } else {
         format!(
@@ -24760,6 +24766,10 @@ mod tests {
                 && detail.contains("--mode vendored"),
             "{detail}"
         );
+        // Vendored mode is the only remedy named: declaring the crate gets
+        // it refused again, as a dependency of the crate that pulls it in
+        // (`redirect_cargo_transitive_dependents`, #2659).
+        assert!(!detail.contains("declare it directly"), "{detail}");
         // Not in the lock either: the plain not-declared wording.
         files.remove("Cargo.lock");
         let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);

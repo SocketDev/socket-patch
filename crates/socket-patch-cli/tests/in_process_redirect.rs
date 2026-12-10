@@ -5456,6 +5456,14 @@ async fn cargo_transitive_only_crate_is_refused_loudly_and_not_attested() {
             && detail.contains("--mode vendored"),
         "{detail}"
     );
+    // Vendored mode is the only remedy that works. The warning used to add
+    // "or declare it directly and re-run"; a user who did was refused again
+    // (`redirect_cargo_transitive_dependents`), because the crate that pulls
+    // cfg-if in still depends on it (#2659).
+    assert!(
+        !detail.contains("declare it directly") && !detail.contains("re-run"),
+        "the warning names a remedy the next scan refuses: {detail}"
+    );
     assert_eq!(
         std::fs::read(tmp.path().join("Cargo.lock")).unwrap(),
         lock_before
