@@ -2862,14 +2862,17 @@ fn gemspec_library(proj: &Path, gemfile: &str) {
 /// test that follows a frozen install with another library.
 fn gemspec_library_declaring(proj: &Path, gemfile: &str, declaration: &str) {
     let bundle_config = proj.join(".bundle/config");
-    if let Ok(config) = std::fs::read_to_string(&bundle_config) {
-        let unfrozen: String = config
-            .split_inclusive('\n')
-            .filter(|line| !line.starts_with("BUNDLE_FROZEN:"))
-            .collect();
-        if unfrozen != config {
-            std::fs::write(&bundle_config, unfrozen).unwrap();
-        }
+    let config = match std::fs::read_to_string(&bundle_config) {
+        Ok(config) => config,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("read {}: {e}", bundle_config.display()),
+    };
+    let unfrozen: String = config
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("BUNDLE_FROZEN:"))
+        .collect();
+    if unfrozen != config {
+        std::fs::write(&bundle_config, unfrozen).unwrap();
     }
     std::fs::write(proj.join("Gemfile"), gemfile).unwrap();
     std::fs::create_dir_all(proj.join("lib")).unwrap();
