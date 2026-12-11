@@ -6864,7 +6864,8 @@ impl BunPatchShapedPin {
 
 // ── uv.lock ──────────────────────────────────────────────────────────────────
 fn python_lock_blocks(text: &str) -> Vec<&str> {
-    let mut starts = vec![0];
+    let mut blocks = Vec::new();
+    let mut start = 0;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         if offset != 0
@@ -6873,15 +6874,13 @@ fn python_lock_blocks(text: &str) -> Vec<&str> {
                 "[[package]]" | "[[packages]]" | "[[distribution]]"
             )
         {
-            starts.push(offset);
+            blocks.push(&text[start..offset]);
+            start = offset;
         }
         offset += line.len();
     }
-    starts.push(text.len());
-    starts
-        .windows(2)
-        .map(|bounds| &text[bounds[0]..bounds[1]])
-        .collect()
+    blocks.push(&text[start..]);
+    blocks
 }
 
 fn record_python_lock_edits(
@@ -6893,12 +6892,7 @@ fn record_python_lock_edits(
 ) {
     let original_blocks = python_lock_blocks(original);
     let rewritten_blocks = python_lock_blocks(rewritten);
-    let blocks = if original_blocks.len() == rewritten_blocks.len() {
-        original_blocks.into_iter().zip(rewritten_blocks).collect()
-    } else {
-        vec![(original, rewritten)]
-    };
-    for (original, rewritten) in blocks {
+    let mut record = |original: &str, rewritten: &str| {
         if original != rewritten {
             result.edits.push(FileEdit {
                 path: path.to_string(),
@@ -6909,6 +6903,13 @@ fn record_python_lock_edits(
                 new: Some(Value::String(rewritten.to_string())),
             });
         }
+    };
+    if original_blocks.len() == rewritten_blocks.len() {
+        for (before, after) in original_blocks.into_iter().zip(rewritten_blocks) {
+            record(before, after);
+        }
+    } else {
+        record(original, rewritten);
     }
 }
 
@@ -7200,27 +7201,20 @@ fn rewrite_uv_lock(
             }),
         }
     }
-    // A PEP 751 lock is installed with `uv pip`, which reads uv's settings
-    // (#1603).
-    let pip_settings = locks
-        .iter()
-        .any(|(path, _)| is_pep751_lock_name(path))
-        .then(|| pylock_uv_settings(files));
+    if usable.is_empty() {
+        return;
+    }
+    let settings = pylock_uv_settings(files);
     // The project settings' `exclude-newer`, which a `[[distribution]]`
     // lock does not record (read once, as the unwind reads them).
-    let project_cutoff = distribution_project_cutoff(&pylock_uv_settings(files));
+    let project_cutoff = distribution_project_cutoff(&settings);
     for (path, original) in locks {
         let mut content = original.clone();
         let mut session = PythonLockSession::new(original);
-        // The cutoff a uv lock records, which the unwind refuses to undo.
-        let lock_doc = (!is_pep751_lock_name(path))
-            .then(|| original.parse::<toml_edit::DocumentMut>().ok())
-            .flatten();
+        let pep751 = is_pep751_lock_name(path);
         let pipenv_reads = pipenv_reads_pylock(path, |rel| files.contains_key(rel));
-        // Pipenv installs the pylocks it reads, and reads no uv setting.
-        let uv_pip_settings = pip_settings
-            .as_ref()
-            .filter(|_| is_pep751_lock_name(path) && !pipenv_reads);
+        // `uv pip` reads uv's settings for PEP 751 locks. Pipenv reads none.
+        let uv_pip_settings = (pep751 && !pipenv_reads).then_some(&settings);
         for &(dep, sha256) in &usable {
             let artifact = ArtifactSource::Url(&dep.artifact_url);
             let planned = session.plan(&dep.name, &dep.version, artifact);
@@ -7243,7 +7237,9 @@ fn rewrite_uv_lock(
                 });
                 continue;
             }
-            let lock_cutoff = lock_doc.as_ref().and_then(|doc| {
+            // Rewrites leave uv's cutoff options intact, so they can be
+            // read from the session throughout the batch.
+            let lock_cutoff = session.document().filter(|_| !pep751).and_then(|doc| {
                 upstream::lock_cutoff(
                     doc,
                     &crate::crawlers::python_crawler::canonicalize_pypi_name(&dep.name),
@@ -13555,6 +13551,48 @@ mod tests {
                 r.warnings
             );
         }
+    }
+
+    #[test]
+    fn uv_cutoff_still_applies_after_rewriting_an_exempt_package() {
+        let lock = r#"version = 1
+[options]
+exclude-newer = "2024-06-01T00:00:00Z"
+exclude-newer-package = { one = false }
+
+[[package]]
+name = "one"
+version = "1"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "two"
+version = "1"
+source = { registry = "https://pypi.org/simple" }
+"#;
+        let dep = |name: &str| {
+            pypi_override(
+                name,
+                "1",
+                &format!("https://patch.test/{name}-1-py3-none-any.whl"),
+                &"c".repeat(64),
+            )
+        };
+        let mut blocked = dep("two");
+        blocked.patch_uuid = "22222222-2222-4222-8222-222222222222".into();
+        let deps = [dep("one"), blocked];
+        let files = BTreeMap::from([("uv.lock".into(), lock.into())]);
+        let mut result = RewriteResult::default();
+        rewrite_uv_lock(&files, &deps, &BTreeMap::new(), &mut result);
+        assert!(result
+            .confirmed_python_lock_uuids
+            .contains(&deps[0].patch_uuid));
+        assert!(result
+            .refused_python_lock_uuids
+            .contains(&deps[1].patch_uuid));
+        assert!(result.files["uv.lock"].contains("patch.test/one-"));
+        assert!(!result.files["uv.lock"].contains("patch.test/two-"));
+        assert_eq!(result.edits.len(), 1);
     }
 
     /// Re-running a rewriter over its own output must be a no-op: zero new

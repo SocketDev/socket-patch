@@ -300,6 +300,11 @@ pub fn python_lock_paths(root: &Path) -> std::io::Result<Vec<String>> {
     Ok(paths)
 }
 
+fn has_bare_lf(text: &str) -> bool {
+    text.match_indices('\n')
+        .any(|(i, _)| !text[..i].ends_with('\r'))
+}
+
 /// Re-apply the input's CRLF convention to a toml_edit rendering.
 ///
 /// toml_edit (0.25.x) re-emits every newline as `\n`: a CRLF document comes
@@ -309,21 +314,10 @@ pub fn python_lock_paths(root: &Path) -> std::io::Result<Vec<String>> {
 /// rendering back; mixed-ending files are left as rendered rather than
 /// half-converted.
 pub fn preserve_line_endings(original: &str, rendered: String) -> String {
-    let uses_crlf = original.contains("\r\n");
-    let has_bare_lf = original.replace("\r\n", "").contains('\n');
-    if !uses_crlf || has_bare_lf {
+    if !original.contains('\n') || has_bare_lf(original) {
         return rendered;
     }
-    let mut output = String::with_capacity(rendered.len() + rendered.matches('\n').count());
-    let mut previous = '\0';
-    for character in rendered.chars() {
-        if character == '\n' && previous != '\r' {
-            output.push('\r');
-        }
-        output.push(character);
-        previous = character;
-    }
-    output
+    crate::utils::line_endings::respell(&rendered, "\r\n")
 }
 
 /// [`preserve_line_endings`] for a file whose every untouched line must keep
@@ -335,7 +329,7 @@ pub fn preserve_line_endings(original: &str, rendered: String) -> String {
 /// of the file's lines have. A file in one style comes back as
 /// [`preserve_line_endings`] gives it.
 pub(crate) fn preserve_each_line_ending(original: &str, rendered: String) -> String {
-    let mixed = original.contains("\r\n") && original.replace("\r\n", "").contains('\n');
+    let mixed = original.contains("\r\n") && has_bare_lf(original);
     if !mixed {
         return preserve_line_endings(original, rendered);
     }
@@ -476,11 +470,11 @@ fn artifact_filename(location: &str) -> &str {
 }
 
 fn matching_package(table: &Table, name: &str, version: &str) -> bool {
-    table
-        .get("name")
-        .and_then(Item::as_str)
-        .is_some_and(|value| canonicalize_pypi_name(value) == name)
-        && table.get("version").and_then(Item::as_str) == Some(version)
+    table.get("version").and_then(Item::as_str) == Some(version)
+        && table
+            .get("name")
+            .and_then(Item::as_str)
+            .is_some_and(|value| canonicalize_pypi_name(value) == name)
 }
 
 fn source_identity(source: &Item) -> Option<(&str, &str)> {
@@ -523,14 +517,15 @@ fn rewrite_reference_value(
             }
         }
         Value::InlineTable(table) => {
-            if names(table, name)
-                && table
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .is_none_or(|value| value == version)
-                && table.get("source").is_some_and(|value| {
-                    source_value_identity(value) == source_identity(original_source)
-                })
+            // Most dependency edges carry only a name. Only a
+            // source-qualified reference can need a rewrite.
+            if table.get("source").is_some_and(|value| {
+                source_value_identity(value) == source_identity(original_source)
+            }) && table
+                .get("version")
+                .and_then(Value::as_str)
+                .is_none_or(|value| value == version)
+                && names(table, name)
             {
                 if let Some(value) = source.as_value() {
                     table.insert("source", value.clone());
@@ -989,20 +984,18 @@ fn plan_python_lock_rewrite(
     let Some(packages) = document.get(collection).and_then(Item::as_array_of_tables) else {
         return Ok(None);
     };
-    let matches: Vec<usize> = packages
+    let mut matches = packages
         .iter()
         .enumerate()
-        .filter_map(|(index, table)| matching_package(table, &name, version).then_some(index))
-        .collect();
-    if matches.len() > 1 {
+        .filter(|(_, table)| matching_package(table, &name, version));
+    let Some((index, package)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
         return Err(format!(
             "multiple lock entries for {name}@{version}; source selection is ambiguous"
         ));
     }
-    let Some(&index) = matches.first() else {
-        return Ok(None);
-    };
-    let package = packages.get(index).expect("matching package index exists");
     let original_source = package.get("source").cloned();
     // uv 0.2.18 through 0.2.34 kept the `[[distribution]]` table name but had
     // already moved to inline-table sources (`source = { registry = … }`,
@@ -1145,6 +1138,11 @@ impl PythonLockSession {
                 .parse()
                 .map_err(|error| format!("invalid Python lock: {error}")),
         }
+    }
+
+    /// Borrow the parsed lock for read-only checks such as uv's release cutoff.
+    pub(crate) fn document(&self) -> Option<&DocumentMut> {
+        self.document.as_ref().ok()
     }
 
     /// [`rewrite_python_lock`]'s refusal / not-applicable verdict on the
@@ -2190,6 +2188,13 @@ wheels = [{url = "https://pypi.org/urllib3.whl", hashes = {sha256 = "old"}}]
 
     #[test]
     fn line_endings_are_restored_only_for_pure_crlf_inputs() {
+        for original in ["", "unbroken", "\n", "\n\r\n", "α\rβ\n"] {
+            assert_eq!(preserve_line_endings(original, "a\n".into()), "a\n");
+        }
+        assert_eq!(
+            preserve_line_endings("α\r\nβ", "α\r\nβ\nγ".into()),
+            "α\r\nβ\r\nγ"
+        );
         assert_eq!(
             preserve_line_endings("a\r\nb\r\n", "a\nb\n".into()),
             "a\r\nb\r\n"
