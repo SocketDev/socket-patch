@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 use socket_patch_core::api::blob_fetcher::fetch_blobs_by_hash;
 use socket_patch_core::manifest::schema::PatchRecord;
+use socket_patch_core::patch::apply::is_valid_blob_hash;
 use socket_patch_core::patch::rollback::{
     rollback_package_patch, verify_file_rollback, VerifyRollbackStatus,
 };
@@ -102,7 +103,7 @@ impl Restored {
 /// could not be restored; the message names the copy and what to do. A
 /// before-blob this call downloads is deleted again, restored or not: the
 /// caller is about to drop the last record that names it. `dry_run` writes
-/// and downloads nothing.
+/// and downloads nothing, and fails where a wet run is known to.
 pub(crate) async fn restore(
     common: &GlobalArgs,
     purl: &str,
@@ -116,21 +117,35 @@ pub(crate) async fn restore(
         .remove(purl)
         .unwrap_or_default();
 
-    // A copy is patched when a file of it is at the record's patched
-    // bytes, or cannot be read to tell (fail closed, as `scan --prune`
-    // judges it).
     let mut restored = Restored::default();
+    // The before-blobs a patched file needs that `.socket/blobs` does not
+    // hold, and a before-hash of such a file that names no blob at all.
     let mut missing: HashSet<String> = HashSet::new();
+    let mut unusable: Option<String> = None;
     for copy in copies {
         let mut patched = 0;
         for (file, info) in &record.files {
             let verified = verify_file_rollback(&copy, file, info, &blobs).await;
             match verified.status {
                 VerifyRollbackStatus::Ready => patched += 1,
+                // Reported before the file is compared with the patched
+                // bytes: a file that holds neither side is not this
+                // record's to restore, blob or no blob.
                 VerifyRollbackStatus::MissingBlob => {
+                    if verified.current_hash.as_deref() != Some(info.after_hash.as_str()) {
+                        continue;
+                    }
                     patched += 1;
-                    missing.insert(info.before_hash.clone());
+                    // SECURITY: the hash is ledger text and becomes a path
+                    // under the blobs directory below.
+                    if is_valid_blob_hash(&info.before_hash) {
+                        missing.insert(info.before_hash.clone());
+                    } else {
+                        unusable = Some(info.before_hash.clone());
+                    }
                 }
+                // A file that is there and cannot be read may hold the
+                // patch: fail closed, as `scan --prune` judges it.
                 VerifyRollbackStatus::NotFound if !verified.is_absent() => patched += 1,
                 VerifyRollbackStatus::NotFound
                 | VerifyRollbackStatus::AlreadyOriginal
@@ -145,9 +160,6 @@ pub(crate) async fn restore(
     if restored.copies.is_empty() {
         return Ok(None);
     }
-    if dry_run {
-        return Ok(Some(restored));
-    }
 
     let unrestored = |why: &str| {
         format!(
@@ -158,15 +170,36 @@ pub(crate) async fn restore(
             restored.copies()
         )
     };
-    let had_blobs_dir = tokio::fs::metadata(&blobs).await.is_ok();
+    if let Some(hash) = &unusable {
+        return Err(unrestored(&format!(
+            "the patch record names {hash:?} as an original file, which is not a blob hash"
+        )));
+    }
+    if !missing.is_empty() && common.offline {
+        return Err(unrestored(
+            "its original files are not in .socket/blobs and --offline prevents downloading \
+             them",
+        ));
+    }
+    if dry_run {
+        return Ok(Some(restored));
+    }
+
+    // Only a blob this call puts there is this call's to delete: one that
+    // is absent now, by the entry itself (a dangling symlink is not).
+    let had_blobs_dir = tokio::fs::symlink_metadata(&blobs).await.is_ok();
+    let mut downloads: Vec<PathBuf> = Vec::new();
+    for hash in &missing {
+        let blob = blobs.join(hash);
+        if matches!(
+            tokio::fs::symlink_metadata(&blob).await,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            downloads.push(blob);
+        }
+    }
     let outcome = async {
         if !missing.is_empty() {
-            if common.offline {
-                return Err(unrestored(
-                    "its original files are not in .socket/blobs and --offline prevents \
-                     downloading them",
-                ));
-            }
             let client = common.api_client(api_client).await;
             let fetched = fetch_blobs_by_hash(&missing, &blobs, client, None).await;
             for hash in &missing {
@@ -204,8 +237,8 @@ pub(crate) async fn restore(
         Ok(files)
     }
     .await;
-    for hash in &missing {
-        let _ = tokio::fs::remove_file(blobs.join(hash)).await;
+    for blob in &downloads {
+        let _ = tokio::fs::remove_file(blob).await;
     }
     if !had_blobs_dir {
         // Only if the downloads were all it held.

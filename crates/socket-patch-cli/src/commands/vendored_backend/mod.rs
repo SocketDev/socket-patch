@@ -223,7 +223,13 @@ impl<'a> VendoredBackend<'a> {
             };
             let outcome = dispatch_revert_one_opts(&entry, root, opts).await;
             let step = if !outcome.success {
-                VendorRevertStep::Failed(outcome.error.unwrap_or_else(|| "unknown error".into()))
+                let mut why = outcome.error.unwrap_or_else(|| "unknown error".into());
+                // The copy was written before the backend refused, and not
+                // every caller reports a failed entry's lines.
+                if let Some(restore) = cache_restore.as_ref().filter(|_| !opts.dry_run) {
+                    why = format!("{why}. {}", restore.line(&entry.base_purl, false));
+                }
+                VendorRevertStep::Failed(why)
             } else if outcome.kept_artifact {
                 VendorRevertStep::Kept(KeepCause::of(&outcome))
             } else if opts.dry_run {
@@ -423,8 +429,9 @@ impl<'a> VendoredBackend<'a> {
     /// bytes, or a crate `.socket/manifest.json` has a record for (the
     /// patch is then agent mode's, on record there, and this unwind does
     /// not end it; a manifest that cannot be read proves nothing, so no
-    /// copy is judged). `Err` when a patched copy could not be restored:
-    /// nothing of the entry may be undone then. A dry run writes nothing.
+    /// copy is restored, and one that is patched is an `Err`). `Err` when
+    /// a patched copy could not be restored: nothing of the entry may be
+    /// undone then. A dry run writes nothing.
     async fn restore_cargo_cache_copy(
         &self,
         entry: &socket_patch_core::vendor::VendorEntry,
@@ -446,18 +453,24 @@ impl<'a> VendoredBackend<'a> {
         if manifest_keys.is_none() {
             *manifest_keys = Some(self.manifest_purl_keys().await);
         }
+        use crate::commands::cargo_cache_restore::restore;
         match manifest_keys.as_ref().expect("read above") {
-            Some(in_manifest) if !in_manifest.contains(&PurlKey::new(purl)) => {}
-            _ => return Ok(None),
+            Some(in_manifest) if in_manifest.contains(&PurlKey::new(purl)) => Ok(None),
+            Some(_) => restore(&self.common, purl, record, opts.dry_run, api_client).await,
+            // Whose patch a patched copy holds cannot be told, and the
+            // entry's record may be the last one that can restore it:
+            // judge the copy without writing, and keep the entry of one
+            // that is patched.
+            None => match restore(&self.common, purl, record, true, api_client).await? {
+                None => Ok(None),
+                Some(_) => Err(format!(
+                    "the copy of {purl} in cargo's registry cache still carries the patch, \
+                     and {} cannot be read to tell whether agent mode still records it; the \
+                     vendored state was left untouched",
+                    self.common.resolved_manifest_path().display()
+                )),
+            },
         }
-        crate::commands::cargo_cache_restore::restore(
-            &self.common,
-            purl,
-            record,
-            opts.dry_run,
-            api_client,
-        )
-        .await
     }
 
     /// Dropping a vendored Go `replace` leaves a committed

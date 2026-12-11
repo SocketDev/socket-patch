@@ -1632,6 +1632,14 @@ async fn agent_then_vendored_takeover_undo_restores_the_cache_copy() {
             );
         } else {
             std::fs::remove_dir_all(proj.join(".socket/blobs")).unwrap();
+            // The preview fails where the run would.
+            let (code, stdout, stderr) = run_socket(
+                &proj,
+                &[&step[..], &["--offline", "--dry-run"]].concat(),
+                &cargo_home,
+            );
+            assert_ne!(code, 0, "{tag}: offline dry run: {stdout}\n{stderr}");
+            still_vendored("after an offline dry run");
             let (code, stdout, stderr) =
                 run_socket(&proj, &[&step[..], &["--offline"]].concat(), &cargo_home);
             assert_ne!(code, 0, "{tag}: offline undo must fail: {stdout}\n{stderr}");
@@ -1720,6 +1728,86 @@ async fn vendored_undo_restores_only_a_patched_cache_copy() {
         );
         assert_eq!(std::fs::read(&lib).unwrap(), orig);
         assert!(!vendor_ledger_claims(&proj, &purl), "unvendored: {env}");
+    }
+}
+
+/// What the undo does with a cache copy it cannot restore from the
+/// ledger's record, by what makes it so.
+///
+/// * A file that holds neither the patched nor the original bytes is not
+///   the record's to restore: the undo leaves it alone and goes ahead,
+///   with the before-blob on disk or not.
+/// * A record whose before-hash is a path, not a blob hash, restores
+///   nothing and deletes nothing: the hash is ledger text, and the file it
+///   names is outside `.socket/blobs`.
+/// * A manifest that cannot be read leaves open whether agent mode still
+///   records the patch on a patched copy: the entry stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
+    for case in ["other bytes", "unsafe before-hash", "unreadable manifest"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
+            return;
+        };
+        let purl = format!("pkg:cargo/{DEP}@{version}");
+        let lib = crate_dir.join("src/lib.rs");
+        let server = MockServer::start().await;
+        let (_, patched) =
+            agent_then_vendored_takeover(&tmp, &proj, &cargo_home, &version, &crate_dir, &server)
+                .await;
+        std::fs::remove_dir_all(proj.join(".socket/blobs")).unwrap();
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, "not a blob").unwrap();
+        let mut expect_copy = patched.clone();
+        match case {
+            "other bytes" => {
+                expect_copy = b"pub fn edited_by_hand() {}\n".to_vec();
+                std::fs::write(&lib, &expect_copy).unwrap();
+            }
+            "unsafe before-hash" => {
+                let state_path = proj.join(".socket/vendor/state.json");
+                let mut state: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+                state["entries"][&purl]["record"]["files"]["src/lib.rs"]["beforeHash"] =
+                    serde_json::json!(sentinel.to_str().unwrap());
+                std::fs::write(&state_path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+            }
+            _ => std::fs::write(proj.join(".socket/manifest.json"), "{ not json").unwrap(),
+        }
+        let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--revert"], &cargo_home);
+        let out = format!("{stdout}\n{stderr}");
+        if case == "other bytes" {
+            assert_eq!(code, 0, "{case}: the undo goes ahead: {out}");
+            assert!(!vendor_ledger_claims(&proj, &purl), "{case}: unvendored");
+            assert!(
+                !out.contains("registry cache"),
+                "{case}: nothing is said about a copy that is not the record's: {out}"
+            );
+        } else {
+            assert_ne!(code, 0, "{case}: the undo must fail: {out}");
+            assert!(
+                vendor_ledger_claims(&proj, &purl),
+                "{case}: the entry stays"
+            );
+            assert!(
+                read(&proj, "Cargo.toml").contains("[patch.crates-io]"),
+                "{case}: the wiring stays"
+            );
+            assert!(
+                out.contains("still carries the patch"),
+                "{case}: the failure names the patched copy: {out}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&lib).unwrap(),
+            expect_copy,
+            "{case}: the copy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "not a blob",
+            "{case}: a file outside .socket/blobs is never the undo's to delete"
+        );
     }
 }
 
