@@ -263,6 +263,19 @@ fn project_for(
         )
         .collect();
     project.set_ancestor_yarnrcs(ancestor_yarnrcs);
+    // uv applies the settings file above a project that has none of its
+    // own (`select_paths` fetches them for a root holding a uv lock).
+    let mut up = String::new();
+    let mut ancestor_uv_files = Vec::new();
+    for dir in roots::strict_ancestors(root) {
+        up.push_str("../");
+        for name in roots::UV_SETTINGS_NAMES {
+            if let Some(file) = files.get(&roots::join_root(dir, name)) {
+                ancestor_uv_files.push((format!("{up}{name}"), file.entry.clone()));
+            }
+        }
+    }
+    project.set_ancestor_uv_files(ancestor_uv_files);
     (project, unreadable)
 }
 

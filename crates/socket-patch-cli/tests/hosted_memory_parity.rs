@@ -2306,3 +2306,299 @@ async fn user_patches_are_selected_and_agree_with_the_disk_flow() {
         }
     }
 }
+
+/// A uv project whose `uv.toml` rules the wiring out is refused on disk
+/// (#564, #1603). The engine reads that file too, so through selection it
+/// must be handed in.
+#[tokio::test]
+async fn parity_uv_toml_through_selection() {
+    use sha2::Digest;
+    let dir = fixtures_root().join("redirect/pypi/uv/basic");
+    let server = MockServer::start().await;
+    let bytes = wheel("click", "8.1.7");
+    let sha = hex::encode(sha2::Sha256::digest(&bytes));
+    let tmp = tempfile::tempdir().unwrap();
+    let mut overrides: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("overrides.json")).unwrap())
+            .unwrap();
+    overrides[0]["integrity"]["sha256"] = Value::String(sha);
+    std::fs::write(tmp.path().join("overrides.json"), overrides.to_string()).unwrap();
+    let patches = patches_from_overrides(&tmp.path().join("overrides.json"), Some(&server.uri()));
+    mount_api(&server, &patches).await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex("^/patch/pypi/.+\\.whl$"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(bytes))
+        .mount(&server)
+        .await;
+    let mut failures = Vec::new();
+    for setting in ["no-sources = true\n", "no-binary = true\n"] {
+        let mut files = fixture_files(&dir.join("input"));
+        files.insert(
+            "pyproject.toml".into(),
+            b"[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.8\"\ndependencies = [\"click==8.1.7\"]\n".to_vec(),
+        );
+        files.insert("uv.toml".into(), setting.as_bytes().to_vec());
+        let disk = run_disk(&server, &files, false);
+        assert!(disk.changed.is_empty(), "disk refuses: {}", disk.redirect);
+        let memory = run_engine(&server, selected_input(&files)).await;
+        let changed = engine_changed(&memory);
+        if sorted_redirect(&memory.projects[0].redirect) != disk.redirect {
+            failures.push(format!(
+                "uv.toml `{}`: the redirect blocks differ\nmemory: {:#}\ndisk: {:#}",
+                setting.trim(),
+                memory.projects[0].redirect,
+                disk.redirect,
+            ));
+        }
+        if changed != disk.changed {
+            failures.push(format!(
+                "uv.toml `{}`: disk changed nothing ({}); the engine changed {:?} ({})",
+                setting.trim(),
+                disk.redirect["warnings"][0]["code"],
+                changed.keys().collect::<Vec<_>>(),
+                sorted_redirect(&memory.projects[0].redirect)["patches"][0]["action"],
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A Bundler app config that sends the patch registry to a mirror (#681),
+/// or names another Gemfile (#341) or lock (#749), is refused on disk.
+/// The engine reads `.bundle/config` too, so through selection it must be
+/// handed in.
+#[tokio::test]
+async fn parity_bundle_config_through_selection() {
+    let dir = fixtures_root().join("redirect/gem/bundler/basic");
+    let server = MockServer::start().await;
+    let patches = patches_from_overrides(&dir.join("overrides.json"), Some(&server.uri()));
+    mount_api(&server, &patches).await;
+    let base = fixture_files(&dir.join("input"));
+    let cases: [(&str, &[&str]); 3] = [
+        ("BUNDLE_MIRROR__ALL: \"https://mirror.example/\"", &[]),
+        (
+            "BUNDLE_GEMFILE: \"Gemfile.next\"",
+            &["Gemfile.next", "Gemfile.next.lock"],
+        ),
+        ("BUNDLE_LOCKFILE: \"custom.lock\"", &["custom.lock"]),
+    ];
+    let mut failures = Vec::new();
+    for (setting, copies) in cases {
+        let mut files = base.clone();
+        files.insert(
+            ".bundle/config".into(),
+            format!("---\n{setting}\n").into_bytes(),
+        );
+        for copy in copies {
+            let from = if copy.ends_with(".lock") {
+                "Gemfile.lock"
+            } else {
+                "Gemfile"
+            };
+            files.insert(copy.to_string(), base[from].clone());
+        }
+        let disk = run_disk(&server, &files, false);
+        assert!(disk.changed.is_empty(), "disk refuses: {}", disk.redirect);
+        let memory = run_engine(&server, selected_input(&files)).await;
+        let changed = engine_changed(&memory);
+        if sorted_redirect(&memory.projects[0].redirect) != disk.redirect {
+            failures.push(format!(
+                "`{setting}`: the redirect blocks differ\nmemory: {:#}\ndisk: {:#}",
+                memory.projects[0].redirect, disk.redirect,
+            ));
+        }
+        if changed != disk.changed {
+            failures.push(format!(
+                "`{setting}`: disk changed nothing (redirected {}); the engine changed {:?} (redirected {})",
+                disk.redirect["redirected"],
+                changed.keys().collect::<Vec<_>>(),
+                memory.projects[0].redirect["redirected"],
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// uv applies the settings of a `uv.toml` or a `[tool.uv]` table above a
+/// project that has none of its own, and stops once the project's
+/// `pyproject.toml` gains a `[tool.uv]` table, which a wired source adds
+/// (#1545). The disk scan refuses to add it; the engine must too.
+#[tokio::test]
+async fn parity_uv_settings_above_a_nested_root() {
+    use sha2::Digest;
+    let dir = fixtures_root().join("redirect/pypi/uv/basic");
+    let server = MockServer::start().await;
+    let bytes = wheel("click", "8.1.7");
+    let sha = hex::encode(sha2::Sha256::digest(&bytes));
+    let tmp = tempfile::tempdir().unwrap();
+    let mut overrides: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("overrides.json")).unwrap())
+            .unwrap();
+    overrides[0]["integrity"]["sha256"] = Value::String(sha);
+    std::fs::write(tmp.path().join("overrides.json"), overrides.to_string()).unwrap();
+    let patches = patches_from_overrides(&tmp.path().join("overrides.json"), Some(&server.uri()));
+    mount_api(&server, &patches).await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex("^/patch/pypi/.+\\.whl$"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(bytes))
+        .mount(&server)
+        .await;
+    let lock = fixture_files(&dir.join("input"))["uv.lock"].clone();
+    let mut failures = Vec::new();
+    // (the project root, the files above it, whether the disk scan refuses)
+    type Above = &'static [(&'static str, &'static str)];
+    let cases: [(&str, Above, bool); 6] = [
+        (
+            "svc",
+            &[("uv.toml", "index-url = \"https://pypi.example/simple\"\n")],
+            true,
+        ),
+        ("svc", &[("uv.toml", "no-sources = true\n")], true),
+        (
+            "svc",
+            &[("pyproject.toml", "[tool.uv]\nno-binary = true\n")],
+            true,
+        ),
+        // uv walks past a pyproject.toml with no `[tool.uv]` table.
+        (
+            "apps/svc",
+            &[
+                (
+                    "apps/pyproject.toml",
+                    "[project]\nname = \"apps\"\nversion = \"0\"\n",
+                ),
+                ("uv.toml", "no-sources = true\n"),
+            ],
+            true,
+        ),
+        // Controls: nothing above holds uv settings, so both pin.
+        ("svc", &[], false),
+        (
+            "svc",
+            &[(
+                "pyproject.toml",
+                "[project]\nname = \"top\"\nversion = \"0\"\n",
+            )],
+            false,
+        ),
+    ];
+    for (root, above, refused) in cases {
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (path, text) in above {
+            files.insert(path.to_string(), text.as_bytes().to_vec());
+        }
+        files.insert(format!("{root}/uv.lock"), lock.clone());
+        files.insert(
+            format!("{root}/pyproject.toml"),
+            b"[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.8\"\ndependencies = [\"click==8.1.7\"]\n".to_vec(),
+        );
+        let what = format!("{above:?} above {root}/");
+        let disk = run_disk_in(&server, &files, root, false);
+        assert_eq!(
+            disk.changed.is_empty(),
+            refused,
+            "{what}: {}",
+            disk.redirect
+        );
+        // Handed every file of the repository, and handed the files
+        // selection asks for.
+        let mut every = options(false);
+        every.project_roots = Some(vec![root.to_string()]);
+        for (how, input) in [
+            ("every file", build_input(&files, &[], every)),
+            ("selection", selected_input(&files)),
+        ] {
+            let memory = run_engine(&server, input).await;
+            let changed = engine_changed(&memory);
+            let project = memory.projects.iter().find(|p| p.root == root);
+            let redirect = project.map(|p| sorted_redirect(&p.redirect));
+            if redirect.as_ref() != Some(&disk.redirect) {
+                failures.push(format!(
+                    "{what} ({how}): the redirect blocks differ\nmemory: {:#}\ndisk: {:#}",
+                    redirect.unwrap_or_default(),
+                    disk.redirect,
+                ));
+            }
+            if changed != disk.changed {
+                failures.push(format!(
+                    "{what} ({how}): disk changed {:?} ({}); the engine changed {:?}",
+                    disk.changed.keys().collect::<Vec<_>>(),
+                    disk.redirect["warnings"][0]["code"],
+                    changed.keys().collect::<Vec<_>>(),
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A settings file the host passed without its text (a symbolic link, an
+/// oversize file) is one whose content the engine does not know. Above a
+/// nested uv root it may be the file uv applies, so the pin is refused.
+/// The root's own `uv.toml` in that state governs and is left out, as it
+/// was before the engine looked above a root, so nothing above is asked.
+#[tokio::test]
+async fn a_uv_settings_file_above_without_its_text_refuses_the_pin() {
+    use sha2::Digest;
+    let dir = fixtures_root().join("redirect/pypi/uv/basic");
+    let server = MockServer::start().await;
+    let bytes = wheel("click", "8.1.7");
+    let sha = hex::encode(sha2::Sha256::digest(&bytes));
+    let tmp = tempfile::tempdir().unwrap();
+    let mut overrides: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("overrides.json")).unwrap())
+            .unwrap();
+    overrides[0]["integrity"]["sha256"] = Value::String(sha);
+    std::fs::write(tmp.path().join("overrides.json"), overrides.to_string()).unwrap();
+    let patches = patches_from_overrides(&tmp.path().join("overrides.json"), Some(&server.uri()));
+    mount_api(&server, &patches).await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex("^/patch/pypi/.+\\.whl$"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(bytes))
+        .mount(&server)
+        .await;
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert(
+        "svc/uv.lock".into(),
+        fixture_files(&dir.join("input"))["uv.lock"].clone(),
+    );
+    files.insert(
+        "svc/pyproject.toml".into(),
+        b"[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.8\"\ndependencies = [\"click==8.1.7\"]\n".to_vec(),
+    );
+    let run = |files: BTreeMap<String, Vec<u8>>, present: &'static [&'static str]| {
+        let server = &server;
+        async move {
+            let mut opts = options(false);
+            opts.project_roots = Some(vec!["svc".into()]);
+            run_engine(server, build_input(&files, present, opts)).await
+        }
+    };
+
+    let memory = run(files.clone(), &["uv.toml"]).await;
+    assert!(engine_changed(&memory).is_empty(), "nothing is written");
+    let redirect = &memory.projects[0].redirect;
+    assert_eq!(
+        redirect["warnings"][0]["code"], "redirect_uv_project_unsupported",
+        "{redirect:#}"
+    );
+    let detail = redirect["warnings"][0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("uv may apply the settings in ../uv.toml"),
+        "{detail}"
+    );
+
+    let mut own = files.clone();
+    own.insert(
+        "uv.toml".into(),
+        b"index-url = \"https://pypi.example/simple\"\n".to_vec(),
+    );
+    let memory = run(own, &["svc/uv.toml"]).await;
+    let changed = engine_changed(&memory);
+    assert_eq!(
+        changed.keys().collect::<Vec<_>>(),
+        ["svc/pyproject.toml", "svc/uv.lock"],
+        "{:#}",
+        memory.projects[0].redirect
+    );
+}
