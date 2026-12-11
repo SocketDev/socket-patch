@@ -18,7 +18,7 @@ PyPI, is [paused](#pypi-is-paused):
 | PyPI (paused) | `socket-patch`: 13 platform wheels, one per release target except Android. Published only when the dispatch asks for it | OIDC trusted publishing, environment `pypi` |
 
 The npm distribution is also required by the official Socket CLI. PyPI
-publishing stopped at 4.0.0, so no v5 release has wheels.
+publishing stopped at 4.0.0, and 5.0.0 to 5.2.0 have no wheels.
 v5 does not build or publish the RubyGems CLI
 package or the PyPI and RubyGems install hooks. See the
 [migration instructions](migrating-to-v5.md#installation-channels).
@@ -137,7 +137,7 @@ partial release never requires deleting tags or re-bumping.
      PyPI already holds are skipped, so a run that uploaded some of the
      wheels is finished by the retry. While PyPI is
      [paused](#pypi-is-paused), this also publishes the wheels of a release
-     that went out without them.
+     that went out without them; pin the assets as that section says.
 
    All three run the workflow as it exists on the dispatched branch (default:
    the default branch), so workflow fixes apply. Nothing rebuilds: each checks
@@ -154,7 +154,8 @@ partial release never requires deleting tags or re-bumping.
 
 The release run does not publish to PyPI by default: its `pypi-publish` job
 runs only when the dispatch sets the `publish-pypi` input, which is off. PyPI
-stays at 4.0.0 and a release needs no PyPI setup. Everything behind the job
+keeps what it has (4.0.0 until a release publishes wheels) and a release needs
+no PyPI setup. Everything behind the job
 is kept, so each release tag can still produce its wheels: `publish-pypi.yml`,
 `scripts/build-pypi-wheels.py` and the launcher package under
 `pypi/socket-patch/`, whose version `release.py stamp` keeps writing.
@@ -164,9 +165,23 @@ To publish the wheels of one release, do the PyPI part of the
 `publish-pypi` when dispatching **Release**, or, for a release that is
 already out, run Actions → **Publish PyPI** with the release version, as in
 the retry steps above. The release must be newer than 5.2.0, whose tag has no
-wheel builder. Publishing a v5 wheel moves every unpinned
-`pip install socket-patch` from 4.0.0 to v5. Check the result, with `V` set
-as in step 5:
+wheel builder.
+
+A release run pins the assets to what it built. A later **Publish PyPI** run
+with `sums-digest` blank only checks the assets against the release's own
+`SHA256SUMS`, and both can be replaced on the GitHub release. So for a
+release that is already out, download its `SHA256SUMS`, compare it with the
+file the release run's `github-release` job printed, and pass its sha256
+(`sha256sum SHA256SUMS`) as `sums-digest`.
+
+Two things follow from publishing one release's wheels:
+
+- Every unpinned `pip install socket-patch` moves from 4.0.0 to v5.
+- A wheel install updates only through PyPI: `--update` refuses and names
+  the pip, pipx or uv upgrade command. If later releases skip PyPI, those
+  users stay on the published version, so keep publishing once you start.
+
+Check the result, with `V` set as in step 5:
 
 ```sh
 curl -fsS "https://pypi.org/pypi/socket-patch/$V/json" |
@@ -174,9 +189,11 @@ curl -fsS "https://pypi.org/pypi/socket-patch/$V/json" |
 ```
 
 To make every release publish wheels again, change the `publish-pypi` input's
-default to `true` in `release.yml`, and say in `README.md`,
-[migrating-to-v5.md](migrating-to-v5.md#installation-channels) and the CLI
-contract's self-update section which release the wheels start with.
+default to `true` in `release.yml`, and update the PyPI sentences in
+`README.md`, [migrating-to-v5.md](migrating-to-v5.md#installation-channels)
+and the CLI contract's self-update section. Those sentences are written to
+hold whether or not a release has wheels, because a wheel's PyPI page shows
+the README of its tag.
 
 The PyPI leg compiles nothing. It downloads the release's archives, checks
 them against `SHA256SUMS`, and wraps each binary in a wheel with

@@ -30,8 +30,8 @@ npm install -g @socketsecurity/socket-patch
 Cargo users can run `cargo install socket-patch-cli`. The standalone binary
 requires neither Node.js nor Rust. All installation methods support the same
 ecosystems; see the [support matrix](docs/ecosystems.md) for platform details.
-v5 is not published to PyPI: `pip install socket-patch` installs 4.0.0, the
-last release there.
+The `socket-patch` package on PyPI is not updated with every release: it holds
+4.0.0 until a v5 release publishes wheels, and can lag behind after that.
 
 For standalone installs, run `socket-patch --update` to update. For npm or Cargo
 installs, use that package manager's update command.

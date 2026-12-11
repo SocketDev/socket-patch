@@ -2617,11 +2617,12 @@ Honored global flags: `--json`, `--silent` (errors only), `--yes` (skip the conf
 | Legacy gem launcher cache (`<cache>/socket-patch/bin/…`) | `gem uninstall socket-patch` followed by the standalone installer (macOS/Linux) or `npm install -g @socketsecurity/socket-patch` (Windows) |
 | Homebrew (`Cellar`, `/opt/homebrew`) | `brew upgrade socket-patch` |
 
-v5 publishes standalone binaries, Cargo crates and npm packages. No v5
-release has PyPI wheels (PyPI stops at 4.0.0), so the PyPI row applies only
-once a release's wheels are published; a 5.0.0 to 5.2.0 binary inside
-`site-packages` still prints the migration command it shipped with. The
-RubyGems launcher is not published; its location remains
+v5 publishes standalone binaries, Cargo crates and npm packages with every
+release. PyPI wheels are not published with every release (5.0.0 to 5.2.0
+have none, and a binary of one of those inside `site-packages` still prints
+the migration command it shipped with), so the PyPI row's upgrade command
+can find no newer release on PyPI; the standalone installer always has the
+latest. The RubyGems launcher is not published; its location remains
 detectable so self-update does not silently replace a binary owned by an old
 package. The standalone migration command is
 `curl -fsSL https://install.socket.dev/patch | sh`.

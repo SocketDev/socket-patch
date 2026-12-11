@@ -13,7 +13,7 @@ name: Release
 #
 # PyPI is paused: the pypi-publish job below runs only when the dispatch
 # sets `publish-pypi`, which is off by default, so a release run publishes
-# no wheels and PyPI stays at 4.0.0. Everything behind the job is kept:
+# no wheels unless asked. Everything behind the job is kept:
 # publish-pypi.yml, the wheel builder and the pyproject.toml stamp. The
 # wheels of a release after 5.2.0 can also be published afterwards by hand
 # (Actions → Publish PyPI, with the release version). Either way the PyPI
