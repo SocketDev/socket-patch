@@ -7600,16 +7600,19 @@ const EMPTY_NUGET_CONFIG: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<c
 /// The synthetic candidate key carrying the uv settings file above the
 /// root that uv applies to a PEP 723 script (#1501) or a project (#1545)
 /// there, as
-/// `<rel>\n<text>` ([`find_ancestor_uv_config`]). Absent (the in-memory
-/// engine, unit tests, no such file), only the root's own files are read.
+/// `<rel>\n<text>` ([`find_ancestor_uv_config`], or the files above the
+/// root an in-memory project was handed). Absent (unit tests, no such
+/// file), only the root's own files are read.
 /// Never a path (see [`sbt::SYNTHETIC_KEY_PREFIX`]).
 ///
 /// [`find_ancestor_uv_config`]: crate::utils::python_script::find_ancestor_uv_config
 pub const UV_ANCESTOR_CONFIG_KEY: &str = "<socket-patch:uv-ancestor-config>";
 
 /// The synthetic candidate key present, holding the reason, when uv may
-/// apply a settings file above the repository root, which is never read
-/// ([`crate::utils::python_script::uv_config_above_repo`]): every uv
+/// apply a settings file whose content is not known: one above the
+/// repository root, which is never read
+/// ([`crate::utils::python_script::uv_config_above_repo`]), or one above
+/// an in-memory project that its host passed without text. Every uv
 /// project, script and `uv pip` lock wiring refuses.
 pub const UV_ANCESTOR_OUTSIDE_KEY: &str = "<socket-patch:uv-ancestor-outside>";
 

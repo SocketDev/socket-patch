@@ -2342,6 +2342,14 @@ async fn parity_uv_toml_through_selection() {
         assert!(disk.changed.is_empty(), "disk refuses: {}", disk.redirect);
         let memory = run_engine(&server, selected_input(&files)).await;
         let changed = engine_changed(&memory);
+        if sorted_redirect(&memory.projects[0].redirect) != disk.redirect {
+            failures.push(format!(
+                "uv.toml `{}`: the redirect blocks differ\nmemory: {:#}\ndisk: {:#}",
+                setting.trim(),
+                memory.projects[0].redirect,
+                disk.redirect,
+            ));
+        }
         if changed != disk.changed {
             failures.push(format!(
                 "uv.toml `{}`: disk changed nothing ({}); the engine changed {:?} ({})",
@@ -2393,6 +2401,12 @@ async fn parity_bundle_config_through_selection() {
         assert!(disk.changed.is_empty(), "disk refuses: {}", disk.redirect);
         let memory = run_engine(&server, selected_input(&files)).await;
         let changed = engine_changed(&memory);
+        if sorted_redirect(&memory.projects[0].redirect) != disk.redirect {
+            failures.push(format!(
+                "`{setting}`: the redirect blocks differ\nmemory: {:#}\ndisk: {:#}",
+                memory.projects[0].redirect, disk.redirect,
+            ));
+        }
         if changed != disk.changed {
             failures.push(format!(
                 "`{setting}`: disk changed nothing (redirected {}); the engine changed {:?} (redirected {})",
@@ -2432,7 +2446,8 @@ async fn parity_uv_settings_above_a_nested_root() {
     let lock = fixture_files(&dir.join("input"))["uv.lock"].clone();
     let mut failures = Vec::new();
     // (the project root, the files above it, whether the disk scan refuses)
-    let cases: [(&str, &[(&str, &str)], bool); 6] = [
+    type Above = &'static [(&'static str, &'static str)];
+    let cases: [(&str, Above, bool); 6] = [
         (
             "svc",
             &[("uv.toml", "index-url = \"https://pypi.example/simple\"\n")],
@@ -2495,6 +2510,15 @@ async fn parity_uv_settings_above_a_nested_root() {
         ] {
             let memory = run_engine(&server, input).await;
             let changed = engine_changed(&memory);
+            let project = memory.projects.iter().find(|p| p.root == root);
+            let redirect = project.map(|p| sorted_redirect(&p.redirect));
+            if redirect.as_ref() != Some(&disk.redirect) {
+                failures.push(format!(
+                    "{what} ({how}): the redirect blocks differ\nmemory: {:#}\ndisk: {:#}",
+                    redirect.unwrap_or_default(),
+                    disk.redirect,
+                ));
+            }
             if changed != disk.changed {
                 failures.push(format!(
                     "{what} ({how}): disk changed {:?} ({}); the engine changed {:?}",
@@ -2506,4 +2530,75 @@ async fn parity_uv_settings_above_a_nested_root() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// A settings file the host passed without its text (a symbolic link, an
+/// oversize file) is one whose content the engine does not know. Above a
+/// nested uv root it may be the file uv applies, so the pin is refused.
+/// The root's own `uv.toml` in that state governs and is left out, as it
+/// was before the engine looked above a root, so nothing above is asked.
+#[tokio::test]
+async fn a_uv_settings_file_above_without_its_text_refuses_the_pin() {
+    use sha2::Digest;
+    let dir = fixtures_root().join("redirect/pypi/uv/basic");
+    let server = MockServer::start().await;
+    let bytes = wheel("click", "8.1.7");
+    let sha = hex::encode(sha2::Sha256::digest(&bytes));
+    let tmp = tempfile::tempdir().unwrap();
+    let mut overrides: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("overrides.json")).unwrap())
+            .unwrap();
+    overrides[0]["integrity"]["sha256"] = Value::String(sha);
+    std::fs::write(tmp.path().join("overrides.json"), overrides.to_string()).unwrap();
+    let patches = patches_from_overrides(&tmp.path().join("overrides.json"), Some(&server.uri()));
+    mount_api(&server, &patches).await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex("^/patch/pypi/.+\\.whl$"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(bytes))
+        .mount(&server)
+        .await;
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert(
+        "svc/uv.lock".into(),
+        fixture_files(&dir.join("input"))["uv.lock"].clone(),
+    );
+    files.insert(
+        "svc/pyproject.toml".into(),
+        b"[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.8\"\ndependencies = [\"click==8.1.7\"]\n".to_vec(),
+    );
+    let run = |files: BTreeMap<String, Vec<u8>>, present: &'static [&'static str]| {
+        let server = &server;
+        async move {
+            let mut opts = options(false);
+            opts.project_roots = Some(vec!["svc".into()]);
+            run_engine(server, build_input(&files, present, opts)).await
+        }
+    };
+
+    let memory = run(files.clone(), &["uv.toml"]).await;
+    assert!(engine_changed(&memory).is_empty(), "nothing is written");
+    let redirect = &memory.projects[0].redirect;
+    assert_eq!(
+        redirect["warnings"][0]["code"], "redirect_uv_project_unsupported",
+        "{redirect:#}"
+    );
+    let detail = redirect["warnings"][0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("uv may apply the settings in ../uv.toml"),
+        "{detail}"
+    );
+
+    let mut own = files.clone();
+    own.insert(
+        "uv.toml".into(),
+        b"index-url = \"https://pypi.example/simple\"\n".to_vec(),
+    );
+    let memory = run(own, &["svc/uv.toml"]).await;
+    let changed = engine_changed(&memory);
+    assert_eq!(
+        changed.keys().collect::<Vec<_>>(),
+        ["svc/pyproject.toml", "svc/uv.lock"],
+        "{:#}",
+        memory.projects[0].redirect
+    );
 }

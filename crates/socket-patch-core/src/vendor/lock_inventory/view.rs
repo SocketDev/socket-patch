@@ -79,8 +79,12 @@ impl MemoryProject {
     /// The uv settings file above the project that uv applies to it when
     /// the project holds none, as
     /// [`crate::utils::python_script::find_ancestor_uv_config`] finds it
-    /// on disk.
-    pub fn ancestor_uv_config(&self) -> Option<crate::utils::python_script::UvConfig> {
+    /// on disk. `Err` names a file met before one that holds settings
+    /// whose content the host did not hand in (a symbolic link, or a file
+    /// marked present): it may be the one uv applies.
+    pub fn ancestor_uv_config(
+        &self,
+    ) -> Result<Option<crate::utils::python_script::UvConfig>, String> {
         let files = self.ancestor_uv_files.iter().map(|(rel, entry)| {
             let text = match entry {
                 MemoryEntry::Text(text) => Some(text.to_string()),

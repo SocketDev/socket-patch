@@ -2,7 +2,8 @@
 //! per root, the same root-relative candidate set the disk hosted flow
 //! reads (`REDIRECT_CANDIDATE_FILES`, Python lock / script pairs, Cargo
 //! member manifests, Rush locks, pnpm workspace members' own locks, the
-//! install-policy configs, the
+//! install-policy configs, the uv settings beside and above a uv or PEP 751
+//! lock, Bundler's app config, the
 //! Plug'n'Play markers, the files of a Bazel workspace beside a pnpm lock and the
 //! vendored ledger), plus one
 //! presence-only Maven / NuGet marker per ecosystem so a repo holding only
@@ -168,11 +169,12 @@ fn is_rush_subspace_file(rel: &str, basename: &str) -> bool {
 /// What `rel` (relative to a root whose files are `root_files`) is needed
 /// for. `user_patches` says whether npm is selected, so the files only the
 /// npm user-patch walk reads ([`user_patch_need`]) are fetched at all, and
-/// `gems` whether gem is, for the files only the gem rewriter is handed.
+/// `gems` whether gem is, for the files only the gem rewriter is handed,
+/// and `pypi` whether PyPI is, for the uv settings.
 fn classify(
     rel: &str,
     root_files: &BTreeSet<&str>,
-    (user_patches, gems): (bool, bool),
+    (user_patches, gems, pypi): (bool, bool, bool),
 ) -> Option<Need> {
     if rel == BUN_LOCKB {
         return Some(Need::Binary);
@@ -187,7 +189,7 @@ fn classify(
     {
         return Some(Need::Text);
     }
-    if rel == crate::utils::python_script::UV_TOML && has_uv_lock(root_files) {
+    if pypi && rel == crate::utils::python_script::UV_TOML && has_uv_lock(root_files) {
         return Some(Need::Text);
     }
     // Beside a gem lock, the files of a Bazel workspace at this root: they
@@ -528,7 +530,7 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
     };
     // The same for the files of a Bazel workspace, which only the gem
     // rewriter is handed.
-    let wanted = (selected("npm"), selected("gem"));
+    let wanted = (selected("npm"), selected("gem"), selected("pypi"));
     let mut needs: BTreeMap<String, Need> = BTreeMap::new();
     for (root, files) in &per_root {
         for rel in files {
@@ -553,7 +555,7 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
         // uv applies the settings file above a project that holds none
         // (#1545). Which file holds settings is only known from content,
         // so a nested root fetches every candidate above it.
-        if has_uv_lock(files) {
+        if wanted.2 && has_uv_lock(files) {
             for dir in strict_ancestors(root) {
                 for name in UV_SETTINGS_NAMES {
                     let path = join_root(dir, name);
@@ -823,6 +825,17 @@ mod tests {
             .filter(|path| path.ends_with("uv.toml"))
             .collect();
         assert_eq!(asked, vec!["pep/uv.toml", "script/uv.toml", "uv.toml"]);
+        // With PyPI left out nothing reads them.
+        let no_pypi = SelectOptions {
+            ecosystems: Some(vec!["npm".into(), "gem".into()]),
+            ..SelectOptions::default()
+        };
+        let s = select_paths(&entries, &no_pypi);
+        assert!(
+            !s.fetch_text.iter().any(|path| path.ends_with("uv.toml")),
+            "{:?}",
+            s.fetch_text
+        );
     }
 
     /// #2689: Bundler's app config decides which Gemfile and lock Bundler

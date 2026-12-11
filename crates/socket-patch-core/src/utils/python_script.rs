@@ -513,18 +513,23 @@ pub fn find_ancestor_uv_config(root: &Path) -> Option<UvConfig> {
 /// [`find_ancestor_uv_config`] over files already in hand: `files` are
 /// the `uv.toml` and `pyproject.toml` files above a root that exist, in
 /// lookup order ([`ancestor_uv_config_files`]), each with its text, or
-/// `None` for one that cannot be read. The same rule: the first file that
-/// holds uv settings, and none past one that cannot be read.
+/// `None` for one whose content is not known. The same rule: the first
+/// file that holds uv settings. A file of unknown content met before one
+/// is the `Err`, by its path: it may be the file uv applies, so which
+/// settings govern the root is not known.
 pub fn ancestor_uv_config_among(
     files: impl IntoIterator<Item = (String, Option<String>)>,
-) -> Option<UvConfig> {
+) -> Result<Option<UvConfig>, String> {
     for (rel, text) in files {
-        let config = UvConfig { rel, text: text? };
+        let Some(text) = text else {
+            return Err(rel);
+        };
+        let config = UvConfig { rel, text };
         if config.governs() {
-            return Some(config);
+            return Ok(Some(config));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Why the uv settings for `root` are unknowable: inside a git checkout,
@@ -1706,7 +1711,7 @@ mod ancestor_config_tests {
     fn ancestor_uv_config_among_follows_uvs_lookup() {
         let file = |rel: &str, text: &str| (rel.to_string(), Some(text.to_string()));
         let with_uv = format!("{PYPROJECT}[tool.uv]\nno-sources = true\n");
-        assert_eq!(ancestor_uv_config_among([]), None);
+        assert_eq!(ancestor_uv_config_among([]), Ok(None));
         assert_eq!(
             ancestor_uv_config_among([
                 file("../pyproject.toml", PYPROJECT),
@@ -1714,23 +1719,34 @@ mod ancestor_config_tests {
                 file("../../../pyproject.toml", &with_uv),
                 file("../../../../uv.toml", "offline = true\n"),
             ]),
-            Some(UvConfig {
+            Ok(Some(UvConfig {
                 rel: "../../../pyproject.toml".into(),
                 text: with_uv,
-            })
+            }))
         );
         // An empty uv.toml still governs: uv stops at it.
         assert_eq!(
             ancestor_uv_config_among([file("../uv.toml", ""), file("../../uv.toml", "x = 1\n")])
-                .map(|config| config.rel),
-            Some("../uv.toml".into())
+                .map(|config| config.map(|config| config.rel)),
+            Ok(Some("../uv.toml".into()))
+        );
+        // A file of unknown content may be the one uv applies; one past
+        // the governing file is never reached.
+        assert_eq!(
+            ancestor_uv_config_among([
+                file("../pyproject.toml", PYPROJECT),
+                ("../../uv.toml".to_string(), None),
+                file("../../../uv.toml", "no-sources = true\n"),
+            ]),
+            Err("../../uv.toml".into())
         );
         assert_eq!(
             ancestor_uv_config_among([
-                ("../uv.toml".to_string(), None),
-                file("../../uv.toml", "no-sources = true\n"),
-            ]),
-            None
+                file("../uv.toml", "offline = true\n"),
+                ("../../uv.toml".to_string(), None),
+            ])
+            .map(|config| config.map(|config| config.rel)),
+            Ok(Some("../uv.toml".into()))
         );
     }
 
