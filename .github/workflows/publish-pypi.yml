@@ -3,13 +3,16 @@ run-name: "Publish PyPI ${{ inputs.version }}${{ inputs.distinct-id != '' && for
 
 # Publishes the socket-patch wheels (one per platform, each around that
 # platform's release binary) to PyPI for an existing v<version> release.
+# PyPI publishing is paused: release.yml's pypi-publish job runs only when
+# the release dispatch sets `publish-pypi`, which is off by default.
 # Dispatched two ways, both as a plain workflow_dispatch run:
 #   - by release.yml (scripts/dispatch-publish.sh), as one leg of the
 #     single-dispatch release fan-out — distinct-id carries the release
-#     run's correlation id into this run's name;
-#   - manually (Actions → Publish PyPI → Run workflow), to retry just this
-#     registry after a mid-release failure: fix the cause, enter the release
-#     version, leave distinct-id blank.
+#     run's correlation id into this run's name (only with `publish-pypi`);
+#   - manually (Actions → Publish PyPI → Run workflow), to publish the
+#     wheels of an existing release, or to retry just this registry after a
+#     mid-release failure: fix the cause, enter the release version, leave
+#     distinct-id blank.
 # Every run checks out refs/tags/v<version> and takes the prebuilt binaries
 # from the GitHub release's assets (verified against SHA256SUMS), so a
 # manual retry publishes exactly what the release run would have — no

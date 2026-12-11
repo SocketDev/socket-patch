@@ -2,9 +2,11 @@
 
 Base: `origin/main` @ `045d7ec7`. This design starts from Candidate 1 ("two workflows, one script, one routine"), which all three judges picked. It fixes every confirmed invariant violation and takes over the best ideas from Candidates 2 and 3. Nothing here has been built or run. Every fact cited below was re-read from `origin/main`.
 
-> **PyPI (added after this design was written).** The legacy pipeline
-> publishes `socket-patch` wheels to PyPI again, from `publish-pypi.yml` in
-> environment `pypi` (see [docs/releasing.md](../releasing.md)). This design
+> **PyPI (added after this design was written).** The legacy pipeline can
+> publish `socket-patch` wheels to PyPI, from `publish-pypi.yml` in
+> environment `pypi`. That leg is paused: the release run skips it unless
+> its dispatch asks for wheels (see
+> [docs/releasing.md](../releasing.md#pypi-is-paused)). This design
 > predates that and has no PyPI leg. Before the train replaces the legacy
 > pipeline it needs one: `pypi/socket-patch/pyproject.toml` on the stamp
 > version-only allowlist (`release.py stamp` already writes it), a wheel

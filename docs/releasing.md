@@ -7,18 +7,19 @@
 > same chores with `scripts/release.py`.
 
 One release = one version-bump PR + one dispatch of the **Release** workflow.
-The CLI publishes to four channels, all from that single dispatch:
+The CLI publishes to three channels, all from that single dispatch. A fourth,
+PyPI, is [paused](#pypi-is-paused):
 
 | Channel | Package(s) | Auth |
 |---------|------------|------|
 | Standalone binary (preferred) | GitHub release archives for 14 targets + `SHA256SUMS`; installed via `install.socket.dev/patch`, updated with `--update` | workflow `GITHUB_TOKEN` |
 | crates.io | `socket-patch-core`, `socket-patch-cli` | OIDC trusted publishing, no environment |
 | npm | `@socketsecurity/socket-patch` + 14 platform packages | OIDC via `npm stage publish`; **manual 2FA approval** |
-| PyPI | `socket-patch`: 13 platform wheels, one per release target except Android | OIDC trusted publishing, environment `pypi` |
+| PyPI (paused) | `socket-patch`: 13 platform wheels, one per release target except Android. Published only when the dispatch asks for it | OIDC trusted publishing, environment `pypi` |
 
 The npm distribution is also required by the official Socket CLI. PyPI
-publishing stopped at 4.0.0 and resumes with 5.2.1, so 5.0.0 to 5.2.0 have
-no wheels. v5 does not build or publish the RubyGems CLI
+publishing stopped at 4.0.0, so no v5 release has wheels.
+v5 does not build or publish the RubyGems CLI
 package or the PyPI and RubyGems install hooks. See the
 [migration instructions](migrating-to-v5.md#installation-channels).
 
@@ -64,15 +65,16 @@ publishing.
 
 The real run: re-verifies the release gate → builds the matrix → creates and
 pushes `v<version>` → creates the GitHub release with `SHA256SUMS` → publishes
-to crates.io, npm and PyPI in parallel (all three use OIDC trusted publishing;
-no long-lived registry secrets). The npm publish is the release run's own
-`npm-publish` job. The crates.io and PyPI legs are their own workflows
-(`publish-cargo.yml`, `publish-pypi.yml`), dispatched at the release tag by
-the release run and watched to completion, so the job graph still reflects
-their outcome (the `cargo-publish` and `pypi-publish` step summaries link the
-leg runs). The `release.yml` header records why npm runs inline and the other
-two are dispatched (registries match the trusted publisher on the top-level
-workflow filename; npm allows one publisher per package).
+to crates.io and npm in parallel (both use OIDC trusted publishing; no
+long-lived registry secrets). The npm publish is the release run's own
+`npm-publish` job. The crates.io leg is its own workflow
+(`publish-cargo.yml`), dispatched at the release tag by the release run and
+watched to completion, so the job graph still reflects its outcome (the
+`cargo-publish` step summary links the leg run). The run's `pypi-publish` job
+shows as skipped: PyPI is [paused](#pypi-is-paused). The `release.yml`
+header records why npm runs inline and the crates.io and PyPI legs are
+dispatched (registries match the trusted publisher on the top-level workflow
+filename; npm allows one publisher per package).
 
 The glibc Linux binaries must start on glibc 2.17, which is what a
 `manylinux2014` wheel promises and what RHEL 7 ships. The x86_64, ARM64 and
@@ -83,14 +85,6 @@ targets hold a newer glibc, and a binary linked there needs glibc 2.18. The
 build job runs `scripts/check-glibc-floor.py` on every glibc binary, so a
 binary that needs a newer glibc fails the build before anything is tagged.
 
-The PyPI leg compiles nothing. It downloads the release's archives, checks
-them against `SHA256SUMS`, and wraps each binary in a wheel with
-`scripts/build-pypi-wheels.py`, so `pip install socket-patch` runs the same
-bytes as the standalone installer. A glibc wheel's `manylinux` tag is read
-from the binary: the lowest glibc it will start on. Before uploading, the leg
-installs the x86_64 glibc wheel with pip and checks that the binary came out
-executable and reports the release's version.
-
 ## 4. Approve npm (the one manual step)
 
 The npm leg *stages* rather than publishes. Approve with 2FA — **platform
@@ -100,8 +94,7 @@ binaries. Approve from the release run's `npm-publish` job summary links, the
 [org staged-packages dashboard](https://www.npmjs.com/settings/socketsecurity/staged-packages),
 or the CLI (`npm stage list` / `npm stage approve <stage-id>`, npm 11.15+).
 
-The standalone binaries, Cargo crates and PyPI wheels go live without human
-action.
+The standalone binaries and Cargo crates go live without human action.
 
 ## 5. Verify
 
@@ -110,8 +103,6 @@ V=5.0.0
 gh release view "v$V" --repo SocketDev/socket-patch          # binaries + SHA256SUMS
 cargo info socket-patch-cli | grep "$V"                      # crates.io
 npm view "@socketsecurity/socket-patch@$V" version           # npm (after approval)
-curl -fsS "https://pypi.org/pypi/socket-patch/$V/json" |
-  python3 -c 'import json,sys; print(len(json.load(sys.stdin)["urls"]), "wheels")'  # PyPI: 13
 ```
 
 End-to-end smoke test of the installer path:
@@ -130,9 +121,9 @@ partial release never requires deleting tags or re-bumping.
 1. **"Re-run failed jobs"** on the release run — right when the failure was
    transient (network, registry hiccup) and no workflow change is needed.
    Re-running `npm-publish` re-stages from the same run; re-running
-   `cargo-publish` or `pypi-publish` dispatches a fresh run of
-   `publish-cargo.yml` or `publish-pypi.yml` *as of the tag*. A re-run never
-   picks up workflow edits.
+   `cargo-publish` dispatches a fresh run of `publish-cargo.yml` *as of the
+   tag* (as re-running `pypi-publish` does with `publish-pypi.yml`, when the
+   PyPI leg is switched on). A re-run never picks up workflow edits.
 2. **Retry just the failed registry** — right when the fix needed a change
    (registry-side config such as a trusted publisher, or a workflow edit
    landed on the default branch), or the release run is gone:
@@ -144,7 +135,9 @@ partial release never requires deleting tags or re-bumping.
    - **PyPI:** Actions → **Publish PyPI** → Run workflow, entering the
      release version and leaving `distinct-id` and `sums-digest` blank. Files
      PyPI already holds are skipped, so a run that uploaded some of the
-     wheels is finished by the retry.
+     wheels is finished by the retry. While PyPI is
+     [paused](#pypi-is-paused), this also publishes the wheels of a release
+     that went out without them.
 
    All three run the workflow as it exists on the dispatched branch (default:
    the default branch), so workflow fixes apply. Nothing rebuilds: each checks
@@ -157,12 +150,49 @@ partial release never requires deleting tags or re-bumping.
    all assets, so failures in `build`, `tag`, or `github-release` itself are
    still fixed via the release run.
 
+## PyPI is paused
+
+The release run does not publish to PyPI by default: its `pypi-publish` job
+runs only when the dispatch sets the `publish-pypi` input, which is off. PyPI
+stays at 4.0.0 and a release needs no PyPI setup. Everything behind the job
+is kept, so each release tag can still produce its wheels: `publish-pypi.yml`,
+`scripts/build-pypi-wheels.py` and the launcher package under
+`pypi/socket-patch/`, whose version `release.py stamp` keeps writing.
+
+To publish the wheels of one release, do the PyPI part of the
+[one-time registry setup](#one-time-registry-setup) first. Then either set
+`publish-pypi` when dispatching **Release**, or, for a release that is
+already out, run Actions → **Publish PyPI** with the release version, as in
+the retry steps above. The release must be newer than 5.2.0, whose tag has no
+wheel builder. Publishing a v5 wheel moves every unpinned
+`pip install socket-patch` from 4.0.0 to v5. Check the result, with `V` set
+as in step 5:
+
+```sh
+curl -fsS "https://pypi.org/pypi/socket-patch/$V/json" |
+  python3 -c 'import json,sys; print(len(json.load(sys.stdin)["urls"]), "wheels")'  # 13
+```
+
+To make every release publish wheels again, change the `publish-pypi` input's
+default to `true` in `release.yml`, and say in `README.md`,
+[migrating-to-v5.md](migrating-to-v5.md#installation-channels) and the CLI
+contract's self-update section which release the wheels start with.
+
+The PyPI leg compiles nothing. It downloads the release's archives, checks
+them against `SHA256SUMS`, and wraps each binary in a wheel with
+`scripts/build-pypi-wheels.py`, so `pip install socket-patch` runs the same
+bytes as the standalone installer. A glibc wheel's `manylinux` tag is read
+from the binary: the lowest glibc it will start on. Before uploading, the leg
+installs the x86_64 glibc wheel with pip and checks that the binary came out
+executable and reports the release's version.
+
 ## One-time registry setup
 
 All three registries authenticate via OIDC trusted publishing, so a missing or
 misconfigured trusted publisher **fails that channel's job** — configure it
-before dispatching a real release. Only the PyPI leg uses a deployment
-environment.
+before dispatching a real release. PyPI's is needed only before a run that
+publishes wheels, not for a release while PyPI is paused. Only the PyPI leg
+uses a deployment environment.
 
 Each trusted publisher is registered against repo `SocketDev/socket-patch` +
 the filename of the **top-level** workflow that publishes, because the
