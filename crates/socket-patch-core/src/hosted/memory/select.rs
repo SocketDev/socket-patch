@@ -23,12 +23,12 @@ use crate::policy::{
 
 use super::roots::{
     detect_roots, join_root, pnpm_member_candidates, root_markers, split_path, strict_ancestors,
-    strip_root, EXCLUDED_ROOT_SEGMENTS, UNSUPPORTED_MARKERS, YARNRC_NAME,
+    strip_root, EXCLUDED_ROOT_SEGMENTS, UNSUPPORTED_MARKERS, UV_SETTINGS_NAMES, YARNRC_NAME,
 };
 use super::types::{
     IgnoredPath, PathSelection, PolicyErrorInfo, PolicyFileInput, SelectOptions, TreeEntryInput,
 };
-use crate::hosted::engine::{REDIRECT_CANDIDATE_FILES, RUSH_REPO_STATE_REL};
+use crate::hosted::engine::{GEM_MANIFEST_FILES, REDIRECT_CANDIDATE_FILES, RUSH_REPO_STATE_REL};
 use crate::hosted::guidance::PNPM_WORKSPACE_REL;
 
 /// Most entries [`PathSelection::ignored_sample`] carries.
@@ -63,6 +63,21 @@ const EXTRA_TEXT_FILES: [&str; 7] = [
     NPM_MANIFEST_REL,
     crate::patch::redirect::DENO_LOCK,
 ];
+
+/// Bundler's app config: it can send the patch registry to a mirror
+/// (#681) and name the `Gemfile` or the lock Bundler loads (#341, #749),
+/// and the gem rewriter refuses on each. Read as advisory input, never
+/// edited.
+const BUNDLE_CONFIG_REL: &str = ".bundle/config";
+
+/// Whether uv, or `uv pip` over a PEP 751 lock, installs the root that
+/// holds `root_files`: the reader then asks for the uv settings that rule
+/// a pin out (`no-sources`, #564; `no-binary`, #1603).
+fn has_uv_lock(root_files: &BTreeSet<&str>) -> bool {
+    root_files
+        .iter()
+        .any(|rel| !rel.contains('/') && is_python_lock_name(rel))
+}
 
 /// The one directory name the disk Cargo member walk never enters (it
 /// follows `members`, `exclude`, path dependencies and `[patch]` paths
@@ -167,6 +182,13 @@ fn classify(
     }
     if PNP_MARKERS.contains(&rel) || rel == "rush.json" {
         return Some(Need::Present);
+    }
+    if gems && rel == BUNDLE_CONFIG_REL && GEM_MANIFEST_FILES.iter().any(|f| root_files.contains(f))
+    {
+        return Some(Need::Text);
+    }
+    if rel == crate::utils::python_script::UV_TOML && has_uv_lock(root_files) {
+        return Some(Need::Text);
     }
     // Beside a gem lock, the files of a Bazel workspace at this root: they
     // say whether a rules_ruby hub holds a gem of the lock to a sha256 of
@@ -528,6 +550,19 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
                 }
             }
         }
+        // uv applies the settings file above a project that holds none
+        // (#1545). Which file holds settings is only known from content,
+        // so a nested root fetches every candidate above it.
+        if has_uv_lock(files) {
+            for dir in strict_ancestors(root) {
+                for name in UV_SETTINGS_NAMES {
+                    let path = join_root(dir, name);
+                    if blobs.contains_key(&path) {
+                        needs.insert(path, Need::Text);
+                    }
+                }
+            }
+        }
     }
 
     // A pnpm root with no pnpm-workspace.yaml of its own reads its settings
@@ -627,6 +662,8 @@ pub fn candidate_files() -> Vec<String> {
         "*.py (beside *.py.lock)",
         "pylock.toml",
         "pylock.*.toml",
+        "uv.toml (beside a uv or PEP 751 lock, and above one with pyproject.toml)",
+        ".bundle/config (beside a gem manifest or lock)",
         "pnpm-lock.*.yaml (presence only)",
         "MODULE.bazel, **/*.MODULE.bazel and WORKSPACE files (beside pnpm-lock.yaml or \
          pnpm-workspace.yaml)",
@@ -760,6 +797,90 @@ mod tests {
             all.present_only.iter().any(|f| f.ends_with(".patch")),
             "{:?}",
             all.present_only
+        );
+    }
+
+    /// #2689: the reader asks a uv or PEP 751 project for its `uv.toml`
+    /// (`no-sources`, `no-binary`), so selection hands it in; a `uv.toml`
+    /// beside no such lock is left out.
+    #[test]
+    fn a_uv_toml_is_fetched_beside_a_uv_or_pep751_lock() {
+        let entries = vec![
+            blob("uv.lock"),
+            blob("uv.toml"),
+            blob("pep/pylock.toml"),
+            blob("pep/uv.toml"),
+            blob("script/tool.py.lock"),
+            blob("script/uv.toml"),
+            blob("node/package-lock.json"),
+            blob("node/uv.toml"),
+        ];
+        let s = select_paths(&entries, &SelectOptions::default());
+        let asked: Vec<&str> = s
+            .fetch_text
+            .iter()
+            .map(String::as_str)
+            .filter(|path| path.ends_with("uv.toml"))
+            .collect();
+        assert_eq!(asked, vec!["pep/uv.toml", "script/uv.toml", "uv.toml"]);
+    }
+
+    /// #2689: Bundler's app config decides which Gemfile and lock Bundler
+    /// loads and whether a mirror answers for the patch registry, so it is
+    /// fetched beside a gem manifest or lock, and only when gems are
+    /// selected.
+    #[test]
+    fn a_bundle_config_is_fetched_beside_a_gem_manifest() {
+        let entries = vec![
+            blob("Gemfile"),
+            blob("Gemfile.lock"),
+            blob(".bundle/config"),
+            blob("lib/gems.locked"),
+            blob("lib/.bundle/config"),
+            blob("node/package-lock.json"),
+            blob("node/.bundle/config"),
+        ];
+        let config = |s: &PathSelection| -> Vec<String> {
+            let asked = s.fetch_text.iter();
+            asked.filter(|p| p.ends_with("config")).cloned().collect()
+        };
+        let s = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(config(&s), vec![".bundle/config", "lib/.bundle/config"]);
+        let no_gems = SelectOptions {
+            ecosystems: Some(vec!["npm".into(), "pypi".into()]),
+            ..SelectOptions::default()
+        };
+        let s = select_paths(&entries, &no_gems);
+        assert_eq!(config(&s), Vec::<String>::new());
+    }
+
+    /// #2689: uv applies the settings file above a project that holds
+    /// none, and which file holds settings is only known from content, so
+    /// a nested uv root fetches every `uv.toml` and `pyproject.toml` above
+    /// it; a root with no uv lock, or a file beside no root, pulls none in.
+    #[test]
+    fn a_nested_uv_root_fetches_the_uv_settings_files_above_it() {
+        let entries = vec![
+            blob("uv.toml"),
+            blob("pyproject.toml"),
+            blob("apps/pyproject.toml"),
+            blob("apps/svc/uv.lock"),
+            blob("apps/svc/pyproject.toml"),
+            blob("other/uv.toml"),
+            blob("tools/yarn.lock"),
+        ];
+        let s = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(s.roots, vec!["apps/svc", "tools"]);
+        assert_eq!(
+            s.fetch_text,
+            vec![
+                "apps/pyproject.toml",
+                "apps/svc/pyproject.toml",
+                "apps/svc/uv.lock",
+                "pyproject.toml",
+                "tools/yarn.lock",
+                "uv.toml",
+            ]
         );
     }
 

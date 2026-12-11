@@ -39,6 +39,12 @@ pub struct MemoryProject {
     /// the project, so a `nodeLinker` set only there still decides whether
     /// a `.pnp.*` loader is live (#975).
     ancestor_yarnrcs: Vec<Arc<str>>,
+    /// The `uv.toml` and `pyproject.toml` files of the repository
+    /// directories above this project, in uv's lookup order (nearest
+    /// directory first, `uv.toml` first in each), keyed by their path
+    /// relative to the project (`../uv.toml`). uv applies the nearest one
+    /// that holds settings to a project that has none of its own (#1545).
+    ancestor_uv_files: Vec<(String, MemoryEntry)>,
 }
 
 impl MemoryProject {
@@ -63,6 +69,26 @@ impl MemoryProject {
     /// Set the `.yarnrc.yml` texts above the project, nearest first.
     pub fn set_ancestor_yarnrcs(&mut self, rcs: Vec<Arc<str>>) {
         self.ancestor_yarnrcs = rcs;
+    }
+
+    /// Set the uv settings candidates above the project (see the field).
+    pub fn set_ancestor_uv_files(&mut self, files: Vec<(String, MemoryEntry)>) {
+        self.ancestor_uv_files = files;
+    }
+
+    /// The uv settings file above the project that uv applies to it when
+    /// the project holds none, as
+    /// [`crate::utils::python_script::find_ancestor_uv_config`] finds it
+    /// on disk.
+    pub fn ancestor_uv_config(&self) -> Option<crate::utils::python_script::UvConfig> {
+        let files = self.ancestor_uv_files.iter().map(|(rel, entry)| {
+            let text = match entry {
+                MemoryEntry::Text(text) => Some(text.to_string()),
+                _ => None,
+            };
+            (rel.clone(), text)
+        });
+        crate::utils::python_script::ancestor_uv_config_among(files)
     }
 
     pub fn remove(&mut self, rel: &str) -> Option<MemoryEntry> {

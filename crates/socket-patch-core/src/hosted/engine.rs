@@ -1923,7 +1923,8 @@ pub async fn read_candidate_files_in(
     }
     // A PEP 723 script (#1501), a project (#1545) or `uv pip` installing a
     // PEP 751 lock (#1603) also takes uv's settings from above the root
-    // when the root holds none; only a disk view has an above.
+    // when the root holds none. An in-memory project carries the files
+    // above it that its host handed in.
     if (uv_lane || pylock_lane)
         && !crate::utils::python_script::root_governs_script(
             out.files.get("pyproject.toml").map(String::as_str),
@@ -1936,10 +1937,13 @@ pub async fn read_candidate_files_in(
             .disk_root_reading(std::iter::empty::<&std::path::Path>())
             .map(crate::utils::python_script::ancestor_uv_config_files)
             .unwrap_or_default();
-        if let Some(config) = view
-            .disk_root_reading(files.iter().map(|(_, path)| path))
-            .and_then(crate::utils::python_script::find_ancestor_uv_config)
-        {
+        let config = match view {
+            ProjectView::Memory(project) => project.ancestor_uv_config(),
+            _ => view
+                .disk_root_reading(files.iter().map(|(_, path)| path))
+                .and_then(crate::utils::python_script::find_ancestor_uv_config),
+        };
+        if let Some(config) = config {
             out.files.insert(
                 crate::patch::redirect::UV_ANCESTOR_CONFIG_KEY.to_string(),
                 format!("{}\n{}", config.rel, config.text),
@@ -2448,7 +2452,8 @@ async fn read_gradle_file(
 }
 
 /// The Bundler manifest/lock spellings among the candidate files.
-const GEM_MANIFEST_FILES: [&str; 4] = ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
+pub(crate) const GEM_MANIFEST_FILES: [&str; 4] =
+    ["Gemfile", "Gemfile.lock", "gems.rb", "gems.locked"];
 
 /// Leave only the gem manifest pair bundler loads in the candidate set
 /// (see [`crate::formats::gem::manifest`]). The gem rewriter picks between

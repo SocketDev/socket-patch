@@ -2368,7 +2368,10 @@ async fn parity_bundle_config_through_selection() {
     let base = fixture_files(&dir.join("input"));
     let cases: [(&str, &[&str]); 3] = [
         ("BUNDLE_MIRROR__ALL: \"https://mirror.example/\"", &[]),
-        ("BUNDLE_GEMFILE: \"Gemfile.next\"", &["Gemfile.next", "Gemfile.next.lock"]),
+        (
+            "BUNDLE_GEMFILE: \"Gemfile.next\"",
+            &["Gemfile.next", "Gemfile.next.lock"],
+        ),
         ("BUNDLE_LOCKFILE: \"custom.lock\"", &["custom.lock"]),
     ];
     let mut failures = Vec::new();
@@ -2379,7 +2382,11 @@ async fn parity_bundle_config_through_selection() {
             format!("---\n{setting}\n").into_bytes(),
         );
         for copy in copies {
-            let from = if copy.ends_with(".lock") { "Gemfile.lock" } else { "Gemfile" };
+            let from = if copy.ends_with(".lock") {
+                "Gemfile.lock"
+            } else {
+                "Gemfile"
+            };
             files.insert(copy.to_string(), base[from].clone());
         }
         let disk = run_disk(&server, &files, false);
@@ -2397,7 +2404,6 @@ async fn parity_bundle_config_through_selection() {
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
-
 
 /// uv applies the settings of a `uv.toml` or a `[tool.uv]` table above a
 /// project that has none of its own, and stops once the project's
@@ -2425,30 +2431,78 @@ async fn parity_uv_settings_above_a_nested_root() {
         .await;
     let lock = fixture_files(&dir.join("input"))["uv.lock"].clone();
     let mut failures = Vec::new();
-    for (above, text) in [
-        ("uv.toml", "index-url = \"https://pypi.example/simple\"\n"),
-        ("uv.toml", "no-sources = true\n"),
-        ("pyproject.toml", "[tool.uv]\nno-binary = true\n"),
-    ] {
+    // (the project root, the files above it, whether the disk scan refuses)
+    let cases: [(&str, &[(&str, &str)], bool); 6] = [
+        (
+            "svc",
+            &[("uv.toml", "index-url = \"https://pypi.example/simple\"\n")],
+            true,
+        ),
+        ("svc", &[("uv.toml", "no-sources = true\n")], true),
+        (
+            "svc",
+            &[("pyproject.toml", "[tool.uv]\nno-binary = true\n")],
+            true,
+        ),
+        // uv walks past a pyproject.toml with no `[tool.uv]` table.
+        (
+            "apps/svc",
+            &[
+                (
+                    "apps/pyproject.toml",
+                    "[project]\nname = \"apps\"\nversion = \"0\"\n",
+                ),
+                ("uv.toml", "no-sources = true\n"),
+            ],
+            true,
+        ),
+        // Controls: nothing above holds uv settings, so both pin.
+        ("svc", &[], false),
+        (
+            "svc",
+            &[(
+                "pyproject.toml",
+                "[project]\nname = \"top\"\nversion = \"0\"\n",
+            )],
+            false,
+        ),
+    ];
+    for (root, above, refused) in cases {
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        files.insert(above.to_string(), text.as_bytes().to_vec());
-        files.insert("svc/uv.lock".into(), lock.clone());
+        for (path, text) in above {
+            files.insert(path.to_string(), text.as_bytes().to_vec());
+        }
+        files.insert(format!("{root}/uv.lock"), lock.clone());
         files.insert(
-            "svc/pyproject.toml".into(),
+            format!("{root}/pyproject.toml"),
             b"[project]\nname = \"demo\"\nversion = \"0.1.0\"\nrequires-python = \">=3.8\"\ndependencies = [\"click==8.1.7\"]\n".to_vec(),
         );
-        let disk = run_disk_in(&server, &files, "svc", false);
-        assert!(disk.changed.is_empty(), "disk refuses: {}", disk.redirect);
-        // Every file of the repository handed in, so selection plays no part.
-        let memory = run_engine(&server, build_input(&files, &[], options(false))).await;
-        let changed = engine_changed(&memory);
-        if changed != disk.changed {
-            failures.push(format!(
-                "{above} `{}` above svc/: disk changed nothing ({}); the engine changed {:?}",
-                text.trim().replace('\n', " "),
-                disk.redirect["warnings"][0]["code"],
-                changed.keys().collect::<Vec<_>>(),
-            ));
+        let what = format!("{above:?} above {root}/");
+        let disk = run_disk_in(&server, &files, root, false);
+        assert_eq!(
+            disk.changed.is_empty(),
+            refused,
+            "{what}: {}",
+            disk.redirect
+        );
+        // Handed every file of the repository, and handed the files
+        // selection asks for.
+        let mut every = options(false);
+        every.project_roots = Some(vec![root.to_string()]);
+        for (how, input) in [
+            ("every file", build_input(&files, &[], every)),
+            ("selection", selected_input(&files)),
+        ] {
+            let memory = run_engine(&server, input).await;
+            let changed = engine_changed(&memory);
+            if changed != disk.changed {
+                failures.push(format!(
+                    "{what} ({how}): disk changed {:?} ({}); the engine changed {:?}",
+                    disk.changed.keys().collect::<Vec<_>>(),
+                    disk.redirect["warnings"][0]["code"],
+                    changed.keys().collect::<Vec<_>>(),
+                ));
+            }
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
