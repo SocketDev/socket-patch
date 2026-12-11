@@ -2732,12 +2732,32 @@ fn cargo_not_declared_detail(
         .map(|lock| cargo_unpinnable_dependents(lock, crate_name, version, &project))
         .unwrap_or_default();
     if unreachable.is_empty() {
+        // A pin reaches only the packages that declare the crate, so when
+        // several of the project's packages depend on it, each of them has
+        // to declare it, or the next run refuses the rest as
+        // `redirect_cargo_transitive_dependents`.
+        let dependents: Vec<String> = lock
+            .and_then(CargoHostedLock::model)
+            .map(|model| {
+                model
+                    .dependents(crate_name, version)
+                    .map(|p| format!("{} {}", p.name, p.version))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let declare = if dependents.len() > 1 {
+            format!(
+                "declare it directly in each of {} and re-run",
+                cargo_names_shown(&dependents)
+            )
+        } else {
+            "declare it directly and re-run".to_string()
+        };
         return format!(
             "{crate_name}@{version} is a transitive-only dependency (Cargo.lock resolves it, \
              but no [dependencies] entry in {scope} declares it); hosted mode can pin only \
              direct dependencies, so it was NOT redirected and stays unpatched — patch it with \
-             `socket-patch scan --mode vendored`, or declare it directly and re-run \
-             (nothing rewritten)"
+             `socket-patch scan --mode vendored`, or {declare} (nothing rewritten)"
         );
     }
     let names = cargo_names_shown(&unreachable);
@@ -24860,6 +24880,41 @@ mod tests {
             "{detail}"
         );
         let r = scan(DECLARED, &stale);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.confirmed_cargo_uuids.len(), 1);
+
+        // Two workspace members depend on serde: a pin reaches only the
+        // packages that declare it, so the warning names each of them.
+        const MEMBER_B: &str = "[package]\nname = \"b\"\nversion = \"0.1.0\"\n";
+        let two = lock(
+            "\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             dependencies = [\n \"serde\",\n]\n\
+             \n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\n\
+             dependencies = [\n \"serde\",\n]\n",
+        );
+        let workspace = |app: &str, b: &str| {
+            let mut files = cargo_files(&format!("[workspace]\nmembers = [\"b\"]\n\n{app}"));
+            files.insert("b/Cargo.toml".to_string(), b.to_string());
+            files.insert("Cargo.lock".to_string(), two.clone());
+            rewrite_registry_redirect(&files, &[cargo_sparse_override()])
+        };
+        let r = workspace(UNDECLARED, MEMBER_B);
+        assert_eq!(warning_codes(&r), vec!["redirect_cargo_toml_dep_not_found"]);
+        let detail = &r.warnings[0].detail;
+        assert!(
+            detail.contains("or declare it directly in each of app 0.1.0, b 0.1.0 and re-run"),
+            "{detail}"
+        );
+        // Declaring it in only one member is refused; in each, accepted.
+        let r = workspace(DECLARED, MEMBER_B);
+        assert_eq!(
+            warning_codes(&r),
+            vec!["redirect_cargo_transitive_dependents"]
+        );
+        let r = workspace(
+            DECLARED,
+            &format!("{MEMBER_B}\n[dependencies]\nserde = \"1.0.190\"\n"),
+        );
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert_eq!(r.confirmed_cargo_uuids.len(), 1);
     }
