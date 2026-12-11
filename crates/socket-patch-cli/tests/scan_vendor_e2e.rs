@@ -1582,6 +1582,231 @@ async fn scan_prune_reverts_unused_vendored_entry() {
     );
 }
 
+/// The pnpm project of the re-flowed lock tests: `left-pad@1.3.0` locked
+/// by a hand-written 9.0 lock, installed, and vendored by a scan.
+fn vendored_pnpm_project(root: &Path, mock_uri: &str) {
+    std::fs::write(
+        root.join("package.json"),
+        "{\n  \"name\": \"scan-vendor-test\",\n  \"version\": \"0.0.0\",\n  \"packageManager\": \"pnpm@10.28.0\",\n  \"dependencies\": {\n    \"left-pad\": \"1.3.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      left-pad:\n        specifier: 1.3.0\n        version: 1.3.0\n\npackages:\n\n  left-pad@1.3.0:\n    resolution: {integrity: sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==}\n\nsnapshots:\n\n  left-pad@1.3.0: {}\n",
+    )
+    .unwrap();
+    let pkg = root.join("node_modules/left-pad");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        br#"{"name":"left-pad","version":"1.3.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(pkg.join("index.js"), BEFORE).unwrap();
+    let (code, stdout, stderr) = run_scan_vendor(root, mock_uri, &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert!(ledger_has_entry(root), "the scan vendored {PURL}");
+}
+
+fn ledger_has_entry(root: &Path) -> bool {
+    std::fs::read_to_string(root.join(".socket/vendor/state.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|s| s["entries"].get(PURL).is_some())
+}
+
+/// `lock` with the vendored entry's one-line `resolution:` map rewritten
+/// by `rewrite`, which gets the text between its braces.
+fn rewrite_vendored_resolution(lock: &str, rewrite: impl Fn(&str) -> String) -> String {
+    let mut out = String::new();
+    let mut rewritten = 0;
+    for line in lock.split_inclusive('\n') {
+        let inner = line
+            .trim_end_matches('\n')
+            .strip_prefix("    resolution: {")
+            .and_then(|r| r.strip_suffix('}'))
+            .filter(|inner| inner.contains("tarball: file:.socket/vendor/"));
+        match inner {
+            Some(inner) => {
+                out.push_str(&rewrite(inner));
+                rewritten += 1;
+            }
+            None => out.push_str(line),
+        }
+    }
+    assert_eq!(rewritten, 1, "the lock has one vendored entry:\n{lock}");
+    out
+}
+
+/// The vendored entry's `resolution:` map as Prettier 3.8.1 re-flows it (a
+/// map longer than its line width goes on the lines under the key).
+fn reflow_like_prettier(lock: &str) -> String {
+    rewrite_vendored_resolution(lock, |inner| {
+        let fields: String = inner
+            .split(", ")
+            .map(|field| format!("        {field},\n"))
+            .collect();
+        format!("    resolution:\n      {{\n{fields}      }}\n")
+    })
+}
+
+/// A plain `scan --prune` against an API that offers no patch: the run a
+/// withdrawn patch, or a token without access to it, makes.
+async fn prune_with_no_patch_offered(root: &Path) -> serde_json::Value {
+    let none = MockServer::start().await;
+    mount_empty_discovery(&none).await;
+    let (code, stdout, stderr) = run_cli_env(
+        root,
+        &[
+            "scan",
+            "--json",
+            "--prune",
+            "--yes",
+            "--api-url",
+            &none.uri(),
+            "--api-token",
+            "fake-token",
+            "--org",
+            ORG_SLUG,
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    serde_json::from_str(stdout.trim()).expect("valid JSON")
+}
+
+/// #2551: Prettier re-flows the `resolution:` map of a vendored
+/// `pnpm-lock.yaml` entry onto the lines under its key (it formats the
+/// file unless the project ignores it). pnpm installs the vendored
+/// tarball from such a lock and leaves it as it is. The entry was read as
+/// no wiring: `vendor --check` exited 1 with "dependency removed" and named
+/// the prune, and a `scan --prune` that was offered no patch reverted the
+/// patch. The formatted lock is the vendored lock: the check passes, a
+/// re-scan and a prune change nothing.
+#[tokio::test]
+async fn a_vendored_pnpm_lock_a_formatter_reflowed_is_still_vendored() {
+    let mock = MockServer::start().await;
+    mount_patch_api(&mock, UUID).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    vendored_pnpm_project(root, &mock.uri());
+
+    let lock_path = root.join("pnpm-lock.yaml");
+    let vendored = std::fs::read_to_string(&lock_path).unwrap();
+    let formatted = reflow_like_prettier(&vendored);
+    assert!(
+        formatted.contains("    resolution:\n      {\n        integrity: "),
+        "{formatted}"
+    );
+    std::fs::write(&lock_path, &formatted).unwrap();
+    let artifact = root.join(format!(".socket/vendor/npm/{UUID}/left-pad-1.3.0.tgz"));
+    let unchanged = |step: &str| {
+        assert_eq!(
+            std::fs::read_to_string(&lock_path).unwrap(),
+            formatted,
+            "{step} left the formatted lock as it was"
+        );
+        assert!(ledger_has_entry(root), "{step} kept the ledger entry");
+        assert!(artifact.is_file(), "{step} kept the artifact");
+    };
+
+    let (code, stdout, stderr) =
+        run_cli_env(root, &["vendor", "--check", "--offline", "--json"], &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(v["status"], "success", "{v}");
+    unchanged("vendor --check");
+
+    // A scan that is offered the patch finds it vendored.
+    let (code, stdout, stderr) = run_scan_vendor(root, &mock.uri(), &["--prune"]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(
+        gc_purls(&v, "vendor_reverted"),
+        serde_json::json!([]),
+        "{v}"
+    );
+    unchanged("a vendored scan");
+
+    // A pruning scan that is offered no patch keeps what pnpm installs.
+    let v = prune_with_no_patch_offered(root).await;
+    assert_eq!(
+        gc_purls(&v, "vendor_reverted"),
+        serde_json::json!([]),
+        "{v}"
+    );
+    unchanged("scan --prune");
+
+    // A re-flowed map with a field the vendored entry never has is not the
+    // entry in sync: the scan writes its own entry again, on one line, as
+    // it does for such a map on the key line.
+    let typed = formatted.replace(",\n      }\n", ",\n        type: directory,\n      }\n");
+    assert_ne!(typed, formatted);
+    std::fs::write(&lock_path, &typed).unwrap();
+    let (code, stdout, stderr) = run_scan_vendor(root, &mock.uri(), &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), vendored);
+}
+
+/// #2551: a vendored entry whose `resolution:` map the lock grammar
+/// refuses (here an anchor on the map, which pnpm reads as the same map)
+/// is unread, not removed. `vendor --check` fails it as incomplete wiring
+/// and names the entry, not "dependency removed" and the prune; a
+/// `scan --prune` keeps the patch; a vendored scan writes the entry again.
+#[tokio::test]
+async fn a_vendored_pnpm_entry_with_an_unread_resolution_is_kept_by_the_prune() {
+    let mock = MockServer::start().await;
+    mount_patch_api(&mock, UUID).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    vendored_pnpm_project(root, &mock.uri());
+
+    let lock_path = root.join("pnpm-lock.yaml");
+    let vendored = std::fs::read_to_string(&lock_path).unwrap();
+    let anchored = rewrite_vendored_resolution(&vendored, |inner| {
+        format!("    resolution: &pin {{{inner}}}\n")
+    });
+    std::fs::write(&lock_path, &anchored).unwrap();
+    let artifact = root.join(format!(".socket/vendor/npm/{UUID}/left-pad-1.3.0.tgz"));
+
+    let (code, stdout, stderr) =
+        run_cli_env(root, &["vendor", "--check", "--offline", "--json"], &[]);
+    assert_eq!(code, 1, "stdout={stdout}; stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    let failed = with_action(&v, "failed");
+    assert_eq!(failed.len(), 1, "{v}");
+    let reason = failed[0]["reason"].as_str().unwrap_or_default();
+    for part in [
+        "wiring incomplete: pnpm-lock.yaml: packages entry",
+        UUID,
+        "a resolution that is not a flat pnpm resolution map",
+        "socket-patch scan --mode vendored",
+    ] {
+        assert!(reason.contains(part), "{part:?} is missing: {reason}");
+    }
+    for wrong in ["dependency removed", "--prune"] {
+        assert!(!reason.contains(wrong), "{wrong:?} in: {reason}");
+    }
+
+    let v = prune_with_no_patch_offered(root).await;
+    assert_eq!(
+        gc_purls(&v, "vendor_reverted"),
+        serde_json::json!([]),
+        "{v}"
+    );
+    assert!(ledger_has_entry(root), "the prune kept the ledger entry");
+    assert!(artifact.is_file(), "the prune kept the artifact");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), anchored);
+
+    // The remedy the check names: the scan writes the entry again.
+    let (code, stdout, stderr) = run_scan_vendor(root, &mock.uri(), &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+    assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), vendored);
+    let (code, stdout, stderr) =
+        run_cli_env(root, &["vendor", "--check", "--offline", "--json"], &[]);
+    assert_eq!(code, 0, "stdout={stdout}; stderr={stderr}");
+}
+
 /// #1155: `npm install left-pad@1.3.1` after vendoring 1.3.0 keeps the
 /// `node_modules/left-pad` key but locks the new version from the
 /// registry. The vendored version left the lock graph just as after
