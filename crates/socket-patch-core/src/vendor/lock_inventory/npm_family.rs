@@ -18,7 +18,9 @@ use super::bun::{
 };
 #[cfg(test)]
 use super::dedup_prefer_integrity;
-use super::npm::{invalid_package_lock_in, inventory_package_lock_in};
+use super::npm::{
+    invalid_package_lock_in, inventory_package_lock_in, package_lock_bundled_purls_in,
+};
 use super::pnpm::{
     inventory_pnpm_lock_in, inventory_pnpm_lock_rel_in, inventory_pnpm_member_locks_in,
     inventory_rush_pnpm_locks_in, is_rush,
@@ -264,6 +266,45 @@ async fn inventory_npm_router_lock_raw_in(
         NpmLockFlavor::RushPnpm => None,
     };
     Ok(raw.map(|raw| (flavor, guard_npm(raw))))
+}
+
+/// The releases the project's npm lock names only as copies a dependency
+/// bundles (`"inBundle": true` beneath a package that lists them in
+/// `bundleDependencies`), which [`inventory_npm_lock`] leaves out. The lock
+/// resolves them all the same: such a copy is on disk whenever its
+/// bundling package is installed, and a record for it is not lost while
+/// the lock names it (a devDependency's bundle under `npm ci --omit=dev`).
+/// What asks whether the locks still resolve a release adds these to the
+/// inventory, as it adds the gems of `gem_platform_only_purls_in`.
+///
+/// Only from the lock the router reads: a `package-lock.json` left beside
+/// another manager's lock installs nothing. The router reads the lock its
+/// probe names, so the probe answers without a second inventory; only
+/// where the probe refuses does the router fall back to a sibling lock,
+/// and then its own answer is taken. Neither is asked before the lock is
+/// known to bundle something.
+///
+/// Empty for every other lock family, none of which marks a bundled copy
+/// with its version: Bun's lock lists one as an entry of its own, which
+/// the inventory holds; pnpm's names the bundle without a version; Yarn's
+/// and vlt's record nothing about it.
+pub async fn npm_bundled_purls_in(view: &ProjectView<'_>) -> Vec<String> {
+    let bundled = package_lock_bundled_purls_in(view).await;
+    if bundled.is_empty() {
+        return bundled;
+    }
+    let npm_governs = match detect_npm_lock_flavor_in(view).await {
+        Ok((flavor, _)) => flavor == NpmLockFlavor::PackageLock,
+        Err(_) => matches!(
+            inventory_npm_router_lock_raw_in(view).await,
+            Ok(Some((NpmLockFlavor::PackageLock, _)))
+        ),
+    };
+    if npm_governs {
+        bundled
+    } else {
+        Vec::new()
+    }
 }
 
 /// The live sibling lock a version-refused root `pnpm-lock.yaml` may be

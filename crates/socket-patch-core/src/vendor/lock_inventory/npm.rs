@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::constants::npm_family::NPM_LOCKS;
 use crate::utils::digest::is_sri_pin;
+use crate::utils::purl::npm_purl;
 use crate::vendor::npm_common::declares_bundled_deps;
 use crate::vendor::npm_origin::legacy_packages_key;
 
@@ -440,9 +441,10 @@ pub(super) async fn invalid_package_lock_in(
     None
 }
 
-pub(super) async fn inventory_package_lock_in(
-    view: &ProjectView<'_>,
-) -> Option<Vec<LockfileEntry>> {
+/// The parsed lock npm installs from, when it has a `packages` map: what
+/// [`inventory_package_lock_in`] and [`package_lock_bundled_purls_in`]
+/// both read, so the two never answer for different files.
+async fn read_package_lock_in(view: &ProjectView<'_>) -> Option<Value> {
     // Shrinkwrap wins, mirroring `npm_lock::select_lockfile`.
     let mut bytes = None;
     for lock in NPM_LOCKS {
@@ -454,6 +456,30 @@ pub(super) async fn inventory_package_lock_in(
     let doc: Value = crate::vendor::common::parse_json_manifest(&bytes?).ok()?;
     // v1 legacy locks have no `packages` map — no inventory (documented).
     doc.get("packages")?.as_object()?;
+    Some(doc)
+}
+
+/// The releases the lock names only as copies a dependency ships in its
+/// own tarball ([`npm_lock_bundled_nodes`]), as purls, sorted. The
+/// inventory below leaves them out: no registry serves such a copy and no
+/// rewire reaches it. The lock resolves it all the same, at the version it
+/// names, and npm unpacks it whenever it installs the bundling package.
+/// Names and versions pass the inventory's own guard ([`npm_purl`]).
+pub(super) async fn package_lock_bundled_purls_in(view: &ProjectView<'_>) -> Vec<String> {
+    let Some(doc) = read_package_lock_in(view).await else {
+        return Vec::new();
+    };
+    let purls: std::collections::BTreeSet<String> = npm_lock_bundled_nodes(&doc)
+        .into_iter()
+        .filter_map(|(_, node)| npm_purl(node.name, node.version?))
+        .collect();
+    purls.into_iter().collect()
+}
+
+pub(super) async fn inventory_package_lock_in(
+    view: &ProjectView<'_>,
+) -> Option<Vec<LockfileEntry>> {
+    let doc = read_package_lock_in(view).await?;
 
     let mut out = Vec::new();
     for node in npm_lock_nodes(&doc) {
