@@ -1159,6 +1159,86 @@ async fn installed_builds(common: &GlobalArgs, named: &[(String, String)]) -> Ve
     out
 }
 
+/// Whether `builds` (the builds a lock names of one gem) is the
+/// ruby-platform gem alone: `nokogiri (1.18.10)`, with no
+/// `nokogiri (1.18.10-<platform>)` entry beside it.
+pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
+    matches!(builds, [build] if build.platform.is_none())
+}
+
+/// The precompiled platform builds Bundler loads of each gem of `purls`
+/// from the gem homes `homes` (the ones Bundler installs the project's
+/// gems into): `<home>/gems/<name>-<version>-<platform>`. Element `i`
+/// answers `purls[i]`, in name order.
+///
+/// These are the project's builds of a gem its lock names as the
+/// ruby-platform gem alone ([`ruby_gem_alone`]; #2619). For such an entry
+/// Bundler installs the precompiled gem of the machine's platform, says so
+/// ("platform specific gems are getting installed, yet the lockfile
+/// includes only their generic ruby version"), and loads that copy. The
+/// lock never states its name, so the gem homes are what says which
+/// platform builds the project runs. A gem the lock names as platform
+/// builds is not asked about: there the lock says, and a build it does not
+/// name is another project's.
+///
+/// Empty for every gem when the project forces the ruby platform
+/// ([`bundler_forces_ruby_platform`]): Bundler then loads the ruby gem,
+/// and a platform copy in a gem home is another project's or a leftover.
+/// A platform dir with no gemspec beside a copy of the version that has
+/// one, in the same home, is a leftover nothing loads (#2087: what the
+/// remedy of an earlier warning leaves once the ruby gem is installed) and
+/// is not one of them; see [`loaded_copies`] for the same rule where a
+/// build's dir is looked up home by home.
+///
+/// [`bundler_forces_ruby_platform`]: socket_patch_core::crawlers::ruby_crawler::bundler_forces_ruby_platform
+pub(crate) async fn held_platform_builds(
+    cwd: &Path,
+    homes: &[socket_patch_core::crawlers::ruby_crawler::BundlerGemHome],
+    purls: &[String],
+) -> Vec<Vec<GemBuild>> {
+    use socket_patch_core::crawlers::ruby_crawler::bundler_forces_ruby_platform;
+    use socket_patch_core::crawlers::RubyCrawler;
+
+    let mut held: Vec<Vec<GemBuild>> = vec![Vec::new(); purls.len()];
+    if purls.is_empty() || bundler_forces_ruby_platform(cwd).await {
+        return held;
+    }
+    let crawler = RubyCrawler::new();
+    let ruby_leaves: Vec<String> = purls
+        .iter()
+        .map(|purl| GemBuild::ruby(purl).map(|b| b.leaf).unwrap_or_default())
+        .collect();
+    for home in homes {
+        let platform = crawler.find_platform_builds(&home.gems_dir, purls).await;
+        let ruby = crawler.find_builds(&home.gems_dir, &ruby_leaves).await;
+        for ((held, builds), ruby) in held.iter_mut().zip(platform).zip(ruby) {
+            let copies: Vec<PathBuf> = builds
+                .iter()
+                .map(|build| home.gems_dir.join(&build.leaf))
+                .chain(ruby)
+                .collect();
+            let loaded = loaded_copies(copies).await;
+            held.extend(
+                builds
+                    .into_iter()
+                    .filter(|build| loaded.contains(&home.gems_dir.join(&build.leaf))),
+            );
+        }
+    }
+    for builds in &mut held {
+        builds.sort_by(|a, b| a.leaf.cmp(&b.leaf));
+        builds.dedup();
+    }
+    held
+}
+
+/// `copies` (the installed dirs of ONE gem version in ONE gem home)
+/// without the leftovers nothing loads: a dir with no gemspec beside a
+/// copy that has one (#2087).
+pub(crate) async fn loaded_copies(copies: Vec<PathBuf>) -> Vec<PathBuf> {
+    socket_patch_core::crawlers::ruby_crawler::retain_loaded_gem_builds(copies).await
+}
+
 /// `(purl, leaf)` of every build in `named` (each gem's builds, by purl)
 /// whose gem `keep` admits, as [`installed_builds`] takes them.
 fn build_leaves(
@@ -1609,7 +1689,8 @@ pub(crate) async fn after_vendored_unwind(
     // loads again is `<name>-<version>-<platform>` (#2174). Reading the
     // lock asks no registry.
     let lock = gem_upstream(&common.cwd, &BTreeMap::new(), true).await;
-    let builds = build_leaves(&named_builds(&lock, unwound), |_| true);
+    let named = project_builds(common, &lock, unwound).await;
+    let builds = build_leaves(&named, |_| true);
     let copies = installed_builds(common, &builds).await;
     for copy in &copies {
         if copy.archive.is_file() || holds_patch(copy, records).await {
@@ -1715,6 +1796,43 @@ fn named_builds(
     named
 }
 
+/// [`named_builds`], and for a gem the restored lock names as the
+/// ruby-platform gem alone, the precompiled platform builds Bundler loads
+/// of it as well ([`held_platform_builds`]): the copy Bundler installed
+/// for that entry is one of those.
+async fn project_builds(
+    common: &GlobalArgs,
+    upstream: &socket_patch_core::patch::redirect::upstream::GemUpstream,
+    gems: &[String],
+) -> BTreeMap<String, Vec<GemBuild>> {
+    use socket_patch_core::crawlers::types::CrawlerOptions;
+    use socket_patch_core::crawlers::RubyCrawler;
+
+    let mut named = named_builds(upstream, gems);
+    let alone: Vec<String> = gems
+        .iter()
+        .zip(upstream.builds(gems))
+        .filter(|(_, builds)| ruby_gem_alone(builds))
+        .map(|(purl, _)| purl.clone())
+        .collect();
+    if alone.is_empty() {
+        return named;
+    }
+    let options = CrawlerOptions {
+        cwd: common.cwd.clone(),
+        global: common.global,
+        global_prefix: common.global_prefix.clone(),
+    };
+    let homes = RubyCrawler::new().bundler_install_homes(&options).await;
+    let held = held_platform_builds(&common.cwd, &homes, &alone).await;
+    for (purl, held) in alone.iter().zip(held) {
+        if let Some(builds) = named.get_mut(purl) {
+            builds.extend(held);
+        }
+    }
+    named
+}
+
 async fn refresh_restored(
     common: &GlobalArgs,
     restored: &[String],
@@ -1755,7 +1873,7 @@ async fn refresh_restored(
     // The restored lock, read once, and one registry client for every
     // lookup below.
     let upstream = gem_upstream(&common.cwd, staged, common.offline).await;
-    let named = named_builds(&upstream, &gems);
+    let named = project_builds(common, &upstream, &gems).await;
     // A lock names a platform build for every platform the project
     // supports, and this machine holds one of them: only a platform build
     // that is installed in a gem home Bundler uses or (in [`Scope::All`])

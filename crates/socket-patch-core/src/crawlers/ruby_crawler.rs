@@ -1259,6 +1259,27 @@ pub(crate) fn is_platform_dir_of(dir_name: &str, name: &str, version: &str) -> b
         .is_some_and(|c| c.is_ascii_alphabetic())
 }
 
+/// The platform builds of the gem `purl` among `names` (the entry names of
+/// a gem home's `gems/` dir), each named `<name>-<version>-<platform>`, in
+/// name order.
+fn platform_builds_among(names: &[String], purl: &str) -> Vec<crate::formats::gem::GemBuild> {
+    let Some((ecosystem, name, version)) = crate::utils::purl::purl_parts(purl) else {
+        return Vec::new();
+    };
+    if ecosystem != "gem" || !path_safety::is_safe_name_version(&name, &version) {
+        return Vec::new();
+    }
+    let mut builds: Vec<crate::formats::gem::GemBuild> = names
+        .iter()
+        .filter(|leaf| path_safety::is_safe_single_segment(leaf))
+        .filter(|leaf| is_platform_dir_of(leaf, &name, &version))
+        .filter_map(|leaf| crate::formats::gem::GemBuild::of_leaf(purl, leaf))
+        .collect();
+    builds.sort_by(|a, b| a.leaf.cmp(&b.leaf));
+    builds.dedup();
+    builds
+}
+
 impl Default for RubyCrawler {
     fn default() -> Self {
         Self::new()
@@ -1286,6 +1307,39 @@ impl RubyCrawler {
                     }
                     let dir = gem_path.join(leaf);
                     verify_gem_at_path_sync(&dir).then_some(dir)
+                })
+                .collect()
+        })
+        .await
+    }
+
+    /// The precompiled platform builds of each gem of `purls` installed in
+    /// `gem_path` (`<gem_path>/<name>-<version>-<platform>`, each an
+    /// installed-looking gem dir), in name order: element `i` answers
+    /// `purls[i]`. The ruby-platform dir (`<name>-<version>`) is never one
+    /// of them.
+    ///
+    /// For a lock that names a gem as its ruby-platform gem alone: Bundler
+    /// still installs, and loads, the precompiled gem of the machine's
+    /// platform for such an entry, under a name the lock never states, so
+    /// only the gem home says which builds those are.
+    pub async fn find_platform_builds(
+        &self,
+        gem_path: &Path,
+        purls: &[String],
+    ) -> Vec<Vec<crate::formats::gem::GemBuild>> {
+        let gem_path = gem_path.to_path_buf();
+        let purls = purls.to_vec();
+        run_blocking(move || {
+            let mut names: Option<Vec<String>> = None;
+            purls
+                .iter()
+                .map(|purl| {
+                    let listed = super::listing::names_memoized(&gem_path, &mut names);
+                    platform_builds_among(&listed, purl)
+                        .into_iter()
+                        .filter(|build| verify_gem_at_path_sync(&gem_path.join(&build.leaf)))
+                        .collect()
                 })
                 .collect()
         })
@@ -2534,6 +2588,61 @@ pub(crate) fn bundler_app_config_dir(root: &Path, env_value: Option<&OsStr>) -> 
         }
         None => root.join(".bundle"),
     }
+}
+
+/// Whether Bundler is told to install the ruby-platform gem of every gem
+/// of the project at `root`, never a precompiled platform gem: its
+/// `force_ruby_platform` setting, read in `Bundler::Settings` priority
+/// (the app config file, then `BUNDLE_FORCE_RUBY_PLATFORM`, then the
+/// global config file; the first tier that sets it decides), or a
+/// `force_ruby_platform` option anywhere in the project's `Gemfile` or
+/// `gems.rb`. The manifest is only searched for the word, so a mention of
+/// it counts for every gem: the answer is for a caller that leaves a
+/// platform copy alone when Bundler may not load it.
+pub async fn bundler_forces_ruby_platform(root: &Path) -> bool {
+    bundler_forces_ruby_platform_with_env(
+        root,
+        bundle_env("BUNDLE_FORCE_RUBY_PLATFORM").as_deref(),
+        bundle_env("BUNDLE_APP_CONFIG").as_deref(),
+        bundler_ignores_config(),
+        ambient_bundler_global_config_file(root).as_deref(),
+    )
+    .await
+}
+
+/// [`bundler_forces_ruby_platform`] with the environment passed explicitly
+/// (hermetic tests).
+pub async fn bundler_forces_ruby_platform_with_env(
+    root: &Path,
+    setting_env: Option<&OsStr>,
+    app_config_env: Option<&OsStr>,
+    ignore_config: bool,
+    global_config: Option<&Path>,
+) -> bool {
+    const KEY: &str = "BUNDLE_FORCE_RUBY_PLATFORM";
+    let in_file = |text: Option<String>| text.and_then(|text| bundle_config_setting(&text, KEY));
+    let setting = in_file(read_app_config(root, app_config_env, ignore_config).await)
+        .or_else(|| {
+            setting_env
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string_lossy().into_owned())
+        })
+        .or(in_file(
+            read_global_config(global_config, ignore_config).await,
+        ));
+    if setting.as_deref().is_some_and(bundler_truthy) {
+        return true;
+    }
+    for manifest in ["Gemfile", "gems.rb"] {
+        // Guarded: a FIFO or device squatting the path must not block. A
+        // manifest that is not UTF-8 is read as far as it can be.
+        if let Ok(bytes) = crate::utils::fs::read_regular_to_bytes(&root.join(manifest)).await {
+            if String::from_utf8_lossy(&bytes).contains("force_ruby_platform") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Bundler's app cache dir for `root` — where `bundle cache` writes and
@@ -6611,6 +6720,99 @@ mod tests {
                 "{home_rel}"
             );
         }
+    }
+
+    /// `force_ruby_platform`, by tier and in the manifest: the app config
+    /// decides before the environment, the environment before the global
+    /// config, a falsy value at a higher tier shadows a truthy one below,
+    /// and a manifest that mentions the option counts for the project.
+    #[tokio::test]
+    async fn force_ruby_platform_is_read_by_tier_and_from_the_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join(".bundle")).unwrap();
+        let global = tmp.path().join("global-config");
+        let forced = |env: Option<&'static str>, global: Option<PathBuf>| {
+            let root = root.clone();
+            async move {
+                bundler_forces_ruby_platform_with_env(
+                    &root,
+                    env.map(OsStr::new),
+                    None,
+                    false,
+                    global.as_deref(),
+                )
+                .await
+            }
+        };
+        assert!(!forced(None, None).await);
+        assert!(forced(Some("true"), None).await);
+        assert!(!forced(Some("false"), None).await);
+        assert!(!forced(Some(""), None).await);
+
+        std::fs::write(&global, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
+        assert!(forced(None, Some(global.clone())).await);
+        assert!(!forced(Some("false"), Some(global.clone())).await);
+
+        let app = root.join(".bundle").join("config");
+        std::fs::write(&app, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"false\"\n").unwrap();
+        assert!(!forced(Some("true"), Some(global.clone())).await);
+        std::fs::write(&app, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
+        assert!(forced(Some("false"), None).await);
+        std::fs::remove_file(&app).unwrap();
+
+        std::fs::write(
+            root.join("Gemfile"),
+            "gem \"nokogiri\", force_ruby_platform: true\n",
+        )
+        .unwrap();
+        assert!(forced(None, None).await);
+    }
+
+    /// #2619: the platform builds of a gem version a gem home holds. Never
+    /// the ruby-platform gem, another version, another gem whose name
+    /// starts the same way, or a dir that is no installed gem.
+    #[tokio::test]
+    async fn platform_builds_are_listed_by_gem_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gems = tmp.path().join("gems");
+        for (dir, installed) in [
+            ("foo-1.0", true),
+            ("foo-1.0-x86_64-linux-gnu", true),
+            ("foo-1.0-arm64-darwin", true),
+            ("foo-1.0-java", false),
+            ("foo-1.0-2.0", true),
+            ("foo-1.1-x86_64-linux-gnu", true),
+            ("foobar-1.0-x86_64-linux-gnu", true),
+        ] {
+            let dir = gems.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            if installed {
+                std::fs::create_dir(dir.join("lib")).unwrap();
+            }
+        }
+        let purls = [
+            "pkg:gem/foo@1.0".to_string(),
+            "pkg:gem/foo@1.0?platform=ruby".to_string(),
+            "pkg:gem/bar@1.0".to_string(),
+            "pkg:npm/foo@1.0".to_string(),
+        ];
+        let leaves = |found: &[Vec<crate::formats::gem::GemBuild>]| -> Vec<Vec<String>> {
+            found
+                .iter()
+                .map(|builds| builds.iter().map(|b| b.leaf.clone()).collect())
+                .collect()
+        };
+        let found = RubyCrawler::new().find_platform_builds(&gems, &purls).await;
+        let both = vec![
+            "foo-1.0-arm64-darwin".to_string(),
+            "foo-1.0-x86_64-linux-gnu".to_string(),
+        ];
+        assert_eq!(
+            leaves(&found),
+            [both.clone(), both.clone(), Vec::new(), Vec::new()]
+        );
+        assert_eq!(found[0][0].platform.as_deref(), Some("arm64-darwin"));
     }
 
     /// A dir that merely starts with `<name>-<version>-` is not a platform

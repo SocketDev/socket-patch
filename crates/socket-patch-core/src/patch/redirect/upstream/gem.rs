@@ -1267,7 +1267,7 @@ impl GemUpstream {
     pub async fn archive(&self, purl: &str, build: &GemBuild) -> Option<UpstreamArchive> {
         let (name, token) = Self::release(purl, build)?;
         let lock = self.lock.as_deref()?;
-        let rubygems = rubygems_locked(lock, &name, &token);
+        let rubygems = rubygems_locked(lock, &name, entry_token(lock, &name, &token));
         let sha = match lock_checksum(lock, &name, &token) {
             Some(sha) => sha,
             None if rubygems => {
@@ -1298,9 +1298,40 @@ impl GemUpstream {
     /// rubygems.org ([`rubygems_locked`]). `false` with no readable lock.
     pub fn resolves_from_rubygems(&self, purl: &str, build: &GemBuild) -> bool {
         match (&self.lock, Self::release(purl, build)) {
-            (Some(lock), Some((name, token))) => rubygems_locked(lock, &name, &token),
+            (Some(lock), Some((name, token))) => {
+                rubygems_locked(lock, &name, entry_token(lock, &name, &token))
+            }
             _ => false,
         }
+    }
+}
+
+/// The token of the lock entry that the build `name (token)` is installed
+/// for: its own, or, for a platform build `lock` does not name, the
+/// ruby-platform gem's (`<version>`) when the lock names that one.
+///
+/// A lock that names a gem as its ruby-platform gem alone
+/// (`nokogiri (1.18.10)` under `PLATFORMS ruby`) still has Bundler install
+/// the precompiled gem of the machine's platform, from the source of that
+/// entry. So such a copy's upstream archive is the one that entry's
+/// registry lists for the platform build.
+fn entry_token<'t>(lock: &str, name: &str, token: &'t str) -> &'t str {
+    let lines: Vec<&str> = lock.split('\n').collect();
+    let sections = gem_sections(&lines);
+    let names = |token: &str| {
+        sections
+            .iter()
+            .flat_map(|sec| sec.entries.iter())
+            .any(|e| e.name == name && e.token == token)
+    };
+    if names(token) {
+        return token;
+    }
+    // `<version>-<platform>`: a version holds no `-` (RubyGems writes a
+    // prerelease as `1.0.0.pre1`), so the platform starts at the first.
+    match token.split_once('-') {
+        Some((version, _)) if names(version) => version,
+        _ => token,
     }
 }
 
@@ -1592,6 +1623,45 @@ mod tests {
             .unwrap(),
         );
         assert!(out.contains("DEPENDENCIES\n  puma\n\n"), "{out}");
+    }
+
+    /// #2619: the lock entry a build is installed for. A platform build
+    /// the lock does not name is Bundler's choice for the ruby-platform
+    /// entry of that version, so it takes that entry's source; a build the
+    /// lock names keeps its own, and nothing stands in for a version the
+    /// lock does not name at all.
+    #[test]
+    fn an_unnamed_platform_build_takes_the_ruby_entry_of_its_version() {
+        let ruby_only =
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    nokogiri (1.18.10)\n\n\
+                         PLATFORMS\n  ruby\n";
+        assert_eq!(entry_token(ruby_only, "nokogiri", "1.18.10"), "1.18.10");
+        assert_eq!(
+            entry_token(ruby_only, "nokogiri", "1.18.10-x86_64-linux-gnu"),
+            "1.18.10"
+        );
+        assert!(rubygems_locked(
+            ruby_only,
+            "nokogiri",
+            entry_token(ruby_only, "nokogiri", "1.18.10-x86_64-linux-gnu")
+        ));
+        // Another version, another gem: no entry stands in.
+        assert_eq!(
+            entry_token(ruby_only, "nokogiri", "1.18.9-x86_64-linux-gnu"),
+            "1.18.9-x86_64-linux-gnu"
+        );
+        assert_eq!(
+            entry_token(ruby_only, "racc", "1.18.10-java"),
+            "1.18.10-java"
+        );
+
+        let platforms =
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    nokogiri (1.18.10)\n    \
+                         nokogiri (1.18.10-arm64-darwin)\n\nPLATFORMS\n  arm64-darwin\n  ruby\n";
+        assert_eq!(
+            entry_token(platforms, "nokogiri", "1.18.10-arm64-darwin"),
+            "1.18.10-arm64-darwin"
+        );
     }
 
     #[test]
