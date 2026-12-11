@@ -5828,6 +5828,48 @@ a Dockerfile in another directory or under another name. A `.dockerignore` that 
 Hosted mode needs only the two files in that step (the patched gems come from the patch
 registry), and agent mode changes neither file.
 
+## Ruby gems: a gem library that builds its own gem
+
+A gem library made with `bundle gem` lists the files of its gem with `git ls-files`, and
+its gemspec rejects only a few paths (`bin/`, `Gemfile`, `.gitignore`):
+
+```ruby
+spec.files = IO.popen(%w[git ls-files -z], chdir: __dir__, err: IO::NULL) do |ls|
+  ls.readlines("\x0", chomp: true).reject do |f|
+    (f == gemspec) ||
+      f.start_with?(*%w[bin/ Gemfile .gitignore])
+  end
+end
+```
+
+So everything the project commits is packed into the gem. Once `.socket/vendor/` is
+committed, `gem build`, `rake build` and `rake release` pack every vendored gem into the
+library's own gem, the binaries of each platform build included, and say nothing about it.
+The copies patch nothing for the gem's users (a `path:` in the library's Gemfile does not
+travel with the gem), and a pushed gem can be yanked but not replaced. In agent mode the
+same gemspec packs the committed `.socket/manifest.json`.
+
+Leave the directory out of the gem before the next build:
+
+```ruby
+        f.start_with?(*%w[bin/ Gemfile .gitignore .socket/])
+```
+
+A vendored run that vendored a gem, and an agent run that recorded a gem patch, say so in
+their next steps when a `*.gemspec` in the project root assigns `files` from a
+`git ls-files` of the whole repository (in backticks, `%x`, or the word list of an
+`IO.popen`). The gemspec is read as text and never run, and the step is left out when the
+check cannot tell: a gemspec that names `.socket` anywhere in its code (the manifest's own
+directory, where `--manifest-path` moved it), a listing with a pathspec
+(`git ls-files -- lib`), a list that is narrowed with `select`, `filter`, `grep` or
+`keep_if`, one that rejects every dotfile (`f.start_with?(".")`), and a listing kept in a
+variable or built in a file the gemspec loads. A filter of another shape that happens to
+drop `.socket/` is not seen, and the step is then printed for a gemspec that packs nothing
+of it. A gemspec in another directory is not read.
+
+Hosted mode adds nothing to the repository but the changes to `Gemfile` and `Gemfile.lock`,
+which the template leaves out of the gem.
+
 ## Ruby gems: vendored gems and `.gitignore`
 
 A vendored gem is only portable when git commits every file of its directory. Two kinds of

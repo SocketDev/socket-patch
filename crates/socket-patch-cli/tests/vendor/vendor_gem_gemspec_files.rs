@@ -62,7 +62,10 @@ fn a_gemspec_that_lists_committed_files_gets_a_next_step() {
 
 #[test]
 fn a_gemspec_that_leaves_the_directory_out_gets_no_step() {
-    let fixed = BUNDLER_4_1.replace("bin/ Gemfile .gitignore", "bin/ Gemfile .gitignore .socket/");
+    let fixed = BUNDLER_4_1.replace(
+        "bin/ Gemfile .gitignore",
+        "bin/ Gemfile .gitignore .socket/",
+    );
     let by_hand = BUNDLER_4_1
         .split("  gemspec = File")
         .next()
