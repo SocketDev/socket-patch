@@ -656,6 +656,40 @@ pub(crate) async fn filter_to_installed_releases(
     (kept, warnings, views)
 }
 
+/// What the agent download step keeps of `selected` when it narrows the
+/// selection to the installed release ([`filter_to_installed_releases`]),
+/// for a `--dry-run` preview: the same question asked of the same copies,
+/// with nothing downloaded or recorded. Returns the selection in its own
+/// order, less the variants the run would never take, and the warnings
+/// the run would raise where it keeps every variant of a package.
+pub(crate) async fn preview_installed_releases(
+    selected: Vec<PatchSearchResult>,
+    params: &DownloadParams,
+    api_client: &ApiClient,
+) -> (Vec<PatchSearchResult>, Vec<RunWarning>) {
+    // The narrowing reads each variant's view from the API.
+    let mut status = crate::ui::StatusLine::stderr(params.json, params.silent);
+    status.set("Checking installed releases");
+    let (kept, warnings, _views) = filter_to_installed_releases(
+        &selected,
+        params.all_releases,
+        &params.crawler_options(),
+        params.quiet(),
+        api_client,
+    )
+    .await;
+    status.finish();
+    let kept: std::collections::HashSet<(&str, &str)> = kept
+        .iter()
+        .map(|sr| (sr.purl.as_str(), sr.uuid.as_str()))
+        .collect();
+    let selected = selected
+        .into_iter()
+        .filter(|sr| kept.contains(&(sr.purl.as_str(), sr.uuid.as_str())))
+        .collect();
+    (selected, release_warnings(warnings))
+}
+
 pub(crate) use socket_patch_core::api::ranking::sort_by_purl;
 
 /// Which state store the shared fetch loop classifies each selected patch

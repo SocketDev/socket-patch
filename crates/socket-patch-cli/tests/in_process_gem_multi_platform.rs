@@ -1021,7 +1021,10 @@ async fn dry_run_previews_only_the_installed_platforms_patch() {
     // And the run does what the preview said.
     let code = scan_run(scan_args(tmp.path(), server.uri(), false)).await;
     assert_eq!(code, 0);
-    assert_eq!(manifest_keys(tmp.path()), vec![qualified(PLATFORM_INSTALLED)]);
+    assert_eq!(
+        manifest_keys(tmp.path()),
+        vec![qualified(PLATFORM_INSTALLED)]
+    );
 }
 
 /// `--all-releases` records a patch per build, and the preview says so.
@@ -1080,5 +1083,30 @@ async fn dry_run_after_a_run_previews_no_other_platforms_patch() {
     assert!(
         !stdout.contains("Would download and apply"),
         "nothing is left to download:\n{stdout}"
+    );
+}
+
+/// Where the installed copy matches no build's patch, the run keeps them
+/// all and warns `release_narrowing`; the preview does the same.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn dry_run_keeps_every_patch_of_a_copy_no_build_matches() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (gem_file, server) = fixture(tmp.path()).await;
+    std::fs::write(&gem_file, b"# edited after the install\n").expect("edit the gem");
+
+    let (code, stdout, stderr) = preview(tmp.path(), &server.uri(), &["--json"]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let env = common::envelope::parse_json_envelope(&stdout);
+    let mut verified = common::envelope::event_purls(&env, "verified");
+    verified.sort();
+    assert_eq!(
+        verified,
+        vec![qualified(PLATFORM_OTHER), qualified(PLATFORM_INSTALLED)],
+        "{env:#}"
+    );
+    assert!(
+        common::envelope::warning_codes(&env).contains(&"release_narrowing".to_string()),
+        "{env:#}"
     );
 }
