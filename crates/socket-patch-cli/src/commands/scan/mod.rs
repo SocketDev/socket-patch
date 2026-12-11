@@ -3963,13 +3963,14 @@ async fn scan_project(
             if dry {
                 // The run narrows a package with a patch per release (a
                 // gem's platform builds, a wheel beside the sdist) to the
-                // installed one before it downloads; the preview names
-                // what is left (#2508).
+                // installed one before it downloads, and leaves out a
+                // patch no conda build takes; the preview names what is
+                // left (#2508).
                 let params = download_params(
                     &args, /*save_only=*/ false, /*json=*/ true, /*silent=*/ true,
                 );
                 let (selected, warnings) =
-                    crate::commands::agent_download::preview_installed_releases(
+                    crate::commands::agent_download::preview_agent_selection(
                         selected,
                         &params,
                         &api_client,
@@ -4421,7 +4422,7 @@ async fn scan_project(
         let params = download_params(
             &args, /*save_only=*/ false, /*json=*/ false, silent,
         );
-        crate::commands::agent_download::preview_installed_releases(selected, &params, &api_client)
+        crate::commands::agent_download::preview_agent_selection(selected, &params, &api_client)
             .await
             .0
     } else {
