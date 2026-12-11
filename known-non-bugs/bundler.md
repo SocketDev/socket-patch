@@ -303,3 +303,6 @@ Documented limitations and verified false positives. One bullet each. Search thi
 - Agent `scan` skips a gem declared with `platforms:` that Bundler does not install on this machine (Rails' `tzinfo-data`), with "not installed; run your package manager's install first" and "1 vulnerability left to patch": agent mode patches installed files only; the same line names vendored mode, which patches it (12-10).
 - Hosted `vex` attests a gem that a `platforms:` option keeps off this machine: the attestation rests on the lock, and no unpatched copy is installed (12-10).
 - Bundler 2.5.23 (Ruby 3.2.6) writes a fresh lock with every Linux and macOS platform and no `ruby` platform; vendored mode vendors those platform gems with no refusal, as documented (12-10).
+- After a gem moves to another version (a Rails upgrade), a hosted re-scan prints "Not hosted … Gemfile.lock does not resolve <gem> <old version> (it is installed on this machine but this project doesn't lock it)": the old copy is still in the gem home, the line is accurate, exit 0 (12-11).
+- `bundle outdated` says "Bundle up to date!" for a vendored gem that has newer releases: Bundler never lists `path:` gems (12-11).
+- An agent scan on a checkout that holds a hosted pair warns "agent-mode scan left the hosted wiring live": correct; `rollback` unwinds both (12-11).
