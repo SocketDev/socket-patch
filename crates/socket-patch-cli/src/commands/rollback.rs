@@ -3822,7 +3822,19 @@ pub(crate) async fn rollback_patches_inner(
             .tempdir_in(socket_dir)
             .map_err(|e| e.to_string())?;
         let staged_path = stage.path().to_path_buf();
-        for patch in gate_manifest.patches.values() {
+        // With the records the run attempts, the other records of an
+        // attempted gem version: a precompiled copy patched through the
+        // ruby gem's record has that record undone first, which can read
+        // one of its before blobs (#2512).
+        let beside = filtered_manifest.patches.iter().filter(|(key, _)| {
+            Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
+                && attempted_purls.iter().any(|attempted| {
+                    attempted != &key.as_str()
+                        && strip_purl_qualifiers(attempted) == strip_purl_qualifiers(key)
+                })
+        });
+        let beside = beside.map(|(_, patch)| patch);
+        for patch in gate_manifest.patches.values().chain(beside) {
             for info in patch.files.values() {
                 if info.before_hash.is_empty() {
                     continue; // created-by-patch marker: no blob to read
@@ -4104,13 +4116,15 @@ pub(crate) async fn rollback_patches_inner(
                     // over a binary the record itself brings, and removes a
                     // build input `apply` added rather than restoring it.
                     let mut result = if is_gem {
-                        // The ruby gem's record of the same version, from
-                        // the whole manifest: a precompiled copy patched
-                        // through it is put right first (#2512).
+                        // The ruby gem's record of the same version, when
+                        // this run rolls it back too: the build it left on
+                        // a precompiled copy is undone first (#2512). A
+                        // rollback of the platform record alone leaves the
+                        // other record's patch on the copy.
                         let base = strip_purl_qualifiers(purl);
                         let ruby_record = gem_ext::RubyRecord::beside(
                             purl,
-                            manifest
+                            filtered_manifest
                                 .patches
                                 .iter()
                                 .filter(|(key, _)| strip_purl_qualifiers(key) == base)

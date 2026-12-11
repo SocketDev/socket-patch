@@ -2987,6 +2987,10 @@ fn precompiled_copy_under_both_records(
         "{case}: day 1 leaves a build of the source gem"
     );
 
+    // A project that only ever ran `apply` stores no before blob of the
+    // ruby gem's record: none is read for it.
+    let _ = std::fs::remove_file(socket.join("blobs").join(git_sha256(BASE_PATCH.as_bytes())));
+
     // Day 2: the platform gem's patch is published, and a scan records it
     // beside the ruby gem's.
     let (p33, p34) = (prebuilt("3.3"), prebuilt("3.4"));
@@ -3026,14 +3030,20 @@ fn precompiled_copy_under_both_records(
 const OWN_PATCHED_33: &str = "\x7fELF patched for 3.3";
 const OWN_PATCHED_34: &str = "\x7fELF patched for 3.4";
 
-/// What the ruby gem's record lists beside the C source, in the three
-/// shapes of #2512: nothing, a build input the precompiled copy does not
-/// hold plus one the patch adds, and an added one alone.
+/// What the ruby gem's record lists beside the C source: the three shapes
+/// of #2512 (nothing, a build input the precompiled copy does not hold
+/// plus one the patch adds, an added one alone), and a Ruby file of the
+/// copy that the platform record does not list.
 #[cfg(unix)]
-fn ruby_record_extras() -> [(&'static str, Vec<RecordFile<'static>>); 3] {
+fn ruby_record_extras() -> [(&'static str, Vec<RecordFile<'static>>); 4] {
     let changed: RecordFile<'static> =
         ("patches/0001-base.patch", Some(BASE_PATCH), "base, fixed\n");
     let added: RecordFile<'static> = ("patches/0100-CVE-test.patch", None, "the fix\n");
+    let ruby_file: RecordFile<'static> = (
+        "lib/sp_native.rb",
+        Some(LIB_RB),
+        "require \"sp_native/sp_native\"\n# patched\n",
+    );
     [
         ("the C source alone", vec![]),
         (
@@ -3041,6 +3051,10 @@ fn ruby_record_extras() -> [(&'static str, Vec<RecordFile<'static>>); 3] {
             vec![changed, added],
         ),
         ("an added build input alone", vec![added]),
+        (
+            "a Ruby file the platform record does not list",
+            vec![changed, ruby_file],
+        ),
     ]
 }
 
@@ -3066,6 +3080,10 @@ fn a_platform_record_is_applied_over_the_build_of_the_ruby_gems_record() {
         let (code, stdout, stderr) = run(&["apply", "--json", "--offline", "--dry-run"]);
         assert_eq!(code, 0, "{case}: day 2 dry run:\n{stdout}\n{stderr}");
         assert_tree(&proj.join("vendor"), &day_1, "a dry run writes nothing");
+        // Until `apply` runs, the platform record is not applied: the copy
+        // still ships the unpatched binary of the other Ruby.
+        let (code, stdout, _) = run(&["apply", "--check", "--json"]);
+        assert_eq!(code, 1, "{case}: day 2 check before apply: {stdout}");
 
         let (code, stdout, stderr) = run(&["apply", "--json", "--offline"]);
         assert_eq!(code, 0, "{case}: day 2 apply:\n{stdout}\n{stderr}");
@@ -3132,6 +3150,17 @@ fn a_rollback_under_both_records_undoes_the_build_of_the_ruby_gems_record() {
 
         let (code, stdout, stderr) = run(&["rollback", "--json", "--offline"]);
         assert_eq!(code, 0, "{case}: rollback:\n{stdout}\n{stderr}");
+        // The platform record is reported with the files the run restored,
+        // the binary under the build among them.
+        let envelope = parse_json_envelope(&stdout);
+        let own_key = format!("{PURL}?platform=x86_64-linux");
+        let event = common::envelope::event_for(&envelope, &own_key);
+        assert_eq!(event["action"], "rolledBack", "{case}: {stdout}");
+        assert_eq!(
+            event_files(event),
+            [C_KEY, "lib/sp_native/3.4/sp_native.so"],
+            "{case}: {stdout}"
+        );
         assert_eq!(
             tree_diff(&installed, &walk_files(&proj.join("vendor"))),
             Vec::<String>::new(),

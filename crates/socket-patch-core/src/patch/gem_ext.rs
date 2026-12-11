@@ -7117,8 +7117,8 @@ impl OwnBuildApply<'_> {
             if let (true, Some(error)) = (grafted, applied.result.error.as_mut()) {
                 let name = gem_name_of(&copy.full_name);
                 error.push_str(&format!(
-                    ". The copy holds a build socket-patch made from the gem's source for \
-                     another patch, which could not be undone here. Run `bundle pristine \
+                    ". The copy holds a build socket-patch made from the gem's source over \
+                     its prebuilt binaries, and it was not undone here. Run `bundle pristine \
                      {name}` (or `gem pristine {name}`) to reinstall the gem as it shipped, \
                      then apply again"
                 ));
@@ -7155,8 +7155,8 @@ impl OwnBuildApply<'_> {
             return None;
         }
         if self.dry_run {
-            // The run writes each of these once the ruby gem's record is
-            // undone, from content the record knows.
+            // The run writes each of these once the build made for the
+            // ruby gem's record is undone, from content the record knows.
             would
                 .result
                 .files_verified
@@ -7167,7 +7167,8 @@ impl OwnBuildApply<'_> {
                             file: file.clone(),
                             status: crate::patch::apply::VerifyStatus::Ready,
                             message: Some(
-                                "what the ruby gem's patch wrote is undone first".to_string(),
+                                "the build made for the ruby gem's patch is undone first"
+                                    .to_string(),
                             ),
                             current_hash: None,
                             expected_hash: None,
@@ -7228,11 +7229,11 @@ impl<'a> RubyRecord<'a> {
 /// Which command undoes the ruby gem's record ([`ruby_build_to_undo`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UndoFor {
-    /// The copy's own record is applied next: each file the undo rewrites
-    /// must then hold content that record knows.
+    /// The copy's own record is applied next: each binary the undo puts
+    /// back must hold content that record knows.
     Apply,
-    /// The copy's own record is rolled back next: each file the undo
-    /// rewrites must then hold that record's original content.
+    /// The copy's own record is rolled back next: each binary the undo
+    /// puts back must hold that record's original content.
     Rollback,
 }
 
@@ -7240,12 +7241,12 @@ enum UndoFor {
 /// ([`ruby_build_to_undo`]).
 #[derive(Debug)]
 struct RubyBuildUndo {
-    /// The ruby gem's record as `rollback` undoes it on the copy
-    /// ([`rollback_files`]).
+    /// The files of the ruby gem's record that are undone, as `rollback`
+    /// undoes them on the copy ([`rollback_files`]): those the copy's own
+    /// record does not list.
     ruby_files: HashMap<String, PatchFileInfo>,
     /// The files of the copy's own record (its keys, sorted) that the undo
-    /// rewrites: the binaries the build replaced, and the files both
-    /// records list.
+    /// rewrites: the binaries the build replaced.
     rewritten: Vec<String>,
 }
 
@@ -7258,6 +7259,43 @@ async fn blob_is_whole(blobs_path: &Path, hash: &str) -> bool {
             .is_ok_and(|bytes| compute_git_sha256_from_bytes(&bytes).eq_ignore_ascii_case(hash))
 }
 
+/// Whether `files` roll back in the copy at `pkg_path` as it stands: a dry
+/// run of the rollback passes, and every before blob it reads is stored
+/// whole. What is asked before a build is undone for that rollback: the
+/// undo drops the build's backup, so a rollback that would fail after it
+/// leaves the build alone.
+async fn rolls_back_whole(
+    scope: crate::utils::repo_root::ReadScope,
+    key: &str,
+    pkg_path: &Path,
+    files: &HashMap<String, PatchFileInfo>,
+    blobs_path: &Path,
+) -> bool {
+    if files.is_empty() {
+        return true;
+    }
+    let would = crate::patch::rollback::rollback_package_patch(
+        scope, key, pkg_path, files, blobs_path, true,
+    )
+    .await;
+    if !would.success {
+        return false;
+    }
+    for verified in &would.files_verified {
+        let restores = verified.status == crate::patch::rollback::VerifyRollbackStatus::Ready;
+        let before = files
+            .get(&verified.file)
+            .map(|entry| entry.before_hash.as_str())
+            .filter(|hash| restores && !hash.is_empty());
+        if let Some(hash) = before {
+            if !blob_is_whole(blobs_path, hash).await {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// On a precompiled `copy` whose own record is `files`: the undo of the
 /// ruby gem's record `ruby`, when the copy holds a build made for that
 /// record and undoing it leaves the copy ready for `files`.
@@ -7267,11 +7305,14 @@ async fn blob_is_whole(blobs_path: &Path, hash: &str) -> bool {
 /// sources are written, with the build inputs the copy never held, and a
 /// build of the source gem takes the place of the prebuilt binary. Once
 /// the manifest holds the record of the copy's own platform, that record
-/// is the copy's only one and brings the binary the build replaced. The
-/// ruby gem's record is then rolled back on the copy, as `remove` rolls it
-/// back: its files restored, the build inputs it added removed
-/// ([`rollback_files`]), the prebuilt binaries back from the backup
-/// ([`restore_backup`]). The copy is then as the platform gem shipped it.
+/// is the copy's only one and brings the binary the build replaced. What
+/// the ruby gem's record did to the copy and the platform record does not
+/// take over is then undone: the build inputs it added are removed
+/// ([`rollback_files`]), a file it changed that `files` does not list is
+/// restored, and the prebuilt binaries come back from the backup
+/// ([`restore_backup`]). A file both records list stays as it is, for
+/// `files` to be checked against: no before blob is read for it, and a
+/// project that only ever ran `apply` stores none.
 ///
 /// `None`, and nothing is undone, unless all of this holds:
 ///
@@ -7279,11 +7320,10 @@ async fn blob_is_whole(blobs_path: &Path, hash: &str) -> bool {
 ///   marker says the build was made from is one `ruby` wrote: the build is
 ///   that record's, not another's;
 /// - each binary in the backup that `files` lists holds content `files`
-///   knows (for a rollback, its original content);
-/// - each other file both records list holds, once `ruby` is rolled back,
-///   content `files` knows (for a rollback, its original content);
-/// - `ruby` rolls back as the copy stands (a dry run of it passes), and
-///   every before blob it reads is stored whole.
+///   knows (for a rollback, its original content). One `files` does not
+///   list goes back as the gem shipped it;
+/// - the rest of `ruby` rolls back as the copy stands (a dry run of it
+///   passes), and every before blob it reads is stored whole.
 ///
 /// The caller checks the rest of `files` against the copy.
 async fn ruby_build_to_undo(
@@ -7300,7 +7340,7 @@ async fn ruby_build_to_undo(
         hash.eq_ignore_ascii_case(&entry.before_hash)
             || (toward == UndoFor::Apply && hash.eq_ignore_ascii_case(&entry.after_hash))
     };
-    let (c, own, ruby_files) = (copy.clone(), files.clone(), ruby.files.clone());
+    let (c, own, ruby_wrote) = (copy.clone(), files.clone(), ruby.files.clone());
     let mut rewritten = crate::utils::fs::run_blocking(move || -> Option<Vec<String>> {
         let backup = c.gem_dir.join(BACKUP_DIR);
         refuse_link(&backup, "a backup this tool made").ok()?;
@@ -7310,7 +7350,7 @@ async fn ruby_build_to_undo(
         let marker = read_marker_sync(&c.gem_dir)?;
         let built_for_ruby = !marker.sources.is_empty()
             && marker.sources.iter().all(|(path, hash)| {
-                ruby_files.iter().any(|(key, entry)| {
+                ruby_wrote.iter().any(|(key, entry)| {
                     normalize_file_path(key) == path && entry.after_hash.eq_ignore_ascii_case(hash)
                 })
             });
@@ -7339,47 +7379,16 @@ async fn ruby_build_to_undo(
         Some(rewritten)
     })
     .await?;
-    let ruby_files = rollback_files(pkg_path, ruby.key, ruby.files).await;
-    for (file, entry) in files {
-        if entry.is_permissions_only() || rewritten.contains(file) {
-            continue;
-        }
-        let shared = ruby_files.iter().find(|(key, shared)| {
-            !shared.is_permissions_only() && normalize_file_path(key) == normalize_file_path(file)
-        });
-        if let Some((_, shared)) = shared {
-            // A file the ruby gem's record added is removed; any other
-            // goes back to that record's original content.
-            if !fits(entry, &shared.before_hash) {
-                return None;
-            }
-            rewritten.push(file.clone());
-        }
-    }
     rewritten.sort();
-    let would = crate::patch::rollback::rollback_package_patch(
-        scope,
-        ruby.key,
-        pkg_path,
-        &ruby_files,
-        blobs_path,
-        true,
-    )
-    .await;
-    if !would.success {
+    // A file both records list is the platform record's from here on.
+    let mut ruby_files = rollback_files(pkg_path, ruby.key, ruby.files).await;
+    ruby_files.retain(|key, _| {
+        !files.iter().any(|(file, entry)| {
+            !entry.is_permissions_only() && normalize_file_path(file) == normalize_file_path(key)
+        })
+    });
+    if !rolls_back_whole(scope, ruby.key, pkg_path, &ruby_files, blobs_path).await {
         return None;
-    }
-    for verified in &would.files_verified {
-        let restores = verified.status == crate::patch::rollback::VerifyRollbackStatus::Ready;
-        let before = ruby_files
-            .get(&verified.file)
-            .map(|entry| entry.before_hash.as_str())
-            .filter(|hash| restores && !hash.is_empty());
-        if let Some(hash) = before {
-            if !blob_is_whole(blobs_path, hash).await {
-                return None;
-            }
-        }
     }
     Some(RubyBuildUndo {
         ruby_files,
@@ -7388,8 +7397,9 @@ async fn ruby_build_to_undo(
 }
 
 impl RubyBuildUndo {
-    /// Roll the ruby gem's record `ruby_key` back on `copy`, then put the
-    /// prebuilt binaries back and drop the build's marker and backup. The
+    /// Undo what is left of the ruby gem's record `ruby_key` on `copy`,
+    /// then put the prebuilt binaries back and drop the build's marker and
+    /// backup. The
     /// error says what to run when that stops partway.
     async fn run(
         &self,
@@ -7408,17 +7418,19 @@ impl RubyBuildUndo {
                  it shipped"
             )
         };
-        let rolled = crate::patch::rollback::rollback_package_patch(
-            scope,
-            ruby_key,
-            pkg_path,
-            &self.ruby_files,
-            blobs_path,
-            false,
-        )
-        .await;
-        if !rolled.success {
-            return Err(failed(rolled.error.unwrap_or_default()));
+        if !self.ruby_files.is_empty() {
+            let rolled = crate::patch::rollback::rollback_package_patch(
+                scope,
+                ruby_key,
+                pkg_path,
+                &self.ruby_files,
+                blobs_path,
+                false,
+            )
+            .await;
+            if !rolled.success {
+                return Err(failed(rolled.error.unwrap_or_default()));
+            }
         }
         let c = copy.clone();
         crate::utils::fs::run_blocking(move || {
@@ -7696,6 +7708,7 @@ pub async fn rollback_gem_patch(
     // A build made for the ruby gem's record is undone with what else that
     // record wrote, when the rest of this record then rolls back.
     let mut ruby_undo = None;
+    let mut undone = Vec::new();
     if let Some(ruby) = ruby_record {
         let gem = InstalledGem::at(pkg_path).await;
         if let Some(copy) = gem
@@ -7716,11 +7729,7 @@ pub async fn rollback_gem_patch(
             if let Some(undo) = undo {
                 let mut rest = rollback_files(pkg_path, key, files).await;
                 rest.retain(|file, _| !undo.rewritten.contains(file));
-                let would = crate::patch::rollback::rollback_package_patch(
-                    scope, key, pkg_path, &rest, blobs_path, true,
-                )
-                .await;
-                if would.success {
+                if rolls_back_whole(scope, key, pkg_path, &rest, blobs_path).await {
                     ruby_undo = Some((undo, copy.clone(), ruby.key));
                 }
             }
@@ -7729,12 +7738,12 @@ pub async fn rollback_gem_patch(
     if let Some((undo, copy, ruby_key)) = ruby_undo {
         if dry_run {
             restored_first = undo.rewritten;
-            restored_by = "what the ruby gem's patch wrote is undone first";
+            restored_by = "the build made for the ruby gem's patch is undone first";
         } else {
-            put_back_failed = undo
-                .run(scope, &copy, pkg_path, ruby_key, blobs_path)
-                .await
-                .err();
+            match undo.run(scope, &copy, pkg_path, ruby_key, blobs_path).await {
+                Ok(()) => undone = undo.rewritten,
+                Err(why) => put_back_failed = Some(why),
+            }
         }
     } else if dry_run {
         restored_first = replaced_build_files(pkg_path, key, files, blobs_path).await;
@@ -7749,6 +7758,14 @@ pub async fn rollback_gem_patch(
         scope, key, pkg_path, &gem_files, blobs_path, dry_run,
     )
     .await;
+    // The binaries the undo put back are files this run restored.
+    if result.success {
+        for file in undone {
+            if !result.files_rolled_back.contains(&file) {
+                result.files_rolled_back.push(file);
+            }
+        }
+    }
     // A put-back that failed partway is the cause, whatever the files then
     // showed.
     if let Some(why) = put_back_failed {
@@ -11354,6 +11371,23 @@ mod tests {
         .await
     }
 
+    /// Write `lib/a.rb` into `copy` as the ruby gem's record patched it
+    /// and return that record's entry for it, with its patched blob under
+    /// `blobs` and, for `with_before_blob`, its original one.
+    fn ruby_only_file(copy: &GemCopy, blobs: &Path, with_before_blob: bool) -> PatchFileInfo {
+        std::fs::write(copy.gem_dir.join("lib/a.rb"), b"rb, patched").unwrap();
+        let entry = PatchFileInfo {
+            before_hash: compute_git_sha256_from_bytes(b"rb"),
+            after_hash: compute_git_sha256_from_bytes(b"rb, patched"),
+            mode: None,
+        };
+        std::fs::write(blobs.join(&entry.after_hash), b"rb, patched").unwrap();
+        if with_before_blob {
+            std::fs::write(blobs.join(&entry.before_hash), b"rb").unwrap();
+        }
+        entry
+    }
+
     /// The copy holds nothing the ruby gem's record or its build left.
     fn assert_ruby_record_undone(copy: &GemCopy) {
         assert!(!copy.gem_dir.join(MARKER_FILE).exists());
@@ -11391,8 +11425,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let blobs = tmp.path().join("blobs");
         let (record, patched) = own_build_record(&blobs);
-        let ruby = ruby_build_record(&blobs);
+        let mut ruby = ruby_build_record(&blobs);
         let copy = copy_built_for_the_ruby_record(tmp.path(), &ruby);
+        // A project that only ever ran `apply` stores no before blob: none
+        // is read for a file both records list, or for a build input the
+        // ruby gem's record added.
+        for file in ["ext/a/a.c", "patches/0001-base.patch"] {
+            std::fs::remove_file(blobs.join(&ruby[file].before_hash)).unwrap();
+        }
+        // A file of the copy that the ruby gem's record changed and the
+        // platform record does not list goes back to what the gem shipped.
+        ruby.insert("lib/a.rb".to_string(), ruby_only_file(&copy, &blobs, true));
 
         let would = apply_beside(&copy, &record, Some(&ruby), &blobs, true).await;
         assert!(would.result.success, "{:?}", would.result.error);
@@ -11420,6 +11463,7 @@ mod tests {
             );
         }
         assert_ruby_record_undone(&copy);
+        assert_eq!(std::fs::read(copy.gem_dir.join("lib/a.rb")).unwrap(), b"rb");
         // A second run has nothing to undo and nothing to write.
         let again = apply_beside(&copy, &record, Some(&ruby), &blobs, false).await;
         assert!(again.result.success, "{:?}", again.result.error);
@@ -11437,38 +11481,44 @@ mod tests {
             after_hash: compute_git_sha256_from_bytes(after),
             mode: None,
         };
-        type Case = (
-            &'static str,
-            fn(&Path, &mut HashMap<String, PatchFileInfo>, &mut HashMap<String, PatchFileInfo>),
+        type Change = fn(
+            &GemCopy,
+            &Path,
+            &mut HashMap<String, PatchFileInfo>,
+            &mut HashMap<String, PatchFileInfo>,
         );
-        let cases: [Case; 5] = [
-            ("the manifest holds no ruby record", |_, _, _| {}),
+        let cases: [(&str, Change); 5] = [
+            ("the manifest holds no ruby record", |_, _, _, _| {}),
             (
                 "the build was made for another patch of the ruby gem",
-                |_, _, ruby| {
+                |_, _, _, ruby| {
                     ruby.get_mut("ext/a/a.c").unwrap().after_hash = "c".repeat(64);
                 },
             ),
             (
-                "a before blob of the ruby record is gone",
-                |blobs, _, ruby| {
-                    std::fs::remove_file(blobs.join(&ruby["ext/a/a.c"].before_hash)).unwrap();
+                "the before blob of a file only the ruby record changed is gone",
+                |copy, blobs, _, ruby| {
+                    ruby.insert("lib/a.rb".to_string(), ruby_only_file(copy, blobs, false));
                 },
             ),
             (
                 "a patched blob of the platform record is gone",
-                |blobs, own, _| {
+                |_, blobs, own, _| {
                     std::fs::remove_file(blobs.join(&own["lib/a/3.3/a.bundle"].after_hash))
                         .unwrap();
                 },
             ),
-            ("the platform record is for another source", |_, own, _| {
-                let other = PatchFileInfo {
-                    before_hash: "d".repeat(64),
-                    ..own["ext/a/a.c"].clone()
-                };
-                own.insert("ext/a/a.c".to_string(), other);
-            }),
+            (
+                "the platform record is for another source",
+                |_, _, own, _| {
+                    let other = PatchFileInfo {
+                        before_hash: "d".repeat(64),
+                        after_hash: "e".repeat(64),
+                        mode: None,
+                    };
+                    own.insert("ext/a/a.c".to_string(), other);
+                },
+            ),
         ];
         for (idx, (case, change)) in cases.into_iter().enumerate() {
             let dir = tmp.path().join(idx.to_string());
@@ -11476,7 +11526,7 @@ mod tests {
             let (mut record, _) = own_build_record(&blobs);
             let mut ruby = ruby_build_record(&blobs);
             let copy = copy_built_for_the_ruby_record(&dir, &ruby);
-            change(&blobs, &mut record, &mut ruby);
+            change(&copy, &blobs, &mut record, &mut ruby);
             let ruby = (idx != 0).then_some(&ruby);
 
             for dry_run in [true, false] {
@@ -11570,6 +11620,9 @@ mod tests {
 
         let rolled = roll(false).await;
         assert!(rolled.success, "{:?}", rolled.error);
+        let mut restored = rolled.files_rolled_back.clone();
+        restored.sort();
+        assert_eq!(restored, ["ext/a/a.c", GRAFTED]);
         assert_ruby_record_undone(&copy);
         assert_eq!(
             std::fs::read(copy.gem_dir.join("ext/a/a.c")).unwrap(),
