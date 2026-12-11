@@ -2841,7 +2841,7 @@ fn gem_vendor_keeps_a_crlf_gemfile_crlf() {
 
 /// The gem library a #985 project builds: its gemspec declares rack as a
 /// development dependency. Writes `Gemfile` (the given body), the gemspec
-/// and its lib, then installs unfrozen.
+/// and its lib, then installs unfrozen (see [`gemspec_library_declaring`]).
 fn gemspec_library(proj: &Path, gemfile: &str) {
     gemspec_library_declaring(
         proj,
@@ -2853,7 +2853,27 @@ fn gemspec_library(proj: &Path, gemfile: &str) {
 /// [`gemspec_library`] with the gemspec's development-dependency code
 /// spelled as `declaration` (inside the `Gem::Specification.new do |s|`
 /// block).
+///
+/// The install is a developer's unfrozen one, whatever ran before it.
+/// Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into `.bundle/config`
+/// when an install runs frozen, and would then refuse the Gemfile this
+/// writes whenever it changes the dependencies (#2648, #2680). So the
+/// setting is taken back out of the config first, here and not in each
+/// test that follows a frozen install with another library.
 fn gemspec_library_declaring(proj: &Path, gemfile: &str, declaration: &str) {
+    let bundle_config = proj.join(".bundle/config");
+    let config = match std::fs::read_to_string(&bundle_config) {
+        Ok(config) => config,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("read {}: {e}", bundle_config.display()),
+    };
+    let unfrozen: String = config
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("BUNDLE_FROZEN:"))
+        .collect();
+    if unfrozen != config {
+        std::fs::write(&bundle_config, unfrozen).unwrap();
+    }
     std::fs::write(proj.join("Gemfile"), gemfile).unwrap();
     std::fs::create_dir_all(proj.join("lib")).unwrap();
     std::fs::write(proj.join("lib/mylib.rb"), "module Mylib; end\n").unwrap();
@@ -3061,16 +3081,8 @@ fn gem_vendor_gemspec_dev_dependency_named_in_code_refuses_or_installs_frozen() 
         )
     };
     let version = purl.rsplit('@').next().unwrap();
-    // Bundler <= 2.0 persists `BUNDLE_FROZEN: "true"` into `.bundle/config`
-    // on each frozen install below, and would then run the next premise
-    // install frozen too (#2648: it refused the exact pin's changed
-    // Gemfile). A developer's unfrozen install runs from the committed
-    // config.
-    let bundle_config = proj.join(".bundle/config");
-    let committed_config = std::fs::read(&bundle_config).unwrap();
 
     for declaration in declarations {
-        std::fs::write(&bundle_config, &committed_config).unwrap();
         if bundler.at_least(2, 7) {
             gemspec_library_declaring(&proj, after, declaration);
             let lock_before = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
@@ -3178,7 +3190,6 @@ fn gem_vendor_gemspec_dev_dependency_named_in_code_refuses_or_installs_frozen() 
     // bundler wrote already reads `rack (= <version>)`.
     let pinned =
         format!("source \"https://rubygems.org\"\n\ngemspec\n\ngem \"rack\", \"{version}\"\n");
-    std::fs::write(&bundle_config, &committed_config).unwrap();
     gemspec_library_declaring(
         &proj,
         &pinned,
@@ -3430,8 +3441,6 @@ fn gem_vendor_gemspec_only_dependency_refusal_names_remedies_that_work() {
         locked_gem_version(&lock, DEP)
     };
 
-    let bundle_config = proj.join(".bundle/config");
-    let committed_config = std::fs::read(&bundle_config).unwrap();
     gemspec_library(&proj, hidden);
     assert_eq!(locked(&proj).as_deref(), Some(version), "test premise");
     let lock_before = std::fs::read(proj.join("Gemfile.lock")).unwrap();
@@ -3537,11 +3546,7 @@ fn gem_vendor_gemspec_only_dependency_refusal_names_remedies_that_work() {
         "revert restores Gemfile.lock byte-identical"
     );
 
-    // The second way out: agent mode, with the Gemfile as it was. Bundler
-    // <= 2.0 persisted `BUNDLE_FROZEN: "true"` into `.bundle/config` on the
-    // frozen install above and would refuse the changed Gemfile; a
-    // developer's unfrozen install runs from the committed config.
-    std::fs::write(&bundle_config, &committed_config).unwrap();
+    // The second way out: agent mode, with the Gemfile as it was.
     gemspec_library(&proj, hidden);
     assert_eq!(locked(&proj).as_deref(), Some(version), "test premise");
     let installed_rb = PathBuf::from(gem_path(&proj)).join("lib/rack.rb");
