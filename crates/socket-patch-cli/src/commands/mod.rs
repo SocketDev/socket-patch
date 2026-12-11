@@ -5,6 +5,7 @@ pub(crate) mod context;
 pub(crate) mod docker_hints;
 pub(crate) mod fetch_stage;
 pub(crate) mod gem_refresh;
+pub(crate) mod gemspec_hints;
 pub mod get;
 pub mod hosted_bundle;
 pub(crate) mod hosted_unwind;

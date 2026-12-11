@@ -21,6 +21,7 @@ mod npm_fixture;
 mod redirect_npm_allow_remote;
 mod vendor_failure_paths;
 mod vendor_gem_docker_layer;
+mod vendor_gem_gemspec_files;
 mod vendor_gem_lockfile_only_e2e;
 mod vendor_nuget_lock_pin;
 mod vendor_render;
