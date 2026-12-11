@@ -811,12 +811,27 @@ pub fn withhold_foreign_host_pins(
     skipped: &mut Vec<SkippedPatch>,
     warnings: &mut Vec<RewriteWarning>,
 ) {
+    use crate::vex::discover::{foreign_hosted_host_in_text, foreign_hosted_pins};
+
+    // A few literal searches are cheaper than examining all the dashes in
+    // a lockfile. For larger batches, search once for all candidates.
+    let pins = (candidates.len() > 4).then(|| {
+        foreign_hosted_pins(
+            files,
+            candidates.iter().map(|c| c.dep.patch_uuid.as_str()),
+            accepted_origins,
+        )
+    });
     candidates.retain(|c| {
         let uuid = c.dep.patch_uuid.as_str();
-        let Some((file, host)) = files.iter().find_map(|(path, text)| {
-            crate::vex::discover::foreign_hosted_host_in_text(text, uuid, accepted_origins)
-                .map(|host| (path.as_str(), host))
-        }) else {
+        let pin = match &pins {
+            Some(pins) => pins.get(uuid).cloned(),
+            None => files.iter().find_map(|(path, text)| {
+                foreign_hosted_host_in_text(text, uuid, accepted_origins)
+                    .map(|host| (path.as_str(), host))
+            }),
+        };
+        let Some((file, host)) = pin else {
             return true;
         };
         let detail = format!(
@@ -7227,6 +7242,30 @@ mod tests {
         );
         assert!(kept.is_empty());
         assert_eq!(skipped[0].reason, MIRROR_URL_REFUSED);
+    }
+
+    #[test]
+    fn batched_foreign_pins_report_every_candidate_in_input_order() {
+        let mut candidates: Vec<_> = ["d", "a", "b", "c", "e", "f"]
+            .map(|name| mirror_candidate("npm", name, "1.0.0"))
+            .into();
+        // A grant token in the same URL is not a pin for that uuid.
+        candidates[2].dep.patch_uuid = candidates[0].dep.token.clone();
+        let url = candidates[0]
+            .dep
+            .artifact_url
+            .replace("patch.socket.dev", "other.example");
+        let files = BTreeMap::from([("package-lock.json".to_string(), url)]);
+        let (mut skipped, mut warnings) = (Vec::new(), Vec::new());
+        withhold_foreign_host_pins(&files, &[], &mut candidates, &mut skipped, &mut warnings);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].dep.name, "b");
+        assert_eq!(skipped.len(), 5);
+        assert_eq!(warnings.len(), 5);
+        for (i, name) in ["d", "a", "c", "e", "f"].iter().enumerate() {
+            assert_eq!(skipped[i].purl, format!("pkg:npm/{name}@1.0.0"));
+            assert_eq!(skipped[i].detail.as_ref(), Some(&warnings[i].detail));
+        }
     }
 
     /// A patch the project's files already pin through a host the run was

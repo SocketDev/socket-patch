@@ -3229,32 +3229,71 @@ async fn foreign_hosted_url_in_files(
 /// look-alike. `None` when every url naming the uuid is on an accepted
 /// origin, or names it in no hosted shape.
 pub fn foreign_hosted_host_in_text(text: &str, uuid: &str, origins: &[String]) -> Option<String> {
-    if !is_canonical_uuid(uuid) || !text.contains(uuid) {
+    if !is_canonical_uuid(uuid) {
         return None;
     }
-    for token in url_tokens_around(text, uuid) {
-        // An older composer.lock escapes every slash (`https:\/\/…`): the
-        // url is the unescaped text. Read escaped, it has no `://`, and the
-        // scheme-less branch below would take `https` for its host.
-        let token = token.replace("\\/", "/");
-        // A lock may spell the url inside a specifier (`name@https://…`, as
-        // bun and yarn berry key a tarball dependency): the url starts at
-        // its scheme.
-        let token = from_scheme(&token);
-        let schemed;
-        let url = if token.contains("://") || token.contains("%3A%2F%2F") {
-            token
-        } else {
-            schemed = format!("https://{token}");
-            &schemed
-        };
-        if crate::origin::hosted_patch_uuid(url, origins).as_deref() != Some(uuid)
-            && crate::origin::hosted_shape_uuid(url).as_deref() == Some(uuid)
-        {
-            return Some(
-                crate::origin::hosted_shape_host(url).unwrap_or_else(|| "another host".to_string()),
-            );
+    url_tokens_around(text, uuid).find_map(|token| foreign_host(token, uuid, origins))
+}
+
+/// The first file and unconfigured host for each candidate, in file then
+/// text order, as in [`foreign_hosted_host_in_text`]. A scan can have
+/// hundreds of candidates and multi-megabyte locks. Look for all of their
+/// literal uuids in a single pass over each file.
+pub(crate) fn foreign_hosted_pins<'f, 'u>(
+    files: &'f BTreeMap<String, String>,
+    uuids: impl Iterator<Item = &'u str>,
+    origins: &[String],
+) -> HashMap<&'f str, (&'f str, String)> {
+    let mut wanted: HashSet<_> = uuids.collect();
+    let mut pins = HashMap::new();
+    for (file, text) in files {
+        if wanted.is_empty() {
+            break;
         }
+        // Every canonical uuid has its first dash at byte 8. A window
+        // that cuts a UTF-8 character cannot be one.
+        for (dash, _) in text.match_indices('-') {
+            let Some(start) = dash.checked_sub(8) else {
+                continue;
+            };
+            let Some(uuid) = text.get(start..start + 36) else {
+                continue;
+            };
+            if !is_canonical_uuid(uuid) || !wanted.contains(uuid) {
+                continue;
+            }
+            let token = url_token_at(text, start, start + uuid.len());
+            if let Some(host) = foreign_host(token, uuid, origins) {
+                pins.insert(uuid, (file.as_str(), host));
+                wanted.remove(uuid);
+            }
+        }
+    }
+    pins
+}
+
+fn foreign_host(token: &str, uuid: &str, origins: &[String]) -> Option<String> {
+    // An older composer.lock escapes every slash (`https:\/\/…`): the
+    // url is the unescaped text. Read escaped, it has no `://`, and the
+    // scheme-less branch below would take `https` for its host.
+    let token = token.replace("\\/", "/");
+    // A lock may spell the url inside a specifier (`name@https://…`, as
+    // bun and yarn berry key a tarball dependency): the url starts at
+    // its scheme.
+    let token = from_scheme(&token);
+    let schemed;
+    let url = if token.contains("://") || token.contains("%3A%2F%2F") {
+        token
+    } else {
+        schemed = format!("https://{token}");
+        &schemed
+    };
+    if crate::origin::hosted_patch_uuid(url, origins).as_deref() != Some(uuid)
+        && crate::origin::hosted_shape_uuid(url).as_deref() == Some(uuid)
+    {
+        return Some(
+            crate::origin::hosted_shape_host(url).unwrap_or_else(|| "another host".to_string()),
+        );
     }
     None
 }
@@ -3264,11 +3303,10 @@ pub fn foreign_hosted_host_in_text(text: &str, uuid: &str, origins: &[String]) -
 /// that patch, when it pins it on a host the caller names. `None` when no
 /// url naming the uuid is one.
 pub fn hosted_host_in_text(text: &str, uuid: &str, origins: &[String]) -> Option<String> {
-    if !is_canonical_uuid(uuid) || !text.contains(uuid) {
+    if !is_canonical_uuid(uuid) {
         return None;
     }
     url_tokens_around(text, uuid)
-        .into_iter()
         .map(|token| token.replace("\\/", "/"))
         .map(|token| from_scheme(&token).to_string())
         .filter(|token| token.contains("://") || token.contains("%3A%2F%2F"))
@@ -3294,7 +3332,12 @@ fn from_scheme(token: &str) -> &str {
 /// The url-shaped token around each occurrence of `needle` in `text`:
 /// widened in both directions up to whitespace, a quote, markup or a
 /// key / binding separator (`=`, `&`, `,`, brackets).
-fn url_tokens_around<'a>(text: &'a str, needle: &str) -> Vec<&'a str> {
+fn url_tokens_around<'a>(text: &'a str, needle: &'a str) -> impl Iterator<Item = &'a str> {
+    text.match_indices(needle)
+        .map(|(start, hit)| url_token_at(text, start, start + hit.len()))
+}
+
+fn url_token_at(text: &str, start: usize, end: usize) -> &str {
     let stop = |c: char| {
         c.is_whitespace()
             || matches!(
@@ -3302,21 +3345,13 @@ fn url_tokens_around<'a>(text: &'a str, needle: &str) -> Vec<&'a str> {
                 '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '=' | '&' | ','
             )
     };
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(pos) = text[from..].find(needle) {
-        let idx = from + pos;
-        let end = idx + needle.len();
-        let start = text[..idx]
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| stop(c))
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        let stop_at = text[end..].find(stop).map_or(text.len(), |i| end + i);
-        out.push(&text[start..stop_at]);
-        from = end;
-    }
-    out
+    let left = text[..start]
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| stop(c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let right = text[end..].find(stop).map_or(text.len(), |i| end + i);
+    &text[left..right]
 }
 
 /// Whether root-relative `file` is one of `ecosystem`'s lockfiles — what an
@@ -4753,13 +4788,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn batched_pins_match_the_first_foreign_url_per_uuid() {
+        let origins = ["https://known.example".to_string()];
+        let path = format!("/patch/npm/x/1.0.0/{TOKEN}/{UUID_A}/x-1.0.0.tgz");
+        let escaped = format!("https://first.example{path}").replace('/', "\\/");
+        let encoded = format!("https://berry.example{path}")
+            .replace(':', "%3A")
+            .replace('/', "%2F");
+        let files = BTreeMap::from([
+            (
+                "a.lock".to_string(),
+                format!(
+                    "-💡------a-b-c-💡 {UUID_B}\n\
+                     x@https://known.example{path}\u{a0}\
+                     \"{escaped}\" __archiveUrl={encoded}\n\
+                     go.example/gopatch/{UUID_B}"
+                ),
+            ),
+            (
+                "b.lock".to_string(),
+                format!("x@https://last.example{path}"),
+            ),
+        ]);
+        // A grant token can itself be a uuid. Only the patch is pinned.
+        let candidates = [TOKEN, UUID_B, UUID_A, UUID_B, "invalid"];
+        let pins = foreign_hosted_pins(&files, candidates.into_iter(), &origins);
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[UUID_A], ("a.lock", "first.example".to_string()));
+        assert_eq!(pins[UUID_B], ("a.lock", "go.example".to_string()));
+        for uuid in candidates {
+            let first = files.iter().find_map(|(file, text)| {
+                foreign_hosted_host_in_text(text, uuid, &origins).map(|host| (file.as_str(), host))
+            });
+            assert_eq!(pins.get(uuid), first.as_ref());
+        }
+    }
+
+    #[test]
+    fn batched_pins_require_a_literal_candidate_even_in_encoded_urls() {
+        let url = format!("https%3A%2F%2Fberry.example%2Fgopatch%2F{UUID_A}");
+        let encoded = url.replace(UUID_A, &UUID_A.replacen('c', "%63", 1));
+        assert!(!encoded.contains(UUID_A));
+        assert_eq!(foreign_hosted_host_in_text(&encoded, UUID_A, &[]), None);
+        let files = BTreeMap::from([(
+            "yarn.lock".to_string(),
+            format!("__archiveUrl={encoded} x.example/gopatch/{UUID_B}"),
+        )]);
+        assert!(foreign_hosted_pins(&files, [UUID_A].into_iter(), &[]).is_empty());
+        let files = BTreeMap::from([("yarn.lock".to_string(), format!("__archiveUrl={url}"))]);
+        let pins = foreign_hosted_pins(&files, [UUID_A].into_iter(), &[]);
+        assert_eq!(pins[UUID_A].1, "berry.example");
+    }
+
     /// The url token around each needle occurrence stops at quotes, markup
     /// and binding separators, and never splits a multi-byte character.
     #[test]
     fn url_tokens_around_widen_to_the_url() {
         let text = "a=\"sparse+https://h/x/U/i/\" <url>https://h/U</url>\u{a0}https://h/U#f&b";
         assert_eq!(
-            url_tokens_around(text, "U"),
+            url_tokens_around(text, "U").collect::<Vec<_>>(),
             vec!["sparse+https://h/x/U/i/", "https://h/U", "https://h/U#f"]
         );
     }
