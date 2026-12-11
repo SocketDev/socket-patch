@@ -14,7 +14,7 @@ use socket_patch_core::crawlers::Ecosystem;
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::utils::concurrent::{api_concurrency_for, ordered_concurrent};
-use socket_patch_core::utils::purl::{normalize_purl, strip_purl_qualifiers};
+use socket_patch_core::utils::purl::{canonical_purl, purl_name_version, strip_purl_qualifiers};
 use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vendor::lock_inventory::{LockfileEntry, UnsupportedNpmLayout};
 use socket_patch_core::vendor::VendorState;
@@ -34,15 +34,14 @@ pub(super) struct UpdateInfo {
 /// Lockfile-only packages: dependencies the project's lockfile resolves
 /// that have no crawled (installed) counterpart.
 #[derive(Default)]
-pub(crate) struct LockfileSupplement {
+pub(crate) struct LockfileSupplement<'a> {
     pub(crate) packages: Vec<socket_patch_core::crawlers::types::CrawledPackage>,
     /// The lockfile-only packages' identities ([`PurlKey`]), keyed once so
     /// [`lockfile_only_contains`] is a single hash lookup.
     pub(crate) purls: HashSet<PurlKey>,
-    /// The FULL lockfile inventory the supplement was derived from (installed
-    /// packages included), kept so the hosted-wiring probes reuse it instead
-    /// of re-parsing every project lockfile. Empty for global scans.
-    pub(crate) entries: Vec<LockfileEntry>,
+    /// The project's full inventory, including installed packages, borrowed
+    /// from the scan context. Empty for global scans.
+    pub(crate) entries: &'a [LockfileEntry],
     /// The gems the Bundler lock resolves only as precompiled platform
     /// builds, as `pkg:gem/<name>@<version>`. `entries` leaves them out
     /// and the lock names them all the same: with `entries` they are what
@@ -84,12 +83,12 @@ pub(crate) struct LockfileSupplement {
 ///
 /// `hosted`: the run is a hosted scan. Its supplement also names the jars
 /// of [`hub_jars`], and what was not read of the hubs joins `unsupported`.
-pub(crate) async fn lockfile_supplement(
-    ctx: &crate::commands::context::ProjectContext<'_>,
+pub(crate) async fn lockfile_supplement<'a>(
+    ctx: &'a crate::commands::context::ProjectContext<'_>,
     crawled: &[socket_patch_core::crawlers::types::CrawledPackage],
     only: Option<&[String]>,
     hosted: bool,
-) -> LockfileSupplement {
+) -> LockfileSupplement<'a> {
     let common = ctx.common;
     let mut out = LockfileSupplement::default();
     if common.is_global() {
@@ -97,7 +96,7 @@ pub(crate) async fn lockfile_supplement(
     }
     let locks = ctx.locks().await;
     out.unsupported = locks.unsupported.clone();
-    let entries = &locks.entries;
+    out.entries = &locks.entries;
     let platform_gems = ctx.gem_platform_only_purls().await;
     let HubJars {
         jars,
@@ -113,16 +112,16 @@ pub(crate) async fn lockfile_supplement(
         files: files.clone(),
     };
     out.stale_hub_pins = stale.into_iter().map(pin).collect();
-    if entries.is_empty() && platform_gems.is_empty() && jars.is_empty() {
+    if out.entries.is_empty() && platform_gems.is_empty() && jars.is_empty() {
         return out;
     }
-    let resolved = entries
+    let resolved = out
+        .entries
         .iter()
         .map(|entry| entry.purl.as_str())
         .chain(platform_gems.iter().map(String::as_str))
         .chain(jars.iter().map(String::as_str));
     (out.packages, out.purls) = lockfile_only_packages(resolved, crawled, only, &common.cwd);
-    out.entries = entries.clone();
     out.platform_gems = platform_gems;
     out
 }
@@ -197,11 +196,8 @@ fn crawled_from_purl(
     purl: &str,
     cwd: &std::path::Path,
 ) -> Option<socket_patch_core::crawlers::types::CrawledPackage> {
-    let decoded = normalize_purl(strip_purl_qualifiers(purl)).into_owned();
-    let rest = decoded.strip_prefix("pkg:")?;
-    let (_eco, rest) = rest.split_once('/')?;
-    let at = rest.rfind('@').filter(|&i| i > 0)?;
-    let (name_part, version) = (&rest[..at], &rest[at + 1..]);
+    let decoded = canonical_purl(purl);
+    let (name_part, version) = purl_name_version(&decoded)?;
     let (namespace, name) = match name_part.rsplit_once('/') {
         Some((ns, n)) => (Some(ns.to_string()), n.to_string()),
         None => (None, name_part.to_string()),
@@ -210,8 +206,8 @@ fn crawled_from_purl(
         name,
         version: version.to_string(),
         namespace,
-        purl: decoded.clone(),
         path: cwd.join("node_modules").join(name_part),
+        purl: decoded,
     })
 }
 
@@ -281,6 +277,9 @@ pub(crate) async fn vendored_ledger_supplement(
             .map(|base| (base.clone(), base, None))
             .collect(),
     };
+    if candidates.is_empty() {
+        return out;
+    }
     // By release identity: a ledger `@3.0.2.0` is the crawled composer
     // `@3.0.2`, a ledger `Newtonsoft.Json` the crawled `newtonsoft.json` —
     // not a second package to supplement.
@@ -1114,6 +1113,19 @@ mod tests {
 
     fn crawled_from(purl: &str) -> socket_patch_core::crawlers::types::CrawledPackage {
         crawled_from_purl(purl, std::path::Path::new("/p")).unwrap()
+    }
+
+    #[test]
+    fn a_lock_only_scoped_package_keeps_its_decoded_name_and_path() {
+        let pkg = crawled_from("pkg:npm/%40scope/tool@2.0.0%2Bbuild?tag=alpha#src");
+        assert_eq!(pkg.purl, "pkg:npm/@scope/tool@2.0.0+build");
+        assert_eq!(pkg.namespace.as_deref(), Some("@scope"));
+        assert_eq!(pkg.name, "tool");
+        assert_eq!(pkg.version, "2.0.0+build");
+        assert_eq!(
+            pkg.path,
+            std::path::Path::new("/p/node_modules/@scope/tool")
+        );
     }
 
     /// An installed package whose lock spelling differs from the crawl's

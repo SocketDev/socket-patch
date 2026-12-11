@@ -1091,7 +1091,7 @@ async fn filter_to_installed_purls(
             // The supplement also names the gems the lock resolves only
             // as precompiled platform builds, and a hosted run's the jars
             // of a Bazel workspace's hubs.
-            present.extend(supplement.purls.iter().cloned());
+            present.extend(supplement.purls);
             let vendored =
                 super::scan::project_vendored_supplement(&ctx, &[], &ctx.loaded().await.vendor)
                     .await;
