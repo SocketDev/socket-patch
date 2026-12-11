@@ -170,3 +170,4 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - With both `NPM_CONFIG_USERCONFIG` and `npm_config_userconfig` set to different files, npm and socket-patch may read different user configs (`allow-file` warning fires while npm installs). Sandbox artifact (the cloud env presets the upper-case one); one spelling agrees (2026-12-07).
 - Agent `rollback --offline` does not read the before-blob from the legacy `.socket/blob/` folder; #2514 covers only `apply` and `repair`, and online rollback downloads it (10.9.9, 2026-12-08).
 - Mock artifact: agent `rollback` "Blob not found on server" when the patch-API mock lacks `/patches/blob/<hash>`; not a product bug (2026-12-09).
+- Agent-mode `scan` / `get` write no `.socket/blobs/`; blobs are fetched on demand and `apply --offline` needs `repair` first (fetch_stage.rs; v5.2.0 too) (run 81).
