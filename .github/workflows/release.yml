@@ -11,6 +11,16 @@ name: Release
 # run: fix the cause and dispatch its workflow manually with the release
 # version — no rebuild happens either way.
 #
+# PyPI is paused: the pypi-publish job below runs only when the dispatch
+# sets `publish-pypi`, which is off by default, so a release run publishes
+# no wheels unless asked. Everything behind the job is kept:
+# publish-pypi.yml, the wheel builder and the pyproject.toml stamp. The
+# wheels of a release after 5.2.0 can also be published afterwards by hand
+# (Actions → Publish PyPI, with the release version). Either way the PyPI
+# trusted publisher must exist first. To resume publishing on every
+# release, make the input's default `true`. The PyPI notes in this file
+# describe the leg as it runs when switched on.
+#
 # Why npm is inline but crates.io and PyPI are dispatched — registries' OIDC
 # trusted publishers match the TOP-LEVEL workflow filename (`workflow_ref`
 # claim):
@@ -47,6 +57,10 @@ on:
     inputs:
       dry-run:
         description: 'Dry run (build only, skip publish)'
+        type: boolean
+        default: false
+      publish-pypi:
+        description: 'Also publish the wheels to PyPI. Off by default: PyPI publishing is paused, and the PyPI trusted publisher must exist first.'
         type: boolean
         default: false
       npm-retry-version:
@@ -385,9 +399,12 @@ jobs:
   # `github-release` and passes on the digest of its SHA256SUMS, which pins
   # the wheels' binaries to what THIS run built. An npm-only retry skips it
   # with `version`.
+  #
+  # PAUSED (see this file's header): skipped unless the dispatch sets
+  # `publish-pypi`, which is off by default.
   pypi-publish:
     needs: [version, github-release]
-    if: ${{ !inputs.dry-run }}
+    if: ${{ !inputs.dry-run && inputs.publish-pypi }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
