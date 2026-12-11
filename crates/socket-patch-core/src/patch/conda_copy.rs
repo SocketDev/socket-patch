@@ -311,9 +311,12 @@ enum Variant<'a> {
 
 impl<'a> Variant<'a> {
     fn of(purl: &'a str) -> Self {
-        match artifact_id(purl) {
-            Some(id) if id.ends_with("-none-any-whl") => Variant::PureWheel,
-            Some(id) if id.ends_with("-whl") => Variant::PlatformWheel(id),
+        match (
+            artifact_id(purl),
+            crate::patch::pypi_wheel::named_wheel_is_pure(purl),
+        ) {
+            (Some(_), Some(true)) => Variant::PureWheel,
+            (Some(id), Some(false)) => Variant::PlatformWheel(id),
             _ => Variant::Other,
         }
     }
@@ -1084,6 +1087,18 @@ mod tests {
         assert_eq!(
             Variant::of("pkg:pypi/a@1?artifact_id=cp39-abi3-any-whl"),
             Variant::PlatformWheel("cp39-abi3-any-whl")
+        );
+        assert_eq!(
+            Variant::of(
+                "pkg:pypi/certifi@2026.7.22?artifact_id=certifi-2026.7.22-py3-none-any.whl"
+            ),
+            Variant::PureWheel
+        );
+        assert_eq!(
+            Variant::of(
+                "pkg:pypi/orjson@3.13.0?artifact_id=orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.whl"
+            ),
+            Variant::PlatformWheel("orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.whl")
         );
         assert_eq!(
             Variant::of("pkg:pypi/a@1?artifact_id=tar-gz"),
