@@ -51,6 +51,9 @@ pub struct Expect {
     /// Warning codes a correct run may emit (`redirect.warnings[].code`,
     /// top-level `warnings[].code`). Any other code fails the run.
     pub allowed_warnings: Vec<&'static str>,
+    /// A notice that must appear this many times on the first scan and
+    /// disappear on a rescan (e.g. one refresh per patched gem).
+    pub rewrite_notice: Option<(&'static str, usize)>,
     /// `lockfileOnlyPackages` on a rescan, when the first scan's install
     /// cleanup removes installed copies (vlt drops the patched store
     /// entries so the next install fetches the patch).
@@ -320,6 +323,7 @@ mod tests {
             );
             let uuids = |f: &Fixture| f.patches.iter().map(|p| p.uuid.clone()).collect::<Vec<_>>();
             assert_eq!(uuids(&fa), uuids(&fb), "{}", pm.name);
+            assert_eq!(fa.files, fb.files, "{}: different artifact bytes", pm.name);
             assert_eq!(fa.expect.scanned, size.packages, "{}", pm.name);
             assert_eq!(fa.patches.len(), size.patched, "{}", pm.name);
             assert_eq!(fa.expect.redirected, size.patched, "{}", pm.name);
