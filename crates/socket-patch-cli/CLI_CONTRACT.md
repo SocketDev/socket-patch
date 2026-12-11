@@ -1467,6 +1467,35 @@ that fails partway is `native_extension_restore_failed`, and names `gem pristine
 After `apply` writes such a record whole, a marker or backup an earlier graft left on the copy is
 dropped when every file it names is one the record wrote.
 
+A copy patched through the ruby-platform record before its own platform's patch was published
+holds the same kind of build, made for that record, beside the build inputs that record wrote
+into it. Once the manifest holds the copy's own record as well, `apply` of that record first
+undoes what the ruby-platform record did to the copy and the copy's own record does not take
+over: the build inputs it added are removed, a file it changed that the copy's own record does
+not list is restored, and the prebuilt binaries come back from the backup, whose marker and
+backup are dropped. A file both records list stays as it is and is checked against the copy's
+own record, so no before blob is read for it. The copy's own record is then applied whole, and
+the copy holds the files of the patched platform gem. The ruby-platform record stays in the
+manifest. `rollback` takes the same step when the run rolls both records back, and then restores
+the copy's own record's files: the copy is as the gem shipped it. A rollback of the platform
+record alone does not undo the other record's build. They do so only when all of this holds:
+
+- the build's marker names only sources the ruby-platform record in the manifest wrote, with the
+  content it wrote (a build made for another patch is not undone);
+- each backed-up binary the copy's own record lists holds content that record knows (`rollback`:
+  its original content);
+- what is undone of the ruby-platform record rolls back as the copy stands, and every before
+  blob that reads (only for a file the copy's own record does not list) is stored and holds the
+  content the record names;
+- the rest of the copy's own record passes a dry run, as above. For `apply` every blob it writes
+  is stored whole; for `rollback` every before blob it reads is.
+
+Any other copy is left as it is and fails as before. When the file a failed `apply` names is a
+binary under such a build, the error also names `bundle pristine <gem>` (or `gem pristine
+<gem>`), which reinstalls the gem as it shipped. A dry run undoes nothing and reports the binaries the run puts back as files
+it writes. An undo that fails partway is `native_extension_restore_failed`. `rollback` reports
+the binaries it put back among the files it restored.
+
 **Without a build from the source gem.** Whatever keeps a gem RubyGems built from being rebuilt
 from its source gem, before anything of the installed copy is written, leaves it the rebuild it
 had in 5.1.0: in place, from its own tree. That is: no archive (offline and not cached, a private
