@@ -12,7 +12,9 @@
 //! The rules are those of `rollback`'s in-place restore of a Cargo record:
 //! the copies are the ones [`find_cargo_copies`] locates, only a copy that
 //! holds the record's patched bytes is written, and a before-blob that is
-//! not in `.socket/blobs` is downloaded.
+//! not in `.socket/blobs` is downloaded. The bytes are the whole test: a
+//! copy another project's agent run patched with the same patch is restored
+//! too, as that project's own `rollback` would restore it for this one.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -68,11 +70,13 @@ impl Restored {
     /// What a human run prints after its own line for the entry.
     pub(crate) fn line(&self, purl: &str, dry_run: bool) -> String {
         format!(
-            "{} the original {} of {purl} in cargo's registry cache ({}): agent mode \
-             patched that copy before the crate was vendored",
+            "{} the original {} of {purl} in cargo's registry cache ({}): that copy {} the \
+             patched {}",
             if dry_run { "Would restore" } else { "Restored" },
             self.files(),
-            self.copies()
+            self.copies(),
+            if dry_run { "holds" } else { "held" },
+            self.files()
         )
     }
 
@@ -87,9 +91,11 @@ impl Restored {
             code,
             format!(
                 "{purl}: {verb} the original {} of the copy in cargo's registry cache ({}), \
-                 which agent mode patched before the crate was vendored",
+                 which {} the patched {}",
                 self.files(),
-                self.copies()
+                self.copies(),
+                if dry_run { "holds" } else { "held" },
+                self.files()
             ),
         )
     }

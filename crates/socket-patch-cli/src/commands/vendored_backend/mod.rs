@@ -201,9 +201,10 @@ impl<'a> VendoredBackend<'a> {
             // Before anything of the entry is undone: its record is the
             // last thing that can restore a registry cache copy agent mode
             // patched, so a copy that cannot be restored keeps the entry.
-            let cache_restore = match self
-                .restore_cargo_cache_copy(&entry, opts, &mut manifest_keys, &api_client)
-                .await
+            let cache_restore = match crate::ecosystem_dispatch::boxed(|| {
+                self.restore_cargo_cache_copy(&entry, opts, &mut manifest_keys, &api_client)
+            })
+            .await
             {
                 Ok(restore) => restore,
                 Err(why) => {
