@@ -7107,20 +7107,26 @@ impl OwnBuildApply<'_> {
             let (c, files) = (copy.clone(), files.clone());
             crate::utils::fs::run_blocking(move || drop_graft_leftovers(&c, &files)).await;
         } else if !applied.result.success {
-            // A build this tool made is still over the copy's binaries, and
-            // nothing above could put it right: say what does.
+            // The file that failed is a binary under a build this tool
+            // made, which nothing above could undo: say what does.
             let gem_dir = copy.gem_dir.clone();
-            let grafted = crate::utils::fs::run_blocking(move || {
-                read_marker_sync(&gem_dir).is_some_and(|marker| marker.grafted)
+            let built_over = crate::utils::fs::run_blocking(move || {
+                read_marker_sync(&gem_dir)
+                    .filter(|marker| marker.grafted)
+                    .map(|marker| marker.lib_artifacts)
+                    .unwrap_or_default()
             })
             .await;
-            if let (true, Some(error)) = (grafted, applied.result.error.as_mut()) {
+            let under_build = applied.result.files_verified.iter().any(|verified| {
+                verified.status == crate::patch::apply::VerifyStatus::HashMismatch
+                    && built_over.contains_key(normalize_file_path(&verified.file))
+            });
+            if let (true, Some(error)) = (under_build, applied.result.error.as_mut()) {
                 let name = gem_name_of(&copy.full_name);
                 error.push_str(&format!(
-                    ". The copy holds a build socket-patch made from the gem's source over \
-                     its prebuilt binaries, and it was not undone here. Run `bundle pristine \
-                     {name}` (or `gem pristine {name}`) to reinstall the gem as it shipped, \
-                     then apply again"
+                    ". That file holds a build socket-patch made from the gem's source, \
+                     and it was not undone here. Run `bundle pristine {name}` (or `gem \
+                     pristine {name}`) to reinstall the gem as it shipped, then apply again"
                 ));
             }
         }
@@ -7219,9 +7225,11 @@ impl<'a> RubyRecord<'a> {
         if is_ruby_platform_record(key) {
             return None;
         }
+        // The first by purl, whatever order the manifest's map yields.
         records
             .into_iter()
-            .find(|(other, _)| *other != key && is_ruby_platform_record(other))
+            .filter(|(other, _)| *other != key && is_ruby_platform_record(other))
+            .min_by_key(|(other, _)| *other)
             .map(|(key, files)| RubyRecord { key, files })
     }
 }
@@ -7365,12 +7373,14 @@ async fn ruby_build_to_undo(
             let listed = own.iter().find(|(file, entry)| {
                 !entry.is_permissions_only() && normalize_file_path(file) == lib
             });
-            // A binary the copy's own record does not list goes back as
-            // the gem shipped it.
+            // The undo writes every binary the backup lists: each must be
+            // there to read.
+            let bytes = read_regular_to_bytes_sync(&backup.join("lib").join(lib)).ok()?;
+            // One the copy's own record does not list goes back as the gem
+            // shipped it.
             let Some((file, entry)) = listed else {
                 continue;
             };
-            let bytes = read_regular_to_bytes_sync(&backup.join("lib").join(lib)).ok()?;
             if !fits(entry, &compute_git_sha256_from_bytes(&bytes)) {
                 return None;
             }
@@ -11413,6 +11423,11 @@ mod tests {
         }
         let others = records(&[OWN_PURL, "pkg:gem/a@1?platform=x86_64-linux"]);
         assert!(RubyRecord::beside(OWN_PURL, others).is_none());
+        // Of two, the first by purl, in whatever order they come.
+        for both in [["pkg:gem/a@1", RUBY_PURL], [RUBY_PURL, "pkg:gem/a@1"]] {
+            let found = RubyRecord::beside(OWN_PURL, records(&both));
+            assert_eq!(found.map(|record| record.key), Some("pkg:gem/a@1"));
+        }
     }
 
     /// A precompiled copy patched through the ruby gem's record, then
@@ -11533,7 +11548,14 @@ mod tests {
                 let applied = apply_beside(&copy, &record, ruby, &blobs, dry_run).await;
                 assert!(!applied.result.success, "{case}, dry run {dry_run}");
                 let error = applied.result.error.unwrap_or_default();
-                assert!(error.contains("`bundle pristine a`"), "{case}: {error}");
+                // The remedy is named when the file that failed is the
+                // one under the build, as in the first three cases.
+                assert_eq!(
+                    error.contains("`bundle pristine a`"),
+                    error.contains(GRAFTED),
+                    "{case}: {error}"
+                );
+                assert!(idx > 2 || error.contains(GRAFTED), "{case}: {error}");
                 assert_build_kept(&copy);
                 assert_eq!(
                     std::fs::read(copy.gem_dir.join("patches/0001-base.patch")).unwrap(),

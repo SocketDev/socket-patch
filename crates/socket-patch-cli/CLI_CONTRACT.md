@@ -1490,9 +1490,9 @@ record alone does not undo the other record's build. They do so only when all of
 - the rest of the copy's own record passes a dry run, as above. For `apply` every blob it writes
   is stored whole; for `rollback` every before blob it reads is.
 
-Any other copy is left as it is and fails as before. A failed `apply` of a copy that still holds
-such a build also names `bundle pristine <gem>` (or `gem pristine <gem>`), which reinstalls the
-gem as it shipped. A dry run undoes nothing and reports the binaries the run puts back as files
+Any other copy is left as it is and fails as before. When the file a failed `apply` names is a
+binary under such a build, the error also names `bundle pristine <gem>` (or `gem pristine
+<gem>`), which reinstalls the gem as it shipped. A dry run undoes nothing and reports the binaries the run puts back as files
 it writes. An undo that fails partway is `native_extension_restore_failed`. `rollback` reports
 the binaries it put back among the files it restored.
 
