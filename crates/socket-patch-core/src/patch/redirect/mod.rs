@@ -7646,6 +7646,8 @@ fn rewrite_nuget(
     overrides: &[DepOverride],
     result: &mut RewriteResult,
 ) {
+    use crate::formats::nuget::{parse_config, set_aside_competing_patterns};
+
     let nuget: Vec<&DepOverride> = overrides
         .iter()
         .filter(|o| o.ecosystem == "nuget")
@@ -7751,6 +7753,9 @@ fn rewrite_nuget(
     // The locks of its other tags, parsed once for every dep.
     let hub = hub.map(|hub| (hub.docs(), hub));
 
+    // The model's byte offsets belong to exactly this text. Keep them
+    // together across unchanged or refused dependencies.
+    let mut config_model = parse_config(&config);
     for dep in &nuget {
         // The uuid lands in the source key, the mapping and the set-aside
         // comment: one carrying markup (`-->`, a quote, `<`) could write live
@@ -7846,7 +7851,7 @@ fn rewrite_nuget(
         };
         // Validate even an apparently existing Socket source before re-pinning
         // the lock. A partial parse must never turn into a claimed redirect.
-        let Some(parsed) = crate::formats::nuget::parse_config(&config).filter(|parsed| {
+        let Some(parsed) = config_model.as_ref().filter(|parsed| {
             !parsed.repeated_sections
                 && parsed
                     .configuration
@@ -7857,8 +7862,8 @@ fn rewrite_nuget(
             continue;
         };
         let wired = parsed.sources.iter().any(|(key, _)| key == &reg);
-        let base = if wired {
-            config.clone()
+        let addition = if wired {
+            None
         } else {
             // A failed insert skips the WHOLE dep (no edit record, no lock
             // re-pin): a mapping without its source routes the patched id to
@@ -7867,7 +7872,7 @@ fn rewrite_nuget(
             // while the ledger would claim the redirect landed.
             let Some(updated) = add_nuget_source(
                 &config,
-                &parsed,
+                parsed,
                 inherited.as_deref(),
                 files.contains_key(NUGET_INHERITED_MAPPING_KEY),
                 &reg,
@@ -7877,19 +7882,20 @@ fn rewrite_nuget(
                 result.warnings.push(unwritable());
                 continue;
             };
-            updated
+            let Some(model) = parse_config(&updated) else {
+                result.warnings.push(unwritable());
+                continue;
+            };
+            Some((updated, model))
         };
         // Another source naming the id exactly ties with ours, and NuGet
         // takes the package from whichever answers first (#462): set that
         // pattern aside while the patch is wired (the upstream restore puts
         // it back), or skip the dep when it cannot be.
-        let Some(based) = crate::formats::nuget::parse_config(&base) else {
-            result.warnings.push(unwritable());
-            continue;
-        };
-        let (aside, moved) = match crate::formats::nuget::set_aside_competing_patterns(
-            &base, &based, &reg, &dep.name,
-        ) {
+        let (base, model) = addition
+            .as_ref()
+            .map_or((&config, parsed), |(text, model)| (text, model));
+        let (aside, moved) = match set_aside_competing_patterns(base, model, &reg, &dep.name) {
             Ok(done) => done,
             Err(why) => {
                 result.warnings.push(RewriteWarning {
@@ -7906,8 +7912,10 @@ fn rewrite_nuget(
         // is written for a dep that every check above would let through.
         let pinned = |lock: Option<&str>| {
             locks.iter().any(|(rel, _, doc, _)| {
-                let held = crate::formats::nuget::lock::locked_at(doc, &id_lower, &version_norm);
-                lock.is_none_or(|lock| lock == rel) && held.count() > 0
+                lock.is_none_or(|lock| lock == rel)
+                    && crate::formats::nuget::lock::locked_at(doc, &id_lower, &version_norm)
+                        .next()
+                        .is_some()
             })
         };
         let against = |(docs, hub): &(Vec<Option<Value>>, crate::bazel::nuget::Hub)| {
@@ -7933,6 +7941,10 @@ fn rewrite_nuget(
             });
         }
         if aside != config {
+            config_model = match addition {
+                Some((text, model)) if text == aside => Some(model),
+                _ => parse_config(&aside),
+            };
             config = aside;
             config_changed = true;
         }
@@ -36969,6 +36981,40 @@ packages:
             "{:?}",
             r.warnings
         );
+    }
+
+    #[test]
+    fn nuget_batch_uses_current_offsets_after_setting_aside_patterns() {
+        let config = r#"<configuration>
+  <packageSources><add key="feed" value="https://feed.test" /></packageSources>
+  <packageSourceMapping>
+    <packageSource key="feed">
+      <package pattern="*" />
+      <package pattern="Newtonsoft.Json" />
+      <package pattern="Other" />
+    </packageSource>
+  </packageSourceMapping>
+</configuration>"#;
+        let files = BTreeMap::from([("nuget.config".into(), config.into())]);
+        let mut other = nuget_override();
+        other.name = "Other".into();
+        other.patch_uuid = "other".into();
+        let identifiers = &mut other.registry_override.as_mut().unwrap().identifiers;
+        identifiers.name = other.name.clone();
+        identifiers.nuget_id_lower = Some("other".into());
+        let deps = [nuget_override(), other];
+        let batch = rewrite_registry_redirect(&files, &deps);
+        let first = rewrite_registry_redirect(&files, &deps[..1]);
+        let second = rewrite_registry_redirect(&first.files, &deps[1..]);
+        assert_eq!(batch.files, second.files);
+        assert_eq!(
+            warning_codes(&batch),
+            ["redirect_nuget_mapping_set_aside"; 2]
+        );
+        let again = rewrite_registry_redirect(&batch.files, &deps);
+        assert!(again.files.is_empty());
+        assert!(again.warnings.is_empty());
+        assert!(again.edits.is_empty());
     }
 
     fn nuget_catch_all(config: &str) -> Vec<String> {
