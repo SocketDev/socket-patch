@@ -656,6 +656,59 @@ pub(crate) async fn filter_to_installed_releases(
     (kept, warnings, views)
 }
 
+/// What the agent download step keeps of `selected` before it fetches
+/// anything, for a `--dry-run` preview: the selection narrowed to the
+/// installed release ([`filter_to_installed_releases`]) and, without
+/// `--all-releases`, less the PyPI patches no conda build takes
+/// ([`leave_out_patches_no_conda_build_takes`]). The same questions asked
+/// of the same copies, with nothing downloaded or recorded. Returns the
+/// selection in its own order and the warnings the run would raise.
+pub(crate) async fn preview_agent_selection(
+    selected: Vec<PatchSearchResult>,
+    params: &DownloadParams,
+    api_client: &ApiClient,
+) -> (Vec<PatchSearchResult>, Vec<RunWarning>) {
+    // The narrowing reads each variant's view from the API. Both steps
+    // run quiet: their notes are printed below, once the status line is
+    // gone.
+    let mut status = crate::ui::StatusLine::stderr(params.json, params.silent);
+    status.set("Checking installed releases");
+    let (kept, notes, _views) = filter_to_installed_releases(
+        &selected,
+        params.all_releases,
+        &params.crawler_options(),
+        true,
+        api_client,
+    )
+    .await;
+    let (kept, conda_refusals) = if params.all_releases {
+        (kept, Vec::new())
+    } else {
+        leave_out_patches_no_conda_build_takes(kept, &params.crawler_options(), true).await
+    };
+    status.finish();
+    if !params.quiet() {
+        for note in notes.iter().chain(&conda_refusals) {
+            eprintln!("  [note] {note}");
+        }
+    }
+    let kept: std::collections::HashSet<(&str, &str)> = kept
+        .iter()
+        .map(|sr| (sr.purl.as_str(), sr.uuid.as_str()))
+        .collect();
+    let selected = selected
+        .into_iter()
+        .filter(|sr| kept.contains(&(sr.purl.as_str(), sr.uuid.as_str())))
+        .collect();
+    let mut warnings = release_warnings(notes);
+    warnings.extend(
+        conda_refusals
+            .into_iter()
+            .map(|detail| RunWarning::new(CONDA_BUILD_NOT_PYPI_RELEASE, detail)),
+    );
+    (selected, warnings)
+}
+
 pub(crate) use socket_patch_core::api::ranking::sort_by_purl;
 
 /// Which state store the shared fetch loop classifies each selected patch

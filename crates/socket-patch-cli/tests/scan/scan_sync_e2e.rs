@@ -735,6 +735,42 @@ async fn scan_agent_leaves_out_a_patch_no_conda_build_takes() {
     let target = site.join("PIL").join("TarIO.py");
     std::fs::write(&target, release).unwrap();
 
+    // The preview leaves the patch out as the run below does (#2508).
+    let out = crate::common::hermetic_command(&binary())
+        .args([
+            "scan",
+            "--json",
+            "--mode",
+            "agent",
+            "--dry-run",
+            "--yes",
+            "--ecosystems",
+            "pypi",
+            "--api-url",
+            &mock.uri(),
+            "--api-token",
+            "fake-token",
+            "--org",
+            ORG_SLUG,
+        ])
+        .current_dir(tmp.path())
+        .output()
+        .expect("run");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(0), "stdout={stdout}");
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(v["summary"]["verified"], 0, "envelope={v}");
+    assert_eq!(
+        v["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .filter(|w| w["code"] == "conda_build_not_pypi_release")
+            .count(),
+        1,
+        "envelope={v}"
+    );
+
     let out = crate::common::hermetic_command(&binary())
         .args([
             "scan",

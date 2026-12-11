@@ -3961,6 +3961,22 @@ async fn scan_project(
             }
 
             if dry {
+                // The run narrows a package with a patch per release (a
+                // gem's platform builds, a wheel beside the sdist) to the
+                // installed one before it downloads, and leaves out a
+                // patch no conda build takes; the preview names what is
+                // left (#2508).
+                let params = download_params(
+                    &args, /*save_only=*/ false, /*json=*/ true, /*silent=*/ true,
+                );
+                let (selected, warnings) =
+                    crate::commands::agent_download::preview_agent_selection(
+                        selected,
+                        &params,
+                        &api_client,
+                    )
+                    .await;
+                env.warnings.extend(warnings);
                 // Preview each patch without touching disk: `verified` for
                 // what a wet run would record (`oldUuid` on a replacement),
                 // `skipped` / `already_in_manifest` for the rest.
@@ -4398,6 +4414,19 @@ async fn scan_project(
             .as_ref()
             .and_then(|m| m.patches.get(&p.purl))
             .is_some_and(|r| r.uuid == p.uuid)
+    };
+    // An agent preview names what the run would take: the run narrows a
+    // package with a patch per release (a gem's platform builds, a wheel
+    // beside the sdist) to the installed one before it downloads (#2508).
+    let selected = if args.common.dry_run && !report_only && !vendor {
+        let params = download_params(
+            &args, /*save_only=*/ false, /*json=*/ false, silent,
+        );
+        crate::commands::agent_download::preview_agent_selection(selected, &params, &api_client)
+            .await
+            .0
+    } else {
+        selected
     };
     let (already_recorded, selected): (Vec<_>, Vec<_>) = if vendor {
         (Vec::new(), selected)
