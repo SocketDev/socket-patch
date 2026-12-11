@@ -194,8 +194,20 @@ fn lists_every_file(line: &str) -> bool {
         }
         // The command ends where its quoting does. What a shell pipe
         // keeps of the listing is not read.
+        // A command in a string (`IO.popen("git ls-files -z", chdir: …)`)
+        // ends at its closing quote.
         let after = &line[at + found.len()..];
-        let end = after.find(['`', ']', ')', '}']).unwrap_or(after.len());
+        let quote = line[..at]
+            .trim_end()
+            .strip_suffix("git")
+            .filter(|_| before.len() + 1 >= at)
+            .and_then(|opened| opened.chars().next_back())
+            .filter(|c| matches!(c, '"' | '\''));
+        let end = match quote {
+            Some(quote) => after.find(quote),
+            None => after.find(['`', ']', ')', '}']),
+        }
+        .unwrap_or(after.len());
         let command = &after[..end];
         !command.contains('|')
             && words(command)
@@ -305,6 +317,8 @@ end
             "IO.popen(%w[git ls-files -z], chdir: __dir__, &:read).split(\"\\x0\")",
             "IO.popen([\"git\", \"ls-files\", \"-z\"]).read.split(\"\\x0\")",
             "`git ls-files -z --recurse-submodules`.split(\"\\x0\")",
+            "IO.popen(\"git ls-files -z\", chdir: __dir__, &:read).split(\"\\x0\")",
+            "IO.popen('git ls-files', chdir: __dir__, err: IO::NULL, &:readlines)",
         ] {
             for attr in ["spec.files =", "s.files   =", "spec.files +="] {
                 let gemspec =
@@ -336,6 +350,7 @@ end
             "`git ls-files -z -- lib exe`.split(\"\\x0\")",
             "`git ls-files lib`.split($/)",
             "IO.popen(%w[git ls-files -z -- lib/*], &:read).split(\"\\x0\")",
+            "IO.popen(\"git ls-files -z -- lib\", chdir: __dir__, &:read).split(\"\\x0\")",
             // A filter that keeps some of the files.
             "`git ls-files -z`.split(\"\\x0\").select { |f| f.start_with?(\"lib/\") }",
             "`git ls-files -z`.split(\"\\x0\").grep(%r{\\Alib/})",
