@@ -115,24 +115,57 @@ impl InstalledWheel {
     /// has one. An artifact id spells the dots of a file name as dashes,
     /// so the tags are compared as a set of words, in no order.
     fn is_named_by(&self, key: &str) -> bool {
-        let Some(id) = purl_qualifier(key, "artifact_id").and_then(|id| id.strip_suffix("-whl"))
-        else {
+        let Some(id) = purl_qualifier(key, "artifact_id") else {
             return false;
         };
-        let mut named: Vec<String> = id.split('-').map(str::to_ascii_lowercase).collect();
-        named.sort();
-        let mut own = self.tags.clone();
-        own.extend(self.build.clone());
+        let Some(named) = wheel_id_tags(id) else {
+            return false;
+        };
+        let mut own: Vec<String> = self
+            .tags
+            .iter()
+            .chain(self.build.iter())
+            .flat_map(|part| tag_words(part))
+            .collect();
         own.sort();
+        let mut named: Vec<String> = tag_words(named).collect();
+        named.sort();
         named == own
     }
+}
+
+/// The words of a wheel's build number and tags. An artifact id may keep
+/// the `_` and `.` of a file name (`manylinux_2_17_x86_64`) or spell both
+/// as dashes (`manylinux-2-17-x86-64`), so tags are compared word by word.
+fn tag_words(part: &str) -> impl Iterator<Item = String> + '_ {
+    part.split(['-', '_', '.'])
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+/// The build number and tags an `artifact_id` names a wheel by. An id is
+/// either what follows the version in the wheel's file name, ending
+/// `-whl`, or the whole file name (`orjson-3.13.0-cp312-...-x86_64.whl`),
+/// whose name and version hold no dash. `None` for an id of no wheel.
+fn wheel_id_tags(id: &str) -> Option<&str> {
+    if let Some(tags) = id.strip_suffix("-whl") {
+        return Some(tags);
+    }
+    let stem = id.strip_suffix(".whl")?;
+    let mut parts = stem.splitn(3, '-');
+    let (_name, _version) = (parts.next()?, parts.next()?);
+    parts.next()
 }
 
 /// Whether the record `key` (a purl) was made from a platform wheel: one
 /// that holds compiled code, so not ABI `none` on platform `any`.
 fn names_platform_wheel(key: &str) -> bool {
-    purl_qualifier(key, "artifact_id")
-        .is_some_and(|id| id.ends_with("-whl") && !id.ends_with("-none-any-whl"))
+    purl_qualifier(key, "artifact_id").is_some_and(|id| {
+        wheel_id_tags(id).is_some_and(|tags| {
+            let words: Vec<String> = tag_words(tags).collect();
+            !words.ends_with(&["none".to_string(), "any".to_string()])
+        })
+    })
 }
 
 /// The wheel the copy of `purl` in `site_packages` came from. `None` for
@@ -290,6 +323,36 @@ mod tests {
         ));
         assert!(!manylinux.is_named_by(
             "pkg:pypi/cryptography@42.0.0?artifact_id=cp39-abi3-manylinux_2_17_x86_64-whl"
+        ));
+
+        // The same wheel, with the `_` and `.` of its tags spelled as
+        // dashes, and named by its whole file name.
+        assert!(manylinux.is_named_by(
+            "pkg:pypi/cryptography@42.0.0?artifact_id=cp39-abi3-manylinux-2-17-x86-64-manylinux2014-x86-64-whl"
+        ));
+        assert!(manylinux.is_named_by(
+            "pkg:pypi/cryptography@42.0.0?artifact_id=cryptography-42.0.0-cp39-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        ));
+        assert!(!manylinux.is_named_by(
+            "pkg:pypi/cryptography@42.0.0?artifact_id=cryptography-42.0.0-cp39-abi3-musllinux_1_2_x86_64.whl"
+        ));
+        assert!(!manylinux
+            .is_named_by("pkg:pypi/cryptography@42.0.0?artifact_id=cryptography-42.0.0.tar.gz"));
+        assert!(
+            pure.is_named_by("pkg:pypi/urllib3@2.2.2?artifact_id=urllib3-2.2.2-py3-none-any.whl")
+        );
+
+        assert!(names_platform_wheel(
+            "pkg:pypi/orjson@3.13.0?artifact_id=orjson-3.13.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        ));
+        assert!(names_platform_wheel(
+            "pkg:pypi/orjson@3.13.0?artifact_id=cp312-cp312-manylinux-2-17-x86-64-manylinux2014-x86-64-whl"
+        ));
+        assert!(!names_platform_wheel(
+            "pkg:pypi/urllib3@2.2.2?artifact_id=urllib3-2.2.2-py3-none-any.whl"
+        ));
+        assert!(!names_platform_wheel(
+            "pkg:pypi/orjson@3.13.0?artifact_id=orjson-3.13.0.tar.gz"
         ));
 
         // A build number comes before the tags in a file name.
