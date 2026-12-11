@@ -4104,6 +4104,18 @@ pub(crate) async fn rollback_patches_inner(
                     // over a binary the record itself brings, and removes a
                     // build input `apply` added rather than restoring it.
                     let mut result = if is_gem {
+                        // The ruby gem's record of the same version, from
+                        // the whole manifest: a precompiled copy patched
+                        // through it is put right first (#2512).
+                        let base = strip_purl_qualifiers(purl);
+                        let ruby_record = gem_ext::RubyRecord::beside(
+                            purl,
+                            manifest
+                                .patches
+                                .iter()
+                                .filter(|(key, _)| strip_purl_qualifiers(key) == base)
+                                .map(|(key, record)| (key.as_str(), &record.files)),
+                        );
                         gem_ext::rollback_gem_patch(
                             common.read_scope(),
                             purl,
@@ -4111,6 +4123,7 @@ pub(crate) async fn rollback_patches_inner(
                             &patch.files,
                             &blobs_path,
                             common.dry_run,
+                            ruby_record,
                         )
                         .await
                     } else {
