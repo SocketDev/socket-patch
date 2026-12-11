@@ -112,3 +112,4 @@ One line per item. Moved from state/yarn-berry.md on 2026-11-27 (runs 1-48); app
 - A `package.json` with a UTF-8 BOM is rejected by yarn 4 itself ("Invalid package.json"); only `.yarnrc.yml` BOM is a real shape, and it passes (run 52).
 - A hosted tarball that fails its published sha512 is a `skipped` event (`npm_manifest_unavailable`) and the scan exits 0. That is documented (docs/ecosystems.md), not a bug (run 53).
 - `scan --prune --offline` fails `offline_unsupported`: scan always needs the patch API (documented). The `patch_stale` remedy `scan --prune` works online (run 55).
+- A PnP project (`.pnp.cjs`) below `--cwd` doesn't keep an agent record from being stale (#2632): a root run can't patch PnP, matching docs/usage.md "only where such a run would patch the project" (run 56).
