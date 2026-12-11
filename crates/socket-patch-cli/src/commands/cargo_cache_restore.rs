@@ -108,8 +108,10 @@ impl Restored {
 /// copies are original or hold other bytes. `Err` when a patched copy
 /// could not be restored; the message names the copy and what to do. A
 /// before-blob this call downloads is deleted again, restored or not: the
-/// caller is about to drop the last record that names it. `dry_run` writes
-/// and downloads nothing, and fails where a wet run is known to.
+/// caller is about to drop the last record that names it. The exception is
+/// a copy restored before a later one failed: the entry stays, and the
+/// blobs stay for its retry. `dry_run` writes and downloads nothing, and
+/// fails where a wet run is known to.
 pub(crate) async fn restore(
     common: &GlobalArgs,
     purl: &str,
@@ -167,15 +169,16 @@ pub(crate) async fn restore(
         return Ok(None);
     }
 
-    let unrestored = |why: &str| {
+    let unrestored_copies = |copies: &str, why: &str| {
         format!(
-            "the copy of {purl} in cargo's registry cache ({}) still carries the patch and \
-             could not be restored: {why}. The vendored state was left untouched. Fix that \
-             and run this again, or delete the copy: cargo unpacks the crate again on the \
-             next build",
-            restored.copies()
+            "the copy of {purl} in cargo's registry cache ({copies}) still carries the patch \
+             and could not be restored: {why}. The vendored state was left untouched. Fix \
+             that and run this again, or delete the copy: cargo unpacks the crate again on \
+             the next build"
         )
     };
+    let all_copies = restored.copies();
+    let unrestored = |why: &str| unrestored_copies(&all_copies, why);
     if let Some(hash) = &unusable {
         return Err(unrestored(&format!(
             "the patch record names {hash:?} as an original file, which is not a blob hash"
@@ -204,6 +207,8 @@ pub(crate) async fn restore(
             downloads.push(blob);
         }
     }
+    // The copies restored so far, in order.
+    let mut done = 0;
     let outcome = async {
         if !missing.is_empty() {
             let client = common.api_client(api_client).await;
@@ -234,25 +239,47 @@ pub(crate) async fn restore(
             )
             .await;
             if !result.success {
-                return Err(unrestored(
-                    result.error.as_deref().unwrap_or("the restore failed"),
+                let why = result.error.as_deref().unwrap_or("the restore failed");
+                if done == 0 {
+                    return Err(unrestored(why));
+                }
+                let earlier: Vec<String> = restored.copies[..done]
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                return Err(unrestored_copies(
+                    &copy.display().to_string(),
+                    &format!(
+                        "{why}; the copies already restored to their original files: {}",
+                        earlier.join(", ")
+                    ),
                 ));
             }
+            done += 1;
             files += result.files_rolled_back.len();
         }
         Ok(files)
     }
     .await;
-    for blob in &downloads {
-        let _ = tokio::fs::remove_file(blob).await;
+    // A copy restored before a later one failed: the retry needs the
+    // remaining copies' blobs, `--offline` included, so keep them.
+    let partial = outcome.is_err() && done > 0;
+    if !partial {
+        for blob in &downloads {
+            let _ = tokio::fs::remove_file(blob).await;
+        }
     }
     if !had_blobs_dir {
         // Only if the downloads were all it held.
         let _ = tokio::fs::remove_dir(&blobs).await;
     }
-    restored.files = outcome?;
     // This project's compiled copies of the crate still hold the patched
     // code cargo keyed on the package id, as after a `rollback` (#387).
+    // A copy already restored before a later one failed needs it as well.
+    if partial {
+        let _ = cargo_build_cache::invalidate_project(common.read_scope(), &common.cwd, [purl]);
+    }
+    restored.files = outcome?;
     restored.stale_builds =
         cargo_build_cache::invalidate_project(common.read_scope(), &common.cwd, [purl])
             .into_iter()
