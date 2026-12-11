@@ -42,12 +42,22 @@ pub(crate) fn parse_lock(text: &str) -> serde_json::Result<Value> {
 /// restores from a source) are skipped; strings are raw (callers trim /
 /// normalize / compare ids as they need).
 pub(crate) fn nuget_lock_entries(doc: &Value) -> impl Iterator<Item = NugetLockEntry<'_>> {
+    entries_for(doc, None)
+}
+
+/// Filter on the package key before reading `resolved` and `contentHash`.
+/// A lookup for a single id can skip almost all of those object lookups.
+fn entries_for<'a>(
+    doc: &'a Value,
+    id: Option<&'a str>,
+) -> impl Iterator<Item = NugetLockEntry<'a>> {
     doc.get("dependencies")
         .and_then(Value::as_object)
         .into_iter()
         .flat_map(|frameworks| frameworks.values())
         .filter_map(Value::as_object)
         .flatten()
+        .filter(move |(key, _)| id.is_none_or(|id| key.eq_ignore_ascii_case(id)))
         .filter_map(|(id, entry)| {
             Some(NugetLockEntry {
                 id,
@@ -65,9 +75,7 @@ pub(crate) fn locked_at<'a>(
     id: &'a str,
     version_norm: &'a str,
 ) -> impl Iterator<Item = NugetLockEntry<'a>> {
-    nuget_lock_entries(doc).filter(move |e| {
-        e.id.eq_ignore_ascii_case(id) && normalize_nuget_version(e.resolved) == version_norm
-    })
+    entries_for(doc, Some(id)).filter(move |e| normalize_nuget_version(e.resolved) == version_norm)
 }
 
 /// [`locked_at`] for editing: `(id key, entry object)` of every matching
@@ -101,8 +109,7 @@ pub(crate) fn locked_at_mut<'a>(
 /// no longer restore it: the writers refuse such a lock rather than break
 /// that framework or re-pin it to the patched version.
 pub(crate) fn other_versions(doc: &Value, id: &str, version_norm: &str) -> Vec<String> {
-    let mut out: Vec<String> = nuget_lock_entries(doc)
-        .filter(|e| e.id.eq_ignore_ascii_case(id))
+    let mut out: Vec<String> = entries_for(doc, Some(id))
         .map(|e| normalize_nuget_version(e.resolved))
         .filter(|v| v != version_norm)
         .collect();
