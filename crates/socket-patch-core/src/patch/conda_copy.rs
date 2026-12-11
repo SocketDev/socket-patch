@@ -311,13 +311,10 @@ enum Variant<'a> {
 
 impl<'a> Variant<'a> {
     fn of(purl: &'a str) -> Self {
-        match (
-            artifact_id(purl),
-            crate::patch::pypi_wheel::named_wheel_is_pure(purl),
-        ) {
-            (Some(_), Some(true)) => Variant::PureWheel,
-            (Some(id), Some(false)) => Variant::PlatformWheel(id),
-            _ => Variant::Other,
+        match crate::patch::pypi_wheel::named_wheel_is_pure(purl) {
+            Some(true) => Variant::PureWheel,
+            Some(false) => artifact_id(purl).map_or(Variant::Other, Variant::PlatformWheel),
+            None => Variant::Other,
         }
     }
 }

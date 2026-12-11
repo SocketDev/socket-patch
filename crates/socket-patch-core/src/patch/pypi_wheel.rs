@@ -78,13 +78,14 @@ use crate::utils::purl::{parse_pypi_purl, purl_qualifier, strip_purl_qualifiers}
 /// it: the parts of the wheel's file name after the version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InstalledWheel {
-    /// The python, ABI and platform tags of the file name, sorted. A
-    /// file name compresses its tags (`py2.py3-none-any`), and `WHEEL`
-    /// lists every combination on a `Tag:` line of its own.
+    /// The words ([`tag_words`]) of the python, ABI and platform tags of
+    /// the file name, sorted. A file name compresses its tags
+    /// (`py2.py3-none-any`), and `WHEEL` lists every combination on a
+    /// `Tag:` line of its own.
     tags: Vec<String>,
-    /// The build number (`Build:`), which a file name carries before its
-    /// tags. Most wheels have none.
-    build: Option<String>,
+    /// The words of the build number (`Build:`), which a file name
+    /// carries before its tags. Most wheels have none.
+    build: Vec<String>,
 }
 
 impl InstalledWheel {
@@ -92,14 +93,14 @@ impl InstalledWheel {
     /// line, or one that is not `<python>-<abi>-<platform>`.
     fn of(wheel: &str) -> Option<Self> {
         let mut parts: [std::collections::BTreeSet<String>; 3] = Default::default();
-        let mut build = None;
+        let mut build = Vec::new();
         for line in wheel.lines() {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
             };
             let (name, value) = (name.trim(), value.trim().to_ascii_lowercase());
             if name.eq_ignore_ascii_case("Build") && !value.is_empty() {
-                build = Some(value);
+                build = tag_words(&value).collect();
             } else if name.eq_ignore_ascii_case("Tag") {
                 let tag: Vec<&str> = value.split('-').collect();
                 if tag.len() != 3 || tag.iter().any(|part| part.is_empty()) {
@@ -110,7 +111,11 @@ impl InstalledWheel {
                 }
             }
         }
-        let mut tags: Vec<String> = parts.into_iter().flatten().collect();
+        let mut tags: Vec<String> = parts
+            .iter()
+            .flatten()
+            .flat_map(|tag| tag_words(tag))
+            .collect();
         if tags.is_empty() {
             return None;
         }
@@ -126,15 +131,8 @@ impl InstalledWheel {
         let Some(mut named) = NamedWheel::of(key) else {
             return false;
         };
-        let build: Vec<String> = self
-            .build
-            .iter()
-            .flat_map(|build| tag_words(build))
-            .collect();
-        let mut tags: Vec<String> = self.tags.iter().flat_map(|tag| tag_words(tag)).collect();
-        tags.sort();
         named.tags.sort();
-        named.build == build && named.tags == tags
+        named.build == self.build && named.tags == self.tags
     }
 }
 
