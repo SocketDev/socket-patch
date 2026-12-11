@@ -3339,6 +3339,78 @@ snapshots:
     .unwrap();
 }
 
+/// What agent mode left in `root`: a manifest record for the fixture
+/// package at a patch the hosted pin replaced. Returns the manifest path.
+fn write_replaced_agent_record(root: &Path) -> std::path::PathBuf {
+    let dir = root.join(".socket");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("manifest.json");
+    let manifest = serde_json::json!({ "patches": { PURL: {
+        "uuid": "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a",
+        "exportedAt": "2026-01-01T00:00:00Z",
+        "files": { "package/index.js": {
+            "beforeHash": "a".repeat(64),
+            "afterHash": "b".repeat(64),
+        } },
+        "vulnerabilities": {},
+        "description": "agent-mode fixture",
+        "license": "MIT",
+        "tier": "free",
+    } } });
+    std::fs::write(&path, serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+    path
+}
+
+/// The pin beside a `file:` copy leaves member b's copy unpatched, so the
+/// agent-mode record of the package stays for `apply` to work from, even
+/// though it names a patch the pin replaced. The same record in a project
+/// with no such copy goes with the pin. Both runs name the fixture's host
+/// as the patch server, so the lockfile walk reads the pin.
+#[tokio::test]
+#[serial]
+async fn hosted_pnpm_file_copy_keeps_the_agent_record_of_the_package() {
+    let server = MockServer::start().await;
+    mock_discovery(&server).await;
+    mock_reference(&server).await;
+    let host = [("SOCKET_PATCH_SERVER_URL", "https://patch.test")];
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_file_copy_project(
+        root,
+        &format!("file:forks/{NAME}"),
+        &format!("    resolution: {{directory: forks/{NAME}, type: directory}}\n"),
+        &format!("file:../../forks/{NAME}"),
+    );
+    let manifest = write_replaced_agent_record(root);
+    let before = std::fs::read_to_string(&manifest).unwrap();
+    let (code, doc) = run_hosted_json_env(root, &server.uri(), &host);
+    assert_eq!(code, Some(0), "{doc}");
+    let lock = std::fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
+    assert!(lock.contains(HOSTED_URL), "the registry entry is pinned");
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        before,
+        "the record stays beside an unpatched copy: {doc}"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_pnpm_project(root);
+    let manifest = write_replaced_agent_record(root);
+    let (code, doc) = run_hosted_json_env(root, &server.uri(), &host);
+    assert_eq!(code, Some(0), "{doc}");
+    let lock = std::fs::read_to_string(root.join("pnpm-lock.yaml")).unwrap();
+    assert!(lock.contains(HOSTED_URL), "the registry entry is pinned");
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        after,
+        serde_json::json!({ "patches": {} }),
+        "with no copy beside the pin the record goes: {doc}"
+    );
+}
+
 /// #935: the in-run VEX of the same scan must not attest the package. The
 /// pin is written, but member b installs the `file:` copy unpatched.
 #[tokio::test]

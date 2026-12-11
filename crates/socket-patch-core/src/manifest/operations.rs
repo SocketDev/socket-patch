@@ -120,6 +120,116 @@ pub async fn write_manifest(
     crate::utils::fs::atomic_write_bytes_preserving_mode(path, content.as_bytes()).await
 }
 
+/// The manifest at `path` as a JSON document, with the text it was read
+/// from. `Ok(None)` when there is no file; `InvalidData` when it is not a
+/// JSON object holding a `patches` object.
+async fn read_manifest_document(
+    path: &Path,
+) -> Result<Option<(String, serde_json::Value)>, std::io::Error> {
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    let text = match crate::utils::fs::read_regular_to_string(path).await {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let document: serde_json::Value = serde_json::from_str(crate::formats::text::strip_bom(&text))
+        .map_err(|e| invalid(e.to_string()))?;
+    if !document
+        .get("patches")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(invalid("the manifest has no `patches` object".to_string()));
+    }
+    Ok(Some((text, document)))
+}
+
+/// The `(purl, uuid)` of every record of the manifest at `path`, in the
+/// file's order, read as JSON and not through the schema: a record this
+/// version's schema rejects is still listed, and one without a `uuid`
+/// string is left out. For a caller that only decides which records to
+/// take out ([`remove_manifest_records`]), which a field it does not know
+/// on some other record must not stop. `Ok(None)` when there is no
+/// manifest; `InvalidData` as [`remove_manifest_records`].
+pub async fn manifest_record_uuids(
+    path: impl AsRef<Path>,
+) -> Result<Option<Vec<(String, String)>>, std::io::Error> {
+    let Some((_, document)) = read_manifest_document(path.as_ref()).await? else {
+        return Ok(None);
+    };
+    let records = document["patches"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(purl, record)| {
+            Some((purl.clone(), record.get("uuid")?.as_str()?.to_string()))
+        })
+        .collect();
+    Ok(Some(records))
+}
+
+/// Remove the records `purls` name from the manifest at `path`, and change
+/// nothing else in it. Returns whether the manifest holds no patch any more.
+///
+/// The document is edited as JSON, not through the schema: every other
+/// record and every top-level field keeps the value and the position the
+/// file had. A rewrite through [`write_manifest`] also normalizes what the
+/// schema reads (the case of a hash, an empty `setup`, a `null` mode, a
+/// field under `files` or `vulnerabilities` this version does not know), so
+/// its diff can touch records the caller never meant to change. A caller
+/// whose change must be a removal and nothing else (one a reviewer, or a
+/// service that accepts only removals from this file, checks) uses this.
+///
+/// What is kept is each value as JSON, not the file's bytes: the document
+/// is written back as two-space JSON, with the file's byte-order mark and
+/// final newline when it had them, so a file formatted otherwise is
+/// reformatted, and a number or string escape may be spelled differently.
+///
+/// A manifest that is not a JSON object with a `patches` object is
+/// `InvalidData`, a missing one `NotFound`; a purl the manifest does not
+/// hold is ignored. The write is atomic and keeps the file's mode, as
+/// [`write_manifest`]'s. A manifest that is itself a symbolic link is
+/// `InvalidInput` and left as it is: the rename would replace the link with
+/// a regular file and leave the records in its target.
+pub async fn remove_manifest_records(
+    path: impl AsRef<Path>,
+    purls: &[String],
+) -> Result<bool, std::io::Error> {
+    let path = path.as_ref();
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    if crate::utils::fs::is_symlink(path).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the manifest is a symbolic link",
+        ));
+    }
+    let Some((text, mut document)) = read_manifest_document(path).await? else {
+        return Err(std::io::ErrorKind::NotFound.into());
+    };
+    let Some(patches) = document
+        .get_mut("patches")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Err(invalid("the manifest has no `patches` object".to_string()));
+    };
+    for purl in purls {
+        // `shift_remove`: the records that stay keep their order.
+        patches.shift_remove(purl);
+    }
+    let emptied = patches.is_empty();
+    let body = serde_json::to_string_pretty(&document).map_err(|e| invalid(e.to_string()))?;
+    let (bom, _) = crate::formats::text::split_bom(&text);
+    let newline = if text.ends_with("\r\n") {
+        "\r\n"
+    } else if text.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    let content = format!("{bom}{body}{newline}");
+    crate::utils::fs::atomic_write_bytes_preserving_mode(path, content.as_bytes()).await?;
+    Ok(emptied)
+}
+
 /// The keys this version writes at the top level of a manifest and in a
 /// patch record. Any other key in a manifest on disk belongs to another
 /// writer.
@@ -442,6 +552,155 @@ mod tests {
 
         let result = parse_manifest(&json.to_string());
         assert!(result.is_err());
+    }
+
+    /// Removing a record changes nothing else, also in a manifest whose
+    /// other records a rewrite through the schema would normalize.
+    #[tokio::test]
+    async fn remove_manifest_records_is_a_removal_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        let record = |uuid: &str| {
+            serde_json::json!({
+                "uuid": uuid,
+                "exportedAt": "2024-01-01T00:00:00Z",
+                "files": {
+                    "package/index.js": {
+                        // Upper case, a `null` mode and a field this
+                        // version does not know: the schema would rewrite
+                        // all three.
+                        "beforeHash": "A".repeat(64),
+                        "afterHash": "B".repeat(64),
+                        "mode": null,
+                        "addedByAnotherWriter": 1
+                    }
+                },
+                "vulnerabilities": {},
+                "description": "",
+                "license": "MIT",
+                "tier": "free",
+                "recordExtra": true
+            })
+        };
+        let before = serde_json::json!({
+            "topExtra": { "kept": [1, 2] },
+            "patches": {
+                "pkg:npm/zeta@1.0.0": record("11111111-1111-4111-8111-111111111111"),
+                "pkg:npm/gone@1.0.0": record("22222222-2222-4222-8222-222222222222"),
+                "pkg:npm/alpha@1.0.0": record("33333333-3333-4333-8333-333333333333")
+            },
+            "setup": {}
+        });
+        tokio::fs::write(&path, serde_json::to_string_pretty(&before).unwrap())
+            .await
+            .unwrap();
+        // The typed read accepts the file: the caller decides from it.
+        assert!(read_manifest(&path).await.unwrap().is_some());
+
+        let gone = [
+            "pkg:npm/gone@1.0.0".to_string(),
+            "pkg:npm/absent@1.0.0".to_string(),
+        ];
+        assert!(!remove_manifest_records(&path, &gone).await.unwrap());
+
+        let mut expected = before.clone();
+        expected["patches"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("pkg:npm/gone@1.0.0");
+        let text = tokio::fs::read_to_string(&path).await.unwrap();
+        // Byte for byte what a pretty-printer writes for the document
+        // without the record: same values, same key order.
+        assert_eq!(text, serde_json::to_string_pretty(&expected).unwrap());
+
+        let rest = [
+            "pkg:npm/zeta@1.0.0".to_string(),
+            "pkg:npm/alpha@1.0.0".to_string(),
+        ];
+        assert!(remove_manifest_records(&path, &rest).await.unwrap());
+        let emptied: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&path).await.unwrap()).unwrap();
+        assert_eq!(
+            emptied,
+            serde_json::json!({ "topExtra": { "kept": [1, 2] }, "patches": {}, "setup": {} })
+        );
+    }
+
+    /// A byte-order mark and a final newline stay, and the records are
+    /// listed without the schema: one it rejects is listed, one with no
+    /// uuid is not.
+    #[tokio::test]
+    async fn remove_manifest_records_keeps_the_bom_and_the_final_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        assert!(manifest_record_uuids(&path).await.unwrap().is_none());
+        let body = serde_json::json!({
+            "patches": {
+                "pkg:npm/a@1.0.0": { "uuid": "u-a", "fromANewerRelease": {} },
+                "pkg:npm/b@1.0.0": { "uuid": 7 },
+                "pkg:npm/c@1.0.0": { "uuid": "u-c" }
+            }
+        });
+        let text = format!(
+            "\u{feff}{}\r\n",
+            serde_json::to_string_pretty(&body).unwrap()
+        );
+        tokio::fs::write(&path, &text).await.unwrap();
+        assert!(read_manifest(&path).await.is_err(), "the schema rejects it");
+        assert_eq!(
+            manifest_record_uuids(&path).await.unwrap().unwrap(),
+            [
+                ("pkg:npm/a@1.0.0".to_string(), "u-a".to_string()),
+                ("pkg:npm/c@1.0.0".to_string(), "u-c".to_string()),
+            ]
+        );
+
+        let gone = ["pkg:npm/c@1.0.0".to_string()];
+        assert!(!remove_manifest_records(&path, &gone).await.unwrap());
+        let mut expected = body.clone();
+        expected["patches"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("pkg:npm/c@1.0.0");
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            format!(
+                "\u{feff}{}\r\n",
+                serde_json::to_string_pretty(&expected).unwrap()
+            )
+        );
+    }
+
+    /// A symlinked manifest is refused, not replaced by a regular file:
+    /// the link and its target keep their bytes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_manifest_records_refuses_a_symlinked_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shared.json");
+        let path = dir.path().join("manifest.json");
+        let text = "{\"patches\": {\"pkg:npm/a@1.0.0\": {\"uuid\": \"u-a\"}}}\n";
+        tokio::fs::write(&target, text).await.unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let gone = ["pkg:npm/a@1.0.0".to_string()];
+        let err = remove_manifest_records(&path, &gone).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(path.is_symlink());
+        assert_eq!(tokio::fs::read_to_string(&target).await.unwrap(), text);
+    }
+
+    #[tokio::test]
+    async fn remove_manifest_records_refuses_a_document_without_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        for text in ["[]", "{\"patches\": []}", "not json"] {
+            tokio::fs::write(&path, text).await.unwrap();
+            let err = remove_manifest_records(&path, &[]).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{text}");
+            let err = manifest_record_uuids(&path).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{text}");
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), text);
+        }
     }
 
     #[tokio::test]
