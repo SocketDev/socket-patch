@@ -1,20 +1,20 @@
 [agent] Progress ledger for the scheduled vlt bug-hunt routine (label pm:vlt).
 
-Last run: 2026-12-09, main `331865b` (v5.2.0 + 35 commits, incl. superseded-record skip #2588 and the vendored-prerelease fix #2539), release v5.2.0, newest vlt **1.10.0** (2026-12-08; lock format unchanged, still lockfileVersion 1; `deploy` exists since 1.7.0).
+Last run: 2026-12-11, main `c93ae85` (v5.2.0 + 46 commits, incl. sibling-lock stale rule #2632, BOM package.json readers #2636, superseded/legacy-blob #2595 / #2638), release v5.2.0, newest vlt **1.10.0** (no new release since 2026-12-08).
 
 Method: real vlt (`scripts/install-vlt.sh <ver> <prefix>`) against a local Node mock of the npm registry plus the patch API: the `mock.mjs` in #1494 (left-pad + right-pad 1.3.0, patchable), started on :18555 (registry) and :18556 (`SOCKET_PATCH_SERVER_URL`, `SOCKET_API_URL`), `SOCKET_NPM_REGISTRY` = :18555, `vlt.json` `config.registries.npm` = :18555. Add a non-patchable `wrapper@1.0.0` → `left-pad@1.3.0` for transitive shapes and a patchable scoped `@sc/pad@1.3.0` (tarball `/@sc/pad/-/pad-1.3.0.tgz`). Pre-1.0.10 vlt needs scalar `config.registry`; 0.0.0-x has no `--allow-scripts`. Clear the vlt XDG cache when you switch mock variants (it is keyed by URL). Isolate vlt's XDG dirs per project, outside the project. Run `vlt install` / `vlt ci` with `--allow-scripts :scripts` (the sandbox blocks vlt's security-data fetch). Oracle: `require('left-pad')` prints `patched` / `pristine`. Kill mocks with `pkill -f '^node .*mock[.]mjs'`. Release binaries download from the GitHub release assets (`socket-patch-x86_64-unknown-linux-gnu.tar.gz`). Linux only (probe branches off by instruction).
 
 ## Coverage matrix
 
-Cells tested before 2026-11-11 count as untested for the release (see INSTRUCTIONS). Mock variants: `VER=` (left-pad / right-pad at another version, e.g. `1.3.1-0`), `left-pad@1.1.0` extra, right-pad with `peerDependencies: {left-pad: *}` (peer instance), and `UUIDL=` / `PTXT=` (a second patch for left-pad, to supersede) used 2026-12-09. Mock variants used 2026-12-03 (each on its own port pair so the vlt cache never mixes them): `WW=1` (world-writable tarball + `mode: "0644"` permissions-only patch), a `postinstall` variant, `NO_ALT=` (brotli), and an uppercase / prerelease pair (`JSONStream@1.3.0`, `pre-pad@1.0.0-rc.1`).
+Cells tested before 2026-11-11 count as untested for the release (see INSTRUCTIONS). Mock variants used 2026-12-11: `bundler@1.0.0` with `bundleDependencies: [left-pad]` and `BOMS=outer,inner,dep` (BOM on the bundling parent, the bundled copy, the target's own package.json). Mock variants: `VER=` (left-pad / right-pad at another version, e.g. `1.3.1-0`), `left-pad@1.1.0` extra, right-pad with `peerDependencies: {left-pad: *}` (peer instance), and `UUIDL=` / `PTXT=` (a second patch for left-pad, to supersede) used 2026-12-09. Mock variants used 2026-12-03 (each on its own port pair so the vlt cache never mixes them): `WW=1` (world-writable tarball + `mode: "0644"` permissions-only patch), a `postinstall` variant, `NO_ALT=` (brotli), and an uppercase / prerelease pair (`JSONStream@1.3.0`, `pre-pad@1.0.0-rc.1`).
 
 | Workflow (Linux) | Hosted | Vendored | Agent |
 | --- | --- | --- | --- |
-| Common path, 2 root deps: scan → `vlt ci` → patched → vex → re-run → rollback → `vlt ci` pristine | pass 1.10.0 on `331865b` (2026-12-09), 1.9.0 / 1.8.2 / 1.4.0 / 1.2.0 (2026-12-05); rollback note false: #2323 | pass 1.10.0 (2026-12-09), 1.9.0 / 1.8.2 / 1.4.0 / 1.2.0 (2026-12-05); rollback note false: #2323 | pass 1.10.0 (2026-12-09), 1.8.2 / 1.4.0 / 1.2.0 (2026-12-05) |
+| Common path, 2 root deps: scan → `vlt ci` → patched → vex → re-run → rollback → `vlt ci` pristine | pass 1.10.0 on `c93ae85` (2026-12-11), 1.9.0 / 1.8.2 / 1.4.0 / 1.2.0 (2026-12-05); rollback note false: #2323 | pass 1.10.0 (2026-12-11), 1.9.0 / 1.8.2 / 1.4.0 / 1.2.0 (2026-12-05); rollback note false: #2323 | pass 1.10.0 (2026-12-11), 1.8.2 / 1.4.0 / 1.2.0 (2026-12-05) |
 | Workspace (root + 2 members, member alias `npm:left-pad`, `workspace:*` edge), full common path | pass 1.4.0 / 1.0.10 on `72718c8` (2026-12-07), 1.9.0 (2026-11-27) | pass 1.4.0 / 1.0.10 (2026-12-07), 1.9.0 (2026-11-27) | pass 1.4.0 / 1.0.10 (2026-12-07), 1.9.0 (2026-11-27) |
 | Transitive target (`wrapper` → left-pad), alone and beside a direct dep | pass 1.9.0: pinned, `vlt ci` patched, vex (2026-11-27) | refused `vendor_vlt_transitive_unsupported`, untouched (documented; 2026-11-27) | pass 1.9.0 (2026-11-27) |
-| Rollback note accuracy (`reinstall_required`) | fail #2323 (1.2.0 … 1.10.0; still on `331865b` 2026-12-09) | fail #2323 | n/a |
-| `vlt deploy` (vlt ≥ 1.7.0), root, `-w` member, transitive pin | pass 1.9.0 incl. transitive (2026-12-01) | fail #2374 (still on `331865b` with 1.10.0, 2026-12-09); hosted 1.10.0 pass | output pristine, expected (2026-11-29) |
+| Rollback note accuracy (`reinstall_required`) | fail #2323 (1.2.0 … 1.10.0; still on `c93ae85` 2026-12-11) | fail #2323 | n/a |
+| `vlt deploy` (vlt ≥ 1.7.0), root, `-w` member, transitive pin | pass 1.9.0 incl. transitive (2026-12-01) | fail #2374 (still on `c93ae85` with 1.10.0, 2026-12-11); hosted 1.10.0 pass | output pristine, expected (2026-11-29) |
 | Scoped name (`@sc/pad`, DepID `~npm~@sc+pad`), path with spaces / unicode | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) |
 | Mode switches (hosted↔vendored, agent→hosted, vendored→agent, hosted→agent) → rollback | pass 1.9.0 (2026-12-01) | pass (2026-12-01) | pass (2026-12-01) |
 | After patching: `vlt install`, add a dep, uninstall a patched dep (+ `--prune` remedy); lockfile-only checkout | pass 1.9.0 (2026-12-01) | pass 1.9.0 (2026-12-01) | lockfile-only skips with a hint (2026-12-01) |
@@ -31,19 +31,21 @@ Cells tested before 2026-11-11 count as untested for the release (see INSTRUCTIO
 | Interrupted scan (SIGKILL sweep) | pass: lock always valid JSON, re-run + `vlt ci` patched; killed between lock rewrite and heal, a plain `vlt install` keeps pristine copies and `vex` refuses them (exit 1) (2026-12-03) | fail #2535: first-run kill after the journal → `rollback` / `remove` / `apply` don't replay, `vlt ci` broken; re-scan / `repair` / `vendor` recover. SIGINT always completes the commit (2026-12-05). SIGKILL sweep of vendored `rollback` / `vendor --revert` (1-20 ms, 76 kills each): mid-purl windows leave `vlt ci` out of sync, but a re-run (or `vlt install` then `rollback`) always recovers to pristine (2026-12-07) | n/a |
 | Stale manifest record (#2515): agent record, project moves to another version (`vlt install left-pad@1.1.0`) | n/a (no manifest) | n/a (no manifest; `apply` says so) | pass 1.10.0 from a workspace member dir (member `.socket`), plain and alias `npm:left-pad@1.1.0`: apply / check / scan skip stale exit 0, `--prune` clears (2026-12-09); pass 1.9.0: `apply` / `apply --check` / default `scan` skip `patch_stale` exit 0, `scan --prune` remedy works; no false stale in a 2-version workspace, lockfile-only checkouts on lock v0 (rc.5, 0.0.0-20) and v1 (2026-12-07) |
 | DepID edge: uppercase name, prerelease version (incl. `1.3.1-0`, `19.0.0-rc-66855b96-20241106`, #2539 shapes) | pass 1.10.0 `1.3.1-0` (2026-12-09), 1.9.0 (2026-12-03) | pass 1.10.0 both: vex, `vendor --check`, `scan --prune`, rollback (2026-12-09) | pass (2026-12-03) |
-| Agent record superseded by a newer hosted patch (#2588) | pass 1.10.0: apply / check skip `superseded` exit 0, vex attests the wired patch, rollback → pristine and clears the record (2026-12-09) | n/a | (agent side of the same cell) |
+| Agent record superseded by a newer hosted patch (#2588) | record at root: pass 1.10.0 (2026-12-11); record in a **member** `.socket` (agent run from the member, hosted from root): fail #2701 (apply / check / rollback / vex exit 1) | n/a | (agent side of the same cell) |
+| BOM (+CRLF) package.json: root, workspace members, the dependency's own, a bundling parent and its bundled copy (#2636) | pass 1.10.0: bytes kept, rollback byte-identical, bundled copy warned + vex refuses (2026-12-11) | pass 1.10.0 (same, 2026-12-11) | pass 1.10.0, bundled copy patched too (2026-12-11) |
+| Stale rule vs a sibling vlt project's lock below `--cwd` (#2632) | n/a | n/a | pass 1.10.0: unlocked-but-locked sibling not stale (exit 1 not-found like npm), `--prune` keeps it; control at another version → stale (2026-12-11) |
 | Legacy `.socket/blob/` folder (cead598 / #2594) | n/a | untested | pass 1.10.0: `apply --offline` reads it with the warning, `repair --offline` copies, warning gone (2026-12-09) |
 | Agent permissions-only patch (#2433 `mode`) | n/a | n/a | moot on vlt: vlt extracts every file 0644 under umask 022; CoW keeps the cache link intact (2026-12-03) |
 | macOS / Windows | untested (probes off) | untested | untested |
 
 ## Backlog
 
-1. #2323 / #2374 / #2535 once fixed: re-verify; for #2323 also `remove`, `vendor --revert`, and a mixed hosted + vendored project; for #2535 also a second vendored run killed (state.json exists) and `--json` envelopes.
-2. Two peer contexts for one target (needs a mock where vlt keeps two `~peer.<hex>` instances, e.g. a peer range that rules out dedupe) in hosted and agent; workspace member with a named-registry dep → `vlt deploy -w`.
-3. `repair` from a member with an alias dep (needs a mock that serves diff archives).
-4. Legacy `.socket/blob/` folder on a vendored vlt project (`repair` copies a vendored record's blobs per the contract).
+1. #2323 / #2374 / #2535 / #2701 once fixed: re-verify; for #2323 also `remove`, `vendor --revert`, and a mixed hosted + vendored project; for #2535 also a second vendored run killed and `--json` envelopes; for #2701 also `remove` from the member and after #2620 lands.
+2. `vex` from a hosted / vendored workspace member says "No patches in this project … Run `socket-patch scan` first", and that scan refuses `redirect_workspace_lockfile_elsewhere` (same on npm workspaces, so npm-generic friction): check the docs, then file or hand to npm.
+3. Two peer contexts for one target (mock where vlt keeps two `~peer.<hex>` instances) in hosted and agent; workspace member with a named-registry dep → `vlt deploy -w`.
+4. `repair` from a member with an alias dep (needs a mock that serves diff archives).
 5. vlt 1.10.0 on the older-era cells (cross-version lock 1.0.10 ↔ 1.10.0, `vlt deploy -w` member, transitive pin).
-6. #2588 superseded record in a workspace member and with `--json` (`superseded` event).
+6. #2632 sibling-lock rule inside a vlt workspace (member lock vs root lock) and with lock v0 (rc.5).
 7. #862 once `patch/rollback.rs` changes (rebuild the `ADD=1` / `EMPTYDIR=1` mock).
 
 ## Known non-bugs
