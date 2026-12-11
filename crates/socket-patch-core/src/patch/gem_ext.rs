@@ -7711,6 +7711,9 @@ pub async fn rollback_gem_patch(
     dry_run: bool,
     ruby_record: Option<RubyRecord<'_>>,
 ) -> crate::patch::rollback::RollbackResult {
+    // Read before a build is undone: the backup that goes with it lists
+    // the build inputs `apply` added, which are removed, not restored.
+    let mut gem_files = rollback_files(pkg_path, key, files).await;
     let mut put_back_failed = None;
     let mut restored_first = Vec::new();
     let mut restored_by =
@@ -7737,7 +7740,7 @@ pub async fn rollback_gem_patch(
             )
             .await;
             if let Some(undo) = undo {
-                let mut rest = rollback_files(pkg_path, key, files).await;
+                let mut rest = gem_files.clone();
                 rest.retain(|file, _| !undo.rewritten.contains(file));
                 if rolls_back_whole(scope, key, pkg_path, &rest, blobs_path).await {
                     ruby_undo = Some((undo, copy.clone(), ruby.key));
@@ -7762,7 +7765,6 @@ pub async fn rollback_gem_patch(
             .await
             .err();
     }
-    let mut gem_files = rollback_files(pkg_path, key, files).await;
     gem_files.retain(|file, _| !restored_first.contains(file));
     let mut result = crate::patch::rollback::rollback_package_patch(
         scope, key, pkg_path, &gem_files, blobs_path, dry_run,
@@ -11609,6 +11611,37 @@ mod tests {
         .await;
         assert!(!rolled.success);
         assert_build_kept(&copy);
+    }
+
+    /// A build input the ruby gem's record added that the platform record
+    /// lists too is removed by the rollback, as the build's backup says,
+    /// though the undo drops that backup first: no before blob is read for
+    /// it.
+    #[tokio::test]
+    async fn rollback_removes_an_added_build_input_both_records_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (mut record, _) = own_build_record(&blobs);
+        let ruby = ruby_build_record(&blobs);
+        let copy = copy_built_for_the_ruby_record(tmp.path(), &ruby);
+        let shared = "patches/0001-base.patch";
+        record.insert(shared.to_string(), ruby[shared].clone());
+        std::fs::remove_file(blobs.join(&ruby[shared].before_hash)).unwrap();
+        let rolled = rollback_gem_patch(
+            crate::utils::repo_root::ReadScope::Workspace,
+            OWN_PURL,
+            &copy.gem_dir,
+            &record,
+            &blobs,
+            false,
+            Some(RubyRecord {
+                key: RUBY_PURL,
+                files: &ruby,
+            }),
+        )
+        .await;
+        assert!(rolled.success, "{:?}", rolled.error);
+        assert_ruby_record_undone(&copy);
     }
 
     /// `rollback` of the platform record takes the same step: the ruby
