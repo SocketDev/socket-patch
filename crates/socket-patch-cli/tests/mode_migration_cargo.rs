@@ -271,6 +271,20 @@ async fn mount_hosted_mocks(
     orig: &[u8],
     patched: &[u8],
 ) -> String {
+    mount_patch_mocks(server, UUID_H, purl, version, crate_bytes, orig, patched).await
+}
+
+/// [`mount_hosted_mocks`] offering the patch as `uuid`: with [`UUID_V`], the
+/// patch a staged agent-mode record already names.
+async fn mount_patch_mocks(
+    server: &MockServer,
+    uuid: &str,
+    purl: &str,
+    version: &str,
+    crate_bytes: &[u8],
+    orig: &[u8],
+    patched: &[u8],
+) -> String {
     prebuilt_common::mount_download(
         server,
         purl,
@@ -286,10 +300,10 @@ async fn mount_hosted_mocks(
     );
     // Production-shaped index path: manifest-less VEX reads the hosted
     // uuid out of the lock's `source` (with `--patch-server-url`).
-    let index_rel = format!("/patch-registry/cargo/{TOKEN}/{UUID_H}/index");
+    let index_rel = format!("/patch-registry/cargo/{TOKEN}/{uuid}/index");
     let index_url = format!("sparse+{}{index_rel}/", server.uri());
     let hosted_url = format!(
-        "{}/patch/cargo/{DEP}/{version}/{TOKEN}/{UUID_H}/{DEP}-{version}.crate",
+        "{}/patch/cargo/{DEP}/{version}/{TOKEN}/{uuid}/{DEP}-{version}.crate",
         server.uri()
     );
     Mock::given(method("POST"))
@@ -298,7 +312,7 @@ async fn mount_hosted_mocks(
             "packages": [{
                 "purl": purl,
                 "patches": [{
-                    "uuid": UUID_H, "purl": purl, "tier": "free",
+                    "uuid": uuid, "purl": purl, "tier": "free",
                     "cveIds": [], "ghsaIds": [], "severity": "high",
                     "title": "cargo migration fixture"
                 }]
@@ -313,7 +327,7 @@ async fn mount_hosted_mocks(
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "patches": [{
-                "uuid": UUID_H, "purl": purl,
+                "uuid": uuid, "purl": purl,
                 "publishedAt": "2026-01-01T00:00:00Z",
                 "description": "x", "license": "MIT", "tier": "free",
                 "vulnerabilities": {}
@@ -326,7 +340,7 @@ async fn mount_hosted_mocks(
         .and(path(format!("/v0/orgs/{ORG}/patches/package")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "results": {
-                UUID_H: {
+                uuid: {
                     "status": "granted",
                     "url": hosted_url,
                     "purl": purl,
@@ -352,9 +366,9 @@ async fn mount_hosted_mocks(
         .mount(server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/v0/orgs/{ORG}/patches/view/{UUID_H}")))
+        .and(path(format!("/v0/orgs/{ORG}/patches/view/{uuid}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "uuid": UUID_H,
+            "uuid": uuid,
             "purl": purl,
             "publishedAt": "2026-01-01T00:00:00Z",
             "files": {
@@ -394,7 +408,7 @@ async fn mount_hosted_mocks(
     // The granted artifact itself (what a `vendor` eject downloads).
     Mock::given(method("GET"))
         .and(path(format!(
-            "/patch/cargo/{DEP}/{version}/{TOKEN}/{UUID_H}/{DEP}-{version}.crate"
+            "/patch/cargo/{DEP}/{version}/{TOKEN}/{uuid}/{DEP}-{version}.crate"
         )))
         .respond_with(
             ResponseTemplate::new(200)
@@ -1522,4 +1536,351 @@ async fn takeover_over_unrewritable_spelling_keeps_vendored() {
             &cargo(&fresh, &["build", "--locked", "-q"], &home),
         );
     }
+}
+
+/// An agent-mode patch leaves the crate's copy in the shared registry cache
+/// patched, and `scan --mode vendored` then takes the crate over: the
+/// record moves from the manifest to the vendor ledger, and vendoring
+/// leaves the cache copy alone. Each way of undoing the vendored patch
+/// restores that copy from the ledger's record before it drops the entry,
+/// so another project on the machine that locks the crate builds the
+/// upstream source again.
+///
+/// With `.socket/blobs` gone (what a `scan --prune` takeover leaves) the
+/// original bytes are downloaded. Offline they cannot be, and the undo
+/// then fails with the entry, the wiring and the patched copy all in
+/// place, for a retry to restore.
+///
+/// REGRESSION (#2658): `rollback`, `remove` and `vendor --revert` all
+/// exited 0 with the cache copy still patched and nothing left to restore
+/// it from.
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_then_vendored_takeover_undo_restores_the_cache_copy() {
+    for (undo, blobs_kept) in [
+        ("rollback", true),
+        ("remove", true),
+        ("vendor-revert", true),
+        ("rollback", false),
+        ("remove", false),
+        ("vendor-revert", false),
+    ] {
+        let tag = format!("{undo}, blobs {}", if blobs_kept { "kept" } else { "gone" });
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
+            return;
+        };
+        let purl = format!("pkg:cargo/{DEP}@{version}");
+        let lib = crate_dir.join("src/lib.rs");
+        let server = MockServer::start().await;
+        let uri = server.uri();
+        let (orig, patched) =
+            agent_then_vendored_takeover(&tmp, &proj, &cargo_home, &version, &crate_dir, &server)
+                .await;
+        let before_blob = proj.join(".socket/blobs").join(git_sha256(&orig));
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v0/orgs/{ORG}/patches/blob/{}",
+                git_sha256(&orig)
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(orig.clone()))
+            .mount(&server)
+            .await;
+
+        let step: Vec<&str> = match undo {
+            "rollback" => vec!["rollback", "--yes"],
+            "remove" => vec!["remove", purl.as_str(), "--yes"],
+            _ => vec!["vendor", "--revert"],
+        };
+        let online = ["--api-url", &uri, "--org", ORG, "--api-token", "fake"];
+        let still_vendored = |when: &str| {
+            assert!(vendor_ledger_claims(&proj, &purl), "{tag}: {when}: ledger");
+            assert!(
+                read(&proj, "Cargo.toml").contains("[patch.crates-io]"),
+                "{tag}: {when}: the wiring stays"
+            );
+            assert_eq!(
+                std::fs::read(&lib).unwrap(),
+                patched,
+                "{tag}: {when}: the cache copy is untouched"
+            );
+        };
+        if blobs_kept {
+            // The preview names the restore and writes nothing.
+            let (code, stdout, stderr) =
+                run_socket(&proj, &[&step[..], &["--dry-run"]].concat(), &cargo_home);
+            assert_eq!(code, 0, "{tag}: dry run failed: {stdout}\n{stderr}");
+            assert!(
+                stdout.contains("Would restore the original file of")
+                    && stdout.contains("cargo's registry cache"),
+                "{tag}: the dry run says what it would restore: {stdout}\n{stderr}"
+            );
+            still_vendored("after a dry run");
+            // The blobs are on disk: no network.
+            let (code, stdout, stderr) =
+                run_socket(&proj, &[&step[..], &["--offline"]].concat(), &cargo_home);
+            assert_eq!(code, 0, "{tag}: undo failed: {stdout}\n{stderr}");
+            assert!(
+                stdout.contains("Restored the original file of"),
+                "{tag}: the run says what it restored: {stdout}\n{stderr}"
+            );
+            // `rollback` sweeps the blobs no record names. The restore
+            // itself deletes only what it downloaded.
+            assert_eq!(
+                before_blob.exists(),
+                undo != "rollback",
+                "{tag}: a blob that was on disk is not the restore's to delete"
+            );
+        } else {
+            std::fs::remove_dir_all(proj.join(".socket/blobs")).unwrap();
+            // The preview fails where the run would.
+            let (code, stdout, stderr) = run_socket(
+                &proj,
+                &[&step[..], &["--offline", "--dry-run"]].concat(),
+                &cargo_home,
+            );
+            assert_ne!(code, 0, "{tag}: offline dry run: {stdout}\n{stderr}");
+            still_vendored("after an offline dry run");
+            let (code, stdout, stderr) =
+                run_socket(&proj, &[&step[..], &["--offline"]].concat(), &cargo_home);
+            assert_ne!(code, 0, "{tag}: offline undo must fail: {stdout}\n{stderr}");
+            assert!(
+                format!("{stdout}{stderr}").contains("still carries the patch"),
+                "{tag}: the failure names the patched copy: {stdout}\n{stderr}"
+            );
+            still_vendored("after an offline undo");
+            let (code, stdout, stderr) =
+                run_socket(&proj, &[&step[..], &online[..]].concat(), &cargo_home);
+            assert_eq!(code, 0, "{tag}: online undo failed: {stdout}\n{stderr}");
+            assert!(
+                !proj.join(".socket/blobs").exists(),
+                "{tag}: the downloaded blob leaves with the entry"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&lib).unwrap(),
+            orig,
+            "{tag}: the shared cache copy is the upstream source again"
+        );
+        assert!(!vendor_ledger_claims(&proj, &purl), "{tag}: unvendored");
+        assert!(
+            !read(&proj, ".socket/manifest.json").contains(&purl),
+            "{tag}: the undo writes no manifest record"
+        );
+
+        // Another project on the machine that locks the same crate: it
+        // compiles the cache copy, where the patch's marker is gone.
+        let sibling = tmp.path().join("sibling");
+        std::fs::create_dir_all(sibling.join("src")).unwrap();
+        std::fs::write(
+            sibling.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\n{DEP} = \"={version}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            sibling.join("src/main.rs"),
+            "fn main() { println!(\"{}\", cfg_if::socket_patched()); }\n",
+        )
+        .unwrap();
+        let build = cargo(&sibling, &["build", "-q", "--offline"], &cargo_home);
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        assert!(
+            !build.status.success() && stderr.contains("socket_patched"),
+            "{tag}: a sibling project must not link the patch's marker: {stderr}"
+        );
+    }
+}
+
+/// The undo of a vendored crate judges the cache copy by its bytes: one
+/// that is already the upstream source needs no blob and is not written,
+/// and `--json` carries a note only for a copy the run restored.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_undo_restores_only_a_patched_cache_copy() {
+    for copy_patched in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
+            return;
+        };
+        let purl = format!("pkg:cargo/{DEP}@{version}");
+        let lib = crate_dir.join("src/lib.rs");
+        let server = MockServer::start().await;
+        let (orig, _) =
+            agent_then_vendored_takeover(&tmp, &proj, &cargo_home, &version, &crate_dir, &server)
+                .await;
+        if !copy_patched {
+            // Put back by hand, as cargo unpacking the crate again does.
+            std::fs::write(&lib, &orig).unwrap();
+            std::fs::remove_dir_all(proj.join(".socket/blobs")).unwrap();
+        }
+        let (code, stdout, stderr) = run_socket(
+            &proj,
+            &["rollback", "--yes", "--json", "--offline"],
+            &cargo_home,
+        );
+        assert_eq!(code, 0, "rollback failed: {stdout}\n{stderr}");
+        let env: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
+        let noted = stdout.contains("cargo_cache_copy_restored");
+        assert_eq!(
+            noted, copy_patched,
+            "the restore is noted exactly when a copy was restored: {env}"
+        );
+        assert_eq!(std::fs::read(&lib).unwrap(), orig);
+        assert!(!vendor_ledger_claims(&proj, &purl), "unvendored: {env}");
+    }
+}
+
+/// What the undo does with a cache copy it cannot restore from the
+/// ledger's record, by what makes it so.
+///
+/// * A file that holds neither the patched nor the original bytes is not
+///   the record's to restore: the undo leaves it alone and goes ahead,
+///   with the before-blob on disk or not.
+/// * A record whose before-hash is a path, not a blob hash, restores
+///   nothing and deletes nothing: the hash is ledger text, and the file it
+///   names is outside `.socket/blobs`.
+/// * A manifest that cannot be read leaves open whether agent mode still
+///   records the patch on a patched copy: the entry stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
+    for case in ["other bytes", "unsafe before-hash", "unreadable manifest"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
+            return;
+        };
+        let purl = format!("pkg:cargo/{DEP}@{version}");
+        let lib = crate_dir.join("src/lib.rs");
+        let server = MockServer::start().await;
+        let (_, patched) =
+            agent_then_vendored_takeover(&tmp, &proj, &cargo_home, &version, &crate_dir, &server)
+                .await;
+        std::fs::remove_dir_all(proj.join(".socket/blobs")).unwrap();
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, "not a blob").unwrap();
+        let mut expect_copy = patched.clone();
+        match case {
+            "other bytes" => {
+                expect_copy = b"pub fn edited_by_hand() {}\n".to_vec();
+                std::fs::write(&lib, &expect_copy).unwrap();
+            }
+            "unsafe before-hash" => {
+                let state_path = proj.join(".socket/vendor/state.json");
+                let mut state: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+                state["entries"][&purl]["record"]["files"]["src/lib.rs"]["beforeHash"] =
+                    serde_json::json!(sentinel.to_str().unwrap());
+                std::fs::write(&state_path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+            }
+            _ => std::fs::write(proj.join(".socket/manifest.json"), "{ not json").unwrap(),
+        }
+        let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--revert"], &cargo_home);
+        let out = format!("{stdout}\n{stderr}");
+        if case == "other bytes" {
+            assert_eq!(code, 0, "{case}: the undo goes ahead: {out}");
+            assert!(!vendor_ledger_claims(&proj, &purl), "{case}: unvendored");
+            assert!(
+                !out.contains("registry cache"),
+                "{case}: nothing is said about a copy that is not the record's: {out}"
+            );
+        } else {
+            assert_ne!(code, 0, "{case}: the undo must fail: {out}");
+            assert!(
+                vendor_ledger_claims(&proj, &purl),
+                "{case}: the entry stays"
+            );
+            assert!(
+                read(&proj, "Cargo.toml").contains("[patch.crates-io]"),
+                "{case}: the wiring stays"
+            );
+            assert!(
+                out.contains("still carries the patch"),
+                "{case}: the failure names the patched copy: {out}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&lib).unwrap(),
+            expect_copy,
+            "{case}: the copy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "not a blob",
+            "{case}: a file outside .socket/blobs is never the undo's to delete"
+        );
+    }
+}
+
+/// Patch the fixture's crate in agent mode, then take it over with
+/// `scan --mode vendored` against `server`. Returns the crate's original
+/// and patched `src/lib.rs`. The takeover moves the record to the ledger
+/// and leaves the registry cache copy patched.
+async fn agent_then_vendored_takeover(
+    tmp: &tempfile::TempDir,
+    proj: &Path,
+    cargo_home: &Path,
+    version: &str,
+    crate_dir: &Path,
+    server: &MockServer,
+) -> (Vec<u8>, Vec<u8>) {
+    let purl = format!("pkg:cargo/{DEP}@{version}");
+    let lib = crate_dir.join("src/lib.rs");
+    let orig = std::fs::read(&lib).unwrap();
+    let patched: Vec<u8> = [orig.as_slice(), PATCH_SUFFIX.as_bytes()].concat();
+
+    // Agent mode: the record, both blobs, and the cache copy patched.
+    stage_patch(proj, &purl, &orig, &patched);
+    std::fs::write(proj.join(".socket/blobs").join(git_sha256(&orig)), &orig).unwrap();
+    let (code, stdout, stderr) = run_socket(proj, &["apply", "--offline"], cargo_home);
+    assert_eq!(code, 0, "apply failed: {stdout}\n{stderr}");
+    assert_eq!(std::fs::read(&lib).unwrap(), patched, "applied");
+
+    // The vendored takeover of the same patch.
+    let crate_bytes = build_patched_crate(&tmp.path().join("stage"), crate_dir, version, &patched);
+    mount_patch_mocks(
+        server,
+        UUID_V,
+        &purl,
+        version,
+        &crate_bytes,
+        &orig,
+        &patched,
+    )
+    .await;
+    let uri = server.uri();
+    let (code, stdout, stderr) = run_socket(
+        proj,
+        &[
+            "scan",
+            "--mode",
+            "vendored",
+            "--json",
+            "--yes",
+            "--api-url",
+            &uri,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &uri,
+        ],
+        cargo_home,
+    );
+    assert_eq!(code, 0, "vendored scan failed: {stdout}\n{stderr}");
+    assert!(vendor_ledger_claims(proj, &purl), "vendored");
+    assert!(
+        stdout.contains("vendor_manifest_record_migrated"),
+        "the record moves to the ledger: {stdout}"
+    );
+    assert!(
+        !read(proj, ".socket/manifest.json").contains(&purl),
+        "vendored mode is manifest-free"
+    );
+    assert_eq!(
+        std::fs::read(&lib).unwrap(),
+        patched,
+        "vendoring leaves the cache copy as it was"
+    );
+    (orig, patched)
 }
