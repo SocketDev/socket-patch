@@ -407,8 +407,16 @@ fn validate(
     let redirect = &v["redirect"];
     // Pre-v5 binaries nest the hosted warnings under `redirect`.
     codes.extend(warning_codes(&redirect["warnings"]));
+    if let Some((code, count)) = e.rewrite_notice {
+        let want = if kind == Kind::Rescan { 0 } else { count };
+        let got = codes.iter().filter(|c| *c == code).count();
+        if got != want {
+            return Err(format!("{code}: got {got} notices, want {want}"));
+        }
+    }
     let unexpected: Vec<&String> = codes
         .iter()
+        .filter(|c| e.rewrite_notice.is_none_or(|(code, _)| *c != code))
         .filter(|c| !e.allowed_warnings.contains(&c.as_str()))
         .collect();
     if !unexpected.is_empty() {

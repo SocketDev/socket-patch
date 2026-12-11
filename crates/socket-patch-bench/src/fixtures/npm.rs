@@ -242,22 +242,10 @@ pub fn artifact_bytes(p: &Pkg) -> Vec<u8> {
         "// patched {}@{}\nmodule.exports = {{}};\n",
         p.name, p.version
     );
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-        Vec::new(),
-        flate2::Compression::fast(),
-    ));
-    for (path, body) in [
+    gen::gzip(&gen::tar(&[
         ("package/package.json", manifest.as_bytes()),
         ("package/index.js", index.as_bytes()),
-    ] {
-        let mut header = tar::Header::new_ustar();
-        header.set_size(body.len() as u64);
-        header.set_mode(0o644);
-        header.set_mtime(0);
-        header.set_cksum();
-        tar.append_data(&mut header, path, body).unwrap();
-    }
-    tar.into_inner().unwrap().finish().unwrap()
+    ]))
 }
 
 /// Serve every patched package's [`artifact_bytes`] at its grant's URL.
