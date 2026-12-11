@@ -5855,17 +5855,26 @@ Leave the directory out of the gem before the next build:
         f.start_with?(*%w[bin/ Gemfile .gitignore .socket/])
 ```
 
-A vendored run that vendored a gem, and an agent run that recorded a gem patch, say so in
-their next steps when a `*.gemspec` in the project root assigns `files` from a
-`git ls-files` of the whole repository (in backticks, `%x`, or the word list of an
-`IO.popen`). The gemspec is read as text and never run, and the step is left out when the
-check cannot tell: a gemspec that names `.socket` anywhere in its code (the manifest's own
-directory, where `--manifest-path` moved it), a listing with a pathspec
-(`git ls-files -- lib`), a list that is narrowed with `select`, `filter`, `grep` or
-`keep_if`, one that rejects every dotfile (`f.start_with?(".")`), and a listing kept in a
-variable or built in a file the gemspec loads. A filter of another shape that happens to
-drop `.socket/` is not seen, and the step is then printed for a gemspec that packs nothing
-of it. A gemspec in another directory is not read.
+A vendored run that vendored a package, and an agent run that recorded a patch, say so in
+their next steps when a `*.gemspec` in the project root leaves `files` as a `git ls-files`
+of the whole repository (in backticks, `%x`, or the word list of an `IO.popen`), whatever
+ecosystem the patch is for. The gemspec is read as text and never run. Only the statements
+that start with the `files` attribute are read (`spec.files = …`, `spec.files += …`,
+`spec.files.reject! { … }`), each as far as its indentation reaches, and the step is left
+out when the check cannot tell:
+
+- the gemspec names `.socket` as a path anywhere in its code (or the manifest's own
+  directory, where `--manifest-path` moved it);
+- the listing has a pathspec (`git ls-files -- lib`) or a shell pipe;
+- the list is narrowed with `select`, `filter`, `grep`, `keep_if` or `&`, in that statement
+  or a later one on `files`, or is replaced by a later `spec.files = …`;
+- every dotfile is rejected (`f.start_with?(".")`, `%r{\A\.}`, `/^\./`);
+- the listing is kept in a variable, or built in a file the gemspec loads.
+
+A filter of another shape that happens to drop `.socket/` is not seen, and the step is then
+printed for a gemspec that packs nothing of it. A gemspec in another directory is not read,
+and an agent run whose manifest is in the project root or outside the project names no
+directory, so it prints no such step.
 
 Hosted mode adds nothing to the repository but the changes to `Gemfile` and `Gemfile.lock`,
 which the template leaves out of the gem.

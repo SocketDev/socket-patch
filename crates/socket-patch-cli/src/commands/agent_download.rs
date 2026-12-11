@@ -2811,10 +2811,16 @@ pub(crate) fn next_steps(
     // re-apply.
     let reapply = ecosystems.iter().any(|e| *e != Ecosystem::Golang) || ecosystems.is_empty();
     // A gem library's gemspec that lists the files git tracks packs the
-    // committed manifest into the gem it builds (#2354). A directory
-    // outside the project is not among those files.
+    // committed manifest into the gem it builds, whatever the patches are
+    // for (#2354). A directory outside the project is not among those
+    // files.
+    let inside = socket_dir.strip_prefix(project_root).is_ok_and(|below| {
+        below
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    });
     let mut extra = Vec::new();
-    if ecosystems.contains(&Ecosystem::Gem) && socket_dir.strip_prefix(project_root).is_ok() {
+    if inside {
         extra.extend(super::gemspec_hints::packed_dir_step(
             project_root,
             &shown_dir,
@@ -3102,12 +3108,19 @@ mod tests {
             elsewhere[3].contains("the committed ops/patches/ into the gem"),
             "{elsewhere:?}"
         );
-        // A run that recorded no gem patch says nothing of the gemspec,
-        // nor does one whose manifest is outside the project.
-        assert_eq!(steps(&["pkg:npm/minimist@1.2.2"], root).len(), 3);
+        // The gemspec packs the manifest whatever the patch is for.
+        assert_eq!(steps(&["pkg:npm/minimist@1.2.2"], root).len(), 4);
+        // A manifest outside the project, or in its root, names no
+        // directory the gemspec could reject.
         let outside = tempfile::tempdir().unwrap();
-        let away = next_steps(&["pkg:gem/rack@2.2.3"], outside.path(), root, false);
-        assert_eq!(away.len(), 3, "{away:?}");
+        for socket_dir in [
+            outside.path().to_path_buf(),
+            root.join("../shared/patches"),
+            root.to_path_buf(),
+        ] {
+            let away = next_steps(&["pkg:gem/rack@2.2.3"], &socket_dir, root, false);
+            assert_eq!(away.len(), 3, "{away:?}");
+        }
         // A gemspec that leaves the directory out is left alone.
         std::fs::write(
             root.join("mylib.gemspec"),

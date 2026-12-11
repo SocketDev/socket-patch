@@ -5658,13 +5658,12 @@ fn print_vendor_closing(
             extra.extend(super::docker_hints::gem_layer_step(&common.cwd));
         }
         // A gem library's gemspec that lists the files git tracks packs
-        // the committed `.socket/` into the gem it builds (#2354).
-        if gems > 0 {
-            extra.extend(super::gemspec_hints::packed_dir_step(
-                &common.cwd,
-                SOCKET_DIR,
-            ));
-        }
+        // the committed `.socket/` into the gem it builds, whatever was
+        // vendored there (#2354).
+        extra.extend(super::gemspec_hints::packed_dir_step(
+            &common.cwd,
+            SOCKET_DIR,
+        ));
         if wired_flavors.contains("bun") && common.cwd.join("bun.lockb").exists() {
             extra.push(
                 "For binary Bun workspaces, also commit the workspace members' \
