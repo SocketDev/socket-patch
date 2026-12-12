@@ -9,7 +9,7 @@
 //! (`patch::redirect::rewrite_npm_lock`) rewrites every present npm lock (npm
 //! 12 reifies from `package-lock.json` beside a committed shrinkwrap), so
 //! either may carry the wiring. Each lock's entries come from the lock
-//! inventory's own walk ([`npm_lock_nodes`]), one of two entry trees:
+//! inventory's own walk ([`npm_install_entries`]), one of two entry trees:
 //!
 //! * `packages` (lockfileVersion 2/3): keys containing `node_modules/`; the
 //!   package is the entry's `name` field when present (npm writes it for
@@ -75,8 +75,7 @@ use crate::utils::digest::is_sri_pin;
 use crate::utils::pnpm_workspace::PNPM_WORKSPACE;
 use crate::vendor::lock_inventory::pnpm::{is_rush, rush_lock_rels};
 use crate::vendor::lock_inventory::{
-    npm_lock_bundled_nodes, npm_lock_legacy_mirror_nodes, npm_lock_located_nodes, LockIntegrity,
-    NpmLockNode,
+    npm_install_entries, npm_lock_legacy_mirror_nodes, LockIntegrity, NpmLockNode,
 };
 use crate::vendor::npm_origin::{
     npm_link_source_identity, npm_non_registry_entries, npm_override_only_entries,
@@ -454,19 +453,27 @@ async fn extract_package_lock(
     // registry must not become a ref (with no install it would attest from
     // the lockfile basis) — the shared walk reads the mirror only for a v1
     // lock.
-    for (location, node) in npm_lock_located_nodes(&doc) {
-        entry_ref(ctx, file, &location, &node, &mut read, out);
+    // Keep diagnostic order: handle ordinary installs before bundled copies.
+    let mut bundled = Vec::new();
+    for entry in npm_install_entries(&doc) {
+        if entry.bundled {
+            bundled.push((entry.location, entry.node));
+        } else {
+            entry_ref(ctx, file, &entry.location, &entry.node, &mut read, out);
+        }
     }
     // Bundled entries are never refs (a Socket url written there wires
     // nothing), but each one IS an install of that `name@version` from a
     // non-Socket source — the parent's tarball — so it contests a ref for
     // the same version, here ([`push_uncontested`]) and in any other lock
     // (the orchestrator).
-    for (location, node) in npm_lock_bundled_nodes(&doc) {
+    for (location, node) in bundled {
         read.mention(node.name, node.version);
         if let Some(purl) = node.version.and_then(|v| npm_purl(node.name, v)) {
             out.resolved_elsewhere(file, Some(purl.clone()));
-            read.bundled.entry(purl).or_insert(location);
+            read.bundled
+                .entry(purl)
+                .or_insert_with(|| location.into_owned());
         }
     }
     // Only a lock that spells `"patched"` at all is walked for npm's
@@ -493,7 +500,7 @@ async fn extract_package_lock(
 /// sibling npm lock's and other locks' refs for it are contested too. A
 /// mirror node that agrees, or a mirror that does not mention the package,
 /// contests nothing; a mirror node wired while `packages` is not is never a
-/// ref (see [`npm_lock_nodes`]).
+/// ref (see [`npm_install_entries`]).
 ///
 /// A mirror node with NO `resolved` but the wired ref's (patched)
 /// `integrity` agrees too (#879): npm 7-12's serializer never writes

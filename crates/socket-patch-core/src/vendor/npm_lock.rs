@@ -26,7 +26,7 @@ use crate::utils::fs::{atomic_write_bytes_preserving_mode, read_regular_to_bytes
 use crate::utils::socket_dir::remove_tree_and_prune;
 
 use super::common::{parse_json_manifest, refused, JsonLayout};
-use super::lock_inventory::{npm_lock_entries, NpmLockSection};
+use super::lock_inventory::{npm_legacy_entries, npm_package_entries};
 use super::npm_common::{
     guard_revert_uuid_dir, vendor_npm_family, NpmCommit, NpmCoords, NpmLockBackend, NpmStagedPack,
     NpmVendorRequest, WireCx,
@@ -1011,9 +1011,8 @@ pub(super) async fn check_wiring(entry: &VendorEntry, project_root: &Path) -> Re
         // (#753) installs unpatched whatever this lock says, and vendor
         // cannot rewire it, so its "re-run vendor" advice does not apply.
         let beneath = npm_shrinkwrapped_entries(&lock);
-        let mut copies: Vec<(&str, &String)> = npm_lock_entries(&lock)
-            .into_iter()
-            .filter(|e| e.section == NpmLockSection::Packages && e.value.is_object())
+        let mut copies: Vec<(&str, &String)> = npm_package_entries(&lock)
+            .filter(|e| e.value.is_object())
             .filter(|e| e.node.name == name && e.node.version == Some(version.as_str()))
             .filter_map(|e| Some((e.key, beneath.get(e.key)?)))
             .collect();
@@ -1060,12 +1059,9 @@ fn scan_lock_matches(
     let non_registry = npm_non_registry_entries(lock, overrides);
     let mut member: Option<String> = None;
     let shrinkwrapped = npm_shrinkwrapped_entries(lock);
-    let candidates = npm_lock_entries(lock).into_iter().filter(|e| {
+    let candidates = npm_package_entries(lock).filter(|e| {
         // The root "" entry is the project itself, never a dependency.
-        e.section == NpmLockSection::Packages
-            && !e.key.is_empty()
-            && e.node.name == name
-            && e.node.version == Some(version)
+        !e.key.is_empty() && e.node.name == name && e.node.version == Some(version)
     });
     for e in candidates {
         let key = e.key;
@@ -1199,9 +1195,7 @@ fn legacy_rewire_targets(
     name: &str,
     version: &str,
 ) -> Vec<String> {
-    npm_lock_entries(lock)
-        .into_iter()
-        .filter(|e| e.section == NpmLockSection::Legacy)
+    npm_legacy_entries(lock)
         .filter(|e| e.node.name == name && e.node.version == Some(version))
         // Parity with the `packages` scan's inBundle skip: a bundled copy
         // ships inside its parent's tarball, npm never installs it from
@@ -1216,7 +1210,7 @@ fn legacy_rewire_targets(
         // would record wiring for bytes that never install.
         .filter(|e| !non_registry.contains_key(e.packages_key.as_ref()))
         .filter(|e| e.value.is_object())
-        .map(|e| e.pointer)
+        .map(|e| e.address.into_pointer())
         .collect()
 }
 
