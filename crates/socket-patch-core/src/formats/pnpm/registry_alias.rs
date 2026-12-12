@@ -171,29 +171,30 @@ fn token_alias<'t>(token: &'t str, owned: &Owned) -> Option<&'t str> {
     owned.alias(registry).then_some(registry)
 }
 
-/// `text` with every `(name@from` peer reference (followed by `)` or `(`)
-/// respelled `(name@to`.
-fn retoken_peers(text: &str, name: &str, from: &str, to: &str) -> Option<String> {
+/// Prepare the spelling once for every peer reference to a release.
+fn peer_rewriter(name: &str, from: &str, to: &str) -> impl Fn(&str) -> Option<String> {
     let needle = format!("({name}@{from}");
-    if !text.contains(&needle) {
-        return None;
-    }
-    let mut out = String::with_capacity(text.len() + to.len());
-    let mut rest = text;
-    let mut changed = false;
-    while let Some(at) = rest.find(&needle) {
-        let after = &rest[at + needle.len()..];
-        out.push_str(&rest[..at]);
-        if after.starts_with([')', '(']) {
-            out.push_str(&format!("({name}@{to}"));
-            changed = true;
-        } else {
-            out.push_str(&needle);
+    let replacement = format!("({name}@{to}");
+    move |text| {
+        if !text.contains('(') {
+            return None;
         }
-        rest = after;
+        let mut out = String::new();
+        let mut last = 0;
+        for (at, _) in text.match_indices(&needle) {
+            let end = at + needle.len();
+            if text[end..].starts_with([')', '(']) {
+                out.push_str(&text[last..at]);
+                out.push_str(&replacement);
+                last = end;
+            }
+        }
+        if last == 0 {
+            return None;
+        }
+        out.push_str(&text[last..]);
+        Some(out)
     }
-    out.push_str(rest);
-    changed.then_some(out)
 }
 
 /// Whether `text`, a lock [`OverrideLock::parse`] refuses, may still hold
@@ -417,7 +418,9 @@ impl OverrideLock {
         Ok(outcome)
     }
 
-    fn pin_in_place(&mut self, pin: &AliasPin<'_>) -> Result<Pinned, String> {
+    /// For a batch that discards the entire lock on the first error. A
+    /// caller that keeps earlier edits after an error must use [`Self::pin`].
+    pub(crate) fn pin_in_place(&mut self, pin: &AliasPin<'_>) -> Result<Pinned, String> {
         let release = format!("{}@{}", pin.name, pin.version);
         let entries: Vec<(usize, usize, String)> = self
             .blocks("packages")
@@ -447,7 +450,7 @@ impl OverrideLock {
         let at = (header + 1..end)
             .find(|&i| parse_key_line(&self.lines[i], 4).is_some_and(|(k, _, _)| k == "resolution"))
             .ok_or_else(|| format!("has no `resolution` for {release}"))?;
-        let original = self.lines[at].clone();
+        let original = &self.lines[at];
         // Only a registry tarball can be swapped for another: a git or
         // directory resolution names something else.
         let flow = original
@@ -462,16 +465,17 @@ impl OverrideLock {
                 "resolves {release} with more than an integrity and a tarball"
             ));
         }
-        if from == to && original == resolution {
+        if from == to && original == &resolution {
             return Ok(Pinned::InPlace);
         }
         self.retoken(pin.name, pin.version, &from, &to, &Specifier::Alias)?;
         // The entry is found again: the rename may have moved nothing yet,
         // but the lines above it can have changed.
+        let renamed = format!("{}@{to}", pin.name);
         let (header, end, _) = self
             .blocks("packages")
             .into_iter()
-            .find(|(_, _, key)| *key == format!("{}@{to}", pin.name))
+            .find(|(_, _, key)| *key == renamed)
             .expect("the entry was just renamed");
         let field = |line: &String, name: &str| {
             parse_key_line(line, 4).is_some_and(|(key, _, _)| key == name)
@@ -504,12 +508,15 @@ impl OverrideLock {
         moves: &dyn Fn(&HostedOverride) -> bool,
         specifier: &dyn Fn(&str, &str) -> Option<String>,
     ) -> Result<Vec<HostedOverride>, String> {
-        let mut edited = self.clone();
-        let moved: Vec<HostedOverride> = edited
+        let moved: Vec<HostedOverride> = self
             .aliased()
             .into_iter()
             .filter(|pin| moves(pin))
             .collect();
+        if moved.is_empty() {
+            return Ok(moved);
+        }
+        let mut edited = self.clone();
         for pin in &moved {
             edited.retoken(
                 &pin.name,
@@ -608,15 +615,15 @@ impl OverrideLock {
             }
         }
         // Peer suffixes and dependency references in `snapshots:`.
+        let peers = peer_rewriter(name, from, to);
         for (header, end, key) in self.blocks("snapshots") {
-            if let Some(new_key) = retoken_peers(&key, name, from, to) {
+            if let Some(new_key) = peers(&key) {
                 self.touched
                     .insert(strip_pnpm_peer_suffix(&new_key).to_string());
                 self.rekey(1, header, &new_key);
             }
-            for i in header + 1..end {
-                let line = self.lines[i].clone();
-                let Some((dep, repr, rest)) = parse_key_line(&line, 6) else {
+            for line in &mut self.lines[header + 1..end] {
+                let Some((dep, repr, rest)) = parse_key_line(line, 6) else {
                     continue;
                 };
                 let value = unquote_value(rest);
@@ -633,16 +640,16 @@ impl OverrideLock {
                     new_value = Some(format!("{to}{}", &value[from.len()..]));
                 }
                 let seen = new_value.as_deref().unwrap_or(value);
-                if let Some(peers) = retoken_peers(seen, name, from, to) {
-                    new_value = Some(peers);
+                if let Some(changed) = peers(seen) {
+                    new_value = Some(changed);
                 }
                 if let Some(new_value) = new_value {
-                    self.lines[i] = format!("      {repr}: {}", yaml_value(&new_value));
+                    *line = format!("      {repr}: {}", yaml_value(&new_value));
                     self.changed = true;
                 }
             }
         }
-        self.retoken_importers(name, version, from, to, specifier)
+        self.retoken_importers(name, version, from, to, specifier, peers)
     }
 
     /// The importers' part of [`Self::retoken`]: a direct dependency locked
@@ -655,25 +662,25 @@ impl OverrideLock {
         from: &str,
         to: &str,
         specifier: &Specifier<'_>,
+        peers: impl Fn(&str) -> Option<String>,
     ) -> Result<(), String> {
         let release = format!("{name}@{version}");
         for (header, end, importer) in self.blocks("importers") {
-            let mut dep: Option<String> = None;
-            let mut spec_line: Option<usize> = None;
-            for i in header + 1..end {
-                let line = self.lines[i].clone();
-                if let Some((key, _, "")) = parse_key_line(&line, 6) {
-                    dep = Some(key.to_string());
-                    spec_line = None;
+            let mut dep = None;
+            let mut spec_line: Option<&mut String> = None;
+            for line in &mut self.lines[header + 1..end] {
+                let Some((field, _, rest)) = parse_key_line(line, 8) else {
+                    if let Some((key, _, "")) = parse_key_line(line, 6) {
+                        dep = Some(key);
+                        spec_line = None;
+                    }
                     continue;
-                }
-                let (Some(dep), Some((field, _, rest))) =
-                    (dep.as_deref(), parse_key_line(&line, 8))
-                else {
+                };
+                let Some(dep) = dep else {
                     continue;
                 };
                 if field == "specifier" {
-                    spec_line = Some(i);
+                    spec_line = Some(line);
                     continue;
                 }
                 if field != "version" {
@@ -692,15 +699,15 @@ impl OverrideLock {
                 let mut new_value = None;
                 if dep == name {
                     let locked_here = value.strip_prefix(from).is_some_and(follows_token);
-                    let Some(at) = spec_line else {
+                    let Some(spec_line) = spec_line.as_deref_mut() else {
                         return Err(format!(
                             "locks {name} for importer `{importer}` without a specifier"
                         ));
                     };
-                    let spec = parse_key_line(&self.lines[at], 8)
-                        .map(|(_, _, rest)| unquote_value(rest).to_string())
-                        .unwrap_or_default();
                     if let Specifier::Alias = specifier {
+                        let spec = parse_key_line(spec_line, 8)
+                            .map(|(_, _, rest)| unquote_value(rest))
+                            .unwrap_or_default();
                         // pnpm applies the override to every specifier that
                         // admits the release, wherever it is locked now.
                         // Already ours: the short spelling, or the long one
@@ -711,7 +718,7 @@ impl OverrideLock {
                         let applies = if ours {
                             Some(true)
                         } else {
-                            override_applies(&spec, version)
+                            override_applies(spec, version)
                         };
                         match (locked_here, applies) {
                             (true, Some(true)) | (false, Some(false)) => {}
@@ -741,16 +748,16 @@ impl OverrideLock {
                                 })?
                             }
                         };
-                        self.lines[at] = format!("        specifier: {}", yaml_value(&new_spec));
+                        *spec_line = format!("        specifier: {}", yaml_value(&new_spec));
                         new_value = Some(format!("{to}{}", &value[from.len()..]));
                     }
                 }
                 let seen = new_value.as_deref().unwrap_or(value);
-                if let Some(peers) = retoken_peers(seen, name, from, to) {
-                    new_value = Some(peers);
+                if let Some(changed) = peers(seen) {
+                    new_value = Some(changed);
                 }
                 if let Some(new_value) = new_value {
-                    self.lines[i] = format!("        version: {}", yaml_value(&new_value));
+                    *line = format!("        version: {}", yaml_value(&new_value));
                     self.changed = true;
                 }
             }
@@ -1207,6 +1214,16 @@ mod tests {
             .unwrap();
         empty.set_overrides(&[]);
         assert_eq!(empty.render().unwrap(), format!("{version}settings:\n"));
+    }
+
+    #[test]
+    fn peer_rewriting_preserves_longer_versions_and_nested_groups() {
+        let rewrite = peer_rewriter("p", "1.0.0", "socket-12345678:1.0.0");
+        assert_eq!(rewrite("v(p@1.0.01)(p@1.0.0-beta)"), None);
+        assert_eq!(
+            rewrite("v(p@1.0.0)(p@1.0.01)(p@1.0.0(q@2))").as_deref(),
+            Some("v(p@socket-12345678:1.0.0)(p@1.0.01)(p@socket-12345678:1.0.0(q@2))")
+        );
     }
 
     fn pin_of<'p>(patch: &'p Patch, alias: &'p str) -> AliasPin<'p> {
