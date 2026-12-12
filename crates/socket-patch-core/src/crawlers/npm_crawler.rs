@@ -11,7 +11,7 @@ use super::types::{CrawledPackage, CrawlerOptions};
 use super::walk_pool::{par_map, run_walk};
 use crate::formats::yarn::classic_rc;
 use crate::patch::path_safety;
-use crate::utils::fs::{is_dir, is_dir_sync, read_dir_entries_sync};
+use crate::utils::fs::{is_dir_sync, read_dir_entries_sync};
 use crate::utils::purl::{percent_decode_purl_component, strip_purl_qualifiers};
 use crate::vendor::vlt_lock_text::decode_vlt_dep_id;
 
@@ -623,7 +623,7 @@ fn pnpm_shaped_store_layout(name: &str) -> Option<StoreLayout> {
 /// never hides one. Scoped and legacy entries nest deeper than
 /// `<store>/<entry>/node_modules`, and a relocated store has no fixed
 /// name, hence the walk up every ancestor.
-fn is_inside_another_store(store: &Path, stores: &[(StoreLayout, PathBuf)]) -> bool {
+fn is_inside_another_store(store: &Path, stores: &HashSet<PathBuf>) -> bool {
     store.ancestors().skip(1).any(|dir| {
         let fixed_name = dir.file_name().and_then(OsStr::to_str).is_some_and(|name| {
             pnpm_shaped_store_layout(name).is_some()
@@ -634,7 +634,7 @@ fn is_inside_another_store(store: &Path, stores: &[(StoreLayout, PathBuf)]) -> b
         if fixed_name {
             dir.parent().and_then(Path::file_name) == Some(OsStr::new("node_modules"))
         } else {
-            stores.iter().any(|(_, other)| other == dir)
+            stores.contains(dir)
         }
     })
 }
@@ -2765,16 +2765,6 @@ impl StoreEntry {
             .collect()
     }
 
-    fn npm(entries: Vec<(String, PathBuf)>) -> Vec<StoreEntry> {
-        entries
-            .into_iter()
-            .map(|(name, node_modules)| StoreEntry {
-                advertised: decode_npm_store_entry_name(&name),
-                node_modules,
-            })
-            .collect()
-    }
-
     fn vlt(entries: Vec<(OsString, PathBuf)>) -> Vec<StoreEntry> {
         entries
             .into_iter()
@@ -3280,11 +3270,12 @@ enum ScanEvent {
 
 /// A virtual-store entry found by
 /// [`NpmCrawler::list_pnpm_store_entries_sync`] or
-/// [`NpmCrawler::vlt_store_entry_dirs`]: its flat (or synthesized nested)
-/// name, what that name advertises under its store layout, its
-/// `node_modules`, and — when the caller asked for listings and the dir
-/// opened — that `node_modules`' listing.
+/// [`NpmCrawler::vlt_store_entry_dirs`]. Keep the identity advertised by
+/// the entry name, its `node_modules` path and, when requested and
+/// available, the directory listing.
 struct StoreEntryDir {
+    /// Raw or synthesized name for the store enumeration oracle.
+    #[cfg(test)]
     name: String,
     advertised: Option<(String, String)>,
     node_modules: PathBuf,
@@ -4267,13 +4258,9 @@ impl NpmCrawler {
     fn resolver_store_entries(nm_path: &Path, name: &OsStr, kind: StoreKind) -> Vec<StoreEntry> {
         let store = nm_path.join(name);
         match kind {
-            StoreKind::PnpmShaped(layout) => StoreEntry::from_dirs(
-                Self::list_pnpm_shaped_store_entries_sync(&store, layout, false, false),
-            ),
-            StoreKind::Vlt => StoreEntry::vlt(Self::list_vlt_store_entries_sync(&store)),
-            StoreKind::NpmLinked => {
-                StoreEntry::from_dirs(Self::list_npm_store_entries_sync(&store, false))
-            }
+            StoreKind::PnpmShaped(layout) => layout.entries(&store),
+            StoreKind::Vlt => StoreLayout::Vlt.entries(&store),
+            StoreKind::NpmLinked => StoreLayout::NpmLinked.entries(&store),
             StoreKind::PnpmModulesYaml => match relocated_pnpm_virtual_store_sync(nm_path) {
                 Some(store) => {
                     StoreEntry::from_dirs(Self::list_pnpm_store_entries_sync(&store, false))
@@ -4708,6 +4695,7 @@ impl NpmCrawler {
                 .into_iter()
                 .map(|(name, node_modules)| StoreEntryDir {
                     advertised: decode_pnpm_store_entry_name(&name),
+                    #[cfg(test)]
                     name,
                     node_modules,
                     listing: None,
@@ -4728,6 +4716,7 @@ impl NpmCrawler {
             let entries = global_store_entries
                 .into_iter()
                 .map(|e| StoreEntryDir {
+                    #[cfg(test)]
                     name: e.node_modules.display().to_string(),
                     advertised: e.advertised,
                     node_modules: e.node_modules,
@@ -5104,6 +5093,7 @@ impl NpmCrawler {
                 if let Some(listing) = listing {
                     return vec![StoreEntryDir {
                         advertised: decode(&entry.name_str),
+                        #[cfg(test)]
                         name: entry.name_str,
                         node_modules: entry_nm,
                         listing: Some(listing),
@@ -5113,6 +5103,7 @@ impl NpmCrawler {
             if is_dir_sync(&entry_nm) {
                 vec![StoreEntryDir {
                     advertised: decode(&entry.name_str),
+                    #[cfg(test)]
                     name: entry.name_str,
                     node_modules: entry_nm,
                     listing: None,
@@ -5122,6 +5113,7 @@ impl NpmCrawler {
                     .into_iter()
                     .map(|(name, node_modules)| StoreEntryDir {
                         advertised: decode(&name),
+                        #[cfg(test)]
                         name,
                         node_modules,
                         listing: None,
@@ -5149,25 +5141,6 @@ impl NpmCrawler {
             Self::list_pnpm_store_entries_sync(&store_path, false)
                 .into_iter()
                 .map(|entry| (entry.name, entry.node_modules))
-                .collect()
-        })
-        .await
-    }
-
-    /// Async [`StoreEntry`] view of
-    /// [`Self::list_pnpm_shaped_store_entries_sync`].
-    async fn list_pnpm_shaped_store_entries(
-        store_path: &Path,
-        layout: StoreLayout,
-    ) -> Vec<StoreEntry> {
-        let store_path = store_path.to_path_buf();
-        run_walk(move || {
-            Self::list_pnpm_shaped_store_entries_sync(&store_path, layout, false, false)
-                .into_iter()
-                .map(|entry| StoreEntry {
-                    advertised: entry.advertised,
-                    node_modules: entry.node_modules,
-                })
                 .collect()
         })
         .await
@@ -5210,6 +5183,7 @@ impl NpmCrawler {
             Self::list_vlt_store_entries_sync(store_path),
             |(name, node_modules)| StoreEntryDir {
                 advertised: decode_vlt_store_entry_name(&name),
+                #[cfg(test)]
                 name: name.to_string_lossy().into_owned(),
                 listing: Some(list_dir_sync(&node_modules)),
                 node_modules,
@@ -5218,6 +5192,7 @@ impl NpmCrawler {
     }
 
     /// Async view of [`Self::list_vlt_store_entries_sync`].
+    #[cfg(test)]
     async fn list_vlt_store_entries(store_path: &Path) -> Vec<(OsString, PathBuf)> {
         let store_path = store_path.to_path_buf();
         run_walk(move || Self::list_vlt_store_entries_sync(&store_path)).await
@@ -5264,6 +5239,7 @@ impl NpmCrawler {
             }
             Some(StoreEntryDir {
                 advertised: decode_npm_store_entry_name(&name),
+                #[cfg(test)]
                 name,
                 listing: read_listings.then(|| list_dir_sync(&node_modules)),
                 node_modules,
@@ -5272,19 +5248,6 @@ impl NpmCrawler {
         .into_iter()
         .flatten()
         .collect()
-    }
-
-    /// Async `(name, node_modules)` view of
-    /// [`Self::list_npm_store_entries_sync`].
-    async fn list_npm_store_entries(store_path: &Path) -> Vec<(String, PathBuf)> {
-        let store_path = store_path.to_path_buf();
-        run_walk(move || {
-            Self::list_npm_store_entries_sync(&store_path, false)
-                .into_iter()
-                .map(|entry| (entry.name, entry.node_modules))
-                .collect()
-        })
-        .await
     }
 
     /// Descend a *nested* virtual-store host dir, yielding
@@ -5439,6 +5402,19 @@ enum StoreLayout {
 }
 
 impl StoreLayout {
+    /// The resolver and peer discovery use the same entry advertisements.
+    fn entries(self, store: &Path) -> Vec<StoreEntry> {
+        match self {
+            Self::Pnpm | Self::Bun | Self::Deno => StoreEntry::from_dirs(
+                NpmCrawler::list_pnpm_shaped_store_entries_sync(store, self, false, false),
+            ),
+            Self::Vlt => StoreEntry::vlt(NpmCrawler::list_vlt_store_entries_sync(store)),
+            Self::NpmLinked => {
+                StoreEntry::from_dirs(NpmCrawler::list_npm_store_entries_sync(store, false))
+            }
+        }
+    }
+
     /// The `(name, version)` a pnpm-shaped store's entry name advertises
     /// (see [`PNPM_SHAPED_STORES`]); `None` = unknowable, stays probeable.
     fn decode_pnpm_shaped(self, entry_name: &str) -> Option<(String, String)> {
@@ -5473,12 +5449,11 @@ impl StoreLayout {
 ///    have neither and return early — the cheap common case. pnpm <=3
 ///    legacy stores are keyed by plain `name/version` and cannot hold
 ///    peer-variant duplicates, so they are deliberately not probed.
-/// 2. pnpm entries come from the shared layout walker
-///    (`list_pnpm_store_entries`, flat + nested); an entry whose name
-///    decodes to a DIFFERENT name@version is skipped and an undecodable
-///    name stays probeable. vlt entries come from `list_vlt_store_entries`
-///    and must decode to exactly the primary's name@version: an
-///    undecodable vlt id (git, remote, `file:`) is never a peer variant.
+/// 2. The resolver's layout walker finds both flat and nested pnpm
+///    entries. An entry whose name decodes to a different name@version
+///    is skipped and an undecodable name stays probeable. vlt entries
+///    must decode to exactly the primary's name@version. An undecodable
+///    vlt id (git, remote, `file:`) is never a peer variant.
 ///    A matching copy inside one is still installed, and
 ///    `NpmCrawler::find_by_purls` returns it as a primary of its own (it
 ///    probes every undecodable entry), so it is patched like any other.
@@ -5497,49 +5472,50 @@ pub async fn find_store_peer_variant_copies(
     scope: crate::utils::repo_root::ReadScope,
     pkg_path: &Path,
 ) -> Vec<PathBuf> {
-    find_store_peer_variant_copies_reusing(scope, pkg_path, &mut HashSet::new()).await
+    let pkg_path = pkg_path.to_path_buf();
+    run_walk(move || {
+        let mut variants = PeerVariants::default();
+        let canonical = pkg_path.canonicalize().ok();
+        variants.find(scope, &pkg_path, canonical.as_deref());
+        variants.copies
+    })
+    .await
 }
 
-/// Discover candidate stores for every input path, but enumerate a
-/// physical store only once per layout and package identity in one
-/// aggregate expansion. Alias ancestry can expose additional stores even
-/// when the input's canonical package was already seen.
-async fn find_store_peer_variant_copies_reusing(
+/// Search both spellings. An alias can expose stores absent from the
+/// canonical ancestry. A store found by name takes precedence over a
+/// relocated pnpm store, which in turn precedes Yarn's pnpm linker.
+fn peer_stores(
     scope: crate::utils::repo_root::ReadScope,
     pkg_path: &Path,
-    scanned: &mut HashSet<(PathBuf, StoreLayout, String, String)>,
-) -> Vec<PathBuf> {
-    // 1. Candidate stores from both ancestor chains (cheap stats only —
-    //    no file reads until a store is actually found).
-    let canonical_pkg = tokio::fs::canonicalize(pkg_path).await.ok();
-    let mut stores: Vec<(StoreLayout, PathBuf)> = Vec::new();
-    let mut seen_stores: HashSet<PathBuf> = HashSet::new();
-    let chains = [Some(pkg_path), canonical_pkg.as_deref()];
+    canonical: Option<&Path>,
+) -> Vec<(StoreLayout, PathBuf)> {
+    let chains = [
+        Some(pkg_path),
+        canonical.filter(|p| p.as_os_str() != pkg_path.as_os_str()),
+    ];
+    let mut stores = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |layout, store: PathBuf| {
+        if seen.insert(store.clone()) {
+            stores.push((layout, store));
+        }
+    };
     for start in chains.into_iter().flatten() {
-        let mut cur = start.parent();
-        while let Some(dir) = cur {
+        for dir in start.ancestors().skip(1) {
             let name = dir.file_name().and_then(OsStr::to_str);
             if let Some(layout) = name.and_then(pnpm_shaped_store_layout) {
-                if seen_stores.insert(dir.to_path_buf()) {
-                    stores.push((layout, dir.to_path_buf()));
-                }
-                cur = dir.parent();
+                add(layout, dir.to_path_buf());
                 continue;
             }
             match name {
-                Some(VLT_STORE_NAME) => {
-                    if seen_stores.insert(dir.to_path_buf()) {
-                        stores.push((StoreLayout::Vlt, dir.to_path_buf()));
-                    }
-                }
+                Some(VLT_STORE_NAME) => add(StoreLayout::Vlt, dir.to_path_buf()),
                 // `.store` is npm's only when it sits in a `node_modules`.
                 Some(NPM_LINKED_STORE_NAME)
                     if dir.parent().and_then(Path::file_name)
                         == Some(OsStr::new("node_modules")) =>
                 {
-                    if seen_stores.insert(dir.to_path_buf()) {
-                        stores.push((StoreLayout::NpmLinked, dir.to_path_buf()));
-                    }
+                    add(StoreLayout::NpmLinked, dir.to_path_buf());
                 }
                 Some("node_modules") => {
                     let others = [
@@ -5548,179 +5524,168 @@ async fn find_store_peer_variant_copies_reusing(
                     ];
                     for (child, layout) in PNPM_SHAPED_STORES.into_iter().chain(others) {
                         let store = dir.join(child);
-                        if is_dir(&store).await && seen_stores.insert(store.clone()) {
-                            stores.push((layout, store));
+                        if is_dir_sync(&store) {
+                            add(layout, store);
                         }
                     }
                 }
                 _ => {}
             }
-            cur = dir.parent();
         }
     }
-    // A pnpm store relocated by `virtualStoreDir` has no fixed name; the
-    // importer's `node_modules/.modules.yaml` says where it is. Only a
-    // store that holds the primary itself counts (a transitive copy, or a
-    // direct dep's link target on the canonical chain): an enclosing
-    // project's `.modules.yaml` further up names a store this project
-    // does not use. Containment is also checked canonically, so a store
-    // named through a linked ancestor (macOS `/var` → `/private/var`)
-    // is kept in the same spelling as the other layouts' stores.
-    let canonical_start = canonical_pkg.clone();
-    let candidates: Vec<(PathBuf, PathBuf)> = chains
-        .into_iter()
-        .flatten()
-        .flat_map(|start| {
-            start
-                .ancestors()
-                .skip(1)
-                .map(move |dir| (start.to_path_buf(), dir.join("node_modules")))
-        })
-        .collect();
-    let relocated = run_walk(move || {
-        candidates
-            .iter()
-            .filter_map(|(start, nm)| {
-                relocated_pnpm_virtual_store_sync(nm).filter(|store| {
-                    start.starts_with(store)
-                        || canonical_start.as_ref().is_some_and(|canon| {
-                            std::fs::canonicalize(store).is_ok_and(|s| canon.starts_with(s))
-                        })
-                })
-            })
-            .collect::<Vec<_>>()
-    })
-    .await;
-    for store in relocated {
-        if seen_stores.insert(store.clone()) {
-            stores.push((StoreLayout::Pnpm, store));
-        }
-    }
-    // Yarn's pnpm-linker store relocated by `pnpmStoreFolder` (#859): the
-    // project's `node_modules` names no such store, its settings do. Only
-    // a store holding the primary itself counts, as above.
-    if let Some(canonical) = canonical_pkg.clone() {
-        let mut projects: Vec<PathBuf> = Vec::new();
-        for start in chains.into_iter().flatten() {
-            for dir in start.ancestors().skip(1) {
-                let nm = dir.join("node_modules");
-                if !projects.contains(&nm) {
-                    projects.push(nm);
-                }
+    // An enclosing project's `.modules.yaml` can name a store the
+    // primary does not use. Check containment through links too.
+    for start in chains.into_iter().flatten() {
+        for dir in start.ancestors().skip(1) {
+            let Some(store) = relocated_pnpm_virtual_store_sync(&dir.join("node_modules")) else {
+                continue;
+            };
+            if start.starts_with(&store)
+                || canonical
+                    .is_some_and(|p| store.canonicalize().is_ok_and(|real| p.starts_with(real)))
+            {
+                add(StoreLayout::Pnpm, store);
             }
         }
-        let yarn_stores = run_walk(move || {
-            projects
-                .iter()
-                .filter_map(|nm| relocated_yarn_pnpm_store_sync(scope, nm))
-                .filter(|store| {
-                    std::fs::canonicalize(store).is_ok_and(|real| canonical.starts_with(real))
-                })
-                .collect::<Vec<_>>()
-        })
-        .await;
-        for store in yarn_stores {
-            if seen_stores.insert(store.clone()) {
-                stores.push((StoreLayout::NpmLinked, store));
+    }
+    // Yarn's `pnpmStoreFolder` comes from project settings (#859).
+    // Only a store physically holding the primary counts.
+    if let Some(canonical) = canonical {
+        let mut projects = HashSet::new();
+        for start in chains.into_iter().flatten() {
+            for dir in start.ancestors().skip(1) {
+                if !projects.insert(dir) {
+                    continue;
+                }
+                let Some(store) = relocated_yarn_pnpm_store_sync(scope, &dir.join("node_modules"))
+                else {
+                    continue;
+                };
+                if store
+                    .canonicalize()
+                    .is_ok_and(|real| canonical.starts_with(real))
+                {
+                    add(StoreLayout::NpmLinked, store);
+                }
             }
         }
     }
     // A store nested in another store's entry is not a store (#1899).
-    let all_stores = stores.clone();
-    stores.retain(|(_, store)| !is_inside_another_store(store, &all_stores));
-    if stores.is_empty() {
-        return Vec::new();
+    stores.retain(|(_, store)| !is_inside_another_store(store, &seen));
+    stores
+}
+
+/// One read-only expansion. Check each alias's ancestry, but enumerate
+/// each physical store only once per layout and package identity.
+#[derive(Default)]
+struct PeerVariants {
+    scanned: HashSet<(PathBuf, StoreLayout, String, String)>,
+    seen: HashSet<PathBuf>,
+    copies: Vec<PathBuf>,
+    #[cfg(test)]
+    scans: Vec<PathBuf>,
+}
+
+impl PeerVariants {
+    fn expand(
+        &mut self,
+        scope: crate::utils::repo_root::ReadScope,
+        mut paths: Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
+        // Keep all primaries, in order, even when several are aliases.
+        let canonical: Vec<_> = paths.iter().map(|p| p.canonicalize().ok()).collect();
+        for (path, real) in paths.iter().zip(&canonical) {
+            self.seen.insert(real.as_ref().unwrap_or(path).clone());
+        }
+        for (path, real) in paths.iter().zip(canonical) {
+            self.find(scope, path, real.as_deref());
+        }
+        paths.append(&mut self.copies);
+        paths
     }
 
-    // 2. The primary's identity — the package.json is the authority, same
-    //    as the resolver. Unreadable/invalid ⇒ no safe way to identify
-    //    twins ⇒ none reported (the primary itself is still handled by
-    //    the caller).
-    let Some((full_name, version)) = read_package_json(&pkg_path.join("package.json")).await else {
-        return Vec::new();
-    };
-
-    let mut copies: Vec<PathBuf> = Vec::new();
-    let mut seen_copies: HashSet<PathBuf> = HashSet::new();
-    for (layout, store) in stores {
-        let canonical_store = tokio::fs::canonicalize(&store)
-            .await
-            .unwrap_or_else(|_| store.clone());
-        if !scanned.insert((canonical_store, layout, full_name.clone(), version.clone())) {
-            continue;
+    fn find(
+        &mut self,
+        scope: crate::utils::repo_root::ReadScope,
+        pkg_path: &Path,
+        canonical: Option<&Path>,
+    ) {
+        let stores = peer_stores(scope, pkg_path, canonical);
+        if stores.is_empty() {
+            return;
         }
-        #[cfg(test)]
-        let _ = tests::VARIANT_STORE_SCANS.try_with(|scans| {
-            scans.borrow_mut().push(store.clone());
-        });
-        let entries = match layout {
-            StoreLayout::Pnpm | StoreLayout::Bun | StoreLayout::Deno => {
-                NpmCrawler::list_pnpm_shaped_store_entries(&store, layout).await
-            }
-            StoreLayout::Vlt => StoreEntry::vlt(NpmCrawler::list_vlt_store_entries(&store).await),
-            StoreLayout::NpmLinked => {
-                StoreEntry::npm(NpmCrawler::list_npm_store_entries(&store).await)
-            }
+
+        // The primary's package.json is the authority. Without its identity
+        // there is no safe way to identify twins.
+        let Some((full_name, version)) = read_package_json_sync(&pkg_path.join("package.json"))
+        else {
+            return;
         };
-        for StoreEntry {
-            advertised,
-            node_modules: entry_nm,
-        } in entries
-        {
-            // Fast advertisement filter; undecodable pnpm names stay
-            // probeable, undecodable vlt ids are never variants. npm's
-            // linked store names an alias install's entry after the ALIAS
-            // (`.store/lp@1.3.0-<hash>/node_modules/lp` holds the real
-            // `left-pad@1.3.0`, #852), so there a same-version entry under
-            // another name is probed at its own dir.
-            let dir_key = match (advertised, layout) {
-                (Some((n, v)), StoreLayout::NpmLinked)
-                    if n != full_name
-                        && v == version
-                        && n.split('/').all(is_safe_npm_component) =>
-                {
-                    n
-                }
-                (Some((n, v)), _) if n != full_name || v != version => continue,
-                (None, StoreLayout::Vlt) => continue,
-                _ => full_name.clone(),
-            };
-            let alias_entry = dir_key != full_name;
-            // `dir_key` may be scoped (`@s/n`) — Path::join handles the
-            // two-segment relative form.
-            let mut candidate = entry_nm.join(&dir_key);
-            // Real dirs only: a link here is another entry's physical
-            // copy, reached via that entry, unless it is the entry's own
-            // `package` dir (Yarn 4), the physical copy itself.
-            let Ok(meta) = tokio::fs::symlink_metadata(&candidate).await else {
+        for (layout, store) in stores {
+            let canonical_store = store.canonicalize().unwrap_or_else(|_| store.clone());
+            if !self
+                .scanned
+                .insert((canonical_store, layout, full_name.clone(), version.clone()))
+            {
                 continue;
-            };
-            if !meta.is_dir() {
-                if alias_entry {
+            }
+            #[cfg(test)]
+            self.scans.push(store.clone());
+            for StoreEntry {
+                advertised,
+                node_modules: entry_nm,
+            } in layout.entries(&store)
+            {
+                // Fast advertisement filter; undecodable pnpm names stay
+                // probeable, undecodable vlt ids are never variants. npm's
+                // linked store names an alias install's entry after the ALIAS
+                // (`.store/lp@1.3.0-<hash>/node_modules/lp` holds the real
+                // `left-pad@1.3.0`, #852), so there a same-version entry under
+                // another name is probed at its own dir.
+                let dir_key = match (&advertised, layout) {
+                    (Some((n, v)), StoreLayout::NpmLinked)
+                        if n != &full_name
+                            && v == &version
+                            && n.split('/').all(is_safe_npm_component) =>
+                    {
+                        n
+                    }
+                    (Some((n, v)), _) if n != &full_name || v != &version => continue,
+                    (None, StoreLayout::Vlt) => continue,
+                    _ => &full_name,
+                };
+                let alias_entry = dir_key != &full_name;
+                // `dir_key` may be scoped (`@s/n`) — Path::join handles the
+                // two-segment relative form.
+                let mut candidate = entry_nm.join(dir_key);
+                // Real dirs only: a link here is another entry's physical
+                // copy, reached via that entry, unless it is the entry's own
+                // `package` dir (Yarn 4), the physical copy itself.
+                let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
                     continue;
+                };
+                if !meta.is_dir() {
+                    if alias_entry {
+                        continue;
+                    }
+                    match store_entry_own_package_sync(&entry_nm, &full_name) {
+                        Some(own) => candidate = own,
+                        None => continue,
+                    }
                 }
-                let (nm, key) = (entry_nm.clone(), full_name.clone());
-                match run_walk(move || store_entry_own_package_sync(&nm, &key)).await {
-                    Some(own) => candidate = own,
-                    None => continue,
+                match read_package_json_sync(&candidate.join("package.json")) {
+                    Some((n, v)) if n == full_name && v == version => {}
+                    _ => continue,
                 }
-            }
-            match read_package_json(&candidate.join("package.json")).await {
-                Some((n, v)) if n == full_name && v == version => {}
-                _ => continue,
-            }
-            let canon = tokio::fs::canonicalize(&candidate)
-                .await
-                .unwrap_or_else(|_| candidate.clone());
-            if canonical_pkg.as_ref() == Some(&canon) {
-                continue;
-            }
-            if seen_copies.insert(canon) {
-                copies.push(candidate);
+                let canon = candidate
+                    .canonicalize()
+                    .unwrap_or_else(|_| candidate.clone());
+                if canonical != Some(canon.as_path()) && self.seen.insert(canon) {
+                    self.copies.push(candidate);
+                }
             }
         }
     }
-    copies
 }
 
 /// `paths` plus every store variant of each (a pnpm peer suffix, a Deno
@@ -5735,23 +5700,10 @@ pub async fn with_store_peer_variant_copies(
     scope: crate::utils::repo_root::ReadScope,
     paths: Vec<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    for path in &paths {
-        seen.insert(tokio::fs::canonicalize(path).await.unwrap_or(path.clone()));
+    if paths.is_empty() {
+        return paths;
     }
-    let mut out = paths.clone();
-    // `out` already holds every primary, including the primary excluded
-    // by a store's first scan. Sharing scan state therefore loses no copy.
-    let mut scanned = HashSet::new();
-    for path in &paths {
-        for copy in find_store_peer_variant_copies_reusing(scope, path, &mut scanned).await {
-            let canonical = tokio::fs::canonicalize(&copy).await.unwrap_or(copy.clone());
-            if seen.insert(canonical) {
-                out.push(copy);
-            }
-        }
-    }
-    out
+    run_walk(move || PeerVariants::default().expand(scope, paths)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -5888,22 +5840,13 @@ mod tests {
         );
     }
 
-    tokio::task_local! {
-        pub(super) static VARIANT_STORE_SCANS: std::cell::RefCell<Vec<PathBuf>>;
-    }
-
     async fn tracked_store_expansion(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        VARIANT_STORE_SCANS
-            .scope(std::cell::RefCell::new(Vec::new()), async {
-                let expanded = with_store_peer_variant_copies(
-                    crate::utils::repo_root::ReadScope::Workspace,
-                    paths,
-                )
-                .await;
-                let scans = VARIANT_STORE_SCANS.with(|scans| scans.borrow().clone());
-                (expanded, scans)
-            })
-            .await
+        run_walk(move || {
+            let mut variants = PeerVariants::default();
+            let expanded = variants.expand(crate::utils::repo_root::ReadScope::Workspace, paths);
+            (expanded, variants.scans)
+        })
+        .await
     }
 
     fn listing_of(names: &[&str], complete: bool) -> Listing {
@@ -7530,6 +7473,19 @@ mod tests {
             1,
             "one enumeration per store/identity: {scans:?}"
         );
+
+        // Without the walk pool, keep even repeated primaries in place
+        // and add each other physical peer once.
+        let _off = crate::crawlers::walk_pool::test_hooks::DisablePool::new();
+        let inputs = vec![peers[0].clone(), peers[0].clone()];
+        let mut expanded = with_store_peer_variant_copies(
+            crate::utils::repo_root::ReadScope::Workspace,
+            inputs.clone(),
+        )
+        .await;
+        assert_eq!(&expanded[..2], inputs);
+        expanded[2..].sort();
+        assert_eq!(&expanded[2..], &peers[1..]);
     }
 
     #[tokio::test]
