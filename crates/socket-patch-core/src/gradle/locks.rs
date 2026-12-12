@@ -11,6 +11,8 @@
 //! Locks never filter scan; hosted mode rewrites the base version to the
 //! suffixed one in every lock file, and discovery reports lock membership.
 
+use std::collections::{HashMap, HashSet};
+
 use super::{join_rel, ListFn};
 
 /// Per-project lock file names.
@@ -222,71 +224,145 @@ pub fn rewrite_entry(
 ) -> Option<String> {
     let from = format!("{group}:{artifact}:{from_v}");
     let to = format!("{group}:{artifact}:{to_v}");
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let coord_of = |line: &str| entry_parts(split_eol(line).0).0.trim().to_string();
-    if !lines.iter().any(|l| coord_of(l) == from) {
-        return None;
+    rewrite_one(text, &from, &to)
+}
+
+/// Ordered lock changes for one hosted plan or restore. The same changes
+/// apply independently to each project's lock files.
+#[derive(Default)]
+pub(crate) struct LockEdits {
+    changes: Vec<(String, String)>,
+}
+
+impl LockEdits {
+    pub(crate) fn add(&mut self, group: &str, artifact: &str, from: &str, to: &str) {
+        self.changes.push((
+            format!("{group}:{artifact}:{from}"),
+            format!("{group}:{artifact}:{to}"),
+        ));
     }
-    let existing = lines.iter().position(|l| coord_of(l) == to);
-    let mut out = String::with_capacity(text.len() + to_v.len());
-    match existing {
-        None => {
-            for line in &lines {
-                let (body, eol) = split_eol(line);
-                let (coords, tail) = entry_parts(body);
-                if coords.trim() == from {
-                    let lead = &coords[..coords.len() - coords.trim_start().len()];
-                    out.push_str(lead);
-                    out.push_str(&to);
-                    out.push_str(tail);
-                    out.push_str(eol);
-                } else {
-                    out.push_str(line);
-                }
+
+    pub(crate) fn apply(&self, text: &str) -> Option<String> {
+        match self.changes.as_slice() {
+            [] => return None,
+            [(from, to)] => return rewrite_one(text, from, to),
+            _ => {}
+        }
+        // Track only requested coordinates, even for large locks.
+        let mut present: HashMap<_, _> = self
+            .changes
+            .iter()
+            .flat_map(|(from, to)| [(from.as_str(), false), (to.as_str(), false)])
+            .collect();
+        for coord in text.split_inclusive('\n').map(coordinates) {
+            if let Some(found) = present.get_mut(coord) {
+                *found = true;
             }
         }
-        Some(keep) => {
-            // Merge the configurations of every `from` line into `to`.
-            let mut confs: Vec<String> = Vec::new();
-            let mut any_tail = false;
-            for line in &lines {
-                let (body, _) = split_eol(line);
-                let (coords, tail) = entry_parts(body);
-                let c = coords.trim();
-                if c == from || c == to {
-                    if let Some(rest) = tail.strip_prefix('=') {
-                        any_tail = true;
-                        for conf in split_confs(rest) {
-                            if !confs.contains(&conf) {
-                                confs.push(conf);
-                            }
-                        }
-                    }
-                }
+        let mut touched = HashSet::new();
+        let mut replacements = HashMap::new();
+        let mut merged = None;
+        let mut growth = 0;
+        for (from, to) in &self.changes {
+            if !present[from.as_str()] && !touched.contains(from) {
+                continue;
             }
-            confs.sort();
-            for (i, line) in lines.iter().enumerate() {
-                let (body, eol) = split_eol(line);
-                let c = entry_parts(body).0.trim().to_string();
-                if c == from {
-                    continue;
-                }
-                if i == keep {
-                    out.push_str(&to);
-                    if any_tail {
-                        out.push('=');
-                        out.push_str(&confs.join(","));
-                    }
-                    out.push_str(eol);
-                } else {
-                    out.push_str(line);
-                }
+            // Overlapping edits can consume a version produced earlier,
+            // or merge two old versions into the same new one.
+            if !touched.insert(from) || !touched.insert(to) {
+                return self.apply_in_order(text);
             }
-            // Dropping the last line must not drop the file's final newline.
-            let last_eol = lines.last().map_or("", |l| split_eol(l).1);
-            if !last_eol.is_empty() && !out.is_empty() && !out.ends_with('\n') {
-                out.push_str(last_eol);
+            if present[to.as_str()] {
+                merged = rewrite_one(merged.as_deref().unwrap_or(text), from, to);
+            } else {
+                growth += to.len().saturating_sub(from.len());
+                replacements.insert(from.as_str(), to.as_str());
             }
+        }
+        if replacements.is_empty() {
+            return merged;
+        }
+        // Independent substitutions share a single render, even beside a merge.
+        Some(replace_lines(
+            merged.as_deref().unwrap_or(text),
+            growth,
+            |c| replacements.get(c).copied(),
+        ))
+    }
+
+    fn apply_in_order(&self, text: &str) -> Option<String> {
+        let mut out = None;
+        for (from, to) in &self.changes {
+            if let Some(next) = rewrite_one(out.as_deref().unwrap_or(text), from, to) {
+                out = Some(next);
+            }
+        }
+        out
+    }
+}
+
+fn coordinates(line: &str) -> &str {
+    entry_parts(split_eol(line).0).0.trim()
+}
+
+fn replace_lines<'a>(
+    text: &str,
+    growth: usize,
+    replacement: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let mut out = String::with_capacity(text.len() + growth);
+    for line in text.split_inclusive('\n') {
+        let (body, eol) = split_eol(line);
+        let (coords, tail) = entry_parts(body);
+        if let Some(to) = replacement(coords.trim()) {
+            out.push_str(&coords[..coords.len() - coords.trim_start().len()]);
+            out.push_str(to);
+            out.push_str(tail);
+            out.push_str(eol);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn rewrite_one(text: &str, from: &str, to: &str) -> Option<String> {
+    let lines = || text.split_inclusive('\n');
+    if !lines().any(|line| coordinates(line) == from) {
+        return None;
+    }
+    let Some(keep) = lines().position(|line| coordinates(line) == to) else {
+        return Some(replace_lines(text, to.len(), |c| (c == from).then_some(to)));
+    };
+    // Merge the configurations of every source into the first target.
+    let mut confs = Vec::new();
+    let mut any_tail = false;
+    for line in lines() {
+        let (coords, tail) = entry_parts(split_eol(line).0);
+        let c = coords.trim();
+        if c == from || c == to {
+            if let Some(rest) = tail.strip_prefix('=') {
+                any_tail = true;
+                confs.extend(split_confs(rest));
+            }
+        }
+    }
+    confs.sort_unstable();
+    confs.dedup();
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in lines().enumerate() {
+        if coordinates(line) == from {
+            continue;
+        }
+        if i == keep {
+            out.push_str(to);
+            if any_tail {
+                out.push('=');
+                out.push_str(&confs.join(","));
+            }
+            out.push_str(split_eol(line).1);
+        } else {
+            out.push_str(line);
         }
     }
     Some(out)
@@ -381,6 +457,37 @@ empty=annotationProcessor,testAnnotationProcessor
             rewrite_entry(SINGLE, "com.socketfixture", "victi", "1.10.0", "x"),
             None
         );
+    }
+
+    #[test]
+    fn batched_updates_match_ordered_rewrites_and_merges() {
+        let edits = [
+            ("a", "1", "new"),
+            ("b", "1", "new"),
+            ("a", "old", "new"),
+            ("a", "new", "2"),
+            ("a", "1", "old"),
+        ];
+        for text in [
+            "  g:a:1 =test\r\ng:b:1\ng:a:1=runtime",
+            "g:a:old=api\ng:a:1=runtime\ng:a:new=compile,api\ng:b:1\n",
+            "# empty\nempty=\n",
+        ] {
+            for first in edits {
+                for second in edits {
+                    let mut batch = LockEdits::default();
+                    let mut expected = None;
+                    for (artifact, from, to) in [first, second] {
+                        batch.add("g", artifact, from, to);
+                        let current = expected.as_deref().unwrap_or(text);
+                        if let Some(next) = rewrite_entry(current, "g", artifact, from, to) {
+                            expected = Some(next);
+                        }
+                    }
+                    assert_eq!(batch.apply(text), expected, "{text:?} {first:?} {second:?}");
+                }
+            }
+        }
     }
 
     #[test]
