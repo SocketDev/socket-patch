@@ -97,16 +97,6 @@ pub(crate) async fn restore(
             );
             continue;
         }
-        for rel in &lock_paths {
-            let Some(text) = current(&staged, rel) else {
-                continue;
-            };
-            if let Some(next) =
-                locks::rewrite_entry(&text, &row.group, &row.artifact, &row.suffixed, &row.base)
-            {
-                staged.insert(rel.clone(), Some(next));
-            }
-        }
         if let Some(text) = current(&staged, VERIFICATION_REL) {
             match without_component(&text, row) {
                 Some(next) => {
@@ -130,6 +120,16 @@ pub(crate) async fn restore(
     }
     if restored.is_empty() {
         return result;
+    }
+
+    let mut lock_edits = locks::LockEdits::default();
+    for row in &restored {
+        lock_edits.add(&row.group, &row.artifact, &row.suffixed, &row.base);
+    }
+    for rel in lock_paths {
+        if let Some(next) = files.get(&rel).and_then(|text| lock_edits.apply(text)) {
+            staged.insert(rel, Some(next));
+        }
     }
 
     let targets = settings_targets(&graph);
