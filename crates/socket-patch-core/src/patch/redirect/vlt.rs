@@ -8,6 +8,7 @@
 //! commas and re-lays flags and trailing slots on later saves, so the
 //! revert ([`revert_vlt_slots`]) works slot by slot.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
@@ -334,7 +335,7 @@ fn ledger_key(name: &str, version: &str, extra: Option<&str>) -> String {
 /// grammar with slot [1] naming `name`; `None` when there are zero or
 /// several lines with that key, or the one line is outside the grammar.
 fn instance_line(
-    lines: &[String],
+    lines: &[Cow<'_, str>],
     span: Option<SectionSpan>,
     id: &str,
     name: &str,
@@ -352,124 +353,48 @@ fn instance_line(
     (line.entry.key == id && line.entry.name().as_deref() == Some(name)).then_some(idx)
 }
 
-/// The residual gate: re-parsed, every instance carries the patched slots.
-/// `text` must be a lock [`parse_hosted_lock`] read, with only node lines
-/// re-rendered (see [`parse_nodes_of`]).
-fn every_instance_pinned(text: &str, ids: &[&str], sha512: &str, url: &str) -> bool {
-    parse_nodes_of(text, ids).is_some_and(|nodes| instances_pinned(&nodes, ids, sha512, url))
+/// Every default-registry instance must carry both patched slots in the
+/// parsed lock. Checking the spliced line alone would miss shadowed keys.
+struct PinCheck<'a> {
+    ids: Vec<&'a str>,
+    sha512: &'a str,
+    url: &'a str,
 }
 
-/// The nodes of `ids` in `text`'s `nodes` object, as `serde_json::Value`
-/// would read them (the last `nodes` and the last duplicate key win).
-/// The whole document is still parsed, so broken JSON anywhere is refused,
-/// but every other value is skipped instead of built: the gate runs once
-/// per override, and building a 1500-node lock each time was most of a
-/// hosted vlt scan (#1570). Skipping does not range-check numbers or pair
-/// `\u` surrogates; the text it reads is a lock `sniff_lock` already read
-/// whole, with only node lines re-rendered. `None` when `text` is not a
-/// JSON object or its `nodes` is not an object.
-fn parse_nodes_of(text: &str, ids: &[&str]) -> Option<Map<String, Value>> {
-    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
-    use std::fmt;
-
-    struct Lock<'a>(&'a [&'a str]);
-    struct Nodes<'a>(&'a [&'a str]);
-
-    impl<'de> Visitor<'de> for Lock<'_> {
-        type Value = Option<Map<String, Value>>;
-
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("a JSON object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut nodes = None;
-            while let Some(key) = map.next_key::<String>()? {
-                if key == "nodes" {
-                    nodes = map.next_value_seed(Nodes(self.0))?;
-                } else {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-            Ok(nodes)
-        }
-    }
-
-    impl<'de> DeserializeSeed<'de> for Nodes<'_> {
-        type Value = Option<Map<String, Value>>;
-
-        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            d.deserialize_any(self)
-        }
-    }
-
-    impl<'de> Visitor<'de> for Nodes<'_> {
-        type Value = Option<Map<String, Value>>;
-
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("any JSON value")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut nodes = Map::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if self.0.contains(&key.as_str()) {
-                    nodes.insert(key, map.next_value::<Value>()?);
-                } else {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-            Ok(Some(nodes))
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-    }
-
-    let mut de = serde_json::Deserializer::from_str(text);
-    let nodes = serde::Deserializer::deserialize_map(&mut de, Lock(ids)).ok()?;
-    de.end().ok()?;
-    nodes
-}
-
-/// Does every node of `ids` carry the patched sha512 and URL?
-fn instances_pinned(nodes: &Map<String, Value>, ids: &[&str], sha512: &str, url: &str) -> bool {
-    ids.iter().all(|id| {
-        let tuple = nodes.get(*id).and_then(Value::as_array);
-        tuple.is_some_and(|t| {
-            t.get(2).and_then(Value::as_str) == Some(sha512)
-                && t.get(3).and_then(Value::as_str) == Some(url)
+impl PinCheck<'_> {
+    fn matches(&self, nodes: &Map<String, Value>) -> bool {
+        self.ids.iter().all(|id| {
+            nodes.get(*id).and_then(Value::as_array).is_some_and(|t| {
+                t.get(2).and_then(Value::as_str) == Some(self.sha512)
+                    && t.get(3).and_then(Value::as_str) == Some(self.url)
+            })
         })
-    })
+    }
+}
+
+/// Read only the requested tuples from an already sniffed lock with node
+/// lines re-rendered. Borrow the other values as raw JSON. As in a full
+/// parse, the last `nodes` object and the last duplicate key win.
+fn parse_nodes_of<'a>(
+    text: &str,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Option<Map<String, Value>> {
+    use serde_json::value::RawValue;
+
+    let lock: HashMap<String, &RawValue> = serde_json::from_str(text).ok()?;
+    let nodes: HashMap<String, &RawValue> = serde_json::from_str(lock.get("nodes")?.get()).ok()?;
+    let mut selected = Map::new();
+    for id in ids {
+        if let Some(raw) = nodes.get(id) {
+            selected.insert(id.to_string(), serde_json::from_str(raw.get()).ok()?);
+        }
+    }
+    Some(selected)
+}
+
+fn all_pinned(text: &str, checks: &[PinCheck<'_>]) -> bool {
+    let ids = checks.iter().flat_map(|check| check.ids.iter().copied());
+    parse_nodes_of(text, ids).is_some_and(|nodes| checks.iter().all(|check| check.matches(&nodes)))
 }
 
 struct Splice {
@@ -490,13 +415,14 @@ fn unsupported_key(result: &mut RewriteResult, dep: &DepOverride, id: &str) {
 }
 
 /// Rewrite one override's default-registry instances, or none of them.
-/// Returns whether any line changed.
-fn rewrite_dep(
-    lock: &HostedLock,
-    lines: &mut [String],
-    dep: &DepOverride,
+/// With a batch pending, defer the check of the rendered lock.
+fn rewrite_dep<'a>(
+    lock: &'a HostedLock,
+    lines: &mut [Cow<'_, str>],
+    dep: &'a DepOverride,
     result: &mut RewriteResult,
-) -> bool {
+    pending: Option<&mut Vec<PinCheck<'a>>>,
+) {
     let name = full_name(dep);
     let version = dep.version.as_str();
 
@@ -533,7 +459,7 @@ fn rewrite_dep(
             ),
         });
         result.refused_vlt_uuids.insert(dep.patch_uuid.clone());
-        return false;
+        return;
     };
     if defaults.is_empty() {
         let warning = if has_vendored_node(lock, &name, version) {
@@ -548,7 +474,7 @@ fn rewrite_dep(
             // The skip warning above already names the package and the
             // remedy; `vlt install` can't add a default-registry node for
             // it (#1601).
-            return false;
+            return;
         } else {
             RewriteWarning {
                 code: "redirect_vlt_entry_not_found".into(),
@@ -559,16 +485,16 @@ fn rewrite_dep(
             }
         };
         result.warnings.push(warning);
-        return false;
+        return;
     }
 
     let mut located: Vec<(usize, &str)> = Vec::new();
-    for id in &defaults {
+    for &id in &defaults {
         match instance_line(lines, lock.nodes, id, &name) {
             Some(idx) => located.push((idx, id)),
             None => {
                 unsupported_key(result, dep, id);
-                return false;
+                return;
             }
         }
     }
@@ -608,23 +534,29 @@ fn rewrite_dep(
         });
     }
 
-    let mut candidate: Vec<String> = lines.to_vec();
-    for splice in &splices {
-        candidate[splice.line].clone_from(&splice.text);
-    }
-    let ids: Vec<&str> = located.iter().map(|(_, id)| *id).collect();
-    if !every_instance_pinned(&candidate.join("\n"), &ids, sha512, &dep.artifact_url) {
-        unsupported_key(result, dep, ids[0]);
-        return false;
+    let check = PinCheck {
+        ids: defaults,
+        sha512,
+        url: &dep.artifact_url,
+    };
+    if let Some(pending) = pending {
+        pending.push(check);
+    } else {
+        let mut candidate: Vec<&str> = lines.iter().map(AsRef::as_ref).collect();
+        for splice in &splices {
+            candidate[splice.line] = &splice.text;
+        }
+        if !all_pinned(&candidate.join("\n"), &[check]) {
+            unsupported_key(result, dep, located[0].1);
+            return;
+        }
     }
 
     result.confirmed_vlt_uuids.insert(dep.patch_uuid.clone());
-    let changed = !splices.is_empty();
     for splice in splices {
-        lines[splice.line] = splice.text;
+        lines[splice.line] = Cow::Owned(splice.text);
         result.edits.push(splice.edit);
     }
-    changed
 }
 
 /// The hosted vlt rewrite: lock-level refusal and advisories, then each
@@ -661,13 +593,31 @@ pub(super) fn rewrite_vlt_lock(
         .warnings
         .extend(lock_level_warnings(&lock, files, bun_lockb_present));
 
-    let mut lines: Vec<String> = split_lines(text).into_iter().map(str::to_string).collect();
-    let mut changed = false;
-    for dep in npm {
-        changed |= rewrite_dep(&lock, &mut lines, dep, result);
-    }
-    if changed {
-        result.files.insert(VLT_LOCK.into(), lines.join("\n"));
+    // Check all pins together. If a shadowed key or competing request
+    // breaks the batch, start again with each override checked in order.
+    // Only the accepted attempt contributes edits, warnings or UUIDs.
+    for batch in [true, false] {
+        let mut attempt = RewriteResult::default();
+        let mut checks = Vec::new();
+        let mut lines: Vec<_> = split_lines(text).into_iter().map(Cow::Borrowed).collect();
+        for &dep in &npm {
+            rewrite_dep(
+                &lock,
+                &mut lines,
+                dep,
+                &mut attempt,
+                batch.then_some(&mut checks),
+            );
+        }
+        let rendered = (!attempt.edits.is_empty()).then(|| lines.join("\n"));
+        if !checks.is_empty() && !all_pinned(rendered.as_deref().unwrap_or(text), &checks) {
+            continue;
+        }
+        if let Some(rendered) = rendered {
+            attempt.files.insert(VLT_LOCK.into(), rendered);
+        }
+        super::merge_group_delta(result, attempt);
+        break;
     }
 }
 
@@ -992,7 +942,7 @@ mod tests {
             r#""nodes""#,
             "",
         ] {
-            assert_eq!(parse_nodes_of(text, &ids), full(text), "{text}");
+            assert_eq!(parse_nodes_of(text, ids), full(text), "{text}");
         }
     }
 
@@ -1007,6 +957,72 @@ mod tests {
         assert!(result.files.is_empty() && result.edits.is_empty());
         assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
         assert!(result.confirmed_vlt_uuids.is_empty());
+    }
+
+    #[test]
+    fn a_shadowed_key_refuses_only_its_own_pins_and_preserves_warning_order() {
+        let lock = lock_with(&[
+            &registry_entry(),
+            r#""~npm~ms@2.1.3": [0,"ms"]"#,
+            r#""~npm~left\u002dpad@1.3.0": [0,"left-pad"]"#,
+        ]);
+        let result = rewrite(
+            &lock,
+            &[
+                dep("first", "1", None),
+                dep("left-pad", "1.3.0", Some(SHA)),
+                dep("ms", "2.1.3", Some(SHA)),
+                dep("last", "1", Some(SHA)),
+            ],
+        );
+        assert_eq!(
+            codes(&result),
+            [
+                "redirect_vlt_missing_sha512",
+                "redirect_vlt_unsupported_lock_key",
+                "redirect_vlt_entry_not_found",
+            ]
+        );
+        assert_eq!(result.edits.len(), 1);
+        assert!(result.files[VLT_LOCK].contains(&registry_entry()));
+        assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
+        assert!(!result.confirmed_vlt_uuids.contains("uuid-left-pad"));
+        assert!(result.confirmed_vlt_uuids.contains("uuid-ms"));
+    }
+
+    #[test]
+    fn a_rescan_checks_unchanged_pins_in_the_parsed_lock() {
+        let lock = lock_with(&[
+            &format!(r#""{ID}": [0,"left-pad","{SHA}","{URL}"]"#),
+            &format!(r#""~npm~ms@2.1.3": [0,"ms","{SHA}","{URL}"]"#),
+            r#""~npm~left\u002dpad@1.3.0": [0,"left-pad"]"#,
+        ]);
+        let result = rewrite(
+            &lock,
+            &[
+                dep("left-pad", "1.3.0", Some(SHA)),
+                dep("ms", "2.1.3", Some(SHA)),
+            ],
+        );
+        assert!(result.files.is_empty() && result.edits.is_empty());
+        assert_eq!(codes(&result), ["redirect_vlt_unsupported_lock_key"]);
+        assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
+        assert!(result.confirmed_vlt_uuids.contains("uuid-ms"));
+    }
+
+    #[test]
+    fn competing_pins_are_validated_and_recorded_in_order() {
+        let lock = lock_with(&[&registry_entry()]);
+        let first = dep("left-pad", "1.3.0", Some(SHA));
+        let mut second = dep("left-pad", "1.3.0", Some("sha512-NEXT"));
+        second.patch_uuid = "second".into();
+        let result = rewrite(&lock, &[first, second]);
+        assert!(result.warnings.is_empty());
+        assert_eq!(result.edits.len(), 2);
+        assert_eq!(result.edits[0].new, result.edits[1].original);
+        assert!(result.files[VLT_LOCK].contains("sha512-NEXT"));
+        assert!(result.confirmed_vlt_uuids.contains("uuid-left-pad"));
+        assert!(result.confirmed_vlt_uuids.contains("second"));
     }
 
     #[test]
