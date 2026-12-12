@@ -1,10 +1,10 @@
 use clap::Args;
-use socket_patch_core::api::blob_fetcher::{fetch_blobs_by_hash, format_fetch_result};
+use socket_patch_core::api::blob_fetcher::{
+    fetch_blobs_by_hash, format_fetch_result, get_missing_before_blobs,
+};
 use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
 use socket_patch_core::manifest::cleanup_blobs::ArtifactReferences;
-use socket_patch_core::manifest::operations::{
-    get_before_hash_blobs, manifest_exists, read_manifest, write_manifest,
-};
+use socket_patch_core::manifest::operations::{manifest_exists, read_manifest, write_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
 use socket_patch_core::patch::apply::select_installed_variants;
 use socket_patch_core::patch::redirect::upstream::HostedPin;
@@ -909,18 +909,6 @@ fn find_patches_to_rollback(
             patch: patch.clone(),
         })
         .collect()
-}
-
-async fn get_missing_before_blobs(manifest: &PatchManifest, blobs_path: &Path) -> HashSet<String> {
-    let before_blobs = get_before_hash_blobs(manifest);
-    let mut missing = HashSet::new();
-    for hash in before_blobs {
-        let blob_path = blobs_path.join(&hash);
-        if tokio::fs::metadata(&blob_path).await.is_err() {
-            missing.insert(hash);
-        }
-    }
-    missing
 }
 
 fn verify_rollback_status_str(status: &VerifyRollbackStatus) -> &'static str {
