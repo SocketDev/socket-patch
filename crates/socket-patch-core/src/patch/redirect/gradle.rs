@@ -50,7 +50,6 @@
 //! (`upstream::gradle`) share the index grammar, the targets and the
 //! apply-line helpers below.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
@@ -1390,27 +1389,15 @@ pub(crate) fn rewrite_gradle_hosted(
             );
         }
     }
-    for (rel, state) in &mut locks {
-        let text = &files[rel.as_str()];
-        let mut next = Cow::Borrowed(text.as_str());
-        for a in &accepted {
-            let r = &a.row;
-            let froms = std::iter::once(&r.base).chain(a.replaces.as_ref());
-            for from in froms {
-                if !state
-                    .entries_of(&r.group, &r.artifact)
-                    .any(|e| e.version == *from)
-                {
-                    continue;
-                }
-                if let Some(t) =
-                    locks::rewrite_entry(&next, &r.group, &r.artifact, from, &r.suffixed)
-                {
-                    next = Cow::Owned(t);
-                }
-            }
+    let mut lock_edits = locks::LockEdits::default();
+    for a in &accepted {
+        let r = &a.row;
+        for from in std::iter::once(&r.base).chain(a.replaces.as_ref()) {
+            lock_edits.add(&r.group, &r.artifact, from, &r.suffixed);
         }
-        if next != text.as_str() {
+    }
+    for (rel, state) in &mut locks {
+        if let Some(next) = lock_edits.apply(&files[rel.as_str()]) {
             // Confirm against the final bytes, including configuration merges.
             *state = locks::parse(&next);
             edit(
@@ -1419,7 +1406,7 @@ pub(crate) fn rewrite_gradle_hosted(
                 rel,
                 "redirect_gradle_lock_entry",
                 None,
-                next.into_owned(),
+                next,
             );
         }
     }
