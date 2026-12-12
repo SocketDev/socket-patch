@@ -23,11 +23,15 @@ use std::sync::{Arc, Mutex};
 
 use crate::common::{binary, git_sha256, hermetic_command};
 
-/// Minimal HTTP stub playing the authenticated API: serves `blob` bytes at
-/// any path ending in `/patches/blob/<hash>`, 404 otherwise, and records
+/// Minimal HTTP stub playing the authenticated API: serves blobs at
+/// paths ending in `/patches/blob/<hash>`, 404 otherwise, and records
 /// every request path. The accept thread is detached; it dies with the test
 /// process. Same shape as `remove_rollback_api_overrides.rs`.
-fn spawn_blob_server(hash: String, blob: Vec<u8>) -> (u16, Arc<Mutex<Vec<String>>>) {
+fn spawn_blob_server(blobs: Vec<Vec<u8>>) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let entries: Vec<_> = blobs
+        .into_iter()
+        .map(|bytes| (format!("/patches/blob/{}", git_sha256(&bytes)), bytes))
+        .collect();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
     let port = listener.local_addr().unwrap().port();
     let paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -56,14 +60,16 @@ fn spawn_blob_server(hash: String, blob: Vec<u8>) -> (u16, Arc<Mutex<Vec<String>
                 .unwrap_or("")
                 .to_string();
             seen.lock().unwrap().push(path.clone());
-            let response = if path.ends_with(&format!("/patches/blob/{hash}")) {
+            let response = if let Some((_, blob)) =
+                entries.iter().find(|(suffix, _)| path.ends_with(suffix))
+            {
                 let mut r = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n",
                     blob.len()
                 )
                 .into_bytes();
-                r.extend_from_slice(&blob);
+                r.extend_from_slice(blob);
                 r
             } else {
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
@@ -183,7 +189,7 @@ fn rollback_downloads_blob_needed_only_by_nested_duplicate_copy() {
     assert_eq!(std::fs::read(&index_a).unwrap(), original);
     assert_eq!(std::fs::read(&index_b).unwrap(), patched);
 
-    let (port, seen_paths) = spawn_blob_server(before_hash.clone(), original.clone());
+    let (port, seen_paths) = spawn_blob_server(vec![original.clone()]);
 
     let out = rollback_cmd(root)
         .args([
@@ -273,9 +279,8 @@ fn rollback_offline_succeeds_when_every_copy_already_original() {
     assert_eq!(std::fs::read(&index_b).unwrap(), original);
 }
 
-/// A store layout: the importer copy is already original while a
-/// peer-variant store entry of the same `name@version` is still patched.
-/// The gate must probe the variant too and fetch the before-blob it needs.
+/// Only the peer needs the original index.js. Only the importer needs
+/// the original second.js. The gate must fetch both, once each.
 fn store_peer_variant_rollback(
     store_dir: &str,
     plain_id: &str,
@@ -305,7 +310,21 @@ fn store_peer_variant_rollback(
     }
     let _ = (index_a, index_b);
 
-    let (port, seen_paths) = spawn_blob_server(before_hash.clone(), original.clone());
+    let second = b"original second file\n";
+    let edited = b"patched second file\n";
+    for index in [&plain, &variant] {
+        std::fs::write(index.with_file_name("second.js"), second).unwrap();
+    }
+    std::fs::write(importer.with_file_name("second.js"), edited).unwrap();
+    let manifest = root.join(".socket/manifest.json");
+    let mut data: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let second_hash = git_sha256(second);
+    data["patches"]["pkg:npm/gatedup@1.0.0"]["files"]["package/second.js"] =
+        serde_json::json!({"beforeHash": second_hash, "afterHash": git_sha256(edited)});
+    std::fs::write(manifest, serde_json::to_vec(&data).unwrap()).unwrap();
+
+    let (port, seen_paths) = spawn_blob_server(vec![original.clone(), second.to_vec()]);
     let out = rollback_cmd(root)
         .args([
             "--json",
@@ -322,20 +341,29 @@ fn store_peer_variant_rollback(
         .expect("run socket-patch rollback");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        seen_paths
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| p == &format!("/v0/orgs/testorg/patches/blob/{before_hash}")),
-        "the gate must fetch the blob the patched variant needs.\nstdout: {stdout}\nstderr: {stderr}"
-    );
+    let mut requests: Vec<_> = seen_paths
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|p| {
+            p.strip_prefix("/v0/orgs/testorg/patches/blob/")
+                .map(str::to_owned)
+        })
+        .collect();
+    requests.sort();
+    let mut expected = [before_hash, second_hash];
+    expected.sort();
+    assert_eq!(requests, expected, "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(
         out.status.code(),
         Some(0),
         "stdout: {stdout}\nstderr: {stderr}"
     );
     for index in [&plain, &variant, &importer] {
+        assert_eq!(
+            std::fs::read(index.with_file_name("second.js")).unwrap(),
+            second
+        );
         assert_eq!(
             std::fs::read(index).unwrap(),
             original,
