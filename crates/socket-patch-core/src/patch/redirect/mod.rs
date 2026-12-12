@@ -28,7 +28,9 @@ use crate::utils::digest::is_hex64_lower;
 #[cfg(test)]
 use crate::utils::line_endings::LineEndings;
 use crate::vendor::common::{parse_json_text, JsonLayout};
-use crate::vendor::lock_inventory::{npm_lock_entries, NpmLockEntry, NpmLockSection};
+use crate::vendor::lock_inventory::{
+    npm_lock_entries, npm_package_entries, NpmLockEntry, NpmLockSection,
+};
 use crate::vendor::npm_origin::{
     npm_link_source_identity, npm_non_registry_entries, npm_shrinkwrapped_entries, NpmOverrides,
 };
@@ -1678,9 +1680,8 @@ impl NpmUserPatches {
 
     /// Add the `patched` records of the parsed npm lock `lockfile`.
     pub(crate) fn add_lock(&mut self, lockfile: &str, lock: &Value) {
-        let patched = npm_lock_entries(lock)
-            .into_iter()
-            .filter(|e| e.section == NpmLockSection::Packages && e.is_dependency())
+        let patched = npm_package_entries(lock)
+            .filter(NpmLockEntry::is_dependency)
             .filter(|e| e.value.get("patched").is_some_and(|p| !p.is_null()))
             .filter_map(|e| {
                 let version = e.node.version?.to_string();
@@ -1779,10 +1780,10 @@ struct NpmLockTarget {
 impl From<NpmLockEntry<'_>> for NpmLockTarget {
     fn from(entry: NpmLockEntry<'_>) -> Self {
         NpmLockTarget {
-            section: entry.section,
+            section: entry.section(),
             key: entry.key.to_string(),
             alias: entry.is_legacy_alias(),
-            pointer: entry.pointer,
+            pointer: entry.address.into_pointer(),
             packages_key: entry.packages_key.into_owned(),
             name: entry.node.name.to_string(),
             version: entry.node.version.map(str::to_string),
@@ -1820,7 +1821,6 @@ fn rewrite_one_npm_lock(
     // `resolved`/`integrity` (never a key, `name`, `version` or flag), so
     // addresses and identities hold.
     let mut targets: Vec<NpmLockTarget> = npm_lock_entries(&lock)
-        .into_iter()
         .filter(NpmLockEntry::is_dependency)
         .map(NpmLockTarget::from)
         .collect();

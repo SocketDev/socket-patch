@@ -49,18 +49,32 @@ pub(crate) enum NpmLockSection {
     Legacy,
 }
 
+/// A flat `packages` key already identifies the entry. Escape it only
+/// when a writer actually needs a JSON pointer. Legacy nodes carry the
+/// full path built while descending the `dependencies` tree.
+pub(crate) enum NpmLockAddress<'a> {
+    Package(&'a str),
+    Legacy(String),
+}
+
+impl NpmLockAddress<'_> {
+    pub(crate) fn into_pointer(self) -> String {
+        match self {
+            Self::Package(key) => format!("/packages/{}", escape_pointer_token(key)),
+            Self::Legacy(pointer) => pointer,
+        }
+    }
+}
+
 /// One entry of a parsed `package-lock.json` / `npm-shrinkwrap.json`, with
 /// its address in the document. [`npm_lock_entries`] yields every entry,
 /// unfiltered; each reader and rewriter applies its own skip policy over
 /// the flags and edits the entry through `Value::pointer_mut(pointer)`.
 pub(crate) struct NpmLockEntry<'a> {
-    pub(crate) section: NpmLockSection,
+    pub(crate) address: NpmLockAddress<'a>,
     /// The map key: the `packages` key, or the legacy dependency name
     /// (the ALIAS for an alias node).
     pub(crate) key: &'a str,
-    /// RFC 6901 pointer to the entry (`/packages/<key>`, or
-    /// `/dependencies/<a>/dependencies/<b>` for a legacy node).
-    pub(crate) pointer: String,
     /// The `packages` key npm gives the install: the key itself, or the
     /// legacy node's derived one ([`legacy_packages_key`]).
     pub(crate) packages_key: Cow<'a, str>,
@@ -84,18 +98,25 @@ pub(crate) struct NpmLockEntry<'a> {
 }
 
 impl NpmLockEntry<'_> {
+    pub(crate) fn section(&self) -> NpmLockSection {
+        match self.address {
+            NpmLockAddress::Package(_) => NpmLockSection::Packages,
+            NpmLockAddress::Legacy(_) => NpmLockSection::Legacy,
+        }
+    }
+
     /// An installed dependency rather than the project's own source: every
     /// legacy node, and a `packages` key with a `node_modules/` segment
     /// (`""` is the root, other bare keys are workspace members / `file:`
     /// directories).
     pub(crate) fn is_dependency(&self) -> bool {
-        self.section == NpmLockSection::Legacy || self.key.contains(NODE_MODULES_SEG)
+        self.section() == NpmLockSection::Legacy || self.key.contains(NODE_MODULES_SEG)
     }
 
     /// A legacy node npm 6 installs through an npm alias (its key is not
     /// the package it stands for).
     pub(crate) fn is_legacy_alias(&self) -> bool {
-        self.section == NpmLockSection::Legacy && self.node.name != self.key
+        self.section() == NpmLockSection::Legacy && self.node.name != self.key
     }
 }
 
@@ -111,52 +132,45 @@ impl NpmLockEntry<'_> {
 /// the path after the LAST `node_modules/` (nesting and scopes), else the
 /// key's basename (workspace-member keys, for classification only); a
 /// legacy node decodes an alias spec ([`npm_legacy_identity`]).
-pub(crate) fn npm_lock_entries(doc: &Value) -> Vec<NpmLockEntry<'_>> {
+pub(crate) fn npm_lock_entries(doc: &Value) -> impl Iterator<Item = NpmLockEntry<'_>> {
+    npm_package_entries(doc).chain(npm_legacy_entries(doc))
+}
+
+/// npm >= 7 reads `packages` whenever it is an object, even an empty one.
+fn npm_packages(doc: &Value) -> Option<&serde_json::Map<String, Value>> {
+    doc.get("packages").and_then(Value::as_object)
+}
+
+pub(crate) fn npm_package_entries(doc: &Value) -> impl Iterator<Item = NpmLockEntry<'_>> {
+    npm_packages(doc).into_iter().flat_map(|packages| {
+        packages.iter().map(|(key, value)| {
+            let name = match value.get("name").and_then(Value::as_str) {
+                Some(name) => name,
+                None => match key.rfind(NODE_MODULES_SEG) {
+                    Some(idx) => &key[idx + NODE_MODULES_SEG.len()..],
+                    None => key.rsplit('/').next().unwrap_or(key),
+                },
+            };
+            NpmLockEntry {
+                address: NpmLockAddress::Package(key),
+                key,
+                packages_key: Cow::Borrowed(key),
+                location: Cow::Borrowed(key),
+                value,
+                node: NpmLockNode::of(name, value),
+                link: npm_flag(value, "link"),
+                bundled: npm_dependency_bundled(packages, key, value),
+            }
+        })
+    })
+}
+
+pub(crate) fn npm_legacy_entries(doc: &Value) -> impl Iterator<Item = NpmLockEntry<'_>> {
     let mut out = Vec::new();
-    walk_npm_packages(doc, &mut out);
-    walk_npm_legacy(doc, &mut out);
-    out
-}
-
-/// The section npm reads to install: `packages` whenever it is an object
-/// (npm >= 7 never reads the legacy mirror then), else `dependencies`.
-fn npm_lock_install_section(doc: &Value) -> NpmLockSection {
-    match doc.get("packages").and_then(Value::as_object) {
-        Some(_) => NpmLockSection::Packages,
-        None => NpmLockSection::Legacy,
-    }
-}
-
-fn walk_npm_packages<'a>(doc: &'a Value, out: &mut Vec<NpmLockEntry<'a>>) {
-    let Some(packages) = doc.get("packages").and_then(Value::as_object) else {
-        return;
-    };
-    for (key, value) in packages {
-        let name = match value.get("name").and_then(Value::as_str) {
-            Some(name) => name,
-            None => match key.rfind(NODE_MODULES_SEG) {
-                Some(idx) => &key[idx + NODE_MODULES_SEG.len()..],
-                None => key.rsplit('/').next().unwrap_or(key),
-            },
-        };
-        out.push(NpmLockEntry {
-            section: NpmLockSection::Packages,
-            key,
-            pointer: format!("/packages/{}", escape_pointer_token(key)),
-            packages_key: Cow::Borrowed(key),
-            location: Cow::Borrowed(key),
-            value,
-            node: NpmLockNode::of(name, value),
-            link: npm_flag(value, "link"),
-            bundled: npm_dependency_bundled(packages, key, value),
-        });
-    }
-}
-
-fn walk_npm_legacy<'a>(doc: &'a Value, out: &mut Vec<NpmLockEntry<'a>>) {
     if let Some(deps) = doc.get("dependencies").and_then(Value::as_object) {
-        walk_npm_legacy_dependencies(deps, 0, "/dependencies", "", "", out);
+        walk_npm_legacy_dependencies(deps, 0, "/dependencies", "", "", &mut out);
     }
+    out.into_iter()
 }
 
 /// The legacy tree: `{name: {version, resolved, integrity, dependencies:
@@ -194,9 +208,8 @@ fn walk_npm_legacy_dependencies<'a>(
                 )
             });
         out.push(NpmLockEntry {
-            section: NpmLockSection::Legacy,
+            address: NpmLockAddress::Legacy(pointer),
             key,
-            pointer,
             packages_key: Cow::Owned(packages_key),
             location: Cow::Owned(location),
             value,
@@ -222,80 +235,34 @@ fn escape_pointer_token(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }
 
-/// Every install entry of a parsed npm lock, as npm reads it — the view
-/// the inventory and lockfile discovery (`vex::discover::npm`) share:
+/// The install tree npm reads, minus the root, workspace members and
+/// links. A v2 lock's legacy mirror is only for npm 6. A v1 lock has
+/// only the legacy tree, including the children of bundled entries.
 ///
-/// * `packages` (lockfileVersion 2/3) whenever it exists — skipping the root
-///   `""`, workspace members ([`NpmLockEntry::is_dependency`]) and
-///   `link: true` entries and the `inBundle: true` entries a dependency
-///   bundles ([`NpmLockEntry::bundled`]), which npm installs from
-///   elsewhere. A v2 lock's `dependencies` is a legacy mirror npm 7+ never
-///   reads when `packages` exists, so it is ignored there;
-/// * otherwise the lockfileVersion 1 `dependencies` tree, recursive
-///   through nested `dependencies`, `bundled: true` entries skipped (their
-///   nested trees are still walked), alias nodes decoded
-///   ([`npm_legacy_identity`]).
-pub(crate) fn npm_lock_nodes(doc: &Value) -> Vec<NpmLockNode<'_>> {
-    npm_install_entries(doc, false)
-        .map(|entry| entry.node)
-        .collect()
+/// Discovery weighs bundled copies against rewired ones because npm
+/// unpacks them from the parent's tarball. The registry view skips them.
+pub(crate) fn npm_install_entries(doc: &Value) -> impl Iterator<Item = NpmLockEntry<'_>> {
+    let legacy = npm_packages(doc).is_none().then(|| npm_legacy_entries(doc));
+    npm_package_entries(doc)
+        .chain(legacy.into_iter().flatten())
+        .filter(|entry| entry.is_dependency() && !entry.link)
 }
 
-/// [`npm_lock_nodes`], each with where the lock puts it (the `packages`
-/// key, or the `>`-joined v1 dependency chain — the
-/// [`npm_lock_bundled_nodes`] spelling), for diagnostics that must name
-/// the entry.
-pub(crate) fn npm_lock_located_nodes(doc: &Value) -> Vec<(String, NpmLockNode<'_>)> {
-    npm_install_entries(doc, false)
-        .map(|entry| (entry.location.into_owned(), entry.node))
-        .collect()
-}
-
-/// The BUNDLED entries of a parsed npm lock, each with where the lock puts
-/// it: `inBundle: true` in `packages` beneath a dependency that bundles it
-/// (lockfileVersion 2/3; the location is the `packages` key; a root
-/// bundle installs from the lock, [`NpmLockEntry::bundled`]), `bundled: true` in the v1 `dependencies` tree (the
-/// location is the `>`-joined chain of dependency names). These are exactly
-/// the entries [`npm_lock_nodes`] skips for being bundled, read from the
-/// same tree npm reads. npm unpacks them from the parent package's own
-/// tarball, so a Socket rewire never reaches them: a bundled copy of a
-/// patched `name@version` stays unpatched in the install (the rewriters
-/// warn `*_bundled_instance_skipped`), and lockfile discovery
-/// (`vex::discover::npm`) weighs it against the rewired entries.
-pub(crate) fn npm_lock_bundled_nodes(doc: &Value) -> Vec<(String, NpmLockNode<'_>)> {
-    npm_install_entries(doc, true)
-        .map(|entry| (entry.location.into_owned(), entry.node))
-        .collect()
-}
-
-/// The non-bundled nodes of a lockfileVersion 2 lock's legacy
-/// `dependencies` mirror: the tree npm 6 installs from, which
-/// [`npm_lock_nodes`] ignores because npm >= 7 reads `packages`. Empty for
-/// a lock without `packages` (there the tree IS what [`npm_lock_nodes`]
-/// walks). Lockfile discovery weighs these against the `packages` refs.
-pub(crate) fn npm_lock_legacy_mirror_nodes(doc: &Value) -> Vec<NpmLockNode<'_>> {
-    let mut out = Vec::new();
-    if npm_lock_install_section(doc) == NpmLockSection::Packages {
-        walk_npm_legacy(doc, &mut out);
-    }
-    out.into_iter()
+/// The installed nodes the lock can wire directly.
+fn npm_lock_nodes(doc: &Value) -> impl Iterator<Item = NpmLockNode<'_>> {
+    npm_install_entries(doc)
         .filter(|entry| !entry.bundled)
         .map(|entry| entry.node)
-        .collect()
 }
 
-/// The install section's entries on one side of the bundled split, minus
-/// the root, workspace members and links (the [`npm_lock_nodes`] rule).
-/// Only the install section is walked.
-fn npm_install_entries(doc: &Value, bundled: bool) -> impl Iterator<Item = NpmLockEntry<'_>> {
-    let mut entries = Vec::new();
-    match npm_lock_install_section(doc) {
-        NpmLockSection::Packages => walk_npm_packages(doc, &mut entries),
-        NpmLockSection::Legacy => walk_npm_legacy(doc, &mut entries),
-    }
-    entries
+/// The non-bundled nodes of a v2 lock's legacy mirror. Discovery
+/// compares the tree npm 6 installs against the refs in `packages`.
+pub(crate) fn npm_lock_legacy_mirror_nodes(doc: &Value) -> impl Iterator<Item = NpmLockNode<'_>> {
+    npm_packages(doc)
         .into_iter()
-        .filter(move |entry| entry.is_dependency() && !entry.link && entry.bundled == bundled)
+        .flat_map(|_| npm_legacy_entries(doc))
+        .filter(|entry| !entry.bundled)
+        .map(|entry| entry.node)
 }
 
 impl<'a> NpmLockNode<'a> {
@@ -525,7 +492,10 @@ mod tests {
                 }
             }
         });
-        let entries = npm_lock_entries(&doc);
+        let entries: Vec<_> = npm_lock_entries(&doc).collect();
+        let pointers: Vec<_> = npm_lock_entries(&doc)
+            .map(|entry| entry.address.into_pointer())
+            .collect();
         // (section, key, pointer, packages_key, location, name, version,
         //  link, bundled, is_dependency, is_legacy_alias)
         type Row<'a> = (
@@ -728,11 +698,12 @@ mod tests {
         ];
         let actual: Vec<Row<'_>> = entries
             .iter()
-            .map(|e| {
+            .zip(&pointers)
+            .map(|(e, pointer)| {
                 (
-                    e.section,
+                    e.section(),
                     e.key,
-                    e.pointer.as_str(),
+                    pointer.as_str(),
                     e.packages_key.as_ref(),
                     e.location.as_ref(),
                     e.node.name,
@@ -747,45 +718,42 @@ mod tests {
         assert_eq!(actual, expected);
         // Every pointer addresses its own entry, so a caller can edit it
         // through `Value::pointer_mut`.
-        for e in &entries {
+        for (entry, pointer) in entries.iter().zip(pointers) {
             assert!(
-                std::ptr::eq(doc.pointer(&e.pointer).unwrap(), e.value),
-                "{}",
-                e.pointer
+                std::ptr::eq(doc.pointer(&pointer).unwrap(), entry.value),
+                "{pointer}"
             );
         }
         // A legacy mirror node's derived `packages_key` names its twin.
-        for e in entries.iter().filter(|e| e.section == L) {
+        for e in entries.iter().filter(|e| e.section() == L) {
             let twin = entries
                 .iter()
-                .find(|p| p.section == P && p.key == e.packages_key)
+                .find(|p| p.section() == P && p.key == e.packages_key)
                 .unwrap();
             assert_eq!((twin.node.name, twin.bundled), (e.node.name, e.bundled));
         }
 
         // The install views npm >= 7 reads: `packages`, minus the root,
         // the member, the link, and (split out) the bundled copy.
-        fn names<'a>(nodes: Vec<NpmLockNode<'a>>) -> Vec<&'a str> {
-            nodes.into_iter().map(|n| n.name).collect()
+        fn names<'a>(nodes: impl Iterator<Item = NpmLockNode<'a>>) -> Vec<&'a str> {
+            nodes.map(|n| n.name).collect()
         }
         assert_eq!(
             names(npm_lock_nodes(&doc)),
             ["@scope/pkg", "t~x", "left-pad", "host", "g"]
         );
-        let located: Vec<(String, &str)> = npm_lock_located_nodes(&doc)
-            .into_iter()
-            .map(|(at, n)| (at, n.name))
-            .collect();
+        fn located(doc: &Value, bundled: bool) -> Vec<(String, &str)> {
+            npm_install_entries(doc)
+                .filter(|entry| entry.bundled == bundled)
+                .map(|entry| (entry.location.into_owned(), entry.node.name))
+                .collect()
+        }
         assert_eq!(
-            located[1],
+            located(&doc, false)[1],
             ("node_modules/@scope/pkg/node_modules/t~x".into(), "t~x")
         );
-        let bundled: Vec<(String, &str)> = npm_lock_bundled_nodes(&doc)
-            .into_iter()
-            .map(|(at, n)| (at, n.name))
-            .collect();
         assert_eq!(
-            bundled,
+            located(&doc, true),
             [("node_modules/host/node_modules/inner".into(), "inner")]
         );
         // The v2 mirror npm 6 reads: alias decoded, bundled copy skipped.
@@ -804,12 +772,29 @@ mod tests {
             names(npm_lock_nodes(&v1)),
             ["@scope/pkg", "t~x", "left-pad", "host"]
         );
-        let bundled: Vec<(String, &str)> = npm_lock_bundled_nodes(&v1)
-            .into_iter()
-            .map(|(at, n)| (at, n.name))
-            .collect();
-        assert_eq!(bundled, [("host > inner".into(), "inner")]);
-        assert!(npm_lock_legacy_mirror_nodes(&v1).is_empty());
+        assert_eq!(located(&v1, true), [("host > inner".into(), "inner")]);
+        assert!(npm_lock_legacy_mirror_nodes(&v1).next().is_none());
+    }
+
+    #[test]
+    fn an_empty_packages_object_still_selects_the_modern_install_tree() {
+        let mut doc = serde_json::json!({
+            "packages": {},
+            "dependencies": { "parent": {
+                "bundled": true,
+                "dependencies": { "child": { "version": "1" } }
+            } }
+        });
+        assert_eq!(npm_install_entries(&doc).count(), 0);
+        assert_eq!(
+            npm_lock_legacy_mirror_nodes(&doc).next().unwrap().name,
+            "child"
+        );
+
+        doc["packages"] = serde_json::json!([]);
+        assert_eq!(npm_lock_legacy_mirror_nodes(&doc).count(), 0);
+        let nodes: Vec<_> = npm_lock_nodes(&doc).map(|node| node.name).collect();
+        assert_eq!(nodes, ["child"]);
     }
 
     /// #1618: npm writes `inBundle: true` on every copy a bundle covers,
@@ -855,9 +840,7 @@ mod tests {
                 "node_modules/gone/node_modules/orphan": bundle()
             }
         });
-        let flags: Vec<(&str, bool)> = npm_lock_entries(&doc)
-            .iter()
-            .filter(|e| e.is_dependency() && !e.link)
+        let flags: Vec<(&str, bool)> = npm_install_entries(&doc)
             .map(|e| (e.key, e.bundled))
             .collect();
         assert_eq!(
@@ -888,7 +871,7 @@ mod tests {
                 "node_modules/debug": bundle()
             }
         });
-        assert!(npm_lock_entries(&stale)[1].bundled);
+        assert!(npm_lock_entries(&stale).nth(1).unwrap().bundled);
     }
 
     /// The legacy walk stops at the depth bound instead of recursing on a
@@ -901,6 +884,6 @@ mod tests {
             node = serde_json::json!({ "version": "1.0.0", "dependencies": { "d": node } });
         }
         let doc = serde_json::json!({ "dependencies": { "d": node } });
-        assert_eq!(npm_lock_entries(&doc).len(), MAX_LEGACY_NPM_DEPTH + 1);
+        assert_eq!(npm_lock_entries(&doc).count(), MAX_LEGACY_NPM_DEPTH + 1);
     }
 }

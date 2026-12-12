@@ -81,8 +81,8 @@ pub use self::gem::{
     gem_platform_only_purls_in, gem_resolved_builds_in,
 };
 pub(crate) use self::npm::{
-    npm_lock_bundled_nodes, npm_lock_entries, npm_lock_legacy_mirror_nodes, npm_lock_located_nodes,
-    NpmLockEntry, NpmLockNode, NpmLockSection,
+    npm_install_entries, npm_legacy_entries, npm_lock_entries, npm_lock_legacy_mirror_nodes,
+    npm_package_entries, NpmLockEntry, NpmLockNode, NpmLockSection,
 };
 #[cfg(test)]
 pub(crate) use self::npm_family::{inventory_npm_lock, inventory_npm_trees};
