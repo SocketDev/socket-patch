@@ -186,6 +186,30 @@ async fn a_pruning_scan_keeps_a_record_a_lockfile_below_resolves() {
     assert!(read_manifest(tmp.path())["patches"][STALE].is_null());
 }
 
+#[tokio::test]
+async fn a_nested_lock_keeps_every_variant_of_its_release_only() {
+    let mock = MockServer::start().await;
+    mount_empty_batch(&mock).await;
+    let tmp = moved_project();
+    let variant = "pkg:npm/%77idget@1.0.0?artifact_id=second";
+    let older = "pkg:npm/widget@0.9.0";
+    seed_manifest(
+        tmp.path(),
+        &[
+            (STALE, STALE_UUID),
+            (variant, "57a1e000-0000-4000-8000-000000000002"),
+            (older, "57a1e000-0000-4000-8000-000000000003"),
+        ],
+    );
+    write_project_below(tmp.path(), "1.0.0");
+    let (code, stdout, stderr) = run_scan_api(tmp.path(), &mock.uri(), &["--prune"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let manifest = read_manifest(tmp.path());
+    assert!(manifest["patches"][STALE].is_object());
+    assert!(manifest["patches"][variant].is_object());
+    assert!(manifest["patches"][older].is_null());
+}
+
 /// The remedy does what the notice says: the record is gone, the scan
 /// that removed it names nothing, and neither does the next one.
 #[tokio::test]

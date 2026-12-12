@@ -370,11 +370,14 @@ pub(crate) async fn mark_still_patched(
 ///
 /// Packages are compared as [`PurlKey`]s, so a name's spelling, a purl's
 /// qualifiers and a release's spelling never make two of one package.
-pub(crate) fn classify(
+pub(crate) fn classify<'a>(
     candidates: &[String],
-    known: &[PurlKey],
+    known: impl IntoIterator<Item = &'a PurlKey>,
     evidence: Evidence,
 ) -> (Vec<StalePatch>, Vec<String>) {
+    if candidates.is_empty() {
+        return Default::default();
+    }
     let mut by_package: HashMap<&str, Vec<&PurlKey>> = HashMap::new();
     for key in known {
         if let Some((package, _)) = key.package_and_version() {
@@ -456,23 +459,9 @@ fn any_gem<'a>(mut purls: impl Iterator<Item = &'a String>) -> bool {
 /// the stale rule reads them: the lock inventory and what it leaves out
 /// though the lock names it. `gems` says whether a gem is asked about:
 /// the Bundler lock's other sections are read only then.
-async fn locked_releases(common: &GlobalArgs, gems: bool) -> Vec<PurlKey> {
+async fn locked_releases(common: &GlobalArgs, gems: bool) -> HashSet<PurlKey> {
     let ctx = crate::commands::context::ProjectContext::new(common);
-    let mut locked: Vec<PurlKey> = ctx
-        .locks()
-        .await
-        .entries
-        .iter()
-        .map(|entry| PurlKey::new(&entry.purl))
-        .collect();
-    // A gem the lock resolves only as platform builds is left out of
-    // the inventory, and is resolved all the same.
-    locked.extend(
-        ctx.gem_platform_only_purls()
-            .await
-            .iter()
-            .map(|purl| PurlKey::new(purl)),
-    );
+    let mut locked = ctx.lock_resolved().await;
     // A gem of a `GIT`, `PATH` or `PLUGIN SOURCE` section is left out of
     // it too, and the lock lists its version all the same: the gem copy
     // filter goes by every section, and so does this.
@@ -511,33 +500,42 @@ pub(crate) async fn stale_by_lock(
 /// of them resolves is one a run from `--cwd` patches as soon as that
 /// project is installed. Each one's lockfiles are read as `--cwd`'s are
 /// ([`locked_releases`]).
-pub(crate) async fn resolved_below(common: &GlobalArgs, purls: &[String]) -> HashSet<String> {
-    let mut unresolved: Vec<String> = purls
-        .iter()
+pub(crate) async fn resolved_below<'a>(
+    common: &GlobalArgs,
+    purls: impl Iterator<Item = &'a String>,
+) -> HashSet<String> {
+    let mut npm = purls
         .filter(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Npm))
-        .cloned()
-        .collect();
+        .peekable();
     let mut resolved = HashSet::new();
-    if unresolved.is_empty() {
+    if npm.peek().is_none() {
         return resolved;
     }
     let projects = socket_patch_core::hosted::governing_root::npm_projects_below(&common.cwd).await;
+    if projects.is_empty() {
+        return resolved;
+    }
+    // For npm an exact release key answers the whole question. Keep
+    // every manifest spelling of the release, including its variants.
+    let mut unresolved: HashMap<PurlKey, Vec<&String>> = HashMap::new();
+    for purl in npm {
+        let key = PurlKey::new(purl);
+        if key.package_and_version().is_some() {
+            unresolved.entry(key).or_default().push(purl);
+        }
+    }
     for dir in projects {
+        if unresolved.is_empty() {
+            break;
+        }
         let below = GlobalArgs {
             cwd: dir,
             ..common.clone()
         };
-        let locked = locked_releases(&below, false).await;
-        // What this lock holds at another version only, and what it says
-        // nothing of. The rest it resolves at the record's own version.
-        let (other_version, unnamed) = classify(&unresolved, &locked, Evidence::Lockfile);
-        let (still, here): (Vec<String>, Vec<String>) = unresolved.into_iter().partition(|purl| {
-            unnamed.contains(purl) || other_version.iter().any(|patch| patch.purl == *purl)
-        });
-        resolved.extend(here);
-        unresolved = still;
-        if unresolved.is_empty() {
-            break;
+        for key in locked_releases(&below, false).await {
+            if let Some(matches) = unresolved.remove(&key) {
+                resolved.extend(matches.into_iter().cloned());
+            }
         }
     }
     resolved
@@ -553,8 +551,7 @@ pub(crate) async fn confirmed(
     socket_dir: &std::path::Path,
     mut stale: Vec<StalePatch>,
 ) -> Vec<StalePatch> {
-    let purls: Vec<String> = stale.iter().map(|patch| patch.purl.clone()).collect();
-    let in_use = resolved_below(common, &purls).await;
+    let in_use = resolved_below(common, stale.iter().map(|patch| &patch.purl)).await;
     stale.retain(|patch| !in_use.contains(&patch.purl));
     if stale.is_empty() {
         return stale;
@@ -611,7 +608,10 @@ pub(crate) async fn detect(
 
 /// `purls` without the stale ones.
 pub(crate) fn without(purls: &mut Vec<String>, stale: &[StalePatch]) {
-    purls.retain(|purl| !stale.iter().any(|patch| patch.purl == *purl));
+    if !stale.is_empty() {
+        let removed: HashSet<_> = stale.iter().map(|patch| &patch.purl).collect();
+        purls.retain(|purl| !removed.contains(purl));
+    }
 }
 
 #[cfg(test)]
