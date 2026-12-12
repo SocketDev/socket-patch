@@ -588,10 +588,14 @@ fn is_crates_io_copy(crate_dir: &std::path::Path) -> bool {
 /// after the first.
 fn merge_npm_copies(
     out: &mut HashMap<String, Vec<PathBuf>>,
-    purls: &[String],
+    _purls: &[String],
     packages: HashMap<String, Vec<CrawledPackage>>,
 ) {
-    merge_each_copy(merge_variant_copies, out, purls, packages);
+    for (purl, copies) in packages {
+        for pkg in copies {
+            push_path(out, purl.clone(), pkg.path);
+        }
+    }
 }
 
 /// `paths` in order with every path that resolves to an already-listed
@@ -644,11 +648,9 @@ fn merge_qualified(
     purls: &[String],
     packages: HashMap<String, CrawledPackage>,
 ) {
-    for (base_purl, pkg) in packages {
-        for qualified in purls {
-            if strip_purl_qualifiers(qualified) == base_purl {
-                push_path(out, qualified.clone(), pkg.path.clone());
-            }
+    for qualified in purls {
+        if let Some(pkg) = packages.get(strip_purl_qualifiers(qualified)) {
+            push_path(out, qualified.clone(), pkg.path.clone());
         }
     }
 }
@@ -1633,19 +1635,26 @@ impl GemCopiesCrawler {
     }
 }
 
-/// Feed every copy in `packages` through `merge`, one copy at a time and in
-/// order, so a crawler that returns several copies per PURL reaches the
-/// one-copy [`MergeFn`]s unchanged.
+/// Merge all first copies together, then all second copies, and so on.
+/// This preserves discovery order for each gem while looking up the
+/// requested variants once per batch.
 fn merge_each_copy(
     merge: MergeFn,
     out: &mut HashMap<String, Vec<PathBuf>>,
     purls: &[String],
     packages: HashMap<String, Vec<CrawledPackage>>,
 ) {
+    let mut batches = Vec::new();
     for (purl, copies) in packages {
-        for pkg in copies {
-            merge(out, purls, HashMap::from([(purl.clone(), pkg)]));
+        for (i, pkg) in copies.into_iter().enumerate() {
+            if i == batches.len() {
+                batches.push(HashMap::new());
+            }
+            batches[i].insert(purl.clone(), pkg);
         }
+    }
+    for batch in batches {
+        merge(out, purls, batch);
     }
 }
 
@@ -2679,6 +2688,30 @@ mod tests {
             out.get("pkg:pypi/flask@3.0.0?artifact_id=sdist"),
             Some(&vec![PathBuf::from("/flask")])
         );
+    }
+
+    #[test]
+    fn merge_gem_copies_keeps_each_variants_paths_in_discovery_order() {
+        let a = "pkg:gem/a@1";
+        let b = "pkg:gem/b@2";
+        let purls = vec![
+            format!("{a}?platform=ruby"),
+            format!("{b}?platform=ruby"),
+            format!("{a}?platform=arm64-darwin"),
+        ];
+        let copies = HashMap::from([
+            (
+                a.to_owned(),
+                vec![pkg(a, "/a1"), pkg(a, "/a2"), pkg(a, "/a1")],
+            ),
+            (b.to_owned(), vec![pkg(b, "/b")]),
+        ]);
+        let mut out = HashMap::new();
+        merge_each_copy(merge_qualified, &mut out, &purls, copies);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[&purls[0]], [PathBuf::from("/a1"), PathBuf::from("/a2")]);
+        assert_eq!(out[&purls[1]], [PathBuf::from("/b")]);
+        assert_eq!(out[&purls[2]], out[&purls[0]]);
     }
 
     #[test]
