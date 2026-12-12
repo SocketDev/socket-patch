@@ -3014,25 +3014,23 @@ async fn sync_lock_overrides(
     owned: &crate::formats::pnpm::named_registries::Owned,
 ) -> Option<Vec<crate::formats::pnpm::named_registries::HostedOverride>> {
     use crate::formats::pnpm::named_registries::HostedOverride;
-    use crate::formats::pnpm::registry_alias::{names_a_route, OverrideLock};
+    use crate::formats::pnpm::registry_alias::OverrideLock;
 
     let mut parsed = Vec::new();
     for rel in locks {
-        match view.read(rel).await {
-            Ok(Some(text)) => match OverrideLock::parse(&text, owned) {
-                Ok(lock) => parsed.push((rel, lock)),
-                Err(_) if names_a_route(&text) => return None,
-                Err(_) => {}
-            },
-            Ok(None) => {}
-            Err(_) => return None,
+        let Some(text) = view.read(rel).await.ok()? else {
+            continue;
+        };
+        if let Some(lock) = OverrideLock::for_cleanup(&text, owned).ok()? {
+            parsed.push((rel, lock));
         }
     }
     let routed: BTreeSet<HostedOverride> =
         parsed.iter().flat_map(|(_, lock)| lock.aliased()).collect();
     let routed: Vec<HostedOverride> = routed.into_iter().collect();
+    let keep = routed.iter().map(HostedOverride::key).collect();
     for (rel, mut lock) in parsed {
-        lock.prune_overrides(&|pin| routed.iter().any(|kept| kept.key() == pin.key()));
+        lock.prune_overrides(&keep);
         if let Some(text) = lock.render() {
             view.write(rel, text);
         }
