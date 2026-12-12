@@ -5474,10 +5474,12 @@ pub async fn find_store_peer_variant_copies(
 ) -> Vec<PathBuf> {
     let pkg_path = pkg_path.to_path_buf();
     run_walk(move || {
+        let mut copies = Vec::new();
         let mut variants = PeerVariants::default();
-        let canonical = pkg_path.canonicalize().ok();
-        variants.find(scope, &pkg_path, canonical.as_deref());
-        variants.copies
+        let group = variants.plan(scope, &[pkg_path], false);
+        variants.resolve();
+        group.append(&mut copies, &variants);
+        copies
     })
     .await
 }
@@ -5575,117 +5577,166 @@ fn peer_stores(
     stores
 }
 
-/// One read-only expansion. Check each alias's ancestry, but enumerate
-/// each physical store only once per layout and package identity.
+/// The primaries and searches of one package. Each group keeps its own
+/// discovery order even when several groups share a store listing.
+#[derive(Default)]
+struct PeerGroup {
+    seen: HashSet<PathBuf>,
+    searches: Vec<usize>,
+}
+
+impl PeerGroup {
+    fn append(mut self, paths: &mut Vec<PathBuf>, variants: &PeerVariants) {
+        for index in self.searches {
+            for (path, real) in &variants.copies[index] {
+                if self.seen.insert(real.clone()) {
+                    paths.push(path.clone());
+                }
+            }
+        }
+    }
+}
+
+type RequestedPeers = HashMap<(String, String), usize>;
+
+/// One read-only walk. Each requested (store, name, version) has a
+/// separate slot in `copies` for the paths and their canonical forms.
 #[derive(Default)]
 struct PeerVariants {
-    scanned: HashSet<(PathBuf, StoreLayout, String, String)>,
-    seen: HashSet<PathBuf>,
-    copies: Vec<PathBuf>,
+    stores: HashMap<(StoreLayout, OsString), RequestedPeers>,
+    copies: Vec<Vec<(PathBuf, PathBuf)>>,
     #[cfg(test)]
     scans: Vec<PathBuf>,
 }
 
 impl PeerVariants {
-    fn expand(
+    fn expand<'a>(
         &mut self,
         scope: crate::utils::repo_root::ReadScope,
-        mut paths: Vec<PathBuf>,
-    ) -> Vec<PathBuf> {
-        // Keep all primaries, in order, even when several are aliases.
-        let canonical: Vec<_> = paths.iter().map(|p| p.canonicalize().ok()).collect();
-        for (path, real) in paths.iter().zip(&canonical) {
-            self.seen.insert(real.as_ref().unwrap_or(path).clone());
+        groups: impl IntoIterator<Item = &'a mut Vec<PathBuf>>,
+    ) {
+        let mut plans = Vec::new();
+        for paths in groups {
+            let plan = self.plan(scope, paths, true);
+            if !plan.searches.is_empty() {
+                plans.push((paths, plan));
+            }
         }
-        for (path, real) in paths.iter().zip(canonical) {
-            self.find(scope, path, real.as_deref());
+        self.resolve();
+        for (paths, plan) in plans {
+            plan.append(paths, self);
         }
-        paths.append(&mut self.copies);
-        paths
     }
 
-    fn find(
+    fn plan(
         &mut self,
         scope: crate::utils::repo_root::ReadScope,
-        pkg_path: &Path,
-        canonical: Option<&Path>,
-    ) {
-        let stores = peer_stores(scope, pkg_path, canonical);
-        if stores.is_empty() {
-            return;
-        }
-
-        // The primary's package.json is the authority. Without its identity
-        // there is no safe way to identify twins.
-        let Some((full_name, version)) = read_package_json_sync(&pkg_path.join("package.json"))
-        else {
-            return;
-        };
-        for (layout, store) in stores {
-            let canonical_store = store.canonicalize().unwrap_or_else(|_| store.clone());
-            if !self
-                .scanned
-                .insert((canonical_store, layout, full_name.clone(), version.clone()))
-            {
+        paths: &[PathBuf],
+        keep_primaries: bool,
+    ) -> PeerGroup {
+        let mut group = PeerGroup::default();
+        let mut scanned = HashSet::new();
+        for path in paths {
+            let canonical = path.canonicalize().ok();
+            let stores = peer_stores(scope, path, canonical.as_deref());
+            if stores.is_empty() && paths.len() == 1 {
+                return group;
+            }
+            if let Some(real) = canonical {
+                group.seen.insert(real);
+            } else if keep_primaries {
+                group.seen.insert(path.clone());
+            }
+            if stores.is_empty() {
                 continue;
             }
-            #[cfg(test)]
-            self.scans.push(store.clone());
-            for StoreEntry {
-                advertised,
-                node_modules: entry_nm,
-            } in layout.entries(&store)
-            {
-                // Fast advertisement filter; undecodable pnpm names stay
-                // probeable, undecodable vlt ids are never variants. npm's
-                // linked store names an alias install's entry after the ALIAS
-                // (`.store/lp@1.3.0-<hash>/node_modules/lp` holds the real
-                // `left-pad@1.3.0`, #852), so there a same-version entry under
-                // another name is probed at its own dir.
-                let dir_key = match (&advertised, layout) {
-                    (Some((n, v)), StoreLayout::NpmLinked)
-                        if n != &full_name
-                            && v == &version
-                            && n.split('/').all(is_safe_npm_component) =>
-                    {
-                        n
-                    }
-                    (Some((n, v)), _) if n != &full_name || v != &version => continue,
-                    (None, StoreLayout::Vlt) => continue,
-                    _ => &full_name,
-                };
-                let alias_entry = dir_key != &full_name;
-                // `dir_key` may be scoped (`@s/n`) — Path::join handles the
-                // two-segment relative form.
-                let mut candidate = entry_nm.join(dir_key);
-                // Real dirs only: a link here is another entry's physical
-                // copy, reached via that entry, unless it is the entry's own
-                // `package` dir (Yarn 4), the physical copy itself.
-                let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            let Some(release) = read_package_json_sync(&path.join("package.json")) else {
+                continue;
+            };
+            for (layout, store) in stores {
+                // A group's first route to a physical store wins. Across
+                // groups, preserve the store spelling each caller used.
+                let real = store.canonicalize().unwrap_or_else(|_| store.clone());
+                if !scanned.insert((real, layout, release.clone())) {
                     continue;
+                }
+                let wanted = self
+                    .stores
+                    .entry((layout, store.into_os_string()))
+                    .or_default();
+                let slot = wanted.entry(release.clone()).or_insert_with(|| {
+                    self.copies.push(Vec::new());
+                    self.copies.len() - 1
+                });
+                group.searches.push(*slot);
+            }
+        }
+        group
+    }
+
+    fn resolve(&mut self) {
+        for ((layout, store), wanted) in self.stores.drain() {
+            #[cfg(test)]
+            self.scans.push(PathBuf::from(&store));
+            let mut linked_versions = HashSet::new();
+            if layout == StoreLayout::NpmLinked {
+                linked_versions.extend(wanted.keys().map(|(_, version)| version));
+            }
+            for entry in layout.entries(Path::new(&store)) {
+                let mut probe = |id: &(String, String), alias: bool| {
+                    if let Some((index, path)) = peer_copy(&entry.node_modules, id, alias, &wanted)
+                    {
+                        let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+                        self.copies[index].push((path, real));
+                    }
                 };
-                if !meta.is_dir() {
-                    if alias_entry {
-                        continue;
+                if let Some(id) = &entry.advertised {
+                    // npm linked stores name alias entries for the alias,
+                    // e.g. lp@1.3.0-<hash> for left-pad@1.3.0 (#852).
+                    let alias = linked_versions.contains(&id.1)
+                        && id.0.split('/').all(is_safe_npm_component);
+                    probe(id, alias);
+                } else if layout != StoreLayout::Vlt {
+                    // Undecodable vlt ids are never variants. Other layouts
+                    // still require a probe at each requested name.
+                    for id in wanted.keys() {
+                        probe(id, false);
                     }
-                    match store_entry_own_package_sync(&entry_nm, &full_name) {
-                        Some(own) => candidate = own,
-                        None => continue,
-                    }
-                }
-                match read_package_json_sync(&candidate.join("package.json")) {
-                    Some((n, v)) if n == full_name && v == version => {}
-                    _ => continue,
-                }
-                let canon = candidate
-                    .canonicalize()
-                    .unwrap_or_else(|_| candidate.clone());
-                if canonical != Some(canon.as_path()) && self.seen.insert(canon) {
-                    self.copies.push(candidate);
                 }
             }
         }
     }
+}
+
+/// The entry advertises a name and version, but its package.json decides
+/// which request (if any) it actually satisfies.
+fn peer_copy(
+    entry_nm: &Path,
+    id: &(String, String),
+    allow_alias: bool,
+    wanted: &RequestedPeers,
+) -> Option<(usize, PathBuf)> {
+    let direct = wanted.get(id);
+    if direct.is_none() && !allow_alias {
+        return None;
+    }
+    let mut path = entry_nm.join(&id.0);
+    let real_dir = std::fs::symlink_metadata(&path).ok()?.is_dir();
+    if !real_dir {
+        // Only a direct match may follow a link to the entry's own
+        // physical `package` directory (Yarn 4).
+        direct?;
+        path = store_entry_own_package_sync(entry_nm, &id.0)?;
+    }
+    let release = read_package_json_sync(&path.join("package.json"))?;
+    let slot = if release == *id {
+        direct?
+    } else if allow_alias && real_dir && release.1 == id.1 {
+        wanted.get(&release)?
+    } else {
+        return None;
+    };
+    Some((*slot, path))
 }
 
 /// `paths` plus every store variant of each (a pnpm peer suffix, a Deno
@@ -5703,7 +5754,33 @@ pub async fn with_store_peer_variant_copies(
     if paths.is_empty() {
         return paths;
     }
-    run_walk(move || PeerVariants::default().expand(scope, paths)).await
+    run_walk(move || {
+        let mut paths = paths;
+        PeerVariants::default().expand(scope, [&mut paths]);
+        paths
+    })
+    .await
+}
+
+/// Expand every npm package's copies for one read-only verification.
+/// Store listings are local to this call. Apply and rollback still
+/// discover peers afresh for each write.
+pub async fn with_manifest_peer_variants(
+    scope: crate::utils::repo_root::ReadScope,
+    mut copies: HashMap<String, Vec<PathBuf>>,
+) -> HashMap<String, Vec<PathBuf>> {
+    if !copies.keys().any(|purl| purl.starts_with("pkg:npm/")) {
+        return copies;
+    }
+    run_walk(move || {
+        let npm = copies
+            .iter_mut()
+            .filter(|(purl, _)| purl.starts_with("pkg:npm/"))
+            .map(|(_, paths)| paths);
+        PeerVariants::default().expand(scope, npm);
+        copies
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -5843,7 +5920,11 @@ mod tests {
     async fn tracked_store_expansion(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
         run_walk(move || {
             let mut variants = PeerVariants::default();
-            let expanded = variants.expand(crate::utils::repo_root::ReadScope::Workspace, paths);
+            let mut expanded = paths;
+            variants.expand(
+                crate::utils::repo_root::ReadScope::Workspace,
+                [&mut expanded],
+            );
             (expanded, variants.scans)
         })
         .await
@@ -7468,11 +7549,7 @@ mod tests {
             expanded, paths,
             "all original copies and their order survive"
         );
-        assert_eq!(
-            scans.len(),
-            1,
-            "one enumeration per store/identity: {scans:?}"
-        );
+        assert_eq!(scans.len(), 1, "one enumeration per store: {scans:?}");
 
         // Without the walk pool, keep even repeated primaries in place
         // and add each other physical peer once.
@@ -7486,6 +7563,49 @@ mod tests {
         assert_eq!(&expanded[..2], inputs);
         expanded[2..].sort();
         assert_eq!(&expanded[2..], &peers[1..]);
+    }
+
+    #[tokio::test]
+    async fn manifest_peers_route_aliases_to_the_installed_release_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nm = tmp.path().canonicalize().unwrap().join("node_modules");
+        let store = nm.join(".store");
+        let foo = nm.join("foo");
+        let bar = nm.join("bar");
+        let newer = nm.join("newer");
+        write_pkg(&foo, "foo", "1.0.0");
+        write_pkg(&bar, "bar", "1.0.0");
+        write_pkg(&newer, "bar", "2.0.0");
+
+        // The store key names foo, but this is a physical copy of bar.
+        let entry = |id: &str, n| store.join(format!("{id}-{n:022}"));
+        let alias = entry("foo@1.0.0", 1).join("node_modules/foo");
+        write_pkg(&alias, "bar", "1.0.0");
+        // A different advertised version or a link under the alias
+        // never qualifies, even with both foo and bar requested.
+        write_pkg(
+            &entry("bar@2.0.0", 2).join("node_modules/bar"),
+            "bar",
+            "1.0.0",
+        );
+        let linked = entry("foo@1.0.0", 3);
+        write_pkg(&linked.join("package"), "bar", "1.0.0");
+        link_own_package(&linked, "foo");
+        let copies = HashMap::from([
+            ("pkg:npm/foo@1.0.0".to_string(), vec![foo.clone()]),
+            ("pkg:npm/bar@1.0.0".to_string(), vec![bar.clone()]),
+            ("pkg:npm/bar@1.0.0?x=y".to_string(), vec![bar.clone()]),
+            ("pkg:npm/bar@2.0.0".to_string(), vec![newer.clone()]),
+            ("pkg:gem/bar@1.0.0".to_string(), vec![bar.clone()]),
+        ]);
+        let found =
+            with_manifest_peer_variants(crate::utils::repo_root::ReadScope::Workspace, copies)
+                .await;
+        assert_eq!(found["pkg:npm/foo@1.0.0"], [foo]);
+        assert_eq!(found["pkg:npm/bar@1.0.0"], [bar.clone(), alias]);
+        assert_eq!(found["pkg:npm/bar@1.0.0?x=y"], found["pkg:npm/bar@1.0.0"]);
+        assert_eq!(found["pkg:npm/bar@2.0.0"], [newer]);
+        assert_eq!(found["pkg:gem/bar@1.0.0"], [bar]);
     }
 
     #[tokio::test]
@@ -7542,7 +7662,7 @@ mod tests {
             expected
         );
         let scans: Vec<_> = scans.iter().map(|p| p.canonicalize().unwrap()).collect();
-        assert_eq!(scans.iter().filter(|p| **p == store).count(), 3);
+        assert_eq!(scans.iter().filter(|p| **p == store).count(), 1);
         assert_eq!(scans.iter().filter(|p| **p == alias_store).count(), 1);
 
         // Standalone apply/rollback discovery gets a fresh scan and still

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::args::GlobalArgs;
 
 use socket_patch_core::crawlers::npm_crawler::{
-    build_npm_purl, parse_package_name, with_store_peer_variant_copies, LiveStoreEntries,
+    build_npm_purl, parse_package_name, with_manifest_peer_variants, LiveStoreEntries,
 };
 use socket_patch_core::crawlers::walk_pool;
 use socket_patch_core::crawlers::CargoCrawler;
@@ -1793,12 +1793,7 @@ pub(crate) async fn find_manifest_package_copies_judged(
     // `apply` also writes every store variant of each npm copy (a pnpm peer
     // suffix, a Deno `_N` copy index, a vlt peer extra), so "every copy"
     // includes them (#603).
-    for (purl, paths) in copies.iter_mut() {
-        if purl.starts_with("pkg:npm/") {
-            *paths =
-                with_store_peer_variant_copies(common.read_scope(), std::mem::take(paths)).await;
-        }
-    }
+    copies = with_manifest_peer_variants(common.read_scope(), copies).await;
     // A Bun or pnpm store entry nothing links any more (Bun never prunes
     // `.bun`; pnpm keeps the entry an in-place install replaced) is no
     // copy the install loads, so the check skips it (#599, #2353). A pnpm
