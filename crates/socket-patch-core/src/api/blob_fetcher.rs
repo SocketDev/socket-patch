@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::api::client::{ApiClient, ApiError, BinaryBody};
-use crate::hash::git_sha256::{compute_git_sha256_from_bytes, compute_git_sha256_from_reader};
+use crate::hash::git_sha256::{compute_git_sha256_from_bytes, compute_git_sha256_from_std_reader};
 use crate::manifest::operations::{get_after_hash_blobs, get_before_hash_blobs};
 use crate::manifest::schema::PatchManifest;
 use crate::patch::apply::is_valid_blob_hash;
@@ -547,10 +547,7 @@ async fn stream_cache_entry_atomic(
             .map_err(EntryError::Write)?;
         let size = stage_body(&stage, body).await?;
         if let Some(expected) = expected_hash {
-            let file = tokio::fs::File::open(&stage)
-                .await
-                .map_err(EntryError::Write)?;
-            let actual = compute_git_sha256_from_reader(size, file)
+            let actual = hash_staged_blob(&stage, size)
                 .await
                 .map_err(EntryError::Write)?;
             if !blob_hash_matches(expected, &actual) {
@@ -570,6 +567,17 @@ async fn stream_cache_entry_atomic(
         }
     }
     result
+}
+
+/// Check the staged bytes against the size `stage_body` actually wrote.
+/// A fresh stat alone would miss a file that changed length after the flush.
+async fn hash_staged_blob(stage: &Path, size: u64) -> std::io::Result<String> {
+    let stage = stage.to_path_buf();
+    crate::utils::fs::asyncify(move || {
+        let (file, _) = crate::utils::fs::open_regular_file_sync(&stage)?;
+        compute_git_sha256_from_std_reader(size, file)
+    })
+    .await
 }
 
 /// Copy `body` chunk by chunk into a new file at `stage`, returning the
@@ -969,6 +977,24 @@ mod tests {
             .unwrap()
             .expect("200 serves a body");
         (server, body)
+    }
+
+    #[tokio::test]
+    async fn a_staged_blob_must_still_match_the_downloaded_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let bytes = vec![42; 8193];
+        let (_server, mut body) = served_body(&bytes).await;
+        let size = stage_body(&stage, &mut body).await.unwrap();
+        assert_eq!(
+            hash_staged_blob(&stage, size).await.unwrap(),
+            compute_git_sha256_from_bytes(&bytes)
+        );
+        for changed in [size - 1, size + 1] {
+            std::fs::write(&stage, vec![42; changed as usize]).unwrap();
+            let err = hash_staged_blob(&stage, size).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 
     /// [`stream_cache_entry_atomic`] with no hash check, over `bytes`.
