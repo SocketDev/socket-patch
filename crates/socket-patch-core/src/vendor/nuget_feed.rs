@@ -42,7 +42,7 @@ use crate::formats::nuget::lock::{locked_at, PACKAGES_LOCK};
 /// revert is a no-op — the source record restores the file wholesale);
 /// `nuget_lock_entry` carries the verbatim original `contentHash` so revert
 /// restores it byte-identically.
-const CONFIG_SOURCE_WIRING_KIND: &str = "nuget_config_source";
+pub(super) const CONFIG_SOURCE_WIRING_KIND: &str = "nuget_config_source";
 const CONFIG_MAPPING_WIRING_KIND: &str = "nuget_config_mapping";
 const LOCK_WIRING_KIND: &str = "nuget_lock_entry";
 /// The folder of the patch in the block of the root `MODULE.bazel`
