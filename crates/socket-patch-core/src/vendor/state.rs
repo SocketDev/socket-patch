@@ -1044,7 +1044,11 @@ pub async fn save_state(project_root: &Path, state: &VendorState) -> std::io::Re
     if !state.entries.is_empty() {
         // Inside a group-committed run the ledger is held as a value and
         // rendered once, at the commit (or when something reads its bytes).
-        if crate::utils::group_commit::capture_value(&path, Arc::new(state.clone()), render_state) {
+        if crate::utils::group_commit::capture_value(
+            &path,
+            || Arc::new(state.clone()),
+            render_state,
+        ) {
             return Ok(());
         }
         return write_json_ledger(&path, &ledger_value(state)?).await;

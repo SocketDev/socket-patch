@@ -3381,7 +3381,6 @@ async fn record_vendor_entry(
     detached: bool,
     record: &PatchRecord,
 ) -> (bool, Vec<StaleArtifact>) {
-    let candidate = candidate.to_string();
     entry.detached = detached;
     // EVERY entry embeds its patch record, not only detached ones, so a
     // checkout whose manifest is gone or was never committed can still
@@ -3404,29 +3403,28 @@ async fn record_vendor_entry(
     // of a fragment only when its own run found it unwired, so whichever
     // has one has the true one), it leaves the ledger and its copy is
     // swept.
-    let replaced = replaced_gem_entries(&state.entries, &candidate, &entry);
-    let prevs: Vec<VendorEntry> = std::iter::once(&candidate)
-        .chain(&replaced)
-        .filter_map(|key| state.entries.get(key).cloned())
-        .collect();
-    for prev in &prevs {
-        vendor::carry_forward_wiring(prev, &mut entry);
+    let key = candidate.to_owned();
+    let replaced = replaced_gem_entries(&state.entries, candidate, &entry);
+    for old_key in std::iter::once(&key).chain(&replaced) {
+        if let Some(prev) = state.entries.get(old_key) {
+            vendor::carry_forward_wiring(prev, &mut entry);
+        }
     }
     let new_uuid = entry.uuid.clone();
     // Persist per-package so a crash mid-run leaves a ledger that matches
     // what's already wired (under a group commit this lands in the run's
     // captured state, committed with the wiring it describes).
-    let key = candidate.clone();
-    if let Err(e) = save_state_shared(&common.cwd, state, move |s| {
-        for replaced in &replaced {
-            s.entries.remove(replaced);
-        }
-        s.entries.insert(key, entry);
+    // Keep the displaced entries for the sweep in the same order as the
+    // carry-forward, without cloning their wiring and file inventories.
+    let mut prevs = Vec::new();
+    if let Err(e) = save_state_shared(&common.cwd, state, |s| {
+        prevs.extend(s.entries.insert(key, entry));
+        prevs.extend(replaced.iter().filter_map(|key| s.entries.remove(key)));
     })
     .await
     {
         env.record(
-            PatchEvent::new(PatchAction::Failed, candidate.clone())
+            PatchEvent::new(PatchAction::Failed, candidate)
                 .with_error("vendor_state_write_failed", e.to_string()),
         );
         return (true, Vec::new());
@@ -3437,7 +3435,7 @@ async fn record_vendor_entry(
         .into_iter()
         .filter(|prev| prev.uuid != new_uuid && swept.insert(prev.uuid.clone()))
         .map(|prev| StaleArtifact {
-            candidate: candidate.clone(),
+            candidate: candidate.to_owned(),
             prev,
         })
         .collect();
