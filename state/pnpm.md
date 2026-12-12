@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled pnpm bug-hunt routine (label pm:pnpm).
 
-Last run: 2026-12-11 (run 65), main `19f77cf` (adds 9a95f3b #2632: a lockfile below --cwd keeps a record from stale; 19f77cf #2636: BOM package.json readers), release v5.2.0, newest pnpm 12.29.0 (`latest`; 11.29.1, 10.34.10, 9.15.9, 8.15.9, 7.33.7 latest per major; no 13 prerelease yet).
+Last run: 2026-12-12 (run 66), main `c93ae85` (only commit since `19f77cf` is a PyPI wheel fix #2688), release v5.2.0, newest pnpm 12.29.0 (`latest`); **13.0.0-alpha.0 published 2026-12-11** (v13 JSON-like lock, `virtualStoreType: global` default, `namedRegistries` / `enableGlobalVirtualStore` removed); 11.29.1, 10.34.10, 9.15.9, 8.15.9, 7.33.7 latest per major.
 
 Method (since run 51): agent = real npmjs packages + hand-staged `.socket/` + `apply --offline` (stage only the after blob, so offline rollback of an applied patch needs the before blob too); vendored = local uncommitted test that starts `prebuilt_common::Server::project` and exports `SOCKET_VENDOR_URL` (running the issue-embedded mock is blocked by the sandbox); hosted = `e2e_redirect_pnpm_build pnpm_pinned_matrix` with `SOCKET_PATCH_PNPM_E2E_BIN` (an npm-installed pnpm binary; corepack's pnpm 12 fetches itself from the mock registry and fails), or a local probe test reusing `mount_route_registry` / `mount_route_patch_server`. Vendored lock-off cells (run 58): vendor via the fixture server, copy the committable files, mutate the config, install from an empty store, then `vex --offline -O` (`-o` is `--org`). Earlier method: real pnpm installs on Linux against a local Python stand-in for the patch server and npm registry, modeled on the registry-route legs of `crates/socket-patch-cli/tests/e2e_redirect_pnpm_build.rs` (packages `leaf`, `mid`→`leaf`, `host`, `peer-user` (peer `host`, dep `leaf`); patches A=`leaf` uuid `aaaaaaaa-…`, B=`peer-user` uuid `bbbbbbbb-…`, grants with `npmRegistryUrl`). The script is embedded in #2263. Set `SOCKET_PATCH_SERVER_URL` and `SOCKET_NPM_REGISTRY` to the mock, strip proxy env for pnpm 12, use `--store-dir` per step. Oracle: marker at the top of `index.js` after a fresh-clone `--frozen-lockfile` install from an empty store. Run e2e with `SOCKET_PATCH_PNPM_E2E_VERSION` too, filtered to `pinned_matrix pnpm12`. Release focus: cells last tested before 2026-11-11 count as untested.
 
@@ -30,23 +30,25 @@ One row per workflow; "≤10-18" = last passed by 2026-10-18 on 5.0.x/main of th
 | CRLF-shebang bins (#1756 family) | fail #2352 on 12.x (pnpm 12 keeps CRLF; rollback rewrites / not byte-exact, `apply --check` false fail); pass 9.15.9 / 10.34.9 / 11.0.0 / 11.29.0 apply, vex, byte-exact rollback (11-29) | pass registry pkg 10.34.9 / 11.29.0 / 12.23.0: vendor, re-run, `--check`, vex (source + fresh frozen), bin runs, revert (11-30) | pass transitive + direct bin 10.34.9 / 11.29.0 / 12.27.0: CRLF kept, bin runs, vex, clean rollback (12-06) |
 | Config dependency (`pnpm add --config`, #2592 / #2606) | project copy patched, `.pnpm-config` copy left (store), no warning: known non-bug, 12.29.0 (12-10) | n/a | pass 12.29.0 trust + registry route (`engines` pin, probe) and config-only, 12.28.0 route; 11.29.0 `pnpm11_config_*` incl. earlier-release pin + rollback (12-10) |
 | `-g` global install | fail #2602 on 11.x / 12.16+ (global virtual store by default; remedy names modes `-g` refuses); pass 10.34.9 / 12.0–12.15, 12.28.0 with GVS off (12-09); two isolated global installs sharing a dep, GVS off: both copies patched, store clean, rollback restores both 12.29.0 (12-11) | n/a | n/a |
+| pnpm 13.0.0-alpha.0 (12-12) | GVS default: refusal remedy names removed setting, fail #2708; with `virtualStoreType: project` apply / vex / byte-exact rollback / frozen reinstall pass | untested (v13 lock) | v13 lock: skipped as "no resolution", exit 0, fail #2709; route written on 12 breaks on 13 (`namedRegistries` removed), fail #2707 |
 | macOS / Windows | probes switched off (INSTRUCTIONS.md) | — | — |
 
 ## Backlog
 
-1. Re-verify #2264, #2298, #2352, #2391, #2495, #2566, #2602 once a fix lands (none merged as of `19f77cf`).
-2. Registry route on the first pnpm 13 prerelease: 12.28+ warns `namedRegistries` is deprecated ("use `prefix` in `registries`") and that pnpm 13 won't read it. None published as of 12-11.
-3. #2566 siblings: hosted / vendored scan after an upgrade that leaves an orphan; stale record in a workspace member with `sharedWorkspaceLockfile: false`.
-4. #1619 shape: scoped package whose registry tarball path is non-standard, so pnpm 12.0–12.12 records `tarball:`; hosted scan + rollback.
-5. Hosted route with a digit-led prerelease (`react@19.0.0-rc-…`), and a scoped prerelease, on 12.29 (registry route + trustLockfile path).
-6. Hosted with `packageManager: pnpm@12.x` (env document holding `packageManagerDependencies`) on the registry route; needs a registry that serves pnpm itself.
-7. Pinned matrix for pnpm 1–6 (needs Node 10 / 16) on main.
-8. Rush / subspace locks on 12.29, `--frozen-lockfile` / `--offline`.
-9. 9fae8f4 (apply without the patch files of a vendored / superseded record) on a pnpm project that mixes vendored and agent records.
+1. Re-verify #2264, #2298, #2352, #2391, #2495, #2566, #2602, #2707, #2708, #2709 once a fix lands (none merged as of `c93ae85`).
+2. pnpm 13 alpha, vendored: `vendor` on a v13 lock (does it refuse by name, or mis-rewrite?), and on a v9 lock that pnpm 13 converts on the next install.
+3. pnpm 13 alpha, agent: workspaces + peer-suffixed instances under `virtualStoreType: project` (peers now only from own project); `.modules.yaml` is JSON now — check every reader of it (layout detection, hoisted, `virtualStoreDir`).
+4. pnpm 13 alpha, build approvals: `onlyBuiltDependencies` is an unrecognized setting (fails when pinned) — does vendored / hosted ever write or suggest it?
+5. #2566 siblings: hosted / vendored scan after an upgrade that leaves an orphan; stale record in a workspace member with `sharedWorkspaceLockfile: false`.
+6. #1619 shape: scoped package whose registry tarball path is non-standard (pnpm 12.0–12.12 `tarball:`); hosted scan + rollback.
+7. Hosted route with a digit-led prerelease and a scoped prerelease on 12.29.
+8. Pinned matrix for pnpm 1–6 (needs Node 10 / 16) on main.
+9. Rush / subspace locks on 12.29, `--frozen-lockfile` / `--offline`.
 
 ## Known non-bugs
 
 Full list: `known-non-bugs/pnpm.md` (search it with `git grep`). Most likely to be re-filed:
+- pnpm 13 frozen install of any pnpm 12 lock fails `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH` (`addMissingPeerTypes` default), with or without socket-patch; `--no-frozen-lockfile` re-lock is the baseline.
 - Hosted rollback leaves a `trustLockfile: true` it may have added to a user's own `pnpm-workspace.yaml`, with `pnpm_trust_lockfile_left`.
 - pnpm 9.15.9 frozen install in the same checkout after a hosted pin says "Already up to date" and keeps upstream bytes (documented "Reinstall after redirecting").
 - `pnpm install --fix-lockfile` / `dedupe` / `--resolution-only` drop trustLockfile-path hosted pins on 11/12 (upstream re-resolution); the registry route keeps them.
