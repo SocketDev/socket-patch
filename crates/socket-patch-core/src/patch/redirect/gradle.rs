@@ -62,7 +62,8 @@ use super::{
 use crate::formats::text::{split_bom, strip_bom};
 use crate::gradle::dsl::{self, is_ident, is_punct, Dsl, Tok, Token};
 use crate::gradle::graph::{
-    filter_claims_group, wrapper_version, BuildKind, DeclKind, ScriptGraph, Site,
+    filter_claims_group, wrapper_version, BuildKind, Decl, DeclKind, Declarations, ExclusiveFilter,
+    ScriptGraph, Site,
 };
 use crate::gradle::locks;
 use crate::gradle::selector::{admits, gradle_version_cmp, parse_selector, Selector};
@@ -784,18 +785,17 @@ fn vendored_gas(files: &BTreeMap<String, String>) -> BTreeSet<String> {
 
 fn plan_dep(
     dep: &DepOverride,
-    graph: &ScriptGraph,
+    checks: &PinnedRowChecks<'_>,
     locks: &[(String, locks::LockState)],
     rows: &[HostedRow],
     vendored_gas: &BTreeSet<String>,
-    project: Option<&Refusal>,
 ) -> Result<Accepted, Refusal> {
     let ov = registry_override_of_kind(dep, "maven2").expect("filtered by the caller");
     let (group, artifact) = coords_of(dep);
-    let base = dep.version.clone();
+    let base = dep.version.as_str();
     let ga = format!("{group}:{artifact}");
     let (Some(suffixed), Some(pom)) = (
-        ov.identifiers.maven_suffixed_version.clone(),
+        ov.identifiers.maven_suffixed_version.as_deref(),
         ov.identifiers
             .maven_pom_sha256
             .as_deref()
@@ -809,14 +809,14 @@ fn plan_dep(
             ),
         ));
     };
-    if let Some(r) = project {
-        return Err(refusal(r.code, r.detail.clone()));
+    if let Some(r) = &checks.project {
+        return Err(r.clone());
     }
     let row = HostedRow {
-        group: group.clone(),
-        artifact: artifact.clone(),
-        base: base.clone(),
-        suffixed: suffixed.clone(),
+        group: group.into(),
+        artifact: artifact.into(),
+        base: base.into(),
+        suffixed: suffixed.into(),
         url: ov.index_url.clone(),
         jar_sha256: dep
             .integrity
@@ -834,7 +834,7 @@ fn plan_dep(
                 "the hosted grant for {ga}:{base} is not usable in a Gradle build (it needs \
                  safe coordinates, a canonical uuid, the suffix {} on an https repository and \
                  the jar and pom sha256)",
-                suffixed_version(&base, &dep.patch_uuid)
+                suffixed_version(base, &dep.patch_uuid)
             ),
         ));
     }
@@ -847,10 +847,13 @@ fn plan_dep(
             ),
         ));
     }
-    if let Some(r) = ga_refusal(graph, locks, &group, &artifact, &base) {
+    if let Some(r) = ga_refusal(checks, locks, &row) {
         return Err(r);
     }
-    let replaces = match rows.iter().find(|r| r.ga() == ga) {
+    let replaces = match rows
+        .iter()
+        .find(|r| r.group == group && r.artifact == artifact)
+    {
         Some(r) if r.base != base => {
             return Err(refusal(
                 "redirect_gradle_version_conflict",
@@ -865,11 +868,11 @@ fn plan_dep(
         _ => None,
     };
     for (rel, state) in locks {
-        if let Some(e) = state.entries_of(&group, &artifact).find(|e| {
+        if let Some(e) = state.entries_of(group, artifact).find(|e| {
             e.version != base
                 && e.version != suffixed
                 && Some(&e.version) != replaces.as_ref()
-                && !above_base(&e.version, &base)
+                && !above_base(&e.version, base)
         }) {
             return Err(refusal(
                 "redirect_gradle_lock_conflict",
@@ -893,20 +896,35 @@ fn plan_dep(
     })
 }
 
+fn selectors(decls: &[Decl]) -> impl Iterator<Item = (&Decl, &str)> {
+    decls.iter().flat_map(|d| {
+        let rich = d.rich.as_ref();
+        [
+            d.version.as_deref(),
+            rich.and_then(|v| v.strictly.as_deref()),
+            rich.and_then(|v| v.require.as_deref()),
+            rich.and_then(|v| v.prefer.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(move |sel| (d, sel))
+    })
+}
+
 /// The planner's refusals that depend only on the build and the GA (not
 /// on the grant or the index): a settings-classpath declaration or lock,
 /// a classifier request, a `strictly` that admits nothing the pin lets
 /// resolve, a user `exclusiveContent` claiming the group. Discovery re-runs
 /// them, so a build changed after the scan stops attesting.
 fn ga_refusal(
-    graph: &ScriptGraph,
+    checks: &PinnedRowChecks<'_>,
     locks: &[(String, locks::LockState)],
-    group: &str,
-    artifact: &str,
-    base: &str,
+    row: &HostedRow,
 ) -> Option<Refusal> {
-    let ga = format!("{group}:{artifact}");
-    if graph.settings_classpath_has(group, artifact) {
+    let (group, artifact, base) = (&row.group, &row.artifact, row.base.as_str());
+    let ga = row.ga();
+    let module = checks.declarations.module(group, artifact);
+    if module.settings_classpath {
         return Some(refusal(
             "redirect_gradle_settings_classpath",
             format!(
@@ -928,7 +946,7 @@ fn ga_refusal(
             ),
         ));
     }
-    let decls = graph.declarations_of(group, artifact);
+    let decls = &module.decls;
     if let Some(d) = decls.iter().find(|d| d.kind == DeclKind::Classifier) {
         return Some(refusal(
             "redirect_gradle_classifier_declared",
@@ -947,19 +965,9 @@ fn ga_refusal(
     // below the base, and the Socket repository lists none: while upstream
     // has no release above the base, which is the usual case while the
     // vulnerability is unfixed, every resolution fails.
-    if let Some((d, sel)) = decls.iter().find_map(|d| {
-        let rich = d.rich.as_ref();
-        [
-            d.version.as_deref(),
-            rich.and_then(|v| v.strictly.as_deref()),
-            rich.and_then(|v| v.require.as_deref()),
-            rich.and_then(|v| v.prefer.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|sel| matches!(parse_selector(sel), Selector::Latest(_)))
-        .map(|sel| (d, sel))
-    }) {
+    if let Some((d, sel)) =
+        selectors(decls).find(|(_, sel)| matches!(parse_selector(sel), Selector::Latest(_)))
+    {
         return Some(refusal(
             "redirect_gradle_latest_selector",
             format!(
@@ -988,7 +996,7 @@ fn ga_refusal(
             ),
         ));
     }
-    if let Some(f) = graph.exclusive_content_filters().into_iter().find(|f| {
+    if let Some(f) = checks.filters.iter().find(|f| {
         !f.rel.starts_with(".socket/")
             && !f
                 .repo_strings
@@ -1008,37 +1016,55 @@ fn ga_refusal(
     None
 }
 
-/// Why the hosted wiring of a row no longer holds in the build `files`
-/// holds, by the planner's own build- and GA-level refusals (see
-/// [`ga_refusal`]): `(code, detail)`. Discovery's re-check of a pin made
-/// before the build changed. Share discovery's lock inventory and check
-/// the project once, on the first row that asks.
+/// Build-wide inputs to planning and discovery. Check the scripts and
+/// catalogs once per build, keeping only declarations for requested GAs.
+#[derive(Default)]
 pub(crate) struct PinnedRowChecks<'a> {
-    files: &'a BTreeMap<String, String>,
-    graph: &'a ScriptGraph,
-    locks: &'a [(String, locks::LockState)],
-    project: std::sync::OnceLock<Option<Refusal>>,
+    project: Option<Refusal>,
+    declarations: Declarations<'a>,
+    filters: Vec<ExclusiveFilter>,
 }
 
 impl<'a> PinnedRowChecks<'a> {
-    pub(crate) fn new(
-        files: &'a BTreeMap<String, String>,
-        graph: &'a ScriptGraph,
-        locks: &'a [(String, locks::LockState)],
+    fn new(
+        graph: &ScriptGraph,
+        project: Option<Refusal>,
+        modules: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Self {
+        if project.is_some() {
+            return Self {
+                project,
+                ..Self::default()
+            };
+        }
         Self {
-            files,
-            graph,
-            locks,
-            project: std::sync::OnceLock::new(),
+            project,
+            declarations: graph.declarations_for(modules),
+            filters: graph.exclusive_content_filters(),
         }
     }
 
-    pub(crate) fn refusal(&self, row: &HostedRow) -> Option<(&'static str, String)> {
+    pub(crate) fn for_index(
+        files: &BTreeMap<String, String>,
+        graph: &ScriptGraph,
+        rows: &'a [HostedRow],
+    ) -> Self {
+        let project = project_refusal(files, graph, &Ok(Vec::new()));
+        Self::new(
+            graph,
+            project,
+            rows.iter().map(|r| (r.group.as_str(), r.artifact.as_str())),
+        )
+    }
+
+    pub(crate) fn refusal(
+        &self,
+        row: &HostedRow,
+        locks: &[(String, locks::LockState)],
+    ) -> Option<(&'static str, String)> {
         self.project
-            .get_or_init(|| project_refusal(self.files, self.graph, &Ok(Vec::new())))
             .clone()
-            .or_else(|| ga_refusal(self.graph, self.locks, &row.group, &row.artifact, &row.base))
+            .or_else(|| ga_refusal(self, locks, row))
             .map(|r| (r.code, r.detail))
     }
 }
@@ -1066,15 +1092,15 @@ fn may_admit_above(sel: &Selector, base: &str) -> bool {
 }
 
 /// `(groupId, artifactId)` of a maven dep.
-fn coords_of(dep: &DepOverride) -> (String, String) {
+fn coords_of(dep: &DepOverride) -> (&str, &str) {
     let ids = dep.registry_override.as_ref().map(|o| &o.identifiers);
     let group = ids
-        .and_then(|i| i.maven_group_id.clone())
-        .or_else(|| dep.namespace.clone())
+        .and_then(|i| i.maven_group_id.as_deref())
+        .or(dep.namespace.as_deref())
         .unwrap_or_default();
     let artifact = ids
-        .and_then(|i| i.maven_artifact_id.clone())
-        .unwrap_or_else(|| dep.name.clone());
+        .and_then(|i| i.maven_artifact_id.as_deref())
+        .unwrap_or(&dep.name);
     (group, artifact)
 }
 
@@ -1210,6 +1236,7 @@ pub(crate) fn rewrite_gradle_hosted(
     // absent: a settings target "created" over it would replace the
     // user's settings file.
     let project = unreadable_refusal(unreadable).or_else(|| project_refusal(files, &graph, &index));
+    let checks = PinnedRowChecks::new(&graph, project, maven.iter().map(|dep| coords_of(dep)));
     let rows = index.unwrap_or_default();
     let vendored_gas = vendored_gas(files);
     let dsls = build_dsls(files);
@@ -1228,51 +1255,50 @@ pub(crate) fn rewrite_gradle_hosted(
         if accepted.iter().any(|a| a.row.uuid == dep.patch_uuid) {
             continue;
         }
-        let planned = plan_dep(dep, &graph, &locks, &rows, &vendored_gas, project.as_ref())
-            .and_then(|a| {
-                if accepted.iter().any(|b| b.row.ga() == a.row.ga()) {
-                    return Err(refusal(
-                        "redirect_gradle_version_conflict",
-                        format!("two hosted patches pin {} in one run", a.row.ga()),
-                    ));
-                }
-                if let Some(text) = &verification {
-                    match verification_edit(text, &a) {
-                        Ok(next) => verification = Some(next),
-                        Err(why) => {
-                            return Err(refusal(
-                                "redirect_gradle_verification_unparseable",
-                                format!("{VERIFICATION_REL}: {why}"),
-                            ))
-                        }
+        let planned = plan_dep(dep, &checks, &locks, &rows, &vendored_gas).and_then(|a| {
+            if accepted.iter().any(|b| b.row.ga() == a.row.ga()) {
+                return Err(refusal(
+                    "redirect_gradle_version_conflict",
+                    format!("two hosted patches pin {} in one run", a.row.ga()),
+                ));
+            }
+            if let Some(text) = &verification {
+                match verification_edit(text, &a) {
+                    Ok(next) => verification = Some(next),
+                    Err(why) => {
+                        return Err(refusal(
+                            "redirect_gradle_verification_unparseable",
+                            format!("{VERIFICATION_REL}: {why}"),
+                        ))
                     }
                 }
-                // A replaced patch's component goes with its row, when it is
-                // still exactly what the planner wrote (the restore only ever
-                // removes the current row's).
-                if let (Some(text), Some(old)) = (
-                    &verification,
-                    a.replaces
-                        .as_ref()
-                        .and_then(|_| rows.iter().find(|r| r.ga() == a.row.ga())),
-                ) {
-                    match without_component(text, old) {
-                        Some(next) => verification = Some(next),
-                        None if has_component(text, old) => left_components.push(RewriteWarning {
-                            code: "redirect_gradle_verification_component_left".into(),
-                            detail: format!(
-                                "{VERIFICATION_REL} keeps the {}:{} component of the replaced \
+            }
+            // A replaced patch's component goes with its row, when it is
+            // still exactly what the planner wrote (the restore only ever
+            // removes the current row's).
+            if let (Some(text), Some(old)) = (
+                &verification,
+                a.replaces
+                    .as_ref()
+                    .and_then(|_| rows.iter().find(|r| r.ga() == a.row.ga())),
+            ) {
+                match without_component(text, old) {
+                    Some(next) => verification = Some(next),
+                    None if has_component(text, old) => left_components.push(RewriteWarning {
+                        code: "redirect_gradle_verification_component_left".into(),
+                        detail: format!(
+                            "{VERIFICATION_REL} keeps the {}:{} component of the replaced \
                              patch, which was changed after socket-patch added it; remove it \
                              if nothing else needs it",
-                                old.ga(),
-                                old.suffixed
-                            ),
-                        }),
-                        None => {}
-                    }
+                            old.ga(),
+                            old.suffixed
+                        ),
+                    }),
+                    None => {}
                 }
-                Ok(a)
-            });
+            }
+            Ok(a)
+        });
         match planned {
             Ok(a) => accepted.push(a),
             Err(r) => refuse(result, dep, &r, &dsls, any_lock),
@@ -1437,31 +1463,14 @@ pub(crate) fn rewrite_gradle_hosted(
         } else {
             result.refused_gradle_uuids.insert(r.uuid.clone());
         }
-        let dynamic: Vec<String> = graph
-            .declarations_of(&r.group, &r.artifact)
-            .iter()
-            .flat_map(|d| {
-                let rich = d.rich.as_ref();
-                [
-                    d.version.as_deref(),
-                    rich.and_then(|v| v.strictly.as_deref()),
-                    rich.and_then(|v| v.require.as_deref()),
-                    rich.and_then(|v| v.prefer.as_deref()),
-                ]
-                .into_iter()
-                .flatten()
-                .filter(|sel| {
-                    let parsed = parse_selector(sel);
-                    // `latest.*` is refused (`redirect_gradle_latest_selector`):
-                    // the pin never rewrites it.
-                    matches!(parsed, Selector::Range { .. } | Selector::Prefix(_))
-                        && admits(&parsed, &r.base) == Some(true)
-                })
-                .map(|sel| format!("{}:{} `{sel}`", d.rel, d.line))
-                .collect::<Vec<_>>()
-            })
-            .collect();
-        if let Some(first) = dynamic.first() {
+        let module = checks.declarations.module(&r.group, &r.artifact);
+        let mut dynamic = selectors(&module.decls).filter(|(_, sel)| {
+            let parsed = parse_selector(sel);
+            matches!(parsed, Selector::Range { .. } | Selector::Prefix(_))
+                && admits(&parsed, &r.base) == Some(true)
+        });
+        if let Some((d, sel)) = dynamic.next() {
+            let first = format!("{}:{} `{sel}`", d.rel, d.line);
             result.warnings.push(RewriteWarning {
                 code: "redirect_gradle_dynamic_selector_pinned".into(),
                 detail: format!(
@@ -1470,9 +1479,9 @@ pub(crate) fn rewrite_gradle_hosted(
                      the selector also admits is not picked up while the patch is in place. \
                      Declare the newer version explicitly (it resolves above the patch) or roll \
                      the patch back once upstream fixes it",
-                    match dynamic.len() {
-                        1 => String::new(),
-                        n => format!(" (and {} more)", n - 1),
+                    match dynamic.count() {
+                        0 => String::new(),
+                        n => format!(" (and {n} more)"),
                     },
                     r.ga(),
                     r.suffixed,
@@ -1556,8 +1565,8 @@ fn refuse(
         detail: fallback_snippet(
             dsls,
             &ov.index_url,
-            &group,
-            &artifact,
+            group,
+            artifact,
             &dep.version,
             suffixed,
             &dep.patch_uuid,
