@@ -319,18 +319,22 @@ fn split_vendor_rest(rest: &str) -> Option<VendorPathParts> {
 /// across patch updates; keys without a recognizable vendored path only ever
 /// match byte-equal.
 pub fn wiring_key_matches(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    match (normalize_vendor_uuids(a), normalize_vendor_uuids(b)) {
-        (Some(na), Some(nb)) => na == nb,
-        _ => false,
-    }
+    a == b || wiring_key(a) == wiring_key(b)
 }
 
-/// Replace every embedded `.socket/vendor/<eco>/<uuid>` uuid level with `*`;
-/// `None` when the string embeds no recognizable vendored path.
-fn normalize_vendor_uuids(s: &str) -> Option<String> {
+/// Keep a literal `*` path distinct from a normalized UUID path.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum WiringKey<'a> {
+    Literal(&'a str),
+    Vendored(String),
+}
+
+/// Replace each UUID in a recognized vendored path with `*`. Borrow
+/// ordinary lock keys unchanged.
+pub(super) fn wiring_key(s: &str) -> WiringKey<'_> {
+    if !s.contains(VENDOR_DIR) {
+        return WiringKey::Literal(s);
+    }
     let anchor = format!("{VENDOR_DIR}/");
     let mut out = String::new();
     let mut rest = s;
@@ -354,8 +358,11 @@ fn normalize_vendor_uuids(s: &str) -> Option<String> {
         rest = &tail[uuid_end..];
         replaced = true;
     }
+    if !replaced {
+        return WiringKey::Literal(s);
+    }
     out.push_str(rest);
-    replaced.then_some(out)
+    WiringKey::Vendored(out)
 }
 
 /// Split a `<name>-<version>` leaf at the version boundary: the version is
@@ -898,6 +905,7 @@ mod tests {
         // Same key always matches; uuid-only difference matches too.
         assert!(wiring_key_matches(&berry_key(UUID), &berry_key(UUID)));
         assert!(wiring_key_matches(&berry_key(UUID), &berry_key(UUID2)));
+        assert!(!wiring_key_matches(&berry_key(UUID), &berry_key("*")));
         // A different package leaf (other name/version) never matches.
         assert!(!wiring_key_matches(
             &berry_key(UUID),
