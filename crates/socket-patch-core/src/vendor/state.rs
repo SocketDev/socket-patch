@@ -679,30 +679,7 @@ pub fn carry_forward_wiring(prev: &VendorEntry, entry: &mut VendorEntry) {
         entry.artifact.file_inventory = prev.artifact.file_inventory.clone();
     }
 
-    for rec in &mut entry.wiring {
-        if rec.action == WiringAction::Rewritten && rec.original.is_none() {
-            let mut candidates = prev
-                .wiring
-                .iter()
-                .filter(|p| wiring_surface_matches(p, rec));
-            if rec.kind == "bun_lock_package" && !prev.wiring.iter().any(|p| p.kind == rec.kind) {
-                rec.original = migrated_bun_original(prev, rec);
-            } else if let Some(prev_rec) = candidates.next() {
-                // Multiple equal binary resolutions can have different
-                // registry originals. Renumbered IDs cannot disambiguate
-                // them, so do not attach a guessed restore payload.
-                if rec.kind == "bun_lockb_package"
-                    && candidates.any(|p| match (&p.original, &prev_rec.original) {
-                        (Some(a), Some(b)) => !binary_snapshot_identity_matches(a, b),
-                        (a, b) => a != b,
-                    })
-                {
-                    continue;
-                }
-                rec.original = prev_rec.original.clone();
-            }
-        }
-    }
+    fill_wiring_originals(prev, &mut entry.wiring);
 
     if let Some(prev_meta) = prev.pnpm.as_ref() {
         match entry.pnpm.as_mut() {
@@ -721,15 +698,67 @@ pub fn carry_forward_wiring(prev: &VendorEntry, entry: &mut VendorEntry) {
         return;
     }
 
-    for prev_rec in &prev.wiring {
-        let present = entry
-            .wiring
-            .iter()
-            .any(|r| wiring_surface_matches(prev_rec, r));
-        if !present {
-            entry.wiring.push(prev_rec.clone());
+    // Preserve ledger order. Each appended record also counts as current
+    // for subsequent matches, including Bun's predecessor resolution.
+    let mut present: HashSet<_> = entry
+        .wiring
+        .iter()
+        .filter_map(WiringRecord::predecessor)
+        .collect();
+    let mut missing = Vec::new();
+    for rec in &prev.wiring {
+        if rec.surface().is_some_and(|key| present.contains(&key)) {
+            continue;
+        }
+        if let Some(key) = rec.predecessor() {
+            present.insert(key);
+        }
+        missing.push(rec);
+    }
+    entry.wiring.extend(missing.into_iter().cloned());
+}
+
+fn fill_wiring_originals(prev: &VendorEntry, current: &mut [WiringRecord]) {
+    let originals = std::cell::LazyCell::new(|| wiring_originals(&prev.wiring));
+    let had_bun_text = prev.wiring.iter().any(|r| r.kind == "bun_lock_package");
+    for rec in current {
+        if rec.action != WiringAction::Rewritten || rec.original.is_some() {
+            continue;
+        }
+        if rec.kind == "bun_lock_package" && !had_bun_text {
+            rec.original = migrated_bun_original(prev, rec);
+        } else if let Some(surface) = rec.predecessor() {
+            rec.original = originals.get(&surface).copied().flatten().cloned();
         }
     }
+}
+
+/// A widely used package may have thousands of referring lock entries.
+/// Keep the first original for each surface, including an absent one.
+fn wiring_originals(
+    wiring: &[WiringRecord],
+) -> HashMap<WiringSurface<'_>, Option<&serde_json::Value>> {
+    let mut originals: HashMap<_, Option<&serde_json::Value>> =
+        HashMap::with_capacity(wiring.len());
+    for rec in wiring {
+        let Some(surface) = rec.surface() else {
+            continue;
+        };
+        originals
+            .entry(surface)
+            .and_modify(|first| {
+                // Equal binary resolutions can have different registry
+                // originals. A renumbered ID cannot disambiguate them.
+                if rec.kind == "bun_lockb_package" {
+                    let id = first.and_then(binary_identity);
+                    if id.is_none() || id != rec.original.as_ref().and_then(binary_identity) {
+                        *first = None;
+                    }
+                }
+            })
+            .or_insert(rec.original.as_ref());
+    }
+    originals
 }
 
 /// The pre-vendor original of a `bun.lock` record that re-pinned a tuple
@@ -749,44 +778,61 @@ fn migrated_bun_original(prev: &VendorEntry, current: &WiringRecord) -> Option<s
         .then_some(serde_json::Value::String(first))
 }
 
-/// Binary IDs are offsets into Bun's package array and may change after an
-/// installer re-save. Match the predecessor's semantic resolution instead.
-fn wiring_surface_matches(previous: &WiringRecord, current: &WiringRecord) -> bool {
-    // A cargo entry has ONE `[patch.crates-io]` surface wherever it lives:
-    // the pre-v5 `.cargo/config*` record and the v5 `Cargo.toml` record (or
-    // a manifest record under another key) are the same wiring, so a
-    // migrated entry never carries the retired config record forward.
-    if previous.kind == "cargo_patch_entry" && current.kind == "cargo_patch_entry" {
-        return true;
-    }
-    if previous.file != current.file || previous.kind != current.kind {
-        return false;
-    }
-    if current.kind == "bun_lockb_package" {
-        return match (&previous.new, &current.new) {
-            (Some(previous), Some(current)) => binary_snapshot_identity_matches(
-                previous,
-                current.get("previous").unwrap_or(current),
+#[derive(PartialEq, Eq, Hash)]
+enum WiringSurface<'a> {
+    Fragment(&'a str, &'a str, Option<super::path::WiringKey<'a>>),
+    CargoPatch,
+    BunBinary(&'a str, BinaryIdentity<'a>),
+}
+
+impl WiringRecord {
+    fn surface(&self) -> Option<WiringSurface<'_>> {
+        Some(match self.kind.as_str() {
+            // A Cargo patch in the old config and its replacement in
+            // Cargo.toml are the same surface, even under another key.
+            "cargo_patch_entry" => WiringSurface::CargoPatch,
+            "bun_lockb_package" => {
+                WiringSurface::BunBinary(&self.file, binary_identity(self.new.as_ref()?)?)
+            }
+            kind => WiringSurface::Fragment(
+                &self.file,
+                kind,
+                self.key.as_deref().map(super::path::wiring_key),
             ),
-            _ => false,
-        };
+        })
     }
-    match (previous.key.as_deref(), current.key.as_deref()) {
-        (Some(a), Some(b)) => super::path::wiring_key_matches(a, b),
-        (a, b) => a == b,
+
+    /// Binary IDs are offsets into Bun's package array and may change after
+    /// an installer re-save. Match the predecessor's semantic resolution.
+    fn predecessor(&self) -> Option<WiringSurface<'_>> {
+        if self.kind == "bun_lockb_package" {
+            if let Some(previous) = self.new.as_ref()?.get("previous") {
+                return Some(WiringSurface::BunBinary(
+                    &self.file,
+                    binary_identity(previous)?,
+                ));
+            }
+        }
+        self.surface()
     }
 }
 
-fn binary_snapshot_identity_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    // Require the mandatory identity fields; a corrupt snapshot with missing
-    // fields must not accidentally compare equal to another corrupt record.
-    a.get("name").and_then(serde_json::Value::as_str).is_some()
-        && a.get("resolution")
-            .and_then(serde_json::Value::as_str)
-            .is_some()
-        && ["name", "version", "resolution", "integrity"]
-            .iter()
-            .all(|key| a.get(key) == b.get(key))
+#[derive(PartialEq, Eq, Hash)]
+struct BinaryIdentity<'a> {
+    name: &'a str,
+    resolution: &'a str,
+    version: Option<&'a serde_json::Value>,
+    integrity: Option<&'a serde_json::Value>,
+}
+
+/// Corrupt snapshots missing a mandatory field must never match each other.
+fn binary_identity(value: &serde_json::Value) -> Option<BinaryIdentity<'_>> {
+    Some(BinaryIdentity {
+        name: value.get("name")?.as_str()?,
+        resolution: value.get("resolution")?.as_str()?,
+        version: value.get("version"),
+        integrity: value.get("integrity"),
+    })
 }
 
 /// The ledger entry addressable as `purl`: the exact map key first, then
@@ -2424,6 +2470,29 @@ mod tests {
     }
 
     #[test]
+    fn carry_forward_keeps_first_original_and_appends_missing_records_in_order() {
+        let mut prev = sample_entry();
+        let mut first = prev.wiring[0].clone();
+        first.original = None;
+        let mut other = first.clone();
+        other.file = "npm-shrinkwrap.json".into();
+        let mut last = first.clone();
+        last.key = Some("node_modules/parent/node_modules/lodash".into());
+        prev.wiring = vec![
+            other.clone(),
+            first.clone(),
+            prev.wiring[0].clone(),
+            last.clone(),
+            other.clone(),
+        ];
+
+        let mut current = sample_entry();
+        current.wiring = vec![first.clone()];
+        carry_forward_wiring(&prev, &mut current);
+        assert_eq!(current.wiring, [first, other, last]);
+    }
+
+    #[test]
     fn binary_carry_forward_preserves_original_after_id_reordering_and_supersede() {
         let snapshot = |name: &str, resolution: &str| {
             serde_json::json!({
@@ -2459,6 +2528,18 @@ mod tests {
             assert_eq!(current.wiring[0].original, Some(original.clone()));
             assert_eq!(current.wiring[0].key.as_deref(), Some("7"));
         }
+
+        // Renumbered IDs cannot resolve conflicting registry originals.
+        let mut previous = sample_entry();
+        previous.wiring = vec![
+            record("1", Some(original.clone()), old.clone()),
+            record("2", Some(snapshot("minimist", "another")), old.clone()),
+        ];
+        let mut current = sample_entry();
+        current.wiring = vec![record("7", None, old.clone())];
+        carry_forward_wiring(&previous, &mut current);
+        assert_eq!(current.wiring.len(), 1);
+        assert!(current.wiring[0].original.is_none());
 
         // Reusing the same numeric ID for another package must never copy
         // that package's registry snapshot into the current record.
