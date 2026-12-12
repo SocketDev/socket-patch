@@ -48,7 +48,6 @@ Full list: `known-non-bugs/pipenv.md` (search it with `git grep`). The ones most
 - Hosted vex with a stale venv exits 1 "No applied patches…" until the remedy runs.
 - Hosted rollback is an upstream restore: pylock.toml comes back TOML-equivalent, not byte-exact (`{ name = … }` spacing, real URLs, sdist line).
 - A hosted pin URL with userinfo isn't owned even on the configured patch server (CLI_CONTRACT "Patch hosts": no userinfo).
-- Pipfile.lock `pipfile-spec` < 6 and vendored on Pipenv 7–11 are refused (documented).
 - Hosted rollback of a `use_pylock` project whose pylock.toml holds only the patched package is refused ("no sibling registry package…"): the documented sole-sibling limitation (#804 / #410).
 - `get <name>` on a lock-only checkout (no venv) is "No packages found": a name resolves only among installed packages (documented).
 - `scan --mode agent` on a vendored project skips the vendored package ("run `socket-patch scan --mode vendored`"): switching is only vendored ↔ hosted.
