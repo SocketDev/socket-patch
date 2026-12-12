@@ -101,15 +101,15 @@ fn check_env_document(doc: &str) -> Result<(), String> {
 /// One 2-space-keyed block inside a section (`[header, end)`; `end` stops at
 /// the blank separator / next block header, so the captured fragment is the
 /// verbatim entry without surrounding blanks).
-pub(crate) struct YamlBlock {
+pub(crate) struct YamlBlock<T = String> {
     pub(crate) header: usize,
     pub(crate) end: usize,
-    pub(crate) key: String,
+    pub(crate) key: T,
     /// The key exactly as spelled in the file (incl. quotes) — rekeys
     /// preserve the file's quoting style.
-    pub(crate) repr: String,
+    pub(crate) repr: T,
     /// Inline value after `:` (e.g. `{}` for empty snapshots), `""` if none.
-    pub(crate) rest: String,
+    pub(crate) rest: T,
 }
 
 impl YamlBlock {
@@ -124,7 +124,23 @@ impl YamlBlock {
 }
 
 /// The next block at or after line `i` (within `[i, end)`).
-pub(crate) fn next_block(lines: &[String], mut i: usize, end: usize) -> Option<YamlBlock> {
+pub(crate) fn next_block(lines: &[String], i: usize, end: usize) -> Option<YamlBlock> {
+    let block = next_block_ref(lines, i, end)?;
+    Some(YamlBlock {
+        header: block.header,
+        end: block.end,
+        key: block.key.to_string(),
+        repr: block.repr.to_string(),
+        rest: block.rest.to_string(),
+    })
+}
+
+/// Borrow the header fields when the caller only needs them during a scan.
+pub(super) fn next_block_ref(
+    lines: &[String],
+    mut i: usize,
+    end: usize,
+) -> Option<YamlBlock<&str>> {
     while i < end {
         if let Some((key, repr, rest)) = parse_key_line(&lines[i], 2) {
             let mut j = i + 1;
@@ -134,9 +150,9 @@ pub(crate) fn next_block(lines: &[String], mut i: usize, end: usize) -> Option<Y
             return Some(YamlBlock {
                 header: i,
                 end: j,
-                key: key.to_string(),
-                repr: repr.to_string(),
-                rest: rest.to_string(),
+                key,
+                repr,
+                rest,
             });
         }
         i += 1;

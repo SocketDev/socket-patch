@@ -39,10 +39,11 @@
 //! Pure text in, answers out; the callers own the reads and writes.
 
 use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::lines::{
-    indent_of, next_block, parse_key_line, section_bounds, split_lines, split_project_document,
+    indent_of, next_block_ref, parse_key_line, section_bounds, split_lines, split_project_document,
     unquote_value, yaml_key, yaml_value,
 };
 use super::named_registries::{HostedOverride, Owned};
@@ -242,6 +243,21 @@ pub(crate) fn may_key_route(text: &str) -> bool {
     text.contains("@socket")
 }
 
+/// Positions stay valid while editing a block's lines in place. Borrow
+/// only the current header so the caller can edit it before advancing.
+struct Blocks {
+    at: usize,
+    end: usize,
+}
+
+impl Blocks {
+    fn next<'a>(&mut self, lines: &'a [String]) -> Option<(usize, usize, &'a str)> {
+        let block = next_block_ref(lines, self.at, self.end)?;
+        self.at = block.end;
+        Some((block.header, block.end, block.key))
+    }
+}
+
 impl OverrideLock {
     /// Skip locks with no possible cleanup. Even an empty `overrides:`
     /// section can change when a workspace leaves the route. A lock we
@@ -326,18 +342,15 @@ impl OverrideLock {
         })
     }
 
+    fn scan(&self, section: &str) -> Blocks {
+        let (start, end) = section_bounds(&self.lines, section).unwrap_or_default();
+        Blocks { at: start + 1, end }
+    }
+
     /// The blocks of a section, as `(header line, end line, key)`.
-    fn blocks(&self, section: &str) -> Vec<(usize, usize, String)> {
-        let Some((start, end)) = section_bounds(&self.lines, section) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let mut at = start + 1;
-        while let Some(block) = next_block(&self.lines, at, end) {
-            at = block.end;
-            out.push((block.header, block.end, block.key));
-        }
-        out
+    fn blocks(&self, section: &str) -> impl Iterator<Item = (usize, usize, &str)> {
+        let mut scan = self.scan(section);
+        std::iter::from_fn(move || scan.next(&self.lines))
     }
 
     /// Respell the key of the block at `header`.
@@ -357,7 +370,6 @@ impl OverrideLock {
     /// the hosted pins this lock holds in the routed shape.
     pub(crate) fn aliased(&self) -> Vec<HostedOverride> {
         self.blocks("packages")
-            .into_iter()
             .filter_map(|(_, _, key)| {
                 let at = key.get(1..)?.find('@')? + 1;
                 let (registry, version) = key[at + 1..].split_once(':')?;
@@ -391,8 +403,7 @@ impl OverrideLock {
     /// The lock's importers, as it keys them (`.`, `packages/a`).
     pub(crate) fn importers(&self) -> Vec<String> {
         self.blocks("importers")
-            .into_iter()
-            .map(|(_, _, key)| key)
+            .map(|(_, _, key)| key.to_string())
             .collect()
     }
 
@@ -422,26 +433,21 @@ impl OverrideLock {
     /// caller that keeps earlier edits after an error must use [`Self::pin`].
     pub(crate) fn pin_in_place(&mut self, pin: &AliasPin<'_>) -> Result<Pinned, String> {
         let release = format!("{}@{}", pin.name, pin.version);
-        let entries: Vec<(usize, usize, String)> = self
-            .blocks("packages")
-            .into_iter()
-            .filter(|(_, _, key)| {
-                release_token(key, pin.name, pin.version, &self.owned)
-                    .is_some_and(|(_, sfx)| sfx.is_empty())
-            })
-            .collect();
-        let (header, end, key) = match entries.as_slice() {
-            [] => return Ok(Pinned::Absent),
-            [entry] => entry.clone(),
-            _ => {
+        let (header, end, key, from) = {
+            let mut entries = self.blocks("packages").filter_map(|(header, end, key)| {
+                let (token, suffix) = release_token(key, pin.name, pin.version, &self.owned)?;
+                suffix.is_empty().then_some((header, end, key, token))
+            });
+            let Some(entry) = entries.next() else {
+                return Ok(Pinned::Absent);
+            };
+            if entries.next().is_some() {
                 return Err(format!(
                     "locks {release} under more than one `packages:` key"
-                ))
+                ));
             }
+            entry
         };
-        let (from, _) =
-            release_token(&key, pin.name, pin.version, &self.owned).expect("matched above");
-        let from = from.to_string();
         let to = format!("{}:{}", pin.alias, pin.version);
         let resolution = format!(
             "    resolution: {{integrity: {}, tarball: {}}}",
@@ -468,13 +474,14 @@ impl OverrideLock {
         if from == to && original == &resolution {
             return Ok(Pinned::InPlace);
         }
+        let key = key.to_string();
+        let from = from.to_string();
         self.retoken(pin.name, pin.version, &from, &to, &Specifier::Alias)?;
         // The entry is found again: the rename may have moved nothing yet,
         // but the lines above it can have changed.
         let renamed = format!("{}@{to}", pin.name);
         let (header, end, _) = self
             .blocks("packages")
-            .into_iter()
             .find(|(_, _, key)| *key == renamed)
             .expect("the entry was just renamed");
         let field = |line: &String, name: &str| {
@@ -544,26 +551,32 @@ impl OverrideLock {
         let release = format!("{name}@{version}");
         let peer = format!("({name}@{from}");
         let as_peer = |key: &str| {
-            key.match_indices(&peer)
-                .any(|(at, _)| key[at + peer.len()..].starts_with([')', '(']))
+            key.contains('(')
+                && key
+                    .match_indices(&peer)
+                    .any(|(at, _)| key[at + peer.len()..].starts_with([')', '(']))
         };
-        let snapshots = self.blocks("snapshots");
-        for (header, end, key) in &snapshots {
+        // Most releases are never a peer. For a shared peer, look up
+        // packages without it once across all the matching snapshots.
+        let without_peer = LazyCell::new(|| {
+            self.blocks("snapshots")
+                .filter(|(_, _, key)| !as_peer(key))
+                .map(|(_, _, key)| strip_pnpm_peer_suffix(key))
+                .collect::<BTreeSet<_>>()
+        });
+        for (header, end, key) in self.blocks("snapshots") {
             if !as_peer(key) {
                 continue;
             }
             let package = strip_pnpm_peer_suffix(key);
-            if snapshots
-                .iter()
-                .any(|(_, _, other)| strip_pnpm_peer_suffix(other) == package && !as_peer(other))
-            {
+            if without_peer.contains(package) {
                 return Err(format!(
                     "installs {package} both with and without {release} as its peer, which \
                      pnpm releases lock differently"
                 ));
             }
             let mut optional = false;
-            for line in &self.lines[header + 1..*end] {
+            for line in &self.lines[header + 1..end] {
                 if let Some((section, _, rest)) = parse_key_line(line, 4) {
                     optional = rest.is_empty() && section == "optionalDependencies";
                 } else if optional && parse_key_line(line, 6).is_some_and(|(dep, _, _)| dep == name)
@@ -592,7 +605,6 @@ impl OverrideLock {
         if from == to {
             return Ok(());
         }
-        let owned = self.owned.clone();
         if let Specifier::Alias = specifier {
             self.routes_as_a_respelling(name, version, from)?;
         }
@@ -600,11 +612,12 @@ impl OverrideLock {
         let patched = |key: &str| key.contains("(patch_hash=");
         // `packages:`, then `snapshots:` with the peer suffix kept.
         for (section, name_of_section) in SECTIONS.iter().enumerate() {
-            for (header, _, key) in self.blocks(name_of_section) {
-                let Some((token, suffix)) = release_token(&key, name, version, &owned) else {
+            let mut blocks = self.scan(name_of_section);
+            while let Some((header, _, key)) = blocks.next(&self.lines) {
+                let Some((token, suffix)) = release_token(key, name, version, &self.owned) else {
                     continue;
                 };
-                if patched(&key) {
+                if patched(key) {
                     return Err(format!("holds a patched copy of {release} (`{key}`)"));
                 }
                 if token == from {
@@ -616,8 +629,9 @@ impl OverrideLock {
         }
         // Peer suffixes and dependency references in `snapshots:`.
         let peers = peer_rewriter(name, from, to);
-        for (header, end, key) in self.blocks("snapshots") {
-            if let Some(new_key) = peers(&key) {
+        let mut blocks = self.scan("snapshots");
+        while let Some((header, end, key)) = blocks.next(&self.lines) {
+            if let Some(new_key) = peers(key) {
                 self.touched
                     .insert(strip_pnpm_peer_suffix(&new_key).to_string());
                 self.rekey(1, header, &new_key);
@@ -631,7 +645,7 @@ impl OverrideLock {
                 if value
                     .strip_prefix(name)
                     .and_then(|rest| rest.strip_prefix('@'))
-                    .is_some_and(|rest| token_end(rest, version, &owned).is_some())
+                    .is_some_and(|rest| token_end(rest, version, &self.owned).is_some())
                 {
                     return Err(format!("installs {release} under another name (`{dep}`)"));
                 }
@@ -665,7 +679,9 @@ impl OverrideLock {
         peers: impl Fn(&str) -> Option<String>,
     ) -> Result<(), String> {
         let release = format!("{name}@{version}");
-        for (header, end, importer) in self.blocks("importers") {
+        let mut blocks = self.scan("importers");
+        while let Some((header, end, importer)) = blocks.next(&self.lines) {
+            let importer = importer.to_string();
             let mut dep = None;
             let mut spec_line: Option<&mut String> = None;
             for line in &mut self.lines[header + 1..end] {
@@ -878,14 +894,13 @@ impl OverrideLock {
             // touched: a widely peered release touches hundreds.
             let keyed_with_colon: BTreeSet<String> = self
                 .blocks("snapshots")
-                .into_iter()
                 .filter(|(_, _, key)| key.contains(':'))
-                .map(|(_, _, key)| strip_pnpm_peer_suffix(&key).to_string())
+                .map(|(_, _, key)| strip_pnpm_peer_suffix(key).to_string())
                 .collect();
             let mut entries: Vec<(usize, usize, String)> = self
                 .blocks("packages")
-                .into_iter()
-                .filter(|(_, _, key)| touched.contains(key))
+                .filter(|(_, _, key)| touched.contains(*key))
+                .map(|(header, end, key)| (header, end, key.to_string()))
                 .collect();
             // From the last entry up: a line added or removed moves only
             // the lines after it.
@@ -951,27 +966,17 @@ impl OverrideLock {
     /// Put each block named in `moved` where its key sorts (pnpm orders a
     /// section's keys by code unit), leaving every other block in place.
     fn resort(&mut self, section: &str, moved: &BTreeSet<String>) -> Result<(), String> {
-        let Some((start, end)) = section_bounds(&self.lines, section) else {
-            return Ok(());
-        };
-        let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
-        let mut last = start + 1;
-        for (header, block_end, key) in self.blocks(section) {
-            blocks.push((key, self.lines[header..block_end].to_vec()));
+        let mut scan = self.scan(section);
+        let start = scan.at;
+        let mut blocks = Vec::new();
+        let mut last = start;
+        let mut as_written = true;
+        while let Some((header, block_end, key)) = scan.next(&self.lines) {
+            as_written &= header == last + 1 && self.lines[last].is_empty();
+            blocks.push((key, header..block_end));
             last = block_end;
         }
-        let trailer: Vec<String> = self.lines[last..end].to_vec();
-        let rebuild = |blocks: &[(String, Vec<String>)]| {
-            let mut out: Vec<String> = Vec::with_capacity(end - start);
-            for (_, lines) in blocks {
-                out.push(String::new());
-                out.extend(lines.iter().cloned());
-            }
-            out.extend(trailer.iter().cloned());
-            out
-        };
-        let as_written = rebuild(&blocks) == self.lines[start + 1..end];
-        let order: Vec<String> = blocks.iter().map(|(key, _)| key.clone()).collect();
+        let order: Vec<_> = blocks.iter().map(|(key, _)| *key).collect();
         for key in moved {
             let Some(at) = blocks.iter().position(|(k, _)| k == key) else {
                 continue;
@@ -979,7 +984,7 @@ impl OverrideLock {
             let block = blocks.remove(at);
             let to = blocks
                 .iter()
-                .position(|(k, _)| k.as_str() > key.as_str())
+                .position(|(k, _)| *k > key.as_str())
                 .unwrap_or(blocks.len());
             blocks.insert(to, block);
         }
@@ -993,7 +998,18 @@ impl OverrideLock {
                 "has a `{section}:` section that is not laid out as pnpm writes it"
             ));
         }
-        self.lines.splice(start + 1..end, rebuild(&blocks));
+        // Move each block with its leading blank line. The trailer stays
+        // where it was, and an unchanged order never copies any lines.
+        let ranges: Vec<_> = blocks.into_iter().map(|(_, range)| range).collect();
+        let mut sorted = Vec::with_capacity(last - start);
+        for range in ranges {
+            sorted.extend(
+                self.lines[range.start - 1..range.end]
+                    .iter_mut()
+                    .map(std::mem::take),
+            );
+        }
+        self.lines.splice(start..last, sorted);
         self.changed = true;
         Ok(())
     }
@@ -1224,6 +1240,23 @@ mod tests {
             rewrite("v(p@1.0.0)(p@1.0.01)(p@1.0.0(q@2))").as_deref(),
             Some("v(p@socket-12345678:1.0.0)(p@1.0.01)(p@socket-12345678:1.0.0(q@2))")
         );
+    }
+
+    #[test]
+    fn resort_moves_whole_blocks_and_preserves_the_trailer() {
+        let header = "lockfileVersion: '9.0'\n\nsnapshots:\n";
+        let a = "\n  a@1: {}\n";
+        let b = "\n  'b@1':\n    dependencies:\n      a: 1\n";
+        let trailer = "\n  # kept\nsettings:\n";
+        let moved = BTreeSet::from(["b@1".to_string()]);
+        let parse = |text: &str| OverrideLock::parse(text, &Owned::default()).unwrap();
+        let mut lock = parse(&format!("{header}{b}{a}{trailer}"));
+        lock.resort("snapshots", &moved).unwrap();
+        assert_eq!(lock.render().unwrap(), format!("{header}{a}{b}{trailer}"));
+
+        let mut tight = parse(&format!("{header}{b}  a@1: {{}}\n"));
+        assert!(tight.resort("snapshots", &moved).is_err());
+        assert_eq!(tight.render(), None);
     }
 
     fn pin_of<'p>(patch: &'p Patch, alias: &'p str) -> AliasPin<'p> {
