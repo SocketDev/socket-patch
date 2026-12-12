@@ -108,13 +108,9 @@ fn is_bookkeeping(name: &str) -> bool {
         || name.ends_with(".lock")
 }
 
-/// Every cached file of the `files-2.1` tree at `root`: exactly three
-/// literal directory levels (group, artifact, version), then a hash
-/// directory ([`is_hash_dir_name`]) and its regular files. Bookkeeping
-/// directories and lock files are skipped, as is any coordinate that
-/// [`is_path_safe`] rejects. Sorted (walk order).
-pub fn walk_files21(root: &Path) -> Vec<Entry> {
-    let mut out = Vec::new();
+/// Visit the three coordinate levels in sorted order. Each directory
+/// listing is closed before walking its children.
+fn visit_versions(root: &Path, mut visit: impl FnMut(&Path, Gav)) {
     for (group, is_dir) in children(root) {
         if !is_dir || is_bookkeeping(&group) {
             continue;
@@ -126,55 +122,81 @@ pub fn walk_files21(root: &Path) -> Vec<Entry> {
             }
             let artifact_dir = group_dir.join(&artifact);
             for (version, is_dir) in children(&artifact_dir) {
-                if !is_dir || !is_path_safe(&group, &artifact, &version) {
-                    continue;
+                if is_dir && is_path_safe(&group, &artifact, &version) {
+                    visit(
+                        &artifact_dir.join(&version),
+                        (group.clone(), artifact.clone(), version),
+                    );
                 }
-                let gav: Gav = (group.clone(), artifact.clone(), version.clone());
-                out.extend(version_dir_entries(&artifact_dir.join(&version), &gav));
             }
         }
     }
+}
+
+/// Read hash directories lazily so an installation check can stop at
+/// the first module file. A full inventory still visits every copy.
+fn version_files(dir: &Path) -> impl Iterator<Item = (String, String)> + '_ {
+    children(dir)
+        .into_iter()
+        .filter(|(name, is_dir)| *is_dir && is_hash_dir_name(name))
+        .flat_map(move |(hash, _)| {
+            children(&dir.join(&hash))
+                .into_iter()
+                .filter(|(_, is_dir)| !is_dir)
+                .map(move |(leaf, _)| (hash.clone(), leaf))
+        })
+}
+
+/// Every cached file of the `files-2.1` tree at `root`: exactly three
+/// literal directory levels (group, artifact, version), then a hash
+/// directory ([`is_hash_dir_name`]) and its regular files. Bookkeeping
+/// directories and lock files are skipped, as is any coordinate that
+/// [`is_path_safe`] rejects. Sorted (walk order).
+pub fn walk_files21(root: &Path) -> Vec<Entry> {
+    let mut out = Vec::new();
+    visit_versions(root, |dir, gav| {
+        out.extend(version_files(dir).map(|(hash_dir, leaf)| Entry {
+            gav: gav.clone(),
+            hash_dir,
+            leaf,
+        }));
+    });
     out
 }
 
-/// The cached files of one version directory.
-fn version_dir_entries(version_dir: &Path, gav: &Gav) -> Vec<Entry> {
-    let mut out = Vec::new();
-    for (hash_dir, is_dir) in children(version_dir) {
-        if !is_dir || !is_hash_dir_name(&hash_dir) {
-            continue;
-        }
-        for (leaf, is_dir) in children(&version_dir.join(&hash_dir)) {
-            if !is_dir {
-                out.push(Entry {
-                    gav: gav.clone(),
-                    hash_dir: hash_dir.clone(),
-                    leaf,
-                });
-            }
-        }
-    }
-    out
+fn module_file(gav: &Gav, leaf: &str) -> bool {
+    leaf.strip_prefix(&gav.1)
+        .and_then(|s| s.strip_prefix('-'))
+        .and_then(|s| s.strip_prefix(&gav.2))
+        .is_some_and(|ext| matches!(ext, ".jar" | ".pom" | ".module"))
 }
 
 /// Whether a version directory's files make it an installed module: some
 /// hash directory holds `<artifact>-<version>.{jar,pom,module}`.
 pub fn has_module_file<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> bool {
-    entries.into_iter().any(|e| {
-        let stem = format!("{}-{}", e.gav.1, e.gav.2);
-        e.leaf
-            .strip_prefix(&stem)
-            .is_some_and(|ext| matches!(ext, ".jar" | ".pom" | ".module"))
-    })
+    entries.into_iter().any(|e| module_file(&e.gav, &e.leaf))
+}
+
+fn installed(dir: &Path, gav: &Gav) -> bool {
+    version_files(dir).any(|(_, leaf)| module_file(gav, &leaf))
 }
 
 /// [`has_module_file`] for the version directory `root/<g>/<a>/<v>`.
 pub fn is_installed(root: &Path, gav: &Gav) -> bool {
     let (g, a, v) = gav;
-    if !is_path_safe(g, a, v) {
-        return false;
-    }
-    has_module_file(&version_dir_entries(&root.join(g).join(a).join(v), gav))
+    is_path_safe(g, a, v) && installed(&root.join(g).join(a).join(v), gav)
+}
+
+/// Installed coordinates in the same order as [`walk_versions`]. The
+/// crawler only needs proof of installation, so keep no per-file inventory.
+pub(super) fn installed_versions(root: &Path) -> Vec<Gav> {
+    let mut found = Vec::new();
+    visit_versions(root, |dir, gav| {
+        if installed(dir, &gav) {
+            found.push(gav);
+        }
+    });
+    found
 }
 
 /// The cached files of the `files-2.1` tree at `root`, grouped by version

@@ -231,6 +231,43 @@ async fn find_by_purls_refuses_unsafe_and_absent_coordinates() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// The lightweight scan must yield the same ordered version paths as a
+/// complete inventory, including when several hash directories match.
+#[tokio::test]
+async fn installed_versions_match_the_full_inventory_in_order() {
+    let home = tempfile::tempdir().unwrap();
+    let root = files21_of(home.path());
+    for group in ["org.z", "org.a", "com.test"] {
+        for version in ["2.0", "10.0"] {
+            for (name, ext) in [("c", "module"), ("a", "pom"), ("b", "jar")] {
+                let gav = (group, name, version);
+                let leaf = format!("{name}-{version}.{ext}");
+                let sources = format!("{name}-{version}-sources.jar");
+                cache(&root, gav, &[(&sources, b"extra"), (&leaf, b"first")]);
+                cache(&root, gav, &[(&leaf, b"second")]);
+            }
+        }
+        cache(
+            &root,
+            (group, "other", "1"),
+            &[("other-10.jar", b"wrong version")],
+        );
+    }
+    let expected: Vec<_> = gradle_cache::walk_versions(&root)
+        .into_values()
+        .filter(|entries| gradle_cache::has_module_file(entries))
+        .map(|entries| entries[0].version_dir(&root))
+        .collect();
+    let found: Vec<_> = MavenCrawler
+        .crawl_all(&global_prefix(&root))
+        .await
+        .into_iter()
+        .map(|pkg| pkg.path)
+        .collect();
+    assert_eq!(expected.len(), 18);
+    assert_eq!(found, expected);
+}
+
 /// The walk lists every cached file, each in the hash dir its sha1 names.
 #[tokio::test]
 async fn walk_reports_every_entry_in_walk_order() {
