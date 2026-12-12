@@ -201,13 +201,12 @@ struct NpmHit {
 /// (#432).
 fn npm_lock_hits(lock: &Value, ctx: &Ctx<'_>) -> Vec<NpmHit> {
     npm_lock_entries(lock)
-        .into_iter()
         .filter(NpmLockEntry::is_dependency)
         .filter_map(|entry| {
             let uuid = entry.node.resolved.and_then(|u| ctx.hosted_uuid(u))?;
             let version = entry.node.version?;
             Some(NpmHit {
-                pointer: entry.pointer,
+                pointer: entry.address.into_pointer(),
                 uuid,
                 name: entry.node.name.to_string(),
                 version: version.to_string(),
