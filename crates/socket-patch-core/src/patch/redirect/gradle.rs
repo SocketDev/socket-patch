@@ -50,6 +50,7 @@
 //! (`upstream::gradle`) share the index grammar, the targets and the
 //! apply-line helpers below.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
@@ -640,6 +641,21 @@ pub fn lockfile_paths(graph: &ScriptGraph, files: &BTreeMap<String, String>) -> 
     graph.lockfile_paths(&list)
 }
 
+/// The same lock inventory as vendoring. Every listed path comes from
+/// `files`, so discovery and planning can reuse its state for every row.
+pub(crate) fn parsed_locks(
+    graph: &ScriptGraph,
+    files: &BTreeMap<String, String>,
+) -> Vec<(String, locks::LockState)> {
+    let list = |dir: &str| key_list(files, dir);
+    let read = |rel: &str| files.get(rel).cloned();
+    graph
+        .read_locks(&list, &read)
+        .into_iter()
+        .filter_map(|(rel, state)| Some((rel, state?)))
+        .collect()
+}
+
 // ── the planner ──────────────────────────────────────────────────────────
 
 /// A refusal: nothing is written for the dep.
@@ -766,12 +782,10 @@ fn vendored_gas(files: &BTreeMap<String, String>) -> BTreeSet<String> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_dep(
     dep: &DepOverride,
-    files: &BTreeMap<String, String>,
     graph: &ScriptGraph,
-    lock_paths: &[String],
+    locks: &[(String, locks::LockState)],
     rows: &[HostedRow],
     vendored_gas: &BTreeSet<String>,
     project: Option<&Refusal>,
@@ -833,7 +847,7 @@ fn plan_dep(
             ),
         ));
     }
-    if let Some(r) = ga_refusal(files, graph, lock_paths, &group, &artifact, &base) {
+    if let Some(r) = ga_refusal(graph, locks, &group, &artifact, &base) {
         return Err(r);
     }
     let replaces = match rows.iter().find(|r| r.ga() == ga) {
@@ -850,19 +864,13 @@ fn plan_dep(
         Some(r) if r.suffixed != suffixed => Some(r.suffixed.clone()),
         _ => None,
     };
-    for rel in lock_paths {
-        let Some(text) = files.get(rel) else { continue };
-        let state = locks::parse(text);
-        let conflict = state
-            .entries_of(&group, &artifact)
-            .find(|e| {
-                e.version != base
-                    && e.version != suffixed
-                    && Some(&e.version) != replaces.as_ref()
-                    && !above_base(&e.version, &base)
-            })
-            .cloned();
-        if let Some(e) = conflict {
+    for (rel, state) in locks {
+        if let Some(e) = state.entries_of(&group, &artifact).find(|e| {
+            e.version != base
+                && e.version != suffixed
+                && Some(&e.version) != replaces.as_ref()
+                && !above_base(&e.version, &base)
+        }) {
             return Err(refusal(
                 "redirect_gradle_lock_conflict",
                 format!(
@@ -891,9 +899,8 @@ fn plan_dep(
 /// resolve, a user `exclusiveContent` claiming the group. Discovery re-runs
 /// them, so a build changed after the scan stops attesting.
 fn ga_refusal(
-    files: &BTreeMap<String, String>,
     graph: &ScriptGraph,
-    lock_paths: &[String],
+    locks: &[(String, locks::LockState)],
     group: &str,
     artifact: &str,
     base: &str,
@@ -910,11 +917,8 @@ fn ga_refusal(
     }
     // A settings plugin can pull the GA in transitively, which no literal
     // declaration shows; its settings-classpath lock does.
-    if let Some(rel) = lock_paths.iter().find(|rel| {
-        is_settings_lock(rel)
-            && files
-                .get(*rel)
-                .is_some_and(|t| locks::parse(t).entries_of(group, artifact).next().is_some())
+    if let Some((rel, _)) = locks.iter().find(|(rel, state)| {
+        is_settings_lock(rel) && state.entries_of(group, artifact).next().is_some()
     }) {
         return Some(refusal(
             "redirect_gradle_settings_classpath",
@@ -1007,43 +1011,34 @@ fn ga_refusal(
 /// Why the hosted wiring of a row no longer holds in the build `files`
 /// holds, by the planner's own build- and GA-level refusals (see
 /// [`ga_refusal`]): `(code, detail)`. Discovery's re-check of a pin made
-/// before the build changed. The build-level half (the project refusal and
-/// the lock paths) depends on no row, so it is worked out once, on the
-/// first row that asks.
+/// before the build changed. Share discovery's lock inventory and check
+/// the project once, on the first row that asks.
 pub(crate) struct PinnedRowChecks<'a> {
     files: &'a BTreeMap<String, String>,
     graph: &'a ScriptGraph,
-    build: std::sync::OnceLock<(Vec<String>, Option<Refusal>)>,
+    locks: &'a [(String, locks::LockState)],
+    project: std::sync::OnceLock<Option<Refusal>>,
 }
 
 impl<'a> PinnedRowChecks<'a> {
-    pub(crate) fn new(files: &'a BTreeMap<String, String>, graph: &'a ScriptGraph) -> Self {
+    pub(crate) fn new(
+        files: &'a BTreeMap<String, String>,
+        graph: &'a ScriptGraph,
+        locks: &'a [(String, locks::LockState)],
+    ) -> Self {
         Self {
             files,
             graph,
-            build: std::sync::OnceLock::new(),
+            locks,
+            project: std::sync::OnceLock::new(),
         }
     }
 
     pub(crate) fn refusal(&self, row: &HostedRow) -> Option<(&'static str, String)> {
-        let (lock_paths, project) = self.build.get_or_init(|| {
-            (
-                lockfile_paths(self.graph, self.files),
-                project_refusal(self.files, self.graph, &Ok(Vec::new())),
-            )
-        });
-        project
+        self.project
+            .get_or_init(|| project_refusal(self.files, self.graph, &Ok(Vec::new())))
             .clone()
-            .or_else(|| {
-                ga_refusal(
-                    self.files,
-                    self.graph,
-                    lock_paths,
-                    &row.group,
-                    &row.artifact,
-                    &row.base,
-                )
-            })
+            .or_else(|| ga_refusal(self.graph, self.locks, &row.group, &row.artifact, &row.base))
             .map(|r| (r.code, r.detail))
     }
 }
@@ -1207,7 +1202,7 @@ pub(crate) fn rewrite_gradle_hosted(
         return;
     }
     let graph = graph_of(files);
-    let lock_paths = lockfile_paths(&graph, files);
+    let mut locks = parsed_locks(&graph, files);
     let index = files
         .get(HOSTED_INDEX_REL)
         .map_or(Ok(Vec::new()), |t| parse_index(t));
@@ -1218,7 +1213,7 @@ pub(crate) fn rewrite_gradle_hosted(
     let rows = index.unwrap_or_default();
     let vendored_gas = vendored_gas(files);
     let dsls = build_dsls(files);
-    let any_lock = !lock_paths.is_empty();
+    let any_lock = !locks.is_empty();
 
     let mut verification = files.get(VERIFICATION_REL).cloned();
     let mut left_components: Vec<RewriteWarning> = Vec::new();
@@ -1233,59 +1228,51 @@ pub(crate) fn rewrite_gradle_hosted(
         if accepted.iter().any(|a| a.row.uuid == dep.patch_uuid) {
             continue;
         }
-        let planned = plan_dep(
-            dep,
-            files,
-            &graph,
-            &lock_paths,
-            &rows,
-            &vendored_gas,
-            project.as_ref(),
-        )
-        .and_then(|a| {
-            if accepted.iter().any(|b| b.row.ga() == a.row.ga()) {
-                return Err(refusal(
-                    "redirect_gradle_version_conflict",
-                    format!("two hosted patches pin {} in one run", a.row.ga()),
-                ));
-            }
-            if let Some(text) = &verification {
-                match verification_edit(text, &a) {
-                    Ok(next) => verification = Some(next),
-                    Err(why) => {
-                        return Err(refusal(
-                            "redirect_gradle_verification_unparseable",
-                            format!("{VERIFICATION_REL}: {why}"),
-                        ))
+        let planned = plan_dep(dep, &graph, &locks, &rows, &vendored_gas, project.as_ref())
+            .and_then(|a| {
+                if accepted.iter().any(|b| b.row.ga() == a.row.ga()) {
+                    return Err(refusal(
+                        "redirect_gradle_version_conflict",
+                        format!("two hosted patches pin {} in one run", a.row.ga()),
+                    ));
+                }
+                if let Some(text) = &verification {
+                    match verification_edit(text, &a) {
+                        Ok(next) => verification = Some(next),
+                        Err(why) => {
+                            return Err(refusal(
+                                "redirect_gradle_verification_unparseable",
+                                format!("{VERIFICATION_REL}: {why}"),
+                            ))
+                        }
                     }
                 }
-            }
-            // A replaced patch's component goes with its row, when it is
-            // still exactly what the planner wrote (the restore only ever
-            // removes the current row's).
-            if let (Some(text), Some(old)) = (
-                &verification,
-                a.replaces
-                    .as_ref()
-                    .and_then(|_| rows.iter().find(|r| r.ga() == a.row.ga())),
-            ) {
-                match without_component(text, old) {
-                    Some(next) => verification = Some(next),
-                    None if has_component(text, old) => left_components.push(RewriteWarning {
-                        code: "redirect_gradle_verification_component_left".into(),
-                        detail: format!(
-                            "{VERIFICATION_REL} keeps the {}:{} component of the replaced \
+                // A replaced patch's component goes with its row, when it is
+                // still exactly what the planner wrote (the restore only ever
+                // removes the current row's).
+                if let (Some(text), Some(old)) = (
+                    &verification,
+                    a.replaces
+                        .as_ref()
+                        .and_then(|_| rows.iter().find(|r| r.ga() == a.row.ga())),
+                ) {
+                    match without_component(text, old) {
+                        Some(next) => verification = Some(next),
+                        None if has_component(text, old) => left_components.push(RewriteWarning {
+                            code: "redirect_gradle_verification_component_left".into(),
+                            detail: format!(
+                                "{VERIFICATION_REL} keeps the {}:{} component of the replaced \
                              patch, which was changed after socket-patch added it; remove it \
                              if nothing else needs it",
-                            old.ga(),
-                            old.suffixed
-                        ),
-                    }),
-                    None => {}
+                                old.ga(),
+                                old.suffixed
+                            ),
+                        }),
+                        None => {}
+                    }
                 }
-            }
-            Ok(a)
-        });
+                Ok(a)
+            });
         match planned {
             Ok(a) => accepted.push(a),
             Err(r) => refuse(result, dep, &r, &dsls, any_lock),
@@ -1377,28 +1364,36 @@ pub(crate) fn rewrite_gradle_hosted(
             );
         }
     }
-    for rel in &lock_paths {
-        let Some(text) = files.get(rel) else { continue };
-        let mut next = text.clone();
+    for (rel, state) in &mut locks {
+        let text = &files[rel.as_str()];
+        let mut next = Cow::Borrowed(text.as_str());
         for a in &accepted {
             let r = &a.row;
             let froms = std::iter::once(&r.base).chain(a.replaces.as_ref());
             for from in froms {
+                if !state
+                    .entries_of(&r.group, &r.artifact)
+                    .any(|e| e.version == *from)
+                {
+                    continue;
+                }
                 if let Some(t) =
                     locks::rewrite_entry(&next, &r.group, &r.artifact, from, &r.suffixed)
                 {
-                    next = t;
+                    next = Cow::Owned(t);
                 }
             }
         }
-        if &next != text {
+        if next != text.as_str() {
+            // Confirm against the final bytes, including configuration merges.
+            *state = locks::parse(&next);
             edit(
                 &mut out,
                 result,
                 rel,
                 "redirect_gradle_lock_entry",
                 None,
-                next,
+                next.into_owned(),
             );
         }
     }
@@ -1432,12 +1427,10 @@ pub(crate) fn rewrite_gradle_hosted(
         let r = &a.row;
         // Every lock entry pins the suffixed version, or a release above
         // the base the script lets resolve (VEX withholds while one does).
-        let locked = lock_paths.iter().all(|rel| {
-            final_text(rel).is_none_or(|t| {
-                locks::parse(t)
-                    .entries_of(&r.group, &r.artifact)
-                    .all(|e| e.version == r.suffixed || above_base(&e.version, &r.base))
-            })
+        let locked = locks.iter().all(|(_, state)| {
+            state
+                .entries_of(&r.group, &r.artifact)
+                .all(|e| e.version == r.suffixed || above_base(&e.version, &r.base))
         });
         if script_ok && applied && locked && final_rows.contains(r) {
             result.confirmed_gradle_uuids.insert(r.uuid.clone());
@@ -2135,6 +2128,37 @@ mod tests {
             dep(),
             "redirect_gradle_range_declared",
         );
+    }
+
+    #[test]
+    fn merged_lock_entries_and_settings_conflicts_are_checked_per_row() {
+        let input = files(&[
+            ("settings.gradle", ""),
+            (
+                "gradle.lockfile",
+                &format!(
+                    "{G}:{A}:{BASE}=runtime\r\n{G}:{A}:{SFX}=compile\r\n{G}:other:2.0=runtime\r\n"
+                ),
+            ),
+            (
+                "settings-gradle.lockfile",
+                "com.socketfixture:other:2.0=classpath\n",
+            ),
+        ]);
+        let deps = [dep(), dep_for(UUID2, "other", "2.0")];
+        let r = rewrite_registry_redirect(&input, &deps);
+        assert_eq!(
+            r.files["gradle.lockfile"],
+            format!("{G}:{A}:{SFX}=compile,runtime\r\n{G}:other:2.0=runtime\r\n")
+        );
+        assert!(r.confirmed_gradle_uuids.contains(UUID));
+        assert!(r.refused_gradle_uuids.contains(UUID2));
+        assert!(codes(&r).contains(&"redirect_gradle_settings_classpath"));
+
+        let again = rewrite_registry_redirect(&applied(input, &r), &deps);
+        assert!(again.files.is_empty());
+        assert_eq!(again.confirmed_gradle_uuids, r.confirmed_gradle_uuids);
+        assert_eq!(again.refused_gradle_uuids, r.refused_gradle_uuids);
     }
 
     /// A dynamic selector admitting the base is pinned like a lock; the
