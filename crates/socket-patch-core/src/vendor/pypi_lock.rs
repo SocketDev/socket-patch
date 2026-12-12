@@ -7,8 +7,8 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 use crate::crawlers::python_crawler::canonicalize_pypi_name;
 use crate::utils::fs::{atomic_write_bytes_preserving_mode, read_regular_to_string};
 use crate::utils::python_lock::{
-    is_pep751_lock_name, is_python_lock_name, python_lock_paths, rewrite_python_lock,
-    script_of_lock, ArtifactSource,
+    is_pep751_lock_name, is_python_lock_name, plan_python_lock_rewrite, python_lock_paths,
+    rewrite_python_lock, script_of_lock, ArtifactSource,
 };
 use crate::utils::python_script::{
     find_ancestor_uv_config, refuse_uv_script_no_binary, refuse_uv_script_no_sources,
@@ -243,19 +243,18 @@ async fn load_listed_locks(
     let mut project_config: Option<(Option<String>, Option<String>, Option<UvConfig>)> = None;
     for path in paths.into_iter().filter(|path| path != "uv.lock") {
         let text = read_file(&root.join(&path)).await?;
-        let rewritten = rewrite_python_lock(
-            &text,
-            name,
-            version,
-            ArtifactSource::Path(&placeholder),
-            &"0".repeat(64),
-        )
-        .map_err(|error| ("pypi_lock_unsupported", format!("{path}: {error}")))?;
-        if rewritten.is_none() {
+        let document = lock_document(&text).map_err(|error| {
+            (
+                "pypi_lock_unsupported",
+                format!("{path}: invalid Python lock: {error}"),
+            )
+        })?;
+        if plan_python_lock_rewrite(&document, name, version, ArtifactSource::Path(&placeholder))
+            .map_err(|error| ("pypi_lock_unsupported", format!("{path}: {error}")))?
+            .is_none()
+        {
             continue;
         }
-        let document = lock_document(&text)
-            .map_err(|error| ("pypi_lock_parse_failed", format!("{path}: {error}")))?;
         let Some(package) = package(&document, name, version) else {
             continue;
         };
@@ -295,7 +294,7 @@ async fn load_listed_locks(
                     .collect();
             // The vendored artifact is a wheel, which uv refuses to install
             // under no-binary (#1603).
-            if let Some(why) = pylock_no_binary(&text, name, &settings) {
+            if let Some(why) = pylock_no_binary(&document, &text, name, &settings) {
                 return Err(("pypi_uv_no_binary", format!("{path}: {why}")));
             }
         }
@@ -452,12 +451,11 @@ pub(super) async fn pipenv_pylocks(
         {
             PipenvPylock::Unwirable
         } else {
-            match rewrite_python_lock(
-                &text,
+            match plan_python_lock_rewrite(
+                &document,
                 name,
                 version,
                 ArtifactSource::Path(".socket/vendor/pypi/x/placeholder.whl"),
-                &"0".repeat(64),
             ) {
                 Ok(Some(_)) => PipenvPylock::Registry,
                 _ => PipenvPylock::Unwirable,
@@ -1978,6 +1976,36 @@ mod tests {
                     .unwrap(),
                 script
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn vendor_probe_reports_the_writers_refusal_without_modifying_the_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("pylock.toml");
+        for text in [
+            "[[packages]",
+            "lock-version = '9.0'\n",
+            "lock-version = '1.0'\n[[packages]]\nname='two'\nversion='2'\n\
+             [[packages]]\nname='TWO'\nversion='2'\n",
+        ] {
+            tokio::fs::write(&file, text).await.unwrap();
+            let reason = rewrite_python_lock(
+                text,
+                "two",
+                "2",
+                ArtifactSource::Path(".socket/vendor/pypi/id/two-2-py3-none-any.whl"),
+                &"0".repeat(64),
+            )
+            .unwrap_err();
+            let Err(error) = load_python_locks(temp.path(), "two", "2", "id").await else {
+                panic!("expected a refusal for {text:?}");
+            };
+            assert_eq!(
+                error,
+                ("pypi_lock_unsupported", format!("pylock.toml: {reason}"))
+            );
+            assert_eq!(tokio::fs::read_to_string(&file).await.unwrap(), text);
         }
     }
 

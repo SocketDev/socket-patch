@@ -7220,11 +7220,11 @@ fn rewrite_uv_lock(
             let planned = session.plan(&dep.name, &dep.version, artifact);
             // Every patched artifact is a wheel, which uv refuses to
             // install under no-binary (#1603).
-            let no_binary = match (&planned, uv_pip_settings) {
-                (Ok(Some(_)), Some(settings)) => files
+            let no_binary = match (&planned, uv_pip_settings, session.document()) {
+                (Ok(Some(_)), Some(settings), Some(doc)) => files
                     .get(UV_ANCESTOR_OUTSIDE_KEY)
                     .cloned()
-                    .or_else(|| upstream::pylock_no_binary(original, &dep.name, settings)),
+                    .or_else(|| upstream::pylock_no_binary(doc, original, &dep.name, settings)),
                 _ => None,
             };
             if let Some(why) = no_binary {
