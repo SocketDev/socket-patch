@@ -49,18 +49,27 @@ pub async fn get_missing_before_blobs(
     missing_from_cache(get_before_hash_blobs(manifest), blobs_path).await
 }
 
-/// Probe the distinct hashes in one blocking task. This only checks
-/// presence. The reader still validates the file and its contents.
 async fn missing_from_cache(hashes: HashSet<String>, blobs_path: &Path) -> HashSet<String> {
+    // Only check presence. The reader still validates the file and its contents.
+    filter_hashes(hashes, blobs_path, |dir, hash| {
+        std::fs::metadata(dir.join(hash)).is_err()
+    })
+    .await
+}
+
+/// Check the distinct hashes serially in one blocking task. The predicate
+/// decides whether to resolve the name and how to handle links.
+async fn filter_hashes(
+    hashes: HashSet<String>,
+    blobs_path: &Path,
+    keep: impl Fn(&Path, &str) -> bool + Send + 'static,
+) -> HashSet<String> {
     if hashes.is_empty() {
         return hashes;
     }
     let dir = blobs_path.to_path_buf();
     crate::utils::fs::run_blocking(move || {
-        hashes
-            .into_iter()
-            .filter(|hash| std::fs::metadata(dir.join(hash)).is_err())
-            .collect()
+        hashes.into_iter().filter(|hash| keep(&dir, hash)).collect()
     })
     .await
 }
@@ -77,30 +86,19 @@ async fn missing_from_cache(hashes: HashSet<String>, blobs_path: &Path) -> HashS
 pub async fn get_corrupt_blobs(manifest: &PatchManifest, blobs_path: &Path) -> HashSet<String> {
     let mut referenced = get_after_hash_blobs(manifest);
     referenced.extend(get_before_hash_blobs(manifest));
-    let mut corrupt = HashSet::new();
-
-    for hash in referenced {
-        // Never join an unvalidated manifest string onto the directory;
-        // apply and rollback refuse such a hash by name.
-        if !is_valid_blob_hash(&hash) {
-            continue;
+    filter_hashes(referenced, blobs_path, |dir, hash| {
+        // Validate the manifest name before joining it to the directory.
+        if !is_valid_blob_hash(hash) {
+            return false;
         }
-        let blob_path = blobs_path.join(&hash);
-        // A missing entry is `get_missing_blobs`' to report. One that is
-        // not a regular file (a planted link, a directory) is refused by
-        // name where it is read, and a download never writes through it.
-        let Ok(meta) = tokio::fs::symlink_metadata(&blob_path).await else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        if !blob_file_is_intact(&blob_path, &hash).await {
-            corrupt.insert(hash);
-        }
-    }
-
-    corrupt
+        // Report missing entries separately. Ignore links and special
+        // files even when their targets would fail the hash check.
+        let path = dir.join(hash);
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            && !crate::patch::file_hash::compute_file_git_sha256_sync(&path)
+                .is_ok_and(|actual| blob_hash_matches(hash, &actual))
+    })
+    .await
 }
 
 /// Whether the file at `path` holds the blob `hash` names: a regular file
@@ -859,6 +857,33 @@ mod tests {
         assert!(get_missing_blobs(&manifest, &blobs_path)
             .await
             .contains(&h_missing));
+    }
+
+    #[tokio::test]
+    async fn corruption_checks_only_read_regular_files_with_valid_blob_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let intact = compute_git_sha256_from_bytes(b"contents").to_ascii_uppercase();
+        let directory = "a".repeat(64);
+        let corrupt = "B".repeat(64);
+        std::fs::write(path.join(&intact), b"contents").unwrap();
+        std::fs::create_dir(path.join(&directory)).unwrap();
+        std::fs::write(path.join(&corrupt), b"wrong bytes").unwrap();
+        std::fs::write(path.join("invalid"), b"unrelated").unwrap();
+        let link = "c".repeat(64);
+        let dangling = "d".repeat(64);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&corrupt, path.join(&link)).unwrap();
+            std::os::unix::fs::symlink("absent", path.join(&dangling)).unwrap();
+        }
+        let manifest = make_manifest_with_hashes(&[
+            &intact, &directory, &corrupt, "invalid", &link, &dangling,
+        ]);
+        assert_eq!(
+            get_corrupt_blobs(&manifest, path).await,
+            HashSet::from([corrupt])
+        );
     }
 
     fn ok(id: &str) -> BlobFetchResult {
