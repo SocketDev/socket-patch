@@ -37,17 +37,32 @@ pub type OnProgress = Box<dyn Fn(&str, usize, usize) + Send + Sync>;
 /// contents needed for applying patches. `beforeHash` blobs are
 /// downloaded on-demand during rollback.
 pub async fn get_missing_blobs(manifest: &PatchManifest, blobs_path: &Path) -> HashSet<String> {
-    let after_hash_blobs = get_after_hash_blobs(manifest);
-    let mut missing = HashSet::new();
+    missing_from_cache(get_after_hash_blobs(manifest), blobs_path).await
+}
 
-    for hash in after_hash_blobs {
-        let blob_path = blobs_path.join(&hash);
-        if tokio::fs::metadata(&blob_path).await.is_err() {
-            missing.insert(hash);
-        }
+/// The original blobs missing from the cache. Rollback fetches only
+/// those that an installed copy still needs.
+pub async fn get_missing_before_blobs(
+    manifest: &PatchManifest,
+    blobs_path: &Path,
+) -> HashSet<String> {
+    missing_from_cache(get_before_hash_blobs(manifest), blobs_path).await
+}
+
+/// Probe the distinct hashes in one blocking task. This only checks
+/// presence. The reader still validates the file and its contents.
+async fn missing_from_cache(hashes: HashSet<String>, blobs_path: &Path) -> HashSet<String> {
+    if hashes.is_empty() {
+        return hashes;
     }
-
-    missing
+    let dir = blobs_path.to_path_buf();
+    crate::utils::fs::run_blocking(move || {
+        hashes
+            .into_iter()
+            .filter(|hash| std::fs::metadata(dir.join(hash)).is_err())
+            .collect()
+    })
+    .await
 }
 
 /// The cached blobs `manifest` references (`afterHash` and `beforeHash`)
@@ -768,6 +783,32 @@ mod tests {
         let manifest = PatchManifest::new();
         let missing = get_missing_blobs(&manifest, &blobs_path).await;
         assert!(missing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cache_probes_keep_original_and_patched_references_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = "a".repeat(64);
+        let before = "b".repeat(64);
+        let after = "c".repeat(64);
+        std::fs::write(dir.path().join(&present), b"present").unwrap();
+        let mut manifest = make_manifest_with_hashes(&[&present, &after, &after, &present]);
+        let files = &mut manifest.patches.values_mut().next().unwrap().files;
+        for (i, hash) in [&before, &present, &before, ""].into_iter().enumerate() {
+            files
+                .get_mut(&format!("package/file{i}.js"))
+                .unwrap()
+                .before_hash = hash.to_owned();
+        }
+
+        assert_eq!(
+            get_missing_blobs(&manifest, dir.path()).await,
+            HashSet::from([after])
+        );
+        assert_eq!(
+            get_missing_before_blobs(&manifest, dir.path()).await,
+            HashSet::from([before])
+        );
     }
 
     /// A present blob is corrupt exactly when its bytes do not hash to its
