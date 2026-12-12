@@ -807,31 +807,30 @@ fn uv_header_command(text: &str) -> Option<Vec<&str>> {
 /// the uv `settings` files (as [`settings_no_binary`] reads them), which
 /// `uv pip sync` reads whether or not `uv pip compile` ran with
 /// `--no-config`. Only a lock uv wrote is checked: another installer reads
-/// no uv setting.
+/// no uv setting. The document supplies the lock's creator, and the
+/// original text supplies the command in the header comments.
 pub(crate) fn pylock_no_binary(
+    doc: &DocumentMut,
     text: &str,
     name: &str,
     settings: &[(String, toml_edit::Table)],
 ) -> Option<String> {
-    let doc = text.parse::<DocumentMut>().ok()?;
     if doc.get("created-by").and_then(Item::as_str) != Some("uv") {
         return None;
     }
     let name = canonicalize_pypi_name(name);
     let command = uv_header_command(text).filter(|c| is_pip_compile(c));
-    let consequence = format!(
-        "so uv installs {name} only from an sdist and `uv pip sync` of the lock would fail on \
+    let reason =
+        if command.is_some_and(|command| binary_flag_covers(&command, "--no-binary", &name)) {
+            "the lock's `uv pip compile --no-binary`".to_string()
+        } else {
+            let (path, key) = settings_no_binary(settings, &name)?;
+            format!("{path}'s uv `{key}` setting")
+        };
+    Some(format!(
+        "{reason} covers {name}, so uv installs {name} only from an sdist and `uv pip sync` of the lock would fail on \
          the patched wheel (\"marked as `--no-binary` but is itself a binary distribution\"); \
          patches ship as wheels, so to wire one let uv install {name} from a wheel"
-    );
-    if command.is_some_and(|command| binary_flag_covers(&command, "--no-binary", &name)) {
-        return Some(format!(
-            "the lock's `uv pip compile --no-binary` covers {name}, {consequence}"
-        ));
-    }
-    let (path, key) = settings_no_binary(settings, &name)?;
-    Some(format!(
-        "{path}'s uv `{key}` setting covers {name}, {consequence}"
     ))
 }
 
