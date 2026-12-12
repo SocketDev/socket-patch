@@ -105,8 +105,9 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
             .map(|rel| format!("{rel} sets a custom dependency-lock file (`lockFile`)"))
     });
     let locks = parsed_locks(&graph, &files);
-    let pinned_checks = PinnedRowChecks::new(&files, &graph, &locks);
-    for row in rows {
+    let pinned_checks =
+        std::cell::LazyCell::new(|| PinnedRowChecks::for_index(&files, &graph, &rows));
+    for row in &rows {
         let ga = row.ga();
         let problem = wiring.clone().or_else(|| match ctx.hosted_uuid(&row.url) {
             Some(uuid) if uuid == row.uuid => None,
@@ -163,7 +164,7 @@ pub(crate) async fn extract(ctx: &DiscoverCtx<'_>, out: &mut Discovery) {
         // `includeBuild` added after the scan resolves the upstream jar
         // where the pin never reaches.
         let problem = problem.or_else(|| {
-            pinned_checks.refusal(&row).map(|(code, detail)| {
+            pinned_checks.refusal(row, &locks).map(|(code, detail)| {
                 format!("the hosted planner would refuse it now ({code}): {detail}")
             })
         });
