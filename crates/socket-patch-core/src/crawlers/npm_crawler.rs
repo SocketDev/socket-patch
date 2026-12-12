@@ -5474,12 +5474,10 @@ pub async fn find_store_peer_variant_copies(
 ) -> Vec<PathBuf> {
     let pkg_path = pkg_path.to_path_buf();
     run_walk(move || {
-        let mut copies = Vec::new();
         let mut variants = PeerVariants::default();
         let group = variants.plan(scope, &[pkg_path], false);
         variants.resolve();
-        group.append(&mut copies, &variants);
-        copies
+        group.paths(&variants).cloned().collect()
     })
     .await
 }
@@ -5586,14 +5584,12 @@ struct PeerGroup {
 }
 
 impl PeerGroup {
-    fn append(mut self, paths: &mut Vec<PathBuf>, variants: &PeerVariants) {
-        for index in self.searches {
-            for (path, real) in &variants.copies[index] {
-                if self.seen.insert(real.clone()) {
-                    paths.push(path.clone());
-                }
-            }
-        }
+    fn paths(self, variants: &PeerVariants) -> impl Iterator<Item = &PathBuf> {
+        let mut seen = self.seen;
+        self.searches
+            .into_iter()
+            .flat_map(move |index| &variants.copies[index])
+            .filter_map(move |(path, real)| seen.insert(real.clone()).then_some(path))
     }
 }
 
@@ -5624,7 +5620,7 @@ impl PeerVariants {
         }
         self.resolve();
         for (paths, plan) in plans {
-            plan.append(paths, self);
+            paths.extend(plan.paths(self).cloned());
         }
     }
 
@@ -5779,6 +5775,43 @@ pub async fn with_manifest_peer_variants(
             .map(|(_, paths)| paths);
         PeerVariants::default().expand(scope, npm);
         copies
+    })
+    .await
+}
+
+/// Additional npm paths to probe for missing rollback sources. As in
+/// [`find_store_peer_variant_copies`], each importer excludes its own
+/// canonical directory. Across importers the gate compares the paths
+/// themselves, so an alias may still contribute a different spelling.
+/// Share the store listings only for this read-only pass.
+pub async fn rollback_store_peers(
+    scope: crate::utils::repo_root::ReadScope,
+    mut packages: HashMap<String, Vec<PathBuf>>,
+) -> HashMap<String, Vec<PathBuf>> {
+    if packages.is_empty() {
+        return packages;
+    }
+    run_walk(move || {
+        let mut variants = PeerVariants::default();
+        let mut plans = Vec::new();
+        for paths in packages.values_mut() {
+            let groups: Vec<_> = paths
+                .iter()
+                .map(|path| variants.plan(scope, std::slice::from_ref(path), false))
+                .collect();
+            plans.push((paths, groups));
+        }
+        variants.resolve();
+        for (paths, groups) in plans {
+            let mut seen: HashSet<_> = paths.iter().collect();
+            *paths = groups
+                .into_iter()
+                .flat_map(|group| group.paths(&variants))
+                .filter(|&path| seen.insert(path))
+                .cloned()
+                .collect();
+        }
+        packages
     })
     .await
 }
@@ -7606,6 +7639,30 @@ mod tests {
         assert_eq!(found["pkg:npm/bar@1.0.0?x=y"], found["pkg:npm/bar@1.0.0"]);
         assert_eq!(found["pkg:npm/bar@2.0.0"], [newer]);
         assert_eq!(found["pkg:gem/bar@1.0.0"], [bar]);
+    }
+
+    #[tokio::test]
+    async fn rollback_peers_exclude_each_importer_separately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nm = tmp.path().canonicalize().unwrap().join("node_modules");
+        let copy = |i| nm.join(format!(".pnpm/foo@1.0.0(peer@1.0.{i})/node_modules/foo"));
+        let (first, second) = (copy(1), copy(2));
+        write_pkg(&first, "foo", "1.0.0");
+        write_pkg(&second, "foo", "1.0.0");
+        let link = nm.join("foo");
+        link_dir(&first, &link);
+
+        let paths = HashMap::from([
+            ("alias".to_owned(), vec![link.clone(), second.clone()]),
+            ("both".to_owned(), vec![first.clone(), second.clone()]),
+            ("repeated".to_owned(), vec![link.clone(), link]),
+        ]);
+        let peers =
+            rollback_store_peers(crate::utils::repo_root::ReadScope::Workspace, paths).await;
+        // The second copy sees the physical path behind the alias.
+        assert_eq!(peers["alias"], [first]);
+        assert!(peers["both"].is_empty());
+        assert_eq!(peers["repeated"], [second]);
     }
 
     #[tokio::test]
