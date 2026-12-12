@@ -72,35 +72,39 @@ const NUGET_ORG_SOURCE_URL: &str = "https://api.nuget.org/v3/index.json";
 /// agree. Mirrors `NuGetVersion.ToNormalizedString().ToLowerInvariant()`.
 pub(crate) fn normalize_nuget_version(version: &str) -> String {
     // Build metadata is not part of package identity — drop it first.
-    let without_build = match version.find('+') {
-        Some(i) => &version[..i],
-        None => version,
-    };
+    let without_build = version.split_once('+').map_or(version, |(v, _)| v);
     // A pre-release tag (`-rc.1`) is preserved verbatim (only the numeric core
     // is normalized). The `-` and everything after it is the pre-release.
     let (core, pre) = match without_build.find('-') {
         Some(i) => (&without_build[..i], &without_build[i..]),
         None => (without_build, ""),
     };
-    let mut parts: Vec<String> = core
+    let mut parts: Vec<&str> = core
         .split('.')
         .map(|p| {
             // Strip leading zeros but keep at least one digit (`0`, `00` → `0`).
             let stripped = p.trim_start_matches('0');
             if stripped.is_empty() {
-                "0".to_string()
+                "0"
             } else {
-                stripped.to_string()
+                stripped
             }
         })
         .collect();
     while parts.len() < 3 {
-        parts.push("0".to_string());
+        parts.push("0");
     }
     if parts.len() == 4 && parts[3] == "0" {
         parts.pop();
     }
-    format!("{}{}", parts.join("."), pre).to_lowercase()
+    let mut normalized = parts.join(".");
+    normalized.push_str(pre);
+    if normalized.is_ascii() {
+        normalized.make_ascii_lowercase();
+        normalized
+    } else {
+        normalized.to_lowercase()
+    }
 }
 
 /// A NuGet id/version token is safe to embed into an on-disk filename, an XML
@@ -2553,6 +2557,10 @@ mod tests {
         assert_eq!(normalize_nuget_version("1.0"), "1.0.0");
         assert_eq!(normalize_nuget_version("1.02.3"), "1.2.3");
         assert_eq!(normalize_nuget_version("1.0.0-Beta+build"), "1.0.0-beta");
+        assert_eq!(
+            normalize_nuget_version("000.01.02.00-BÉTA+build"),
+            "0.1.2-béta"
+        );
         // A plain three-part release is unchanged; a prerelease with dots keeps
         // its inner dots; a non-zero 4th segment is retained.
         assert_eq!(normalize_nuget_version("13.0.3"), "13.0.3");
