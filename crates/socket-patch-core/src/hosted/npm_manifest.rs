@@ -1,8 +1,10 @@
 //! The served npm tarball's own `package.json`, for the yarn berry hosted
 //! pin: yarn builds a tarball entry's `bin:` from that manifest, not from
-//! the registry metadata the locked `npm:` entry came from (#718). The disk
-//! flow fetches it with [`fetch_hosted_npm_manifest`]; the in-memory engine
-//! downloads through its provider and decodes with
+//! the registry metadata the locked `npm:` entry came from (#718). The
+//! patch API's reference states it ([`reference_npm_manifest`]), and no
+//! tarball is downloaded then (#2625). For a reference that states none,
+//! the disk flow fetches it with [`fetch_hosted_npm_manifest`]; the
+//! in-memory engine downloads through its provider and decodes with
 //! [`decode_hosted_npm_manifest`].
 
 use crate::api::client::ApiClient;
@@ -21,11 +23,29 @@ pub fn decode_hosted_npm_manifest(bytes: &[u8], sha512: Option<&str>) -> Result<
         .ok_or_else(|| "hosted tarball has no package/package.json".to_string())?;
     let text = std::str::from_utf8(&manifest)
         .map_err(|_| "hosted tarball package.json is not UTF-8".to_string())?;
+    manifest_text(text)
+}
+
+/// A served `package.json` as the rewriters read it: `text` past one
+/// leading byte order mark, which must be a JSON object.
+fn manifest_text(text: &str) -> Result<String, String> {
     let text = crate::formats::text::strip_bom(text);
     if !serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v.is_object()) {
         return Err("hosted tarball package.json is not a JSON object".to_string());
     }
     Ok(text.to_string())
+}
+
+/// The served tarball's `package.json` text from the one the patch API's
+/// reference states (`npmPackageJson`), read exactly as
+/// [`decode_hosted_npm_manifest`] reads the tarball's member. `None` for a
+/// text that is no JSON object: the caller then downloads the tarball, as
+/// it does for a reference that states none.
+///
+/// The reference is also where the sha512 a download is checked against
+/// comes from, so its text is trusted as far as the tarball's would be.
+pub fn reference_npm_manifest(text: &str) -> Option<String> {
+    manifest_text(text).ok()
 }
 
 /// Download the served tarball and decode its `package.json`.
@@ -153,6 +173,25 @@ mod tests {
             .unwrap_err()
             .contains("not a JSON object"));
         assert!(decode_hosted_npm_manifest(b"not gzip", None).is_err());
+    }
+
+    /// The reference's text is read like the tarball's member: one BOM
+    /// stripped, a JSON object required.
+    #[test]
+    fn reference_manifest_reads_like_the_tarball_member() {
+        let manifest = r#"{"name":"uuid","bin":{"uuid":"./dist/bin/uuid"}}"#;
+        let bytes = tgz(&[("package/package.json", manifest.as_bytes())]);
+        assert_eq!(
+            reference_npm_manifest(manifest),
+            decode_hosted_npm_manifest(&bytes, None).ok()
+        );
+        assert_eq!(
+            reference_npm_manifest(&format!("\u{feff}{manifest}")).as_deref(),
+            Some(manifest)
+        );
+        for unusable in ["", "[]", "null", "{", "\u{feff}\u{feff}{}"] {
+            assert_eq!(reference_npm_manifest(unusable), None, "{unusable:?}");
+        }
     }
 
     /// One leading BOM is encoding (npm strips it); a second is content

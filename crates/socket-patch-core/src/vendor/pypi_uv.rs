@@ -61,7 +61,7 @@ const HIGHEST_TESTED_LOCK_REVISION: u64 = 3;
 /// Cap on the wheel `*.dist-info/METADATA` we read to reconstruct a path
 /// source's `[package.metadata]` block — a sane ceiling for a core-metadata
 /// header block (real ones are a few KiB).
-const MAX_WHEEL_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_WHEEL_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How the target package is declared, which picks the wiring strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
