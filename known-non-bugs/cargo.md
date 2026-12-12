@@ -46,3 +46,5 @@ Moved from state/cargo.md on 2026-12-10 (runs 1–17), then one line per newly r
 - 2026-12-10: Standalone `vendor` over an agent patch, then `rollback` without the before blob staged, fails with "Before blob could not be downloaded" in the sandbox (patches-api blocked). Stage the before blob. With it, the cache is restored (#336 path passes).
 - `CARGO_SOURCE_CRATES_IO_REPLACE_WITH` + `CARGO_SOURCE_<NAME>_DIRECTORY` env vars are ignored by cargo 1.93.1 (it builds the registry copy), so agent apply patching the registry copy there is correct (2026-12-11).
 - `vex -o <path>` is `--org`, not output; the CLI warns and suggests `-O/--output` (2026-12-11).
+- Vendored `vendor` drops a leading BOM from `Cargo.lock`, and `vendor --revert` doesn't restore it (`vendor/cargo_lock.rs` `write_lock` reconciles line endings only). Cargo 1.93.1 drops the BOM itself on its first lock rewrite, and the build is unaffected. Cosmetic, not filed (2026-12-12).
+- A plain `vendor --offline` without the `prebuilt_common` harness fails with `vendor_service_offline_conflict` (vendored artifacts come from the patch service). Not a bug (2026-12-12).

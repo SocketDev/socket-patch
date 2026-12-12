@@ -1,6 +1,6 @@
 [agent] Progress ledger for the scheduled Cargo bug-hunt routine (label pm:cargo).
 
-Last run: 2026-12-11 (run 19), main `19f77cf`, latest release v5.2.0, cargo 1.93.1 (MSRV toolchain) / 1.84.1 / 1.97.0 (newest stable here). Per-run detail is in `entries/cargo/`; known non-bugs are in `known-non-bugs/cargo.md`.
+Last run: 2026-12-12 (run 20), main `c93ae85`, latest release v5.2.0, cargo 1.93.1 (MSRV toolchain) / 1.84.1 / 1.97.0 (newest stable here). Per-run detail is in `entries/cargo/`; known non-bugs are in `known-non-bugs/cargo.md`.
 
 ## Coverage matrix
 
@@ -13,8 +13,8 @@ Linux only (the probe workflows are off). Cells dated before 2026-11-11, or unda
 | Refusals and remedies (direct vs transitive, `[patch]` overrides, old cargo) | n/a | pass (suites) | transitive-only remedy text: fail #2659 (2026-12-10); other refusals: pass (suites) |
 | Shared registry cache (#336, #339, #1278 family) | #336 path: fail #2658 via `scan --mode vendored`; two index dirs 1.84.1 + 1.93.1 (#339): pass; HOME unset (#1135): pass (2026-12-11); #1278 keep message untested | n/a | n/a |
 | Workspaces / member cwd / globs | pass, member-dir `.socket` + custom vendor dir with space and unicode (#338) (2026-12-11) | pass (suites) | pass (suites) |
-| CRLF / BOM / unicode / spaces | spaces + unicode: pass (2026-12-11); CRLF/BOM untested | untested since v5.1 | pass (suites, CRLF) |
-| Lock v1–v4, old toolchains (1.41–1.84) | lock v1 by hand: pass; 1.84.1 index dir: pass (2026-12-11) | suites lock v1 + v2 on 1.93.1: pass (2026-12-11); 1.74.1 v3: pass (harness artifact only) | suites lock v1 + v2 on 1.93.1: pass (2026-12-11); 1.74.1 v3: pass (harness artifact only) |
+| CRLF / BOM / unicode / spaces | spaces + unicode: pass (2026-12-11); CRLF/BOM untested | CRLF + BOM (`Cargo.toml` and `Cargo.lock`): pass 1.93.1 (2026-12-12); lock BOM dropped, cosmetic, not filed (see known non-bugs) | pass (suites, CRLF); BOM untested |
+| Lock v1–v4, old toolchains (1.41–1.84) | lock v1 by hand: pass; 1.84.1 index dir: pass (2026-12-11) | suites lock v1 + v2 on 1.93.1 (2026-12-11) and 1.97.0 (2026-12-12): pass; 1.74.1 v3: pass (harness artifact only) | suites lock v1 + v2 on 1.93.1 (2026-12-11) and 1.97.0 (2026-12-12): pass; 1.74.1 v3: pass (harness artifact only) |
 | `cargo vendor` source replacement / `--versioned-dirs` | pass: `.cargo/config.toml`, legacy `.cargo/config`, `$CARGO_HOME/config.toml` (absolute and relative `directory`), `--versioned-dirs`, two versions of one crate (2026-12-11) | untested since v5.1 | untested since v5.1 |
 | Global `-g` (scan / apply / rollback / vex) | untested since v5.1 | refused by design | refused by design |
 | `--offline` / `--frozen` / cold or pruned cache | cold cache: apply exits 1 with the `cargo fetch` remedy, which works; `--locked --offline` builds: pass (2026-12-11) | pass (suites, fresh checkout `--locked --offline`) | untested since v5.1 |
@@ -27,10 +27,9 @@ Linux only (the probe workflows are off). Cells dated before 2026-11-11, or unda
 3. Hosted pin vs `cargo publish`: documented in #2667, proposal #2666 (`agent:needs-human`). Only comment on #2666's open questions when a hosted harness shape is spare.
 4. Hosted in a `cargo vendor` project (#455 fixed): still refused on v5.2+?
 5. Agent `scan --sync` after a version bump (#1278 keep message); needs a `--proxy-url` stand-in for the API.
-6. CRLF / BOM `Cargo.toml` and `Cargo.lock` in agent and vendored mode (only hosted is covered).
+6. CRLF / BOM `Cargo.toml` and `Cargo.lock` in agent mode, and a BOM'd lock in hosted mode and its rollback (vendored done 2026-12-12).
 7. Old-toolchain vendored: `+1.41` / 1.45, lock v1–v2, the vendored workspace shape (suites ran lock v1/v2 only on 1.93.1).
-8. Suites on 1.97.0 with lock v1 / v2.
-9. #2510 / #2507 / #2577 (open, not bughunt): don't re-file; look for adjacent cases only.
+8. #2510 / #2507 / #2577 (open, not bughunt): don't re-file; look for adjacent cases only.
 
 ## Known non-bugs
 
@@ -45,3 +44,4 @@ Full list: `known-non-bugs/cargo.md` (search it with `git grep`). The entries mo
 - cargo 1.74.1 harness artifacts: `registry/CACHEDIR.TAG` in an empty home, and a pkgid spelling 1.74 rejects.
 - The standalone `vendor` keeps the manifest record. Only `scan`/`get --mode vendored` migrate it to the ledger.
 - `scan --sync` with a 0-package crawl skips GC (`PRUNE_SKIPPED_EMPTY`).
+- Vendored `vendor`/`--revert` drops a `Cargo.lock` BOM: cosmetic, and cargo drops it itself on any lock rewrite. Not filed (2026-12-12).
