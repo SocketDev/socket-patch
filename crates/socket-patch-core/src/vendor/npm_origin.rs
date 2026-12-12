@@ -430,7 +430,7 @@ fn workspace_member(packages: &Map<String, Value>, member: &str) -> (String, Opt
                 (root_level && linked).then(|| name.to_string())
             })
         })
-        .unwrap_or_else(|| name_from_folder(member));
+        .unwrap_or_else(|| name_from_folder(member).to_owned());
     (name, version)
 }
 
@@ -461,39 +461,26 @@ pub(crate) fn npm_non_registry_entries(
     lock: &Value,
     overrides: &NpmOverrides,
 ) -> BTreeMap<String, String> {
-    non_registry_entries(lock, overrides)
+    npm_non_registry_sources(lock, overrides)
         .into_iter()
         .map(|(key, found)| (key, found.reason))
         .collect()
 }
 
-/// The [`npm_non_registry_entries`] keys whose only evidence is an
-/// `overrides` rule that swaps a registry spec for a url, git or path one
-/// (#1965). Their `resolved` is a registry-style tarball url, so a Socket
-/// rewriter from before #1965 may have wired them: unlike the other
-/// non-registry entries, a Socket ref there is the rewriters' own output,
-/// which rollback and remove must still unwind.
-pub(crate) fn npm_override_only_entries(
+/// Why one `packages` entry is a non-registry install.
+pub(crate) struct NonRegistry {
+    /// The first reason found (for the skip warnings).
+    pub(crate) reason: String,
+    /// Every piece of evidence is a registry spec that `overrides` swap
+    /// for a non-registry one. An older rewriter may have wired such a
+    /// copy, so rollback and remove still unwind it (#1965).
+    pub(crate) override_only: bool,
+}
+
+pub(crate) fn npm_non_registry_sources(
     lock: &Value,
     overrides: &NpmOverrides,
-) -> std::collections::BTreeSet<String> {
-    non_registry_entries(lock, overrides)
-        .into_iter()
-        .filter(|(_, found)| found.override_only)
-        .map(|(key, _)| key)
-        .collect()
-}
-
-/// Why one `packages` entry is a non-registry install.
-struct NonRegistry {
-    /// The first reason found (for the skip warnings).
-    reason: String,
-    /// Every piece of evidence is a registry spec that `overrides` swap
-    /// for a non-registry one.
-    override_only: bool,
-}
-
-fn non_registry_entries(lock: &Value, overrides: &NpmOverrides) -> BTreeMap<String, NonRegistry> {
+) -> BTreeMap<String, NonRegistry> {
     let mut out: BTreeMap<String, NonRegistry> = BTreeMap::new();
     let mut note = |key: String, reason: String, override_only: bool| {
         out.entry(key)
@@ -577,25 +564,31 @@ fn non_registry_entries(lock: &Value, overrides: &NpmOverrides) -> BTreeMap<Stri
 /// by that entry's `name` field, else its folder name, which keeps an
 /// `@scope/` parent as npm's `nameFromFolder` does (npm omits `name` when
 /// they agree). `None` when the lock records no version.
-pub(crate) fn npm_link_source_identity(lock: &Value, link: &Value) -> Option<(String, String)> {
+pub(crate) fn npm_link_source_identity<'a>(
+    lock: &'a Value,
+    link: &'a Value,
+) -> Option<(&'a str, &'a str)> {
     let resolved = link.get("resolved")?.as_str()?;
     let source = lock.get("packages")?.get(resolved)?;
     let version = source.get("version")?.as_str()?;
-    let name = match source.get("name").and_then(Value::as_str) {
-        Some(name) => name.to_string(),
-        None => name_from_folder(resolved),
-    };
-    Some((name, version.to_string()))
+    let name = source
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| name_from_folder(resolved));
+    Some((name, version))
 }
 
 /// A package's name from its folder path, as npm's `nameFromFolder` reads
 /// it: the last segment, keeping an `@scope/` parent.
-fn name_from_folder(path: &str) -> String {
-    let mut segments = path.rsplit('/');
-    let base = segments.next().unwrap_or(path);
-    match segments.next() {
-        Some(scope) if scope.starts_with('@') => format!("{scope}/{base}"),
-        _ => base.to_string(),
+fn name_from_folder(path: &str) -> &str {
+    let Some((parent, base)) = path.rsplit_once('/') else {
+        return path;
+    };
+    let scope = parent.rsplit('/').next().unwrap_or(parent);
+    if scope.starts_with('@') {
+        &path[parent.len() - scope.len()..]
+    } else {
+        base
     }
 }
 
@@ -1335,6 +1328,22 @@ mod tests {
             },
             "overrides": overrides
         }))
+    }
+
+    #[test]
+    fn only_an_override_explains_the_source_until_another_edge_confirms_it() {
+        let mut lock = overridden_range_lock(REGISTRY_TGZ);
+        let rules = range_manifest(json!({ "foo": { "left-pad": "file:../pad" } }));
+        let key = "node_modules/left-pad";
+        let sources = npm_non_registry_sources(&lock, &rules);
+        assert!(sources[key].override_only);
+
+        lock["packages"]["node_modules/other"] = json!({
+            "dependencies": { "left-pad": "file:../pad" }
+        });
+        let mixed = npm_non_registry_sources(&lock, &rules);
+        assert!(!mixed[key].override_only);
+        assert_eq!(mixed[key].reason, sources[key].reason);
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! `JSON.stringify(v, null, 2) + '\n'`.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use regex::{NoExpand, Regex};
@@ -1769,8 +1769,6 @@ struct NpmLockTarget {
     key: String,
     pointer: String,
     packages_key: String,
-    name: String,
-    version: Option<String>,
     link: bool,
     bundled: bool,
     /// A legacy alias node (#432).
@@ -1785,12 +1783,51 @@ impl From<NpmLockEntry<'_>> for NpmLockTarget {
             alias: entry.is_legacy_alias(),
             pointer: entry.address.into_pointer(),
             packages_key: entry.packages_key.into_owned(),
-            name: entry.node.name.to_string(),
-            version: entry.node.version.map(str::to_string),
             link: entry.link,
             bundled: entry.bundled,
         }
     }
+}
+
+/// Requested name → version → copies in lock order. A rewrite changes
+/// only `resolved` and `integrity`, so the addresses stay valid while
+/// applying requests in their original order, including repeated ones.
+type NpmTargets<'a> = HashMap<&'a str, HashMap<&'a str, Vec<NpmLockTarget>>>;
+
+fn npm_rewrite_targets<'a>(
+    lock: &Value,
+    requests: &'a [(String, &DepOverride)],
+    non_registry: &BTreeMap<String, String>,
+) -> NpmTargets<'a> {
+    let mut targets = NpmTargets::new();
+    for (name, dep) in requests {
+        targets
+            .entry(name)
+            .or_default()
+            .entry(&dep.version)
+            .or_default();
+    }
+    for entry in npm_lock_entries(lock).filter(NpmLockEntry::is_dependency) {
+        // A file: link can get its identity from the source directory
+        // (#1481). A plain workspace link is first-party source.
+        let (name, version) = match entry.node.version {
+            Some(version) => (entry.node.name, version),
+            None if entry.link && non_registry.contains_key(entry.key) => {
+                let Some(identity) = npm_link_source_identity(lock, entry.value) else {
+                    continue;
+                };
+                identity
+            }
+            None => continue,
+        };
+        if let Some(copies) = targets
+            .get_mut(name)
+            .and_then(|versions| versions.get_mut(version))
+        {
+            copies.push(entry.into());
+        }
+    }
+    targets
 }
 
 /// Rewrite a single npm lockfile (`package-lock.json` or `npm-shrinkwrap.json`)
@@ -1815,40 +1852,13 @@ fn rewrite_one_npm_lock(
         });
         return;
     };
-    // Every installed entry, detached from the lock and computed once: the
-    // per-dep scan below compares against it instead of re-walking the lock
-    // for every dep. Sound because a rewrite only ever touches an entry's
-    // `resolved`/`integrity` (never a key, `name`, `version` or flag), so
-    // addresses and identities hold.
-    let mut targets: Vec<NpmLockTarget> = npm_lock_entries(&lock)
-        .filter(NpmLockEntry::is_dependency)
-        .map(NpmLockTarget::from)
-        .collect();
     // Entries npm installs from a git / url / `file:` spec: see
     // `vendor::npm_origin` (#326).
     let non_registry = npm_non_registry_entries(&lock, manifest_overrides);
-    // A `file:` directory dependency is a versionless link entry whose
-    // source directory's own entry carries the package (#1481): give the
-    // link that identity, so a copy of a patched release is seen. A plain
-    // workspace-member link is first-party source, never a copy.
-    for target in targets
-        .iter_mut()
-        .filter(|t| t.link && t.version.is_none() && non_registry.contains_key(&t.key))
-    {
-        if let Some((name, version)) = lock
-            .pointer(&target.pointer)
-            .and_then(|link| npm_link_source_identity(&lock, link))
-        {
-            target.name = name;
-            target.version = Some(version);
-        }
-    }
+    let requests: Vec<_> = npm.iter().map(|&dep| (full_name(dep), dep)).collect();
+    let targets = npm_rewrite_targets(&lock, &requests, &non_registry);
     // Entries npm 7–11 install from a dependency's own shrinkwrap (#753).
     let shrinkwrapped = npm_shrinkwrapped_entries(&lock);
-    // The legacy mirror of an entry the `packages` scan skips (and warns
-    // about) is never rewired either.
-    let mut mirror_skipped = non_registry.clone();
-    mirror_skipped.extend(shrinkwrapped.clone());
     // npm 7+ reads `packages` when it exists; the legacy `dependencies`
     // mirror must not suppress an attestation for that install tree.
     // Match the shared npm lock inventory's object-valued-map precedence.
@@ -1856,22 +1866,17 @@ fn rewrite_one_npm_lock(
     let mut changed = false;
     // Legacy `dependencies` alias nodes rewired this run (#432).
     let mut aliased: Vec<String> = Vec::new();
-    for dep in npm {
-        let fname = full_name(dep);
-        let Some(sha512) = dep.integrity.sha512.clone() else {
+    for (fname, dep) in &requests {
+        let Some(sha512) = dep.integrity.sha512.as_deref() else {
             result.warnings.push(RewriteWarning {
                 code: "redirect_npm_missing_sha512".into(),
                 detail: format!("{fname}@{} has no sha512 integrity", dep.version),
             });
             continue;
         };
-        let mut matched_any = false;
-        for target in &targets {
-            if target.name != fname || target.version.as_deref() != Some(dep.version.as_str()) {
-                continue;
-            }
+        let copies = &targets[fname.as_str()][dep.version.as_str()];
+        for target in copies {
             let key = target.key.as_str();
-            matched_any = true;
             let (kind, edit_key) = match target.section {
                 NpmLockSection::Packages => {
                     // npm links a workspace member or `file:` directory
@@ -1978,7 +1983,9 @@ fn rewrite_one_npm_lock(
                     // shrinkwrap (#753): that twin was skipped (and warned
                     // about) above, so rewriting this copy would only record
                     // an edit for bytes that never install.
-                    if mirror_skipped.contains_key(&target.packages_key) {
+                    if non_registry.contains_key(&target.packages_key)
+                        || shrinkwrapped.contains_key(&target.packages_key)
+                    {
                         continue;
                     }
                     ("redirect_npm_lock_dep", key)
@@ -1987,7 +1994,7 @@ fn rewrite_one_npm_lock(
             let Some(entry) = lock.pointer_mut(&target.pointer) else {
                 continue;
             };
-            if let Some(edit) = rewrite_npm_entry(entry, dep, &sha512, lockfile, kind, edit_key) {
+            if let Some(edit) = rewrite_npm_entry(entry, dep, sha512, lockfile, kind, edit_key) {
                 result.edits.push(edit);
                 changed = true;
                 if target.alias {
@@ -1998,7 +2005,7 @@ fn rewrite_one_npm_lock(
         // Parity with the pnpm/berry/uv rewriters: a granted dep the
         // lockfile cannot pin must be SAID, not silently dropped from the
         // redirected count.
-        if !matched_any {
+        if copies.is_empty() {
             result.warnings.push(RewriteWarning {
                 code: "redirect_npm_entry_not_found".into(),
                 detail: format!("no {lockfile} entry for {fname}@{}", dep.version),
@@ -31341,6 +31348,47 @@ source = { registry = "https://pypi.org/simple" }
             "the warning names the dep and the lockfile: {}",
             nf.detail
         );
+    }
+
+    #[test]
+    fn npm_edits_follow_request_then_lock_order_even_for_repeated_releases() {
+        let lock = json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "node_modules/p": { "version": "1" },
+                "node_modules/alias": { "name": "p", "version": "2" },
+                "node_modules/x/node_modules/p": { "version": "2" },
+                "node_modules/y/node_modules/p": { "version": "3" }
+            }
+        });
+        let first = npm_override("p", "2", "https://example.test/first", "sha512-1");
+        let second = npm_override("p", "1", "https://example.test/second", "sha512-2");
+        let last = npm_override("p", "2", "https://example.test/last", "sha512-3");
+        let mut result = RewriteResult::default();
+        rewrite_one_npm_lock(
+            &lock.to_string(),
+            Some(lock),
+            "package-lock.json",
+            &[&first, &second, &last],
+            &NpmOverrides::default(),
+            &mut result,
+        );
+        assert!(result.warnings.is_empty());
+        let keys: Vec<_> = result
+            .edits
+            .iter()
+            .map(|edit| edit.key.as_deref().unwrap())
+            .collect();
+        let alias = "node_modules/alias";
+        let nested = "node_modules/x/node_modules/p";
+        assert_eq!(keys, [alias, nested, "node_modules/p", alias, nested]);
+        for edit in &result.edits[3..] {
+            assert_eq!(
+                edit.original.as_ref().unwrap()["resolved"],
+                first.artifact_url
+            );
+            assert_eq!(edit.new.as_ref().unwrap()["resolved"], last.artifact_url);
+        }
     }
 
     /// pnpm lockfileVersion 9 single-quotes `packages:` keys that begin with
