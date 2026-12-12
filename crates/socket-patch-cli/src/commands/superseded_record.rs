@@ -99,26 +99,43 @@ pub(crate) fn superseded_by_hosted(
     manifest: &PatchManifest,
     pins: &[HostedPin],
 ) -> HashMap<String, String> {
+    if manifest.patches.is_empty() || pins.is_empty() {
+        return HashMap::new();
+    }
+    let pins = by_release(pins.iter().map(|pin| (&pin.purl, &pin.uuid)));
     manifest
         .patches
         .iter()
         .filter_map(|(purl, record)| {
-            wired_in_place_of(purl, &record.uuid, pins).map(|wired| (purl.clone(), wired))
+            wired_in_place_of(purl, &record.uuid, &pins).map(|wired| (purl.clone(), wired))
         })
         .collect()
+}
+
+/// Keep UUIDs in lockfile order. Borrow them for a single manifest pass
+/// or move them out of the inventory for repeated checks during apply.
+type PinsByRelease<U> = HashMap<PurlKey, Vec<U>>;
+
+fn by_release<P: AsRef<str>, U>(pins: impl IntoIterator<Item = (P, U)>) -> PinsByRelease<U> {
+    let mut index = PinsByRelease::new();
+    for (purl, uuid) in pins {
+        let key = PurlKey::new(purl.as_ref());
+        index.entry(key).or_default().push(uuid);
+    }
+    index
 }
 
 /// The hosted uuid `pins` wire in place of the record `purl` of patch
 /// `uuid`: the first pin of the same package release, when none of them
 /// carries `uuid`.
-fn wired_in_place_of(purl: &str, uuid: &str, pins: &[HostedPin]) -> Option<String> {
-    let pkg = PurlKey::new(purl);
-    let mut same = pins
-        .iter()
-        .filter(|pin| PurlKey::new(&pin.purl) == pkg)
-        .peekable();
-    let first = same.peek()?.uuid.clone();
-    (!same.any(|pin| pin.uuid == uuid)).then_some(first)
+fn wired_in_place_of(
+    purl: &str,
+    uuid: &str,
+    pins: &PinsByRelease<impl AsRef<str>>,
+) -> Option<String> {
+    let same = pins.get(&PurlKey::new(purl))?;
+    let first = same.first()?;
+    (!same.iter().any(|pin| pin.as_ref() == uuid)).then(|| first.as_ref().to_owned())
 }
 
 /// The text of the warning of the record `purl` skipped for `reason` (its
@@ -187,7 +204,7 @@ pub(crate) fn failed_unwritten(result: &ApplyResult) -> bool {
 pub(crate) struct Superseded<'a> {
     common: &'a GlobalArgs,
     /// The hosted pins the project's lockfiles install, once read.
-    pins: Option<Vec<HostedPin>>,
+    pins: Option<PinsByRelease<String>>,
 }
 
 impl<'a> Superseded<'a> {
@@ -195,7 +212,7 @@ impl<'a> Superseded<'a> {
         Self { common, pins: None }
     }
 
-    async fn pins(&mut self) -> &[HostedPin] {
+    async fn pins(&mut self) -> &PinsByRelease<String> {
         if self.pins.is_none() {
             // A global run targets no project, so it asks no lockfile.
             let pins = if crate::commands::project_state_in_scope(self.common) {
@@ -210,9 +227,9 @@ impl<'a> Superseded<'a> {
             } else {
                 Vec::new()
             };
-            self.pins = Some(pins);
+            self.pins = Some(by_release(pins.into_iter().map(|pin| (pin.purl, pin.uuid))));
         }
-        self.pins.as_deref().expect("set above")
+        self.pins.as_ref().expect("set above")
     }
 
     /// The records of `keys` (manifest keys) that a hosted pin superseded,
@@ -223,18 +240,20 @@ impl<'a> Superseded<'a> {
         manifest: &PatchManifest,
         keys: &[&str],
     ) -> HashMap<String, String> {
-        let maven = |key: &&&str| Ecosystem::from_purl(key) == Some(Ecosystem::Maven);
-        let keys: Vec<&str> = keys.iter().filter(|key| !maven(key)).copied().collect();
-        if keys.is_empty() {
+        let mut keys = keys
+            .iter()
+            .copied()
+            .filter(|key| Ecosystem::from_purl(key) != Some(Ecosystem::Maven))
+            .peekable();
+        if keys.peek().is_none() {
             return HashMap::new();
         }
         let pins = self.pins().await;
-        keys.into_iter()
-            .filter_map(|key| {
-                let record = manifest.patches.get(key)?;
-                wired_in_place_of(key, &record.uuid, pins).map(|wired| (key.to_string(), wired))
-            })
-            .collect()
+        keys.filter_map(|key| {
+            let record = manifest.patches.get(key)?;
+            wired_in_place_of(key, &record.uuid, pins).map(|wired| (key.to_string(), wired))
+        })
+        .collect()
     }
 
     /// The skip of each of `keys` (records of `manifest`, one release's)
@@ -252,18 +271,22 @@ impl<'a> Superseded<'a> {
         if keys.is_empty() || keys.iter().any(maven) {
             return Vec::new();
         }
-        let wired = self.among(manifest, keys).await;
-        if !keys.iter().all(|key| wired.contains_key(*key)) {
-            return Vec::new();
-        }
-        let mut records: Vec<SupersededRecord> = keys
-            .iter()
-            .map(|key| SupersededRecord {
-                purl: (*key).to_string(),
-                wired: wired[*key].clone(),
+        let pins = self.pins().await;
+        let mut records = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let Some(wired) = manifest
+                .patches
+                .get(key)
+                .and_then(|record| wired_in_place_of(key, &record.uuid, pins))
+            else {
+                return Vec::new();
+            };
+            records.push(SupersededRecord {
+                purl: key.to_string(),
+                wired,
                 path: path.display().to_string(),
-            })
-            .collect();
+            });
+        }
         records.sort_by(|a, b| a.purl.cmp(&b.purl));
         records.dedup();
         records
@@ -303,15 +326,10 @@ mod tests {
     /// record's own patch, of another release or of none is not.
     #[test]
     fn a_pin_of_the_release_at_another_patch_is_wired_in_place() {
-        let pin = |purl: &str, uuid: &str| HostedPin {
-            purl: purl.to_string(),
-            uuid: uuid.to_string(),
-            files: vec!["Gemfile.lock".to_string()],
-        };
-        let pins = [
-            pin("pkg:gem/rack@3.1.0", "bbbb"),
-            pin("pkg:gem/rack@3.1.0", "cccc"),
-        ];
+        let pins = by_release([
+            ("pkg:gem/rack@3.1.0", "bbbb"),
+            ("pkg:gem/rack@3.1.0", "cccc"),
+        ]);
         let wired = |purl: &str, uuid: &str| wired_in_place_of(purl, uuid, &pins);
         assert_eq!(wired("pkg:gem/rack@3.1.0", "aaaa").as_deref(), Some("bbbb"));
         assert_eq!(
@@ -320,7 +338,25 @@ mod tests {
         );
         assert_eq!(wired("pkg:gem/rack@3.1.0", "cccc"), None, "its own patch");
         assert_eq!(wired("pkg:gem/rack@3.1.1", "aaaa"), None, "another release");
-        assert_eq!(wired_in_place_of("pkg:gem/rack@3.1.0", "aaaa", &[]), None);
+        let empty = PinsByRelease::<String>::new();
+        assert_eq!(
+            wired_in_place_of("pkg:gem/rack@3.1.0", "aaaa", &empty),
+            None
+        );
+    }
+
+    #[test]
+    fn release_lookup_keeps_pin_order_and_checks_every_spelling() {
+        let pins = by_release([
+            ("pkg:npm/widget@2.0.0", "elsewhere"),
+            ("pkg:npm/%77idget@1.0.0?artifact_id=first", "zzzz"),
+            ("pkg:npm/widget@1.0.0", "aaaa"),
+        ]);
+        let wired = |uuid| wired_in_place_of("pkg:npm/widget@1.0.0?x=y", uuid, &pins);
+        assert_eq!(wired("elsewhere").as_deref(), Some("zzzz"));
+        assert_eq!(wired("aaaa"), None);
+        assert_eq!(wired("zzzz"), None);
+        assert_eq!(wired("AAAA").as_deref(), Some("zzzz"));
     }
 
     #[test]
