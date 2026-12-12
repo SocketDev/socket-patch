@@ -30,6 +30,7 @@
 //! is stale while the lockfile of a project directory below `--cwd`
 //! resolves its version ([`resolved_below`]), and `scan --prune` keeps it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use socket_patch_core::crawlers::{Ecosystem, PythonCrawler};
@@ -113,6 +114,10 @@ impl StalePatch {
     /// The reason of the `skipped` event: what the project uses instead,
     /// and the command that removes the record.
     pub(crate) fn detail(&self, common: &GlobalArgs) -> String {
+        self.detail_with_prune(common, &OnceCell::new())
+    }
+
+    fn detail_with_prune(&self, common: &GlobalArgs, prune: &OnceCell<String>) -> String {
         let remedy = match self.still_patched {
             Some(PatchedCopy::Unloaded) => format!(
                 "a copy of {} that Bundler does not load is still on disk, so run `{}` to \
@@ -129,7 +134,7 @@ impl StalePatch {
             ),
             None => format!(
                 "run `{}` to remove it from the manifest",
-                prune_command(common)
+                prune.get_or_init(|| prune_command(common))
             ),
         };
         format!(
@@ -162,16 +167,35 @@ pub(crate) fn warn_once(
     stale: &[StalePatch],
     common: &GlobalArgs,
 ) {
-    for patch in stale {
-        let named = warning_detail(&patch.purl, "");
-        if !env
-            .warnings
-            .iter()
-            .any(|w| w.code == PATCH_STALE && w.detail.starts_with(&named))
-        {
-            env.warnings.push(patch.warning(common));
-        }
+    if stale.is_empty() {
+        return;
     }
+    // The first detail at or after a prefix is the only one we need to
+    // check. Keep the exact prefix test even for names containing ": ".
+    let mut details: BTreeSet<_> = env
+        .warnings
+        .iter()
+        .filter(|w| w.code == PATCH_STALE)
+        .map(|w| w.detail.as_str())
+        .collect();
+    // Give new warnings stable slots so the index can borrow their
+    // redacted details until we append them in input order.
+    let mut pending = vec![None; stale.len()];
+    let prune = OnceCell::new();
+    for (patch, slot) in stale.iter().zip(&mut pending) {
+        let mut named = warning_detail(&patch.purl, "");
+        if details
+            .range(named.as_str()..)
+            .next()
+            .is_some_and(|detail| detail.starts_with(&named))
+        {
+            continue;
+        }
+        named.push_str(&patch.detail_with_prune(common, &prune));
+        let warning = slot.insert(RunWarning::new(PATCH_STALE, named));
+        details.insert(warning.detail.as_str());
+    }
+    env.warnings.extend(pending.into_iter().flatten());
 }
 
 /// The detail of the run warning for the stale patch `purl` whose event
@@ -704,6 +728,44 @@ mod tests {
             others: others.iter().map(|v| (*v).to_string()).collect(),
             evidence,
             still_patched: None,
+        }
+    }
+
+    #[test]
+    fn warnings_keep_the_first_detail_for_each_normalized_name() {
+        use crate::json_envelope::{Command, Envelope};
+        let common = common(&[]);
+        let mut env = Envelope::new(Command::Scan);
+        env.warnings.push(RunWarning::new(
+            PATCH_STALE,
+            "pkg:npm/@org/tool@1: reported by apply",
+        ));
+        env.warnings.push(RunWarning::new(
+            "other",
+            "pkg:npm/widget@1: a different warning",
+        ));
+        let patches = [
+            "pkg:npm/widget@10",
+            "pkg:npm/%40org/tool@1",
+            "pkg:npm/widget@1",
+            "pkg:npm/widget@10",
+            "pkg:npm/x%3A%20y@1",
+            "pkg:npm/x%3A%20z@1",
+        ]
+        .map(|purl| StalePatch {
+            purl: purl.to_string(),
+            ..stale(&["2"], Evidence::Project)
+        });
+        warn_once(&mut env, &patches, &common);
+        warn_once(&mut env, &patches, &common);
+        assert_eq!(env.warnings.len(), 6);
+        assert_eq!(
+            env.warnings[0].detail,
+            "pkg:npm/@org/tool@1: reported by apply"
+        );
+        for (warning, index) in env.warnings[2..].iter().zip([0, 2, 4, 5]) {
+            assert_eq!(warning.code, PATCH_STALE);
+            assert_eq!(warning.detail, patches[index].warning(&common).detail);
         }
     }
 
