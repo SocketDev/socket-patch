@@ -2091,6 +2091,8 @@ pub(super) fn check_hosted_dependents(
     version: &str,
     index: Option<&LockIndex>,
 ) -> Result<(), String> {
+    use crate::formats::pnpm::{classify_pnpm_key, strip_pnpm_peer_suffix, PnpmKey};
+
     // The snapshot blocks whose body holds a `name: version` ref.
     let is_ref = |line: &String| {
         parse_key_line(line, 6)
@@ -2105,19 +2107,36 @@ pub(super) fn check_hosted_dependents(
             .filter(|&&(line, _)| is_ref(&lines[line]))
             .map(|&(_, block)| index.snapshots.blocks[block].key.clone())
             .collect(),
-        None => section_bounds(lines, "snapshots")
-            .into_iter()
-            .flat_map(|(start, end)| {
-                std::iter::successors(next_block(lines, start + 1, end), move |b| {
-                    next_block(lines, b.end, end)
-                })
-            })
+        None => section_blocks(lines, section_bounds(lines, "snapshots"))
             .filter(|block| lines[block.header + 1..block.end].iter().any(is_ref))
             .map(|block| block.key)
             .collect(),
     };
-    if dependents.is_empty() {
-        return Ok(());
+    // On the first probe the lock has no index. Read packages once for
+    // all the requested keys, keeping the first block for each, just as
+    // an individual lookup would. Check them in snapshot order below
+    // so the same dependent still supplies the first refusal.
+    let mut scanned = HashMap::new();
+    if index.is_none() {
+        for dependent in &dependents {
+            let key = strip_pnpm_peer_suffix(dependent);
+            if matches!(classify_pnpm_key(key), PnpmKey::Registry { .. }) {
+                scanned.insert(key, None);
+            }
+        }
+        let mut missing = scanned.len();
+        if missing == 0 {
+            return Ok(());
+        }
+        for block in section_blocks(lines, section_bounds(lines, "packages")) {
+            if let Some(slot @ None) = scanned.get_mut(block.key.as_str()) {
+                *slot = Some((block.header, block.end));
+                missing -= 1;
+                if missing == 0 {
+                    break;
+                }
+            }
+        }
     }
     // The `packages:` block of a key: `(header, end)`.
     let package_block = |key: &str| match index {
@@ -2125,21 +2144,14 @@ pub(super) fn check_hosted_dependents(
             let block = &index.packages.blocks[*index.packages.by_key.get(key)?.first()?];
             Some((block.header, block.end))
         }
-        None => {
-            let (start, end) = section_bounds(lines, "packages")?;
-            std::iter::successors(next_block(lines, start + 1, end), |b| {
-                next_block(lines, b.end, end)
-            })
-            .find(|block| block.key == key)
-            .map(|block| (block.header, block.end))
-        }
+        None => scanned.get(key).copied().flatten(),
     };
     for dependent in &dependents {
-        let key = crate::formats::pnpm::strip_pnpm_peer_suffix(dependent);
-        let crate::formats::pnpm::PnpmKey::Registry {
+        let key = strip_pnpm_peer_suffix(dependent);
+        let PnpmKey::Registry {
             name: by,
             version: by_version,
-        } = crate::formats::pnpm::classify_pnpm_key(key)
+        } = classify_pnpm_key(key)
         else {
             continue;
         };
@@ -2164,20 +2176,25 @@ pub(super) fn check_hosted_dependents(
     Ok(())
 }
 
+/// The blocks of a top-level section, in lock order.
+fn section_blocks(
+    lines: &[String],
+    bounds: Option<(usize, usize)>,
+) -> impl Iterator<Item = YamlBlock> + '_ {
+    bounds.into_iter().flat_map(move |(start, end)| {
+        std::iter::successors(next_block(lines, start + 1, end), move |b| {
+            next_block(lines, b.end, end)
+        })
+    })
+}
+
 /// Every snapshot block header and body line, in lock order: the scan's
 /// [`SnapshotCandidate`]s.
 fn snapshot_positions(lines: &[String]) -> impl Iterator<Item = SnapshotCandidate> + '_ {
-    let blocks = section_bounds(lines, "snapshots").into_iter();
-    blocks
-        .flat_map(move |(start, end)| {
-            std::iter::successors(next_block(lines, start + 1, end), move |b| {
-                next_block(lines, b.end, end)
-            })
-        })
-        .flat_map(|b| {
-            std::iter::once(SnapshotCandidate::Key(b.header))
-                .chain((b.header + 1..b.end).map(SnapshotCandidate::Body))
-        })
+    section_blocks(lines, section_bounds(lines, "snapshots")).flat_map(|b| {
+        std::iter::once(SnapshotCandidate::Key(b.header))
+            .chain((b.header + 1..b.end).map(SnapshotCandidate::Body))
+    })
 }
 
 /// One importer dep entry as the ref gate reads it ([`ImporterDep`],
@@ -2191,22 +2208,15 @@ struct ImporterRef<'a> {
 
 /// Every importer's [`DepEntry`]s, in lock order, read lazily.
 fn importer_refs(lines: &[String]) -> impl Iterator<Item = ImporterRef<'_>> {
-    let blocks = section_bounds(lines, "importers").into_iter();
-    blocks
-        .flat_map(move |(start, end)| {
-            std::iter::successors(next_block(lines, start + 1, end), move |b| {
-                next_block(lines, b.end, end)
-            })
+    section_blocks(lines, section_bounds(lines, "importers")).flat_map(move |importer| {
+        let key = parse_key_line(&lines[importer.header], 2).map_or("", |(key, ..)| key);
+        dep_entries(lines, importer.header + 1, importer.end, 6).map(move |e| ImporterRef {
+            importer: key,
+            dep: e.dep,
+            spec: e.spec.map(|(_, s)| s),
+            ver: e.ver.map(|(_, v)| v),
         })
-        .flat_map(move |importer| {
-            let key = parse_key_line(&lines[importer.header], 2).map_or("", |(key, ..)| key);
-            dep_entries(lines, importer.header + 1, importer.end, 6).map(move |e| ImporterRef {
-                importer: key,
-                dep: e.dep,
-                spec: e.spec.map(|(_, s)| s),
-                ver: e.ver.map(|(_, v)| v),
-            })
-        })
+    })
 }
 
 // ───────────────────────── package.json override ─────────────────────────
@@ -3066,11 +3076,7 @@ fn matching_blocks<L: EditLines>(
             .map(|(rekeyed, block)| (block, rekeyed))
             .collect();
     }
-    let lines = lines.read();
-    let blocks = std::iter::successors(next_block(lines, start + 1, end), |b| {
-        next_block(lines, b.end, end)
-    });
-    blocks
+    section_blocks(lines.read(), Some((start, end)))
         .filter_map(classify)
         .map(|(rekeyed, block)| (block, rekeyed))
         .collect()
@@ -4291,12 +4297,7 @@ async fn restore_unrecorded_refs(
         }
     };
     let has_entry = |lines: &[String], key: &str| {
-        section_bounds(lines, "packages").is_some_and(|(start, end)| {
-            std::iter::successors(next_block(lines, start + 1, end), |b| {
-                next_block(lines, b.end, end)
-            })
-            .any(|block| block.key == key)
-        })
+        section_blocks(lines, section_bounds(lines, "packages")).any(|block| block.key == key)
     };
     match dialect {
         PnpmDialect::V9 => {
@@ -10169,6 +10170,43 @@ snapshots:
         ] {
             assert_eq!(check(&text), Ok(()), "{what}:\n{text}");
         }
+
+        // The first packages block wins for a duplicate key. The first
+        // refusal follows snapshot order, even with a missing key and two
+        // peer contexts sharing a packages block.
+        let text = format!(
+            "packages:
+  allowed@1.0.0:
+    resolution: {{integrity: sha512-OK==}}
+  allowed@1.0.0:
+    resolution: {pinned}
+  later@1.0.0:
+    resolution: {pinned}
+  first@1.0.0:
+    resolution: {pinned}
+snapshots:
+  missing@1.0.0:
+    dependencies:
+      leaf: 1.0.0
+  allowed@1.0.0(peer@1):
+    dependencies:
+      leaf: '1.0.0'
+  allowed@1.0.0(peer@2):
+    dependencies:
+      leaf: 1.0.0
+  first@1.0.0:
+    dependencies:
+      leaf: 1.0.0
+  later@1.0.0:
+    dependencies:
+      leaf: 1.0.0
+"
+        );
+        let err = check(&text).unwrap_err();
+        assert!(
+            err.contains("installs first@1.0.0 from a hosted patch"),
+            "{err}"
+        );
     }
 
     /// KNOWN GAP (coverage-audit suspected bug, needs triage): an importer
