@@ -1095,27 +1095,39 @@ pub async fn save_state_shared(
     save_state(project_root, state).await
 }
 
-/// The ledger's on-disk JSON: a whole-file wiring record's `new` is
-/// stored as a version-2 edit of its `original` (see
-/// `super::ledger_snapshots`); a ledger without one keeps its version-1
-/// form.
-fn ledger_value(state: &VendorState) -> std::io::Result<serde_json::Value> {
+/// Serialize ordinary wiring straight from the typed ledger. Only whole-file
+/// records need a mutable JSON tree for redaction and version-2 snapshot edits.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum OnDiskLedger<'a> {
+    Plain(std::borrow::Cow<'a, VendorState>),
+    Prepared(serde_json::Value),
+}
+
+fn ledger_value(state: &VendorState) -> std::io::Result<OnDiskLedger<'_>> {
     // A package wired this run beside one that created a shared scaffold
     // records `false`; persist the shared flags so a later run's revert
     // order cannot matter.
-    let mut ledger = if state.scaffold_flags_shared() {
-        serde_json::to_value(state)
-    } else {
-        let mut shared = state.clone();
-        shared.share_scaffold_flags();
-        serde_json::to_value(&shared)
+    let mut state = std::borrow::Cow::Borrowed(state);
+    if !state.scaffold_flags_shared() {
+        state.to_mut().share_scaffold_flags();
     }
-    .map_err(std::io::Error::other)?;
+    // Check the records themselves, including short NuGet configs and
+    // records filed under a different ecosystem in an older ledger.
+    let whole_file = state
+        .entries
+        .values()
+        .flat_map(|e| &e.wiring)
+        .any(|r| super::ledger_snapshots::WHOLE_FILE_KINDS.contains(&r.kind.as_str()));
+    if !whole_file {
+        return Ok(OnDiskLedger::Plain(state));
+    }
+    let mut ledger = serde_json::to_value(state).map_err(std::io::Error::other)?;
     // The ledger is committed: no credential of a recorded `nuget.config`
     // goes to disk, whichever build recorded it.
     super::nuget_feed::redact_ledger(&mut ledger);
     super::ledger_snapshots::encode(&mut ledger);
-    Ok(ledger)
+    Ok(OnDiskLedger::Prepared(ledger))
 }
 
 /// The bytes [`write_json_ledger`] writes for a captured ledger.
@@ -1904,6 +1916,10 @@ mod tests {
         state
             .entries
             .insert("pkg:npm/lodash@4.17.21".into(), sample_entry());
+        assert!(matches!(
+            ledger_value(&state).unwrap(),
+            OnDiskLedger::Plain(std::borrow::Cow::Borrowed(_))
+        ));
         save_state(tmp.path(), &state).await.unwrap();
         let mut expected = serde_json::to_vec_pretty(&state).unwrap();
         expected.push(b'\n');
@@ -1923,6 +1939,23 @@ mod tests {
         bytes.push(b'\n');
         std::fs::write(tmp.path().join(VENDOR_STATE_REL), &bytes).unwrap();
         assert_eq!(load_state(tmp.path()).await.unwrap(), legacy);
+    }
+
+    #[test]
+    fn even_a_short_nuget_record_in_an_unrelated_entry_is_redacted() {
+        let mut entry = sample_entry();
+        let mut config = entry.wiring[0].clone();
+        config.kind = super::super::nuget_feed::CONFIG_SOURCE_WIRING_KIND.into();
+        config.file = "nuget.config".into();
+        config.original = Some(serde_json::json!(
+            r#"<configuration><packageSourceCredentials><feed><add key="ClearTextPassword" value="test-secret" /></feed></packageSourceCredentials></configuration>"#
+        ));
+        entry.wiring.push(config);
+        let mut state = VendorState::new();
+        state.entries.insert(entry.base_purl.clone(), entry);
+        let json = serde_json::to_string(&ledger_value(&state).unwrap()).unwrap();
+        assert!(!json.contains("test-secret"));
+        assert!(json.contains("socket-patch:redacted"));
     }
 
     fn composer_entry(base_purl: &str) -> VendorEntry {
