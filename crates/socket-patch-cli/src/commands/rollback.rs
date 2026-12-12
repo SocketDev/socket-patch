@@ -3844,6 +3844,11 @@ pub(crate) async fn rollback_patches_inner(
     let mut missing_blobs: HashSet<String> = HashSet::new();
     let mut blob_gated_purls = HashSet::new();
     if !absent_blobs.is_empty() {
+        let mut require = |purl, info: &PatchFileInfo| {
+            missing_blobs.insert(info.before_hash.clone());
+            blob_gated_purls.insert(purl);
+        };
+        let mut unresolved = HashMap::new();
         for (purl, patch) in &gate_manifest.patches {
             let mut files = patch
                 .files
@@ -3869,18 +3874,36 @@ pub(crate) async fn rollback_patches_inner(
             // One patched copy proves a fetch is needed for this file.
             // A negative answer needs every copy, including store peers
             // that may have drifted independently of their importer.
-            let peers = tokio::sync::OnceCell::new();
             for (file, info) in files {
-                let mut needed = copy_needs_blob(purl, pkg_paths, file, info, &blobs_path).await;
-                if !needed && purl.starts_with("pkg:npm/") {
-                    let paths = peers
-                        .get_or_init(|| rollback_store_peers(common, pkg_paths))
-                        .await;
-                    needed = copy_needs_blob(purl, paths, file, info, &blobs_path).await;
+                if copy_needs_blob(purl, pkg_paths, file, info, &blobs_path).await {
+                    require(purl.as_str(), info);
+                } else if purl.starts_with("pkg:npm/") {
+                    unresolved
+                        .entry(purl.as_str())
+                        .or_insert_with(Vec::new)
+                        .push((file, info));
                 }
-                if needed {
-                    missing_blobs.insert(info.before_hash.clone());
-                    blob_gated_purls.insert(purl.as_str());
+            }
+        }
+
+        let primaries = unresolved
+            .keys()
+            .map(|&purl| {
+                all_packages_multi
+                    .remove_entry(purl)
+                    .expect("only discovered npm copies need peer probes")
+            })
+            .collect();
+        let peers = socket_patch_core::crawlers::npm_crawler::rollback_store_peers(
+            common.read_scope(),
+            primaries,
+        )
+        .await;
+        for (purl, files) in unresolved {
+            let paths = &peers[purl];
+            for (file, info) in files {
+                if copy_needs_blob(purl, paths, file, info, &blobs_path).await {
+                    require(purl, info);
                 }
             }
         }
@@ -4528,19 +4551,6 @@ async fn copy_needs_blob(
         }
     }
     false
-}
-
-async fn rollback_store_peers(common: &GlobalArgs, paths: &[PathBuf]) -> Vec<PathBuf> {
-    use socket_patch_core::crawlers::npm_crawler::find_store_peer_variant_copies;
-    let mut peers = Vec::new();
-    for path in paths {
-        for peer in find_store_peer_variant_copies(common.read_scope(), path).await {
-            if !paths.contains(&peer) && !peers.contains(&peer) {
-                peers.push(peer);
-            }
-        }
-    }
-    peers
 }
 
 /// The key `file` of a Maven record as it is joined onto `dir`: a Gradle
