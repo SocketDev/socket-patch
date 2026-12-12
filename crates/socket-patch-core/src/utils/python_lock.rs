@@ -947,7 +947,7 @@ fn finish_metadata_completion(
 /// Everything [`rewrite_python_lock`] decides before it mutates the
 /// document: every refusal (`Err`) and every not-applicable (`None`) is
 /// settled here, so a plan that exists always rewrites.
-struct PythonLockPlan {
+pub(crate) struct PythonLockPlan {
     pep751: bool,
     legacy: bool,
     collection: &'static str,
@@ -958,7 +958,18 @@ struct PythonLockPlan {
     legacy_artifact_tables: bool,
 }
 
-fn plan_python_lock_rewrite(
+impl PythonLockPlan {
+    /// The entry is in a uv 0.2 `[[distribution]]` lock with inline
+    /// artifacts (uv 0.2.6–0.2.34), the releases that can apply an
+    /// `exclude-newer` cutoff (see [`sets_exclude_newer`]).
+    pub(crate) fn distribution_inline_artifacts(&self) -> bool {
+        self.legacy && !self.legacy_artifact_tables
+    }
+}
+
+/// Check whether a dependency can be rewritten without editing or
+/// rendering the lock. Use the same plan for probes and actual writes.
+pub(crate) fn plan_python_lock_rewrite(
     document: &DocumentMut,
     name: &str,
     version: &str,
@@ -1119,18 +1130,6 @@ pub(crate) struct PythonLockSession {
     document: Result<DocumentMut, String>,
 }
 
-/// A dep [`PythonLockSession::plan`] settled as rewritable.
-pub(crate) struct PlannedPythonLockRewrite(PythonLockPlan);
-
-impl PlannedPythonLockRewrite {
-    /// The entry is in a uv 0.2 `[[distribution]]` lock with inline
-    /// artifacts (uv 0.2.6–0.2.34), the releases that can apply an
-    /// `exclude-newer` cutoff (see [`sets_exclude_newer`]).
-    pub(crate) fn distribution_inline_artifacts(&self) -> bool {
-        self.0.legacy && !self.0.legacy_artifact_tables
-    }
-}
-
 impl PythonLockSession {
     pub(crate) fn new(text: &str) -> Self {
         Self {
@@ -1152,10 +1151,9 @@ impl PythonLockSession {
         name: &str,
         version: &str,
         artifact: ArtifactSource<'_>,
-    ) -> Result<Option<PlannedPythonLockRewrite>, String> {
+    ) -> Result<Option<PythonLockPlan>, String> {
         let document = self.document.as_ref().map_err(String::clone)?;
-        Ok(plan_python_lock_rewrite(document, name, version, artifact)?
-            .map(PlannedPythonLockRewrite))
+        plan_python_lock_rewrite(document, name, version, artifact)
     }
 
     /// [`check_python_lock_source_scope`] on the current rendering.
@@ -1174,7 +1172,7 @@ impl PythonLockSession {
     pub(crate) fn rewrite(
         &mut self,
         text: &str,
-        plan: PlannedPythonLockRewrite,
+        plan: PythonLockPlan,
         name: &str,
         version: &str,
         artifact: ArtifactSource<'_>,
@@ -1187,7 +1185,7 @@ impl PythonLockSession {
             .as_mut()
             .expect("a planned rewrite has a parsed document");
         let completion = prepare_metadata_completion(document, project, name, wheel_metadata)?;
-        apply_python_lock_plan(document, plan.0, version, artifact, sha256);
+        apply_python_lock_plan(document, plan, version, artifact, sha256);
         if let Some(completion) = completion {
             finish_metadata_completion(document, completion, version, artifact);
         }
