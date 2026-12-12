@@ -8,6 +8,9 @@
 //! `formats/pnpm/mod.rs`).
 
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use crate::formats::text::strip_bom;
 
@@ -108,13 +111,21 @@ pub enum PnpmDocument {
 /// cannot hide entries by adding documents, since each one is read. CRLF
 /// reads like LF.
 pub(crate) fn documents(content: &str) -> Vec<(Range<usize>, PnpmDocument)> {
+    // Search for the literal prefix in bulk. Only the first line (which
+    // may have a BOM) and lines starting with `---` can be separators.
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new("\n---").unwrap());
+    let starts = std::iter::once(0).chain(PREFIX.find_iter(content).map(|m| m.start() + 1));
+
     // Each span, and whether a `---` line closes it.
     let mut spans = Vec::new();
     let mut start = 0;
-    let mut offset = 0;
-    for (i, line) in content.split_inclusive('\n').enumerate() {
+    for offset in starts {
+        let line = content[offset..]
+            .split_inclusive('\n')
+            .next()
+            .unwrap_or_default();
         let text = line.trim_end_matches(['\r', '\n']);
-        let text = if i == 0 { strip_bom(text) } else { text };
+        let text = if offset == 0 { strip_bom(text) } else { text };
         if text
             .strip_prefix("---")
             .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
@@ -122,7 +133,9 @@ pub(crate) fn documents(content: &str) -> Vec<(Range<usize>, PnpmDocument)> {
             spans.push((start..offset, true));
             start = offset + line.len();
         }
-        offset += line.len();
+    }
+    if spans.is_empty() {
+        return vec![(0..content.len(), PnpmDocument::Project)];
     }
     spans.push((start..content.len(), false));
     spans.retain(|(span, _)| {
@@ -515,6 +528,22 @@ pub(crate) fn resolution<'a>(entry: &Entry<'a>) -> Option<Resolution<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_spans_keep_only_whole_column_zero_markers_out_of_the_text() {
+        let env = "importers:\r\n  .:\r\n    configDependencies: {}\r\n";
+        let project = "name: café---\r\n  ---\r\n---suffix: x\r\n\u{feff}---\r\n";
+        let lock = format!("\u{feff}---\r\n{env}---\t# project\r\n{project}---\n---");
+        let docs: Vec<_> = documents(&lock)
+            .into_iter()
+            .map(|(span, kind)| (&lock[span], kind))
+            .collect();
+        assert_eq!(
+            docs,
+            [(env, PnpmDocument::Env), (project, PnpmDocument::Project)]
+        );
+        assert_eq!(project_documents(&lock), [project]);
+    }
 
     /// `entry_bundled` of a lock whose first packages entry ends in `field`.
     fn assert_bundled(field: &str, expected: Option<Bundled<'_>>) {
