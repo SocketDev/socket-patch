@@ -38,6 +38,7 @@
 //!
 //! Pure text in, answers out; the callers own the reads and writes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::lines::{
@@ -234,7 +235,28 @@ pub(crate) fn holds_route(text: &str, owned: &Owned) -> bool {
     names_a_route(text) && OverrideLock::parse(text, owned).is_ok_and(|lock| lock.holds_route())
 }
 
+/// Every `packages:` key recognized by [`OverrideLock::aliased`] spells
+/// `name@socket…:version` literally, even inside quotes.
+pub(crate) fn may_key_route(text: &str) -> bool {
+    text.contains("@socket")
+}
+
 impl OverrideLock {
+    /// Skip locks with no possible cleanup. Even an empty `overrides:`
+    /// section can change when a workspace leaves the route. A lock we
+    /// cannot read that still names a route blocks the whole cleanup.
+    pub(crate) fn for_cleanup(text: &str, owned: &Owned) -> Result<Option<Self>, String> {
+        let named = names_a_route(text);
+        if !named && !may_key_route(text) && !text.contains("overrides:") {
+            return Ok(None);
+        }
+        match Self::parse(text, owned) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(why) if named => Err(why),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Read a lock for the override edits; `owned` says which registries
     /// its keys may name are hosted mode's. `Err` completes "the lock …"
     /// with why it is not one these edits were captured against.
@@ -245,9 +267,9 @@ impl OverrideLock {
             LineEndings::Mixed => return Err("mixes CRLF and LF line endings".to_string()),
         };
         let lf = if crlf {
-            text.replace("\r\n", "\n")
+            Cow::Owned(text.replace("\r\n", "\n"))
         } else {
-            text.to_string()
+            Cow::Borrowed(text)
         };
         let (prefix, project) = split_project_document(&lf)?;
         if lock_version_major(project) != Some(9) {
@@ -815,39 +837,27 @@ impl OverrideLock {
         }
     }
 
-    /// Take the overrides of ours `keep` does not pick out of the
-    /// `overrides:` section, and add or rewrite none: what is left of a
-    /// route follows what the locks still hold.
-    pub(crate) fn prune_overrides(&mut self, keep: &dyn Fn(&HostedOverride) -> bool) {
-        let kept: Vec<HostedOverride> = self
-            .routed_overrides()
-            .into_iter()
-            .filter(|pin| keep(pin))
-            .collect();
-        if kept.len() != self.routed_overrides().len() {
-            let Some((start, end)) = section_bounds(&self.lines, "overrides") else {
-                return;
-            };
-            let stays = |line: &String| {
-                parse_key_line(line, 2)
-                    .and_then(|(key, _, rest)| self.owned.route(key, unquote_value(rest)))
-                    .is_none_or(|pin| kept.contains(&pin))
-            };
-            let rest: Vec<String> = self.lines[start + 1..end]
-                .iter()
-                .filter(|line| stays(line))
-                .cloned()
-                .collect();
-            let rebuilt: Vec<String> = if rest.iter().all(|line| line.is_empty()) {
-                Vec::new()
-            } else {
-                std::iter::once("overrides:".to_string())
-                    .chain(rest)
-                    .collect()
-            };
-            self.lines.splice(start..end, rebuilt);
-            self.changed = true;
+    /// Drop overrides of ours whose `name@version` no lock routes.
+    pub(crate) fn prune_overrides(&mut self, keep: &BTreeSet<String>) {
+        let Some((start, end)) = section_bounds(&self.lines, "overrides") else {
+            return;
+        };
+        let removed = self
+            .lines
+            .extract_if(start + 1..end, |line| {
+                parse_key_line(line, 2).is_some_and(|(key, _, rest)| {
+                    !keep.contains(key) && self.owned.route(key, unquote_value(rest)).is_some()
+                })
+            })
+            .count();
+        if removed == 0 {
+            return;
         }
+        let end = end - removed;
+        if self.lines[start + 1..end].iter().all(String::is_empty) {
+            self.lines.drain(start..end);
+        }
+        self.changed = true;
     }
 
     /// Settle what the renames leave behind: the `version:` line of each
@@ -1169,6 +1179,34 @@ mod tests {
         let scoped = "lockfileVersion: '9.0'\n\npackages:\n\n  '@socketsecurity/lib@1.0.0':\n    \
                       resolution: {integrity: sha512-A==}\n";
         assert!(!holds_route(scoped, &owned));
+    }
+
+    #[test]
+    fn cleanup_preserves_ambiguous_routes_and_unrelated_overrides() {
+        let owned = Owned::default();
+        let read = |text| OverrideLock::for_cleanup(text, &owned);
+        let version = "lockfileVersion: '9.0'\n";
+        assert!(read(version).unwrap().is_none());
+        // Even a reference alone makes an unreadable lock block cleanup.
+        assert!(read("lockfileVersion: '6.0'\n  x: socket-12345678:1\n").is_err());
+
+        let user = "  other@1: registry:1\n";
+        let kept = "  'x@1': 'socket-12345678:x@1'\n";
+        let lock =
+            format!("{version}overrides:\n{user}  y@2: socket-12345678:2\n{kept}\nsettings:\n");
+        let mut lock = read(&lock).unwrap().unwrap();
+        lock.prune_overrides(&BTreeSet::from(["x@1".to_string()]));
+        assert_eq!(
+            lock.render().unwrap(),
+            format!("{version}overrides:\n{user}{kept}\nsettings:\n")
+        );
+
+        // Leaving a workspace route can remove even an empty section.
+        let mut empty = read(&format!("{version}overrides:\n\nsettings:\n"))
+            .unwrap()
+            .unwrap();
+        empty.set_overrides(&[]);
+        assert_eq!(empty.render().unwrap(), format!("{version}settings:\n"));
     }
 
     fn pin_of<'p>(patch: &'p Patch, alias: &'p str) -> AliasPin<'p> {
