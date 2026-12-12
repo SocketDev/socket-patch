@@ -6499,30 +6499,18 @@ pub(crate) async fn run_vendor_gc(
                 out.dropped_reverted.push(purl);
                 continue;
             }
-            let entry = state.entries.get(&purl).cloned().expect("listed above");
-            let mut outcome = dispatch_revert_one(&entry, &common.cwd, false).await;
+            let entry = state.entries.get(&purl).expect("listed above");
+            let mut outcome = dispatch_revert_one(entry, &common.cwd, false).await;
             // The patch left the manifest while the package stays locked:
             // the restored lock pins the version the vendored build is
             // installed as, which pip, PDM, uv and Pipenv keep (#477), and a
             // patched gem archive in Bundler's cache installs again (#1594).
             if outcome.success && !outcome.kept_artifact {
-                crate::commands::pypi_reinstall::push_vendor_advisory(
-                    &common.cwd,
+                crate::commands::vendored_backend::push_revert_advisories(
+                    common,
                     &purl,
-                    entry.flavor.as_deref(),
-                    &entry
-                        .wiring
-                        .iter()
-                        .map(|w| w.file.clone())
-                        .collect::<Vec<_>>(),
-                    &mut outcome.warnings,
-                )
-                .await;
-                crate::commands::vendored_backend::push_gem_stale_cache(
-                    &common.cwd,
-                    &entry.ecosystem,
-                    &entry.base_purl,
-                    common.offline,
+                    entry,
+                    dry_run,
                     &mut outcome.warnings,
                 )
                 .await;
@@ -6545,32 +6533,30 @@ pub(crate) async fn run_vendor_gc(
     // (a) left it, before (b) reverts anything: a revert rewrites locks,
     // and the entries still to judge must not see a half-pruned state.
     let mut manifest_dirty = false;
-    let candidates: Vec<String> = state
+    let mut candidates = state
         .entries
         .iter()
         .filter(|(purl, entry)| {
             ecosystem_in_scope(common, &entry.ecosystem) && !handled_by_a.contains(*purl)
         })
-        .map(|(purl, _)| purl.clone())
-        .collect();
+        .peekable();
     let mut unused: Vec<String> = Vec::new();
-    if !candidates.is_empty() {
+    if candidates.peek().is_some() {
         let discovery = crate::commands::discover_wiring(common, &common.cwd).await;
-        for purl in candidates {
-            let entry = state.entries.get(&purl).expect("listed above");
+        for (purl, entry) in candidates {
             // In use, or cannot determine — keep.
             if discovery.vendor_entry_in_use(&common.cwd, entry).await == Some(false) {
-                unused.push(purl);
+                unused.push(purl.clone());
             }
         }
     }
     for purl in unused {
-        let entry = state.entries.get(&purl).cloned().expect("listed above");
         if dry_run {
             out.unused_reverted.push(purl);
             continue;
         }
-        let outcome = dispatch_revert_one(&entry, &common.cwd, false).await;
+        let entry = state.entries.get(&purl).expect("listed above");
+        let outcome = dispatch_revert_one(entry, &common.cwd, false).await;
         out.take_advisories(&outcome);
         // A kept artifact, same gate as (a) — and the purl's manifest
         // records must survive too: pruning them would make the next
@@ -6579,14 +6565,14 @@ pub(crate) async fn run_vendor_gc(
         if out.note_unreclaimed(&purl, &outcome) {
             continue;
         }
-        state.entries.remove(&purl);
-        ledger_dirty = true;
         if let Some(m) = manifest.as_mut() {
-            for k in unused_vendored_manifest_keys(&m.patches, &purl, &entry) {
+            for k in unused_vendored_manifest_keys(&m.patches, &purl, entry) {
                 m.patches.remove(&k);
                 manifest_dirty = true;
             }
         }
+        state.entries.remove(&purl);
+        ledger_dirty = true;
         out.unused_reverted.push(purl);
     }
 

@@ -17,7 +17,8 @@ use std::path::Path;
 
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
 use socket_patch_core::vendor::{
-    save_state, RevertOpts, RevertOutcome, VendorServiceConfig, VendorState, VendorWarning,
+    save_state, RevertOpts, RevertOutcome, VendorEntry, VendorServiceConfig, VendorState,
+    VendorWarning,
 };
 
 use crate::args::GlobalArgs;
@@ -181,7 +182,7 @@ impl<'a> VendoredBackend<'a> {
         // or not: what proves an installed copy unpatched (#2214).
         let mut gem_ledger_records = std::collections::BTreeMap::new();
         for key in keys {
-            let Some(entry) = state.entries.get(key).cloned() else {
+            let Some(mut entry) = state.entries.get(key) else {
                 out.push(RevertedEntry {
                     key: key.clone(),
                     flavor: None,
@@ -192,10 +193,9 @@ impl<'a> VendoredBackend<'a> {
                 });
                 continue;
             };
-            let flavor = entry.flavor.clone();
-            let wiring_files: Vec<String> = entry.wiring.iter().map(|w| w.file.clone()).collect();
             let root = &self.common.cwd;
-            let outcome = dispatch_revert_one_opts(&entry, root, opts).await;
+            let outcome = dispatch_revert_one_opts(entry, root, opts).await;
+            let removed;
             let step = if !outcome.success {
                 VendorRevertStep::Failed(outcome.error.unwrap_or_else(|| "unknown error".into()))
             } else if outcome.kept_artifact {
@@ -205,7 +205,9 @@ impl<'a> VendoredBackend<'a> {
             } else if opts.keep_artifact {
                 VendorRevertStep::Preserved
             } else {
-                state.entries.remove(key);
+                // The advisories still need the entry after the save.
+                removed = state.entries.remove(key).expect("entry found above");
+                entry = &removed;
                 match save_state(root, state).await {
                     Ok(()) => VendorRevertStep::Reverted,
                     Err(e) => VendorRevertStep::LedgerWriteFailed(e.to_string()),
@@ -217,44 +219,21 @@ impl<'a> VendoredBackend<'a> {
                 VendorRevertStep::Failed(_) | VendorRevertStep::LedgerWriteFailed(_)
             );
             let dry = matches!(step, VendorRevertStep::WouldRevert);
-            // The wiring is back on the registry while the installed tree
-            // may still hold the vendored build, which pip, PDM, uv and
-            // Pipenv keep through a plain sync: name the reinstall.
             if dry || step.unwired() {
-                crate::commands::pypi_reinstall::push_vendor_advisory(
-                    root,
-                    key,
-                    flavor.as_deref(),
-                    &wiring_files,
-                    &mut warnings,
-                )
-                .await;
-                // A dry run reads the still-vendored lock, whose bare
-                // CHECKSUMS entry can't judge the archive: the wet run
-                // names it.
-                if !dry {
-                    push_gem_stale_cache(
-                        root,
-                        &entry.ecosystem,
-                        &entry.base_purl,
-                        self.common.offline,
-                        &mut warnings,
-                    )
-                    .await;
-                    if is_gem(&entry.ecosystem) {
-                        unwound_gems.push((out.len(), entry.base_purl.clone()));
-                        if let Some(record) = &entry.record {
-                            gem_ledger_records.insert(entry.base_purl.clone(), record.clone());
-                            if entry.detached {
-                                gem_records.insert(entry.base_purl.clone(), record.clone());
-                            }
+                push_revert_advisories(&self.common, key, entry, dry, &mut warnings).await;
+                if !dry && is_gem(&entry.ecosystem) {
+                    unwound_gems.push((out.len(), entry.base_purl.clone()));
+                    if let Some(record) = &entry.record {
+                        gem_ledger_records.insert(entry.base_purl.clone(), record.clone());
+                        if entry.detached {
+                            gem_records.insert(entry.base_purl.clone(), record.clone());
                         }
                     }
                 }
             }
             out.push(RevertedEntry {
                 key: key.clone(),
-                flavor,
+                flavor: entry.flavor.clone(),
                 warnings,
                 progress: Vec::new(),
                 gem_install_upstream: false,
@@ -410,25 +389,26 @@ fn is_gem(ecosystem: &str) -> bool {
     socket_patch_core::vendor::jvm::layout::ledger_ecosystem(ecosystem) == "gem"
 }
 
-/// Name each patched `<name>-<version>[-<platform>].gem` left in Bundler's
-/// cache dir once the vendored ledger entry of `ecosystem` for `base_purl`
-/// is unwired: a
-/// `bundle cache` taken while a hosted pin was live keeps it there through
-/// the takeover, and bundler installs from it again once the lock is back
-/// on upstream. The hosted unwind raises the same warning.
-pub(crate) async fn push_gem_stale_cache(
-    root: &Path,
-    ecosystem: &str,
-    base_purl: &str,
-    offline: bool,
+/// An unwired package can still have a patched build installed in Python
+/// or a patched archive in Bundler's cache. Prune and revert report both.
+pub(crate) async fn push_revert_advisories(
+    common: &GlobalArgs,
+    key: &str,
+    entry: &VendorEntry,
+    dry: bool,
     warnings: &mut Vec<VendorWarning>,
 ) {
-    if !is_gem(ecosystem) {
+    crate::commands::pypi_reinstall::push_vendor_advisory(&common.cwd, key, entry, warnings).await;
+    // A dry run reads the still-vendored lock, whose bare CHECKSUMS entry
+    // cannot tell whether Bundler would install a patched archive again.
+    if dry || !is_gem(&entry.ecosystem) {
         return;
     }
     for (code, detail) in
         socket_patch_core::patch::redirect::upstream::gem_stale_cache_after_unwind(
-            root, base_purl, offline,
+            &common.cwd,
+            &entry.base_purl,
+            common.offline,
         )
         .await
     {
