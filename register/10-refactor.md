@@ -3,7 +3,7 @@
 
 [agent] From `register/10-refactor.md` on `arch-audit/ledger`.
 
-_Updated 2026-12-12 · 193 charter runs · `main` at c93ae85._
+_Updated 2026-12-12 · 194 charter runs · `main` at c93ae85._
 
 ### In flight
 | PR | Issue | State |
@@ -25,7 +25,7 @@ _Updated 2026-12-12 · 193 charter runs · `main` at c93ae85._
 ### Leads
 | ID | Problem | Where | Status |
 |---|---|---|---|
-| 227 leads, L01 to L597 | — | in the entries | rejected (224) or already fixed (L05, L11, L12) |
+| 230 leads, L01 to L604 | — | in the entries | rejected (227) or already fixed (L05, L11, L12) |
 | 29 leads, L04 to L459, and #2448 | — | named in the PRs | fixed (22 PRs, #2261 to #2638) |
 | L450, L523, #2551 | — | #2610, #2652, #2551 | in PR #2656, #2660, #2661 |
 | L532 | the 5.4 / 6.0 writer rewrites a formatted entry each run | entry 12-11 01Z | to verify after #2661, then file |
@@ -34,12 +34,12 @@ _Updated 2026-12-12 · 193 charter runs · `main` at c93ae85._
 | 63 leads, L08 to L592 | — | in the entries | out of charter; L09, L15, L26, L31, L87, L110, L112, L541 need a decision; the contract allows L27 to L29, L32, L35, L45. L130, L131: #2419 |
 | other leads, L06 to L601 | — | in the issues | filed #2259 to #2719; L22: #1910: in Next PR |
 
-Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter. Fixed by others: #2614, L471, #2548. All open at 12-12 03Z seen.
+Issues: #1910 fixed in part (#2246, #2261); #1014, #1963, #717, #815 closed as false; 7 confirmed (in Next PR); 41 more out of charter. Fixed by others: #2614, L471, #2548. All open at 12-12 05Z seen.
 
 ### Areas examined
 | Area | Date | `main` | Found |
 |---|---|---|---|
-| agent undo, prune, broken inputs, plain output; `--json`, `--silent`; hosted on 20 tools (undo, 7 registries, opt-outs, lock shapes), vendored 8; patch API failing, proxies, block pages; newer patches, patch ranking, tiers, withdrawn pins, lock pins; gems: native, refresh, added files, platform records, Gemfile readers, `gemspec`, `gems.rb`, lock sections, leftover copies, cache; VEX flags, product detection, PURLs, `--grype-config`, `--vex` after a failure; lock, drift flags, orders (berry, vlt), `--preserve-state`; pnpm route cleanup, build approvals, overrides per reader, 10 maps, lock off, 7 and 8 locks, env doc; Go: env, directives, crawl scope, stale records, `go.mod` edits, readers, pseudo-versions; prune across scopes, caches, unread locks, absent ecosystems; npm 12 `allowScripts` per policy layer, install strategy; berry entry fields, mirror undo, its checksum check per registry document, its remedy, yarn 4.0 to 4.19; a bundled copy after a production install on 4 tools and in the hosted and vendored totals; a dev or optional dependency left out by one (git, URL, archive, alias, a dev requirements file, an `os` gate) on 11 tools; a Prettier-formatted `pnpm-lock.yaml`, both modes, pnpm 7, 8, 11; a key-line map's quote, `type`, `key:value`; a git or URL copy, a credential in its URL, on 8 tools, agent and vendored; the patch mirror, 20 tools; in-memory path selection, settings above a nested root; the berry prune per `node-gyp` release; a Composer copy at commit; ports: Composer's version and `preferred-install`, wheel ids, npm ranges, Maven's pom properties, settings profiles and selection, `socket.yml` path lists, NuGet's hash, entry names and version, Bun's binary lock, sbt's project definitions, scopes, stale remedy | 11-25 to 12-12 | 332b3e8 to c93ae85 | PRs, issues; rest clean |
+| agent undo, prune, broken inputs, plain output; `--json`, `--silent`; hosted on 20 tools (undo, 7 registries, opt-outs, lock shapes), vendored 8; patch API failing, proxies, block pages; newer patches, patch ranking, tiers, withdrawn pins, lock pins; gems: native, refresh, added files, platform records, Gemfile readers, `gemspec`, `gems.rb`, lock sections, leftover copies, cache; VEX flags, product detection, PURLs, `--grype-config`, `--vex` after a failure; lock, drift flags, orders (berry, vlt), `--preserve-state`; pnpm route cleanup, build approvals, overrides per reader, 10 maps, lock off, 7 and 8 locks, env doc; Go: env, directives, crawl scope, stale records, `go.mod` edits, readers, pseudo-versions, vendor copy rule; prune across scopes, caches, unread locks, absent ecosystems; npm 12 `allowScripts` per policy layer, install strategy; berry entry fields, mirror undo, its checksum check per registry document, its remedy, yarn 4.0 to 4.19; a bundled copy after a production install on 4 tools and in the hosted and vendored totals; a dev or optional dependency left out by one (git, URL, archive, alias, a dev requirements file, an `os` gate) on 11 tools; a Prettier-formatted `pnpm-lock.yaml`; key-line maps; a git or URL copy, a credential in its URL, on 8 tools, agent and vendored; the patch mirror, 20 tools; in-memory path selection, settings above a nested root; the berry prune; a Composer copy at commit; ports: Composer's version and `preferred-install`, wheel ids, npm ranges, Maven's pom properties, settings profiles and selection, `socket.yml` path lists, NuGet's hash, entry names and version, Bun's binary and text lock, sbt's project definitions, scopes, stale remedy; 15 guard mutants (Composer, Bun, Go vendor) | 11-25 to 12-12 | 332b3e8 to c93ae85 | PRs, issues; rest clean |
 
 ### Notes
 - Build: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`, one core test build at once, no `CARGO_TARGET_DIR`.
