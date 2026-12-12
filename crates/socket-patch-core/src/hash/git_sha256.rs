@@ -83,7 +83,11 @@ pub(crate) fn compute_git_sha256_from_std_reader<R: std::io::Read>(
     let mut buf = [0u8; 8192];
     let mut total: u64 = 0;
     loop {
-        let n = reader.read(&mut buf)?;
+        // Match tokio's file reads when a signal interrupts the syscall.
+        let n = match reader.read(&mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if n == 0 {
             break;
         }
@@ -357,13 +361,30 @@ mod tests {
         );
     }
 
-    /// The blocking twin refuses the same size/stream disagreements as
-    /// [`compute_git_sha256_from_reader`], with the same error kind and the
-    /// same message. Its one caller passes the open handle's fstat size, so
-    /// these fire when a file is truncated or grows between the stat and the
-    /// read — the race the guards exist for — and the digest they refuse to
-    /// return would belong to no real Git object. Asserted against the async
-    /// twin so the two cannot drift.
+    #[test]
+    fn std_reader_resumes_after_an_interrupted_read() {
+        struct InterruptedOnce(u8);
+        impl io::Read for InterruptedOnce {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 | 3 => {
+                        buf[0] = self.0;
+                        Ok(1)
+                    }
+                    2 => Err(io::ErrorKind::Interrupted.into()),
+                    _ => Ok(0),
+                }
+            }
+        }
+        assert_eq!(
+            compute_git_sha256_from_std_reader(2, InterruptedOnce(0)).unwrap(),
+            compute_git_sha256_from_bytes(&[1, 3])
+        );
+    }
+
+    /// A file can grow or shrink after its size is measured. Both
+    /// readers must refuse the same streams with the same errors.
     #[tokio::test]
     async fn test_std_reader_refuses_a_size_that_disagrees_with_the_stream() {
         let body = b"exactly-this-many-bytes";

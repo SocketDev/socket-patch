@@ -1,43 +1,26 @@
 use std::path::Path;
 
-use crate::hash::git_sha256::{compute_git_sha256_from_reader, compute_git_sha256_from_std_reader};
-use crate::utils::fs::{open_regular_file, open_regular_file_sync};
+use crate::hash::git_sha256::compute_git_sha256_from_std_reader;
+use crate::utils::fs::{asyncify, open_regular_file_sync};
 
 /// Compute Git-compatible SHA256 hash of file contents using streaming.
 ///
-/// Opens the file *once* via [`open_regular_file`] (non-blocking on Unix,
-/// regular files only — see its docs for the FIFO/special-file rationale) and
-/// derives the size from that open handle (an `fstat`), then streams the same
-/// handle through the hasher without loading the entire file into memory.
-///
-/// Deriving the size from the open file descriptor — rather than `stat`-ing the
-/// path separately and then re-opening it — is what makes this safe under
-/// concurrent mutation. The patch engine hashes files that other processes (or
-/// an attacker) may rename/replace at any moment. If we measured the size of
-/// one path resolution and read the bytes of another, a swap to a *same-sized*
-/// file would slip past the size-mismatch guard in
-/// [`compute_git_sha256_from_reader`] and produce a hash whose Git header (the
-/// size) and body came from different inodes. Reading both from the same `fd`
-/// makes that impossible.
+/// Open, read and hash in one blocking task so a large file does not
+/// schedule a new task for each buffer.
 pub(crate) async fn compute_file_git_sha256(
     filepath: impl AsRef<Path>,
 ) -> Result<String, std::io::Error> {
-    let (file, metadata) = open_regular_file(filepath.as_ref()).await?;
-
-    // Size comes from the open handle (fstat), so it and the bytes we hash are
-    // guaranteed to refer to the same inode even if the path is replaced.
-    let file_size = metadata.len();
-    let reader = tokio::io::BufReader::new(file);
-
-    compute_git_sha256_from_reader(file_size, reader).await
+    let path = filepath.as_ref().to_path_buf();
+    asyncify(move || compute_file_git_sha256_sync(&path)).await
 }
 
-/// Blocking twin of [`compute_file_git_sha256`] for callers that hash a
-/// batch of files in one blocking-pool task: the same FIFO-safe single
-/// open, handle-derived size and streaming hash.
+/// [`open_regular_file_sync`] rejects special files and opens FIFOs
+/// without blocking on Unix. Take both the Git header size and the
+/// bytes from this one handle. A concurrent rename cannot substitute a
+/// different file of the same size, and the reader rejects size changes.
 pub(crate) fn compute_file_git_sha256_sync(filepath: &Path) -> Result<String, std::io::Error> {
     let (file, metadata) = open_regular_file_sync(filepath)?;
-    compute_git_sha256_from_std_reader(metadata.len(), std::io::BufReader::new(file))
+    compute_git_sha256_from_std_reader(metadata.len(), file)
 }
 
 #[cfg(test)]
