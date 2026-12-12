@@ -183,9 +183,12 @@ fn effective_batch_size(requested: Option<usize>, use_public_proxy: bool) -> usi
 
 /// Serialized length of one `{"purl":…}` component of the batch body,
 /// exactly as `serde_json` writes it (quotes and escapes included).
-fn batch_component_bytes(purl: &str) -> usize {
+fn batch_component_bytes(purl: &str, buffer: &mut Vec<u8>) -> usize {
     // `{"purl":` + the JSON string + `}`.
-    8 + serde_json::to_string(purl).map_or(purl.len() + 2, |s| s.len()) + 1
+    buffer.clear();
+    let json_len =
+        serde_json::to_writer(&mut *buffer, purl).map_or(purl.len() + 2, |_| buffer.len());
+    8 + json_len + 1
 }
 
 /// Split `purls` into consecutive batch chunks of at most `batch_size`
@@ -203,15 +206,17 @@ fn batch_chunks(purls: &[String], batch_size: usize, max_body_bytes: usize) -> V
     let mut chunks = Vec::with_capacity(purls.len().div_ceil(batch_size));
     let mut start = 0usize;
     let mut body = ENVELOPE;
+    let mut buffer = Vec::new();
     for (i, purl) in purls.iter().enumerate() {
         let count = i - start;
-        let item = batch_component_bytes(purl) + usize::from(count > 0);
-        if count > 0 && (count == batch_size || body + item > max_body_bytes) {
+        let item = batch_component_bytes(purl, &mut buffer);
+        let next_body = body + item + usize::from(count > 0);
+        if count > 0 && (count == batch_size || next_body > max_body_bytes) {
             chunks.push(&purls[start..i]);
             start = i;
-            body = ENVELOPE + batch_component_bytes(purl);
+            body = ENVELOPE + item;
         } else {
-            body += item;
+            body = next_body;
         }
     }
     if start < purls.len() {
@@ -1781,17 +1786,18 @@ async fn stop_half_restored(
 /// (or patches) of each ecosystem a scan found. An ecosystem with nothing
 /// has no entry; a purl of no known ecosystem is not counted.
 fn count_by_ecosystem<'a>(
-    counts: impl Iterator<Item = (&'a String, usize)>,
+    counts: impl Iterator<Item = (&'a str, usize)>,
 ) -> BTreeMap<String, usize> {
     let mut by_ecosystem = BTreeMap::new();
     for (purl, n) in counts {
         if let Some(ecosystem) = Ecosystem::from_purl(purl).filter(|_| n > 0) {
-            *by_ecosystem
-                .entry(ecosystem.cli_name().to_string())
-                .or_default() += n;
+            *by_ecosystem.entry(ecosystem.cli_name()).or_insert(0) += n;
         }
     }
     by_ecosystem
+        .into_iter()
+        .map(|(name, count)| (name.to_owned(), count))
+        .collect()
 }
 
 pub async fn run(args: ScanArgs) -> i32 {
@@ -2707,15 +2713,7 @@ async fn scan_project(
             layout_refusals.push((code.to_string(), detail));
         }
     }
-    // Supplement purls, captured for the path-scope filter below: their
-    // `path` fields are fabricated placeholders, so a path-scoped scan
-    // excludes them (with a counted warning) instead of glob-matching
-    // meaningless paths.
-    let mut supplement_purls: HashSet<String> = lockfile_only
-        .packages
-        .iter()
-        .map(|pkg| pkg.purl.clone())
-        .collect();
+    let first_supplement = all_crawled.len();
     all_crawled.extend(lockfile_only.packages);
     // The vendor ledger, loaded ONCE for the supplement, the key set below,
     // and update detection. Failure policies differ on purpose: the
@@ -2723,10 +2721,17 @@ async fn scan_project(
     // prune), the key set degrades to empty (fail-open).
     let vendor_state = &ctx.loaded().await.vendor;
     let ledger_supplement = vendored_ledger_supplement(&ctx, &all_crawled, vendor_state).await;
-    for pkg in &ledger_supplement.packages {
-        supplement_purls.insert(pkg.purl.clone());
-    }
     all_crawled.extend(ledger_supplement.packages);
+    // Supplements have placeholder paths. Only path globs and nested
+    // project policy need to distinguish them from installed copies.
+    let supplement_purls = if !path_scope.is_empty() || policy.judges_nested_roots() {
+        all_crawled[first_supplement..]
+            .iter()
+            .map(|pkg| pkg.purl.clone())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     // Ledger entries whose dependency left the lock: not discovered (see
     // `vendored_ledger_supplement`). A pruning run reverts them in its GC;
     // every other run says how to.
@@ -2898,29 +2903,21 @@ async fn scan_project(
     );
     policy.set_recorded(update_manifest.as_deref());
 
-    // Filter by --ecosystems if provided
-    let filtered_crawled: Vec<_> = all_crawled
-        .into_iter()
-        .filter(|pkg| args.common.purl_ecosystem_selected(&pkg.purl))
-        .collect();
-
     let package_specs: Vec<&String> = args
         .packages
         .iter()
         .filter(|s| !s.trim().is_empty())
         .collect();
-    let filtered_crawled: Vec<_> = if package_specs.is_empty() {
-        filtered_crawled
-    } else {
-        filtered_crawled
-            .into_iter()
-            .filter(|pkg| {
-                package_specs
-                    .iter()
-                    .any(|spec| package_spec_matches(spec, &pkg.purl))
-            })
-            .collect()
-    };
+    let mut filtered_crawled: Vec<_> = all_crawled
+        .into_iter()
+        .filter(|pkg| {
+            args.common.purl_ecosystem_selected(&pkg.purl)
+                && (package_specs.is_empty()
+                    || package_specs
+                        .iter()
+                        .any(|spec| package_spec_matches(spec, &pkg.purl)))
+        })
+        .collect();
 
     // PATH scoping, strictly AFTER the `scanned_purls` capture. A purl is
     // in scope when ANY genuinely-crawled copy of it sits under a matching
@@ -2928,9 +2925,7 @@ async fn scan_project(
     // the walk meets: a pnpm workspace's root `.pnpm` store entry, not the
     // member's link to it), so a purl whose record misses is resolved to
     // every installed copy the way `rollback`'s path targets are.
-    let filtered_crawled: Vec<_> = if path_scope.is_empty() {
-        filtered_crawled
-    } else {
+    if !path_scope.is_empty() {
         let excluded_supplements = filtered_crawled
             .iter()
             .filter(|pkg| supplement_purls.contains(&pkg.purl))
@@ -2983,11 +2978,8 @@ async fn scan_project(
                     .map(|(purl, _)| purl),
             );
         }
-        filtered_crawled
-            .into_iter()
-            .filter(|pkg| in_scope.contains(&pkg.purl))
-            .collect()
-    };
+        filtered_crawled.retain(|pkg| in_scope.contains(&pkg.purl));
+    }
 
     // The socket.yml root/ecosystem/package filters, after the flags
     // (which only narrow further) and after the prune-universe capture.
@@ -3006,6 +2998,7 @@ async fn scan_project(
             .await;
     }
     let mut filtered_crawled = policy.admit_crawled_copies(filtered_crawled, &supplement_purls);
+    drop(supplement_purls);
     // Keep the full crawl above for GC: a protected package is still installed.
     // Protect before querying/selecting, in every mode and in dry-run previews.
     let user_patches = match (patches_read_ahead.take(), project_patches.take()) {
@@ -3390,16 +3383,15 @@ async fn scan_project(
     // like the total beside it: a filter, the socket.yml policy or the
     // project's own patches can each leave some of the crawl out, and
     // "Found 5703 packages (5724 npm)" reads as a miscount.
-    let mut eco_parts = Vec::new();
-    for eco in Ecosystem::all() {
-        let count = filtered_crawled
-            .iter()
-            .filter(|p| Ecosystem::from_purl(&p.purl) == Some(*eco))
-            .count();
-        if count > 0 {
-            eco_parts.push(format!("{count} {}", eco.display_name()));
-        }
-    }
+    let packages_by_ecosystem =
+        count_by_ecosystem(filtered_crawled.iter().map(|pkg| (pkg.purl.as_str(), 1)));
+    let eco_parts: Vec<_> = Ecosystem::all()
+        .iter()
+        .filter_map(|eco| {
+            let count = packages_by_ecosystem.get(eco.cli_name())?;
+            Some(format!("{count} {}", eco.display_name()))
+        })
+        .collect();
     let eco_summary = if eco_parts.is_empty() {
         String::new()
     } else {
@@ -3725,11 +3717,11 @@ async fn scan_project(
     // which is empty on a default run).
     track_patch_scanned(
         ScanReport {
-            packages_by_ecosystem: &count_by_ecosystem(all_purls.iter().map(|purl| (purl, 1))),
+            packages_by_ecosystem: &packages_by_ecosystem,
             patches_by_ecosystem: &count_by_ecosystem(
                 all_packages_with_patches
                     .iter()
-                    .map(|pkg| (&pkg.purl, pkg.patches.len())),
+                    .map(|pkg| (pkg.purl.as_str(), pkg.patches.len())),
             ),
             free_patches,
             paid_patches,
@@ -5003,10 +4995,29 @@ mod tests {
         assert_eq!(effective_batch_size(Some(0), true), 1);
     }
 
+    #[test]
+    fn ecosystem_counts_use_cli_names_and_skip_unknown_or_empty_groups() {
+        let counts = count_by_ecosystem(
+            [
+                ("pkg:pypi/one@1", 1),
+                ("pkg:jsr/std/path@2", 3),
+                ("pkg:pypi/two@2", 2),
+                ("pkg:npm/none@0", 0),
+                ("pkg:unknown/three@3", 1),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            counts,
+            BTreeMap::from([("deno".into(), 3), ("pypi".into(), 3)])
+        );
+    }
+
     /// The byte arithmetic matches `serde_json`'s output exactly, escapes
     /// and non-ASCII included, so the cap is judged on the real body.
     #[test]
     fn batch_component_bytes_match_the_serialized_body() {
+        let mut buffer = Vec::new();
         for purl in [
             "pkg:npm/left-pad@1.3.0",
             "pkg:npm/%40scope/name@1.0.0",
@@ -5016,13 +5027,16 @@ mod tests {
         ] {
             let one = vec![purl.to_string()];
             assert_eq!(
-                17 + batch_component_bytes(purl),
+                17 + batch_component_bytes(purl, &mut buffer),
                 batch_body(&one).len(),
                 "{purl}"
             );
         }
         let many = purls(9, 40);
-        let sum: usize = many.iter().map(|p| batch_component_bytes(p)).sum();
+        let sum: usize = many
+            .iter()
+            .map(|p| batch_component_bytes(p, &mut buffer))
+            .sum();
         assert_eq!(17 + sum + (many.len() - 1), batch_body(&many).len());
     }
 
