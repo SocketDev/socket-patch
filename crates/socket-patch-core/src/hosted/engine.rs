@@ -4720,7 +4720,7 @@ fn respell_earlier_route(
                 // directory is named after.
                 let patch = Address::parse(&tarball[..=tarball.rfind('/')?])?;
                 let alias = owned.name_for(&patch.uuid, &BTreeSet::new())?;
-                let pinned = lock.pin(&AliasPin {
+                let pinned = lock.pin_in_place(&AliasPin {
                     name: &pin.name,
                     version: &pin.version,
                     alias: &alias,
@@ -5548,7 +5548,7 @@ fn pnpm_registry_route(
             };
             let release = route.key();
             let pinned = lock
-                .pin(&AliasPin {
+                .pin_in_place(&AliasPin {
                     name: &pin.name,
                     version: &pin.version,
                     alias,
@@ -11997,6 +11997,23 @@ snapshots:
                 "{why}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_registry_refusal_discards_the_whole_lock_edit() {
+        let lock = TWO_PACKAGE_V9_LOCK.replace("specifier: 1.3.0", "specifier: latest");
+        let root = pnpm12_project(&lock);
+        let plain =
+            registry_rewrite(&root, &[is_number_candidate(false), left_pad_candidate()]).await;
+        let routed = registry_rewrite(
+            &root,
+            &[is_number_candidate(true), left_pad_registry_candidate()],
+        )
+        .await;
+        assert!(!routed.pnpm_named_registries);
+        assert!(pnpm_trust_detail(&routed).contains("`latest`"));
+        assert_eq!(routed.rewrite.files, plain.rewrite.files);
+        assert_eq!(routed.rewrite.edits, plain.rewrite.edits);
     }
 
     /// Patched packages are routed through the registry only for a project
