@@ -78,8 +78,7 @@ use crate::vendor::lock_inventory::{
     npm_install_entries, npm_lock_legacy_mirror_nodes, LockIntegrity, NpmLockNode,
 };
 use crate::vendor::npm_origin::{
-    npm_link_source_identity, npm_non_registry_entries, npm_override_only_entries,
-    npm_shrinkwrapped_entries, NpmOverrides,
+    npm_link_source_identity, npm_non_registry_sources, npm_shrinkwrapped_entries, NpmOverrides,
 };
 
 /// The manifest a pnpm project declares `pnpm.overrides` in.
@@ -594,43 +593,36 @@ fn drop_non_registry_installs(
     read: &mut NpmLockRefs,
     out: &mut Discovery,
 ) {
-    let non_registry = npm_non_registry_entries(doc, overrides);
+    let non_registry = npm_non_registry_sources(doc, overrides);
     // Locations a wiring of which is not the rewriters' own output. A copy
     // flagged only because `overrides` swap its registry spec for a url
     // (#1965) has a registry-style `resolved` that a pre-#1965 run may
     // have wired, so a ref there is still ours to unwind.
-    let override_only = npm_override_only_entries(doc, overrides);
-    let foreign: BTreeSet<String> = non_registry
-        .keys()
-        .filter(|key| !override_only.contains(*key))
-        .cloned()
-        .collect();
+    let foreign = |key: &str| {
+        non_registry
+            .get(key)
+            .is_some_and(|source| !source.override_only)
+    };
+    let shrinkwrapped = npm_shrinkwrapped_entries(doc);
     // (lock key, why that copy installs from elsewhere)
-    let elsewhere: Vec<(String, String)> = non_registry
-        .into_iter()
-        .map(|(key, reason)| {
+    let elsewhere = non_registry
+        .iter()
+        .map(|(key, source)| {
+            let reason = &source.reason;
             let why = format!(
                 "is not installed from the registry ({reason}); npm installs it from that spec"
             );
             (key, why)
         })
-        .chain(
-            npm_shrinkwrapped_entries(doc)
-                .into_iter()
-                .map(|(key, ancestor)| {
-                    let why = format!(
-                        "is installed from `{ancestor}`'s own npm-shrinkwrap.json \
-                         (hasShrinkwrap), which npm 7–11 read instead of this lock"
-                    );
-                    (key, why)
-                }),
-        )
-        .collect();
-    if elsewhere.is_empty() {
-        return;
-    }
-    let mut unpatched: Vec<(String, &str, &str)> = Vec::new();
-    for (key, why) in &elsewhere {
+        .chain(shrinkwrapped.iter().map(|(key, ancestor)| {
+            let why = format!(
+                "is installed from `{ancestor}`'s own npm-shrinkwrap.json \
+                 (hasShrinkwrap), which npm 7–11 read instead of this lock"
+            );
+            (key, why)
+        }));
+    let mut unpatched = BTreeMap::new();
+    for (key, why) in elsewhere {
         let entry = &doc["packages"][key.as_str()];
         let identity = match entry.get("version").and_then(Value::as_str) {
             Some(version) => {
@@ -639,19 +631,17 @@ fn drop_non_registry_installs(
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or(key_name);
-                Some((name.to_string(), version.to_string()))
+                Some((name, version))
             }
             // A `file:` directory dependency is a versionless link entry
             // whose source directory's own entry carries the package
             // (#1511), as the hosted rewriter reads it (#1481).
-            None if foreign.contains(key)
-                && entry.get("link").and_then(Value::as_bool) == Some(true) =>
-            {
+            None if foreign(key) && entry.get("link").and_then(Value::as_bool) == Some(true) => {
                 npm_link_source_identity(doc, entry)
             }
             None => None,
         };
-        let purl = identity.and_then(|(name, version)| npm_purl(&name, &version));
+        let purl = identity.and_then(|(name, version)| npm_purl(name, version));
         let Some(purl) = purl else {
             continue;
         };
@@ -660,11 +650,15 @@ fn drop_non_registry_installs(
         read.unwired
             .entry(purl.clone())
             .or_insert_with(|| key.clone());
-        unpatched.push((purl, key, why));
+        // Preserve the first reason, with non-registry copies checked first.
+        unpatched.entry(purl).or_insert((key, why));
+    }
+    if unpatched.is_empty() {
+        return;
     }
     let ref_locations = &read.ref_locations;
     read.refs.retain(|r| {
-        let Some((_, key, why)) = unpatched.iter().find(|(p, _, _)| *p == r.purl) else {
+        let Some((key, why)) = unpatched.get(&r.purl) else {
             return true;
         };
         out.diag(
@@ -678,7 +672,7 @@ fn drop_non_registry_installs(
         );
         let ours = ref_locations
             .iter()
-            .any(|(purl, location)| *purl == r.purl && !foreign.contains(location));
+            .any(|(purl, location)| *purl == r.purl && !foreign(location));
         if ours {
             out.shadow(r.clone());
         }
