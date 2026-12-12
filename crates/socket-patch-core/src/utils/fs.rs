@@ -269,7 +269,7 @@ pub async fn file_exists(path: &Path) -> bool {
 /// Run one blocking filesystem operation on tokio's blocking pool — the
 /// same shape as tokio's internal `asyncify`, including its mapping of a
 /// panicked/cancelled task to an `io::Error`.
-async fn asyncify<T, F>(f: F) -> std::io::Result<T>
+pub(crate) async fn asyncify<T, F>(f: F) -> std::io::Result<T>
 where
     F: FnOnce() -> std::io::Result<T> + Send + 'static,
     T: Send + 'static,

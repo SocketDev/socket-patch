@@ -111,12 +111,9 @@ pub async fn get_corrupt_blobs(manifest: &PatchManifest, blobs_path: &Path) -> H
 /// fails fast instead of blocking the run, and the size is read off the
 /// handle that is hashed.
 pub(crate) async fn blob_file_is_intact(path: &Path, hash: &str) -> bool {
-    match crate::utils::fs::open_regular_file(path).await {
-        Ok((file, metadata)) => compute_git_sha256_from_reader(metadata.len(), file)
-            .await
-            .is_ok_and(|actual| blob_hash_matches(hash, &actual)),
-        Err(_) => false,
-    }
+    crate::patch::file_hash::compute_file_git_sha256(path)
+        .await
+        .is_ok_and(|actual| blob_hash_matches(hash, &actual))
 }
 
 /// The `.socket/` folder an older commit layout kept patch blobs in. Some
