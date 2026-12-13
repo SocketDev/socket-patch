@@ -81,3 +81,5 @@ One line each. Moved from state/vlt.md on 2026-11-27; search with git grep.
 - `vlt build` right after a hosted scan reports "No packages needed building" and leaves node_modules incomplete; the scan already warns to run `vlt install` / `vlt ci` (2026-12-05).
 - A SIGKILL mid-purl in vendored `rollback` / `vendor --revert` can leave package.json and vlt-lock.json out of sync (`vlt ci` fails) with no commit journal; documented as per-purl crash-consistent, and a re-run (or `vlt install` then `rollback`) always recovers (2026-12-07).
 - Mixing mocks: re-sourcing an env that points `SOCKET_PATCH_SERVER_URL` at another port makes `rollback` say "No patches in this project" for a hosted pin on the first port (expected; 2026-12-07).
+- 2026-12-13: hosted refuses a legacy npm name containing `!` (e.g. `pad!x`) with "not a plain npm name" and leaves it unpatched; deliberate fail-closed refusal (vendored and agent patch it).
+- 2026-12-13: `socket-patch setup` exits with "removed in v5.0"; documented.
