@@ -1,8 +1,8 @@
 [agent] Progress ledger for the scheduled Yarn Berry (2+) bug-hunt routine (label pm:yarn-berry).
 
-Last run: 2026-12-11 (run 56), main `19f77cf` (20 commits past `bea7de5`: stale verdict asks lockfiles below `--cwd` #2632, vendored apply without patch files #2595, superseded-record apply #2588, BOM package.json readers #2636), release v5.2.0, newest yarn 4.19.0.
+Last run: 2026-12-13 (run 57), main `c93ae85` (1 commit past `19f77cf`, pypi-only #2688), release v5.2.0, newest yarn 4.19.0.
 
-Compacted in run 49: the per-run matrix rows and the known-non-bug list (runs 1-48) moved out; the old version is in this branch's history (commit before run 49). Open `pm:yarn-berry` issues: #2369 (mirror warnings, filed run 50; no fix as of `19f77cf`), #2415 (`pinChanged` false on a newly added descriptor, filed run 51; still reproduces on v5.2.0, commented run 52; no fix as of `19f77cf`). Mock note (run 54): strip the query string (`?capabilities=file-modes`) before routing POSTs, add a reference `status` override to test withdrawn pins, and run the mock with Bash `run_in_background` (a `&` child dies with the shell). `vex` takes `-O` for the output file (`-o` is `--org`).
+Compacted in run 49: the per-run matrix rows and the known-non-bug list (runs 1-48) moved out; the old version is in this branch's history (commit before run 49). Open `pm:yarn-berry` issues: #2369 (mirror warnings, filed run 50; no fix as of `c93ae85`), #2415 (`pinChanged` false on a newly added descriptor, filed run 51; still reproduces on v5.2.0, commented run 52; no fix as of `c93ae85`). Mock note (run 54): strip the query string (`?capabilities=file-modes`) before routing POSTs, add a reference `status` override to test withdrawn pins, and run the mock with Bash `run_in_background` (a `&` child dies with the shell). `vex` takes `-O` for the output file (`-o` is `--org`).
 
 Harness (rebuild each run, ~10 min): yarn via `corepack yarn@X` with `NODE_USE_ENV_PROXY=1 COREPACK_NPM_REGISTRY=https://registry.npmjs.org` (repo.yarnpkg.com is unreachable). A Python mock serves the patch API (`/v0/orgs/<org>/patches/{batch,by-package,package,view,blob}`), the tarball, `/upstream/npm/<uuid>.json` (needed by hosted rollback) and any `<base>/patch/...` path as a mirror. Pass `--patch-server-url <mock>` to every command (and `--api-url <mock> --org test-org --api-token fake` to `vendor` and agent `rollback`, or they go to the blocked public proxy), or rollback/remove/list don't see the pin. Put the mirror on a different port from the patch server: the patch-server origin owns its whole host. The checksum comes from a bootstrap `file:./patched.tgz` install. The mock must answer HEAD on the mirror and serve scoped purls as `pkg:npm/@scope/…`. Set `YARN_UNSAFE_HTTP_WHITELIST=127.0.0.1`. `patches-api.socket.dev` is blocked (403). Vendored: `vendor` is service-only now (a hand-staged `.socket/` + `--offline` fails `vendor_service_offline_conflict`), so pin hosted first and run `vendor --patch-server-url <mock>`; it downloads the hosted tarball. `mode_migration_npm` berry legs can't run here (their reqwest client rejects the proxy CA).
 
@@ -28,27 +28,28 @@ Linux only (macOS/Windows probes are off). Versions are yarn releases; date is t
 | Zero-install `.yarn/cache` + `yarn install --immutable --immutable-cache` | n/a | YN0056 after the pin, no warning: known docs gap (re-confirmed 4.19.0, 2026-11-27) | same |
 | Lock churn after pin (`yarn add`/`yarn up`) → rollback | n/a | root `yarn add` + range change, and member `workspace add`, then `--revert`: pass 4.19.0 (2026-12-05) | pass 4.19.0 (2026-11-29); workspace rollback byte-exact 4.19.0 (2026-12-01) |
 | `details.pinChanged` (new since v5.1.0, #2307) | n/a | n/a | pnpm linker true/false (2026-12-03); fresh pin true, re-run false, sibling added later false/true, UUID update true, `get <uuid>`, dry run, workspace, mirror: pass 4.19.0 + 4.0.2 (2026-12-01); member adds a new range onto a pin → false: fail #2415 |
-| Withdrawn pin sweep (reference `withdrawn`) | n/a | untested since 2026-11-11 | pass 4.19.0: `rolledBack` `patch_withdrawn`, byte-exact, registry bytes installed (2026-12-07) |
+| Withdrawn pin sweep (reference `withdrawn`) | n/a | untested since 2026-11-11 | pass 4.19.0: `rolledBack` `patch_withdrawn`, byte-exact, registry bytes installed (2026-12-07); workspace, two ranges on one entry (2026-12-13) |
+| SIGKILL mid hosted `rollback` | n/a | n/a | orphaned lock pin, documented non-bug (re-confirmed 4.19.0, 2026-12-13) |
 | `report`, `vex --grype-config` | n/a | untested | pass 4.19.0 (2026-11-29) |
-| Vendored digit-led prerelease (#2567) | n/a | `react@19.0.0-rc-66855b96-20241106`: vendor, immutable fresh install, `vendor --check`, vex matrix, `--revert`: pass 4.19.0 (2026-12-09) | untested |
-| Stale verdict vs lockfiles below `--cwd` (#2632) | root manifest, berry lock-only project below at the recorded version (LF, CRLF, berry workspace + `npm:` alias, BOM root) → kept `package_not_installed`; member leftover lock ignored; PnP project below not counted: pass 4.19.0 (2026-12-11) | n/a | n/a |
+| Vendored digit-led prerelease (#2567) | n/a | `react@19.0.0-rc-66855b96-20241106`: vendor, immutable fresh install, `vendor --check`, vex matrix, `--revert`: pass 4.19.0 (2026-12-09) | hosted pin, immutable `--check-cache`, require, vex, re-scan `pinChanged: false`, rollback byte-exact: pass 4.19.0 (2026-12-13) |
+| Stale verdict vs lockfiles below `--cwd` (#2632) | `scan --mode agent --prune` keeps the record (2026-12-13); root manifest, berry lock-only project below at the recorded version (LF, CRLF, berry workspace + `npm:` alias, BOM root) → kept `package_not_installed`; member leftover lock ignored; PnP project below not counted: pass 4.19.0 (2026-12-11) | n/a | n/a |
 | Vendored project without committed `.socket/blobs/` (#2595) | n/a | fresh checkout `--immutable --check-cache` + `apply --offline` exit 0 "1 vendored": pass 4.19.0 (2026-12-11) | n/a |
 | Agent stale-patch skip (#2515), aliases, nested member copies | `patch_stale` skip exit 0, `--check`/scan name it, `scan --prune` removes it; `npm:` alias and member-nested copies patched: pass 4.19.0 (2026-12-09) | n/a | n/a |
 | Agent pnpm linker + custom `pnpmStoreFolder` | pass 4.19.0 workspace, store path with a space, rollback byte-exact (2026-12-09) | n/a | n/a |
+| Paid pin vs no paid access (#2600), superseded agent record (#2588) | #2588: agent free record + hosted paid pin → `apply`/`--check`/vex `patch_superseded`: pass 4.19.0 (2026-12-13) | n/a | #2600: re-scan without paid access keeps the lock byte-identical (`forbidden` skip), vex fails closed, rollback byte-exact: pass 4.19.0 (2026-12-13) |
 | Global `-g` | pass 4.12.0 (pre-v5) | n/a | refused |
 
 ## Backlog
 
 1. Re-check #2369 and #2415 when fixes land (if #2415's fix reworks attribution, also check `pinChanged` after a re-scan completes a SIGKILL-halved pin: it reports `null`, run 54).
-2. Hosted: a paid pin kept when a scan runs without paid access (#2600) on a berry lock; an agent record superseded by a hosted pin (#2588 shape) on berry.
-3. `scan --prune` keeps a record a berry lock below `--cwd` resolves (#2632; needs the API mock).
-4. Re-run the repo berry e2e suites on the next yarn release (`SOCKET_PATCH_YARN_BERRY_VERSION=<new> SOCKET_PATCH_YARN_E2E_REQUIRED=1`, plus `SOCKET_PATCH_YARN_BERRY_EOL=crlf`).
-5. Hosted pin of a digit-led prerelease (`react@19.0.0-rc-…`) end to end.
-6. SIGKILL during a hosted `rollback` (between its package.json and yarn.lock writes), and during a hosted→vendored takeover commit (strace `inject=rename:delay_exit=8000000:when=N`; `kill -9` strace too, or the zombie holds the apply lock).
-7. Withdrawn sweep on a workspace with two ranges and on the mirror; vendored on a withdrawn patch.
-8. Zero-install `--immutable-cache` YN0056 is a docs gap in known-non-bugs (never filed). Don't file it unless that line is removed.
+2. Withdrawn paid pin while a free patch is still granted: with a mock that drops the withdrawn patch from batch/by-package, does one scan move to the free patch or only roll back? (Run 57's mock still listed it, so its rollback is unproven.)
+3. SIGKILL during a hosted→vendored takeover commit (strace `inject=rename:delay_exit=8000000:when=N`; `kill -9` strace too).
+4. Withdrawn sweep on the mirror; vendored on a withdrawn patch.
+5. Re-run the repo berry e2e suites on the next yarn release (`SOCKET_PATCH_YARN_BERRY_VERSION=<new> SOCKET_PATCH_YARN_E2E_REQUIRED=1`, plus `SOCKET_PATCH_YARN_BERRY_EOL=crlf`).
+6. Workspaces / member adds / aliases on yarn 3.8.7 pnpm linker in agent mode (untested since 2026-11-11 except the v5.2.0 common path).
+7. Zero-install `--immutable-cache` YN0056 is a docs gap in known-non-bugs (never filed). Don't file it unless that line is removed.
 
-Harness tip (run 56): for vendored cells, a throwaway local test file calling `prebuilt_common::prepare_command` with `vendor --offline --cwd $SCRATCH_DIR` gives a working vendoring service; delete it afterwards.
+Harness tips: (run 57) the Python mock in run 57 serves paid/free tiers by a `mode` file (paid, nopaid, freeonly, withdrawn); answer batch only for the purls asked. (run 56) for vendored cells, a throwaway local test file calling `prebuilt_common::prepare_command` with `vendor --offline --cwd $SCRATCH_DIR` gives a working vendoring service; delete it afterwards.
 
 ## Known non-bugs
 
