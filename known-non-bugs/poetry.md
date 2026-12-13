@@ -97,3 +97,4 @@ One line per ruled-out false positive or documented limitation. Search with `git
 - 2026-12-07: after `scan --mode agent` then `scan --mode hosted`, `.socket/manifest.json` keeps the agent record and `list` shows both. Cross-mode coexistence (as in npm / bun / bundler); one `rollback` clears both. Not a bug.
 - 2026-12-07: a mock PyPI JSON stub that lists only the wheel makes hosted rollback drop the sdist `files` line. Mock artifact; list both files.
 - 2026-12-11: a hand-built sdist record keyed `src/<pkg>/…` (every file new, none present) applies to a wheel install and writes `site-packages/src/`. The patch service keys sdist records by install path, so a real one collides and is set aside. Mock artifact.
+- 2026-12-13: a mock serving the hosted wheel at a path without `/patch/pypi/<name>/<ver>/<token>/<uuid>/` makes `vex` / `list` / rollback see no pin. Discovery requires the real patch-server URL shape by design.
