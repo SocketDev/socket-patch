@@ -485,11 +485,18 @@ pub(crate) async fn with_installed_evidence(common: &GlobalArgs, purls: &[String
     evident
 }
 
-/// Releases resolved by the project locks for the candidate ecosystems.
+/// The releases the lockfiles of the project at `common.cwd` resolve for
+/// `ecosystems`, as the stale rule reads them: the set `apply` and the
+/// prunes go by ([`ProjectContext::lock_resolved`], the lock inventory and
+/// what it leaves out though the lock names it), and the versions the
+/// Bundler lock's other sections list, read only for the ecosystems asked
+/// about.
+///
+/// [`ProjectContext::lock_resolved`]: crate::commands::context::ProjectContext::lock_resolved
 async fn locked_releases(common: &GlobalArgs, mut ecosystems: HashSet<Ecosystem>) -> Vec<PurlKey> {
     use socket_patch_core::vendor::lock_inventory::{
-        gem_locked_versions_in, gem_platform_only_purls_in, inventory_selected_in, DiskSnapshot,
-        ProjectView,
+        gem_locked_versions_in, gem_platform_only_purls_in, inventory_selected_in,
+        npm_bundled_purls_in, DiskSnapshot, ProjectView,
     };
     let snapshot = DiskSnapshot::new(&common.cwd);
     let view = ProjectView::Snapshot(&snapshot);
@@ -514,6 +521,16 @@ async fn locked_releases(common: &GlobalArgs, mut ecosystems: HashSet<Ecosystem>
                     .map(|p| PurlKey::new(p)),
             );
         }
+    }
+    // A copy the npm lock names only inside a dependency's bundle is
+    // left out of the inventory, and is resolved all the same.
+    if ecosystems.contains(&Ecosystem::Npm) {
+        locked.extend(
+            npm_bundled_purls_in(&view)
+                .await
+                .iter()
+                .map(|p| PurlKey::new(p)),
+        );
     }
     locked.extend(
         inventory_selected_in(&view, &ecosystems)

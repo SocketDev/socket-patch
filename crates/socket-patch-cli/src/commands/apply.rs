@@ -819,7 +819,7 @@ async fn verify_installed_tree(
     Vec<SupersededRecord>,
 ) {
     use socket_patch_core::crawlers::gradle_cache::expands;
-    use socket_patch_core::patch::apply::select_installed_variants;
+    use socket_patch_core::patch::apply::VariantSelector;
     use socket_patch_core::vex::FailedPatch;
     let purls: Vec<String> = tree.patches.keys().cloned().collect();
     let found =
@@ -874,6 +874,7 @@ async fn verify_installed_tree(
     // place of their records, judged by `apply`'s own rule.
     let mut superseded = Superseded::new(common);
     let mut left: Vec<SupersededRecord> = Vec::new();
+    let mut selector = VariantSelector::default();
     for (base, mut keys) in groups {
         if keys.len() == 1 && keys[0] == base {
             // An unqualified singleton names no distribution: `apply`
@@ -902,7 +903,7 @@ async fn verify_installed_tree(
                 }
                 continue;
             }
-            let matched = select_installed_variants(&path, &variants).await;
+            let matched = selector.select(&path, &variants).await;
             if matched.is_empty() {
                 if !expands(&path) {
                     stray.push(path);
@@ -4709,6 +4710,17 @@ async fn apply_patches_inner(
                         // Boxed: the gem future is the largest this loop
                         // awaits, and this frame is under its whole
                         // rebuild (see `boxed`).
+                        // A precompiled copy patched through the ruby
+                        // gem's record before its own platform's patch
+                        // was published has that record undone first
+                        // (#2512).
+                        let ruby_record = gem_ext::RubyRecord::beside(
+                            variant_purl,
+                            variants.iter().filter_map(|key| {
+                                let record = manifest.patches.get(key)?;
+                                Some((key.as_str(), &record.files))
+                            }),
+                        );
                         let outcome = crate::ecosystem_dispatch::boxed(|| {
                             gem_ext::apply_gem_package_patch(
                                 args.common.read_scope(),
@@ -4719,6 +4731,7 @@ async fn apply_patches_inner(
                                 args.common.dry_run,
                                 policy,
                                 &ruby_env,
+                                ruby_record,
                             )
                         })
                         .await;
