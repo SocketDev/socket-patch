@@ -2537,6 +2537,42 @@ pub(crate) fn bundler_app_config_dir(root: &Path, env_value: Option<&OsStr>) -> 
 /// App config takes precedence over the environment and then global config.
 /// `None` means every gem may be forced to use the ruby platform.
 pub async fn bundler_forced_ruby_platforms(root: &Path) -> Option<HashSet<String>> {
+    bundler_ruby_platforms(root).await?.possibly_forced()
+}
+
+/// The per-gem settings observed without executing any Ruby.
+#[derive(Default)]
+pub struct BundlerRubyPlatforms {
+    forced: HashSet<String>,
+    uncertain: HashSet<String>,
+    unattributed: bool,
+}
+
+impl BundlerRubyPlatforms {
+    /// `None` means the installed prebuild might be loaded. A scan can
+    /// neither replace it safely nor assume the project runs the ruby gem.
+    pub fn forces_ruby(&self, name: &str) -> Option<bool> {
+        if self.forced.contains(name) {
+            Some(true)
+        } else if self.unattributed || self.uncertain.contains(name) {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
+    fn possibly_forced(mut self) -> Option<HashSet<String>> {
+        if self.unattributed {
+            return None;
+        }
+        self.forced.extend(self.uncertain);
+        Some(self.forced)
+    }
+}
+
+/// `None` only for a positive global setting. Per-gem and indeterminate
+/// settings are recorded separately so callers can report unknowns.
+pub async fn bundler_ruby_platforms(root: &Path) -> Option<BundlerRubyPlatforms> {
     if bundler_forces_ruby_platform_with_env(
         root,
         bundle_env("BUNDLE_FORCE_RUBY_PLATFORM").as_deref(),
@@ -2549,51 +2585,99 @@ pub async fn bundler_forced_ruby_platforms(root: &Path) -> Option<HashSet<String
         return None;
     }
     let view = ProjectView::Disk(root);
-    let mut forced = Some(HashSet::new());
+    let mut forced = BundlerRubyPlatforms::default();
     let manifests = match bundler_loaded_lock_in(&view).await {
         Some(lock) => vec![crate::formats::gem::bundler_manifest_for(lock)],
         None => vec!["Gemfile", "gems.rb"],
     };
     for manifest in manifests {
         visit_gemfiles(&view, manifest, |text| {
-            if let Some(names) = &mut forced {
-                match forced_ruby_declarations(text) {
-                    Some(local) => names.extend(local),
-                    None => forced = None,
-                }
-            }
+            let local = forced_ruby_declarations(text);
+            forced.forced.extend(local.forced);
+            forced.uncertain.extend(local.uncertain);
+            forced.unattributed |= local.unattributed;
         })
         .await;
     }
-    forced
+    Some(forced)
 }
 
-fn forced_ruby_declarations(text: &str) -> Option<HashSet<String>> {
+fn forced_ruby_declarations(text: &str) -> BundlerRubyPlatforms {
     use crate::formats::gem::declarations::{declarations, ArgKind};
-    let mut forced = HashSet::new();
+    use crate::formats::gem::ruby::{block_stack, masked_source, ruby_words};
+    let mut forced = BundlerRubyPlatforms::default();
     let calls = declarations(text);
-    if calls.dynamic
-        && crate::formats::gem::manifest::code_lines(text)
-            .any(|(_, _, code)| code.contains("force_ruby_platform"))
-    {
-        return None;
+    // A dynamic gem name cannot inherit another declaration's option.
+    // Remove entire literal calls, including multiline arguments, before
+    // looking for a setting that cannot be assigned to a specific gem.
+    if calls.dynamic && text.contains("force_ruby_platform") {
+        let mut other = String::with_capacity(text.len());
+        let mut next = 0;
+        for decl in &calls.literal {
+            other.push_str(&text[next..decl.start]);
+            next = decl.end;
+        }
+        other.push_str(&text[next..]);
+        forced.unattributed =
+            crate::formats::gem::manifest::code_lines(&other).any(|(_, _, code)| {
+                code.split("force_ruby_platform").skip(1).any(|tail| {
+                    let tail = tail.trim_start_matches(['"', '\'']).trim_start();
+                    let Some(value) = tail.strip_prefix("=>").or_else(|| tail.strip_prefix(':'))
+                    else {
+                        return false;
+                    };
+                    !matches!(
+                        value
+                            .split([',', ')', '}', ';'])
+                            .next()
+                            .unwrap_or("")
+                            .trim(),
+                        "false" | "nil"
+                    )
+                })
+            });
     }
+
+    let masked = masked_source(text);
     for decl in calls.literal {
-        if decl.opaque_last(text).is_some()
-            || decl.args.iter().any(|arg| match &arg.kind {
-                ArgKind::Dynamic => true,
-                ArgKind::Option { key, spelling, .. } if key == "force_ruby_platform" => {
-                    let value = text[arg.start + spelling.len()..arg.end].trim_start();
-                    let value = value.strip_prefix("=>").unwrap_or(value).trim();
-                    !matches!(value, "false" | "nil")
-                }
-                _ => false,
-            })
-        {
-            forced.insert(decl.name);
+        let opaque = decl.opaque_last(text).is_some() || decl.dynamic(text).is_some();
+        let value = decl.args.iter().rev().find_map(|arg| {
+            let ArgKind::Option { key, spelling, .. } = &arg.kind else {
+                return None;
+            };
+            if key != "force_ruby_platform" {
+                return None;
+            }
+            let value = text[arg.start + spelling.len()..arg.end].trim_start();
+            Some(value.strip_prefix("=>").unwrap_or(value).trim())
+        });
+        if !opaque && matches!(value, None | Some("false" | "nil")) {
+            continue;
+        }
+        // A modifier, a conditional block or a computed value can leave
+        // the prebuild active. Only unconditional literal true rules it out.
+        let start = masked[..decl.start].rfind('\n').map_or(0, |i| i + 1);
+        let unconditional = !opaque
+            && value == Some("true")
+            && decl.problem.is_none()
+            && masked[start..decl.start].trim().is_empty()
+            && masked[decl.end..]
+                .split(['\n', ';'])
+                .next()
+                .is_none_or(|s| s.trim().is_empty())
+            && block_stack(text, start).iter().all(|frame| {
+                frame.source.is_some()
+                    || ruby_words(&masked[frame.line..])
+                        .next()
+                        .is_some_and(|(word, _, _)| word == "group")
+            });
+        if unconditional {
+            forced.forced.insert(decl.name);
+        } else {
+            forced.uncertain.insert(decl.name);
         }
     }
-    Some(forced)
+    forced
 }
 
 async fn bundler_forces_ruby_platform_with_env(
@@ -6475,7 +6559,7 @@ mod tests {
             gem "sqlite3", :force_ruby_platform => true
         "#;
         assert_eq!(
-            forced_ruby_declarations(text),
+            forced_ruby_declarations(text).possibly_forced(),
             Some(HashSet::from([
                 "nokogiri".to_string(),
                 "sqlite3".to_string()
@@ -6484,14 +6568,50 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_gem_names_only_affect_unattributed_platform_settings() {
+        let choices = forced_ruby_declarations(
+            r#"
+            gem name
+            gem "ffi",
+                force_ruby_platform: true
+            gem "rake", force_ruby_platform: false
+            gem "pg", force_ruby_platform: ENV["FORCE"] == "1"
+            gem "rack", force_ruby_platform: true if enabled
+            if enabled
+              gem "branch", force_ruby_platform: true
+            end
+        "#,
+        );
+        assert_eq!(choices.forces_ruby("ffi"), Some(true));
+        for name in ["pg", "rack", "branch"] {
+            assert_eq!(choices.forces_ruby(name), None, "{name}");
+        }
+        for name in ["rake", "nokogiri"] {
+            assert_eq!(choices.forces_ruby(name), Some(false), "{name}");
+        }
+        for text in [
+            "gem name, force_ruby_platform: false",
+            "gem name, :force_ruby_platform => nil",
+            "gem name # force_ruby_platform: true",
+            "gem name\ngem 'ffi', :force_ruby_platform => true",
+        ] {
+            assert_eq!(
+                forced_ruby_declarations(text).forces_ruby("pg"),
+                Some(false),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn opaque_gem_options_do_not_authorize_prebuild_refresh() {
         assert_eq!(
-            forced_ruby_declarations("gem name, force_ruby_platform: true"),
+            forced_ruby_declarations("gem name, force_ruby_platform: true").possibly_forced(),
             None
         );
         for opts in ["**opts", "{ force_ruby_platform: true }", "OPTS"] {
             assert_eq!(
-                forced_ruby_declarations(&format!("gem 'ffi', {opts}")),
+                forced_ruby_declarations(&format!("gem 'ffi', {opts}")).possibly_forced(),
                 Some(HashSet::from(["ffi".to_string()]))
             );
         }

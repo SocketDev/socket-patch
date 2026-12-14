@@ -5641,13 +5641,21 @@ copy. The lock never names it, so for a gem locked that way socket-patch also lo
 platform gems installed in Bundler's gem homes: the scan replaces such a copy with the patched
 gem for that platform, checked against the sha256 the patch registry lists for it, and
 `rollback` and `remove` put the upstream platform gem back, checked against the sha256
-rubygems.org lists. When no sha256 can be had for it, the copy is left as it is and the run
-warns, naming the files to remove. Bundler's `force_ruby_platform` setting leaves all platform copies alone.
-A per-gem option in the manifest or a literal `eval_gemfile` include leaves just that
-gem alone unless the value is a literal `false` or `nil`. Opaque options are treated
-conservatively. A dynamic gem name with an unattributed setting can exclude all copies.
-A `vendor/cache` archive of a platform gem the
-lock does not name is not replaced either: run `bundle cache` after the scan to refresh it.
+rubygems.org lists. If the checksum is unavailable, the scan can still check the installed
+files against a patch record. If neither check is conclusive, the scan leaves the copy in
+place, reports `redirect_gem_install_unverified` and withholds the gem from `--vex`.
+Restore the archive in the gem home or reinstall the patched build and scan online.
+
+Bundler's `force_ruby_platform` setting leaves all platform copies alone.
+An unconditional `force_ruby_platform: true` in the manifest or a literal `eval_gemfile`
+include leaves that gem's prebuilds alone. With computed options or a conditional
+declaration, the scan keeps the prebuild, warns and withholds the gem from `--vex`.
+A dynamic gem name can affect other gems only when the setting cannot be attributed
+to a particular declaration.
+
+A `vendor/cache` archive of a platform gem the lock does not name stays untouched
+during scan and unwind. When it differs from the patched checksum of an installed
+prebuild, `redirect_gem_unlisted_cache` advises running `bundle cache` before reinstalling.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only
