@@ -356,6 +356,7 @@ fn instance_line(
 /// Every default-registry instance must carry both patched slots in the
 /// parsed lock. Checking the spliced line alone would miss shadowed keys.
 struct PinCheck<'a> {
+    uuid: &'a str,
     ids: Vec<&'a str>,
     sha512: &'a str,
     url: &'a str,
@@ -392,11 +393,6 @@ fn parse_nodes_of<'a>(
     Some(selected)
 }
 
-fn all_pinned(text: &str, checks: &[PinCheck<'_>]) -> bool {
-    let ids = checks.iter().flat_map(|check| check.ids.iter().copied());
-    parse_nodes_of(text, ids).is_some_and(|nodes| checks.iter().all(|check| check.matches(&nodes)))
-}
-
 struct Splice {
     line: usize,
     text: String,
@@ -421,7 +417,8 @@ fn rewrite_dep<'a>(
     lines: &mut [Cow<'_, str>],
     dep: &'a DepOverride,
     result: &mut RewriteResult,
-    pending: Option<&mut Vec<PinCheck<'a>>>,
+    checks: &mut Vec<PinCheck<'a>>,
+    batch: bool,
 ) {
     let name = full_name(dep);
     let version = dep.version.as_str();
@@ -535,24 +532,24 @@ fn rewrite_dep<'a>(
     }
 
     let check = PinCheck {
+        uuid: &dep.patch_uuid,
         ids: defaults,
         sha512,
         url: &dep.artifact_url,
     };
-    if let Some(pending) = pending {
-        pending.push(check);
-    } else {
+    if !batch {
         let mut candidate: Vec<&str> = lines.iter().map(AsRef::as_ref).collect();
         for splice in &splices {
             candidate[splice.line] = &splice.text;
         }
-        if !all_pinned(&candidate.join("\n"), &[check]) {
+        let nodes = parse_nodes_of(&candidate.join("\n"), check.ids.iter().copied());
+        if !nodes.is_some_and(|nodes| check.matches(&nodes)) {
             unsupported_key(result, dep, located[0].1);
             return;
         }
     }
 
-    result.confirmed_vlt_uuids.insert(dep.patch_uuid.clone());
+    checks.push(check);
     for splice in splices {
         lines[splice.line] = Cow::Owned(splice.text);
         result.edits.push(splice.edit);
@@ -596,22 +593,28 @@ pub(super) fn rewrite_vlt_lock(
     // Check all pins together. If a shadowed key or competing request
     // breaks the batch, start again with each override checked in order.
     // Only the accepted attempt contributes edits, warnings or UUIDs.
-    for batch in [true, false] {
+    'attempt: for batch in [true, false] {
         let mut attempt = RewriteResult::default();
         let mut checks = Vec::new();
         let mut lines: Vec<_> = split_lines(text).into_iter().map(Cow::Borrowed).collect();
         for &dep in &npm {
-            rewrite_dep(
-                &lock,
-                &mut lines,
-                dep,
-                &mut attempt,
-                batch.then_some(&mut checks),
-            );
+            rewrite_dep(&lock, &mut lines, dep, &mut attempt, &mut checks, batch);
         }
         let rendered = (!attempt.edits.is_empty()).then(|| lines.join("\n"));
-        if !checks.is_empty() && !all_pinned(rendered.as_deref().unwrap_or(text), &checks) {
-            continue;
+        if !checks.is_empty() {
+            // Even in the ordered retry, a later grant can overwrite a pin
+            // that passed its own check. Only the final slots can confirm it.
+            let ids = checks.iter().flat_map(|check| check.ids.iter().copied());
+            let nodes = parse_nodes_of(rendered.as_deref().unwrap_or(text), ids);
+            for check in checks {
+                if nodes.as_ref().is_some_and(|nodes| check.matches(nodes)) {
+                    attempt.confirmed_vlt_uuids.insert(check.uuid.to_owned());
+                } else if batch {
+                    continue 'attempt;
+                } else {
+                    attempt.refused_vlt_uuids.insert(check.uuid.to_owned());
+                }
+            }
         }
         if let Some(rendered) = rendered {
             attempt.files.insert(VLT_LOCK.into(), rendered);
@@ -1011,17 +1014,42 @@ mod tests {
     }
 
     #[test]
-    fn competing_pins_are_validated_and_recorded_in_order() {
-        let lock = lock_with(&[&registry_entry()]);
+    fn competing_pins_keep_edit_order_but_confirm_only_the_final_slots() {
+        let lock = lock_with(&[
+            &registry_entry(),
+            &format!(r#""~npm~ms@2.1.3": [0,"ms","{SHA}","{URL}"]"#),
+        ]);
         let first = dep("left-pad", "1.3.0", Some(SHA));
+        let unchanged = dep("ms", "2.1.3", Some(SHA));
         let mut second = dep("left-pad", "1.3.0", Some("sha512-NEXT"));
         second.patch_uuid = "second".into();
-        let result = rewrite(&lock, &[first, second]);
+        let result = rewrite(&lock, &[first, unchanged, second]);
         assert!(result.warnings.is_empty());
         assert_eq!(result.edits.len(), 2);
         assert_eq!(result.edits[0].new, result.edits[1].original);
         assert!(result.files[VLT_LOCK].contains("sha512-NEXT"));
-        assert!(result.confirmed_vlt_uuids.contains("uuid-left-pad"));
+        assert!(!result.confirmed_vlt_uuids.contains("uuid-left-pad"));
+        assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
+        assert!(result.confirmed_vlt_uuids.contains("second"));
+        assert!(result.confirmed_vlt_uuids.contains("uuid-ms"));
+    }
+
+    #[test]
+    fn a_later_url_supersedes_even_an_unchanged_pin() {
+        let lock = lock_with(&[&format!(r#""{ID}": [0,"left-pad","{SHA}","{URL}"]"#)]);
+        let first = dep("left-pad", "1.3.0", Some(SHA));
+        let mut second = first.clone();
+        second.patch_uuid = "second".into();
+        second.artifact_url = URL.replace("/u/", "/second/");
+        let result = crate::patch::redirect::rewrite_registry_redirect(
+            &files(&[(VLT_LOCK, &lock)]),
+            &[first, second],
+        );
+        assert!(result.vlt_drives);
+        assert_eq!(result.edits.len(), 1);
+        assert!(result.files[VLT_LOCK].contains("/second/"));
+        assert!(!result.confirmed_vlt_uuids.contains("uuid-left-pad"));
+        assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
         assert!(result.confirmed_vlt_uuids.contains("second"));
     }
 
