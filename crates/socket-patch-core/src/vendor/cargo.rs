@@ -144,7 +144,7 @@ fn lints_uncapped_warning(name: &str, version: &str) -> VendorWarning {
     VendorWarning::new(
         LINTS_UNCAPPED,
         format!(
-            "If you vendor {name}@{version}, Cargo shows warnings (no `--cap-lints allow`). \
+            "When vendored, {name}@{version} builds without `--cap-lints allow`. Cargo shows warnings. \
              `-D warnings` or denied lints can break the build. Build before committing."
         ),
     )
@@ -751,9 +751,8 @@ pub async fn vendor_cargo_crate<'a>(
         if let Some(w) = multi_version_warning(project_root, name, version).await {
             dry_warnings.push(w);
         }
-        // A copy dir left behind with no `[patch]` entry on it (the user
-        // put the manifest back) is not wiring: the crate is still a
-        // registry source.
+        // A preserved copy or a detached lock entry alone does not give
+        // the crate a path in the manifest. Preview the new wiring too.
         if prior_manifest_path.is_none() && legacy_paths.is_empty() {
             dry_warnings.push(lints_uncapped_warning(name, version));
         }
@@ -1136,9 +1135,8 @@ pub async fn vendor_cargo_crate<'a>(
     let marker = VendorMarker::new("cargo", strip_purl_qualifiers(purl), record, vendored_at);
     write_marker_or_warn(&uuid_dir, &marker, &mut warnings).await;
 
-    // The crate was a registry source until this run (a re-vendor over a
-    // `[patch]` path entry already built it as a path source; a copy dir
-    // left behind with no entry on it did not).
+    // The note follows the new manifest entry. A pre-existing path or a
+    // legacy path already exposed the crate to these lints.
     if ensured.prior_path.is_none() && legacy_paths.is_empty() {
         warnings.push(lints_uncapped_warning(name, version));
     }
@@ -2765,7 +2763,7 @@ mod tests {
             let details = noted(warnings);
             assert_eq!(details.len(), 1, "{warnings:?}");
             assert!(
-                details[0].starts_with("If you vendor cfg-if@1.0.4")
+                details[0].starts_with("When vendored, cfg-if@1.0.4")
                     && details[0].contains("--cap-lints allow")
                     && details[0].contains("-D warnings"),
                 "{details:?}"
