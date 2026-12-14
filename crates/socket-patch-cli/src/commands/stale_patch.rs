@@ -295,21 +295,53 @@ pub(crate) async fn mark_still_patched(
     socket_dir: &std::path::Path,
     stale: &mut [StalePatch],
 ) {
-    use crate::ecosystem_dispatch::{cargo_copies_still_patched, pypi_copies_still_patched_within};
+    use crate::ecosystem_dispatch::{
+        cargo_copies_still_patched, cargo_registry_is_shadowed, pypi_copies_still_patched_within,
+    };
     let purls: Vec<String> = stale.iter().map(|patch| patch.purl.clone()).collect();
     let options = common.crawler_options();
     let blobs = socket_dir.join("blobs");
-    // The copies a plain `rollback <purl>` restores, then every copy the
-    // prune keeps a record for.
-    let mut reach = [Vec::new(), Vec::new()];
-    for (kept, global) in reach.iter_mut().zip([false, true]) {
-        *kept = cargo_copies_still_patched(manifest, purls.iter(), &options, &blobs, global).await;
-        kept.extend(
-            pypi_copies_still_patched_within(manifest, purls.iter(), &options, &blobs, global)
+    let mut in_scope: HashSet<String> =
+        cargo_copies_still_patched(manifest, &purls, &options, &blobs, false)
+            .await
+            .into_iter()
+            .collect();
+    in_scope
+        .extend(pypi_copies_still_patched_within(manifest, &purls, &options, &blobs, false).await);
+    let missing = |ecosystem| {
+        purls
+            .iter()
+            .filter(move |p| Ecosystem::from_purl(p) == Some(ecosystem))
+            .filter(|p| !in_scope.contains(*p))
+    };
+    let global = socket_patch_core::crawlers::CrawlerOptions {
+        cwd: options.cwd.clone(),
+        global: true,
+        global_prefix: None,
+    };
+    let mut anywhere = HashSet::new();
+    if missing(Ecosystem::Cargo).next().is_some() && cargo_registry_is_shadowed(&options).await {
+        anywhere.extend(
+            cargo_copies_still_patched(manifest, missing(Ecosystem::Cargo), &global, &blobs, false)
                 .await,
         );
     }
-    let [in_scope, anywhere] = reach;
+    if missing(Ecosystem::Pypi).next().is_some()
+        && PythonCrawler::new()
+            .installs_into_a_shared_interpreter(&options)
+            .await
+    {
+        anywhere.extend(
+            pypi_copies_still_patched_within(
+                manifest,
+                missing(Ecosystem::Pypi),
+                &global,
+                &blobs,
+                false,
+            )
+            .await,
+        );
+    }
     let gems: Vec<String> = purls
         .iter()
         .filter(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Gem))
