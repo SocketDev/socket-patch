@@ -2069,6 +2069,21 @@ async fn existing_wiring_survives_a_missing_lock() {
     );
     assert!(!proj.join("Cargo.lock").exists(), "no lock is written");
 
+    // The managed table is still present but its index was lost. Cargo
+    // cannot generate a lock until the exact patch restores that setting.
+    let header = format!("[registries.socket-patch-{UUID_H}]\n");
+    std::fs::write(proj.join(".cargo/config.toml"), &header).unwrap();
+    let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
+    assert_eq!(code, 0, "get, index lost: {stdout}\n{stderr}");
+    let env: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
+    assert!(stdout.contains("was put back"), "{stdout}");
+    assert_eq!(hosted_pinned(&env), 0, "not confirmed: {stdout}");
+    assert_eq!(
+        (read(&proj, "Cargo.toml"), read(&proj, ".cargo/config.toml")),
+        pinned
+    );
+    assert!(!proj.join("Cargo.lock").exists(), "no lock is written");
+
     // The registry's definition lost (a config file left out of the
     // commit): cargo cannot load the manifest then, so not even
     // `cargo generate-lockfile` runs. `get` puts the definition back and

@@ -2551,6 +2551,7 @@ fn rewrite_cargo_with(
             /// hold the pin are named in the warning).
             Unconfirmed(Vec<String>),
         }
+        let mut index_repair = None;
         let lock_commit = if let Some(lock) = cargo_lock.as_mut() {
             // A lock that does not parse never reaches here: the dependents
             // check above refuses it.
@@ -2632,22 +2633,17 @@ fn rewrite_cargo_with(
                 // `cargo generate-lockfile` would run: the definition is
                 // still put back below. (A pin to an earlier patch names
                 // that patch's registry, which this run cannot define.)
-                // Without a lock only a missing definition can be restored.
-                // Preserve existing settings, including dotted and inline
-                // forms, and never append a table to an invalid config.
-                let can_restore =
-                    toml_edit::Document::parse(crate::formats::text::strip_bom(&cargo_config))
-                        .is_ok_and(|doc| {
-                            doc.get("registries").is_none_or(|entries| {
-                                entries.is_table() && entries.get(&reg).is_none()
-                            })
+                // Never refresh an existing grant without a resolved version.
+                // Restore a lost index only for this exact registry.
+                match lockless_cargo_registry(&cargo_config, cargo_config_key, &reg, index_url) {
+                    Ok(plan) => index_repair = plan,
+                    Err(status) => {
+                        result.warnings.push(RewriteWarning {
+                            code: "redirect_cargo_no_lockfile".into(),
+                            detail: cargo_lockless_pin_detail(&dep.name, &holders, status),
                         });
-                if !can_restore {
-                    result.warnings.push(RewriteWarning {
-                        code: "redirect_cargo_no_lockfile".into(),
-                        detail: cargo_lockless_pin_detail(&dep.name, &holders, false),
-                    });
-                    continue;
+                        continue;
+                    }
                 }
                 LockCommit::Unconfirmed(holders)
             } else {
@@ -2661,7 +2657,12 @@ fn rewrite_cargo_with(
                         version = dep.version
                     )
                 } else {
-                    cargo_lockless_pin_detail(&dep.name, &holders, false)
+                    let status = if pins.iter().any(|(_, pin)| *pin != reg) {
+                        LocklessRegistry::OtherPin
+                    } else {
+                        LocklessRegistry::Manual
+                    };
+                    cargo_lockless_pin_detail(&dep.name, &holders, status)
                 };
                 result.warnings.push(RewriteWarning {
                     code: "redirect_cargo_no_lockfile".into(),
@@ -2679,6 +2680,15 @@ fn rewrite_cargo_with(
         // and not the config would fail on the pin, and `bazel build` with
         // it ([`crate::bazel::cargo`]): nothing is written for the crate.
         // A pin that is in place already stays what it was.
+        //
+        // For a lockless pin allow only an insertion. A whole-block
+        // replacement could even match a header inside a multiline string.
+        let config_plan = match lock_commit {
+            LockCommit::Unconfirmed(_) => {
+                index_repair.or_else(|| config_plan.filter(|p| p.edit.original.is_none()))
+            }
+            _ => config_plan,
+        };
         let writes = config_plan.is_some()
             || toml_plans.iter().any(|(_, plan)| plan.changed)
             || matches!(lock_commit, LockCommit::Write(_));
@@ -2693,7 +2703,11 @@ fn rewrite_cargo_with(
         // COMMIT — everything planned, nothing can fail past this point, so
         // the three files change together or not at all. Edit order matches
         // the historical ledger order: config, manifest, lock.
-        let restored_config = config_plan.is_some();
+        let restored_config = if config_plan.is_some() {
+            LocklessRegistry::Restored
+        } else {
+            LocklessRegistry::Manual
+        };
         if let Some(plan) = config_plan {
             cargo_config = plan.content;
             result.edits.push(plan.edit);
@@ -3156,21 +3170,78 @@ fn cargo_unpinnable_dependents(
     out
 }
 
-/// The `redirect_cargo_no_lockfile` detail for a crate the manifests in
-/// `holders` already pin to a Socket registry while the project has no
-/// `Cargo.lock`: the pin is left as it is, unconfirmed. `restored_config`:
-/// this run put the registry's missing definition back in the cargo config.
+enum LocklessRegistry {
+    OtherPin,
+    Restored,
+    InPlace,
+    Manual,
+}
+
+/// With no lock a matching pin can recover a missing definition. An absent
+/// table goes through normal creation. For an explicit table add only the
+/// missing index at its parsed header, keeping all other fields and comments.
+fn lockless_cargo_registry(
+    config: &str,
+    config_key: &str,
+    reg: &str,
+    index_url: &str,
+) -> Result<Option<CargoConfigPlan>, LocklessRegistry> {
+    use LocklessRegistry::Manual;
+    let (bom, text) = crate::formats::text::split_bom(config);
+    let doc = toml_edit::Document::parse(text).map_err(|_| Manual)?;
+    let Some(registries) = doc.get("registries") else {
+        return Ok(None);
+    };
+    let Some(entry) = registries.get(reg) else {
+        return registries.is_table().then_some(None).ok_or(Manual);
+    };
+    if let Some(index) = entry.get("index") {
+        return Err(if index.as_str() == Some(index_url) {
+            LocklessRegistry::InPlace
+        } else {
+            Manual
+        });
+    }
+    let table = entry
+        .as_table()
+        .filter(|t| !t.is_implicit() && !t.is_dotted())
+        .ok_or(Manual)?;
+    let start = bom.len() + table.span().ok_or(Manual)?.start;
+    let line = format!("index = \"{index_url}\"");
+    let (at, inserted) = match config[start..].find('\n') {
+        Some(offset) => (start + offset + 1, format!("{line}\n")),
+        None => (config.len(), format!("\n{line}")),
+    };
+    let mut content = config.to_string();
+    content.insert_str(at, &inserted);
+    Ok(Some(CargoConfigPlan {
+        content,
+        edit: FileEdit {
+            path: config_key.into(),
+            kind: "redirect_cargo_registry".into(),
+            action: "rewritten".into(),
+            key: Some(reg.to_string()),
+            original: Some(Value::String(String::new())),
+            new: Some(Value::String(inserted)),
+        },
+    }))
+}
+
+/// A lockless pin is left as it is and never confirmed. Suggest another
+/// `get` only if the patch named by the pin was not the one requested.
 fn cargo_lockless_pin_detail(
     crate_name: &str,
     holders: &[String],
-    restored_config: bool,
+    registry: LocklessRegistry,
 ) -> String {
-    let restored = if restored_config {
-        " The registry's definition was missing from the cargo config and was put back, so \
-         cargo can load the manifest again."
-    } else {
-        " If Cargo cannot find the registry, restore the matching Cargo config entry \
-         or run `socket-patch get <uuid> --mode hosted` for the exact patch named by the pin."
+    let restored = match registry {
+        LocklessRegistry::Restored => " The registry's definition was missing from the cargo config and was put back, so \
+         cargo can load the manifest again.",
+        LocklessRegistry::OtherPin => " If Cargo cannot find the registry, restore the matching Cargo config entry \
+         or run `socket-patch get <uuid> --mode hosted` for the exact patch named by the pin.",
+        LocklessRegistry::InPlace => "",
+        LocklessRegistry::Manual => " The existing Cargo config was left unchanged. If the registry is missing or unusable, \
+         restore the matching Cargo config entry for the pinned patch before generating the lock.",
     };
     format!(
         "this project has no Cargo.lock, so nothing says what {crate_name} resolves to or \
@@ -23341,6 +23412,50 @@ source = { registry = "https://pypi.org/simple" }
         assert!(r.files.is_empty() && r.edits.is_empty());
         assert!(r.confirmed_cargo_uuids.is_empty());
         assert!(r.warnings[0].detail.contains("repair Cargo.lock"));
+        // Only the managed header survived. Restore its missing index
+        // without moving the pin, confirming it or editing another table.
+        for config in [
+            format!("[registries.{}]", cargo_reg()),
+            format!(
+                "[build]\njobs = 2\n[registries.{}]\n[net]\nretry = 3\n",
+                cargo_reg()
+            ),
+            format!(
+                "[registries.{}]\n# keep this\ncredential-provider = 'cargo:token'\n",
+                cargo_reg()
+            ),
+        ] {
+            let mut files = one(&pinned_to(&cargo_reg()));
+            files.insert(".cargo/config.toml".into(), config.clone());
+            let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+            assert!(left(&r).contains("put back"), "{:?}", r.warnings);
+            assert_eq!(r.files.len(), 1);
+            assert_eq!(r.edits.len(), 1);
+            let header = format!("[registries.{}]", cargo_reg());
+            let repaired = config.replace(
+                &header,
+                &format!("{header}\nindex = \"{}\"", cargo_index_url()),
+            );
+            assert_eq!(r.files[".cargo/config.toml"], repaired);
+        }
+        // Quoted headers and comments stay byte-exact, even when a
+        // string contains what looks like a second registry header.
+        let config = format!(
+            "note = '''\n[registries.{}]\n'''\n[registries.'{}'] # keep\ntoken = 'private'\n",
+            cargo_reg(),
+            cargo_reg()
+        );
+        let mut files = one(&pinned_to(&cargo_reg()));
+        files.insert(".cargo/config".into(), config.clone());
+        let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        assert!(left(&r).contains("put back"));
+        let insert = format!("# keep\nindex = \"{}\"\n", cargo_index_url());
+        assert_eq!(
+            r.files[".cargo/config"],
+            config.replace("# keep\n", &insert)
+        );
+        assert_eq!(r.edits.len(), 1);
+        assert_eq!(r.edits[0].original, Some(serde_json::json!("")));
         // Do not append a second table after a dotted key, or replace an
         // existing definition while the pin cannot be confirmed.
         for config in [
@@ -23352,6 +23467,9 @@ source = { registry = "https://pypi.org/simple" }
                 "[registries.{}]\nindex = 'sparse+https://mirror.example/'\n# keep this\n",
                 cargo_reg()
             ),
+            format!("registries.{} = {{}}\n", cargo_reg()),
+            format!("registries.{}.token = 'keep'\n", cargo_reg()),
+            format!("registries = {{ {} = {{}} }}\n", cargo_reg()),
             "registries = {}\n".to_owned(),
             "[registries.unfinished\n".to_owned(),
         ] {
@@ -23361,7 +23479,16 @@ source = { registry = "https://pypi.org/simple" }
             assert!(r.files.is_empty() && r.edits.is_empty(), "{config}");
             assert!(r.confirmed_cargo_uuids.is_empty());
             assert_eq!(warning_codes(&r), vec!["redirect_cargo_no_lockfile"]);
-            assert!(!r.warnings[0].detail.contains("put back"));
+            let detail = left(&r);
+            assert!(
+                !detail.contains("put back") && !detail.contains("get <uuid>"),
+                "{detail}"
+            );
+            assert!(
+                detail.contains("restore the matching Cargo config"),
+                "{detail}"
+            );
+            assert!(!detail.contains("mirror.example"), "{detail}");
         }
         // This patch, its registry not defined in the cargo config: cargo
         // could not even load the manifest, so the definition is put back,

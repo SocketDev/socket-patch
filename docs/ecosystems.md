@@ -4162,8 +4162,11 @@ another dependency also builds an unpatched copy. An explicit `get` reports
 `redirect_cargo_no_lockfile` and neither confirms nor updates the pin. If
 the registry definition is missing, Cargo cannot load the manifest to generate
 the lock. Run `get <uuid> --mode hosted` for that same patch to restore its
-`[registries.socket-patch-<uuid>]` block, or restore the matching Cargo config
-entry from the project. A different patch cannot restore that registry.
+`[registries.socket-patch-<uuid>]` block or a missing `index` in that block.
+A different patch cannot restore this registry. Without a lock, `get` leaves
+an existing index, dotted keys and inline tables unchanged. If Cargo still
+cannot use the registry, restore the matching Cargo config entry from the
+project before running `cargo generate-lockfile`.
 
 ## Cargo: vendored wiring in Cargo.toml
 
