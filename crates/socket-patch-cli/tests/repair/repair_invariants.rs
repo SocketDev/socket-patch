@@ -402,6 +402,51 @@ fn repair_offline_with_no_orphans_succeeds_quietly() {
     );
 }
 
+/// An intact legacy blob can only count as restored if the writer accepts
+/// its destination. Both the cache directory and a dangling entry can link.
+#[cfg(unix)]
+#[test]
+fn repair_preview_refuses_the_same_linked_legacy_destinations_as_a_real_run() {
+    use crate::common::envelope::{find_event, parse_json_envelope, warning_codes};
+
+    for link_directory in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = make_socket_dir(tmp.path());
+        let legacy = socket.join("blob");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join(REFERENCED_HASH), REFERENCED_BYTES).unwrap();
+
+        let cache = socket.join("blobs");
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = if link_directory {
+            std::os::unix::fs::symlink(&target, &cache).unwrap();
+            cache
+        } else {
+            std::fs::create_dir(&cache).unwrap();
+            let entry = cache.join(REFERENCED_HASH);
+            std::os::unix::fs::symlink(target.join(REFERENCED_HASH), &entry).unwrap();
+            entry
+        };
+
+        for flags in [&["--dry-run"][..], &[]] {
+            let (code, stdout) = run_repair(tmp.path(), flags);
+            assert_eq!(code, 1, "{link:?} {flags:?}: {stdout}");
+            let env = parse_json_envelope(&stdout);
+            assert_eq!(env["status"], "partialFailure");
+            assert!(!warning_codes(&env).contains(&"legacy_blob_dir".to_string()));
+            let failure = find_event(&env, "failed", Some("offline_missing_sources"));
+            assert_eq!(failure["details"]["hash"], REFERENCED_HASH);
+            assert!(link.is_symlink());
+            assert!(!target.join(REFERENCED_HASH).exists());
+            assert_eq!(
+                std::fs::read(legacy.join(REFERENCED_HASH)).unwrap(),
+                REFERENCED_BYTES
+            );
+        }
+    }
+}
+
 #[test]
 fn repair_offline_removes_orphan_blob() {
     // Manifest references one hash, but `.socket/blobs/` has BOTH that

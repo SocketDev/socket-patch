@@ -51,9 +51,9 @@ pub async fn get_missing_before_blobs(
 }
 
 async fn missing_from_cache(hashes: HashSet<String>, blobs_path: &Path) -> HashSet<String> {
-    // Only check presence. The reader still validates the file and its contents.
+    // Resolve only blob names. The reader still verifies their contents.
     filter_hashes(hashes, blobs_path, |dir, hash| {
-        std::fs::metadata(dir.join(hash)).is_err()
+        !is_valid_blob_hash(hash) || std::fs::metadata(dir.join(hash)).is_err()
     })
     .await
 }
@@ -207,26 +207,41 @@ pub async fn restore_from_legacy_dir(
     restored
 }
 
-/// The blobs of `hashes` the legacy folder holds intact
-/// ([`read_legacy_blob`]), in the order given: what
-/// [`restore_from_legacy_dir`] would copy, without writing anything.
+/// Intact blobs in the legacy folder, in the order given. This checks
+/// the source only. See [`preview_legacy_restore`] for a repair preview.
 pub async fn legacy_blobs_available(hashes: &[String], legacy_dir: &Path) -> Vec<String> {
-    filter_legacy_blobs(hashes.into(), legacy_dir).await
+    filter_legacy_blobs(hashes.into(), legacy_dir, None).await
 }
 
-/// As [`legacy_blobs_available`], reusing an owned list when a repair
-/// preview can pass it directly to the blocking reader.
-pub async fn filter_legacy_blobs(
+/// Check the legacy source and the destination's link policy without
+/// writing. A real copy can still fail, for example if the disk is full.
+pub async fn preview_legacy_restore(
+    hashes: Vec<String>,
+    legacy_dir: &Path,
+    blobs_dir: &Path,
+) -> Vec<String> {
+    filter_legacy_blobs(hashes.into(), legacy_dir, Some(blobs_dir)).await
+}
+
+// Reuse the repair command's owned list in the blocking task.
+async fn filter_legacy_blobs(
     hashes: std::borrow::Cow<'_, [String]>,
     legacy_dir: &Path,
+    blobs_dir: Option<&Path>,
 ) -> Vec<String> {
     if hashes.is_empty() || !legacy_dir_exists(legacy_dir).await {
         return Vec::new();
     }
     let dir = legacy_dir.to_path_buf();
+    let dest = blobs_dir.map(Path::to_path_buf);
     let mut available = hashes.into_owned();
     run_blocking(move || {
-        available.retain(|hash| read_legacy_blob_sync(&dir, hash).is_some());
+        available.retain(|hash| {
+            read_legacy_blob_sync(&dir, hash).is_some()
+                && dest
+                    .as_ref()
+                    .is_none_or(|dir| guard_cache_entry(&dir.join(hash)).is_ok())
+        });
         available
     })
     .await
@@ -294,8 +309,7 @@ pub async fn fetch_blobs_by_hash(
     let mut results: Vec<BlobFetchResult> = Vec::new();
 
     for hash in hashes {
-        let blob_path = blobs_path.join(hash);
-        if tokio::fs::metadata(&blob_path).await.is_ok() {
+        if is_valid_blob_hash(hash) && tokio::fs::metadata(blobs_path.join(hash)).await.is_ok() {
             skipped += 1;
             results.push(BlobFetchResult {
                 hash: hash.clone(),
@@ -823,6 +837,27 @@ mod tests {
         let manifest = PatchManifest::new();
         let missing = get_missing_blobs(&manifest, &blobs_path).await;
         assert!(missing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cache_presence_ignores_files_with_invalid_blob_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs");
+        std::fs::create_dir(&blobs).unwrap();
+        std::fs::write(blobs.join("invalid"), b"unrelated").unwrap();
+        std::fs::write(dir.path().join("manifest.json"), b"{}").unwrap();
+        let mut manifest = make_manifest_with_hashes(&["invalid"]);
+        let files = &mut manifest.patches.values_mut().next().unwrap().files;
+        files.values_mut().next().unwrap().before_hash = "../manifest.json".into();
+        assert_eq!(
+            get_missing_blobs(&manifest, &blobs).await,
+            HashSet::from(["invalid".to_string()])
+        );
+        assert_eq!(
+            get_missing_before_blobs(&manifest, &blobs).await,
+            HashSet::from(["../manifest.json".to_string()])
+        );
+        assert!(get_corrupt_blobs(&manifest, &blobs).await.is_empty());
     }
 
     #[tokio::test]
@@ -1364,6 +1399,41 @@ mod tests {
             found,
             HashMap::from([(empty, Vec::new()), (binary, b"\0\xff".to_vec())])
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repair_preview_excludes_linked_destinations() {
+        let socket = tempfile::tempdir().unwrap();
+        let legacy = socket.path().join(LEGACY_BLOBS_DIR);
+        let blobs = socket.path().join("blobs");
+        let hash = write_named_blob(&legacy, b"legacy").await;
+        let wanted = vec![hash.clone()];
+        assert_eq!(
+            preview_legacy_restore(wanted.clone(), &legacy, &blobs).await,
+            wanted
+        );
+        assert!(!blobs.exists());
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), &blobs).unwrap();
+        assert!(preview_legacy_restore(wanted.clone(), &legacy, &blobs)
+            .await
+            .is_empty());
+        assert!(restore_from_legacy_dir(&wanted, &legacy, &blobs)
+            .await
+            .is_empty());
+        assert!(!outside.path().join(&hash).exists());
+        std::fs::remove_file(&blobs).unwrap();
+        std::fs::create_dir(&blobs).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("missing"), blobs.join(&hash)).unwrap();
+        assert!(preview_legacy_restore(wanted.clone(), &legacy, &blobs)
+            .await
+            .is_empty());
+        assert!(restore_from_legacy_dir(&wanted, &legacy, &blobs)
+            .await
+            .is_empty());
+        assert_eq!(legacy_blobs_available(&wanted, &legacy).await, wanted);
+        assert!(!outside.path().join("missing").exists());
     }
 
     /// Neither a linked entry nor a linked folder is followed: the read
