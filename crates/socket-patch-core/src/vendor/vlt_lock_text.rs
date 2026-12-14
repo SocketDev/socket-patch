@@ -812,6 +812,12 @@ fn split_entry_text(text: &str) -> Option<(&str, &str)> {
     Some((&rest[..close], value))
 }
 
+/// Read a literal key without validating the tuple. A second line with a
+/// malformed value still makes the key ambiguous to the hosted writer.
+pub(crate) fn entry_line_key(line: &str) -> Option<&str> {
+    split_entry_text(line.strip_prefix(ENTRY_INDENT)?).map(|(key, _)| key)
+}
+
 /// `(entry text, comma, cr)` of a 4-space-indented entry line.
 fn split_entry_line(line: &str) -> Option<(&str, bool, bool)> {
     let (body, cr) = strip_cr(line);

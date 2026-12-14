@@ -21,6 +21,7 @@
     ],
     "redirect_vlt_unsupported_lock_key": [
       "an_unsupported_instance_refuses_every_instance_of_the_dep_only",
+      "a_malformed_duplicate_still_makes_the_node_ambiguous",
       "residual_gate_refuses_when_the_parsed_node_is_not_the_spliced_line",
       "competing_pins_record_only_the_final_edit_and_confirm_its_slots",
       "a_later_url_supersedes_even_an_unchanged_pin",
