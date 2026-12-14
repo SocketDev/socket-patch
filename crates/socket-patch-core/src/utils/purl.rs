@@ -338,6 +338,49 @@ pub(crate) fn parse_cargo_purl(purl: &str) -> Option<(Cow<'_, str>, Cow<'_, str>
     parse_name_version(purl, "pkg:cargo/")
 }
 
+/// A crate name as crates.io compares it: ASCII lowercase, `_` read as `-`.
+///
+/// crates.io refuses a crate whose name folds onto an existing one, so two
+/// names that fold equal name one crate: `lazy_static` and `lazy-static`,
+/// `Inflector` and `inflector`. Socket's API may serve a cargo purl with the
+/// folded name, so compare a purl's crate name with a name read from the
+/// project (`Cargo.lock`, `Cargo.toml`, a registry or vendored crate dir)
+/// through this (or [`cargo_names_match`]), never with `==`. The folded name
+/// is for comparison only: anything written into the project takes the
+/// spelling the project's own files use.
+pub fn fold_cargo_name(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b == b'_' || b.is_ascii_uppercase()) {
+        Cow::Owned(
+            name.chars()
+                .map(|c| {
+                    if c == '_' {
+                        '-'
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+/// Whether two crate names name the same crate ([`fold_cargo_name`]).
+pub fn cargo_names_match(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes().zip(b.bytes()).all(|(x, y)| {
+            let fold = |c: u8| {
+                if c == b'_' {
+                    b'-'
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            };
+            fold(x) == fold(y)
+        })
+}
+
 /// Build a Cargo PURL from components.
 pub(crate) fn build_cargo_purl(name: &str, version: &str) -> String {
     format!("pkg:cargo/{name}@{version}")
@@ -528,6 +571,18 @@ mod tests {
         assert_eq!(parse_cargo_purl("pkg:npm/lodash@4.17.21"), None);
         assert_eq!(parse_cargo_purl("pkg:cargo/@1.0.0"), None);
         assert_eq!(parse_cargo_purl("pkg:cargo/serde@"), None);
+    }
+
+    #[test]
+    fn cargo_names_fold_case_and_underscore() {
+        assert_eq!(fold_cargo_name("lazy_static"), "lazy-static");
+        assert_eq!(fold_cargo_name("Inflector"), "inflector");
+        assert!(matches!(fold_cargo_name("serde-json"), Cow::Borrowed(_)));
+        assert!(cargo_names_match("lazy_static", "lazy-static"));
+        assert!(cargo_names_match("Inflector", "inflector"));
+        assert!(cargo_names_match("Foo_Bar", "foo-bar"));
+        assert!(!cargo_names_match("lazy_static", "lazystatic"));
+        assert!(!cargo_names_match("serde", "serde-json"));
     }
 
     /// The API serves canonical (percent-encoded) purls, so a semver

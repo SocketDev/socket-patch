@@ -68,6 +68,7 @@ use super::parse_memo::ParseMemo;
 use super::state::CargoLockOriginal;
 use crate::formats::cargo::{locked_packages, metadata_checksum_key, parse_ref, LockedPackage};
 use crate::utils::fs::{atomic_write_bytes_preserving_mode, read_regular_to_string};
+use crate::utils::purl::cargo_names_match;
 
 /// Why a lock edit could not be performed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -628,6 +629,33 @@ pub async fn read_locked_versions(project_root: &Path) -> Option<HashMap<String,
     Some(map)
 }
 
+/// The crate name `<root>/Cargo.lock` spells `name` with: the `name` of a
+/// `[[package]]` entry that denotes `version` (a Socket-tagged spelling
+/// included) and names the same crate, compared as crates.io compares names
+/// ([`cargo_names_match`]: `lazy-static` finds the lock's `lazy_static`).
+/// An entry spelled exactly `name` wins. `None` when no entry matches or
+/// there is no readable lock.
+///
+/// A patch's purl may carry the folded crate name; every name this module
+/// and the manifest editors write or look up must be the lock's own.
+pub async fn locked_spelling(project_root: &Path, name: &str, version: &str) -> Option<String> {
+    let packages = read_locked_packages(project_root).await.ok()?;
+    let mut matches = packages
+        .iter()
+        .filter(|p| cargo_names_match(&p.name, name) && cargo_tag::denotes(&p.version, version));
+    let first = matches.next()?;
+    if first.name == name {
+        return Some(first.name.clone());
+    }
+    Some(
+        matches
+            .find(|p| p.name == name)
+            .unwrap_or(first)
+            .name
+            .clone(),
+    )
+}
+
 /// Read-only shape of the `[[package]]` entry for `name`+`version` — the
 /// lock-level truth source cross-mode takeover logic keys off (which mode a
 /// crate's resolution actually points at right now).
@@ -650,7 +678,9 @@ pub enum LockEntryProbe {
 }
 
 /// Probe the `[[package]]` entry for `name`+`version` (or a Socket-tagged
-/// spelling of it) without editing anything. Unreadable/unparseable locks
+/// spelling of it) without editing anything. `name` is compared as
+/// crates.io compares crate names ([`cargo_names_match`]), so a purl's
+/// folded `lazy-static` probes the lock's `lazy_static`. Unreadable/unparseable locks
 /// read as [`LockEntryProbe::Unreadable`] so callers stay fail-safe (cannot
 /// determine ⇒ keep / stay silent).
 pub async fn probe_lock_entry(project_root: &Path, name: &str, version: &str) -> LockEntryProbe {
@@ -675,7 +705,7 @@ pub async fn probe_lock_entry_for(
     };
     match packages
         .iter()
-        .filter(|p| p.name == name)
+        .filter(|p| cargo_names_match(&p.name, name))
         .filter_map(|p| entry_rank(&p.version, p.source.is_some(), version, uuid).map(|r| (r, p)))
         .min_by_key(|(r, _)| *r)
         .map(|(_, p)| p)
@@ -689,7 +719,8 @@ pub async fn probe_lock_entry_for(
     }
 }
 
-/// Number of `[[package]]` entries matching `name`+`version`. More than one
+/// Number of `[[package]]` entries matching `name`+`version` (names
+/// compared as [`cargo_names_match`] does). More than one
 /// means the lock resolves the same name+version from multiple sources (e.g.
 /// registry + git fork), the shape whose `dependencies` arrays use full
 /// package-id strings that [`detach_lock_entry`]'s surgery would dangle —
@@ -708,7 +739,7 @@ pub async fn count_lock_entries(project_root: &Path, name: &str, version: &str) 
     };
     let hits: Vec<&LockedPackage> = packages
         .iter()
-        .filter(|p| p.name == name && cargo_tag::denotes(&p.version, version))
+        .filter(|p| cargo_names_match(&p.name, name) && cargo_tag::denotes(&p.version, version))
         .collect();
     let untagged_detached =
         |p: &LockedPackage| p.source.is_none() && cargo_tag::tag_uuid(&p.version).is_none();
@@ -736,7 +767,7 @@ async fn probe_lock_entry_for_unmemoized(
     };
     match locked_packages(&doc)
         .into_iter()
-        .filter(|p| p.name == name)
+        .filter(|p| cargo_names_match(&p.name, name))
         .filter_map(|p| entry_rank(&p.version, p.source.is_some(), version, uuid).map(|r| (r, p)))
         .min_by_key(|(r, _)| *r)
         .map(|(_, p)| p)
@@ -758,7 +789,7 @@ async fn count_lock_entries_unmemoized(project_root: &Path, name: &str, version:
     };
     let hits: Vec<LockedPackage> = locked_packages(&doc)
         .into_iter()
-        .filter(|p| p.name == name && cargo_tag::denotes(&p.version, version))
+        .filter(|p| cargo_names_match(&p.name, name) && cargo_tag::denotes(&p.version, version))
         .collect();
     let untagged_detached =
         |p: &LockedPackage| p.source.is_none() && cargo_tag::tag_uuid(&p.version).is_none();
@@ -1433,6 +1464,54 @@ mod tests {
             .await
             .unwrap();
         assert!(read_locked_versions(empty.path()).await.is_none());
+    }
+
+    /// A purl's folded crate name (`lazy-static`, `inflector`) finds the
+    /// lock's own spelling (`lazy_static`, `Inflector`): the name every
+    /// vendored path, `[patch]` key and lock edit is written with.
+    #[tokio::test]
+    async fn folded_crate_names_find_the_locks_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(
+            dir.path().join("Cargo.lock"),
+            format!(
+                "version = 4\n\n\
+                 [[package]]\nname = \"lazy_static\"\nversion = \"1.4.0\"\nsource = \"{SOURCE}\"\n\n\
+                 [[package]]\nname = \"Inflector\"\nversion = \"0.11.4+socket.{UUID}\"\n\n\
+                 [[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"{SOURCE}\"\n"
+            ),
+        )
+        .await
+        .unwrap();
+        let root = dir.path();
+        assert_eq!(
+            locked_spelling(root, "lazy-static", "1.4.0")
+                .await
+                .as_deref(),
+            Some("lazy_static")
+        );
+        assert_eq!(
+            locked_spelling(root, "inflector", "0.11.4")
+                .await
+                .as_deref(),
+            Some("Inflector")
+        );
+        assert_eq!(
+            locked_spelling(root, "serde", "1.0.200").await.as_deref(),
+            Some("serde")
+        );
+        assert_eq!(locked_spelling(root, "lazy-static", "1.5.0").await, None);
+        assert_eq!(locked_spelling(root, "lazystatic", "1.4.0").await, None);
+
+        assert_eq!(
+            probe_lock_entry(root, "lazy-static", "1.4.0").await,
+            LockEntryProbe::Source(SOURCE.to_string())
+        );
+        assert_eq!(
+            probe_lock_entry(root, "inflector", "0.11.4").await,
+            LockEntryProbe::Detached(Some(UUID.to_string()))
+        );
+        assert_eq!(count_lock_entries(root, "lazy-static", "1.4.0").await, 1);
     }
 
     /// The lock is a user-owned committed file we merely edit: the atomic

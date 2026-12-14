@@ -29,7 +29,7 @@ use std::fmt;
 use crate::crawlers::python_crawler::canonicalize_pypi_name;
 use crate::crawlers::Ecosystem;
 use crate::utils::composer_version::composer_version_key;
-use crate::utils::purl::{normalize_purl, strip_purl_qualifiers};
+use crate::utils::purl::{fold_cargo_name, normalize_purl, strip_purl_qualifiers};
 use crate::vendor::nuget_feed::normalize_nuget_version;
 
 /// The canonical spelling of a purl's package release: surrounding
@@ -41,7 +41,10 @@ use crate::vendor::nuget_feed::normalize_nuget_version;
 /// - `nuget`: case (name and version — NuGet compares both
 ///   case-insensitively);
 /// - `composer`: name case (`vendor/name`); the version keeps its spelling,
-///   since a `dev-` branch name is case-sensitive.
+///   since a `dev-` branch name is case-sensitive;
+/// - `cargo`: name case and `_`/`-` ([`fold_cargo_name`]), as crates.io
+///   compares crate names (`lazy_static` / `lazy-static`, `Inflector` /
+///   `inflector`); the version keeps its spelling.
 ///
 /// Every other ecosystem keeps its spelling: npm forbids uppercase, and
 /// Maven groups and Go module paths are case-sensitive.
@@ -67,19 +70,24 @@ fn is_canonical_base(purl: &str) -> bool {
     if purl.trim().len() != purl.len() || purl.bytes().any(|b| matches!(b, b'?' | b'#' | b'%')) {
         return false;
     }
-    let Some((ty, _)) = purl
+    let Some((ty, tail)) = purl
         .strip_prefix("pkg:")
         .and_then(|rest| rest.split_once('/'))
     else {
         return true;
     };
+    if ty == "cargo" {
+        // The common cargo name is already folded: keep the fast path.
+        let name = tail.rsplit_once('@').map_or(tail, |(name, _)| name);
+        return !name.bytes().any(|b| b == b'_' || b.is_ascii_uppercase());
+    }
     !ty.bytes().any(|b| b.is_ascii_uppercase()) && !folds_spelling(ty)
 }
 
 /// Whether [`canonical_base_purl`] folds the name or version spelling of
 /// a (lowercase) purl type; every other type keeps its spelling.
 fn folds_spelling(ty: &str) -> bool {
-    matches!(ty, "pypi" | "nuget" | "composer")
+    matches!(ty, "pypi" | "nuget" | "composer" | "cargo")
 }
 
 fn rebuild_canonical_base_purl(purl: &str) -> String {
@@ -99,6 +107,10 @@ fn rebuild_canonical_base_purl(purl: &str) -> String {
         "pypi" => (canonicalize_pypi_name(name), version.map(str::to_string)),
         "nuget" => (name.to_lowercase(), version.map(str::to_lowercase)),
         "composer" => (name.to_lowercase(), version.map(str::to_string)),
+        "cargo" => (
+            fold_cargo_name(name).into_owned(),
+            version.map(str::to_string),
+        ),
         _ => {
             debug_assert!(!folds_spelling(&ty), "{ty} folds but has no arm");
             (name.to_string(), version.map(str::to_string))
@@ -377,6 +389,9 @@ mod tests {
             "pkg:maven/org.Example/Lib@1.0",
             "pkg:gem/nokogiri@1.16.5",
             "pkg:cargo/serde@1.0.0",
+            "pkg:cargo/lazy_static@1.4.0",
+            "pkg:cargo/Inflector@0.11.4",
+            "pkg:Cargo/serde@1.0.0",
             "pkg:npm/caf\u{e9}@1.0.0",
             "pkg:npm/caf\u{e9}%41@1.0.0",
             "pkg:npm/\u{2603}@1.0.0?x=\u{e9}",
@@ -408,6 +423,26 @@ mod tests {
             canonical_base_purl("pkg:nuget/Newtonsoft.Json@13.0.1-Beta"),
             "pkg:nuget/newtonsoft.json@13.0.1-beta"
         );
+        assert_eq!(
+            canonical_base_purl("pkg:cargo/lazy_static@1.4.0"),
+            "pkg:cargo/lazy-static@1.4.0"
+        );
+        assert_eq!(
+            canonical_base_purl("pkg:cargo/Inflector@0.11.4-RC1"),
+            "pkg:cargo/inflector@0.11.4-RC1"
+        );
+        assert!(PurlKey::same(
+            "pkg:cargo/lazy_static@1.4.0",
+            "pkg:cargo/lazy-static@1.4.0"
+        ));
+        assert!(PurlKey::same(
+            "pkg:cargo/Inflector@0.11.4",
+            "pkg:cargo/inflector@0.11.4"
+        ));
+        assert!(!PurlKey::same(
+            "pkg:cargo/lazy_static@1.4.0",
+            "pkg:cargo/lazy-static@1.4.1"
+        ));
         assert_eq!(
             canonical_base_purl("pkg:composer/Monolog/Monolog@dev-Main"),
             "pkg:composer/monolog/monolog@dev-Main"
