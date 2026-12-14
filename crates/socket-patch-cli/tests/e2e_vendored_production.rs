@@ -51,7 +51,7 @@
 //! |-----------|------|------------|-----------------------------|
 //! | npm    | `pkg:npm/minimist@1.2.2`        | `642d7f02-ebc1-4ab0-99e2-07f5dd8463cb` | `Socket Community Patch` header |
 //! | PyPI   | `pkg:pypi/urllib3@1.26.18`      | *any of three* (see [`PYPI_UUIDS`])    | `Socket Community Patch` header |
-//! | gem    | `pkg:gem/activestorage@6.0.3`   | *any of* [`GEM_PATCHES`]               | `Socket Community Patch` header |
+//! | gem    | `pkg:gem/activesupport@6.0.3`   | *any of* [`GEM_PATCHES`]               | `Socket Community Patch` header |
 //! | Maven  | `pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.7.9.2` | `8e82692a-a5bd-40ac-97a7-4f1483449fd6` | the patched `SubTypeValidator.class` (the record's `afterHash`) |
 //!
 //! # Ecosystem coverage notes (gaps, and one resolved gap)
@@ -161,62 +161,18 @@ const PYPI_UUIDS: &[&str] = &[
     "e828efa5-5c6d-43f3-9909-03f5ac232b98",
 ];
 
-/// The gem pin is deliberately UNQUALIFIED. Production publishes the purl as
-/// `pkg:gem/activestorage@6.0.3?platform=ruby`, but nothing client-side
-/// strips qualifiers — the SERVER normalizes both spellings to the same
-/// patch set (verified live against `/patch/by-package`), so this pins the
-/// bare spelling the CLI's own crawler synthesizes.
-const GEM_PURL: &str = "pkg:gem/activestorage@6.0.3";
-const GEM_NAME: &str = "activestorage";
+/// Use the bare purl the crawler produces. The public catalog also
+/// accepts the equivalent platform-qualified Ruby purl.
+const GEM_PURL: &str = "pkg:gem/activesupport@6.0.3";
+const GEM_NAME: &str = "activesupport";
 const GEM_VERSION: &str = "6.0.3";
-/// Any-of pin set for the gem leg: `(patch uuid, the file its diff marks)`.
-/// Production has published several distinct free 6.0.3 patches (one per
-/// advisory), the manifest holds one patch per PURL, and the CLI's own
-/// ranking (`socket_patch_core::api::ranking`: severity, advisory count,
-/// then newest) picks one — the pick changes whenever
-/// production publishes a new or merged patch, so the leg accepts any pinned patch and probes the marker file that PATCH
-/// actually touches. When production publishes another acceptable 6.0.3
-/// patch, verify its `/patch/view` blobs carry the marker and append it here
-/// (and to the hosted suite's `GEM_UUIDS`).
+/// Each approved patch and an existing file that gains its marker.
+/// Keep the UUIDs aligned with the hosted proof's GEM_UUIDS.
 const GEM_PATCHES: &[(&str, &str)] = &[
-    // GHSA-m42x-37p3-fv5w / CVE-2020-8162, from the 2026-08-18 catalog
-    // republish.
+    // GHSA-2p68-f74v-9wc6 also changes redis_cache_store.rb.
     (
-        "15e960b5-f432-4b6c-b8aa-534a2b419323",
-        "lib/active_storage/service/s3_service.rb",
-    ),
-    // GHSA-9xrj-h377-fr87 / CVE-2026-33195, published 2026-08-20T16:14Z
-    // (also touches disk_controller.rb + errors.rb; the service file is the
-    // marker probe).
-    (
-        "eeb6bf9f-96c0-4963-a0f1-2e88f91f8b1a",
-        "lib/active_storage/service/disk_service.rb",
-    ),
-    // GHSA-r4mg-4433-c7g3 / CVE-2025-24293, published 2026-08-20T20:31Z.
-    (
-        "c1a1cd3c-b670-4e44-b4fa-1a63ecd42db6",
-        "lib/active_storage/transformers/image_processing_transformer.rb",
-    ),
-    // GHSA-xr9x-r78c-5hrm / CVE-2026-66066, published 2026-08-21T19:07Z
-    // (also adds lib/active_storage/vips.rb).
-    (
-        "9c2b4925-b413-4a3a-bb3a-9990440fb446",
-        "lib/active_storage/transformers/image_processing_transformer.rb",
-    ),
-    // GHSA-f3w6-w445-fwh9 / CVE-2026-122006, published 2026-11-06T20:56Z
-    // (also touches engine.rb and adds image_magick.rb + policy.xml).
-    (
-        "c29ea174-efc2-443b-ab66-b6ba73c9d6ae",
-        "lib/active_storage/analyzer/image_analyzer.rb",
-    ),
-    // GHSA-w749-p3v6-hccq / CVE-2022-21831, published 2026-11-26T01:43Z
-    // (also touches engine.rb + active_storage.rb). A republish: production
-    // withdrew the earlier patch for this advisory (6c4141c5-…) and the
-    // merged patch that contained it (01019627-…) at the same minute, so
-    // both are gone from this set.
-    (
-        "146ef6aa-f43e-42aa-9891-0983435220e2",
-        "lib/active_storage/transformers/image_processing_transformer.rb",
+        "f6e9cc97-51e4-4d84-b646-4635a781765b",
+        "lib/active_support/cache/mem_cache_store.rb",
     ),
 ];
 
@@ -2128,12 +2084,12 @@ fn pypi_uv_lock_vendored_install_proof() {
 // ===========================================================================
 
 /// Full vendored install proof for RubyGems: `scan --mode vendored` resolves
-/// the free activestorage patch, materializes the patched gem under
+/// the free activesupport patch, materializes the patched gem under
 /// `.socket/vendor/gem/<uuid>/<name>-<version>/`, and lands the mandatory
 /// pair edit (Gemfile exact pin + `path:`, lock `PATH` section +
 /// `(= <version>)!` DEPENDENCIES pin). The delivery proof copies ONLY the
 /// committable files into a fresh dir and runs a frozen `bundle install`
-/// against a fresh empty `BUNDLE_PATH`: activestorage MUST resolve from the
+/// against a fresh empty `BUNDLE_PATH`: activesupport MUST resolve from the
 /// vendored path source (its dependencies legitimately come from
 /// rubygems.org — a path source only pins the one gem), and the file the
 /// patch rewrites must carry the `Socket Community Patch` header.
@@ -2150,21 +2106,14 @@ fn gem_bundler_vendored_install_proof() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let proj = tmp.path().join("proj");
     std::fs::create_dir_all(&proj).expect("mkdir proj");
-    // Deployment layout — `vendor/bundle` INSIDE the project: the gem crawler
-    // probes `vendor/bundle/<engine>/*/gems/` in local mode, and the vendor
-    // backend's local-build fallback needs the crawler-visible install (the
-    // `specifications/` sibling carries the local stub gemspec) while
-    // production's served stub is invalid (D4). The app config stays OUTSIDE
-    // the project so no `.bundle/config` joins the committable set.
+    // Keep the deployment install visible to the gem crawler under
+    // vendor/bundle. Store the app config outside the project so no
+    // .bundle/config joins the files copied into the fresh checkout.
     let bundle_path = proj.join("vendor/bundle").display().to_string();
     let bundle_config = tmp.path().join("bundle-config").display().to_string();
-    // mimemagic (pulled via activestorage → marcel) builds against the system
-    // shared-mime-info DB, which not every host installs — use the gem's
-    // bundled placeholder instead of depending on a host package.
     let env = [
         ("BUNDLE_PATH", bundle_path.as_str()),
         ("BUNDLE_APP_CONFIG", bundle_config.as_str()),
-        ("USE_FREEDESKTOP_PLACEHOLDER", "true"),
     ];
 
     std::fs::write(
@@ -2235,17 +2184,11 @@ fn gem_bundler_vendored_install_proof() {
             }),
         "{LEG}: the gem patch download failed.\nenvelope:\n{env_json:#}"
     );
-    // Purl-scoped (NOT run-wide counts): a future free patch on one of the
-    // fixture's transitive Rails gems must not red this leg.
+    // Check the direct dependency even if a transitive gem also has a patch.
     assert_vendor_applied_for(&env_json, &format!("{GEM_NAME}@{GEM_VERSION}"), LEG);
 
-    // Route attribution: EXACTLY one of the two markers must be present for
-    // this purl — the service artifact was used (`vendor_prebuilt_downloaded`)
-    // or the invalid-served-stub fallback built locally
-    // (`vendor_prebuilt_stub_invalid`). Asserting exactly one auto-retires the
-    // fallback expectation the moment the server-side stub fix deploys and the
-    // rebuilt artifacts serve valid stubs (and catches both-or-neither as a
-    // defect either way).
+    // Count only the direct gem's route markers. The successful apply
+    // and fresh install below also require a usable gemspec.
     let route_markers = env_json["events"]
         .as_array()
         .cloned()
@@ -2301,7 +2244,7 @@ fn gem_bundler_vendored_install_proof() {
     // committed lock — including its vendored PATH source — and fail rather
     // than re-resolve, mirroring docker_e2e_vendor_gem's stage 2. The gem's
     // dependencies come from rubygems.org (a path source pins only the one
-    // gem), so the install is online; the point is that activestorage itself
+    // gem), so the install is online; the point is that activesupport itself
     // can only come from `.socket/vendor/`.
     let fresh = tmp.path().join("fresh");
     std::fs::create_dir_all(&fresh).unwrap();
@@ -2313,8 +2256,6 @@ fn gem_bundler_vendored_install_proof() {
         ("BUNDLE_PATH", fresh_bundle.as_str()),
         ("BUNDLE_APP_CONFIG", fresh_bundle.as_str()),
         ("BUNDLE_FROZEN", "true"),
-        // Same shared-mime-info hazard as the upstream install above.
-        ("USE_FREEDESKTOP_PLACEHOLDER", "true"),
     ];
     let lock_committed = std::fs::read(fresh.join("Gemfile.lock")).unwrap();
     let fresh_install = bundle(&fresh, &["install"], &fresh_env);

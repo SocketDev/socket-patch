@@ -35,6 +35,14 @@ Poetry, PDM, and Pipenv production installers are covered by their
 production install-proof cases in this suite. Controlled fixtures and production
 coverage are distinct; neither should be inferred from the other.
 
+### Bundler
+
+The RubyGems proof pins `activesupport` 6.0.3 for GHSA-2p68-f74v-9wc6.
+The scan must change the direct gem's source and SHA-256 checksum. After a
+frozen reinstall, the test checks each installed file the patch changes
+against the published hashes. The [vendored proof](vendored-production-e2e.md#rubygems-artifact-validation)
+uses the same patch.
+
 ### If a required patch is withdrawn
 
 1. Choose a published free patch in the same ecosystem, preferably a small package

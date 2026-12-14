@@ -35,7 +35,7 @@
 //! |-----------|------|------------|----------|
 //! | npm    | `pkg:npm/minimist@1.2.2`        | `642d7f02-ebc1-4ab0-99e2-07f5dd8463cb` | GHSA-xvch-5gv4-984h (CVE-2021-44906) |
 //! | PyPI   | `pkg:pypi/urllib3@1.26.18`      | *any of three* (see [`PYPI_UUIDS`])    | GHSA-gm62-xv2j-4w53 &co |
-//! | gem    | `pkg:gem/activestorage@6.0.3`   | *any of* [`GEM_UUIDS`] (six today, one advisory each) | GHSA-m42x-37p3-fv5w (CVE-2020-8162), GHSA-w749-p3v6-hccq (CVE-2022-21831), GHSA-9xrj-h377-fr87 (CVE-2026-33195), GHSA-r4mg-4433-c7g3 (CVE-2025-24293), GHSA-xr9x-r78c-5hrm (CVE-2026-66066), GHSA-f3w6-w445-fwh9 (CVE-2026-122006) |
+//! | gem    | `pkg:gem/activesupport@6.0.3`   | [`GEM_UUIDS`] | GHSA-2p68-f74v-9wc6 |
 //! | Maven  | `pkg:maven/com.fasterxml.jackson.core/jackson-databind@2.7.9.2` | `8e82692a-a5bd-40ac-97a7-4f1483449fd6` | GHSA-qr7j-h6gg-jmgc (CVE-2018-11307) |
 //!
 //! `docs/testing/hosted-production-e2e.md` explains how these were chosen and
@@ -149,53 +149,15 @@ const PYPI_UUIDS: &[&str] = &[
     "e828efa5-5c6d-43f3-9909-03f5ac232b98",
 ];
 
-/// The gem pin is deliberately UNQUALIFIED. Production publishes the purl as
-/// `pkg:gem/activestorage@6.0.3?platform=ruby`, but nothing client-side
-/// strips qualifiers — the SERVER normalizes both spellings to the same
-/// patch set (verified live against `/patch/by-package`), so this pins the
-/// bare spelling the CLI's own crawler synthesizes.
-const GEM_PURL: &str = "pkg:gem/activestorage@6.0.3";
-const GEM_NAME: &str = "activestorage";
+/// Use the bare purl the crawler produces. The public catalog also
+/// accepts the equivalent platform-qualified Ruby purl.
+const GEM_PURL: &str = "pkg:gem/activesupport@6.0.3";
+const GEM_NAME: &str = "activesupport";
 const GEM_VERSION: &str = "6.0.3";
-/// Acceptable patch UUIDs for [`GEM_PURL`] — an any-of set, mirroring
-/// [`PYPI_UUIDS`]: patch selection is ranked by `api::ranking` (merged
-/// patches first, newest first) and scan always auto-selects the top
-/// candidate, so pinning a single UUID would red the required check whenever
-/// production publishes a newer or merged 6.0.3 patch. The gem leg parses
-/// the UUID actually WIRED into the rewritten
-/// Gemfile, asserts it is one of these, and content-verifies against that
-/// exact patch's `/patch/view` manifest. When production publishes another
-/// acceptable 6.0.3 patch, verify it and append its UUID here.
-const GEM_UUIDS: &[&str] = &[
-    // GHSA-m42x-37p3-fv5w / CVE-2020-8162 (s3_service.rb), from the
-    // 2026-08-18 catalog republish.
-    "15e960b5-f432-4b6c-b8aa-534a2b419323",
-    // GHSA-9xrj-h377-fr87 / CVE-2026-33195 (disk_service.rb +
-    // disk_controller.rb + errors.rb), published 2026-08-20T16:14Z when
-    // production extended 6.0.3 with a third advisory.
-    "eeb6bf9f-96c0-4963-a0f1-2e88f91f8b1a",
-    // GHSA-r4mg-4433-c7g3 / CVE-2025-24293 (image_processing_transformer.rb),
-    // published 2026-08-20T20:31Z — the fourth advisory.
-    "c1a1cd3c-b670-4e44-b4fa-1a63ecd42db6",
-    // GHSA-xr9x-r78c-5hrm / CVE-2026-66066 (image_processing_transformer.rb +
-    // NEW lib/active_storage/vips.rb backporting the libvips
-    // unfuzzed-operations hardening), published 2026-08-21T19:07Z — the fifth
-    // advisory; selected until the 2026-09-04 merged patch below.
-    "9c2b4925-b413-4a3a-bb3a-9990440fb446",
-    // GHSA-f3w6-w445-fwh9 / CVE-2026-122006 (analyzer/image_analyzer.rb +
-    // engine.rb, NEW image_magick.rb and image_magick/policy.xml), published
-    // 2026-11-06T20:56Z. Next in the ranking after the pick below.
-    "c29ea174-efc2-443b-ab66-b6ba73c9d6ae",
-    // GHSA-w749-p3v6-hccq / CVE-2022-21831 (image_processing_transformer.rb +
-    // engine.rb + active_storage.rb), published 2026-11-26T01:43Z; the
-    // redirect wires this one now. It is a republish of the second advisory's
-    // patch: production withdrew that patch (6c4141c5-…, superseded) at the
-    // same minute, and with it the merged patch 01019627-… that contained it
-    // (three advisories in one artifact, the pick since 2026-09-04). Neither
-    // can be wired any more, so both are gone from this set; until production
-    // publishes a merged patch again the pick covers one advisory.
-    "146ef6aa-f43e-42aa-9891-0983435220e2",
-];
+/// Approved patches for the direct gem. Verify any new pin against the
+/// installed file hashes and update the vendored marker probe as well.
+/// GHSA-2p68-f74v-9wc6 changes the MemCacheStore and RedisCacheStore files.
+const GEM_UUIDS: &[&str] = &["f6e9cc97-51e4-4d84-b646-4635a781765b"];
 
 /// Header the patch service injects into patched npm / PyPI source files.
 const PATCH_MARKER: &str = "Socket Community Patch";
@@ -828,8 +790,7 @@ async fn preflight_required_patches_are_published() {
 ///
 /// This asserts only that the signal EXISTS (every patch names >= 1
 /// advisory), never how many. Production published its first merged patch on
-/// 2026-09-04 (the activestorage 6.0.3 artifact covering three advisories,
-/// see [`GEM_UUIDS`]); a count of >= 2 is expected, not a regression, and
+/// 2026-09-04. A count of two or more is expected for a merged patch and
 /// must never fail this test.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live production API: contacts patches-api.socket.dev. Run with --ignored."]
@@ -2149,10 +2110,6 @@ async fn gem_bundler_hosted_install_proof() {
     let env = [
         ("BUNDLE_PATH", bundle_path.as_str()),
         ("BUNDLE_APP_CONFIG", bundle_path.as_str()),
-        // mimemagic (pulled via activestorage → marcel) builds against the
-        // system shared-mime-info DB, which no workflow installs — use the
-        // gem's bundled placeholder instead of depending on a host package.
-        ("USE_FREEDESKTOP_PLACEHOLDER", "true"),
     ];
 
     std::fs::write(
@@ -2270,7 +2227,6 @@ async fn gem_bundler_hosted_install_proof() {
         ("BUNDLE_PATH", bundle_path.as_str()),
         ("BUNDLE_APP_CONFIG", bundle_path.as_str()),
         ("BUNDLE_FROZEN", "true"),
-        ("USE_FREEDESKTOP_PLACEHOLDER", "true"),
     ];
     let reinstall = tool(&proj, "bundle", &["install"], &reinstall_env);
     assert!(
