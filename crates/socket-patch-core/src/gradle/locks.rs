@@ -11,7 +11,7 @@
 //! Locks never filter scan; hosted mode rewrites the base version to the
 //! suffixed one in every lock file, and discovery reports lock membership.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::{join_rel, ListFn};
 
@@ -259,24 +259,32 @@ impl LockEdits {
                 *found = true;
             }
         }
-        let mut touched = HashSet::new();
+        // Ignore absent sources unless an earlier change could have created
+        // them. Only coordinates used by multiple active edits require replay.
+        let mut uses = HashMap::new();
+        let mut active = Vec::new();
+        for (from, to) in &self.changes {
+            let (from, to) = (from.as_str(), to.as_str());
+            if !present[from] && !uses.contains_key(from) {
+                continue;
+            }
+            *uses.entry(from).or_insert(0usize) += 1;
+            *uses.entry(to).or_insert(0usize) += 1;
+            active.push((from, to));
+        }
         let mut replacements = HashMap::new();
         let mut merged = None;
         let mut growth = 0;
-        for (from, to) in &self.changes {
-            if !present[from.as_str()] && !touched.contains(from) {
-                continue;
-            }
-            // Overlapping edits can consume a version produced earlier,
-            // or merge two old versions into the same new one.
-            if !touched.insert(from) || !touched.insert(to) {
-                return self.apply_in_order(text);
-            }
-            if present[to.as_str()] {
-                merged = rewrite_one(merged.as_deref().unwrap_or(text), from, to);
+        for (from, to) in active {
+            if uses[from] > 1 || uses[to] > 1 || present[to] {
+                // Merges and chains keep their original order. A prior edit
+                // may already have consumed the source of this change.
+                if let Some(next) = rewrite_one(merged.as_deref().unwrap_or(text), from, to) {
+                    merged = Some(next);
+                }
             } else {
                 growth += to.len().saturating_sub(from.len());
-                replacements.insert(from.as_str(), to.as_str());
+                replacements.insert(from, to);
             }
         }
         if replacements.is_empty() {
@@ -288,16 +296,6 @@ impl LockEdits {
             growth,
             |c| replacements.get(c).copied(),
         ))
-    }
-
-    fn apply_in_order(&self, text: &str) -> Option<String> {
-        let mut out = None;
-        for (from, to) in &self.changes {
-            if let Some(next) = rewrite_one(out.as_deref().unwrap_or(text), from, to) {
-                out = Some(next);
-            }
-        }
-        out
     }
 }
 
@@ -488,6 +486,24 @@ empty=annotationProcessor,testAnnotationProcessor
                 }
             }
         }
+    }
+
+    #[test]
+    fn replacements_and_chains_do_not_discard_independent_changes() {
+        let mut batch = LockEdits::default();
+        let mut text = String::from("g:a:1=runtime\ng:a:old=api\n");
+        let mut expected = String::from("g:a:next=api,runtime\n");
+        batch.add("g", "a", "1", "new");
+        for i in 0..100 {
+            let module = format!("dep{i}");
+            batch.add("g", &module, "1", "2");
+            text.push_str(&format!("g:{module}:1=api\r\n"));
+            expected.push_str(&format!("g:{module}:2=api\r\n"));
+        }
+        batch.add("g", "a", "old", "new");
+        batch.add("g", "a", "new", "next");
+        batch.add("g", "a", "new", "absent");
+        assert_eq!(batch.apply(&text), Some(expected));
     }
 
     #[test]

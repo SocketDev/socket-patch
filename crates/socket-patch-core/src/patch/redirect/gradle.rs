@@ -1227,7 +1227,6 @@ pub(crate) fn rewrite_gradle_hosted(
         return;
     }
     let graph = graph_of(files);
-    let mut locks = parsed_locks(&graph, files);
     let index = files
         .get(HOSTED_INDEX_REL)
         .map_or(Ok(Vec::new()), |t| parse_index(t));
@@ -1239,7 +1238,14 @@ pub(crate) fn rewrite_gradle_hosted(
     let rows = index.unwrap_or_default();
     let vendored_gas = vendored_gas(files);
     let dsls = build_dsls(files);
-    let any_lock = !locks.is_empty();
+    // A project-wide refusal only needs the lock presence for its manual snippet.
+    let (mut locks, any_lock) = if checks.project.is_some() {
+        (Vec::new(), !lockfile_paths(&graph, files).is_empty())
+    } else {
+        let locks = parsed_locks(&graph, files);
+        let any_lock = !locks.is_empty();
+        (locks, any_lock)
+    };
 
     let mut verification = files.get(VERIFICATION_REL).cloned();
     let mut left_components: Vec<RewriteWarning> = Vec::new();
