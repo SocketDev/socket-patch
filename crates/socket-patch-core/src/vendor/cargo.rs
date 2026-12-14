@@ -133,21 +133,19 @@ async fn multi_version_warning(
     ))
 }
 
-/// Note code: a crate this run puts behind a path `[patch]` entry for the
-/// first time. Cargo compiles a path source as local code, without the
+/// A crate newly wired through a path `[patch]` entry. Cargo compiles
+/// a path source as local code, without the
 /// `--cap-lints allow` it passes for a registry crate (#2541).
 pub const LINTS_UNCAPPED: &str = "cargo_vendored_lints_uncapped";
 
-/// The [`LINTS_UNCAPPED`] note for `name@version`. Which crates it bites is
-/// not knowable without compiling them, so every newly wired crate gets it.
+/// Only a build reveals which crates are affected. Keep the advice
+/// conditional for previews and ejects that can still roll back.
 fn lints_uncapped_warning(name: &str, version: &str) -> VendorWarning {
     VendorWarning::new(
         LINTS_UNCAPPED,
         format!(
-            "cargo builds the vendored {name}@{version} as local code, without the \
-             `--cap-lints allow` it gives a registry crate: the crate's warnings are printed, \
-             `-D warnings` applies to it, and a lint its own source denies fails the build. \
-             Build the project once before you commit"
+            "If you vendor {name}@{version}, Cargo shows warnings (no `--cap-lints allow`). \
+             `-D warnings` or denied lints can break the build. Build before committing."
         ),
     )
 }
@@ -2767,7 +2765,9 @@ mod tests {
             let details = noted(warnings);
             assert_eq!(details.len(), 1, "{warnings:?}");
             assert!(
-                details[0].contains("cfg-if@1.0.4") && details[0].contains("--cap-lints allow"),
+                details[0].starts_with("If you vendor cfg-if@1.0.4")
+                    && details[0].contains("--cap-lints allow")
+                    && details[0].contains("-D warnings"),
                 "{details:?}"
             );
         }
@@ -2792,27 +2792,33 @@ mod tests {
             );
         }
 
-        // The user puts the manifest and the lock back (the build broke on
-        // a lint) and the copy dir stays: the crate is a registry source
-        // again, so the next run that wires it says so again.
+        // A rollback with `--preserve-state` restores the registry source
+        // but keeps the copy. Both preview and re-vendor need a fresh note.
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
-        let manifest = tokio::fs::read(root.join("Cargo.toml")).await.unwrap();
-        let lock = tokio::fs::read(root.join("Cargo.lock")).await.unwrap();
-        let (result, _, _) =
+        let registry = lock_text(root).await;
+        let (result, entry, _) =
             expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
         assert!(result.success, "{:?}", result.error);
-        tokio::fs::write(root.join("Cargo.toml"), &manifest)
-            .await
-            .unwrap();
-        tokio::fs::write(root.join("Cargo.lock"), &lock)
-            .await
-            .unwrap();
+        let reverted = revert_cargo_vendor_opts(
+            &entry.unwrap(),
+            root,
+            RevertOpts {
+                dry_run: false,
+                keep_artifact: true,
+            },
+        )
+        .await;
+        assert!(reverted.success, "{:?}", reverted.error);
         assert!(socket_copy_present(root, "cfg-if", "1.0.4").await);
+        assert!(manifest_path(root).await.is_none());
+        assert_eq!(lock_text(root).await, registry);
         for dry_run in [true, false] {
             let (result, _, rewired) =
                 expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await);
             assert!(result.success, "{:?}", result.error);
+            assert_eq!(manifest_path(root).await.is_some(), !dry_run);
+            assert_eq!(lock_text(root).await == registry, dry_run);
             assert_eq!(
                 noted(&rewired).len(),
                 1,

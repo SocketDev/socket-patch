@@ -831,7 +831,7 @@ fn advisory_line(
         let krate = normalize_purl(purl);
         let krate = krate.strip_prefix("pkg:cargo/").unwrap_or(&krate);
         return Some(format!(
-            "Note: the vendored {krate} builds as local code too (see the note above)."
+            "Note: If vendored, {krate} also builds without `--cap-lints allow`."
         ));
     }
     format_advisory(warning.code, &warning.detail, verbose)
@@ -7283,23 +7283,27 @@ mod warning_counting_tests {
         let note = |name: &str| {
             VendorWarning::new(
                 vendor::cargo::LINTS_UNCAPPED,
-                format!("cargo builds the vendored {name} as local code, and so on"),
+                format!("If you vendor {name}, Cargo shows warnings."),
             )
         };
 
+        let cfg_if = "pkg:cargo/cfg-if@1.0.4";
         let first = note("cfg-if@1.0.4");
+        env.record(PatchEvent::new(PatchAction::Applied, cfg_if));
         assert_eq!(
-            advisory_line(&env, "pkg:cargo/cfg-if@1.0.4", &first, false),
+            advisory_line(&env, cfg_if, &first, false),
             Some(format!("Note: {}", first.detail)),
         );
-        record_warning(&mut env, "pkg:cargo/cfg-if@1.0.4", &first, &common);
+        record_warning(&mut env, cfg_if, &first, &common);
 
+        let chrono = "pkg:cargo/chrono@0.4.19";
         let second = note("chrono@0.4.19");
+        env.record(PatchEvent::new(PatchAction::Applied, chrono));
         assert_eq!(
-            advisory_line(&env, "pkg:cargo/chrono@0.4.19", &second, false).as_deref(),
-            Some("Note: the vendored chrono@0.4.19 builds as local code too (see the note above)."),
+            advisory_line(&env, chrono, &second, false).as_deref(),
+            Some("Note: If vendored, chrono@0.4.19 also builds without `--cap-lints allow`."),
         );
-        record_warning(&mut env, "pkg:cargo/chrono@0.4.19", &second, &common);
+        record_warning(&mut env, chrono, &second, &common);
         let details: Vec<&str> = env
             .events
             .iter()
@@ -7309,9 +7313,18 @@ mod warning_counting_tests {
 
         let other = VendorWarning::new("vendor_fetched_missing", "fetched a missing blob");
         assert_eq!(
-            advisory_line(&env, "pkg:cargo/chrono@0.4.19", &other, false).as_deref(),
+            advisory_line(&env, chrono, &other, false).as_deref(),
             Some("Note: fetched a missing blob"),
         );
+
+        // Human notes appear before an eject can roll back. JSON keeps
+        // only the final outcome for each affected crate.
+        env.retract_applied(0, PatchAction::Skipped, "eject_rolled_back", "undone");
+        assert_eq!(env.events.len(), 2);
+        assert!(env
+            .events
+            .iter()
+            .all(|e| e.error_code.as_deref() == Some("eject_rolled_back")));
     }
 
     /// A vendor advisory (e.g. a SUCCESSFUL `vendor_prebuilt_downloaded`
