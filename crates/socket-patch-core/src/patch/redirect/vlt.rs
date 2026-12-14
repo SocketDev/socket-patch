@@ -16,7 +16,7 @@ use super::{full_name, DepOverride, FileEdit, RewriteResult, RewriteWarning};
 use crate::constants::npm_family::{BUN_LOCKB, VLT_CONFIG, VLT_HIDDEN_LOCK_REL, VLT_LOCK};
 use crate::formats::governing_locks::{npm_locks_outside, NpmLockFamily};
 use crate::vendor::vlt_lock_text::{
-    brotli_for_slot3, entry_line_key, entry_text, has_brotli_flag, installs_outside_registry,
+    entry_line_key, entry_text, has_brotli_flag, installs_outside_registry, is_brotli_artifact,
     is_default_registry, is_registry_url_segment, nodes_block, parse_node_line,
     parse_vendored_path, render_entry_line, render_tuple_with_slots, sniff_lock, split_dep_id,
     split_lines, DepId, DepIdKind, LockSniff, NodeLine, ParsedLock, SectionSpan,
@@ -186,19 +186,19 @@ fn parse_hosted_lock<'a>(
     })
 }
 
-/// The default-registry and the foreign registry node ids of
+/// The default-registry nodes and foreign registry IDs of
 /// `name@version`, in the lock's key order.
 fn partition_instances<'a>(
     lock: &'a HostedLock,
     name: &str,
     version: &str,
-) -> (Vec<&'a str>, Vec<&'a str>) {
+) -> (Vec<&'a IndexedNode>, Vec<&'a str>) {
     let options = lock.parsed.options();
     let mut defaults = Vec::new();
     let mut foreign = Vec::new();
     for node in lock.index.registry(name, version) {
         if is_default_registry(&node.dep_id.first, options) {
-            defaults.push(node.id.as_str());
+            defaults.push(node);
         } else {
             foreign.push(node.id.as_str());
         }
@@ -365,16 +365,24 @@ fn instance_line<'a>(lock: &HostedLock<'a>, id: &str, name: &str) -> Option<(usi
 /// parsed lock. Checking the spliced line alone would miss shadowed keys.
 struct PinCheck<'a> {
     dep: &'a DepOverride,
-    ids: Vec<&'a str>,
+    instances: Vec<&'a IndexedNode>,
     sha512: &'a str,
     splices: Vec<Splice>,
     warning_at: usize,
 }
 
-impl PinCheck<'_> {
+impl<'a> PinCheck<'a> {
+    fn first_id(&self) -> &'a str {
+        &self.instances[0].id
+    }
+
+    fn ids(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.instances.iter().map(|node| node.id.as_str())
+    }
+
     fn matches(&self, nodes: &Map<String, Value>) -> bool {
-        self.ids.iter().all(|id| {
-            nodes.get(*id).and_then(Value::as_array).is_some_and(|t| {
+        self.ids().all(|id| {
+            nodes.get(id).and_then(Value::as_array).is_some_and(|t| {
                 t.get(2).and_then(Value::as_str) == Some(self.sha512)
                     && t.get(3).and_then(Value::as_str) == Some(self.dep.artifact_url.as_str())
             })
@@ -545,18 +553,17 @@ fn plan_dep<'a>(
 
     let s2 = serde_json::to_string(sha512).expect("a str serializes to JSON infallibly");
     let s3 = serde_json::to_string(&dep.artifact_url).expect("a str serializes to JSON infallibly");
+    // Match vlt's brotli bit to the replacement URL for every peer (#372).
+    let brotli = is_brotli_artifact(&dep.artifact_url);
     let mut splices: Vec<Splice> = Vec::new();
-    for &id in &defaults {
+    for node in &defaults {
+        let id = node.id.as_str();
         let Some((idx, line)) = instance_line(lock, id, name) else {
             result.warnings.push(unsupported_key(id));
             result.refused_vlt_uuids.insert(dep.patch_uuid.clone());
             return;
         };
         let elems = &line.entry.elems;
-        // The hosted artifact is a `.tgz`, so a node that resolved vlt
-        // 1.3's `.tar.br` alternate drops the brotli bit with its URL, as
-        // `vlt install` would save it (#372).
-        let brotli = brotli_for_slot3(Some(&s3));
         if elems.len() >= 4
             && elems[2] == s2
             && elems[3] == s3
@@ -566,7 +573,6 @@ fn plan_dep<'a>(
         }
         let tuple = render_tuple_with_slots(elems, brotli, Some(&s2), Some(&s3));
         let new_text = entry_text(id, &tuple);
-        let extra = split_dep_id(id).and_then(|dep_id| dep_id.extra);
         splices.push(Splice {
             line: idx,
             text: render_entry_line(&new_text, line.comma, line.cr),
@@ -574,7 +580,7 @@ fn plan_dep<'a>(
                 path: VLT_LOCK.into(),
                 kind: KIND.into(),
                 action: "rewritten".into(),
-                key: Some(ledger_key(name, version, extra.as_deref())),
+                key: Some(ledger_key(name, version, node.dep_id.extra.as_deref())),
                 original: Some(Value::String(line.entry.entry_text())),
                 new: Some(Value::String(new_text)),
             },
@@ -585,7 +591,7 @@ fn plan_dep<'a>(
     splices.sort_unstable_by_key(|s| s.line);
     checks.push(PinCheck {
         dep,
-        ids: defaults,
+        instances: defaults,
         sha512,
         splices,
         warning_at: result.warnings.len(),
@@ -602,7 +608,7 @@ fn settled_conflicts(
     conflicts: &[(usize, usize)],
 ) -> Vec<(usize, RewriteWarning)> {
     let uuid = |i: usize| checks[i].dep.patch_uuid.as_str();
-    let owner = |i: usize| winners[checks[i].ids[0]];
+    let owner = |i: usize| winners[checks[i].first_id()];
     let mut blocked = HashMap::new();
     for &(i, _) in conflicts {
         blocked.insert(uuid(i), i);
@@ -669,7 +675,7 @@ fn settled_conflicts(
 /// the whole group. A patch must be eligible on all its releases before
 /// it can displace another patch. Validate the rendered slots together,
 /// including unchanged pins and keys shadowed in the parsed lock.
-fn apply_pins(text: &str, lines: &[&str], checks: Vec<PinCheck<'_>>, result: &mut RewriteResult) {
+fn apply_pins(lock: &HostedLock<'_>, checks: Vec<PinCheck<'_>>, result: &mut RewriteResult) {
     if checks.is_empty() {
         return;
     }
@@ -677,7 +683,7 @@ fn apply_pins(text: &str, lines: &[&str], checks: Vec<PinCheck<'_>>, result: &mu
         let mut winners = HashMap::new();
         for (index, check) in checks.iter().enumerate() {
             if !refused.contains(&check.dep.patch_uuid) {
-                winners.insert(check.ids[0], index);
+                winners.insert(check.first_id(), index);
             }
         }
         winners
@@ -686,7 +692,8 @@ fn apply_pins(text: &str, lines: &[&str], checks: Vec<PinCheck<'_>>, result: &mu
         let mut output = None;
         for &index in winners.values() {
             for splice in &checks[index].splices {
-                output.get_or_insert_with(|| lines.to_vec())[splice.line] = splice.text.as_str();
+                output.get_or_insert_with(|| lock.lines.clone())[splice.line] =
+                    splice.text.as_str();
             }
         }
         output.map(|lines| lines.join("\n"))
@@ -700,18 +707,24 @@ fn apply_pins(text: &str, lines: &[&str], checks: Vec<PinCheck<'_>>, result: &mu
         }
         last.retain(|&i| !result.refused_vlt_uuids.contains(&checks[i].dep.patch_uuid));
         let rendered = render(&winners);
-        let ids = winners
-            .values()
-            .flat_map(|&index| checks[index].ids.iter().copied());
-        let nodes = parse_nodes_of(rendered.as_deref().unwrap_or(text), ids);
+        // With no edits the parsed lock already has the winning values,
+        // including any shadowed keys. A failed reparse must still refuse.
+        let updated;
+        let nodes = if let Some(text) = &rendered {
+            let ids = winners.values().flat_map(|&index| checks[index].ids());
+            updated = parse_nodes_of(text, ids);
+            updated.as_ref()
+        } else {
+            lock.parsed.nodes()
+        };
         let mut unsupported = Vec::new();
         let mut conflicts = Vec::new();
         let mut losing = HashSet::new();
         for &i in &last {
             let check = &checks[i];
-            let index = winners[check.ids[0]];
+            let index = winners[check.first_id()];
             let winner = &checks[index];
-            if !nodes.as_ref().is_some_and(|n| winner.matches(n)) {
+            if !nodes.is_some_and(|n| winner.matches(n)) {
                 unsupported.push(i);
             } else if check.sha512 != winner.sha512
                 || check.dep.artifact_url != winner.dep.artifact_url
@@ -727,7 +740,7 @@ fn apply_pins(text: &str, lines: &[&str], checks: Vec<PinCheck<'_>>, result: &mu
                 result
                     .refused_vlt_uuids
                     .insert(checks[i].dep.patch_uuid.clone());
-                warnings.push((i, unsupported_key(checks[i].ids[0])));
+                warnings.push((i, unsupported_key(checks[i].first_id())));
             }
             continue;
         }
@@ -766,7 +779,7 @@ fn apply_pins(text: &str, lines: &[&str], checks: Vec<PinCheck<'_>>, result: &mu
     if let Some(rendered) = rendered {
         result.files.insert(VLT_LOCK.into(), rendered);
         for (index, check) in checks.into_iter().enumerate() {
-            if winners.get(check.ids[0]) == Some(&index) {
+            if winners.get(check.first_id()) == Some(&index) {
                 result
                     .edits
                     .extend(check.splices.into_iter().map(|s| s.edit));
@@ -845,7 +858,7 @@ pub(super) fn rewrite_vlt_lock(
         plan_dep(&lock, dep, name, result, &mut checks);
     }
     checks.retain(|check| !result.refused_vlt_uuids.contains(&check.dep.patch_uuid));
-    apply_pins(text, &lock.lines, checks, result);
+    apply_pins(&lock, checks, result);
 }
 
 #[cfg(test)]
@@ -1107,7 +1120,10 @@ mod tests {
             let (defaults, foreign) = partition_instances(&hosted, name, version);
             let outside = outside_instances(&hosted, name, version);
             (
-                defaults,
+                defaults
+                    .iter()
+                    .map(|node| node.id.as_str())
+                    .collect::<Vec<_>>(),
                 foreign,
                 outside,
                 has_vendored_node(&hosted, name, version),
@@ -1204,6 +1220,26 @@ mod tests {
             assert!(result.files.is_empty() && result.edits.is_empty());
             assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
         }
+    }
+
+    #[test]
+    fn brotli_pins_use_the_url_path_and_preserve_other_peer_flags() {
+        let peer = format!("{ID}~peer.2");
+        let lock = lock_with(&[&registry_entry(), &format!(r#""{peer}": [2,"left-pad"]"#)]);
+        let mut request = dep("left-pad", "1.3.0", Some(SHA));
+        request.artifact_url = "https://example.test/copy.tar.br?name=copy.tgz#download".into();
+        let deps = [request];
+        let result = rewrite(&lock, &deps);
+        let written = &result.files[VLT_LOCK];
+        let parsed: Value = serde_json::from_str(written).unwrap();
+        let nodes = &parsed["nodes"];
+        assert_eq!(nodes[ID][0], 4);
+        assert_eq!(nodes[peer.as_str()][0], 6);
+        assert_eq!(nodes[peer.as_str()][3], deps[0].artifact_url);
+
+        let rerun = rewrite(written, &deps);
+        assert!(rerun.edits.is_empty() && rerun.files.is_empty());
+        assert!(rerun.confirmed_vlt_uuids.contains("uuid-left-pad"));
     }
 
     #[test]
