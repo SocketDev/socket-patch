@@ -783,6 +783,7 @@ async fn migrate_legacy_manifest_records(
     // purls only, and only when the ledger holds the purl at the record's
     // uuid (a purl whose vendoring FAILED this run keeps its manifest record
     // and the standalone `vendor` remedy it drives).
+    use socket_patch_core::crawlers::Ecosystem;
     let mut attempted = std::collections::HashSet::new();
     let mut restored_copy = false;
     let mut dropped: Vec<String> = Vec::new();
@@ -803,7 +804,9 @@ async fn migrate_legacy_manifest_records(
             .collect();
         for k in keys {
             let previous = &manifest.patches[&k];
-            if entry.ecosystem == "cargo" && previous.uuid != entry.uuid {
+            if Ecosystem::from_purl(&entry.base_purl) == Some(Ecosystem::Cargo)
+                && previous.uuid != entry.uuid
+            {
                 if !attempted.insert(k.clone()) {
                     continue;
                 }
@@ -843,13 +846,8 @@ async fn migrate_legacy_manifest_records(
                         } else if !common.silent {
                             println!("{}", restored.line(&entry.base_purl, false));
                         }
-                        for warning in restored.stale_builds {
-                            push_run_warning(
-                                env,
-                                common,
-                                socket_patch_core::utils::cargo_build_cache::STALE_WARNING,
-                                warning.detail,
-                            );
+                        for warning in restored.advisories {
+                            push_run_warning(env, common, warning.code, warning.detail);
                         }
                     }
                     Ok(None) => {}
@@ -1463,6 +1461,106 @@ mod migration_tests {
 
     fn warning_codes(env: &Envelope) -> Vec<&str> {
         env.warnings.iter().map(|w| w.code.as_str()).collect()
+    }
+
+    /// Cargo can still build from the registry copy patched by the old
+    /// manifest. Keep that record until the before-blob can be restored.
+    #[tokio::test]
+    async fn restoring_a_record_checks_crates_io_and_rejects_an_incomplete_copy() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes as hash;
+        use socket_patch_core::manifest::schema::PatchFileInfo;
+        use std::fs;
+
+        // Isolate CARGO_HOME from other tests and the user's cache.
+        const CHILD: &str = "SOCKET_PATCH_CARGO_MIGRATION_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let name = concat!(
+                "commands::scan::vendor_flow::migration_tests::",
+                "restoring_a_record_checks_crates_io_and_rejects_an_incomplete_copy"
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, home.path())
+                .env("CARGO_HOME", home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = std::env::var_os(CHILD).unwrap();
+        assert_eq!(std::env::var_os("CARGO_HOME").as_ref(), Some(&home));
+        let cached =
+            Path::new(&home).join("registry/src/index.crates.io-1949cf8c6b5b557f/fixture-1.0.0");
+        fs::create_dir_all(&cached).unwrap();
+        let package = "[package]\nname='fixture'\nversion='1.0.0'\n";
+        fs::write(cached.join("Cargo.toml"), package).unwrap();
+        let file = cached.join("lib.rs");
+        fs::write(&file, b"patched").unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let mut args = common(root);
+        args.offline = true;
+        const CRATE: &str = "pkg:cargo/fixture@1.0.0";
+        let mut previous = record(UUID);
+        previous.files.insert(
+            "lib.rs".into(),
+            PatchFileInfo {
+                before_hash: hash(b"original"),
+                after_hash: hash(b"patched"),
+                mode: None,
+            },
+        );
+        fs::create_dir_all(root.join(".socket/blobs")).unwrap();
+        // No project marker is needed for an existing patch. A hosted
+        // registry is not a copy of the original, even when its bytes match.
+        fs::remove_file(root.join("Cargo.toml")).unwrap();
+        let hosted = Path::new(&home).join("registry/src/other-registry/fixture-1.0.0");
+        fs::create_dir_all(hosted.parent().unwrap()).unwrap();
+        fs::rename(&cached, &hosted).unwrap();
+        let client = crate::args::RunApiClient::new();
+        use crate::commands::cargo_cache_restore::restore;
+        assert!(restore(&args, CRATE, &previous, false, &client)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read(hosted.join("lib.rs")).unwrap(), b"patched");
+        fs::rename(&hosted, &cached).unwrap();
+
+        assert!(restore(&args, CRATE, &previous, true, &client)
+            .await
+            .is_err());
+        fs::write(
+            root.join(".socket/blobs").join(hash(b"original")),
+            b"original",
+        )
+        .unwrap();
+        let mut mixed = previous.clone();
+        mixed
+            .files
+            .insert("missing.rs".into(), mixed.files["lib.rs"].clone());
+        for dry in [true, false] {
+            assert!(restore(&args, CRATE, &mixed, dry, &client).await.is_err());
+            assert_eq!(fs::read(&file).unwrap(), b"patched");
+        }
+        fs::rename(cached.join("Cargo.toml"), cached.join("saved")).unwrap();
+        assert!(restore(&args, CRATE, &previous, true, &client)
+            .await
+            .is_err());
+        fs::rename(cached.join("saved"), cached.join("Cargo.toml")).unwrap();
+
+        assert!(restore(&args, CRATE, &previous, false, &client)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(fs::read(file).unwrap(), b"original");
     }
 
     #[tokio::test]

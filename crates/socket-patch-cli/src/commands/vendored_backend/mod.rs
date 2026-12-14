@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
+use socket_patch_core::utils::purl_key::PurlKey;
 use socket_patch_core::vendor::{
     save_state, RevertOpts, RevertOutcome, VendorServiceConfig, VendorState, VendorWarning,
 };
@@ -24,6 +25,18 @@ use crate::args::GlobalArgs;
 use crate::commands::vendor::{dispatch_revert_one_opts, vendor_records_reusing, EjectCapture};
 use crate::ecosystem_dispatch::NpmCrawlSnapshot;
 use crate::json_envelope::Envelope;
+
+/// One release can have several qualified spellings in the manifest.
+/// Keep all of them when deciding whether a ledger record is redundant.
+type CargoRecords = HashMap<PurlKey, Vec<PatchRecord>>;
+
+fn still_recorded(records: &CargoRecords, purl: &str, record: &PatchRecord) -> bool {
+    records.get(&PurlKey::new(purl)).is_some_and(|matches| {
+        matches
+            .iter()
+            .any(|other| other.uuid == record.uuid || other.files == record.files)
+    })
+}
 
 /// Stamp `details.mode` (`"vendored"` / `"hosted"`) on `events`: the
 /// convention every envelope uses to tell a vendored- or hosted-leg event
@@ -181,7 +194,7 @@ impl<'a> VendoredBackend<'a> {
         // or not: what proves an installed copy unpatched (#2214).
         let mut gem_ledger_records = std::collections::BTreeMap::new();
         // Read once, by the first Cargo entry that needs it.
-        let mut manifest_keys = None;
+        let mut cargo_records = None;
         let api_client = crate::args::RunApiClient::new();
         for key in keys {
             let Some(entry) = state.entries.get(key).cloned() else {
@@ -202,7 +215,7 @@ impl<'a> VendoredBackend<'a> {
             // last thing that can restore a registry cache copy agent mode
             // patched, so a copy that cannot be restored keeps the entry.
             let cache_restore = match crate::ecosystem_dispatch::boxed(|| {
-                self.restore_cargo_cache_copy(&entry, opts, &mut manifest_keys, &api_client)
+                self.restore_cargo_cache_copy(&entry, opts, &mut cargo_records, &api_client)
             })
             .await
             {
@@ -229,6 +242,9 @@ impl<'a> VendoredBackend<'a> {
                 // every caller reports a failed entry's lines.
                 if let Some(restore) = cache_restore.as_ref().filter(|_| !opts.dry_run) {
                     why = format!("{why}. {}", restore.line(&entry.base_purl, false));
+                    for warning in &restore.advisories {
+                        why.push_str(&format!(". {}", warning.detail));
+                    }
                 }
                 VendorRevertStep::Failed(why)
             } else if outcome.kept_artifact {
@@ -286,8 +302,10 @@ impl<'a> VendoredBackend<'a> {
                 }
             }
             let mut progress = Vec::new();
-            if let Some(mut restore) = cache_restore {
-                warnings.append(&mut restore.stale_builds);
+            if let Some(mut restore) =
+                cache_restore.filter(|_| !matches!(step, VendorRevertStep::Failed(_)))
+            {
+                warnings.append(&mut restore.advisories);
                 if self.common.json {
                     warnings.push(restore.note(&entry.base_purl, opts.dry_run));
                 } else {
@@ -390,7 +408,6 @@ impl<'a> VendoredBackend<'a> {
         &self,
         ledger: &std::collections::BTreeMap<String, PatchRecord>,
     ) -> std::collections::BTreeMap<String, PatchRecord> {
-        use socket_patch_core::utils::purl_key::PurlKey;
         if ledger.is_empty() {
             return Default::default();
         }
@@ -409,7 +426,6 @@ impl<'a> VendoredBackend<'a> {
     async fn manifest_purl_keys(
         &self,
     ) -> Option<std::collections::HashSet<socket_patch_core::utils::purl_key::PurlKey>> {
-        use socket_patch_core::utils::purl_key::PurlKey;
         let manifest = socket_patch_core::manifest::operations::read_manifest(
             &self.common.resolved_manifest_path(),
         )
@@ -427,7 +443,7 @@ impl<'a> VendoredBackend<'a> {
     ///
     /// `Ok(None)` when there is nothing to restore: another ecosystem, an
     /// entry with no record, no copy that holds the record's patched
-    /// bytes, or a crate `.socket/manifest.json` has a record for (the
+    /// bytes, or this same patch still recorded in `.socket/manifest.json` (the
     /// patch is then agent mode's, on record there, and this unwind does
     /// not end it; a manifest that cannot be read proves nothing, so no
     /// copy is restored, and one that is patched is an `Err`). `Err` when
@@ -437,13 +453,10 @@ impl<'a> VendoredBackend<'a> {
         &self,
         entry: &socket_patch_core::vendor::VendorEntry,
         opts: RevertOpts,
-        manifest_keys: &mut Option<
-            Option<std::collections::HashSet<socket_patch_core::utils::purl_key::PurlKey>>,
-        >,
+        cargo_records: &mut Option<Option<CargoRecords>>,
         api_client: &crate::args::RunApiClient,
     ) -> Result<Option<crate::commands::cargo_cache_restore::Restored>, String> {
         use socket_patch_core::crawlers::Ecosystem;
-        use socket_patch_core::utils::purl_key::PurlKey;
         let purl = &entry.base_purl;
         let Some(record) = &entry.record else {
             return Ok(None);
@@ -451,12 +464,26 @@ impl<'a> VendoredBackend<'a> {
         if Ecosystem::from_purl(purl) != Some(Ecosystem::Cargo) {
             return Ok(None);
         }
-        if manifest_keys.is_none() {
-            *manifest_keys = Some(self.manifest_purl_keys().await);
+        if cargo_records.is_none() {
+            let manifest = socket_patch_core::manifest::operations::read_manifest(
+                &self.common.resolved_manifest_path(),
+            )
+            .await;
+            *cargo_records = Some(manifest.ok().map(|manifest| {
+                let mut records = CargoRecords::new();
+                if let Some(manifest) = manifest {
+                    for (key, record) in manifest.patches {
+                        if Ecosystem::from_purl(&key) == Some(Ecosystem::Cargo) {
+                            records.entry(PurlKey::new(&key)).or_default().push(record);
+                        }
+                    }
+                }
+                records
+            }));
         }
         use crate::commands::cargo_cache_restore::restore;
-        match manifest_keys.as_ref().expect("read above") {
-            Some(in_manifest) if in_manifest.contains(&PurlKey::new(purl)) => Ok(None),
+        match cargo_records.as_ref().expect("read above") {
+            Some(in_manifest) if still_recorded(in_manifest, purl, record) => Ok(None),
             Some(_) => restore(&self.common, purl, record, opts.dry_run, api_client).await,
             // Whose patch a patched copy holds cannot be told, and the
             // entry's record may be the last one that can restore it:
@@ -657,5 +684,28 @@ pub(crate) fn records_manifest(patches: HashMap<String, PatchRecord>) -> PatchMa
     PatchManifest {
         patches,
         setup: None,
+    }
+}
+
+#[cfg(test)]
+mod cargo_record_tests {
+    use super::*;
+
+    #[test]
+    fn another_uuid_does_not_prove_the_cargo_patch_is_still_recorded() {
+        let key = "pkg:cargo/fixture@1.0.0";
+        let record: PatchRecord = serde_json::from_value(serde_json::json!({
+            "uuid":"old", "exportedAt":"2026-01-01T00:00:00Z",
+            "files":{"lib.rs":{"beforeHash":"a".repeat(64),"afterHash":"b".repeat(64)}},
+            "vulnerabilities":{}, "description":"test", "license":"MIT", "tier":"free"
+        }))
+        .unwrap();
+        let mut newer = record.clone();
+        newer.uuid = "other".into();
+        let index = |r| CargoRecords::from([(PurlKey::new(key), vec![r])]);
+        assert!(still_recorded(&index(newer.clone()), key, &record));
+        newer.files.get_mut("lib.rs").unwrap().after_hash = "c".repeat(64);
+        assert!(!still_recorded(&index(newer), key, &record));
+        assert!(still_recorded(&index(record.clone()), key, &record));
     }
 }

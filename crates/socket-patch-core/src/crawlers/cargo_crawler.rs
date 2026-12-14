@@ -32,6 +32,51 @@ impl CargoCrawler {
     // Public API
     // ------------------------------------------------------------------
 
+    /// Look for a copy before dropping a record. An ordinary crawl can
+    /// skip an unreadable manifest. Here that would strand patched files.
+    /// Keep the normal lookup's rules for the name and version.
+    pub async fn recorded_copy(&self, root: &Path, purl: &str) -> std::io::Result<Option<PathBuf>> {
+        use std::io::{Error, ErrorKind};
+        let (name, version) = crate::utils::purl::parse_cargo_purl(purl)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid Cargo package URL"))?;
+        let (name, version) = (name.as_ref(), version.as_ref());
+        if !path_safety::is_safe_name_version(name, version) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid crate name or version",
+            ));
+        }
+        let found = self
+            .find_by_purls(root, &[purl.to_string()])
+            .await?
+            .remove(purl);
+        let reject_link = |path: &Path| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("cannot restore through linked crate {}", path.display()),
+            )
+        };
+        if let Some(pkg) = found {
+            if tokio::fs::symlink_metadata(&pkg.path).await?.is_symlink() {
+                return Err(reject_link(&pkg.path));
+            }
+            return Ok(Some(pkg.path));
+        }
+        // A candidate with a different version is fine, but an unreadable
+        // candidate is not evidence that the patch is gone.
+        for path in [root.join(format!("{name}-{version}")), root.join(name)] {
+            match tokio::fs::symlink_metadata(&path).await {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(meta) if meta.is_symlink() => return Err(reject_link(&path)),
+                Ok(meta) if !meta.is_dir() => continue,
+                Ok(_) => {}
+            }
+            crate::utils::fs::read_regular_to_string(&path.join("Cargo.toml")).await?;
+        }
+        Ok(None)
+    }
+
     /// Get crate source paths based on options.
     ///
     /// In local mode, checks `<cwd>/vendor/` first, then falls back to

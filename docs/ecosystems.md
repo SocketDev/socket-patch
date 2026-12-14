@@ -4102,7 +4102,11 @@ attesting the patch.
 
 Nothing deletes a crate from the cache when the project stops using it, so the
 patch record stays the only way to restore that copy. `scan --mode vendored` moves the
-record to the vendor ledger and leaves the cache copy as it is. `rollback`, `remove`
+record to the vendor ledger when the patch is unchanged. When vendoring a different
+patch for the same crate, it restores the old cache copy before dropping the older
+manifest record (`cargo_cache_copy_restored`). If that fails, the old record stays
+alongside the new vendored patch so you can retry. A hosted registry's unpacked
+copy is left alone. `rollback`, `remove`
 and `vendor --revert` restore that copy before they undo the vendored patch
 (`cargo_cache_copy_restored`), and download the original files when `.socket/blobs`
 no longer holds them. When the files can't be had (`--offline`, or the patch API is

@@ -575,9 +575,11 @@ fn merge_cargo_copies(
 /// cache: `index.crates.io-<hash>` (sparse, cargo ≥ 1.70) or the git
 /// index's `github.com-1ecc6299db9ec823` (cargo < 1.70).
 fn is_crates_io_copy(crate_dir: &std::path::Path) -> bool {
-    crate_dir
-        .parent()
-        .and_then(|p| p.file_name())
+    crate_dir.parent().is_some_and(is_crates_io_index)
+}
+
+pub(crate) fn is_crates_io_index(path: &std::path::Path) -> bool {
+    path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with("index.crates.io-") || n == "github.com-1ecc6299db9ec823")
 }
