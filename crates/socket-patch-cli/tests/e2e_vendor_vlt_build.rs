@@ -1587,6 +1587,7 @@ async fn vlt_pinned_matrix_vendored_manifestless_vex() {
     let cve = [t.cve.as_str()];
     let vulns = vec![(t.ghsa.as_str(), &cve[..])];
     let case = vlt_vex::VltVexCase {
+        socket_bin: socket_bin(),
         tag: "vendored",
         mode: vlt_vex::VltMode::Vendored,
         purl: &t.purl(),
