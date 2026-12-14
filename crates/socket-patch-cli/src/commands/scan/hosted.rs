@@ -547,6 +547,7 @@ async fn unlisted_gem_cache_warning(
     purl: &str,
     path: &Path,
     listed: Option<&ListedGem>,
+    views: &ViewFallback<'_>,
 ) -> Option<RunWarning> {
     let detail = if let Some(gem) = listed {
         let got = socket_patch_core::vendor::file_sha256_hex(path).await?;
@@ -554,16 +555,28 @@ async fn unlisted_gem_cache_warning(
             return None;
         }
         format!(
-            "{} differs from the patched platform gem. The lock does not name \
+            "{purl}: {} differs from the patched platform gem. The lock does not name \
              this build, so the archive was left in place. Delete it, then \
              run `bundle cache` to cache the patched gem before reinstalling.",
             path.display()
         )
     } else {
+        let advice = if views.api.is_none() {
+            "This scan ran with `--offline`. Scan online before reinstalling."
+        } else if views
+            .gem_registries
+            .get(&gem_sha_key(purl))
+            .and_then(|url| views.gem_indexes.get(url))
+            .is_some_and(Option::is_some)
+        {
+            "No verified checksum was available for this platform. Move the archive aside \
+             and check the patch registry before reinstalling."
+        } else {
+            "The patch registry index was unavailable. Check registry access and scan \
+             again before reinstalling."
+        };
         format!(
-            "{purl}: could not verify {} because no patched checksum was available \
-             for this platform. Bundler may reinstall this archive. Move it aside \
-             and check the patch registry before reinstalling.",
+            "{purl}: could not verify {}. Bundler may reinstall this archive. {advice}",
             path.display()
         )
     };
@@ -1271,7 +1284,7 @@ async fn gem_stale_install_warnings(
                         continue;
                     }
                     if let Some(warning) =
-                        unlisted_gem_cache_warning(purl, &path, listed.as_ref()).await
+                        unlisted_gem_cache_warning(purl, &path, listed.as_ref(), views).await
                     {
                         out.gem_advisories.push(warning);
                         cache_covered.insert(path);
@@ -5336,9 +5349,29 @@ mod tests {
         assert_eq!(warning.code, "redirect_gem_unlisted_cache");
         assert!(warning.detail.contains(&archive.display().to_string()));
         assert!(warning.detail.contains("could not verify"));
+        assert!(warning.detail.contains("--offline"), "{}", warning.detail);
+        assert!(!warning.detail.contains("Move "));
         assert!(!warning.detail.contains("differs"));
         assert!(out.gems.iter().all(|gem| gem.cache_archive.is_none()));
         assert_eq!(std::fs::read(&archive).unwrap(), b"unverified prebuild");
+
+        // A failed registry read is different from an index with no
+        // verified checksum for this platform.
+        let (_server, api) = gem_view_server(404).await;
+        let mut views = super::ViewFallback::new(&api, false);
+        views
+            .gem_registries
+            .insert(super::gem_sha_key(GEM_PURL), "index".into());
+        for (index, checked) in [(None, false), (Some("---\n".to_string()), true)] {
+            views.gem_indexes.insert("index".into(), index);
+            let warning = super::unlisted_gem_cache_warning(GEM_PURL, &archive, None, &views)
+                .await
+                .unwrap();
+            assert!(warning.detail.starts_with(&format!("{GEM_PURL}: ")));
+            assert_eq!(warning.detail.contains("index was unavailable"), !checked);
+            assert_eq!(warning.detail.contains("No verified checksum"), checked);
+            assert_eq!(warning.detail.contains("Move the archive aside"), checked);
+        }
     }
 
     #[tokio::test]
@@ -5379,6 +5412,11 @@ mod tests {
             if stale {
                 let warning = &out.gem_advisories[0];
                 assert_eq!(warning.code, "redirect_gem_unlisted_cache");
+                assert!(
+                    warning.detail.starts_with(&format!("{GEM_PURL}: ")),
+                    "{}",
+                    warning.detail
+                );
                 assert!(warning.detail.contains(&listed.display().to_string()));
                 assert!(warning.detail.contains("differs"));
             }

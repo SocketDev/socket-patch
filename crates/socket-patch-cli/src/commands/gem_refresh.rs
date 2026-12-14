@@ -878,6 +878,21 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    /// A human unwind summarizes stale installs and reports refreshes as
+    /// progress. A project cache archive affects only a future install, so
+    /// both output modes keep its own warning code and package.
+    pub(crate) fn into_unwind_warnings(mut self, json: bool) -> Vec<(&'static str, String)> {
+        if !json {
+            use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
+            self.warnings.retain(|(code, _)| *code == GEM_STALE_CACHE);
+            if let Some(summary) = self.summary {
+                self.warnings
+                    .push((Direction::Upstream.stale_code(), summary.paragraph()));
+            }
+        }
+        self.warnings
+    }
+
     /// The lock restore checks only the archives its entries name. Bundler
     /// can also install a cached prebuild it selected for a ruby entry.
     /// Leave that project file alone, as the scan does.
@@ -905,16 +920,9 @@ impl Report {
                  the upstream gem before reinstalling.",
                 path.display()
             );
-            // Vendored unwind routes each JSON warning by its leading purl.
+            // Vendored unwind routes each archive warning by its leading purl.
             self.warnings
                 .push((GEM_STALE_CACHE, format!("{}: {detail}", build.purl)));
-            self.summary
-                .get_or_insert_with(|| Summary {
-                    headline: "Bundler may reinstall a patched prebuild".into(),
-                    bullets: Vec::new(),
-                })
-                .bullets
-                .push(detail);
         }
     }
 
@@ -2426,13 +2434,33 @@ mod tests {
             std::fs::write(cache.join(format!("{leaf}.gem")), b"patched").unwrap();
             checks.insert(leaf, &build);
         }
-        let mut report = Report::default();
-        report.unlisted_cache(&common, checks).await;
-        assert_eq!(report.warnings.len(), 2);
-        for (code, detail) in report.warnings {
-            assert_eq!(code, "upstream_gem_stale_cache");
-            assert!(detail.starts_with(&format!("{purl}: ")), "{detail}");
+        for json in [false, true] {
+            let mut report = Report::default();
+            report.unlisted_cache(&common, checks.clone()).await;
+            assert!(
+                report.summary.is_none(),
+                "a cache alone is not a stale install"
+            );
+            let warnings = report.into_unwind_warnings(json);
+            assert_eq!(warnings.len(), 2);
+            for (code, detail) in warnings {
+                assert_eq!(code, "upstream_gem_stale_cache");
+                assert!(detail.starts_with(&format!("{purl}: ")), "{detail}");
+            }
         }
+
+        // A genuine install warning still gets its own human summary.
+        let mut report = Report::default();
+        report.unchecked_prebuilds(&BTreeSet::from([purl.to_string()]));
+        report.unlisted_cache(&common, checks).await;
+        let warnings = report.into_unwind_warnings(false);
+        assert_eq!(warnings.len(), 3);
+        let installs: Vec<_> = warnings
+            .iter()
+            .filter(|(code, _)| *code == "upstream_gem_stale_install")
+            .collect();
+        assert_eq!(installs.len(), 1);
+        assert!(!installs[0].1.contains("bundle cache"));
     }
 
     #[tokio::test]
