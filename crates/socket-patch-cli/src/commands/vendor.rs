@@ -803,11 +803,38 @@ pub(crate) fn record_warning(
     common: &GlobalArgs,
 ) {
     if !common.silent && !common.json {
-        if let Some(line) = format_advisory(warning.code, &warning.detail, common.verbose) {
+        if let Some(line) = advisory_line(env, purl, warning, common.verbose) {
             eprintln!("{line}");
         }
     }
     push_advisory_event(env, purl, warning);
+}
+
+/// The human line for `warning`, given the advisories `env` already holds.
+/// A run that newly vendors several crates would repeat the whole
+/// [`vendor::cargo::LINTS_UNCAPPED`] explanation for each: after the first,
+/// a crate gets a short line that points back at it. `--json` keeps the
+/// full detail on every event.
+fn advisory_line(
+    env: &Envelope,
+    purl: &str,
+    warning: &VendorWarning,
+    verbose: bool,
+) -> Option<String> {
+    let lints = vendor::cargo::LINTS_UNCAPPED;
+    if warning.code == lints
+        && env
+            .events
+            .iter()
+            .any(|e| e.error_code.as_deref() == Some(lints))
+    {
+        let krate = normalize_purl(purl);
+        let krate = krate.strip_prefix("pkg:cargo/").unwrap_or(&krate);
+        return Some(format!(
+            "Note: the vendored {krate} builds as local code too (see the note above)."
+        ));
+    }
+    format_advisory(warning.code, &warning.detail, verbose)
 }
 
 /// The JSON half of [`record_warning`]: the uncounted advisory event,
@@ -7243,6 +7270,48 @@ mod warning_counting_tests {
             json: true,
             ..GlobalArgs::default()
         }
+    }
+
+    /// A run that newly vendors several crates explains the uncapped lints
+    /// once: the first crate gets the whole note, each later one a short
+    /// line that points back at it. Every event keeps the full detail, and
+    /// other advisories are not shortened.
+    #[test]
+    fn lints_note_is_explained_once_per_run() {
+        let common = quiet_common();
+        let mut env = Envelope::new(Command::Vendor);
+        let note = |name: &str| {
+            VendorWarning::new(
+                vendor::cargo::LINTS_UNCAPPED,
+                format!("cargo builds the vendored {name} as local code, and so on"),
+            )
+        };
+
+        let first = note("cfg-if@1.0.4");
+        assert_eq!(
+            advisory_line(&env, "pkg:cargo/cfg-if@1.0.4", &first, false),
+            Some(format!("Note: {}", first.detail)),
+        );
+        record_warning(&mut env, "pkg:cargo/cfg-if@1.0.4", &first, &common);
+
+        let second = note("chrono@0.4.19");
+        assert_eq!(
+            advisory_line(&env, "pkg:cargo/chrono@0.4.19", &second, false).as_deref(),
+            Some("Note: the vendored chrono@0.4.19 builds as local code too (see the note above)."),
+        );
+        record_warning(&mut env, "pkg:cargo/chrono@0.4.19", &second, &common);
+        let details: Vec<&str> = env
+            .events
+            .iter()
+            .filter_map(|e| e.reason.as_deref())
+            .collect();
+        assert_eq!(details, [first.detail.as_str(), second.detail.as_str()]);
+
+        let other = VendorWarning::new("vendor_fetched_missing", "fetched a missing blob");
+        assert_eq!(
+            advisory_line(&env, "pkg:cargo/chrono@0.4.19", &other, false).as_deref(),
+            Some("Note: fetched a missing blob"),
+        );
     }
 
     /// A vendor advisory (e.g. a SUCCESSFUL `vendor_prebuilt_downloaded`

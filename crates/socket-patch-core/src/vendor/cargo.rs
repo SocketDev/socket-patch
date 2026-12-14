@@ -753,7 +753,10 @@ pub async fn vendor_cargo_crate<'a>(
         if let Some(w) = multi_version_warning(project_root, name, version).await {
             dry_warnings.push(w);
         }
-        if prior_manifest_path.is_none() && legacy_paths.is_empty() && !prior_socket_copy {
+        // A copy dir left behind with no `[patch]` entry on it (the user
+        // put the manifest back) is not wiring: the crate is still a
+        // registry source.
+        if prior_manifest_path.is_none() && legacy_paths.is_empty() {
             dry_warnings.push(lints_uncapped_warning(name, version));
         }
         // Preview the wet run's lock edit — unless a live hosted redirect
@@ -1135,9 +1138,10 @@ pub async fn vendor_cargo_crate<'a>(
     let marker = VendorMarker::new("cargo", strip_purl_qualifiers(purl), record, vendored_at);
     write_marker_or_warn(&uuid_dir, &marker, &mut warnings).await;
 
-    // The crate was a registry source until this run (a re-vendor over
-    // Socket wiring already built it as a path source).
-    if !had_prior_wiring {
+    // The crate was a registry source until this run (a re-vendor over a
+    // `[patch]` path entry already built it as a path source; a copy dir
+    // left behind with no entry on it did not).
+    if ensured.prior_path.is_none() && legacy_paths.is_empty() {
         warnings.push(lints_uncapped_warning(name, version));
     }
 
@@ -2785,6 +2789,34 @@ mod tests {
             assert!(
                 noted(&updated).is_empty(),
                 "patch update, dry={dry_run}: {updated:?}"
+            );
+        }
+
+        // The user puts the manifest and the lock back (the build broke on
+        // a lint) and the copy dir stays: the crate is a registry source
+        // again, so the next run that wires it says so again.
+        let (dir, blobs, pristine, record) = fixture().await;
+        let root = dir.path();
+        let manifest = tokio::fs::read(root.join("Cargo.toml")).await.unwrap();
+        let lock = tokio::fs::read(root.join("Cargo.lock")).await.unwrap();
+        let (result, _, _) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        tokio::fs::write(root.join("Cargo.toml"), &manifest)
+            .await
+            .unwrap();
+        tokio::fs::write(root.join("Cargo.lock"), &lock)
+            .await
+            .unwrap();
+        assert!(socket_copy_present(root, "cfg-if", "1.0.4").await);
+        for dry_run in [true, false] {
+            let (result, _, rewired) =
+                expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await);
+            assert!(result.success, "{:?}", result.error);
+            assert_eq!(
+                noted(&rewired).len(),
+                1,
+                "leftover copy, dry={dry_run}: {rewired:?}"
             );
         }
     }
