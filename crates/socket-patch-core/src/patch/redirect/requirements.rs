@@ -270,7 +270,7 @@ pub(crate) fn rewrite(
                 code: "redirect_requirements_no_binary".into(),
                 detail,
             })
-        } else {
+        } else if uv_project {
             included.unreadable.as_ref().map(|why| RewriteWarning {
                 code: "redirect_requirements_include_unreadable".into(),
                 detail: format!(
@@ -278,6 +278,8 @@ pub(crate) fn rewrite(
                     crate::vendor::pypi_requirements::unreadable_include_warning(&target)
                 ),
             })
+        } else {
+            None
         };
         // Unhashed file: the url's `#sha256=` fragment, which pip
         // verifies without turning hash-checking mode on.
@@ -436,6 +438,19 @@ pub(crate) fn rewrite(
         }
     }
     if changed {
+        // A missing include in a pip project is an advisory about the
+        // whole file. Report it once when we actually write wheel pins.
+        if let (false, Some(why)) = (uv_project, included.unreadable.as_ref()) {
+            result.warnings.push(RewriteWarning {
+                code: "redirect_requirements_include_unreadable".into(),
+                detail: format!(
+                    "{} ({why})",
+                    crate::vendor::pypi_requirements::unreadable_include_warning(
+                        "the rewritten pins"
+                    )
+                ),
+            });
+        }
         let output = requirements
             .into_iter()
             .map(|requirement| requirement.original + &requirement.ending)
@@ -766,6 +781,54 @@ mod tests {
         let result = rewrite_registry_redirect(&files, &[patch()]);
         assert!(result.files.contains_key("requirements.txt"));
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+
+    #[tokio::test]
+    async fn requirements_candidates_report_advisory_once_per_changed_file() {
+        let mut other = patch();
+        other.name = "idna".into();
+        other.patch_uuid = "44444444-4444-4444-4444-444444444444".into();
+        other.artifact_url = URL
+            .replace("requests", "idna")
+            .replace(&patch().patch_uuid, &other.patch_uuid);
+        let patches = [patch(), other];
+        let mut project = MemoryProject::new();
+        project.insert_text(
+            "requirements.txt",
+            "-r missing.txt\nrequests==2.28.1\nidna==2.28.1\n",
+        );
+        for changed in [true, false] {
+            let candidates = patches
+                .iter()
+                .map(|dep| Candidate {
+                    purl: format!("pkg:pypi/{}@2.28.1", dep.name),
+                    dep: dep.clone(),
+                })
+                .collect::<Vec<_>>();
+            let read = read_candidate_files(
+                &ProjectView::Memory(&project),
+                &BTreeSet::new(),
+                &candidates,
+            )
+            .await;
+            let result = rewrite_registry_redirect(&read.files, &patches);
+            assert_eq!(result.confirmed_requirements_uuids.len(), 2);
+            assert_eq!(
+                result.warnings.len(),
+                usize::from(changed),
+                "{:?}",
+                result.warnings
+            );
+            if changed {
+                assert_eq!(
+                    result.warnings[0].code,
+                    "redirect_requirements_include_unreadable"
+                );
+                project.insert_text("requirements.txt", result.files["requirements.txt"].clone());
+            } else {
+                assert!(!result.files.contains_key("requirements.txt"));
+            }
+        }
     }
 
     #[tokio::test]

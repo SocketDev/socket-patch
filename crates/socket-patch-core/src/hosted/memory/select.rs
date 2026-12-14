@@ -171,20 +171,15 @@ fn is_rush_subspace_file(rel: &str, basename: &str) -> bool {
 /// for. `user_patches` says whether npm is selected, so the files only the
 /// npm user-patch walk reads ([`user_patch_need`]) are fetched at all, and
 /// `gems` whether gem is, for the files only the gem rewriter is handed.
-/// `requirements` indicates a regular requirements.txt selected for PyPI.
 fn classify(
     rel: &str,
     root_files: &BTreeSet<&str>,
     (user_patches, gems): (bool, bool),
-    requirements: bool,
 ) -> Option<Need> {
     if rel == BUN_LOCKB {
         return Some(Need::Binary);
     }
-    if REDIRECT_CANDIDATE_FILES.contains(&rel)
-        || EXTRA_TEXT_FILES.contains(&rel)
-        || (requirements && requirements_candidate(rel))
-    {
+    if REDIRECT_CANDIDATE_FILES.contains(&rel) || EXTRA_TEXT_FILES.contains(&rel) {
         return Some(Need::Text);
     }
     if PNP_MARKERS.contains(&rel) || rel == "rush.json" {
@@ -399,14 +394,17 @@ fn requirements_candidate(rel: &str) -> bool {
     if !matches!(extension, "txt" | "in") {
         return false;
     }
-    if let Some((dir, _)) = rel.split_once('/') {
+    if let Some((dir, file)) = rel.split_once('/') {
         return matches!(dir, "requirements" | "requirements.d")
+            && file.matches('/').count() <= 1
             && !rel
                 .split('/')
                 .any(|part| EXCLUDED_ROOT_SEGMENTS.contains(&part));
     }
     // A root-level .in may be a build template (Makefile.in, MANIFEST.in).
     stem.starts_with("requirements-")
+        || stem.starts_with("requirements_")
+        || stem.ends_with("_requirements")
         || stem.starts_with("requirements.")
         || stem.ends_with("-requirements")
         || matches!(
@@ -423,6 +421,42 @@ fn requirements_candidate(rel: &str) -> bool {
                 | "test"
                 | "testing"
         )
+}
+
+/// Keep speculative includes separate from known manifests. A large fixture
+/// or generated requirements tree must not use up the whole scan budget.
+/// Size is optional in the listing. Reserve an equal share for unknown sizes.
+/// Use one budget across all roots, in path order, independent of tree order.
+fn select_possible_includes(
+    entries: &[TreeEntryInput],
+    mut candidates: BTreeMap<String, u64>,
+    needs: &mut BTreeMap<String, Need>,
+) {
+    const MAX_FILES: usize = 64;
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    if candidates.is_empty() {
+        return;
+    }
+    for entry in entries {
+        if let Some(size) = candidates.get_mut(&entry.path) {
+            *size = entry.size.unwrap_or(MAX_BYTES / MAX_FILES as u64);
+        }
+    }
+    let mut remaining = MAX_BYTES;
+    let mut count = 0;
+    for (path, size) in candidates {
+        if count == MAX_FILES {
+            break;
+        }
+        if size > remaining {
+            continue;
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = needs.entry(path) {
+            slot.insert(Need::Text);
+            remaining -= size;
+            count += 1;
+        }
+    }
 }
 
 /// `selectHostedScanPaths`: roots (detected, or `options.projectRoots`)
@@ -572,13 +606,22 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
     let wanted = (selected("npm"), selected("gem"));
     let pypi = selected("pypi");
     let mut needs: BTreeMap<String, Need> = BTreeMap::new();
+    let mut includes = BTreeMap::new();
     for (root, files) in &per_root {
         // A symlink is reported without content, so it cannot read includes.
         let requirements = pypi
             && files.contains(PYPI_REQUIREMENTS)
             && blobs.get(&join_root(root, PYPI_REQUIREMENTS)) == Some(&false);
         for rel in files {
-            let Some(need) = classify(rel, files, wanted, requirements) else {
+            let Some(need) = classify(rel, files, wanted) else {
+                if requirements && requirements_candidate(rel) {
+                    let path = join_root(root, rel);
+                    if blobs.get(&path) == Some(&true) {
+                        needs.entry(path).or_insert(Need::Present);
+                    } else {
+                        includes.insert(path, 0);
+                    }
+                }
                 continue;
             };
             let full = join_root(root, rel);
@@ -659,6 +702,8 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
             needs.entry(path.clone()).or_insert(Need::Present);
         }
     }
+
+    select_possible_includes(entries, includes, &mut needs);
 
     // The session reads the same policy text again.
     for name in &policy_paths {
@@ -785,6 +830,64 @@ mod tests {
             },
         );
         assert!(!selected.fetch_text.iter().any(|s| s.ends_with("base.in")));
+    }
+
+    #[test]
+    fn requirements_candidates_preserve_underscore_names_and_skip_oversize_or_deep_files() {
+        let mut entries = [
+            "requirements.txt",
+            "requirements_base.txt",
+            "dev_requirements.in",
+            "requirements/dev/nested/fixture.txt",
+            "test.txt",
+            "requirements/large.in",
+        ]
+        .map(blob);
+        entries[4].size = Some(25 * 1024 * 1024);
+        entries[5].size = Some(u64::MAX);
+        let selected = select_paths(&entries, &SelectOptions::default());
+        assert_eq!(
+            selected.fetch_text,
+            [
+                "dev_requirements.in",
+                "requirements.txt",
+                "requirements_base.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn requirements_candidates_have_a_shared_budget_independent_of_listing_order() {
+        let mut entries = vec![
+            blob("app/requirements.txt"),
+            blob("lib/requirements.txt"),
+            blob("lib/uv.toml"),
+        ];
+        for root in ["app", "lib"] {
+            for i in 0..100 {
+                entries.push(blob(&format!("{root}/requirements/{i}.txt")));
+            }
+        }
+        let select =
+            |files: &[TreeEntryInput]| select_paths(files, &SelectOptions::default()).fetch_text;
+        let selected = select(&entries);
+        assert_eq!(selected.len(), 64 + 3);
+        entries.reverse();
+        assert_eq!(select(&entries), selected);
+        for entry in &mut entries {
+            if entry.path.contains("/requirements/") {
+                entry.size = Some(1024 * 1024);
+            }
+        }
+        let limited = select(&entries);
+        assert_eq!(limited.len(), 8 + 3);
+        for wanted in [
+            "app/requirements.txt",
+            "lib/requirements.txt",
+            "lib/uv.toml",
+        ] {
+            assert!(limited.iter().any(|path| path == wanted));
+        }
     }
 
     #[test]
