@@ -4168,6 +4168,12 @@ name = "cfg-if"
 version = "1.0.4+socket.<uuid>"
 ```
 
+- **Build before committing.** Cargo builds a path dependency as local
+  code. Registry crates get `--cap-lints allow` by default. When Cargo
+  switches to the vendored path, warnings become visible and a denied
+  lint or `-D warnings` can fail the build. The CLI reports
+  `cargo_vendored_lints_uncapped` when it adds the wiring, including
+  when a previous copy was still on disk. A dry run previews the note.
 - **Tagged versions.** The vendored copy's own `Cargo.toml` version is
   rewritten to `<version>+socket.<uuid>` (a version with build metadata
   keeps it: `2.0.1+zstd.1.5.2` → `2.0.1+zstd.1.5.2.socket.<uuid>`), and the
