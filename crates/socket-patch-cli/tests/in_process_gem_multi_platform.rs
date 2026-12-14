@@ -963,3 +963,150 @@ async fn broad_rescan_leaves_a_file_the_installed_sibling_variant_shares() {
         "the shared file is the installed variant's to keep"
     );
 }
+
+// --- The `--dry-run` preview (#2508) ---------------------------------------
+// These spawn the binary, since the preview is what the run prints.
+
+/// `scan --mode agent --dry-run` over the fixture, with `extra` flags.
+fn preview(cwd: &Path, api_url: &str, extra: &[&str]) -> (i32, String, String) {
+    let mut args = vec![
+        "scan",
+        "--mode",
+        "agent",
+        "--dry-run",
+        "--yes",
+        "--ecosystems",
+        "gem",
+        "--org",
+        ORG,
+        "--api-url",
+        api_url,
+        "--api-token",
+        "fake",
+    ];
+    args.extend_from_slice(extra);
+    common::run(cwd, &args)
+}
+
+/// The preview counts and lists the patch the run takes: that of the
+/// platform gem that is installed, not one for every build the service
+/// has a patch for. The run after it records that one patch.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn dry_run_previews_only_the_installed_platforms_patch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (gem_file, server) = fixture(tmp.path()).await;
+
+    let (code, stdout, stderr) = preview(tmp.path(), &server.uri(), &[]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("[dry-run] Would download and apply 1 patch. No changes made."),
+        "the preview counts the installed build's patch alone:\n{stdout}"
+    );
+
+    let (code, stdout, stderr) = preview(tmp.path(), &server.uri(), &["--json"]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let env = common::envelope::parse_json_envelope(&stdout);
+    assert_eq!(
+        common::envelope::event_purls(&env, "verified"),
+        vec![qualified(PLATFORM_INSTALLED)],
+        "one `verified` event, for the installed build:\n{env:#}"
+    );
+    assert_eq!(env["summary"]["verified"], 1, "{env:#}");
+
+    // A preview writes nothing.
+    assert!(!tmp.path().join(".socket").exists());
+    assert_eq!(read_file(&gem_file), ORIGINAL_BYTES);
+
+    // And the run does what the preview said.
+    let code = scan_run(scan_args(tmp.path(), server.uri(), false)).await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        manifest_keys(tmp.path()),
+        vec![qualified(PLATFORM_INSTALLED)]
+    );
+}
+
+/// `--all-releases` records a patch per build, and the preview says so.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn dry_run_with_all_releases_previews_every_platforms_patch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_gem_file, server) = fixture(tmp.path()).await;
+
+    let (code, stdout, stderr) = preview(tmp.path(), &server.uri(), &["--all-releases"]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stdout.contains("[dry-run] Would download and apply 2 patches. No changes made."),
+        "{stdout}"
+    );
+
+    let (code, stdout, stderr) = preview(tmp.path(), &server.uri(), &["--all-releases", "--json"]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let env = common::envelope::parse_json_envelope(&stdout);
+    let mut verified = common::envelope::event_purls(&env, "verified");
+    verified.sort();
+    assert_eq!(
+        verified,
+        vec![qualified(PLATFORM_OTHER), qualified(PLATFORM_INSTALLED)],
+        "{env:#}"
+    );
+    assert!(!tmp.path().join(".socket").exists());
+}
+
+/// A preview over a project that already records the installed build's
+/// patch says it would re-apply that one, and names no other build's.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn dry_run_after_a_run_previews_no_other_platforms_patch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_gem_file, server) = fixture(tmp.path()).await;
+    let code = scan_run(scan_args(tmp.path(), server.uri(), false)).await;
+    assert_eq!(code, 0);
+
+    let (code, stdout, stderr) = preview(tmp.path(), &server.uri(), &["--json"]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let env = common::envelope::parse_json_envelope(&stdout);
+    assert_eq!(
+        common::envelope::event_purls(&env, "verified"),
+        Vec::<String>::new(),
+        "the other build's patch is not one the run would take:\n{env:#}"
+    );
+    assert_eq!(
+        common::envelope::event_purls(&env, "skipped"),
+        vec![qualified(PLATFORM_INSTALLED)],
+        "{env:#}"
+    );
+
+    let (code, stdout, stderr) = preview(tmp.path(), &server.uri(), &[]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        !stdout.contains("Would download and apply"),
+        "nothing is left to download:\n{stdout}"
+    );
+}
+
+/// Where the installed copy matches no build's patch, the run keeps them
+/// all and warns `release_narrowing`; the preview does the same.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn dry_run_keeps_every_patch_of_a_copy_no_build_matches() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (gem_file, server) = fixture(tmp.path()).await;
+    std::fs::write(&gem_file, b"# edited after the install\n").expect("edit the gem");
+
+    let (code, stdout, stderr) = preview(tmp.path(), &server.uri(), &["--json"]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let env = common::envelope::parse_json_envelope(&stdout);
+    let mut verified = common::envelope::event_purls(&env, "verified");
+    verified.sort();
+    assert_eq!(
+        verified,
+        vec![qualified(PLATFORM_OTHER), qualified(PLATFORM_INSTALLED)],
+        "{env:#}"
+    );
+    assert!(
+        common::envelope::warning_codes(&env).contains(&"release_narrowing".to_string()),
+        "{env:#}"
+    );
+}
