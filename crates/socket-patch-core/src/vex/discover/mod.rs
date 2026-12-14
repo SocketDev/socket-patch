@@ -3266,6 +3266,9 @@ pub(crate) fn foreign_hosted_pins<'f, 'u>(
             if let Some(host) = foreign_host(token, uuid, origins) {
                 pins.insert(uuid, (file.as_str(), host));
                 wanted.remove(uuid);
+                if wanted.is_empty() {
+                    return pins;
+                }
             }
         }
     }
