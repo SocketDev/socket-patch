@@ -17,8 +17,8 @@ The CLI publishes to four channels, all from that single dispatch:
 | PyPI | `socket-patch`: 13 platform wheels, one per release target except Android | OIDC trusted publishing, environment `pypi` |
 
 The npm distribution is also required by the official Socket CLI. PyPI
-publishing stopped at 4.0.0 and resumes with the release after 5.2.0, so
-5.0.0 to 5.2.0 have no wheels. v5 does not build or publish the RubyGems CLI
+publishing stopped at 4.0.0 and resumes with 5.2.1, so 5.0.0 to 5.2.0 have
+no wheels. v5 does not build or publish the RubyGems CLI
 package or the PyPI and RubyGems install hooks. See the
 [migration instructions](migrating-to-v5.md#installation-channels).
 
@@ -74,11 +74,22 @@ leg runs). The `release.yml` header records why npm runs inline and the other
 two are dispatched (registries match the trusted publisher on the top-level
 workflow filename; npm allows one publisher per package).
 
+The glibc Linux binaries must start on glibc 2.17, which is what a
+`manylinux2014` wheel promises and what RHEL 7 ships. The x86_64, ARM64 and
+i686 ones are linked with `cargo zigbuild` against glibc 2.17
+(`--target <target>.2.17`; zig and cargo-zigbuild are pinned by hash in
+`scripts/zigbuild-requirements.txt`), because the `cross` images for those
+targets hold a newer glibc, and a binary linked there needs glibc 2.18. The
+build job runs `scripts/check-glibc-floor.py` on every glibc binary, so a
+binary that needs a newer glibc fails the build before anything is tagged.
+
 The PyPI leg compiles nothing. It downloads the release's archives, checks
 them against `SHA256SUMS`, and wraps each binary in a wheel with
 `scripts/build-pypi-wheels.py`, so `pip install socket-patch` runs the same
 bytes as the standalone installer. A glibc wheel's `manylinux` tag is read
-from the binary: the lowest glibc it will start on.
+from the binary: the lowest glibc it will start on. Before uploading, the leg
+installs the x86_64 glibc wheel with pip and checks that the binary came out
+executable and reports the release's version.
 
 ## 4. Approve npm (the one manual step)
 

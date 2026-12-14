@@ -288,8 +288,8 @@ impl NpmLockBackend for PnpmBackend {
                 format!(
                     "{name}@{version} is also a pnpm config dependency (the first document of \
                      {PNPM_LOCK}); vendoring wires the project's copy only, and the copy pnpm \
-                     installs under node_modules/.pnpm-config stays unpatched — use \
-                     `--mode hosted` to patch both"
+                     installs under node_modules/.pnpm-config stays unpatched (hosted mode \
+                     leaves it too: pnpm checks a config dependency against the registry)"
                 ),
             ));
         }

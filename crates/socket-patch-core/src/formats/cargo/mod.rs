@@ -610,6 +610,49 @@ impl CargoLock {
     }
 }
 
+/// The spelling a manifest's dependency tables give crate `name` when it is
+/// another (`lazy_static` for a purl's folded `lazy-static`): a dependency
+/// key, or its `package = "…"`, in `[dependencies]`, `[dev-dependencies]`
+/// or `[build-dependencies]` at the root, under `[workspace]` or under a
+/// `[target.…]` table, compared as crates.io compares names
+/// ([`crate::utils::purl::cargo_names_match`]). `None` when the manifest
+/// spells it `name`, or not at all.
+pub(crate) fn manifest_dependency_spelling(doc: &DocumentMut, name: &str) -> Option<String> {
+    fn push_deps<'a>(t: &'a dyn toml_edit::TableLike, out: &mut Vec<&'a dyn toml_edit::TableLike>) {
+        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(deps) = t.get(kind).and_then(Item::as_table_like) {
+                out.push(deps);
+            }
+        }
+    }
+    let mut tables: Vec<&dyn toml_edit::TableLike> = Vec::new();
+    let root = doc.as_table();
+    push_deps(root, &mut tables);
+    if let Some(ws) = root.get("workspace").and_then(Item::as_table_like) {
+        push_deps(ws, &mut tables);
+    }
+    if let Some(targets) = root.get("target").and_then(Item::as_table_like) {
+        for (_, target) in targets.iter() {
+            if let Some(target) = target.as_table_like() {
+                push_deps(target, &mut tables);
+            }
+        }
+    }
+    for deps in tables {
+        for (key, value) in deps.iter() {
+            let declared = value
+                .as_table_like()
+                .and_then(|t| t.get("package"))
+                .and_then(Item::as_str)
+                .unwrap_or(key);
+            if crate::utils::purl::cargo_names_match(declared, name) && declared != name {
+                return Some(declared.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

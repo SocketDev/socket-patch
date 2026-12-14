@@ -14,7 +14,10 @@ Base: `origin/main` @ `045d7ec7`. This design starts from Candidate 1 ("two work
 > `pypi` environment (S3 and the PR 3 deletions list both name them). Two
 > open points for that work: PyPI versions are PEP 440, so an rc would be
 > `X.Y.ZrcN`, and the wheel builder refuses anything but `X.Y.Z` today; and
-> whether rc builds should go to PyPI at all.
+> whether rc builds should go to PyPI at all. The train's build matrix must
+> also keep what the legacy `build` job does for the glibc targets: the
+> `cargo zigbuild` link against glibc 2.17 and the
+> `scripts/check-glibc-floor.py` step.
 
 **Size:** 4 PRs, 3 must-run probes, 2 workflows (1 rewritten, 1 new), 2 Python files, 2 environments, 1 routine, 1 GitHub App (tag minting only) + 1 tag ruleset, no reconciler.
 

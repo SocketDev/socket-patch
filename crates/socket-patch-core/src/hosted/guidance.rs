@@ -375,6 +375,10 @@ pub fn read_workspace_for_trust(path: &std::path::Path) -> std::io::Result<Optio
 /// spelling can never be one this probe misses. Lets an idempotent re-scan
 /// plan the trust config for a project that missed it once (opted-out first
 /// run, or a crash between the lock write and the workspace write).
+///
+/// Only the project documents are searched. A URL in pnpm 11+'s env
+/// document is a pin a release before #2592 wrote: `trustLockfile` does
+/// not make pnpm install it, so it is no reason to write the setting.
 pub fn pnpm_lock_carries_hosted_redirect(
     lock_text: &str,
     overrides: &[crate::patch::redirect::DepOverride],
@@ -384,7 +388,8 @@ pub fn pnpm_lock_carries_hosted_redirect(
         .filter(|o| o.ecosystem == "npm")
         .map(|o| npm_lock_url_needles(&o.artifact_url))
         .collect();
-    crate::patch::redirect::presence::groups_present(&[lock_text], &groups)
+    let project = crate::formats::pnpm::grammar::project_documents(lock_text);
+    crate::patch::redirect::presence::groups_present(&project, &groups)
         .into_iter()
         .any(|present| present)
 }
@@ -2436,6 +2441,26 @@ mod tests {
 
         // No grants at all → never engages.
         assert!(!pnpm_lock_carries_hosted_redirect(&redirected, &[]));
+
+        // #2592: a pin a release before it left in pnpm 11+'s env document
+        // alone is not one `trustLockfile` makes installable.
+        let env = format!(
+            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies:\n      \
+             in-proc-heal:\n        specifier: 1.0.0\n        version: 1.0.0\n\n{}\n---\n",
+            redirected.split_once("\n\n").unwrap().1
+        );
+        for project in ["", "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n"] {
+            let lock = format!("{env}{project}");
+            assert!(
+                !pnpm_lock_carries_hosted_redirect(&lock, &overrides),
+                "{lock}"
+            );
+        }
+        // With the project document pinned as well, it is.
+        assert!(pnpm_lock_carries_hosted_redirect(
+            &format!("{env}{redirected}"),
+            &overrides
+        ));
     }
 
     /// Heal-on-rerun gate (`pnpm_heal_root`): a re-scan that spliced NOTHING

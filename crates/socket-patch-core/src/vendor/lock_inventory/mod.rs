@@ -77,13 +77,14 @@ pub(crate) mod yarn;
 
 pub use self::bun::{bun_binary_lock_drives, bun_text_lock_drives};
 pub use self::gem::{
-    gem_checkout_sources_in, gem_lock_read_in, gem_locked_builds_in, gem_platform_only_purls_in,
-    gem_resolved_builds_in,
+    gem_checkout_sources_in, gem_lock_read_in, gem_locked_builds_in, gem_locked_versions_in,
+    gem_platform_only_purls_in, gem_resolved_builds_in,
 };
 pub(crate) use self::npm::{
     npm_lock_bundled_nodes, npm_lock_entries, npm_lock_legacy_mirror_nodes, npm_lock_located_nodes,
     NpmLockEntry, NpmLockNode, NpmLockSection,
 };
+pub use self::npm_family::npm_bundled_purls_in;
 #[cfg(test)]
 pub(crate) use self::npm_family::{inventory_npm_lock, inventory_npm_trees};
 pub(crate) use self::pypi::pipfile_lock_entries;

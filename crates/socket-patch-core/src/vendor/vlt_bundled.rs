@@ -189,9 +189,7 @@ pub(super) fn real_package_dirs(root: &Path, dir: &str, budget: &mut usize) -> V
 
 /// The npm purl a package directory's `package.json` declares.
 pub(super) fn installed_purl(root: &Path, dir: &str) -> Option<String> {
-    let text =
-        crate::utils::fs::read_regular_to_string_sync(&root.join(dir).join("package.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let manifest = super::common::read_package_json(&root.join(dir))?;
     npm_purl(
         manifest.get("name")?.as_str()?,
         manifest.get("version")?.as_str()?,
@@ -320,5 +318,21 @@ mod tests {
             symlink(other.join("node_modules"), other.join("x/node_modules")).unwrap();
             assert!(copies(&other.join("x"), "real").await.is_empty());
         }
+    }
+
+    /// A bundled copy whose `package.json` opens with a BOM is still that
+    /// package: node reads the file.
+    #[tokio::test]
+    async fn a_bundled_copy_with_a_bom_manifest_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let package = store_entry(&root, "real");
+        assert_eq!(copies(&root, "real").await, ["pkg:npm/left-pad@1.3.0"]);
+        write(
+            &root,
+            &format!("{package}/node_modules/left-pad/package.json"),
+            "\u{feff}{\"name\":\"left-pad\",\"version\":\"1.3.0\"}",
+        );
+        assert_eq!(copies(&root, "real").await, ["pkg:npm/left-pad@1.3.0"]);
     }
 }

@@ -5596,6 +5596,14 @@ against the patch itself, in both directions. If the patch can't be looked up du
 or `remove`, the copy is left alone and the run warns (`upstream_gem_stale_install`), naming the
 files to remove before `bundle install`.
 
+The agent-mode record of a gem that agent mode patched stays in `.socket/manifest.json`. When the hosted scan wired
+the same patch, a later `socket-patch apply` reports the gem as already patched. When it wired a
+newer patch of the same version, the installed files are the newer patch's and match neither
+side of the record: `apply` and `apply --check` skip the record (`patch_superseded`), name the
+patch the lockfile wires, leave the copy as it is and exit 0, so an `apply` step that agent mode
+added to CI keeps passing after the switch. That holds when the record's patch files are neither
+committed nor served any more: `apply` goes on without them.
+
 A project whose `Gemfile` names a private gem server as its source (`source
 "https://gems.example.com"`) locks its gems under that server, not rubygems.org. `rollback` and
 `remove` do not ask a server they were not told about, so for such a gem:
@@ -5625,7 +5633,12 @@ puts the upstream gem back there too (for a gem locked as precompiled platform g
 platform gem of the build that is installed). The same holds for a gem that agent mode patched in place
 before `scan --mode vendored` (or `get --mode vendored`) took it over: the unwind reinstalls the
 upstream gem over the patched files in the project's own gem home, and warns about a copy it
-leaves (a shared gem home, `--no-gem-install-refresh`). A gem that was only ever vendored still
+leaves (a shared gem home, `--no-gem-install-refresh`). That covers a copy that holds an earlier
+patch than the one that was vendored (the patch service replaced the patch between the two
+scans): any source file the vendored patch changes that is in the copy with content other than
+the upstream gem's marks the copy. A file of those that you edited by hand marks it too, and the
+reinstall replaces the whole gem directory, as `bundle pristine` does. A gem that was only ever
+vendored still
 has the upstream build installed, and its unwind changes nothing in the gem home. When
 `rollback` can prove that (the installed copy's archive in the gem home is the upstream gem
 from rubygems.org, and the files the patch changes are unpatched), it does not count the gem in
@@ -5744,7 +5757,11 @@ no other:
 - With a Bundler `path` (`bundle config set --local path vendor/gems`, `BUNDLE_PATH`) or
   deployment mode, Bundler installs the project's gems into that path, and `apply` patches them
   there. A copy of the same gem version in a shared gem home is left alone: Bundler never loads it
-  for this project, and another project may. Two kinds of gem are the exception, because Bundler
+  for this project, and another project may. The same goes for the gem home a `BUNDLE_PATH` in
+  the environment names when the project's `.bundle/config` sets a `path` of its own: Bundler
+  reads the project's config first, so that gem home is not the project's. `apply` does not
+  write it, and `vex`, `apply --check` and the hosted check for unpatched installed gems do not
+  judge it. Two kinds of gem are the exception, because Bundler
   loads them from the gem home they are installed in under any path, so `apply` patches them
   there: a default gem, one Ruby ships as part of itself (`json`, `uri`, `set`), and Bundler
   (every installed version of it). A bundled gem (`rexml`, `rake`) is an ordinary gem that Ruby
@@ -5762,11 +5779,21 @@ no other:
   (`bundle clean` removes it), and a shared gem home can hold another project's. `apply` leaves
   such a copy alone, and `apply --check` and `vex` don't count it. A patch is for the registry
   release, so the code the project runs from the fork or the directory is not patched.
+- With a `path`, a copy of a gem version that `Gemfile.lock` no longer lists is not loaded
+  either. When the lock moves a gem to another version, `bundle install` installs the new version
+  and leaves the old copy in the path (`bundle clean` removes it), and Bundler loads the version
+  the lock lists. `apply` leaves the old copy alone, and `apply --check` and `vex` don't count
+  it. This applies when the lock lists the gem at other versions only. A copy stays a copy
+  `apply` patches when the lock doesn't list the gem at all, when the lock has a merge conflict,
+  and when another lock of the project lists the version (`gemfiles/*.gemfile.lock` from
+  Appraisal, a `Gemfile.next.lock`, a nested project's `Gemfile.lock`, up to three directories
+  down), because a run under that gemfile loads it. In a shared gem
+  home every copy is still patched, as above.
 
 An agent-mode scan, and `get` by package name or by advisory, select patches by the same rule. A
-gem whose only copy is a registry release of a git or path gem is not installed for this
-project: the scan doesn't report it, a name finds no package, and an advisory skips that version
-as not installed. A gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
+gem whose only copy is a registry release of a git or path gem, or the leftover copy of a
+version the lock no longer lists, is not installed for this project: the scan doesn't report it,
+a name finds no package, and an advisory skips that version as not installed. A gem that is only in a shared gem home is not installed for this project. If `Gemfile.lock` lists
 it, the scan reports it as not installed yet and records nothing, as it does when no gem home
 holds it. Otherwise the scan doesn't report it, a name finds no package, and an advisory skips
 that version as not installed. (`get --save-only` only records a patch, so it still finds the gem
@@ -5799,6 +5826,13 @@ path source, and reported the vulnerability fixed. `apply` skips such a record w
 that names the copy, the lock section and the same `socket-patch rollback <purl>` command (`1 not
 applicable`, exit 0). The command restores the copy if it still holds the patch and removes the
 patch from the manifest.
+
+Releases up to 5.2.0 also patched the leftover copy of a gem version the lock no longer lists,
+and `vex` attested the old version. `apply` skips such a record with a warning that names the
+copy, the version the lock resolves and the same `socket-patch rollback <purl>` command (`1 not
+applicable`, exit 0). `apply --check` calls the record stale and names that command too. Once
+`bundle clean` has removed the copy, the record is an ordinary stale patch, and `scan --prune`
+removes it.
 
 A shared copy that such a release patched beside the project's own copy of the same gem stays
 patched after the upgrade, and `apply` doesn't mention it. To restore it, run
@@ -5890,13 +5924,14 @@ with the file emptied.
 
 Vendored mode rewrites one top-level `gem` line to a `path:` source, and Bundler builds nothing
 for a path-sourced gem. It refuses a gem that doesn't fit and changes nothing for it; the other
-gems of the run are still vendored, and the run exits 1. These five refusals name another mode
+gems of the run are still vendored, and the run exits 1. These six refusals name another mode
 that can patch the gem, or the change that lets vendored mode take it:
 
 | Code | The gem | What the error offers |
 |---|---|---|
 | `gemfile_declaration_not_editable` ("is indented") | is declared inside a block: `group :test do`, `platforms … do`, a conditional. Every Rails Gemfile declares its development and test gems this way. | Move the declaration to the top level (for a plain `group` block the error spells the option that replaces it, `group: :test`), or patch the gem with `--mode hosted`, which edits a declaration where it is. Inside a `source`, `git`, `github` or `path` block hosted mode refuses the gem too, and the error names `--mode agent`. |
 | `gemfile_declaration_not_editable` ("as a direct dependency") | is a direct dependency the Gemfile declares out of sight: in a gemspec (a gem library's development dependency), an `eval_gemfile`d file, a loop. | Declare it with one literal `gem "<name>"` line in the Gemfile (above `gemspec`, where the Gemfile has that directive), in place of any other `gem` call that declares it, or patch the gem with `--mode agent`. Hosted mode refuses a gem declared in those places too. |
+| `gemfile_declaration_not_editable` ("development dependency") | is declared below the Gemfile's `gemspec` directive, and the gemspec declares a development dependency on it. Bundler 2.7 and later merge the two requirements, and then reject the lock of a `path:` gem under frozen or deployment mode. The gemspec is read as text, never run. Vendored mode refuses the gem when the gemspec's text declares the dependency, when a call in it may declare one on any gem (a loop), and when `Gemfile.lock` lists the gem with more requirements than the `gem` line states: that is how a dependency declared in a file the gemspec loads shows. A lock written before the `gem` line last changed can show the same, and the error then names `bundle lock`. Two cases are not seen, and a frozen install of the vendored pair then fails (`socket-patch vendor --revert` undoes it): a dependency declared outside the gemspec's text with the very requirement the `gem` line states, which leaves no trace in the lock, and a `gem` line whose requirement is not a string on that line (a constant followed by options), which is not compared with the lock. | Move the `gem "<name>"` line above `gemspec`: Bundler then keeps the line's own requirement, whatever the gemspec declares. Or patch the gem with `--mode hosted`. Where the Gemfile changed since the lock was written, run `bundle lock` and re-run. |
 | `gemfile_declaration_not_editable` ("its last argument") | is declared with its options in a trailing hash: `gem "rack", "~> 3.1", { require: false }`, or `gem "rack", "~> 3.1", OPTS` where the last argument is a constant or a variable that `Gemfile.lock` does not show to be a version requirement. Bundler reads that hash as the declaration's options, and the rewrite would drop it. | Spell the options out as `key: value` arguments (`gem "rack", "~> 3.1", require: false`); where the last argument is a version requirement after all, write it as a string. Or patch the gem with `--mode agent`. Hosted mode refuses the same declaration. |
 | `native_extensions_unsupported` | builds a native extension (puma, bootsnap). | `--mode hosted` or `--mode agent`. Both build the extension. Only `--mode agent` when the declaration picks the gem's source (a `source`, `git`, `github` or `path` block or option), which hosted mode refuses. |
 | `platform_gem_unsupported` | is locked for the `ruby` platform alone while the installed copy is a precompiled platform build (`nokogiri-1.18.3-x86_64-linux-gnu`); or is locked as precompiled platform gems in a lock that also holds the gem's plain `nokogiri (1.18.10)` entry, or that a Bundler older than 2.3 wrote. A gem with a patch for each of its locked platform gems is refused once, under the patch of its ruby gem (under the patch of its first platform gem where the run has none for the ruby gem), and counts as one failed patch. | For the installed build, `--mode agent`. For the plain entry, the `bundle lock --remove-platform <platform>` that drops it; for the old lock, a re-lock with Bundler 2.3 or later (`bundle update --bundler`). A gem the lock pins only as platform gems is not refused: it is vendored when one fix has a patch for every platform the lock names, and skipped otherwise (`vendor_prebuilt_platform_pending`, the run does not fail), see [Ruby gems: native extensions](#ruby-gems-native-extensions). |
@@ -5945,7 +5980,14 @@ A later `apply` does the same for a cache that is older than a file the patch ad
 CI job restored after the patch, or one left by a release of socket-patch that did not
 remove it. A cache bootsnap wrote after the patch lists the file and stays.
 
-A cache `apply` cannot see is yours to delete: a directory the app passes to
+Hosted mode makes the same change when the scan replaces a gem Bundler had already installed
+(see [Ruby gems: gems already installed](#ruby-gems-gems-already-installed)): the patched
+build lands in the directory bootsnap listed. When that build adds a file, `scan --mode hosted`
+removes the same cache files under the same rule and reports the same warning. A scan that
+replaces no installed gem leaves the cache alone. Vendored mode loads the gem from a new
+directory under `.socket/vendor/`, which bootsnap lists on the next boot.
+
+A cache socket-patch cannot see is yours to delete: a directory the app passes to
 `Bootsnap.setup(cache_dir:)`, a deploy's shared `tmp/cache` on another host. Moving bootsnap
 to 1.17.1 or later removes the problem. A lock with bootsnap 1.17.1 or later, or without
 bootsnap, is left alone, and so is a patch that only changes files. When the lock cannot be
@@ -5963,7 +6005,7 @@ How each mode gets the patched code running:
 | Mode | What happens |
 |---|---|
 | Hosted | Bundler installs the patched `.gem` from the patch registry, and RubyGems compiles it like any registry gem. A gem the lock pins as precompiled platform gems (`x86_64-linux-gnu`) is installed from the patched platform gem the registry serves for that platform, with nothing to compile; it is skipped with `redirect_gem_platform_unsupported` only while no one fix has a patch for every locked platform. |
-| Vendored | A gem `Gemfile.lock` pins as precompiled platform gems (one entry per platform, such as `nokogiri (1.18.10-x86_64-linux-gnu)`) is vendored from the patched platform gems of one fix. Each platform gem has a patch of its own, built from the patch of the ruby gem, and the vendored directory (named after that patch, so it does not move when the lock's platforms change; where that patch is not available to the run, after the patch of the first locked platform, and a gem already vendored stays in the directory it has while the lock still names that platform; once it does not, the next run moves the gem to the directory of the patch it is then vendored through, and removes the old directory and its ledger entry) holds each of them unpacked (`<name>-<version>/<platform>/`), so Bundler loads the one for the platform it runs on and builds nothing. The vendor ledger records each platform's tree with its own patch UUID and the checksums of the gem and gemspec it came from, `--json` reports one event per platform gem under its own patch (the summary lines count the gem as one package), and `vex` attests each platform gem by its own patch. Every platform in the lock needs a patch of that fix. While one of them has none the gem is skipped with `vendor_prebuilt_platform_pending`, which names each such platform and why (no patch on offer, a patched gem that is still being built, a patch of another fix): the run does not fail, nothing is written, a patch that is already vendored stays in place, and a later run vendors the gem once every platform has one. A gem that is already vendored this way and whose platforms no longer all have a patch is kept as committed (`vendor_gem_builds_kept`) while its trees still match the ledger. A lock that also holds the plain `nokogiri (1.18.10)` entry of the `ruby` platform is refused with `platform_gem_unsupported`, and so is a lock written by a Bundler older than 2.3 (its `BUNDLED WITH`), the oldest version the layout is verified on. The vendored directory carries its own `.gitignore` and `.gitattributes`, so a project rule such as `*.so` or a Git LFS filter does not keep the prebuilt binaries out of the commit or change their bytes. Bundler cannot add a platform the vendored directory has no gem for: to add one later, revert the gem (`vendor --revert`), run `bundle lock --add-platform <platform>` and vendor again, which puts the gem back in the same directory (in the directory of the first locked platform's patch, which the new platform can be, where the ruby gem's patch is not available to the run). A gem with a native extension that is locked for the `ruby` platform alone is refused (`native_extensions_unsupported`, or `platform_gem_unsupported` when the installed copy is a precompiled one): Bundler builds no extensions for path-sourced gems. Use hosted or agent mode for that gem. |
+| Vendored | A gem `Gemfile.lock` pins as precompiled platform gems (one entry per platform, such as `nokogiri (1.18.10-x86_64-linux-gnu)`) is vendored from the patched platform gems of one fix. Each platform gem has a patch of its own, built from the patch of the ruby gem, and the vendored directory (named after that patch, so it does not move when the lock's platforms change; where that patch is not available to the run, after the patch of the first locked platform, and a gem already vendored stays in the directory it has while the lock still names that platform; once it does not, the next run moves the gem to the directory of the patch it is then vendored through, and removes the old directory and its ledger entry) holds each of them unpacked (`<name>-<version>/<platform>/`), so Bundler loads the one for the platform it runs on and builds nothing. The vendor ledger records each platform's tree with its own patch UUID and the checksums of the gem and gemspec it came from, `--json` reports one event per platform gem under its own patch (the summary lines count the gem as one package), and `vex` attests each platform gem by its own patch. A platform's patch that was not built from another patch (a fix in the code only that platform's gem holds, such as a JRuby gem's jar) is a fix by itself, and is vendored when the lock names that one platform. Every platform in the lock needs a patch of that fix. While one of them has none the gem is skipped with `vendor_prebuilt_platform_pending`, which names each such platform and why (no patch on offer, a patched gem that is still being built, a patch of another fix): the run does not fail, nothing is written, a patch that is already vendored stays in place, and a later run vendors the gem once every platform has one. A gem that is already vendored this way and whose platforms no longer all have a patch is kept as committed (`vendor_gem_builds_kept`) while its trees still match the ledger. A lock that also holds the plain `nokogiri (1.18.10)` entry of the `ruby` platform is refused with `platform_gem_unsupported`, and so is a lock written by a Bundler older than 2.3 (its `BUNDLED WITH`), the oldest version the layout is verified on. The vendored directory carries its own `.gitignore` and `.gitattributes`, so a project rule such as `*.so` or a Git LFS filter does not keep the prebuilt binaries out of the commit or change their bytes. Bundler cannot add a platform the vendored directory has no gem for: to add one later, revert the gem (`vendor --revert`), run `bundle lock --add-platform <platform>` and vendor again, which puts the gem back in the same directory (in the directory of the first locked platform's patch, which the new platform can be, where the ruby gem's patch is not available to the run). A gem with a native extension that is locked for the `ruby` platform alone is refused (`native_extensions_unsupported`, or `platform_gem_unsupported` when the installed copy is a precompiled one): Bundler builds no extensions for path-sourced gems. Use hosted or agent mode for that gem. |
 | Agent (`apply`) | The extension is rebuilt from the gem's source archive with the patch laid over it, using RubyGems' builder and the Ruby that owns the install, and the build is put where Ruby loads it: the extension directory of a gem RubyGems built, the prebuilt binary of a precompiled gem. A patch made for the installed platform gem itself (`?platform=x86_64-linux-gnu`) that brings its compiled binaries, one for every Ruby the gem ships one for, is written as it is, with no build: the copy then holds the files of the patched platform gem. |
 
 `apply` takes the source gem (`<name>-<version>.gem`) from the gem home's `cache/` directory,
@@ -6096,6 +6138,16 @@ in the installed tree replaced there), so `rollback`
 restores it byte for byte without recompiling, and records what it built in
 `.socket-patch-native-build.json`. `vex` attests the patch only while that record matches the
 installed binary: after `gem pristine` or a reinstall, run `apply` again.
+
+A patch made for a platform gem is that build's own: the manifest of a scan on a Mac holds the
+record of the `arm64-darwin` gem, and a Linux runner installs `x86_64-linux-gnu`. `apply` takes
+such a record for another build's copy only when the copy holds every file it replaces and the
+record brings no binary of its own build, so one build's compiled code is never written into
+another's copy. With no record for the installed build, `apply` leaves the gem as it is, exits 1
+and says which build is installed and which builds the manifest has a patch for. When developers
+and CI install different builds, write the manifest with
+`socket-patch scan --mode agent --all-releases`: it records the patch of every build that has
+one, and each machine applies its own.
 
 A precompiled gem ships one binary for each Ruby version it supports, and `apply` rebuilds the one
 for the Ruby it runs with, the way `gem install` builds a gem for the Ruby that installs it.
@@ -6608,6 +6660,11 @@ Prebuilt binaries are published for:
 | Linux | x86_64, ARM64, 32-bit ARM hard-float (`arm-unknown-linux-gnueabihf` / `-musleabihf`), i686 |
 | Windows | x86_64, ARM64, i686 |
 | Android | ARM64 |
+
+Linux binaries come in two builds per architecture. The glibc build starts on
+glibc 2.17 (RHEL 7) and later from 5.2.1; the x86_64, ARM64 and i686 builds of
+5.2.0 need glibc 2.18. The musl build is statically linked and needs no libc
+on the system.
 
 ## Existing project patches
 

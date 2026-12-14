@@ -711,6 +711,30 @@ fn updates_json(updates: &[discovery::UpdateInfo]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// `rows` for a writer that fetches what it writes. A row may keep a
+/// recorded patch the account cannot download (see [`rollout::classify`]):
+/// the run has nothing to fetch for it, so it stays only where `reconfirms`
+/// says the writer re-confirms that patch from what the project holds.
+/// Every other such row is left out, and its package stays as it is.
+fn writer_rows(
+    rows: Vec<rollout::Row>,
+    offers: &rollout::Offers,
+    reconfirms: impl Fn(&PatchSearchResult) -> bool,
+) -> Vec<rollout::Row> {
+    rows.into_iter()
+        .filter(|row| offers.downloads(&row.writer) || reconfirms(&row.writer))
+        .collect()
+}
+
+/// Whether the manifest records `patch` for its purl: what agent mode
+/// re-applies from the record and its blobs, as `apply` does, without
+/// asking the patch service for the patch.
+fn manifest_holds(manifest: Option<&PatchManifest>, patch: &PatchSearchResult) -> bool {
+    manifest
+        .and_then(|m| m.patches.get(&patch.purl))
+        .is_some_and(|record| record.uuid == patch.uuid)
+}
+
 /// Classify the discovered offers against the recorded view (§5.1), note
 /// whether a capped run's data is incomplete, and (JSON) replace the
 /// batch-derived `updates[]` with the by-package UPGRADE rows.
@@ -864,18 +888,18 @@ fn print_rollout_human(stage: &rollout::Stage, dry_run: bool, silent: bool, own_
 }
 
 /// The tier filter, then the policy's per-package selection (see
-/// [`ScanPolicy::select`]): scan never prompts, so every package gets its
-/// top-ranked admitted patch (see `api::ranking`).
+/// [`ScanPolicy::select_listed`]): scan never prompts, so every package
+/// gets its top-ranked admitted patch (see `api::ranking`). The listed
+/// patches the account cannot download are never selected, and stay known
+/// as listed.
 fn select_accessible(
     all_search_results: Vec<PatchSearchResult>,
     can_access_paid_patches: bool,
     policy: &ScanPolicy,
 ) -> socket_patch_core::policy::Offers {
-    let accessible: Vec<PatchSearchResult> = all_search_results
-        .into_iter()
-        .filter(|p| can_access_paid_patches || p.tier == "free")
-        .collect();
-    policy.select(accessible)
+    let (accessible, not_downloadable) =
+        rollout::split_by_tier(all_search_results, can_access_paid_patches);
+    policy.select_listed(accessible, not_downloadable)
 }
 
 /// The uuids of the patches an agent run left applied: the ones its nested
@@ -2721,10 +2745,38 @@ async fn scan_project(
     // delete every other ecosystem's entries. Lockfile-only purls are
     // included so a wiped node_modules does not prune them, and so are the
     // gems an agent run left out of the crawl above.
+    //
+    // So is every release the project's lockfiles resolve: the set the
+    // calm skip of `apply` and the stale rule go by
+    // (`ProjectContext::lock_resolved`), so a record `apply` skips as
+    // lockfile-only is never one this run prunes or calls stale. The
+    // supplement above already put the ones with no installed copy in
+    // `all_crawled`, except a copy a dependency bundles: it has no place
+    // there (no rewire reaches it, so no run asks about one that is not
+    // installed), and the npm lock names it all the same. A global scan
+    // reads no project lock, and no crawl judges a lock entry of an
+    // ecosystem it skipped.
+    let lock_resolved: Vec<String> = if args.common.is_global() {
+        Vec::new()
+    } else {
+        let in_crawl_scope = |purl: &str| {
+            crawl_scope.is_none_or(|only| {
+                Ecosystem::from_purl(purl)
+                    .is_some_and(|eco| only.iter().any(|name| name == eco.cli_name()))
+            })
+        };
+        boxed(|| ctx.lock_resolved())
+            .await
+            .into_iter()
+            .map(PurlKey::into_string)
+            .filter(|purl| in_crawl_scope(purl))
+            .collect()
+    };
     let scanned_purls: HashSet<String> = all_crawled
         .iter()
         .map(|p| p.purl.clone())
         .chain(unloaded_gems)
+        .chain(lock_resolved)
         .collect();
 
     // Vendor-ledger purl keys, shared by the prune exemption (a vendored
@@ -3918,6 +3970,9 @@ async fn scan_project(
                 &all_packages_with_patches,
                 Some(&mut env),
             );
+            let rows = writer_rows(rows, &discovered.offers, |patch| {
+                manifest_holds(existing_manifest, patch)
+            });
 
             // Vendor-owned and lockfile-only purls leave the selection as
             // skips BEFORE download (see `partition_agent_selection`); they
@@ -4224,7 +4279,21 @@ async fn scan_project(
                     filter,
                     &in_project,
                 );
-                rows
+                match args.mode {
+                    // The pin is left where it is, and the reference
+                    // lookup says why the run could not confirm it.
+                    Some(ScanMode::Hosted) => rows,
+                    // A run that only reports lists what it could apply:
+                    // the same rows as agent mode.
+                    Some(ScanMode::Agent) | None => {
+                        writer_rows(rows, &discovered.offers, |patch| {
+                            manifest_holds(existing_manifest, patch)
+                        })
+                    }
+                    // The vendored download asks the patch service for
+                    // each patch it vendors.
+                    Some(ScanMode::Vendored) => writer_rows(rows, &discovered.offers, |_| false),
+                }
             }
             // `discover_selected` already printed the failure to stderr.
             Err((code, _)) => {
