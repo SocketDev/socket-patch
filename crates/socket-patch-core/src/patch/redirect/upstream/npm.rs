@@ -2032,7 +2032,7 @@ pub(crate) async fn restore_pnpm_locks(
                     result.refuse(
                         uuid,
                         format!(
-                            "its registry route in pnpm-workspace.yaml cannot be taken out                              with it: {why}"
+                            "its registry route in pnpm-workspace.yaml cannot be taken out with it: {why}"
                         ),
                     );
                 }

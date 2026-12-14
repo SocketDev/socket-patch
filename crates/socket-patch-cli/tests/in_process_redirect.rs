@@ -6258,11 +6258,7 @@ async fn pnpm_rollback_keeps_tarball_under_workspace_include_tarball_url() {
     assert_eq!(pnpm_pin_and_rollback(tmp.path(), &server), pristine);
 }
 
-/// pnpm 11+ records a config dependency bare in the env lockfile document
-/// even under `lockfileIncludeTarballUrl`, so a rollback of a pin in both
-/// documents gives the project entry its `tarball:` back and leaves the env
-/// entry bare. Only a release before #2592 pinned the env document, so
-/// its pin is written here by hand, as that release wrote it.
+/// Peer variants separated by another package are restored in lock order.
 #[tokio::test]
 #[serial]
 async fn pnpm_rollback_restores_separated_peer_resolutions_in_lock_order() {
@@ -6308,6 +6304,11 @@ packages:
     assert_eq!(std::fs::read_to_string(path).unwrap(), pristine);
 }
 
+/// pnpm 11+ records a config dependency bare in the env lockfile document
+/// even under `lockfileIncludeTarballUrl`, so a rollback of a pin in both
+/// documents gives the project entry its `tarball:` back and leaves the env
+/// entry bare. Only a release before #2592 pinned the env document, so
+/// its pin is written here by hand, as that release wrote it.
 #[tokio::test]
 #[serial]
 async fn pnpm_rollback_keeps_the_env_document_bare_under_include_tarball_url() {
