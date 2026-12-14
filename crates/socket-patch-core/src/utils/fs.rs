@@ -239,9 +239,15 @@ pub async fn read_regular_to_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     asyncify(move || read_regular_to_bytes_sync(&path)).await
 }
 
-/// Captured bytes as text, failing like `read_to_string` on invalid UTF-8.
+/// Reuse the byte buffer and report invalid text like `read_to_string`,
+/// including its message (also used by the in-memory project view).
 fn utf8(bytes: Vec<u8>) -> std::io::Result<String> {
-    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 /// `remove_file` for a file the vendored run may have captured (a
@@ -296,16 +302,7 @@ pub async fn is_symlink(path: &Path) -> bool {
 /// Every other error keeps its kind (`NotFound`, `PermissionDenied`,
 /// `InvalidData` from the UTF-8 decode) so callers can classify it.
 pub fn read_regular_to_string_sync(path: &Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-
-    if let Some(captured) = super::group_commit::read(path) {
-        return captured.and_then(utf8);
-    }
-
-    let (mut file, metadata) = open_regular_file_sync(path)?;
-    let mut content = String::with_capacity(metadata.len() as usize);
-    file.read_to_string(&mut content)?;
-    Ok(content)
+    read_regular_to_bytes_sync(path).and_then(utf8)
 }
 
 /// Raw-bytes twin of [`read_regular_to_string_sync`] for BINARY project
@@ -1937,9 +1934,11 @@ mod tests {
         assert_eq!(read_regular_to_string_sync(&file).unwrap(), "packages:\n");
         let invalid = tmp.path().join("bad.txt");
         std::fs::write(&invalid, b"\xff\xfe").unwrap();
+        let err = read_regular_to_string_sync(&invalid).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(
-            read_regular_to_string_sync(&invalid).unwrap_err().kind(),
-            std::io::ErrorKind::InvalidData
+            err.to_string(),
+            std::fs::read_to_string(&invalid).unwrap_err().to_string()
         );
         #[cfg(unix)]
         {
