@@ -72,7 +72,12 @@ if [ -z "$fetched" ]; then
 fi
 
 verify
-unzip -oq "$zip" -d "$DIR"
+if command -v unzip >/dev/null 2>&1; then
+  unzip -oq "$zip" -d "$DIR"
+else
+  python -m zipfile -e "$zip" "$DIR"
+  chmod +x "$DIR/gradle-$VERSION/bin/gradle"
+fi
 launcher="$DIR/gradle-$VERSION/bin/gradle"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) launcher="$launcher.bat" ;; esac
 echo "SOCKET_PATCH_GRADLE_E2E_GRADLE=$launcher"

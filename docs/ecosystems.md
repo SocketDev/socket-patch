@@ -2681,7 +2681,10 @@ versions below the base, a user `exclusiveContent` rule claiming the group, a lo
 coordinates. Each refusal has its own `redirect_gradle_*` code and is followed by
 `redirect_gradle_manual_snippet`, a paste-able snippet in the build's DSL that applies
 the owned script's rules (it adds no dependency, and versions above the base still
-resolve).
+resolve). The snippet reads the granted Maven registry URL from the Gradle property
+`socketPatchRepo_<patch UUID>`. Put the full URL in your user Gradle home's
+`gradle.properties` and supply the same property privately in CI. The URL contains
+a grant token. Keep it out of build scripts and logs.
 
 `rollback` and `remove` restore without the network, using only the index. `list`,
 `vex` and the other readers re-run the planner's build-level checks, so a build changed
