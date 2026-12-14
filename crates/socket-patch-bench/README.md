@@ -69,7 +69,10 @@ sample:
 - hosted runs: every patch is pinned (`redirect.redirected` before v5, the
   hosted `applied` events since), `rewrittenFiles` is
   exactly the expected set, nothing is skipped, every warning code is one
-  the scenario expects, and each reported file really changed on disk;
+  the scenario expects, and each reported file really changed on disk.
+  Maven must report one repository filter per project, Bundler one refresh
+  per patched gem and uv one override advisory per transitive pin. Each
+  required notice must disappear on rescan.
 - dry runs: nothing on disk changed;
 - rescans: nothing is rewritten and every patch is classified `already`;
 - the CLI made no request the mock does not serve, and the same requests
@@ -145,3 +148,10 @@ the patches the mock serves and an `Expect` describing what a correct scan
 reports. Run it with `-v` until it validates; the error names the first
 mismatch. The record/replay harness in `scripts/perf/` complements this for
 measuring against real API traffic.
+
+Use `allowed_warnings` for optional codes and `rewrite_notice` for a required
+hosted-scan notice. The latter should occur once per project or once per
+distinct package subject. Package checks match the full gem PURL or the
+uv requirement including its version. The Bundler fixture has one installed
+copy per gem and a pruned cache. Adding a second copy or a dry-run scenario
+would require its own notice expectations.

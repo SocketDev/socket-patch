@@ -220,12 +220,7 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
     let mut f = fixture(gems.len(), patches, &["Gemfile", "Gemfile.lock"], &[]);
     f.expect.rewrite_notice = Some((
         "redirect_gem_install_refreshed",
-        NoticeScope::Packages(
-            gems.iter()
-                .filter(|g| g.patched)
-                .map(|g| g.name.clone())
-                .collect(),
-        ),
+        NoticeScope::Packages(f.patches.iter().map(|patch| patch.purl.clone()).collect()),
     ));
     f.files = files;
     Ok(f)

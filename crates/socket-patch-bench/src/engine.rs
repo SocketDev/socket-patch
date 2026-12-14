@@ -261,6 +261,9 @@ fn replace_in_json(v: &mut Value, from: &str, to: &str) {
 }
 
 fn validate_warnings(v: &Value, e: &Expect, kind: Kind) -> Result<Vec<String>, String> {
+    if kind == Kind::DryRun && e.rewrite_notice.is_some() {
+        return Err("a fixture with rewrite notices needs separate dry-run expectations".into());
+    }
     // Pre-v5 binaries nest hosted warnings under redirect.
     let warnings = [&v["warnings"], &v["redirect"]["warnings"]]
         .into_iter()
@@ -276,38 +279,47 @@ fn validate_warnings(v: &Value, e: &Expect, kind: Kind) -> Result<Vec<String>, S
             .as_ref()
             .is_some_and(|(expected, _)| *expected == code)
         {
-            notices.push(warning["detail"].as_str().unwrap_or_default());
+            notices.push(warning);
         } else if !e.allowed_warnings.contains(&code) {
             return Err(format!("unexpected warning: {warning}"));
         }
         codes.push(code.to_owned());
     }
     if let Some((code, scope)) = &e.rewrite_notice {
-        let want = match scope {
-            _ if kind != Kind::Hosted => 0,
-            NoticeScope::Project => 1,
-            NoticeScope::Packages(keys) => keys.len(),
-        };
-        if notices.len() != want {
-            return Err(format!(
-                "{code}: got {} notices, want {want}",
-                notices.len()
-            ));
-        }
-        // Two notices for the same package cannot cover a missing one.
-        if let NoticeScope::Packages(keys) = scope {
-            let mut missing: std::collections::BTreeSet<_> =
-                keys.iter().map(String::as_str).collect();
-            for detail in notices {
-                // Accept a PURL, a quoted requirement, or the bare package name.
-                let mut names =
-                    detail.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.'));
-                if !names.any(|word| missing.remove(word.trim_end_matches('.'))) {
-                    return Err(format!(
-                        "{code}: duplicate or unexpected package in {detail:?}"
-                    ));
+        match (kind, scope) {
+            (Kind::Rescan, _) if !notices.is_empty() => {
+                return Err(format!(
+                    "{code}: unexpected notice on rescan: {}",
+                    notices[0]
+                ));
+            }
+            (Kind::Hosted, NoticeScope::Project) if notices.len() != 1 => {
+                return Err(format!("{code}: got {} notices, want 1", notices.len()));
+            }
+            (Kind::Hosted, NoticeScope::Packages(keys)) => {
+                let mut missing: std::collections::BTreeSet<_> =
+                    keys.iter().map(String::as_str).collect();
+                for notice in notices {
+                    let detail = notice["detail"]
+                        .as_str()
+                        .ok_or_else(|| format!("{code}: expected notice detail in {notice}"))?;
+                    // Match the complete gem PURL or uv requirement. An install
+                    // path can also contain the name of a missing package.
+                    let subject = detail
+                        .split_whitespace()
+                        .map(|word| word.trim_matches(['`', '\'', '"', ':', '.', ',']))
+                        .find(|word| word.starts_with("pkg:") || word.contains("=="));
+                    if !subject.is_some_and(|key| missing.remove(key)) {
+                        return Err(format!(
+                            "{code}: duplicate or unexpected package in {detail:?}"
+                        ));
+                    }
+                }
+                if !missing.is_empty() {
+                    return Err(format!("{code}: missing notices for {missing:?}"));
                 }
             }
+            _ => {}
         }
     }
     codes.sort();
@@ -653,17 +665,24 @@ mod tests {
         let expect = Expect {
             rewrite_notice: Some((
                 "refresh",
-                NoticeScope::Packages(vec!["alpha".into(), "bravo".into()]),
+                NoticeScope::Packages(vec!["pkg:gem/alpha@1".into(), "pkg:gem/bravo@2".into()]),
             )),
             ..Expect::default()
         };
         let a = json!({"code": "refresh", "detail": "pkg:gem/alpha@1: replaced the install"});
         let b = json!({"code": "refresh", "detail": "pkg:gem/bravo@2: replaced the install"});
-        let quoted = json!({"warnings": [
-            {"code": "refresh", "detail": "override of `alpha==1`"},
-            {"code": "refresh", "detail": "override of 'bravo'."}
+        let partial = json!({"warnings": [a]});
+        assert!(validate_warnings(&partial, &expect, Kind::Hosted)
+            .unwrap_err()
+            .contains("pkg:gem/bravo@2"));
+        let duplicate = json!({"warnings": [a,
+            {"code":"refresh", "detail":"pkg:gem/alpha@1: replaced the install at /tmp/bravo/gems"}
         ]});
-        assert!(validate_warnings(&quoted, &expect, Kind::Hosted).is_ok());
+        assert!(validate_warnings(&duplicate, &expect, Kind::Hosted).is_err());
+        let malformed = json!({"warnings": [a, {"code":"refresh"}]});
+        assert!(validate_warnings(&malformed, &expect, Kind::Hosted)
+            .unwrap_err()
+            .contains("expected notice detail"));
         for v in [
             json!({"warnings": [a,b]}),
             json!({"redirect": {"warnings": [b,a]}}),
@@ -686,5 +705,45 @@ mod tests {
             );
         }
         assert!(validate_warnings(&json!({}), &expect, Kind::Rescan).is_ok());
+    }
+
+    #[test]
+    fn uv_notices_match_whole_requirements_with_optional_quotes() {
+        let expect = Expect {
+            rewrite_notice: Some((
+                "override",
+                NoticeScope::Packages(vec!["alpha==1".into(), "bravo==2".into()]),
+            )),
+            ..Expect::default()
+        };
+        let quoted = json!({"warnings": [
+            {"code": "override", "detail": "uv.lock: transitive wiring of `alpha==1`"},
+            {"code": "override", "detail": "override of 'bravo==2'."}
+        ]});
+        assert!(validate_warnings(&quoted, &expect, Kind::Hosted).is_ok());
+        let wrong_version = json!({"warnings": [
+            {"code": "override", "detail": "override of alpha==10"},
+            {"code": "override", "detail": "override of bravo==2"}
+        ]});
+        assert!(validate_warnings(&wrong_version, &expect, Kind::Hosted).is_err());
+    }
+
+    #[test]
+    fn a_project_notice_is_required_once_and_only_for_a_hosted_scan() {
+        let expect = Expect {
+            rewrite_notice: Some(("filter", NoticeScope::Project)),
+            ..Expect::default()
+        };
+        let notice = json!({"code":"filter"});
+        let once = json!({"warnings":[notice]});
+        assert!(validate_warnings(&once, &expect, Kind::Hosted).is_ok());
+        assert!(validate_warnings(&once, &expect, Kind::Rescan).is_err());
+        assert!(validate_warnings(&json!({}), &expect, Kind::Hosted).is_err());
+        assert!(
+            validate_warnings(&json!({"warnings":[notice,notice]}), &expect, Kind::Hosted).is_err()
+        );
+        assert!(validate_warnings(&json!({}), &expect, Kind::DryRun)
+            .unwrap_err()
+            .contains("dry-run"));
     }
 }

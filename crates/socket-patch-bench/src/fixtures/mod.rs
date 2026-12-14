@@ -38,9 +38,8 @@ impl Size {
 }
 
 /// A rewrite may report one notice for the project or one per package.
-/// Package keys are the identifiers printed in each notice's detail.
-/// This assumes one installed copy to refresh per gem. Adding a cached
-/// archive would require a second notice for that package.
+/// Each package has a distinct subject in its notice detail, either a
+/// complete gem PURL or a uv requirement including the version.
 #[derive(Debug, Clone)]
 pub enum NoticeScope {
     Project,
@@ -58,8 +57,8 @@ pub struct Expect {
     pub redirected: usize,
     /// `redirect.rewrittenFiles` for that run (project-relative).
     pub rewritten: Vec<String>,
-    /// Warning codes a correct run may emit (`redirect.warnings[].code`,
-    /// top-level `warnings[].code`). Any other code fails the run.
+    /// Optional warning codes in either warnings array. Only these and
+    /// the required `rewrite_notice` code may appear.
     pub allowed_warnings: Vec<&'static str>,
     /// A notice that must cover its scope on a hosted scan and
     /// disappear on a rescan (e.g. one refresh per patched gem).
