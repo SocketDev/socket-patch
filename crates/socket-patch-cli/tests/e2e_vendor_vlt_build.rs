@@ -646,7 +646,7 @@ fn reinstall_advisories(doc: &Value) -> Vec<String> {
 }
 
 /// An optional dependency moved to its vendored dir on a warm tree gets
-/// `vendor_vlt_reinstall_required`: from 0.0.0-30 a plain `vlt install`
+/// `vendor_vlt_reinstall_required`: on 0.0.0-30 … 1.3.8 a plain `vlt install`
 /// keeps the installed upstream copy linked (and an in-sync rerun repeats
 /// the advisory), and `vlt ci` links the vendored copy, after which the
 /// advisory is gone. Reverting it asks for `vlt ci` again: a plain `vlt
@@ -681,7 +681,7 @@ async fn vlt_pinned_matrix_vendored_optional_warm_reinstall() {
     assert_vendored(&fx, &t, "");
 
     fx.vlt_ok(&fx.proj, &["install"]);
-    let kept = fx.leg.at_least(VENDORED_OPTIONAL_INSTALL_KEPT_FROM);
+    let kept = keeps_optional_link(fx.leg.version());
     assert_eq!(
         state(&fx.proj, &t),
         if kept {

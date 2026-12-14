@@ -8910,6 +8910,33 @@ snapshots:
         assert!(detail.contains(PNPM_TRUST_RUSH_MIXED_NOTE), "{detail}");
     }
 
+    #[tokio::test]
+    async fn pnpm_12_rush_subspaces_need_frozen_installs_even_in_mixed_repos() {
+        let mut repo = MemoryProject::new();
+        repo.insert_text(
+            "rush.json",
+            r#"{"rushVersion":"5.182.1","pnpmVersion":"12.29.0"}"#,
+        );
+        let lock = "common/config/subspaces/team-b/pnpm-lock.yaml";
+        repo.insert_text(lock, LEFT_PAD_V9_LOCK);
+        for mixed in [false, true] {
+            if mixed {
+                repo.insert_text("pnpm-lock.yaml", LEFT_PAD_V9_LOCK);
+            }
+            let (_, done) = npm_rewrite(&ProjectView::Memory(&repo), &BTreeSet::new()).await;
+            assert!(done.rewrite.files.contains_key(lock));
+            let detail = pnpm_trust_detail(&done);
+            for remedy in [
+                "pnpm_config_trust_lockfile=true rush install",
+                "pnpm 12 with subspaces",
+                "usePnpmFrozenLockfileForRushInstall",
+                "common/config/rush/experiments.json",
+            ] {
+                assert!(detail.contains(remedy), "{detail}");
+            }
+        }
+    }
+
     /// Hosted pins the Rush locks lockfile discovery reads
     /// (`rush_lock_rels`): a subspace dir whose name is not a safe path
     /// segment is skipped, as is every lock under a symlinked

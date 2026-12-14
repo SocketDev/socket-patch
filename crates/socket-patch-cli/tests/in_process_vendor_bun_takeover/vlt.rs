@@ -664,7 +664,7 @@ async fn vlt_vendored_then_hosted_takeover_of_an_optional_dep_asks_for_vlt_ci() 
     let detail = detail_of(&env, "vendor_vlt_reinstall_required");
     assert!(
         detail.starts_with(
-            "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 and later) \
+            "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 … 1.3.8) \
              keeps node_modules linked to the vendored `file:` directory"
         ) && detail.contains("run `vlt ci`"),
         "{detail}"
