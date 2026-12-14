@@ -39,9 +39,17 @@ mkdir -p "$DIR"
 zip="$DIR/gradle-$VERSION-bin.zip"
 file="gradle-$VERSION-bin.zip"
 
-# python, not sha256sum: the macOS runners have only shasum.
+# Use one interpreter for checksum verification and extraction.
+if command -v python3 >/dev/null 2>&1; then
+  python_bin=python3
+elif command -v python >/dev/null 2>&1; then
+  python_bin=python
+else
+  echo "install-gradle.sh: Python is required to verify the Gradle archive" >&2
+  exit 1
+fi
 verify() {
-  python -c 'import hashlib, sys; d = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest(); sys.exit(0 if d == sys.argv[2] else "sha256 mismatch: got " + d)' "$zip" "$sha"
+  "$python_bin" -c 'import hashlib, sys; d = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest(); sys.exit(0 if d == sys.argv[2] else "sha256 mismatch: got " + d)' "$zip" "$sha"
 }
 
 fetched=""
@@ -75,7 +83,7 @@ verify
 if command -v unzip >/dev/null 2>&1; then
   unzip -oq "$zip" -d "$DIR"
 else
-  python -m zipfile -e "$zip" "$DIR"
+  "$python_bin" -m zipfile -e "$zip" "$DIR"
   chmod +x "$DIR/gradle-$VERSION/bin/gradle"
 fi
 launcher="$DIR/gradle-$VERSION/bin/gradle"

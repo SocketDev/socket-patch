@@ -13308,7 +13308,7 @@ snapshots:
     async fn a_pasted_gradle_snippet_is_not_confirmed() {
         let c = gradle_candidate();
         let ov = c.dep.registry_override.as_ref().unwrap();
-        let snippet = crate::patch::redirect::gradle::fallback_snippet(
+        let snippet = crate::patch::redirect::gradle::property_snippet(
             &[crate::gradle::dsl::Dsl::Groovy],
             "com.socketfixture",
             "victim",

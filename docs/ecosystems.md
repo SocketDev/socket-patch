@@ -2686,6 +2686,9 @@ resolve). The snippet reads the granted Maven registry URL from the Gradle prope
 Set this property in your user Gradle home's `gradle.properties`. In CI, supply it
 as a masked `ORG_GRADLE_PROJECT_socketPatchRepo_<patch UUID>` environment variable.
 Every developer and build runner needs the property, even for IDE sync.
+When settings enforce central repositories, put the snippet's `repositories` block
+inside `dependencyResolutionManagement` in `settings.gradle` or `settings.gradle.kts`.
+Keep the `configurations` block, if present, in each consuming project's build script.
 
 Use the same patch API as the scan. POST `{"uuids":["<patch UUID>"]}` to
 `/v0/orgs/<slug>/patches/package?capabilities=file-modes` with your organization's
