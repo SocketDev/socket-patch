@@ -26,13 +26,13 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::formats::cargo::{floor, is_crates_io_source};
+use crate::formats::cargo::{floor, is_crates_io_source, manifest_dependency_spelling};
 use crate::manifest::schema::PatchRecord;
 use crate::patch::apply::PatchSources;
 use crate::patch::copy_tree::remove_tree;
 use crate::patch::path_safety::is_safe_single_segment;
 use crate::utils::fs::{is_symlink, read_regular_to_string};
-use crate::utils::purl::{parse_cargo_purl, strip_purl_qualifiers};
+use crate::utils::purl::{cargo_names_match, parse_cargo_purl, strip_purl_qualifiers};
 
 use super::cargo_config;
 use super::cargo_lock::{self, LockEditError};
@@ -320,6 +320,18 @@ struct CargoPrelude {
     points_here: bool,
 }
 
+/// The spelling the workspace-root manifest's dependency tables give crate
+/// `name` when it is another ([`manifest_dependency_spelling`]). `None`
+/// when the manifest is unreadable or spells it `name` or not at all; the
+/// prelude's own manifest checks refuse an unreadable one.
+async fn root_manifest_spelling(project_root: &Path, name: &str) -> Option<String> {
+    let text = cargo_manifest::read_manifest(project_root).await.ok()?;
+    let doc = MANIFEST_MEMO
+        .parse(text.as_bytes(), || cargo_manifest::parse_manifest(&text))
+        .ok()?;
+    manifest_dependency_spelling(&doc, name)
+}
+
 async fn cargo_prelude(
     purl: &str,
     project_root: &Path,
@@ -344,6 +356,25 @@ async fn cargo_prelude(
             "unsafe_coordinates",
             format!(
                 "refusing to vendor unsafe cargo coordinates `{name}`/`{version}` \
+                 (a path separator or `..` would escape .socket/vendor/cargo/)"
+            ),
+        ));
+    }
+    // The purl may carry the folded crate name (`lazy-static`); every path,
+    // `[patch]` key and lock edit below uses the lock's own spelling
+    // (`lazy_static`), the one cargo and the registry use. Without a lock
+    // entry, the root manifest's dependency on the crate spells it: a
+    // `[patch]` entry under another spelling is one cargo rejects.
+    let mut spelled = cargo_lock::locked_spelling(project_root, name, version).await;
+    if spelled.is_none() {
+        spelled = root_manifest_spelling(project_root, name).await;
+    }
+    let name = spelled.as_deref().unwrap_or(name);
+    if !is_safe_single_segment(name) {
+        return Err(refused(
+            "unsafe_coordinates",
+            format!(
+                "refusing to vendor unsafe cargo crate name `{name}` from Cargo.lock \
                  (a path separator or `..` would escape .socket/vendor/cargo/)"
             ),
         ));
@@ -913,7 +944,7 @@ pub async fn vendor_cargo_crate<'a>(
             result.error = Some(legacy_kept_error(name, version, &e));
             return done(result, None, warnings);
         }
-        let entry = cargo_entry(purl, record, &copy_rel, &ensured, None);
+        let entry = cargo_entry(purl, name, record, &copy_rel, &ensured, None);
         return done(result, Some(entry), warnings);
     }
 
@@ -1108,15 +1139,39 @@ pub async fn vendor_cargo_crate<'a>(
     let marker = VendorMarker::new("cargo", strip_purl_qualifiers(purl), record, vendored_at);
     write_marker_or_warn(&uuid_dir, &marker, &mut warnings).await;
 
-    let mut entry = cargo_entry(purl, record, &copy_rel, &ensured, lock_original);
+    let mut entry = cargo_entry(purl, name, record, &copy_rel, &ensured, lock_original);
     entry.artifact.file_inventory = file_inventory;
     done(result, Some(entry), warnings)
 }
 
+/// The crate name a cargo ledger `entry`'s copy is spelled with: the
+/// `<name>` of its `<uuid>/<name>-<version>` copy dir, which the vendor run
+/// took from the project's lock. The entry's purl (`name`) may carry the
+/// folded name (`lazy-static`) of a crate the project spells `lazy_static`;
+/// an entry whose copy path names no spelling of the crate falls back to it.
+pub(crate) fn entry_crate_name<'a>(
+    entry: &'a VendorEntry,
+    name: &'a str,
+    version: &str,
+) -> &'a str {
+    entry
+        .artifact
+        .path
+        .rsplit('/')
+        .next()
+        .and_then(|leaf| leaf.strip_suffix(version)?.strip_suffix('-'))
+        .filter(|spelled| cargo_names_match(spelled, name))
+        .unwrap_or(name)
+}
+
 /// The ledger entry for a wired cargo vendor: the manifest `[patch]` record
 /// plus, when this run detached the lock, the lock record and originals.
+///
+/// `name` is the crate name as the project spells it (the lock key the
+/// detach edited); the entry keeps the patch's purl as is.
 fn cargo_entry(
     purl: &str,
+    name: &str,
     record: &PatchRecord,
     copy_rel: &str,
     ensured: &cargo_manifest::Ensured,
@@ -1124,8 +1179,8 @@ fn cargo_entry(
 ) -> VendorEntry {
     let base_purl = strip_purl_qualifiers(purl).to_string();
     let mut wiring = vec![manifest_wiring_record(ensured, copy_rel)];
-    if let (Some(orig), Some((name, version))) = (&lock_original, parse_cargo_purl(&base_purl)) {
-        let (name, version) = (name.as_ref(), version.as_ref());
+    if let (Some(orig), Some((_, version))) = (&lock_original, parse_cargo_purl(&base_purl)) {
+        let version = version.as_ref();
         wiring.push(WiringRecord {
             file: "Cargo.lock".to_string(),
             kind: "cargo_lock_entry".to_string(),
@@ -1641,7 +1696,12 @@ async fn socket_patch_paths(project_root: &Path, name: &str) -> Vec<String> {
 /// config? Used by the hosted takeover to refuse redirecting over
 /// ledger-less vendored wiring; another vendored version of the same crate
 /// (with its own ledger entry) does not count.
+///
+/// `name` may be a hosted purl's folded crate name (`lazy-static`): the
+/// wiring is keyed and pathed by the lock's spelling (`lazy_static`).
 pub async fn socket_wiring_present(project_root: &Path, name: &str, version: &str) -> bool {
+    let spelled = cargo_lock::locked_spelling(project_root, name, version).await;
+    let name = spelled.as_deref().unwrap_or(name);
     socket_patch_paths(project_root, name)
         .await
         .iter()
@@ -1680,7 +1740,8 @@ pub async fn migrate_legacy_wiring(
     let Some((name, version)) = parse_cargo_purl(&entry.base_purl) else {
         return Ok(None);
     };
-    let (name, version) = (name.as_ref(), version.as_ref());
+    let version = version.as_ref();
+    let name = entry_crate_name(entry, &name, version);
     if !is_safe_single_segment(name) || !is_safe_single_segment(version) {
         return Ok(None);
     }
@@ -1863,7 +1924,8 @@ pub async fn revert_cargo_vendor_opts(
     let Some((name, version)) = parse_cargo_purl(&entry.base_purl) else {
         return RevertOutcome::failed(format!("not a cargo purl: {}", entry.base_purl));
     };
-    let (name, version) = (name.as_ref(), version.as_ref());
+    let version = version.as_ref();
+    let name = entry_crate_name(entry, &name, version);
     if !is_safe_single_segment(name) || !is_safe_single_segment(version) {
         return RevertOutcome::failed(format!(
             "refusing to revert unsafe cargo coordinates `{name}`/`{version}`"
@@ -3179,6 +3241,186 @@ mod tests {
         // The uuid dir is gone, and the empty eco level pruned with it.
         assert!(!root.join(format!(".socket/vendor/cargo/{UUID}")).exists());
         assert!(!root.join(".socket/vendor/cargo").exists());
+    }
+
+    /// Without a `Cargo.lock`, a folded purl takes the spelling of the
+    /// root manifest's dependency on the crate (a plain key or a renamed
+    /// one's `package = "…"`): a `[patch]` entry naming `lazy-static` for
+    /// a copy declaring `lazy_static` is one cargo rejects.
+    #[tokio::test]
+    async fn a_folded_purl_without_a_lock_takes_the_manifests_spelling() {
+        for dependency in [
+            "lazy_static = \"1\"",
+            "lazy = { package = \"lazy_static\", version = \"1\" }",
+        ] {
+            let (dir, blobs, pristine, record) = fixture().await;
+            let root = dir.path();
+            tokio::fs::remove_file(root.join("Cargo.lock"))
+                .await
+                .unwrap();
+            tokio::fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependency}\n"),
+            )
+            .await
+            .unwrap();
+            let text = tokio::fs::read_to_string(pristine.join("Cargo.toml"))
+                .await
+                .unwrap();
+            tokio::fs::write(
+                pristine.join("Cargo.toml"),
+                text.replace("cfg-if", "lazy_static"),
+            )
+            .await
+            .unwrap();
+
+            let purl = "pkg:cargo/lazy-static@1.0.4";
+            let (result, entry, _warnings) =
+                expect_done(run_vendor(purl, root, &blobs, &pristine, &record, false).await);
+            assert!(result.success, "{dependency}: {:?}", result.error);
+            let copy_rel = format!(".socket/vendor/cargo/{UUID}/lazy_static-1.0.4");
+            assert_eq!(entry.unwrap().artifact.path, copy_rel);
+            let manifest = tokio::fs::read_to_string(root.join("Cargo.toml"))
+                .await
+                .unwrap();
+            assert!(
+                manifest.contains(&format!("package = \"lazy_static\", path = \"{copy_rel}\"")),
+                "{manifest}"
+            );
+            assert!(!manifest.contains("lazy-static"), "{manifest}");
+        }
+    }
+
+    /// The patch API may name a crate by its folded name: a patch of
+    /// `pkg:cargo/lazy-static` (or `inflector`) vendors the crate the
+    /// project locks as `lazy_static` (`Inflector`). Every path, `[patch]`
+    /// entry and lock edit takes the project's spelling, the ledger keeps
+    /// the purl as served, and the revert finds the copy again.
+    #[tokio::test]
+    async fn a_folded_purl_vendors_and_reverts_under_the_locks_spelling() {
+        for (spelled, folded) in [("lazy_static", "lazy-static"), ("Inflector", "inflector")] {
+            let (dir, blobs, pristine, record) = fixture().await;
+            let root = dir.path();
+            // The fixture's crate, renamed to `spelled` everywhere the
+            // project and the registry spell it.
+            let respell = |text: String| text.replace("cfg-if", spelled);
+            for file in ["Cargo.toml", "Cargo.lock"] {
+                let text = tokio::fs::read_to_string(root.join(file)).await.unwrap();
+                tokio::fs::write(root.join(file), respell(text))
+                    .await
+                    .unwrap();
+            }
+            let text = tokio::fs::read_to_string(pristine.join("Cargo.toml"))
+                .await
+                .unwrap();
+            tokio::fs::write(pristine.join("Cargo.toml"), respell(text))
+                .await
+                .unwrap();
+            let manifest_before = tokio::fs::read_to_string(root.join("Cargo.toml"))
+                .await
+                .unwrap();
+            let lock_before = respell(lock_body());
+
+            let purl = format!("pkg:cargo/{folded}@1.0.4");
+            let (result, entry, _warnings) =
+                expect_done(run_vendor(&purl, root, &blobs, &pristine, &record, false).await);
+            assert!(result.success, "{spelled}: {:?}", result.error);
+            let entry = entry.unwrap();
+            assert_eq!(entry.base_purl, purl, "the ledger keeps the served purl");
+
+            let copy_rel = format!(".socket/vendor/cargo/{UUID}/{spelled}-1.0.4");
+            assert_eq!(entry.artifact.path, copy_rel);
+            assert_eq!(
+                tokio::fs::read(root.join(&copy_rel).join("src/lib.rs"))
+                    .await
+                    .unwrap(),
+                PATCHED
+            );
+            // The copy dir is spelled as the lock spells it (listed, not
+            // probed: a case-insensitive filesystem would open either).
+            let mut listed: Vec<String> =
+                std::fs::read_dir(root.join(format!(".socket/vendor/cargo/{UUID}")))
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.ends_with("-1.0.4"))
+                    .collect();
+            listed.sort();
+            assert_eq!(listed, vec![format!("{spelled}-1.0.4")]);
+            let manifest = tokio::fs::read_to_string(root.join("Cargo.toml"))
+                .await
+                .unwrap();
+            assert!(
+                manifest.contains(&format!("package = \"{spelled}\", path = \"{copy_rel}\"")),
+                "{manifest}"
+            );
+            assert!(!manifest.contains(folded), "{manifest}");
+            let lock = tokio::fs::read_to_string(root.join("Cargo.lock"))
+                .await
+                .unwrap();
+            assert!(
+                lock.contains(&format!(
+                    "name = \"{spelled}\"\nversion = \"1.0.4+socket.{UUID}\"\n"
+                )),
+                "{lock}"
+            );
+            assert!(!lock.contains(folded), "{lock}");
+            // The hosted takeover's missing-ledger probe, asked with the
+            // served (folded) purl name, sees the wiring.
+            assert!(socket_wiring_present(root, folded, "1.0.4").await);
+
+            let out = revert_cargo_vendor(&entry, root, false).await;
+            assert!(out.success, "{spelled}: {:?}", out.error);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            assert_eq!(
+                tokio::fs::read_to_string(root.join("Cargo.lock"))
+                    .await
+                    .unwrap(),
+                lock_before
+            );
+            assert_eq!(
+                tokio::fs::read_to_string(root.join("Cargo.toml"))
+                    .await
+                    .unwrap(),
+                manifest_before
+            );
+            assert!(!root.join(format!(".socket/vendor/cargo/{UUID}")).exists());
+        }
+    }
+
+    #[test]
+    fn a_ledger_entry_names_its_crate_by_its_copy_dir() {
+        let entry = |path: &str| {
+            VendorEntry::new(
+                "cargo".into(),
+                "pkg:cargo/lazy-static@1.4.0".into(),
+                UUID.into(),
+                VendorArtifact {
+                    yarn_berry10c0: None,
+                    path: path.into(),
+                    sha256: String::new(),
+                    size: None,
+                    platform_locked: None,
+                    file_inventory: None,
+                },
+                Vec::new(),
+            )
+        };
+        let spelled = entry(&format!(".socket/vendor/cargo/{UUID}/lazy_static-1.4.0"));
+        assert_eq!(
+            entry_crate_name(&spelled, "lazy-static", "1.4.0"),
+            "lazy_static"
+        );
+        let same = entry(&format!(".socket/vendor/cargo/{UUID}/lazy-static-1.4.0"));
+        assert_eq!(
+            entry_crate_name(&same, "lazy-static", "1.4.0"),
+            "lazy-static"
+        );
+        // A copy path of another crate never renames it.
+        let other = entry(&format!(".socket/vendor/cargo/{UUID}/serde-1.4.0"));
+        assert_eq!(
+            entry_crate_name(&other, "lazy-static", "1.4.0"),
+            "lazy-static"
+        );
     }
 
     #[tokio::test]

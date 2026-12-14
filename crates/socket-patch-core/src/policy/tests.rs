@@ -454,9 +454,29 @@ fn pypi_package_specs_compare_pep503_canonical_names() {
         "pkg:npm/left_pad",
         "pkg:npm/left-pad@1.3.0"
     ));
-    assert!(!package_spec_matches(
+    // Cargo crate names fold as crates.io folds them: case and `_`/`-`.
+    assert!(package_spec_matches(
         "pkg:cargo/cfg_if",
         "pkg:cargo/cfg-if@1.0.0"
+    ));
+    assert!(package_spec_matches(
+        "pkg:cargo/inflector",
+        "pkg:cargo/Inflector@0.11.4"
+    ));
+    assert!(!package_spec_matches(
+        "pkg:cargo/cfgif",
+        "pkg:cargo/cfg-if@1.0.0"
+    ));
+    // Bare Cargo specs fold too, so an ignore list naming `lazy_static`
+    // skips the crate whatever spelling the purl carries.
+    for purl in ["pkg:cargo/lazy-static@1.4.0", "pkg:cargo/lazy_static@1.4.0"] {
+        assert!(package_spec_matches("lazy_static", purl));
+        assert!(package_spec_matches("Lazy-Static", purl));
+        assert!(!package_spec_matches("lazystatic", purl));
+    }
+    assert!(package_spec_matches(
+        "inflector",
+        "pkg:cargo/Inflector@0.11.4"
     ));
 }
 
