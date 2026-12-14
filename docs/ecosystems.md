@@ -4101,11 +4101,15 @@ sharing a `CARGO_HOME` each build their own copy. `apply`, `apply --check`, `vex
 attesting the patch.
 
 Nothing deletes a crate from the cache when the project stops using it, so the
-manifest record stays the only way to restore that copy: `rollback` (and `remove`)
-also restore it after the crate was moved to vendored mode, and `scan --prune` /
-`--sync` keep the record of a crate the lock no longer resolves while its cache copy
-is still patched (`cargo_cache_patch_kept`; `socket-patch rollback <purl>` restores
-the copy and drops the record).
+patch record stays the only way to restore that copy. `scan --mode vendored` moves the
+record to the vendor ledger and leaves the cache copy as it is. `rollback`, `remove`
+and `vendor --revert` restore that copy before they undo the vendored patch
+(`cargo_cache_copy_restored`), and download the original files when `.socket/blobs`
+no longer holds them. When the files can't be had (`--offline`, or the patch API is
+unreachable) the undo fails and leaves the vendored patch in place: run it again
+online. `scan --prune` / `--sync` keep the record of a crate the lock no longer
+resolves while its cache copy is still patched (`cargo_cache_patch_kept`;
+`socket-patch rollback <purl>` restores the copy and drops the record).
 
 Cargo never re-checks a registry or `cargo vendor` crate's source files: it reuses the
 crate's compiled artifacts while the package id is unchanged. So after `apply` or
@@ -5842,6 +5846,57 @@ a Dockerfile in another directory or under another name. A `.dockerignore` that 
 
 Hosted mode needs only the two files in that step (the patched gems come from the patch
 registry), and agent mode changes neither file.
+
+## Ruby gems: a gem library that builds its own gem
+
+A gem library made with `bundle gem` lists the files of its gem with `git ls-files`, and
+its gemspec rejects only a few paths (`bin/`, `Gemfile`, `.gitignore`):
+
+```ruby
+spec.files = IO.popen(%w[git ls-files -z], chdir: __dir__, err: IO::NULL) do |ls|
+  ls.readlines("\x0", chomp: true).reject do |f|
+    (f == gemspec) ||
+      f.start_with?(*%w[bin/ Gemfile .gitignore])
+  end
+end
+```
+
+So everything the project commits is packed into the gem. Once `.socket/vendor/` is
+committed, `gem build`, `rake build` and `rake release` pack every vendored gem into the
+library's own gem, the binaries of each platform build included, and say nothing about it.
+The copies patch nothing for the gem's users (a `path:` in the library's Gemfile does not
+travel with the gem), and a pushed gem can be yanked but not replaced. In agent mode the
+same gemspec packs the committed `.socket/manifest.json`.
+
+Leave the directory out of the gem before the next build:
+
+```ruby
+        f.start_with?(*%w[bin/ Gemfile .gitignore .socket/])
+```
+
+A vendored run that vendored a package, and an agent run that recorded a patch, say so in
+their next steps when a `*.gemspec` in the project root leaves `files` as a `git ls-files`
+of the whole repository (in backticks, `%x`, or the word list of an `IO.popen`), whatever
+ecosystem the patch is for. The gemspec is read as text and never run. Only the statements
+that start with the `files` attribute are read (`spec.files = …`, `spec.files += …`,
+`spec.files.reject! { … }`), each as far as its indentation reaches, and the step is left
+out when the check cannot tell:
+
+- the gemspec names `.socket` as a path anywhere in its code (or the manifest's own
+  directory, where `--manifest-path` moved it);
+- the listing has a pathspec (`git ls-files -- lib`) or a shell pipe;
+- the list is narrowed with `select`, `filter`, `grep`, `keep_if` or `&`, in that statement
+  or a later one on `files`, or is replaced by a later `spec.files = …`;
+- every dotfile is rejected (`f.start_with?(".")`, `%r{\A\.}`, `/^\./`);
+- the listing is kept in a variable, or built in a file the gemspec loads.
+
+A filter of another shape that happens to drop `.socket/` is not seen, and the step is then
+printed for a gemspec that packs nothing of it. A gemspec in another directory is not read,
+and an agent run whose manifest is in the project root or outside the project names no
+directory, so it prints no such step.
+
+Hosted mode adds nothing to the repository but the changes to `Gemfile` and `Gemfile.lock`,
+which the template leaves out of the gem.
 
 ## Ruby gems: vendored gems and `.gitignore`
 

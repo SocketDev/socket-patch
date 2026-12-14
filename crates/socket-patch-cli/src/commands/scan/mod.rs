@@ -65,7 +65,7 @@ mod withdrawn;
 
 use self::discovery::{
     advisory_coverage, detect_updates, lockfile_only_contains, lockfile_supplement,
-    preverify_vendor_baselines, vendored_ledger_supplement, AdvisoryCoverage, LockfileSupplement,
+    preverify_vendor_baselines, vendored_ledger_supplement, AdvisoryCoverage,
 };
 // Shared with `get --mode hosted|vendored` (commands::get): the lockfile
 // and vendored-ledger crawl supplements. `pub(crate)` re-exports because
@@ -103,23 +103,27 @@ const BATCH_BODY_BYTE_CAP: usize = 256 * 1024;
 
 /// `purls` plus, for each lockfile-only PyPI purl among them, its other
 /// PEP 440 spellings of the same release (#604), deduplicated in order.
-fn with_pypi_equivalents(purls: &[String], lockfile_only: &HashSet<PurlKey>) -> Vec<String> {
-    let mut out = purls.to_vec();
+fn with_pypi_equivalents(mut purls: Vec<String>, lockfile_only: &HashSet<PurlKey>) -> Vec<String> {
+    if lockfile_only.is_empty() {
+        return purls;
+    }
     // Keyed only once some purl has an equivalent: most scans have no
     // PyPI pins, and keying every purl costs (#1606, #1607).
     let mut seen: Option<HashSet<PurlKey>> = None;
-    for purl in purls {
+    // Visit only the original prefix, never the spellings appended below.
+    for i in 0..purls.len() {
+        let purl = &purls[i];
         if !is_pypi_purl(purl) || !lockfile_only_contains(lockfile_only, purl) {
             continue;
         }
         for spelling in socket_patch_core::utils::purl_key::pypi_equivalent_purls(purl) {
             let seen = seen.get_or_insert_with(|| purls.iter().map(|p| PurlKey::new(p)).collect());
             if seen.insert(PurlKey::new(&spelling)) {
-                out.push(spelling);
+                purls.push(spelling);
             }
         }
     }
-    out
+    purls
 }
 
 /// Whether `purl` is a PyPI purl, in any case of its type (the spellings
@@ -141,6 +145,9 @@ fn adopt_pypi_equivalents(
     scanned: &[String],
     lockfile_only: &mut HashSet<PurlKey>,
 ) {
+    if lockfile_only.is_empty() || packages.is_empty() {
+        return;
+    }
     let lock_only_pypi: Vec<&String> = scanned
         .iter()
         .filter(|p| is_pypi_purl(p) && lockfile_only_contains(lockfile_only, p))
@@ -176,9 +183,12 @@ fn effective_batch_size(requested: Option<usize>, use_public_proxy: bool) -> usi
 
 /// Serialized length of one `{"purl":…}` component of the batch body,
 /// exactly as `serde_json` writes it (quotes and escapes included).
-fn batch_component_bytes(purl: &str) -> usize {
+fn batch_component_bytes(purl: &str, buffer: &mut Vec<u8>) -> usize {
     // `{"purl":` + the JSON string + `}`.
-    8 + serde_json::to_string(purl).map_or(purl.len() + 2, |s| s.len()) + 1
+    buffer.clear();
+    let json_len =
+        serde_json::to_writer(&mut *buffer, purl).map_or(purl.len() + 2, |_| buffer.len());
+    8 + json_len + 1
 }
 
 /// Split `purls` into consecutive batch chunks of at most `batch_size`
@@ -196,15 +206,17 @@ fn batch_chunks(purls: &[String], batch_size: usize, max_body_bytes: usize) -> V
     let mut chunks = Vec::with_capacity(purls.len().div_ceil(batch_size));
     let mut start = 0usize;
     let mut body = ENVELOPE;
+    let mut buffer = Vec::new();
     for (i, purl) in purls.iter().enumerate() {
         let count = i - start;
-        let item = batch_component_bytes(purl) + usize::from(count > 0);
-        if count > 0 && (count == batch_size || body + item > max_body_bytes) {
+        let item = batch_component_bytes(purl, &mut buffer);
+        let next_body = body + item + usize::from(count > 0);
+        if count > 0 && (count == batch_size || next_body > max_body_bytes) {
             chunks.push(&purls[start..i]);
             start = i;
-            body = ENVELOPE + batch_component_bytes(purl);
+            body = ENVELOPE + item;
         } else {
-            body += item;
+            body = next_body;
         }
     }
     if start < purls.len() {
@@ -1014,13 +1026,13 @@ struct AgentSelection {
 fn partition_agent_selection(
     selected: Vec<PatchSearchResult>,
     vendored: &HashSet<PurlKey>,
-    lockfile_only: &LockfileSupplement,
+    lockfile_only: &HashSet<PurlKey>,
 ) -> AgentSelection {
     let (kept, vendored_records) =
         partition_skipped_selected(selected, |p| purl_keys_cover(vendored, p), "vendored");
     let (kept, not_installed_records) = partition_skipped_selected(
         kept,
-        |p| lockfile_only_contains(&lockfile_only.purls, p),
+        |p| lockfile_only_contains(lockfile_only, p),
         "package_not_installed",
     );
     let purls_of = |records: &[PatchEvent]| -> Vec<String> {
@@ -1774,17 +1786,18 @@ async fn stop_half_restored(
 /// (or patches) of each ecosystem a scan found. An ecosystem with nothing
 /// has no entry; a purl of no known ecosystem is not counted.
 fn count_by_ecosystem<'a>(
-    counts: impl Iterator<Item = (&'a String, usize)>,
+    counts: impl Iterator<Item = (&'a str, usize)>,
 ) -> BTreeMap<String, usize> {
     let mut by_ecosystem = BTreeMap::new();
     for (purl, n) in counts {
         if let Some(ecosystem) = Ecosystem::from_purl(purl).filter(|_| n > 0) {
-            *by_ecosystem
-                .entry(ecosystem.cli_name().to_string())
-                .or_default() += n;
+            *by_ecosystem.entry(ecosystem.cli_name()).or_insert(0) += n;
         }
     }
     by_ecosystem
+        .into_iter()
+        .map(|(name, count)| (name.to_owned(), count))
+        .collect()
 }
 
 pub async fn run(args: ScanArgs) -> i32 {
@@ -2091,22 +2104,20 @@ async fn ahead(
             .await;
             let ledger =
                 vendored_ledger_supplement(&ctx, &packages, &ctx.loaded().await.vendor).await;
-            let purls: Vec<String> = packages
+            let user_patches = super::user_patches::inspect(&common).await;
+            let asks = invocation.asks_about(dir, *explicit);
+            let purls = packages
                 .iter()
                 .chain(&lockfile_only.packages)
                 .chain(&ledger.packages)
-                .map(|package| package.purl.clone())
-                .collect();
-            let user_patches = super::user_patches::inspect(&common).await;
-            let asks = invocation.asks_about(dir, *explicit);
-            let purls: Vec<String> = purls
-                .into_iter()
+                .map(|package| &package.purl)
                 .filter(|purl| asks(purl))
                 .filter(|purl| {
                     args.common.allow_patch_conflicts || user_patches.conflicts(purl).is_empty()
                 })
+                .cloned()
                 .collect();
-            let purls = with_pypi_equivalents(&purls, &lockfile_only.purls);
+            let purls = with_pypi_equivalents(purls, &lockfile_only.purls);
             let crawled = Crawled {
                 options,
                 scope: scope.clone(),
@@ -2737,27 +2748,25 @@ async fn scan_project(
             layout_refusals.push((code.to_string(), detail));
         }
     }
-    // Supplement purls, captured for the path-scope filter below: their
-    // `path` fields are fabricated placeholders, so a path-scoped scan
-    // excludes them (with a counted warning) instead of glob-matching
-    // meaningless paths.
-    let mut supplement_purls: HashSet<String> = HashSet::new();
-    if !lockfile_only.packages.is_empty() {
-        for pkg in &lockfile_only.packages {
-            supplement_purls.insert(pkg.purl.clone());
-        }
-        all_crawled.extend(lockfile_only.packages.iter().cloned());
-    }
+    let first_supplement = all_crawled.len();
+    all_crawled.extend(lockfile_only.packages);
     // The vendor ledger, loaded ONCE for the supplement, the key set below,
     // and update detection. Failure policies differ on purpose: the
     // supplement falls back to the committed artifacts (fail-closed for the
     // prune), the key set degrades to empty (fail-open).
     let vendor_state = &ctx.loaded().await.vendor;
     let ledger_supplement = vendored_ledger_supplement(&ctx, &all_crawled, vendor_state).await;
-    for pkg in &ledger_supplement.packages {
-        supplement_purls.insert(pkg.purl.clone());
-    }
     all_crawled.extend(ledger_supplement.packages);
+    // Supplements have placeholder paths. Only path globs and nested
+    // project policy need to distinguish them from installed copies.
+    let supplement_purls = if !path_scope.is_empty() || policy.judges_nested_roots() {
+        all_crawled[first_supplement..]
+            .iter()
+            .map(|pkg| pkg.purl.clone())
+            .collect()
+    } else {
+        HashSet::new()
+    };
     // Ledger entries whose dependency left the lock: not discovered (see
     // `vendored_ledger_supplement`). A pruning run reverts them in its GC;
     // every other run says how to.
@@ -2781,11 +2790,39 @@ async fn scan_project(
     // included so a wiped node_modules does not prune them, and so are the
     // gems an agent run and the cached crates a lockless Cargo project left
     // out of the crawl above.
+    //
+    // So is every release the project's lockfiles resolve: the set the
+    // calm skip of `apply` and the stale rule go by
+    // (`ProjectContext::lock_resolved`), so a record `apply` skips as
+    // lockfile-only is never one this run prunes or calls stale. The
+    // supplement above already put the ones with no installed copy in
+    // `all_crawled`, except a copy a dependency bundles: it has no place
+    // there (no rewire reaches it, so no run asks about one that is not
+    // installed), and the npm lock names it all the same. A global scan
+    // reads no project lock, and no crawl judges a lock entry of an
+    // ecosystem it skipped.
+    let lock_resolved: Vec<String> = if args.common.is_global() {
+        Vec::new()
+    } else {
+        let in_crawl_scope = |purl: &str| {
+            crawl_scope.is_none_or(|only| {
+                Ecosystem::from_purl(purl)
+                    .is_some_and(|eco| only.iter().any(|name| name == eco.cli_name()))
+            })
+        };
+        boxed(|| ctx.lock_resolved())
+            .await
+            .into_iter()
+            .map(PurlKey::into_string)
+            .filter(|purl| in_crawl_scope(purl))
+            .collect()
+    };
     let scanned_purls: HashSet<String> = all_crawled
         .iter()
         .map(|p| p.purl.clone())
         .chain(unloaded_gems)
         .chain(lockless_cargo.into_iter().flatten())
+        .chain(lock_resolved)
         .collect();
 
     // Vendor-ledger purl keys, shared by the prune exemption (a vendored
@@ -2931,29 +2968,21 @@ async fn scan_project(
     );
     policy.set_recorded(update_manifest.as_deref());
 
-    // Filter by --ecosystems if provided
-    let filtered_crawled: Vec<_> = all_crawled
-        .into_iter()
-        .filter(|pkg| args.common.purl_ecosystem_selected(&pkg.purl))
-        .collect();
-
     let package_specs: Vec<&String> = args
         .packages
         .iter()
         .filter(|s| !s.trim().is_empty())
         .collect();
-    let filtered_crawled: Vec<_> = if package_specs.is_empty() {
-        filtered_crawled
-    } else {
-        filtered_crawled
-            .into_iter()
-            .filter(|pkg| {
-                package_specs
-                    .iter()
-                    .any(|spec| package_spec_matches(spec, &pkg.purl))
-            })
-            .collect()
-    };
+    let mut filtered_crawled: Vec<_> = all_crawled
+        .into_iter()
+        .filter(|pkg| {
+            args.common.purl_ecosystem_selected(&pkg.purl)
+                && (package_specs.is_empty()
+                    || package_specs
+                        .iter()
+                        .any(|spec| package_spec_matches(spec, &pkg.purl)))
+        })
+        .collect();
 
     // PATH scoping, strictly AFTER the `scanned_purls` capture. A purl is
     // in scope when ANY genuinely-crawled copy of it sits under a matching
@@ -2961,9 +2990,7 @@ async fn scan_project(
     // the walk meets: a pnpm workspace's root `.pnpm` store entry, not the
     // member's link to it), so a purl whose record misses is resolved to
     // every installed copy the way `rollback`'s path targets are.
-    let filtered_crawled: Vec<_> = if path_scope.is_empty() {
-        filtered_crawled
-    } else {
+    if !path_scope.is_empty() {
         let excluded_supplements = filtered_crawled
             .iter()
             .filter(|pkg| supplement_purls.contains(&pkg.purl))
@@ -3016,11 +3043,8 @@ async fn scan_project(
                     .map(|(purl, _)| purl),
             );
         }
-        filtered_crawled
-            .into_iter()
-            .filter(|pkg| in_scope.contains(&pkg.purl))
-            .collect()
-    };
+        filtered_crawled.retain(|pkg| in_scope.contains(&pkg.purl));
+    }
 
     // The socket.yml root/ecosystem/package filters, after the flags
     // (which only narrow further) and after the prune-universe capture.
@@ -3039,6 +3063,7 @@ async fn scan_project(
             .await;
     }
     let mut filtered_crawled = policy.admit_crawled_copies(filtered_crawled, &supplement_purls);
+    drop(supplement_purls);
     // Keep the full crawl above for GC: a protected package is still installed.
     // Protect before querying/selecting, in every mode and in dry-run previews.
     let user_patches = match (patches_read_ahead.take(), project_patches.take()) {
@@ -3171,8 +3196,7 @@ async fn scan_project(
         warnings
     };
 
-    let all_purls: Vec<String> = filtered_crawled.iter().map(|p| p.purl.clone()).collect();
-    let package_count = all_purls.len();
+    let package_count = filtered_crawled.len();
     // The stale entries of a Bazel workspace's block that this run may
     // take out: the policy holds them as it holds the run's packages.
     let stale_hub_pins: Vec<_> = lockfile_only
@@ -3426,16 +3450,15 @@ async fn scan_project(
     // like the total beside it: a filter, the socket.yml policy or the
     // project's own patches can each leave some of the crawl out, and
     // "Found 5703 packages (5724 npm)" reads as a miscount.
-    let mut eco_parts = Vec::new();
-    for eco in Ecosystem::all() {
-        let count = filtered_crawled
-            .iter()
-            .filter(|p| Ecosystem::from_purl(&p.purl) == Some(*eco))
-            .count();
-        if count > 0 {
-            eco_parts.push(format!("{count} {}", eco.display_name()));
-        }
-    }
+    let packages_by_ecosystem =
+        count_by_ecosystem(filtered_crawled.iter().map(|pkg| (pkg.purl.as_str(), 1)));
+    let eco_parts: Vec<_> = Ecosystem::all()
+        .iter()
+        .filter_map(|eco| {
+            let count = packages_by_ecosystem.get(eco.cli_name())?;
+            Some(format!("{count} {}", eco.display_name()))
+        })
+        .collect();
     let eco_summary = if eco_parts.is_empty() {
         String::new()
     } else {
@@ -3474,7 +3497,13 @@ async fn scan_project(
     // (`six==1.16` → `@1.16`) while the API keys the release as the
     // registry published it (`@1.16.0`); pip treats both as one release
     // (PEP 440). Ask for its equivalent spellings too.
-    let query_purls = with_pypi_equivalents(&all_purls, &lockfile_only.purls);
+    let query_purls = with_pypi_equivalents(
+        filtered_crawled.iter().map(|p| p.purl.clone()).collect(),
+        &lockfile_only.purls,
+    );
+    // Equivalent spellings are extra queries only. Reports and wiring
+    // probes see the original packages in their original order.
+    let all_purls = &query_purls[..package_count];
     let chunks: Vec<&[String]> = batch_chunks(&query_purls, batch_size, BATCH_BODY_BYTE_CAP);
     let total_batches = chunks.len();
     let mut batch_error_count = 0usize;
@@ -3601,7 +3630,7 @@ async fn scan_project(
     // lockfile-only PyPI pin is that lockfile-only package.
     adopt_pypi_equivalents(
         &all_packages_with_patches,
-        &all_purls,
+        all_purls,
         &mut lockfile_only.purls,
     );
     // #1534: hosted and vendored runs rewire only this root's locks, so a
@@ -3616,7 +3645,7 @@ async fn scan_project(
             if hosted { "hosted" } else { "vendored" },
             &crawler_options,
             &filtered_crawled,
-            &lockfile_only.entries,
+            lockfile_only.entries,
             &all_packages_with_patches,
             invocation.scanned_dirs.get().map_or(&[], Vec::as_slice),
         ))
@@ -3713,7 +3742,7 @@ async fn scan_project(
     // Runs ahead of every "nothing found" exit: a package whose only patch
     // was withdrawn has no search results at all.
     let withdrawn_sweep = if hosted && !args.common.is_global() && policy.writes_allowed() {
-        let pins = withdrawn::pins_in_scope(&hosted_pin_list, &all_purls);
+        let pins = withdrawn::pins_in_scope(&hosted_pin_list, all_purls);
         Some(withdrawn::sweep(&args.common, &api_client, &pins, &stale_hub_pins).await)
     } else {
         None
@@ -3755,11 +3784,11 @@ async fn scan_project(
     // which is empty on a default run).
     track_patch_scanned(
         ScanReport {
-            packages_by_ecosystem: &count_by_ecosystem(all_purls.iter().map(|purl| (purl, 1))),
+            packages_by_ecosystem: &packages_by_ecosystem,
             patches_by_ecosystem: &count_by_ecosystem(
                 all_packages_with_patches
                     .iter()
-                    .map(|pkg| (&pkg.purl, pkg.patches.len())),
+                    .map(|pkg| (pkg.purl.as_str(), pkg.patches.len())),
             ),
             free_patches,
             paid_patches,
@@ -3773,13 +3802,20 @@ async fn scan_project(
     )
     .await;
 
-    let mut updates = detect_updates(update_manifest.as_deref(), &all_packages_with_patches);
-    policy.set_update_purls(updates.iter().map(|u| u.purl.as_str()));
+    let index = rollout::RecordedIndex::new(update_manifest.as_deref(), &hosted_pins)
+        .with_unlocked_pins(hosted_unlocked_pins);
+    let mut update_manifest = update_manifest;
+    if let (Some(std::borrow::Cow::Owned(merged)), Ok(vendor)) =
+        (&mut update_manifest, vendor_state)
+    {
+        discovery::exclude_shadowed_vendor_records(merged, existing_manifest, vendor, &hosted_pins);
+    }
     let recorded = rollout::RecordedState {
         manifest: update_manifest.as_deref(),
-        index: rollout::RecordedIndex::new(update_manifest.as_deref(), &hosted_pins)
-            .with_unlocked_pins(hosted_unlocked_pins),
+        index,
     };
+    let mut updates = detect_updates(recorded.manifest, &all_packages_with_patches);
+    policy.set_update_purls(updates.iter().map(|u| u.purl.as_str()));
 
     // The hosted-wiring probes below take `all_purls` (POST-filter: only
     // packages this run covered), unlike the PRE-filter `scanned_purls`
@@ -3905,7 +3941,7 @@ async fn scan_project(
         let hosted_retained = if vendor {
             Vec::new()
         } else {
-            hosted_wiring_retained_purls(&args.common, redirect_state, &all_purls).await
+            hosted_wiring_retained_purls(&args.common, redirect_state, all_purls).await
         };
         if !vendor {
             if let Some(state) = redirect_state_json(redirect_state, &hosted_retained) {
@@ -3993,7 +4029,11 @@ async fn scan_project(
                 skip_records: vendored_records,
                 vendored_purls: vendored_skip_purls,
                 ..
-            } = partition_agent_selection(writers_of(&rows), &vendor_owned_purls, &lockfile_only);
+            } = partition_agent_selection(
+                writers_of(&rows),
+                &vendor_owned_purls,
+                &lockfile_only.purls,
+            );
             let selected = plan_kept_rows(&mut stage, rows, kept);
             for event in vendored_records {
                 env.record(event);
@@ -4388,7 +4428,7 @@ async fn scan_project(
     let selected = if vendor {
         selected
     } else {
-        let split = partition_agent_selection(selected, &vendor_owned_purls, &lockfile_only);
+        let split = partition_agent_selection(selected, &vendor_owned_purls, &lockfile_only.purls);
         if !silent {
             for purl in &split.vendored_purls {
                 println!("{}", render::vendored_skip_line(&normalize_purl(purl)));
@@ -4762,7 +4802,7 @@ async fn scan_project(
     // vendored-ownership counterpart is the `[skip]` lines above.)
     if !vendor && !silent {
         let hosted_retained =
-            hosted_wiring_retained_purls(&args.common, redirect_state, &all_purls).await;
+            hosted_wiring_retained_purls(&args.common, redirect_state, all_purls).await;
         if !hosted_retained.is_empty() {
             eprintln!(
                 "Warning: {}",
@@ -4867,7 +4907,7 @@ mod tests {
             .into_iter()
             .map(PurlKey::new)
             .collect();
-        let out = with_pypi_equivalents(&purls, &lockfile_only);
+        let out = with_pypi_equivalents(purls.clone(), &lockfile_only);
         assert_eq!(out[..purls.len()], purls[..]);
         let added = &out[purls.len()..];
         assert!(
@@ -4881,9 +4921,14 @@ mod tests {
         assert!(added
             .iter()
             .all(|p| !p.contains("idna") && !p.contains("npm")));
+        // A spelling already in the query must not be added again.
+        assert_eq!(with_pypi_equivalents(out.clone(), &lockfile_only), out);
         // No PyPI pin: the list goes out as it came in.
         let npm_only = vec!["pkg:npm/left-pad@1.3.0".to_string()];
-        assert_eq!(with_pypi_equivalents(&npm_only, &lockfile_only), npm_only);
+        assert_eq!(
+            with_pypi_equivalents(npm_only.clone(), &lockfile_only),
+            npm_only
+        );
         assert!(is_pypi_purl(" pkg:PYPI/six@1.16") && !is_pypi_purl("pkg:pypi"));
         assert!(!is_pypi_purl("PKG:pypi/six@1.16"));
     }
@@ -5024,10 +5069,29 @@ mod tests {
         assert_eq!(effective_batch_size(Some(0), true), 1);
     }
 
+    #[test]
+    fn ecosystem_counts_use_cli_names_and_skip_unknown_or_empty_groups() {
+        let counts = count_by_ecosystem(
+            [
+                ("pkg:pypi/one@1", 1),
+                ("pkg:jsr/std/path@2", 3),
+                ("pkg:pypi/two@2", 2),
+                ("pkg:npm/none@0", 0),
+                ("pkg:unknown/three@3", 1),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            counts,
+            BTreeMap::from([("deno".into(), 3), ("pypi".into(), 3)])
+        );
+    }
+
     /// The byte arithmetic matches `serde_json`'s output exactly, escapes
     /// and non-ASCII included, so the cap is judged on the real body.
     #[test]
     fn batch_component_bytes_match_the_serialized_body() {
+        let mut buffer = Vec::new();
         for purl in [
             "pkg:npm/left-pad@1.3.0",
             "pkg:npm/%40scope/name@1.0.0",
@@ -5037,13 +5101,16 @@ mod tests {
         ] {
             let one = vec![purl.to_string()];
             assert_eq!(
-                17 + batch_component_bytes(purl),
+                17 + batch_component_bytes(purl, &mut buffer),
                 batch_body(&one).len(),
                 "{purl}"
             );
         }
         let many = purls(9, 40);
-        let sum: usize = many.iter().map(|p| batch_component_bytes(p)).sum();
+        let sum: usize = many
+            .iter()
+            .map(|p| batch_component_bytes(p, &mut buffer))
+            .sum();
         assert_eq!(17 + sum + (many.len() - 1), batch_body(&many).len());
     }
 
@@ -5421,7 +5488,7 @@ mod tests {
                 result("pkg:composer/psr/log@3.0.3"),
             ],
             &state.purl_keys(),
-            &LockfileSupplement::default(),
+            &HashSet::new(),
         );
         assert_eq!(split.vendored_purls, vec!["pkg:composer/psr/log@3.0.2"]);
         assert_eq!(

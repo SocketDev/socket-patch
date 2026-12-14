@@ -180,6 +180,9 @@ impl<'a> VendoredBackend<'a> {
         // The ledger's record of every unwound gem that has one, detached
         // or not: what proves an installed copy unpatched (#2214).
         let mut gem_ledger_records = std::collections::BTreeMap::new();
+        // Read once, by the first Cargo entry that needs it.
+        let mut manifest_keys = None;
+        let api_client = crate::args::RunApiClient::new();
         for key in keys {
             let Some(entry) = state.entries.get(key).cloned() else {
                 out.push(RevertedEntry {
@@ -195,9 +198,39 @@ impl<'a> VendoredBackend<'a> {
             let flavor = entry.flavor.clone();
             let wiring_files: Vec<String> = entry.wiring.iter().map(|w| w.file.clone()).collect();
             let root = &self.common.cwd;
+            // Before anything of the entry is undone: its record is the
+            // last thing that can restore a registry cache copy agent mode
+            // patched, so a copy that cannot be restored keeps the entry.
+            let cache_restore = match crate::ecosystem_dispatch::boxed(|| {
+                self.restore_cargo_cache_copy(&entry, opts, &mut manifest_keys, &api_client)
+            })
+            .await
+            {
+                Ok(restore) => restore,
+                Err(why) => {
+                    out.push(RevertedEntry {
+                        key: key.clone(),
+                        flavor,
+                        warnings: Vec::new(),
+                        progress: Vec::new(),
+                        gem_install_upstream: false,
+                        step: VendorRevertStep::Failed(why),
+                    });
+                    if stop_on_failure {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let outcome = dispatch_revert_one_opts(&entry, root, opts).await;
             let step = if !outcome.success {
-                VendorRevertStep::Failed(outcome.error.unwrap_or_else(|| "unknown error".into()))
+                let mut why = outcome.error.unwrap_or_else(|| "unknown error".into());
+                // The copy was written before the backend refused, and not
+                // every caller reports a failed entry's lines.
+                if let Some(restore) = cache_restore.as_ref().filter(|_| !opts.dry_run) {
+                    why = format!("{why}. {}", restore.line(&entry.base_purl, false));
+                }
+                VendorRevertStep::Failed(why)
             } else if outcome.kept_artifact {
                 VendorRevertStep::Kept(KeepCause::of(&outcome))
             } else if opts.dry_run {
@@ -252,11 +285,20 @@ impl<'a> VendoredBackend<'a> {
                     }
                 }
             }
+            let mut progress = Vec::new();
+            if let Some(mut restore) = cache_restore {
+                warnings.append(&mut restore.stale_builds);
+                if self.common.json {
+                    warnings.push(restore.note(&entry.base_purl, opts.dry_run));
+                } else {
+                    progress.push(restore.line(&entry.base_purl, opts.dry_run));
+                }
+            }
             out.push(RevertedEntry {
                 key: key.clone(),
                 flavor,
                 warnings,
-                progress: Vec::new(),
+                progress,
                 gem_install_upstream: false,
                 step,
             });
@@ -352,20 +394,84 @@ impl<'a> VendoredBackend<'a> {
         if ledger.is_empty() {
             return Default::default();
         }
-        let manifest = socket_patch_core::manifest::operations::read_manifest(
-            &self.common.resolved_manifest_path(),
-        )
-        .await;
-        let in_manifest: std::collections::HashSet<PurlKey> = match manifest {
-            Ok(Some(manifest)) => manifest.patches.keys().map(|k| PurlKey::new(k)).collect(),
-            Ok(None) => Default::default(),
-            Err(_) => return Default::default(),
+        let Some(in_manifest) = self.manifest_purl_keys().await else {
+            return Default::default();
         };
         ledger
             .iter()
             .filter(|(purl, _)| !in_manifest.contains(&PurlKey::new(purl)))
             .map(|(purl, record)| (purl.clone(), record.clone()))
             .collect()
+    }
+
+    /// The purls `.socket/manifest.json` holds a record for; an absent
+    /// manifest holds none. `None` when it cannot be read.
+    async fn manifest_purl_keys(
+        &self,
+    ) -> Option<std::collections::HashSet<socket_patch_core::utils::purl_key::PurlKey>> {
+        use socket_patch_core::utils::purl_key::PurlKey;
+        let manifest = socket_patch_core::manifest::operations::read_manifest(
+            &self.common.resolved_manifest_path(),
+        )
+        .await;
+        match manifest {
+            Ok(Some(manifest)) => Some(manifest.patches.keys().map(|k| PurlKey::new(k)).collect()),
+            Ok(None) => Some(Default::default()),
+            Err(_) => None,
+        }
+    }
+
+    /// Put the registry cache copy of a vendored crate back on its
+    /// original files, before the crate's ledger entry is undone: see
+    /// [`cargo_cache_restore`](crate::commands::cargo_cache_restore).
+    ///
+    /// `Ok(None)` when there is nothing to restore: another ecosystem, an
+    /// entry with no record, no copy that holds the record's patched
+    /// bytes, or a crate `.socket/manifest.json` has a record for (the
+    /// patch is then agent mode's, on record there, and this unwind does
+    /// not end it; a manifest that cannot be read proves nothing, so no
+    /// copy is restored, and one that is patched is an `Err`). `Err` when
+    /// a patched copy could not be restored: nothing of the entry may be
+    /// undone then. A dry run writes nothing.
+    async fn restore_cargo_cache_copy(
+        &self,
+        entry: &socket_patch_core::vendor::VendorEntry,
+        opts: RevertOpts,
+        manifest_keys: &mut Option<
+            Option<std::collections::HashSet<socket_patch_core::utils::purl_key::PurlKey>>,
+        >,
+        api_client: &crate::args::RunApiClient,
+    ) -> Result<Option<crate::commands::cargo_cache_restore::Restored>, String> {
+        use socket_patch_core::crawlers::Ecosystem;
+        use socket_patch_core::utils::purl_key::PurlKey;
+        let purl = &entry.base_purl;
+        let Some(record) = &entry.record else {
+            return Ok(None);
+        };
+        if Ecosystem::from_purl(purl) != Some(Ecosystem::Cargo) {
+            return Ok(None);
+        }
+        if manifest_keys.is_none() {
+            *manifest_keys = Some(self.manifest_purl_keys().await);
+        }
+        use crate::commands::cargo_cache_restore::restore;
+        match manifest_keys.as_ref().expect("read above") {
+            Some(in_manifest) if in_manifest.contains(&PurlKey::new(purl)) => Ok(None),
+            Some(_) => restore(&self.common, purl, record, opts.dry_run, api_client).await,
+            // Whose patch a patched copy holds cannot be told, and the
+            // entry's record may be the last one that can restore it:
+            // judge the copy without writing, and keep the entry of one
+            // that is patched.
+            None => match restore(&self.common, purl, record, true, api_client).await? {
+                None => Ok(None),
+                Some(_) => Err(format!(
+                    "the copy of {purl} in cargo's registry cache still carries the patch, \
+                     and {} cannot be read to tell whether agent mode still records it; the \
+                     vendored state was left untouched",
+                    self.common.resolved_manifest_path().display()
+                )),
+            },
+        }
     }
 
     /// Dropping a vendored Go `replace` leaves a committed

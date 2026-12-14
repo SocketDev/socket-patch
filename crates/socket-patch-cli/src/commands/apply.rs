@@ -4709,6 +4709,17 @@ async fn apply_patches_inner(
                         // Boxed: the gem future is the largest this loop
                         // awaits, and this frame is under its whole
                         // rebuild (see `boxed`).
+                        // A precompiled copy patched through the ruby
+                        // gem's record before its own platform's patch
+                        // was published has that record undone first
+                        // (#2512).
+                        let ruby_record = gem_ext::RubyRecord::beside(
+                            variant_purl,
+                            variants.iter().filter_map(|key| {
+                                let record = manifest.patches.get(key)?;
+                                Some((key.as_str(), &record.files))
+                            }),
+                        );
                         let outcome = crate::ecosystem_dispatch::boxed(|| {
                             gem_ext::apply_gem_package_patch(
                                 args.common.read_scope(),
@@ -4719,6 +4730,7 @@ async fn apply_patches_inner(
                                 args.common.dry_run,
                                 policy,
                                 &ruby_env,
+                                ruby_record,
                             )
                         })
                         .await;

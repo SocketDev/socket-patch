@@ -35,16 +35,30 @@ Poetry, PDM, and Pipenv production installers are covered by their
 production install-proof cases in this suite. Controlled fixtures and production
 coverage are distinct; neither should be inferred from the other.
 
+### Bundler
+
+The fixture pins `activestorage` 6.0.3. Its Rails dependencies can receive
+their own patches. The scan must change the direct gem's source and
+SHA-256 checksum. After a frozen reinstall, the test checks each installed
+file the selected patch changes against its published hash.
+
+Only the Bundler preflights also check the package reference of the
+top-ranked free patch for the pure Ruby build. A withdrawn reference can
+remain listed in the catalog while a transitive gem still redirects.
+The [vendored proof](vendored-production-e2e.md#rubygems-artifact-validation)
+uses the same accepted patches.
+
 ### If a required patch is withdrawn
 
 1. Choose a published free patch in the same ecosystem, preferably a small package
    supported by each affected installer.
 2. Update the catalog constants, accepted patch set, and patched-byte marker in
-   both production suites. Read the selected record rather than assuming the
-   catalog's ranking is unchanged.
+   both production suites. For Bundler, keep the direct gem in the
+   [Artifactory mirror test](../../crates/socket-patch-cli/tests/e2e_artifactory_mirror.rs)
+   in sync. Verify the selected record and each changed file.
 3. Run preflight and every affected native install proof. Keep the production
-   fixtures and assertions consistent; a missing fixture must not silently turn a
-   required install check into a pass.
+   fixtures and assertions consistent. A missing fixture must fail the
+   required install check.
 
 To promote a canary into installation coverage, add its catalog fixture, preflight
 registration, install-proof test, and CI toolchain. Update this coverage table and
