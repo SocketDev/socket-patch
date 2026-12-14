@@ -3866,58 +3866,68 @@ pub(crate) async fn rollback_patches_inner(
     // (already_original / not_found / hash_mismatch).
     let absent_blobs = get_missing_before_blobs(&gate_manifest, &blobs_path).await;
     let mut missing_blobs: HashSet<String> = HashSet::new();
-    let mut blob_gated_purls: HashSet<String> = HashSet::new();
+    let mut blob_gated_purls = HashSet::new();
     if !absent_blobs.is_empty() {
+        let mut require = |purl, info: &PatchFileInfo| {
+            missing_blobs.insert(info.before_hash.clone());
+            blob_gated_purls.insert(purl);
+        };
+        let mut unresolved = HashMap::new();
         for (purl, patch) in &gate_manifest.patches {
-            // EVERY physical copy is probed: the rollback loop restores each
-            // copy, and copies drift independently — an already-original (or
-            // locally-drifted) root copy says nothing about a still-patched
-            // nested duplicate, whose restore still needs the blob. Probing
-            // only a representative copy skipped the download and wedged the
-            // online rollback with a mid-run `MissingBlob` failure.
-            let mut pkg_paths = all_packages_multi
-                .get(purl)
-                .expect("gate manifest holds only attempted targets, which the crawler discovered")
-                .clone();
+            let mut files = patch
+                .files
+                .iter()
+                .filter(|(_, info)| absent_blobs.contains(&info.before_hash))
+                .peekable();
+            if files.peek().is_none() {
+                continue;
+            }
             // Maven copies are probed where they are restored: the hash
             // dirs (and `~/.m2` dirs) of the expanded targets.
-            if purl.starts_with("pkg:maven/") {
-                pkg_paths = rollback_targets
+            let maven_paths;
+            let pkg_paths = if purl.starts_with("pkg:maven/") {
+                maven_paths = rollback_targets
                     .iter()
                     .filter(|t| t.purl == *purl && t.jar_leaf.is_none())
                     .map(|t| t.dir.clone())
                     .collect();
-            }
-            // The engine also restores every pnpm/vlt store peer variant of
-            // an npm copy, so each of those is a copy that may need a blob.
-            if purl.starts_with("pkg:npm/") {
-                let found = pkg_paths.clone();
-                for path in &found {
-                    for copy in
-                        socket_patch_core::crawlers::npm_crawler::find_store_peer_variant_copies(
-                            common.read_scope(),
-                            path,
-                        )
-                        .await
-                    {
-                        if !pkg_paths.contains(&copy) {
-                            pkg_paths.push(copy);
-                        }
-                    }
+                &maven_paths
+            } else {
+                &all_packages_multi[purl]
+            };
+            // One patched copy proves a fetch is needed for this file.
+            // A negative answer needs every copy, including store peers
+            // that may have drifted independently of their importer.
+            for (file, info) in files {
+                if copy_needs_blob(purl, pkg_paths, file, info, &blobs_path).await {
+                    require(purl.as_str(), info);
+                } else if purl.starts_with("pkg:npm/") {
+                    unresolved
+                        .entry(purl.as_str())
+                        .or_insert_with(Vec::new)
+                        .push((file, info));
                 }
             }
-            for (file, info) in &patch.files {
-                if info.before_hash.is_empty() || !absent_blobs.contains(&info.before_hash) {
-                    continue;
-                }
-                for pkg_path in &pkg_paths {
-                    let file = maven_target_key(purl, pkg_path, file);
-                    let v = verify_file_rollback(pkg_path, &file, info, &blobs_path).await;
-                    if v.status == VerifyRollbackStatus::MissingBlob {
-                        missing_blobs.insert(info.before_hash.clone());
-                        blob_gated_purls.insert(purl.clone());
-                        break; // the fetch is per-hash; one needy copy queues it
-                    }
+        }
+
+        let primaries = unresolved
+            .keys()
+            .map(|&purl| {
+                all_packages_multi
+                    .remove_entry(purl)
+                    .expect("only discovered npm copies need peer probes")
+            })
+            .collect();
+        let peers = socket_patch_core::crawlers::npm_crawler::rollback_store_peers(
+            common.read_scope(),
+            primaries,
+        )
+        .await;
+        for (purl, files) in unresolved {
+            let paths = &peers[purl];
+            for (file, info) in files {
+                if copy_needs_blob(purl, paths, file, info, &blobs_path).await {
+                    require(purl, info);
                 }
             }
         }
@@ -4489,7 +4499,7 @@ async fn superseded_record_skip(
 async fn holds_patched_bytes(target: &CopyTarget, files: &HashMap<String, PatchFileInfo>) -> bool {
     for (file, info) in files {
         let key = maven_target_key(&target.purl, &target.dir, file);
-        let rel = Path::new(key.strip_prefix("package/").unwrap_or(&key));
+        let rel = Path::new(key.strip_prefix("package/").unwrap_or(key));
         if rel.as_os_str().is_empty()
             || !rel
                 .components()
@@ -4565,15 +4575,32 @@ pub(crate) async fn copy_carries_record(
     patched
 }
 
+async fn copy_needs_blob(
+    purl: &str,
+    paths: &[PathBuf],
+    file: &str,
+    info: &PatchFileInfo,
+    blobs: &Path,
+) -> bool {
+    for dir in paths {
+        let key = maven_target_key(purl, dir, file);
+        let result = verify_file_rollback(dir, key, info, blobs).await;
+        if result.status == VerifyRollbackStatus::MissingBlob {
+            return true;
+        }
+    }
+    false
+}
+
 /// The key `file` of a Maven record as it is joined onto `dir`: a Gradle
 /// hash dir holds the bare file name (`package/` dropped).
-fn maven_target_key(purl: &str, dir: &Path, file: &str) -> String {
+fn maven_target_key<'a>(purl: &str, dir: &Path, file: &'a str) -> &'a str {
     if purl.starts_with("pkg:maven/")
         && socket_patch_core::patch::sidecars::maven::is_gradle_hash_dir(dir)
     {
-        file.trim_start_matches("package/").to_string()
+        file.trim_start_matches("package/")
     } else {
-        file.to_string()
+        file
     }
 }
 
