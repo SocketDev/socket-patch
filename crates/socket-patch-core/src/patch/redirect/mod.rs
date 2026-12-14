@@ -450,9 +450,10 @@ pub struct RewriteResult {
     /// patched slots, written by this run or already in place. When vlt
     /// drives, npm confirmation keys off this set alone.
     pub confirmed_vlt_uuids: std::collections::BTreeSet<String>,
-    /// Patch uuids the vlt rewriter refused (no sha512, an instance outside
-    /// the node grammar, a failed residual gate). Never confirmed, whichever
-    /// lock drives.
+    /// Patch UUIDs refused for missing or conflicting digests, unsupported
+    /// nodes, a failed residual check or incompatible or superseded pins.
+    /// A refusal covers every release of the UUID. It cannot be confirmed
+    /// by a sibling lock or used to repair an installed copy.
     pub refused_vlt_uuids: std::collections::BTreeSet<String>,
     /// Patch uuids with a same-`name@version` vlt node under a named alias,
     /// a scoped registry or jsr, which hosted mode leaves unpatched.

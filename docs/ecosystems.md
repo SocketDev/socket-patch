@@ -1261,7 +1261,10 @@ itself never downloads them.
 lock is. Then only `vlt-lock.json` can confirm a redirect. If socket-patch refuses a
 patch for this lock, it cannot confirm that patch through a sibling lock.
 If two patches target the same release with different URLs or integrity hashes,
-the last accepted pin in request order wins.
+the last accepted pin in request order wins. A patch that loses on another
+release cannot displace an independent pin here. If the request order gives
+competing patches priority on different releases and neither can be applied
+in full, the rewriter refuses the conflicting patches together.
 `redirect_vlt_unsupported_lock_key` reports the superseded patch and shows canonical
 patch IDs when available. Each changed node gets one edit from its original entry to
 the final pin. Repeating the same requests leaves an already matching lock untouched.
