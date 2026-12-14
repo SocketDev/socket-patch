@@ -813,14 +813,17 @@ impl Report {
     /// The lock restore checks only the archives its entries name. Bundler
     /// can also install a cached prebuild it selected for a ruby entry.
     /// Leave that project file alone, as the scan does.
-    async fn unlisted_cache(&mut self, common: &GlobalArgs, checks: BTreeMap<&str, &str>) {
+    async fn unlisted_cache(&mut self, common: &GlobalArgs, checks: BTreeMap<&str, &Build>) {
         use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
         if checks.is_empty() || common.dry_run {
             return;
         }
         let cache =
             socket_patch_core::crawlers::ruby_crawler::bundler_app_cache_dir(&common.cwd).await;
-        for (leaf, sha) in checks {
+        for (leaf, build) in checks {
+            let Some(sha) = &build.sha256 else {
+                continue;
+            };
             let path = cache.join(format!("{leaf}.gem"));
             let Some(got) = socket_patch_core::vendor::file_sha256_hex(&path).await else {
                 continue;
@@ -834,7 +837,9 @@ impl Report {
                  the upstream gem before reinstalling.",
                 path.display()
             );
-            self.warnings.push((GEM_STALE_CACHE, detail.clone()));
+            // Vendored unwind routes each JSON warning by its leading purl.
+            self.warnings
+                .push((GEM_STALE_CACHE, format!("{}: {detail}", build.purl)));
             self.summary
                 .get_or_insert_with(|| Summary {
                     headline: "Bundler may reinstall a patched prebuild".into(),
@@ -2030,9 +2035,9 @@ async fn refresh_restored(
         .collect();
     let mut cache_checks = BTreeMap::new();
     for leaf in &named.unnamed {
-        if let (Some(sha), Some((listed, _))) = (upstream_sha256.get(leaf), downloads.get(leaf)) {
-            cache_checks.insert(leaf.as_str(), sha.as_str());
-            cache_checks.insert(listed.as_str(), sha.as_str());
+        if let (Some(build), Some((listed, _))) = (shas.get(leaf), downloads.get(leaf)) {
+            cache_checks.insert(leaf.as_str(), build);
+            cache_checks.insert(listed.as_str(), build);
         }
     }
     if !report_uncertain
@@ -2222,6 +2227,41 @@ mod tests {
         assert!(stale
             .iter()
             .any(|gem| gem.cache_archive.as_ref() == Some(&archive)));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unlisted_cache_warnings_identify_the_unwound_gem_for_each_spelling() {
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+            ("BUNDLE_CACHE_PATH", None),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let common = GlobalArgs {
+            cwd: tmp.path().to_path_buf(),
+            offline: true,
+            json: true,
+            ..Default::default()
+        };
+        let purl = "pkg:gem/rack@1.0.0";
+        let cache = common.cwd.join("vendor/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let build = Build {
+            purl: purl.to_string(),
+            sha256: Some("0".repeat(64)),
+        };
+        let mut checks = BTreeMap::new();
+        for leaf in ["rack-1.0.0-x86_64-linux", "rack-1.0.0-x86_64-linux-gnu"] {
+            std::fs::write(cache.join(format!("{leaf}.gem")), b"patched").unwrap();
+            checks.insert(leaf, &build);
+        }
+        let mut report = Report::default();
+        report.unlisted_cache(&common, checks).await;
+        assert_eq!(report.warnings.len(), 2);
+        for (code, detail) in report.warnings {
+            assert_eq!(code, "upstream_gem_stale_cache");
+            assert!(detail.starts_with(&format!("{purl}: ")), "{detail}");
+        }
     }
 
     #[tokio::test]

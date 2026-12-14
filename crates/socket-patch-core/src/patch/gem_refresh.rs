@@ -128,7 +128,9 @@ pub async fn refresh(
     let mut out = Vec::with_capacity(targets.len());
     for target in targets {
         out.push(match target {
-            Target::CacheArchive(path) => replace_cache_archive(path, archive.clone()).await,
+            Target::CacheArchive(path) => {
+                replace_cache_archive(path, wanted, archive.clone()).await
+            }
             Target::Installed(dir) => refresh_installed(dir, wanted, archive.clone(), ruby).await,
         });
     }
@@ -598,17 +600,37 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
 /// Replace the archive at `path` in Bundler's cache dir with the verified
 /// one: staged beside it and renamed over it, so a reader sees the whole
 /// old or the whole new file.
-async fn replace_cache_archive(path: &Path, archive: Arc<Archive>) -> Result<(), String> {
+async fn replace_cache_archive(
+    path: &Path,
+    wanted: &Wanted,
+    archive: Arc<Archive>,
+) -> Result<(), String> {
+    let leaf = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".gem"))
+        .ok_or_else(|| format!("{} is not a gem archive", path.display()))?;
+    // A copy patched in place reaches only this path. As in refresh_installed,
+    // only the original archive's gemspec can prove the other Linux spelling.
+    if leaf != wanted.leaf {
+        if crate::formats::gem::linux_gnu_alias(leaf).as_deref() != Some(wanted.leaf.as_str()) {
+            return Err(format!("{} does not match {}", path.display(), wanted.leaf));
+        }
+        let installed_from = read_archive(path)
+            .await
+            .and_then(|bytes| gem_metadata(&bytes));
+        if installed_from.as_ref() != Some(&archive.metadata) {
+            return Err(
+                "the installed archive cannot confirm the Linux GNU platform spelling".into(),
+            );
+        }
+    }
+    let stage = path.with_file_name(format!(".{leaf}.gem.socket-patch-new"));
     let path = path.to_path_buf();
     crate::utils::fs::run_blocking(move || {
         if !is_real_file(&path) {
             return Err(format!("{} is not a regular file", path.display()));
         }
-        let leaf = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let stage = path.with_file_name(format!(".{leaf}.socket-patch-new"));
         let written = std::fs::write(&stage, &archive.bytes).and_then(|()| {
             copy_mode(&path, &stage);
             std::fs::rename(&stage, &path)
@@ -984,20 +1006,43 @@ mod tests {
         std::fs::write(&source, &archive).unwrap();
         let mut want = wanted(&archive, &[&source]);
         want.leaf = format!("{installed}-gnu");
-        for bytes in [None, Some(upstream())] {
-            if let Some(bytes) = bytes {
+        // A copy patched in place refreshes only its home archive.
+        // Both paths must require the same proof for a Linux alias.
+        let changed = gem_with(&metadata.replace("3.6.9", "3.6.8"), &[]);
+        for bytes in [
+            None,
+            Some(b"unreadable".to_vec()),
+            Some(upstream()),
+            Some(changed),
+        ] {
+            if let Some(bytes) = &bytes {
                 std::fs::write(&cached, bytes).unwrap();
             }
             let out = refresh(
                 &want,
-                &[Target::Installed(dir.clone())],
+                &[
+                    Target::Installed(dir.clone()),
+                    Target::CacheArchive(cached.clone()),
+                ],
                 &Source::DiskOnly,
                 &ruby(home),
             )
             .await;
-            assert!(out[0].is_err());
+            assert!(out.iter().all(Result::is_err), "{out:?}");
             assert!(!dir.join("lib/rack.rb").exists());
+            assert_eq!(std::fs::read(&cached).ok(), bytes);
         }
+        let original = gem_with(&metadata, &[("lib/rack.rb", UPSTREAM_LIB, 0o644)]);
+        std::fs::write(&cached, original).unwrap();
+        let out = refresh(
+            &want,
+            &[Target::CacheArchive(cached.clone())],
+            &Source::DiskOnly,
+            &ruby(home),
+        )
+        .await;
+        assert_eq!(out, vec![Ok(())]);
+        assert_eq!(std::fs::read(&cached).unwrap(), archive);
     }
 
     #[tokio::test]
