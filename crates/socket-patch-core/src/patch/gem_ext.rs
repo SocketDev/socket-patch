@@ -7361,8 +7361,7 @@ impl<'a> RubyRecord<'a> {
         if candidates.is_empty() {
             return None;
         }
-        let dir = pkg_path.to_owned();
-        let marker = crate::utils::fs::run_blocking(move || read_marker_sync(&dir)).await?;
+        let (marker, covered) = read_graft(pkg_path).await?;
         candidates.retain(|record| built_for(&marker, record.files));
         let first = *candidates.first()?;
         let own_matches = if let Some(files) = own {
@@ -7374,12 +7373,21 @@ impl<'a> RubyRecord<'a> {
             {
                 return None;
             }
-            if candidates.len() == 1
+            if covered
+                && candidates.len() == 1
                 && platform_replaced_source_build(pkg_path, &marker, files, first.files).await
             {
                 return None;
             }
-            built_for(&marker, files)
+            // Even identical edits need the source undo if the platform
+            // repair would leave an added input or another library behind.
+            covered
+                && built_for(&marker, files)
+                && marker.lib_artifacts.keys().all(|lib| {
+                    files.iter().any(|(file, entry)| {
+                        !entry.is_permissions_only() && normalize_file_path(file) == lib
+                    })
+                })
         } else {
             false
         };
@@ -7645,6 +7653,17 @@ fn graft_is_covered(dir: &Path, marker: &BuildMarker) -> bool {
     }
 }
 
+/// Read a graft and whether its marker accounts for the whole backup.
+async fn read_graft(dir: &Path) -> Option<(BuildMarker, bool)> {
+    let dir = dir.to_owned();
+    crate::utils::fs::run_blocking(move || {
+        let marker = read_marker_sync(&dir).filter(|m| m.grafted)?;
+        let covered = graft_is_covered(&dir, &marker);
+        Some((marker, covered))
+    })
+    .await
+}
+
 /// A marker may survive an interrupted cleanup after a successful
 /// switch. Ignore it only when every recorded binary has been replaced
 /// by known platform content and no source-only edit is left installed.
@@ -7658,10 +7677,6 @@ async fn platform_replaced_source_build(
 ) -> bool {
     use crate::patch::file_hash::compute_file_git_sha256;
 
-    let (base, recorded) = (dir.to_owned(), marker.clone());
-    if !crate::utils::fs::run_blocking(move || graft_is_covered(&base, &recorded)).await {
-        return false;
-    }
     for (path, built) in &marker.lib_artifacts {
         if !is_safe_relative_subpath(path) {
             return false;
@@ -7706,12 +7721,12 @@ async fn protects_source_build(
     platform: &HashMap<String, PatchFileInfo>,
 ) -> bool {
     let Some(ruby) = ruby else { return false };
-    let dir = pkg_path.to_owned();
-    let Some(marker) = crate::utils::fs::run_blocking(move || read_marker_sync(&dir)).await else {
+    let Some((marker, covered)) = read_graft(pkg_path).await else {
         return false;
     };
     built_for(&marker, ruby.files)
         && (ruby.ambiguous
+            || !covered
             || !platform_replaced_source_build(pkg_path, &marker, platform, ruby.files).await)
 }
 
@@ -12033,6 +12048,99 @@ mod tests {
             }
             assert!(!copy.gem_dir.join(MARKER_FILE).exists());
             assert!(!copy.gem_dir.join(BACKUP_DIR).exists());
+        }
+    }
+
+    // The platform and ruby records supply the same inputs and Ruby edit.
+    // Only the graft and its backup distinguish the source build.
+    async fn switch_shared_build(
+        copy: &GemCopy,
+        blobs: &Path,
+        mut ruby: HashMap<String, PatchFileInfo>,
+        apply: bool,
+    ) {
+        let (mut own, _) = own_build_record(blobs);
+        ruby.insert("lib/a.rb".into(), ruby_only_file(copy, blobs, true));
+        own.extend(ruby.clone());
+        if let Some(added) = own.get_mut("patches/0001-base.patch") {
+            added.before_hash.clear();
+        }
+        let dir = &copy.gem_dir;
+        let records = [(OWN_PURL, &own), (RUBY_PURL, &ruby)];
+        let source = RubyRecord::for_graft(dir, OWN_PURL, records).await;
+        assert!(source.is_some_and(|r| r.key == RUBY_PURL && !r.ambiguous));
+        for dry in [true, false] {
+            if apply {
+                let result = apply_beside(copy, &own, source.map(|r| r.files), blobs, dry).await;
+                assert!(result.result.success, "{:?}", result.result.error);
+            } else {
+                let result = rollback_gem_patch(
+                    crate::utils::repo_root::ReadScope::Workspace,
+                    OWN_PURL,
+                    dir,
+                    &own,
+                    blobs,
+                    dry,
+                    source,
+                )
+                .await;
+                assert!(result.success, "{:?}", result.error);
+            }
+            if dry {
+                assert_build_kept(copy);
+            }
+        }
+        assert!(!dir.join(MARKER_FILE).exists());
+        assert!(!dir.join(BACKUP_DIR).exists());
+        let binary = &own[GRAFTED];
+        let expected = if apply {
+            &binary.after_hash
+        } else {
+            &binary.before_hash
+        };
+        assert_eq!(
+            &compute_file_git_sha256_sync(&dir.join(GRAFTED)).unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_files_preserve_the_undo_of_an_originally_absent_input() {
+        for apply in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let blobs = tmp.path().join("blobs");
+            let ruby = ruby_build_record(&blobs);
+            let copy = copy_built_for_the_ruby_record(tmp.path(), &ruby);
+            switch_shared_build(&copy, &blobs, ruby, apply).await;
+            assert_eq!(copy.gem_dir.join("patches/0001-base.patch").exists(), apply);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_files_preserve_the_undo_of_an_unlisted_library() {
+        for apply in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let blobs = tmp.path().join("blobs");
+            let mut ruby = ruby_build_record(&blobs);
+            ruby.retain(|file, _| file == "ext/a/a.c");
+            let copy = precompiled_gem(tmp.path());
+            let other = copy.gem_dir.join("lib/a/3.4/b.bundle");
+            std::fs::write(&other, b"shipped").unwrap();
+            let staged = staged_build(
+                &tmp.path().join("stage"),
+                &["a/a.bundle", "a/b.bundle"],
+                b"built by 3.4",
+            );
+            let grafts = plan_graft(&copy, &probe_for(&copy, "3.4.10"), &staged).unwrap();
+            back_up_prebuilt(&copy, &grafts, &[]).unwrap();
+            std::fs::write(copy.gem_dir.join("ext/a/a.c"), b"int a = 1;").unwrap();
+            let scope = InstalledGem::at(&copy.gem_dir)
+                .await
+                .scope(RUBY_PURL, &ruby);
+            graft_binaries(&copy, &scope, &ruby, &grafts).unwrap();
+            assert_eq!(std::fs::read(&other).unwrap(), b"built by 3.4");
+            switch_shared_build(&copy, &blobs, ruby, apply).await;
+            assert_eq!(std::fs::read(&other).unwrap(), b"shipped");
         }
     }
 
