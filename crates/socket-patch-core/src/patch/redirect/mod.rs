@@ -2942,6 +2942,9 @@ fn cargo_patch_override_table(
         .into_iter()
         .filter_map(|k| files.get(k).map(|t| (k, t.as_str())));
     for (path, text) in root.into_iter().chain(configs) {
+        if !may_contain_toml_text(text, "patch") {
+            continue;
+        }
         let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
             continue;
         };
@@ -3332,14 +3335,10 @@ pub(crate) fn cargo_socket_registry_pin(content: &str, crate_name: &str) -> Opti
             continue;
         };
         skip_until = end + 1;
-        let inner = inner.as_ref();
-        let is_ours = match cargo_toml_inline_string(inner, "package") {
-            Some(package) => package == crate_name,
-            None => key == crate_name,
-        };
-        if is_ours {
-            if let Some(reg) = cargo_toml_inline_string(inner, "registry")
-                .filter(|registry| is_socket_patch_registry_name(registry))
+        let field = cargo_inline_fields(&inner);
+        if field("package").as_deref().unwrap_or(&key) == crate_name {
+            if let Some(reg) =
+                field("registry").filter(|registry| is_socket_patch_registry_name(registry))
             {
                 return Some(reg);
             }
@@ -3442,11 +3441,11 @@ impl CargoRegistryPins {
                 continue;
             };
             skip_until = end + 1;
-            let inner = inner.as_ref();
-            if let Some(reg) = cargo_toml_inline_string(inner, "registry")
-                .filter(|registry| is_socket_patch_registry_name(registry))
+            let field = cargo_inline_fields(&inner);
+            if let Some(reg) =
+                field("registry").filter(|registry| is_socket_patch_registry_name(registry))
             {
-                let owner = cargo_toml_inline_string(inner, "package").unwrap_or(key);
+                let owner = field("package").unwrap_or(key);
                 pins.push((owner, reg));
             }
         }
@@ -3806,16 +3805,32 @@ fn cargo_wrapped_crates_io_repin(
     Some(rewrites)
 }
 
-fn cargo_toml_inline_string(inner: &str, key: &str) -> Option<String> {
-    let document = format!("dependency = {{{inner}}}")
-        .parse::<toml_edit::DocumentMut>()
-        .ok()?;
-    document
-        .get("dependency")?
-        .as_inline_table()?
-        .get(key)?
-        .as_str()
-        .map(str::to_string)
+/// A TOML key or string can differ from its spelling through escapes or
+/// newline normalization. Leave all possible matches to the parser.
+fn may_contain_toml_text(text: &str, value: &str) -> bool {
+    text.contains(value) || text.contains(['\\', '\r'])
+}
+
+/// A dependency usually has no rename, so most unrelated inline tables
+/// need no parse. Read all fields of a possible match from one document.
+fn cargo_inline_fields(inner: &str) -> impl Fn(&str) -> Option<String> + '_ {
+    let document = std::cell::LazyCell::new(move || {
+        format!("dependency = {{{inner}}}")
+            .parse::<toml_edit::DocumentMut>()
+            .ok()
+    });
+    move |key| {
+        if !may_contain_toml_text(inner, key) {
+            return None;
+        }
+        document
+            .as_ref()?
+            .get("dependency")?
+            .as_inline_table()?
+            .get(key)?
+            .as_str()
+            .map(str::to_string)
+    }
 }
 
 fn validate_cargo_toml_pins(
@@ -4314,18 +4329,16 @@ fn plan_cargo_toml(
                 pending.push(Pending::NeedsWorkspacePin(key.clone()));
                 continue;
             }
-            let package_val = cargo_toml_inline_string(inner, "package");
-            let is_ours = match &package_val {
-                Some(p) => p == crate_name,
-                None => key == crate_name,
-            };
-            if !is_ours {
+            let field = cargo_inline_fields(inner);
+            // A different key could only match via a rename to this crate.
+            let could_match = key == crate_name || may_contain_toml_text(inner, crate_name);
+            if !could_match || field("package").as_deref().unwrap_or(&key) != crate_name {
                 if workspace {
                     ws_entries.insert(key.clone(), CargoWorkspaceEntry::OtherPackage);
                 }
                 continue;
             }
-            let req = cargo_toml_inline_string(inner, "version");
+            let req = field("version");
             match cargo_req_selects(req.as_deref(), version, other_versions) {
                 CargoReqMatch::NotOurs => {
                     excluded.extend(req);
@@ -4344,7 +4357,7 @@ fn plan_cargo_toml(
                 pending.push(Pending::Refuse(
                     "declared as a path/git dependency".to_string(),
                 ));
-            } else if let Some(value) = cargo_toml_inline_string(inner, "registry") {
+            } else if let Some(value) = field("registry") {
                 if value == reg {
                     pending.push(Pending::Action(CargoTomlAction::Already));
                     if workspace {
@@ -22836,6 +22849,25 @@ source = { registry = "https://pypi.org/simple" }
         }
     }
 
+    #[test]
+    fn cargo_inline_fields_resolve_escaped_keys_and_ignore_lookalikes() {
+        let field = cargo_inline_fields(
+            r#""\u0070ackage" = "serde", "vers\u0069on" = "1", "registr\U00000079" = "crates-io""#,
+        );
+        assert_eq!(field("package").as_deref(), Some("serde"));
+        assert_eq!(field("version").as_deref(), Some("1"));
+        assert_eq!(field("registry").as_deref(), Some("crates-io"));
+
+        let field = cargo_inline_fields(r#"features = ["package", "registry"], version = "1""#);
+        assert_eq!(field("package"), None);
+        assert_eq!(field("registry"), None);
+        assert_eq!(field("version").as_deref(), Some("1"));
+        assert_eq!(
+            cargo_inline_fields("version = 1, package = ")("package"),
+            None
+        );
+    }
+
     /// A re-run over already-redirected cargo output must be SILENT: the
     /// Cargo.toml dep already carries `registry = "socket-patch-…"`, which is
     /// "already redirected", not "dependency missing" — warning
@@ -23429,6 +23461,12 @@ source = { registry = "https://pypi.org/simple" }
         );
         assert_cargo_override_refused(&root, "lockless root override");
 
+        root.insert(
+            "Cargo.toml".to_string(),
+            format!("{manifest}\n[\"\\u0070atch\".crates-io]\nserde = {{ path = \"local\" }}\n"),
+        );
+        assert_cargo_override_refused(&root, "escaped patch table");
+
         let mut aliased = BTreeMap::new();
         aliased.insert("Cargo.toml".to_string(), manifest.to_string());
         aliased.insert(
@@ -23748,6 +23786,22 @@ source = { registry = "https://pypi.org/simple" }
         );
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
         assert!(r.confirmed_cargo_uuids.contains(CARGO_UUID));
+    }
+
+    #[test]
+    fn cargo_escaped_rename_still_matches() {
+        let files = cargo_files(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n\
+             [dependencies]\n\
+             iffy = { package = \"ser\\u0064e\", version = \"1.0.190\" }\n",
+        );
+        let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(r.confirmed_cargo_uuids.contains(CARGO_UUID));
+        assert_eq!(
+            cargo_socket_registry_pin(&r.files["Cargo.toml"], "serde"),
+            Some(cargo_reg())
+        );
     }
 
     #[test]
