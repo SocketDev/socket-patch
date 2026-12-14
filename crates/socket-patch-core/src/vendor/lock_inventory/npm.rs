@@ -417,6 +417,17 @@ pub(super) async fn inventory_package_lock(root: &Path) -> Option<Vec<LockfileEn
     inventory_package_lock_in(&ProjectView::Disk(root)).await
 }
 
+/// The first readable lock wins, even when its contents are invalid.
+/// Keep inventory, diagnostics and bundled copies on the same file.
+async fn package_lock_bytes_in(view: &ProjectView<'_>) -> Option<(&'static str, Vec<u8>)> {
+    for lock in NPM_LOCKS {
+        if let Ok(bytes) = view.read_bytes(lock).await {
+            return Some((lock, bytes));
+        }
+    }
+    None
+}
+
 /// The diagnosis for a `package-lock.json` / `npm-shrinkwrap.json` that is
 /// there but is not JSON (truncated, a merge conflict, the wrong file): it
 /// lists packages nobody can read, which is not the same as listing none.
@@ -425,35 +436,23 @@ pub(super) async fn inventory_package_lock(root: &Path) -> Option<Vec<LockfileEn
 pub(super) async fn invalid_package_lock_in(
     view: &ProjectView<'_>,
 ) -> Option<super::UnsupportedNpmLayout> {
-    for lock in NPM_LOCKS {
-        let Ok(bytes) = view.read_bytes(lock).await else {
-            continue;
-        };
-        let error = crate::vendor::common::parse_json_manifest(&bytes).err()?;
-        return Some(super::UnsupportedNpmLayout {
-            code: "npm_lock_invalid",
-            detail: format!(
-                "{lock} is not valid JSON ({error}), so the packages it lists were NOT \
-                 scanned. Fix or regenerate it (`npm install --package-lock-only`) and run again."
-            ),
-        });
-    }
-    None
+    let (lock, bytes) = package_lock_bytes_in(view).await?;
+    let error = crate::vendor::common::parse_json_manifest(&bytes).err()?;
+    Some(super::UnsupportedNpmLayout {
+        code: "npm_lock_invalid",
+        detail: format!(
+            "{lock} is not valid JSON ({error}), so the packages it lists were NOT \
+             scanned. Fix or regenerate it (`npm install --package-lock-only`) and run again."
+        ),
+    })
 }
 
 /// The parsed lock npm installs from, when it has a `packages` map: what
 /// [`inventory_package_lock_in`] and [`package_lock_bundled_purls_in`]
 /// both read, so the two never answer for different files.
 async fn read_package_lock_in(view: &ProjectView<'_>) -> Option<Value> {
-    // Shrinkwrap wins, mirroring `npm_lock::select_lockfile`.
-    let mut bytes = None;
-    for lock in NPM_LOCKS {
-        if let Ok(b) = view.read_bytes(lock).await {
-            bytes = Some(b);
-            break;
-        }
-    }
-    let doc: Value = crate::vendor::common::parse_json_manifest(&bytes?).ok()?;
+    let (_, bytes) = package_lock_bytes_in(view).await?;
+    let doc = crate::vendor::common::parse_json_manifest(&bytes).ok()?;
     // v1 legacy locks have no `packages` map — no inventory (documented).
     doc.get("packages")?.as_object()?;
     Some(doc)

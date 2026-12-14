@@ -236,6 +236,23 @@ async fn bundled_copies_are_named_beside_the_inventory() {
     assert_eq!(npm_bundled_purls_in(&view).await, ["pkg:npm/@s/x@2.0.0"]);
 }
 
+#[tokio::test]
+async fn invalid_utf8_in_shrinkwrap_still_shadows_the_package_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "package-lock.json", BUNDLING_LOCK).await;
+    tokio::fs::write(tmp.path().join("npm-shrinkwrap.json"), [0xff])
+        .await
+        .unwrap();
+
+    let view = ProjectView::Disk(tmp.path());
+    assert!(npm_bundled_purls_in(&view).await.is_empty());
+    let (entries, warnings) = inventory_project_diagnosed(tmp.path()).await;
+    assert!(entries.is_empty());
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, "npm_lock_invalid");
+    assert!(warnings[0].detail.contains("npm-shrinkwrap.json"));
+}
+
 /// A copy the root project bundles installs from the lock like any other
 /// entry (#1618), so the inventory holds it and it is not named twice.
 #[tokio::test]
