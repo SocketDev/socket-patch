@@ -696,26 +696,51 @@ pub async fn select_installed_variants(
     pkg_path: &Path,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
-    let mut matched = Vec::new();
-    for (idx, (key, files)) in variants.iter().enumerate() {
-        let release = variants.iter().map(|(key, _)| *key);
-        if crate::patch::pypi_wheel::anothers_record(pkg_path, key, release, files)
+    VariantSelector::default().select(pkg_path, variants).await
+}
+
+/// Select records for several releases in one read-only pass. This can
+/// reuse complete site-packages listings, so start a new pass after any
+/// change to the installed tree.
+#[derive(Default)]
+pub struct VariantSelector {
+    listings: crate::patch::conda_copy::MetadataListings,
+}
+
+impl VariantSelector {
+    /// [`select_installed_variants`] within this pass.
+    pub async fn select(
+        &mut self,
+        pkg_path: &Path,
+        variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Vec<usize> {
+        let mut matched = Vec::new();
+        for (idx, (key, files)) in variants.iter().enumerate() {
+            let release = variants.iter().map(|(key, _)| *key);
+            if crate::patch::pypi_wheel::anothers_record_in(
+                Some(&mut self.listings),
+                pkg_path,
+                key,
+                release,
+                files,
+            )
             .await
             .is_some()
-        {
-            continue;
+            {
+                continue;
+            }
+            if crate::patch::gem_ext::another_builds_record(pkg_path, key, files)
+                .await
+                .is_some()
+            {
+                continue;
+            }
+            if variant_installed_at(pkg_path, key, files).await {
+                matched.push(idx);
+            }
         }
-        if crate::patch::gem_ext::another_builds_record(pkg_path, key, files)
-            .await
-            .is_some()
-        {
-            continue;
-        }
-        if variant_installed_at(pkg_path, key, files).await {
-            matched.push(idx);
-        }
+        own_platform_alone(pkg_path, variants, matched).await
     }
-    own_platform_alone(pkg_path, variants, matched).await
 }
 
 /// Of the variants `matched` to the gem copy at `pkg_path`, the one written
@@ -757,32 +782,48 @@ pub async fn select_installed_variants_any(
     pkg_paths: &[std::path::PathBuf],
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> Vec<usize> {
-    use crate::crawlers::types::Ecosystem;
-    // Gem and PyPI copies are selected one by one: a gem's takes its own
-    // platform's record alone, and a PyPI copy is asked which artifact of
-    // the release it came from.
-    if variants.iter().any(|(key, _)| {
-        matches!(
-            Ecosystem::from_purl(key),
-            Some(Ecosystem::Gem | Ecosystem::Pypi)
-        )
-    }) {
-        let mut matched = std::collections::BTreeSet::new();
-        for pkg_path in pkg_paths {
-            matched.extend(select_installed_variants(pkg_path, variants).await);
+    VariantSelector::default()
+        .select_any(pkg_paths, variants)
+        .await
+}
+
+impl VariantSelector {
+    /// [`select_installed_variants_any`] within this pass.
+    pub async fn select_any(
+        &mut self,
+        pkg_paths: &[PathBuf],
+        variants: &[(&str, &HashMap<String, PatchFileInfo>)],
+    ) -> Vec<usize> {
+        use crate::crawlers::types::Ecosystem;
+        // Gem and PyPI copies are selected one by one: a gem's takes its own
+        // platform's record alone, and a PyPI copy is asked which artifact of
+        // the release it came from.
+        if variants.iter().any(|(key, _)| {
+            matches!(
+                Ecosystem::from_purl(key),
+                Some(Ecosystem::Gem | Ecosystem::Pypi)
+            )
+        }) {
+            if let [path] = pkg_paths {
+                return self.select(path, variants).await;
+            }
+            let mut matched = std::collections::BTreeSet::new();
+            for pkg_path in pkg_paths {
+                matched.extend(self.select(pkg_path, variants).await);
+            }
+            return matched.into_iter().collect();
         }
-        return matched.into_iter().collect();
-    }
-    let mut matched = Vec::new();
-    for (idx, (key, files)) in variants.iter().enumerate() {
-        for pkg_path in pkg_paths {
-            if variant_installed_at(pkg_path, key, files).await {
-                matched.push(idx);
-                break;
+        let mut matched = Vec::new();
+        for (idx, (key, files)) in variants.iter().enumerate() {
+            for pkg_path in pkg_paths {
+                if variant_installed_at(pkg_path, key, files).await {
+                    matched.push(idx);
+                    break;
+                }
             }
         }
+        matched
     }
-    matched
 }
 
 /// Whether the variant `key` (its qualified purl) with `files` describes a

@@ -6,7 +6,7 @@ use socket_patch_core::crawlers::{CrawlerOptions, Ecosystem};
 use socket_patch_core::manifest::cleanup_blobs::ArtifactReferences;
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest, write_manifest};
 use socket_patch_core::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
-use socket_patch_core::patch::apply::select_installed_variants;
+use socket_patch_core::patch::apply::{select_installed_variants, VariantSelector};
 use socket_patch_core::patch::redirect::upstream::HostedPin;
 use socket_patch_core::patch::rollback::{
     cannot_rollback_error, rollback_package_patch, verify_file_rollback, RollbackResult,
@@ -3651,6 +3651,7 @@ pub(crate) async fn rollback_patches_inner(
     // package must not leave half its variant group in the manifest
     // (remove's identifier flow drops the whole group the same way).
     let mut narrowed_out: Vec<String> = Vec::new();
+    let mut selector = VariantSelector::default();
     for (_base, entries) in groups {
         if entries.len() == 1 {
             rollback_targets.extend(
@@ -3686,7 +3687,7 @@ pub(crate) async fn rollback_patches_inner(
         let mut chosen: Vec<(&PathBuf, Vec<&str>)> = Vec::new();
         let mut unmatched: Vec<&PathBuf> = Vec::new();
         for path in &paths {
-            let matched = select_installed_variants(path, &candidates).await;
+            let matched = selector.select(path, &candidates).await;
             if matched.is_empty() {
                 unmatched.push(path);
             } else {
@@ -3731,6 +3732,7 @@ pub(crate) async fn rollback_patches_inner(
                 .map(|(purl, path)| CopyTarget::plain(purl, path)),
         );
     }
+    drop(selector);
     let (maven_targets, maven_narrowed) =
         maven_rollback_targets(&maven_groups, &scoped_manifest).await;
     rollback_targets.extend(maven_targets);
