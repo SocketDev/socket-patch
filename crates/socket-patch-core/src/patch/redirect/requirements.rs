@@ -9,6 +9,8 @@ use crate::utils::purl::percent_decode_purl_component;
 use crate::utils::requirements::{parse_requirement, requirement_name, Requirement};
 use crate::vendor::state::{VendorEntry, WiringAction};
 
+pub(crate) const INCLUDED_NO_BINARY: &str = "<socket-patch:requirements-no-binary>";
+
 pub(super) struct LogicalRequirement {
     pub(super) original: String,
     pub(super) text: String,
@@ -209,6 +211,14 @@ pub(crate) fn rewrite(
         return;
     };
     let mut requirements = logical_requirements(content);
+    let settings = super::pylock_uv_settings(files);
+    let mut options =
+        crate::vendor::pypi_requirements::no_binary_options("requirements.txt", content);
+    if let Some(included) = files.get(INCLUDED_NO_BINARY) {
+        if let Ok(flags) = serde_json::from_str::<Vec<(String, String)>>(included) {
+            options.extend(flags);
+        }
+    }
     let mut row_counts = BTreeMap::<String, usize>::new();
     // Every line that names a package counts, parseable or not, so a
     // stray second line keeps an unpinned entry ambiguous (fail closed).
@@ -314,6 +324,17 @@ pub(crate) fn rewrite(
                 }
             }
             matched = true;
+            if let Some(detail) = files
+                .get(super::UV_ANCESTOR_OUTSIDE_KEY)
+                .cloned()
+                .or_else(|| super::upstream::requirements_no_binary(&target, &options, &settings))
+            {
+                result.warnings.push(RewriteWarning {
+                    code: "redirect_requirements_no_binary".into(),
+                    detail,
+                });
+                break;
+            }
             result
                 .confirmed_requirements_uuids
                 .insert(dep.patch_uuid.clone());
@@ -577,6 +598,49 @@ mod tests {
 
     fn input(text: &str) -> BTreeMap<String, String> {
         BTreeMap::from([("requirements.txt".into(), text.into())])
+    }
+
+    #[test]
+    fn requirements_no_binary_blocks_wheels_before_confirmation() {
+        for (flags, config, settings) in [
+            ("--no-binary :all:\n", "", ""),
+            ("--no-binary=Requests  # from source\n", "", ""),
+            ("--no-binary requests\n--no-binary :none:\n", "", ""),
+            ("", "uv.toml", "no-binary = true\n"),
+            ("", "uv.toml", "[pip]\nno-binary = [\"requests\"]\n"),
+            (
+                "",
+                "pyproject.toml",
+                "[tool.uv]\nno-binary-package = [\"Requests\"]\n",
+            ),
+            (
+                "",
+                super::super::UV_ANCESTOR_CONFIG_KEY,
+                "../uv.toml\nno-binary = true\n",
+            ),
+        ] {
+            let mut files = input(&format!("{flags}requests==2.28.1\n"));
+            if !config.is_empty() {
+                files.insert(config.into(), settings.into());
+            }
+            let result = rewrite_registry_redirect(&files, &[patch()]);
+            assert!(!result.files.contains_key("requirements.txt"));
+            assert!(result.confirmed_requirements_uuids.is_empty());
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|w| w.code == "redirect_requirements_no_binary"
+                        && w.detail.contains("requests")
+                        && w.detail.contains("no-binary")),
+                "{:?}",
+                result.warnings
+            );
+        }
+        let files = input("--no-binary idna\n--no-binary :none:\nrequests==2.28.1\n");
+        assert!(rewrite_registry_redirect(&files, &[patch()])
+            .files
+            .contains_key("requirements.txt"));
     }
 
     #[test]

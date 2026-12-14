@@ -18,6 +18,7 @@ use crate::utils::python_script::{
 
 use crate::patch::redirect::upstream::{
     pylock_no_binary, respell_lock_specifier, root_uv_settings, LockRequirementArray,
+    UvRestoreSpec, UV_REQUIREMENT_CHANGED,
 };
 
 use super::common::{record, refuse_symlinked};
@@ -218,6 +219,25 @@ async fn project_config_of<'a>(
         *cache = Some((pyproject, uv_toml, ancestor));
     }
     cache.as_ref().expect("filled above")
+}
+
+pub(super) async fn requirements_uv_settings(
+    root: &Path,
+) -> Result<Vec<(String, toml_edit::Table)>, Failure> {
+    let mut cache = None;
+    let config = project_config_of(root, &mut cache).await;
+    if let Some(why) = ancestor_settings_unknown(root, config) {
+        return Err((
+            "pypi_uv_ancestor_settings",
+            format!("requirements.txt: {why}"),
+        ));
+    }
+    let (pyproject, uv_toml, ancestor) = config;
+    Ok(
+        root_uv_settings(uv_toml.as_deref(), pyproject.as_deref(), ancestor.as_ref())
+            .into_iter()
+            .collect(),
+    )
 }
 
 /// [`load_python_locks`] over `paths` only. `uv_pip`: uv installs the
@@ -1381,6 +1401,7 @@ fn respell_script_lock(
     script: &str,
     vendored_script: Option<&str>,
     name: &str,
+    restore: &mut UvRestoreSpec<'_>,
 ) -> Result<String, String> {
     // A script whose declarations are the ones it had right after
     // vendoring still matches the recorded lock: nothing to re-derive, and
@@ -1427,6 +1448,7 @@ fn respell_script_lock(
                     name,
                     specifier.as_deref(),
                     marker.as_deref(),
+                    restore,
                 )?
                 else {
                     continue;
@@ -1573,11 +1595,12 @@ pub(super) async fn revert_python_locks(
     let mut missing_warned = BTreeSet::new();
     // The vendored package's PEP 503 name, and each script lock's live
     // script (read once, before any record is reverted).
-    let package_name = entry
-        .base_purl
-        .strip_prefix("pkg:pypi/")
-        .and_then(|rest| rest.rsplit_once('@'))
+    let package = crate::utils::purl::parse_pypi_purl(&entry.base_purl);
+    let package_name = package
+        .as_ref()
         .map(|(name, _)| canonicalize_pypi_name(name));
+    let mut restore =
+        UvRestoreSpec::new(package.as_ref().map_or("", |(_, version)| version.as_ref()));
     let mut script_texts = std::collections::BTreeMap::new();
     for record in entry.wiring.iter().filter(|r| r.kind == KIND) {
         if let Some(script) = script_of_lock(&record.file) {
@@ -1688,6 +1711,7 @@ pub(super) async fn revert_python_locks(
                 script,
                 vendored_script(entry, &record.file),
                 name,
+                &mut restore,
             ) {
                 Ok(text) => {
                     respelled = text;
@@ -1769,6 +1793,11 @@ pub(super) async fn revert_python_locks(
             if let Some(why) = refusal {
                 return unconfined(entry, file, &why);
             }
+        }
+    }
+    if !drift_kept {
+        if let Some(detail) = restore.warning {
+            warnings.push(VendorWarning::new(UV_REQUIREMENT_CHANGED, detail));
         }
     }
     if !dry_run && !drift_kept {
@@ -3329,7 +3358,15 @@ mod tests {
     fn respell_script_lock_inserts_a_specifier_where_uv_writes_it() {
         let original = "version = 1\r\nrevision = 3\r\n\r\n[manifest]\r\nrequirements = [\r\n    { name = \"attrs\", specifier = \">=20\" },\r\n    { name = \"six\" },\r\n    { name = \"six\", marker = \"sys_platform == 'win32'\", specifier = \"==1.16.0\" },\r\n]\r\n";
         let script = "# /// script\n# dependencies = [\"attrs>=20\", \"six>=1.15\", \"six==1.16.*; sys_platform == 'win32'\"]\n# ///\n";
-        let respelled = respell_script_lock(original, "s.py", script, None, "six").unwrap();
+        let respelled = respell_script_lock(
+            original,
+            "s.py",
+            script,
+            None,
+            "six",
+            &mut UvRestoreSpec::new("1.16.0"),
+        )
+        .unwrap();
         assert_eq!(
             respelled,
             original
@@ -3341,14 +3378,41 @@ mod tests {
         );
         let bare = "# /// script\n# dependencies = [\"attrs>=20\", \"six\", \"six; sys_platform == 'win32'\"]\n# ///\n";
         assert_eq!(
-            respell_script_lock(original, "s.py", bare, None, "six").unwrap(),
+            respell_script_lock(
+                original,
+                "s.py",
+                bare,
+                None,
+                "six",
+                &mut UvRestoreSpec::new("1.16.0")
+            )
+            .unwrap(),
             original.replace(", specifier = \"==1.16.0\" }", " }")
         );
         let unchanged = "# /// script\n# dependencies = [\"attrs>=20\", \"six\", \"six==1.16.0; sys_platform == 'win32'\"]\n# ///\n";
         assert_eq!(
-            respell_script_lock(original, "s.py", unchanged, None, "six").unwrap(),
+            respell_script_lock(
+                original,
+                "s.py",
+                unchanged,
+                None,
+                "six",
+                &mut UvRestoreSpec::new("1.16.0")
+            )
+            .unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn script_revert_keeps_the_recorded_range_when_the_new_one_excludes_the_pin() {
+        let original = "[manifest]\nrequirements = [{ name = \"six\", specifier = \">=1.15\" }]\n";
+        let script = "# /// script\n# dependencies = [\"six>=1.17\"]\n# ///\n";
+        let mut restore = UvRestoreSpec::new("1.16.0");
+        let reverted =
+            respell_script_lock(original, "s.py", script, None, "six", &mut restore).unwrap();
+        assert_eq!(reverted, original);
+        assert!(restore.warning.unwrap().contains("uv lock --script s.py"));
     }
 
     /// A script whose declarations are unchanged since vendoring keeps the
@@ -3360,9 +3424,25 @@ mod tests {
         let original = "version = 1\n\n[manifest]\nrequirements = [\n    { name = \"six\", marker = \"sys_platform == 'darwin' or sys_platform == 'win32'\", specifier = \"==1.16.0\" },\n    { name = \"six\", marker = \"sys_platform == 'linux'\", specifier = \">=1.15\" },\n]\n";
         let script = "# /// script\n# dependencies = [\"six==1.16.0; sys_platform == 'win32' or sys_platform == 'darwin'\", \"six>=1.15; sys_platform == 'linux'\"]\n# ///\n";
         let vendored = format!("{script}# vendored\n");
-        assert!(respell_script_lock(original, "s.py", script, None, "six").is_err());
+        assert!(respell_script_lock(
+            original,
+            "s.py",
+            script,
+            None,
+            "six",
+            &mut UvRestoreSpec::new("1.16.0")
+        )
+        .is_err());
         assert_eq!(
-            respell_script_lock(original, "s.py", script, Some(&vendored), "six").unwrap(),
+            respell_script_lock(
+                original,
+                "s.py",
+                script,
+                Some(&vendored),
+                "six",
+                &mut UvRestoreSpec::new("1.16.0")
+            )
+            .unwrap(),
             original
         );
     }

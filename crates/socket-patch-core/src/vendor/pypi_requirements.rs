@@ -300,6 +300,7 @@ pub(super) async fn preflight_requirements(
     let files = collect_requirements_files(root).await?;
     for file in &files {
         if let Some(found) = vendored_uuid_for(&file.content, canon_name) {
+            refuse_no_binary(root, &files, canon_name).await?;
             if found == record_uuid {
                 return Ok(RequirementsTarget::InSync {
                     pin: wired_pin_in(&file.content, canon_name, record_uuid),
@@ -770,6 +771,7 @@ pub(super) async fn rewire_requirements(
 ) -> Result<Vec<WiringRecord>, (&'static str, String)> {
     check_line_tokens(rel_wheel, wheel_sha256_hex)?;
     let files = collect_requirements_files(root).await?;
+    refuse_no_binary(root, &files, canon_name).await?;
     let plan = plan_rewire(
         &files,
         prev,
@@ -1204,6 +1206,7 @@ async fn plan_requirements(
     wheel_sha256_hex: &str,
 ) -> Result<Vec<PlannedFile>, (&'static str, String)> {
     let files = collect_requirements_files(root).await?;
+    refuse_no_binary(root, &files, canon_name).await?;
     // pip's hash-checking mode spans the whole install: every reachable
     // file (includes too) decides whether the vendor line is hashed.
     let hashed = files.iter().any(|f| requires_hashes(&f.content));
@@ -1495,6 +1498,59 @@ pub(in crate::vendor) fn vendor_line(
     format!(
         "./{rel_wheel}{marker_part}{hash_part}  # socket-patch vendor: {canon_name}=={version}{note}"
     )
+}
+
+pub(crate) fn no_binary_options(rel: &str, content: &str) -> Vec<(String, String)> {
+    if !content.contains("--no-binary") {
+        return Vec::new();
+    }
+    logical_lines(content)
+        .into_iter()
+        .filter_map(|line| {
+            let code = strip_comment(&line.text).trim();
+            let option = code.strip_prefix("--no-binary")?;
+            let value = option
+                .strip_prefix('=')
+                .or_else(|| option.strip_prefix(char::is_whitespace))?;
+            let words = shlex_split(value)?;
+            Some((rel.to_string(), words.first()?.clone()))
+        })
+        .collect()
+}
+
+async fn refuse_no_binary(
+    root: &Path,
+    files: &[ReqFile],
+    name: &str,
+) -> Result<(), (&'static str, String)> {
+    let settings = super::pypi_lock::requirements_uv_settings(root).await?;
+    let options: Vec<_> = files
+        .iter()
+        .flat_map(|f| no_binary_options(&f.rel, &f.content))
+        .collect();
+    if let Some(why) =
+        crate::patch::redirect::upstream::requirements_no_binary(name, &options, &settings)
+    {
+        return Err(("pypi_uv_no_binary", why));
+    }
+    Ok(())
+}
+
+pub(crate) async fn included_no_binary_options(
+    view: crate::vendor::lock_inventory::ProjectView<'_>,
+) -> Vec<(String, String)> {
+    let mut options = Vec::new();
+    let _ = walk_requirements_tree(view, decode_requirements, |rel, read| {
+        let Ok(content) = read else {
+            return Ok::<_, ()>(false);
+        };
+        if rel != "requirements.txt" {
+            options.extend(no_binary_options(rel, &content));
+        }
+        Ok(true)
+    })
+    .await;
+    options
 }
 
 /// Walk the root `requirements.txt` plus its `-r`/`--requirement` includes
@@ -2025,6 +2081,33 @@ fn nested_file_with(text: &str, env: impl Fn(&str) -> Option<String>) -> Option<
 mod tests {
     use super::*;
     use crate::vendor::state::VendorArtifact;
+
+    #[tokio::test]
+    async fn requirements_no_binary_guards_both_the_plan_and_the_write() {
+        let original = "-r nested.in\nsix==1.16.0\n";
+        for (file, contents) in [
+            ("nested.in", "--no-binary=Six\n"),
+            ("uv.toml", "no-binary-package = [\"six\"]\n"),
+            ("pyproject.toml", "[tool.uv.pip]\nno-binary = [\":all:\"]\n"),
+        ] {
+            let tmp = write_root(original).await;
+            tokio::fs::write(tmp.path().join(file), contents)
+                .await
+                .unwrap();
+            let Err((code, detail)) =
+                preflight_requirements(tmp.path(), "six", "1.16.0", UUID).await
+            else {
+                panic!("unexpectedly allowed a wheel under {contents:?}");
+            };
+            assert_eq!(code, "pypi_uv_no_binary");
+            assert!(detail.contains(file) && detail.contains("six"), "{detail}");
+            let refusal = wire_requirements(tmp.path(), "six", "1.16.0", REL_WHEEL, SHA)
+                .await
+                .unwrap_err();
+            assert_eq!(refusal.0, code);
+            assert_eq!(read_root(tmp.path()).await, original);
+        }
+    }
 
     /// #740: an options line names one nested file, the first `-r` when it
     /// has one, else the first `-c`, in every spelling pip's optparse takes.
