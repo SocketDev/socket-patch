@@ -3718,7 +3718,12 @@ require "fileutils"
 out = Dir.pwd
 local = Gem::Platform.local
 own = Gem::Platform.new([local.cpu, local.os, nil]).to_s
-platforms = ([own] + %w[x86_64-linux arm64-darwin x64-mingw-ucrt]).uniq.first(3)
+# A universal-darwin Ruby also accepts arm64-darwin.
+foreign = %w[x86_64-linux arm64-darwin x64-mingw-ucrt aarch64-linux x64-mingw32].select do |token|
+  platform = Gem::Platform.new(token)
+  platform.to_s == token && !(platform === local)
+end
+platforms = [own] + foreign.first(2)
 bodies = { "upstream" => File.read("pristine.rb"), "patched" => File.read("patched.rb") }
 
 build = lambda do |dir, name, platform, body, deps|
