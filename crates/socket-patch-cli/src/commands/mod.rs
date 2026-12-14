@@ -33,7 +33,33 @@ pub(crate) mod vex_grype;
 pub(crate) mod vex_sources;
 pub(crate) mod vlt_heal;
 
+use socket_patch_core::manifest::schema::{PatchManifest, PatchRecord};
+use std::borrow::Cow;
 use std::path::Path;
+
+/// Repair and rollback filter patch records for blob checks. Borrow the
+/// whole manifest when no keys are excluded. Otherwise copy just the
+/// selected records into a temporary manifest that is never persisted.
+fn manifest_subset(
+    manifest: &PatchManifest,
+    keep: impl Fn(&str, &PatchRecord) -> bool,
+) -> Cow<'_, PatchManifest> {
+    let records = manifest.patches.iter();
+    let mut rest = records.clone();
+    let Some(first_excluded) = rest.position(|(key, record)| !keep(key, record)) else {
+        return Cow::Borrowed(manifest);
+    };
+    // The prefix already passed the filter, which can involve a ledger
+    // lookup. Continue testing just after the first excluded record.
+    Cow::Owned(PatchManifest {
+        patches: records
+            .take(first_excluded)
+            .chain(rest.filter(|(key, record)| keep(key, record)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        setup: None,
+    })
+}
 
 /// The documented name of hosted mode (lockfile pins to Socket-hosted
 /// patched packages; no ledger). Shared by scan's `redirectState` envelope

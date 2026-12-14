@@ -27,6 +27,7 @@ use std::time::Duration;
 use crate::args::{apply_env_toggles, is_local_go, parse_bool_flag, GlobalArgs, RunApiClient};
 use crate::commands::hosted_unwind::{run_hosted_leg, HostedLegOutcome, WRITE_FAILURE_KEY};
 use crate::commands::lock_cli::acquire_or_emit;
+use crate::commands::manifest_subset;
 use crate::commands::superseded_record::superseded_by_hosted;
 use crate::commands::vendored_backend::{
     KeepCause, RevertedEntry, VendorRevertStep, VendoredBackend,
@@ -820,27 +821,6 @@ pub(crate) enum InnerSelection<'a> {
 // before-blobs like npm/pypi. `is_local_go` is shared with `apply`, which
 // creates the same redirects.
 
-/// Read-only rollback selections need only the patch records. Borrow the
-/// whole manifest when no keys are excluded. Otherwise copy just the
-/// selected records into a temporary manifest that is never persisted.
-fn rollback_subset(
-    manifest: &PatchManifest,
-    keep: impl Fn(&str) -> bool,
-) -> Cow<'_, PatchManifest> {
-    if manifest.patches.keys().all(|purl| keep(purl)) {
-        return Cow::Borrowed(manifest);
-    }
-    Cow::Owned(PatchManifest {
-        patches: manifest
-            .patches
-            .iter()
-            .filter(|(purl, _)| keep(purl))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        setup: None,
-    })
-}
-
 /// The before-blob gate's manifest: the ATTEMPTED (crawler-discovered)
 /// entries of `scoped`, minus local-redirect PURLs (local-mode go). Those
 /// roll back by dropping a project-local redirect and read no blobs, so a
@@ -851,7 +831,7 @@ fn before_blob_gate_manifest<'a>(
     attempted: &HashSet<&str>,
     common: &GlobalArgs,
 ) -> Cow<'a, PatchManifest> {
-    rollback_subset(scoped, |purl| {
+    manifest_subset(scoped, |purl, _| {
         attempted.contains(purl) && !is_local_go(purl, common)
     })
 }
@@ -3506,7 +3486,7 @@ pub(crate) async fn rollback_patches_inner(
     // An out-of-scope record must never trigger a download or abort.
     let partitioned = partition_purls(&rollback_purls, common.ecosystems.as_deref());
     let in_scope: HashSet<_> = partitioned.values().flatten().map(String::as_str).collect();
-    let scoped_manifest = rollback_subset(manifest, |purl| in_scope.contains(purl));
+    let scoped_manifest = manifest_subset(manifest, |purl, _| in_scope.contains(purl));
 
     let crawler_options = common.crawler_options();
 
@@ -3895,7 +3875,7 @@ pub(crate) async fn rollback_patches_inner(
         // share a needed hash rides along, but a package none of whose
         // absent blobs are needed never fails here.
         let abort_manifest =
-            rollback_subset(&gate_manifest, |purl| blob_gated_purls.contains(purl));
+            manifest_subset(&gate_manifest, |purl, _| blob_gated_purls.contains(purl));
         if common.offline {
             // Errors print even under --silent ("errors only", never
             // "nothing"): in human mode this bail is the run's only
@@ -4977,14 +4957,29 @@ mod tests {
     #[test]
     fn rollback_subsets_borrow_unchanged_records_and_only_narrow() {
         let manifest = make_manifest();
-        let all = rollback_subset(&manifest, |_| true);
+        let all = manifest_subset(&manifest, |_, _| true);
         assert!(matches!(all, Cow::Borrowed(_)));
-        let npm = rollback_subset(&all, |purl| purl.starts_with("pkg:npm/"));
+        let npm = manifest_subset(&all, |purl, _| purl.starts_with("pkg:npm/"));
         assert_eq!(npm.patches.len(), 2);
-        let one = rollback_subset(&npm, |purl| purl != "pkg:npm/bar@2.0");
+        let one = manifest_subset(&npm, |_, record| record.uuid != "uuid-bar");
         assert_eq!(one.patches.len(), 1);
         assert_eq!(one.patches["pkg:npm/foo@1.0"].uuid, "uuid-foo");
         assert_eq!(manifest.patches.len(), 3);
+    }
+
+    #[test]
+    fn a_subset_checks_each_record_once_wherever_the_first_exclusion_falls() {
+        let manifest = make_manifest();
+        for excluded in manifest.patches.keys() {
+            let checked = std::cell::Cell::new(0);
+            let selected = manifest_subset(&manifest, |key, _| {
+                checked.set(checked.get() + 1);
+                key != excluded
+            });
+            assert_eq!(checked.get(), manifest.patches.len());
+            assert_eq!(selected.patches.len(), manifest.patches.len() - 1);
+            assert!(!selected.patches.contains_key(excluded));
+        }
     }
 
     #[test]
