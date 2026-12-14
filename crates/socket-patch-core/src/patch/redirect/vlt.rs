@@ -372,7 +372,7 @@ impl PinCheck<'_> {
         })
     }
 
-    fn superseded(&self, winner: &Self) -> RewriteWarning {
+    fn conflict(&self, winner: Option<&Self>) -> RewriteWarning {
         // Grant URLs carry credentials. Only show canonical patch IDs.
         let label = |uuid: &str| {
             if crate::patch::path_safety::is_canonical_uuid(uuid) {
@@ -381,16 +381,23 @@ impl PinCheck<'_> {
                 String::new()
             }
         };
+        let name = full_name(self.dep);
+        let version = &self.dep.version;
+        let earlier = label(&self.dep.patch_uuid);
+        let detail = match winner {
+            Some(winner) => format!(
+                "vlt-lock.json can hold only one pin for {name}@{version}. The later patch{} \
+                 superseded the earlier patch{earlier}",
+                label(&winner.dep.patch_uuid),
+            ),
+            None => format!(
+                "vlt-lock.json received conflicting sha512 digests for {name}@{version} \
+                 under the same patch{earlier}"
+            ),
+        };
         RewriteWarning {
             code: "redirect_vlt_unsupported_lock_key".into(),
-            detail: format!(
-                "vlt-lock.json can hold only one pin for {}@{}. The later patch{} superseded \
-                 the earlier patch{}",
-                full_name(self.dep),
-                self.dep.version,
-                label(&winner.dep.patch_uuid),
-                label(&self.dep.patch_uuid),
-            ),
+            detail,
         }
     }
 }
@@ -628,37 +635,53 @@ pub(super) fn rewrite_vlt_lock(
             // that passed its own check. Only the final slots can confirm it.
             let ids = checks.iter().flat_map(|check| check.ids.iter().copied());
             let nodes = parse_nodes_of(rendered.as_deref().unwrap_or(text), ids);
+            // A grant can refresh its URL but must still serve the same
+            // bytes. Remember a disagreement even if a third grant
+            // returns to the original digest.
+            let mut digests = HashMap::new();
+            for check in &checks {
+                let digest = digests
+                    .entry(check.dep.patch_uuid.as_str())
+                    .or_insert(Some(check.sha512));
+                if *digest != Some(check.sha512) {
+                    *digest = None;
+                }
+            }
             // Insert late refusals in reverse so each warning stays with
             // its override without shifting earlier insertion points.
             let mut seen = HashSet::new();
             for check in checks.iter().rev() {
-                // On retry, a patch may have requested several URLs or
-                // digests for the same nodes. Only its last accepted
-                // request can confirm or refuse that patch.
-                if !batch && !seen.insert((check.dep.patch_uuid.as_str(), check.ids.as_slice())) {
+                // Only the last URL requested by each patch for the
+                // same nodes can confirm it, even if an old URL matches.
+                let uuid = check.dep.patch_uuid.as_str();
+                let matches = nodes.as_ref().is_some_and(|nodes| check.matches(nodes));
+                if batch && !matches {
+                    continue 'attempt;
+                }
+                let conflicting = digests[uuid].is_none();
+                if (!batch || conflicting) && !seen.insert((uuid, check.ids.as_slice())) {
                     continue;
                 }
-                if nodes.as_ref().is_some_and(|nodes| check.matches(nodes)) {
-                    attempt
-                        .confirmed_vlt_uuids
-                        .insert(check.dep.patch_uuid.clone());
-                } else if batch {
-                    continue 'attempt;
+                let winner = if conflicting {
+                    None
+                } else if matches {
+                    attempt.confirmed_vlt_uuids.insert(uuid.to_string());
+                    continue;
                 } else {
                     // Every accepted pin passed its own check on the retry.
                     // The last accepted grant for the same nodes won.
-                    let winner = checks
-                        .iter()
-                        .rfind(|pin| pin.ids == check.ids)
-                        .expect("the checks include this pin");
-                    attempt
-                        .warnings
-                        .insert(check.warning_at, check.superseded(winner));
-                    attempt
-                        .refused_vlt_uuids
-                        .insert(check.dep.patch_uuid.clone());
-                }
+                    checks.iter().rfind(|pin| pin.ids == check.ids)
+                };
+                attempt.refused_vlt_uuids.insert(uuid.to_string());
+                attempt
+                    .warnings
+                    .insert(check.warning_at, check.conflict(winner));
             }
+        }
+        // The scanner and the store healer must agree even when one grant
+        // for a repeated UUID was refused and another passed its slot check.
+        for refused in &attempt.refused_vlt_uuids {
+            attempt.confirmed_vlt_uuids.remove(refused);
         }
         if let Some(rendered) = rendered {
             attempt.files.insert(VLT_LOCK.into(), rendered);
@@ -1159,6 +1182,83 @@ mod tests {
         assert!(!result.confirmed_vlt_uuids.contains("uuid-left-pad"));
         assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
         assert!(result.confirmed_vlt_uuids.contains("second"));
+    }
+
+    #[test]
+    fn rotating_a_grant_keeps_the_same_patch_confirmed() {
+        let lock = lock_with(&[&registry_entry()]);
+        let mut first = dep("left-pad", "1.3.0", Some(SHA));
+        first.patch_uuid = "11111111-1111-4111-8111-111111111111".into();
+        first.artifact_url = URL.replace("/u/", &format!("/{}/", first.patch_uuid));
+        let mut rotated = first.clone();
+        rotated.token = "rotated".into();
+        rotated.artifact_url = first.artifact_url.replace("/t/", "/rotated/");
+        let result = rewrite(&lock, &[first, rotated.clone()]);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert!(result.refused_vlt_uuids.is_empty());
+        assert!(result.confirmed_vlt_uuids.contains(&rotated.patch_uuid));
+        assert_eq!(result.edits.len(), 2);
+        assert_eq!(result.edits[0].new, result.edits[1].original);
+        assert!(result.files[VLT_LOCK].contains(&rotated.artifact_url));
+    }
+
+    #[test]
+    fn a_refused_vlt_uuid_cannot_also_be_confirmed() {
+        let lock = lock_with(&[&registry_entry()]);
+        let valid = dep("left-pad", "1.3.0", Some(SHA));
+        for digest in [None, Some(""), Some("sha512-CONFLICT")] {
+            let other = dep("left-pad", "1.3.0", digest);
+            for pair in [[valid.clone(), other.clone()], [other, valid.clone()]] {
+                let result = rewrite(&lock, &pair);
+                if digest == Some("sha512-CONFLICT") {
+                    assert_eq!(codes(&result), ["redirect_vlt_unsupported_lock_key"]);
+                    assert!(result.warnings[0].detail.contains("conflicting sha512"));
+                } else {
+                    assert_eq!(codes(&result), ["redirect_vlt_missing_sha512"]);
+                }
+                assert!(result.refused_vlt_uuids.contains(&valid.patch_uuid));
+                assert!(result.confirmed_vlt_uuids.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_third_grant_cannot_clear_a_digest_conflict() {
+        let lock = lock_with(&[&registry_entry()]);
+        for digests in [
+            [SHA, "sha512-OTHER", SHA],
+            ["sha512-OTHER", SHA, SHA],
+            [SHA, SHA, "sha512-OTHER"],
+            [SHA, "sha512-OTHER", "sha512-THIRD"],
+        ] {
+            let [first, second, third] = digests.map(|sha| dep("left-pad", "1.3.0", Some(sha)));
+            let result = rewrite(
+                &lock,
+                &[
+                    dep("before", "1", None),
+                    first,
+                    second,
+                    third,
+                    dep("after", "1", Some(SHA)),
+                ],
+            );
+            assert_eq!(
+                codes(&result),
+                [
+                    "redirect_vlt_missing_sha512",
+                    "redirect_vlt_unsupported_lock_key",
+                    "redirect_vlt_entry_not_found",
+                ]
+            );
+            assert!(result.warnings[1].detail.contains("conflicting sha512"));
+            assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
+            assert!(result.confirmed_vlt_uuids.is_empty());
+            assert!(result.files[VLT_LOCK].contains(digests[2]));
+            assert_eq!(
+                result.edits.len(),
+                1 + digests.windows(2).filter(|pair| pair[0] != pair[1]).count()
+            );
+        }
     }
 
     #[test]
