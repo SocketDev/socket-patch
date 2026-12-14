@@ -227,6 +227,10 @@ pub async fn own_wheel_record<'k>(
 ) -> Option<&'k str> {
     let mut keys = keys.into_iter().peekable();
     let first = *keys.peek()?;
+    // Vendor asks once per candidate, including for gem variants.
+    if Ecosystem::from_purl(first) != Some(Ecosystem::Pypi) {
+        return None;
+    }
     let mut candidates = keys
         .filter_map(|key| Some((key, NamedWheel::of(key)?)))
         .peekable();
@@ -481,6 +485,13 @@ mod tests {
             .await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_gem_probe_stops_after_the_first_key() {
+        let mut keys = ["pkg:gem/x@1?platform=ruby", "pkg:gem/x@1?platform=java"].into_iter();
+        assert_eq!(own_wheel_record(Path::new("."), &mut keys).await, None);
+        assert_eq!(keys.len(), 1);
     }
 
     #[tokio::test]

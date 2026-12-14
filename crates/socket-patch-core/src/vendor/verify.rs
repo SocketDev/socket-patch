@@ -3017,6 +3017,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vlt_directories_with_tarball_suffixes_check_presence_before_verifying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let rec = record(UUID, "package/index.js");
+        for name in ["x.tgz", "x.tar.gz"] {
+            let rel = format!(".socket/vendor/npm/{UUID}/{name}-1.0.0/node_modules/{name}");
+            let mut ent = entry("npm", UUID, &rel);
+            ent.flavor = Some("vlt".into());
+            assert!(is_vlt_dir_entry(&ent));
+            assert_eq!(
+                verify_vendored_patch_record(root, &ent, &rec).await,
+                Err("vendor_artifact_missing".into())
+            );
+            let dir = root.join(&rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.js"), PATCHED).unwrap();
+            assert_eq!(verify_vendored_patch_record(root, &ent, &rec).await, Ok(()));
+        }
+    }
+
+    #[tokio::test]
     async fn vlt_manifest_blob_pins_the_inventory() {
         use sha2::Digest;
         let tmp = tempfile::tempdir().unwrap();

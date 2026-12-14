@@ -628,10 +628,16 @@ mod tests {
         dist_info(&site, "A._B", "1", None, None);
         dist_info(&site, "a-b-extra", "1", None, None);
         dist_info(&site, "a-b", "2", None, None);
+        dist_info(&site, "other", "3", None, None);
         let dir = site.join("A._B-1.dist-info");
         assert_eq!(
             metadata_dir_in(Some(&mut listings), &site, "a-b", "1").await,
             Some(dir.clone())
+        );
+        assert_eq!(listings.0.len(), 1);
+        assert_eq!(
+            metadata_dir_in(Some(&mut listings), &site, "other", "3").await,
+            Some(site.join("other-3.dist-info"))
         );
         assert_eq!(listings.0.len(), 1);
         std::fs::write(dir.join("METADATA"), "Name: A_B\nVersion: 3\n").unwrap();
