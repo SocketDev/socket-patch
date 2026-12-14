@@ -268,6 +268,7 @@ fn hosted_vlt_checkout_runs_the_shared_manifestless_matrix() {
     let tmp = tempfile::tempdir().unwrap();
     let p = hosted_project(tmp.path(), Era::V1, "matrix");
     let case = VltVexCase {
+        socket_bin: binary(),
         tag: "hermetic-v1",
         mode: VltMode::Hosted,
         purl: PURL,
@@ -466,6 +467,7 @@ fn vendored_vlt_checkout_runs_the_shared_manifestless_matrix() {
     std::fs::create_dir_all(&root).unwrap();
     let registry_lock = vendored_project(&root, Era::V1);
     let case = VltVexCase {
+        socket_bin: binary(),
         tag: "hermetic-vendored-v1",
         mode: VltMode::Vendored,
         purl: PURL,

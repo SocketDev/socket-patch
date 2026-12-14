@@ -1212,6 +1212,7 @@ async fn vlt_pinned_matrix_hosted_manifestless_vex() {
     let cve = [t.cve.as_str()];
     let vulns = vec![(t.ghsa.as_str(), &cve[..])];
     let case = vlt_vex::VltVexCase {
+        socket_bin: socket_bin(),
         tag: "hosted",
         mode: vlt_vex::VltMode::Hosted,
         purl: &t.purl(),
