@@ -12688,6 +12688,10 @@ snapshots:
         assert_eq!(carried(serde_json::json!(address)), Some(address.clone()));
         // A patch service that gives no address omits the field.
         assert_eq!(carried(serde_json::Value::Null), None);
+        // An unusable optional address must not cost the batch its grants.
+        for value in serde_json::json!([false, 42, {}, []]).as_array().unwrap() {
+            assert_eq!(carried(value.clone()), None, "{value:?}");
+        }
         let without_slash = address.trim_end_matches('/').to_string();
         let above = format!("https://patch.test/patch/npm/left-pad/1.3.0/{FIXTURE_TOKEN}/");
         let other_patch = address.replace(FIXTURE_UUID, IS_NUMBER_UUID);

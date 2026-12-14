@@ -319,7 +319,7 @@ pub struct PackageVendorResult {
     /// one patch. Absent from a patch service that does not serve it, null
     /// for every other ecosystem and for a patch that has no document; any
     /// other shape reads as no address.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub npm_registry_url: Option<String>,
     /// The uuid of the patch this one was built from, `null` (or absent)
     /// for a patch that is itself a source. The patch of a platform gem
@@ -380,8 +380,10 @@ fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(value.as_str().map(str::to_string))
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => Some(text),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
