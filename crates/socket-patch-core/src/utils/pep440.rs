@@ -224,6 +224,32 @@ pub(crate) fn admits_version(clauses: &[String], version: &str) -> Option<bool> 
     parse(version).map(|v| clauses.iter().all(|clause| v.matches_clause(clause)))
 }
 
+/// Prove that two simple bounds on numeric releases cannot both hold.
+/// Leave wildcards, prereleases and unrecognized clauses undecided.
+pub(crate) fn disjoint_release_bounds(a: &str, b: &str) -> bool {
+    fn bound(text: &str) -> Option<(&str, Version)> {
+        let text = text.trim();
+        let op = ["==", ">=", "<=", ">", "<"]
+            .into_iter()
+            .find(|op| text.starts_with(op))?;
+        let value = text[op.len()..].trim();
+        if !value.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        Some((op, parse(value)?))
+    }
+    let Some(((left, x), (right, y))) = bound(a).zip(bound(b)) else {
+        return false;
+    };
+    let apart = |upper: &str, lower: &str, order: Ordering| {
+        matches!(upper, "<" | "<=" | "==")
+            && matches!(lower, ">" | ">=" | "==")
+            && (order.is_lt() || (order.is_eq() && (upper == "<" || lower == ">")))
+    };
+    let order = x.release_cmp(&y, x.release.len().max(y.release.len()));
+    apart(left, right, order) || apart(right, left, order.reverse())
+}
+
 /// Whether `text` is a valid PEP 440 version.
 pub(crate) fn is_valid(text: &str) -> bool {
     parse(text).is_some()
@@ -312,6 +338,26 @@ pub(crate) fn equivalent_release_spellings(version: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_bounds_must_prove_the_ranges_disjoint() {
+        for (a, b, disjoint) in [
+            ("<3.9", ">=3.9.0", true),
+            ("<=3.9", ">=3.9", false),
+            ("<=3.9", "> 3.9", true),
+            ("<3.9", ">=3.10", true),
+            ("<3.10", ">=3.9", false),
+            ("<3.9", "<3.10", false),
+            ("==3.9", "<3.9", true),
+            ("==3.9", ">=3.9", false),
+            ("==3.9.*", ">3.9", false),
+            ("<3.9", ">=3.9rc1", false),
+            ("<3.9", ">=3..10", false),
+        ] {
+            assert_eq!(disjoint_release_bounds(a, b), disjoint, "{a} {b}");
+            assert_eq!(disjoint_release_bounds(b, a), disjoint, "{b} {a}");
+        }
+    }
 
     #[test]
     fn check_restored_version_against_uv_clauses() {

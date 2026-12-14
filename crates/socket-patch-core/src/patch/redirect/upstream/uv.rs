@@ -2193,7 +2193,10 @@ fn marker_key(marker: &str) -> String {
                     .split_once('.')
                     .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
                 {
-                    let next = format!("{major}.{}", minor + 1);
+                    let Some(next_minor) = minor.checked_add(1) else {
+                        return Some(format!("{var} {op} '{value}'"));
+                    };
+                    let next = format!("{major}.{next_minor}");
                     let full = |op: &str, v: &str| format!("python_full_version {op} '{v}'");
                     return Some(match op {
                         "<" | ">=" => full(op, value),
@@ -2412,6 +2415,38 @@ fn declared_clauses(
 
 pub(crate) const UV_REQUIREMENT_CHANGED: &str = "upstream_uv_requirement_changed";
 
+/// uv records even requirements excluded by the project's supported
+/// Python versions. Their specifiers must survive rollback unchanged.
+/// Only a proven conflict counts. A different branch accepting the
+/// restored release says nothing about this one.
+fn excluded_python_marker(meta: &Metadata, marker: &str) -> bool {
+    let Some(required) = meta
+        .doc
+        .get("project")
+        .and_then(|project| project.get("requires-python"))
+        .or_else(|| meta.doc.get("requires-python"))
+        .and_then(Item::as_str)
+    else {
+        return false;
+    };
+    let key = marker_key(marker);
+    if key.contains('(') || key.split_whitespace().any(|word| word == "or") {
+        return false;
+    }
+    key.split(" and ").any(|atom| {
+        let Some((op, value)) = atom
+            .strip_prefix("python_full_version ")
+            .and_then(|bound| bound.split_once(' '))
+        else {
+            return false;
+        };
+        let bound = format!("{op}{}", value.trim_matches('\''));
+        required
+            .split(',')
+            .any(|clause| crate::utils::pep440::disjoint_release_bounds(&bound, clause))
+    })
+}
+
 /// uv checks the lock's declared constraints without checking that a restored
 /// registry version satisfies them. Keep the lock visibly stale if it doesn't.
 pub(crate) struct UvRestoreSpec<'a> {
@@ -2435,12 +2470,14 @@ impl<'a> UvRestoreSpec<'a> {
         meta: &Metadata,
         declared: Declared<'_>,
         name: &str,
+        marker: Option<&str>,
         clauses: &[String],
     ) -> bool {
         // Build constraints apply to isolated build environments, whose
         // packages can use other versions than the installed application.
         if matches!(declared, Declared::Manifest("build-constraints"))
             || crate::utils::pep440::admits_version(clauses, self.version) != Some(false)
+            || marker.is_some_and(|m| excluded_python_marker(meta, m))
         {
             return true;
         }
@@ -2455,7 +2492,7 @@ impl<'a> UvRestoreSpec<'a> {
             let canon = canonicalize_pypi_name(name);
             let overrides = tool_uv(&meta.doc).and_then(|uv| uv.get("override-dependencies"));
             // uv replaces the entire dependency, including its marker.
-            // A split override must admit this release on every branch.
+            // A split override must admit this release on every active branch.
             let mut matching = overrides
                 .and_then(Item::as_array)
                 .into_iter()
@@ -2464,6 +2501,11 @@ impl<'a> UvRestoreSpec<'a> {
                 .filter(|(index, _)| Some(*index) != self.removing_override)
                 .filter_map(|(_, value)| value.as_str())
                 .filter(|spec| canonicalize_pypi_name(pep508_name(spec)) == canon)
+                .filter(|spec| {
+                    !spec
+                        .split_once(';')
+                        .is_some_and(|(_, m)| excluded_python_marker(meta, m))
+                })
                 .peekable();
             if matching.peek().is_some()
                 && matching.all(|spec| {
@@ -2581,7 +2623,9 @@ pub(crate) fn respell_lock_specifier(
         c.sort();
         c
     };
-    if sorted(&clauses) == sorted(&recorded) || !restore.admits(&meta, declared, name, &clauses) {
+    if sorted(&clauses) == sorted(&recorded)
+        || !restore.admits(&meta, declared, name, marker, &clauses)
+    {
         return Ok(None);
     }
     match clauses.as_slice() {
@@ -2627,7 +2671,7 @@ pub(crate) fn declared_lock_specifier(
     };
     match declared_clauses(&meta, declared, name, marker)? {
         None => Err(format!("pyproject.toml no longer declares {name}")),
-        Some(clauses) if !restore.admits(&meta, declared, name, &clauses) => {
+        Some(clauses) if !restore.admits(&meta, declared, name, marker, &clauses) => {
             Ok(Some(format!("=={}", restore.version)))
         }
         Some(clauses) => match clauses.as_slice() {
@@ -2737,7 +2781,7 @@ fn restore_requirement_array(
             )
         })?;
         let specifier = match clauses.as_slice() {
-            _ if !restore.admits(meta, declared, &hit.name, &clauses) => {
+            _ if !restore.admits(meta, declared, &hit.name, marker, &clauses) => {
                 Some(format!("=={}", hit.version))
             }
             [] => None,
@@ -3398,6 +3442,66 @@ mod declaration_tests {
             let out = unwind(&py, &lock_text).unwrap();
             assert!(out.contains(&spec("==1.16.0", None)), "{out}");
         }
+    }
+
+    #[test]
+    fn hosted_undo_checks_only_applicable_python_marker_branches() {
+        // uv keeps the inactive branch in requires-dist, with the original
+        // specifier, even though the lock only resolves six 1.16.0.
+        for (requires, active, other, excluded) in [
+            (">=3.9", ">= '3.9'", "< '3.9'", true),
+            (">=3.9,<3.13", "< '3.13'", ">= '3.13'", true),
+            (">=3.9", "< '3.10'", ">= '3.10'", false),
+            (">=3.9", ">= '3.10'", "< '3.10'", false),
+        ] {
+            let py = format!(
+                "{}dependencies = [\"six==1.16.0; python_version {active}\", \"six>=1.17; python_version {other}\"]\n",
+                HEAD.replace(">=3.9", requires)
+            );
+            let active = format!("python_full_version {active}");
+            let other = format!("python_full_version {other}");
+            let text =
+                lock(&[six(Some(&active)), six(Some(&other))], &[]).replace(">=3.9", requires);
+            let (out, warning) = unwind_with_warning(&py, &text).unwrap();
+            assert_eq!(warning.is_none(), excluded, "{py}\n{out}");
+            assert!(out.contains(&spec("==1.16.0", Some(&active))), "{out}");
+            let expected = if excluded { ">=1.17" } else { "==1.16.0" };
+            assert!(out.contains(&spec(expected, Some(&other))), "{out}");
+        }
+    }
+
+    #[test]
+    fn rollback_keeps_uncertain_marker_branches_in_the_check() {
+        for marker in [
+            "python_full_version < '3.9' or sys_platform == 'linux'",
+            "python_full_version <= '3.9'",
+            "sys_platform == 'linux'",
+            "python_version <= '3.18446744073709551615'",
+        ] {
+            let py = format!("{HEAD}dependencies = [\"six>=1.17; {marker}\"]\n");
+            let (_, warning) = unwind_with_warning(&py, &lock(&[six(Some(marker))], &[])).unwrap();
+            assert!(warning.is_some(), "{marker}");
+        }
+    }
+
+    #[test]
+    fn inactive_override_does_not_invalidate_a_compatible_active_override() {
+        let active = "python_full_version >= '3.9'";
+        let other = "python_full_version < '3.9'";
+        let py = format!(
+            "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n\
+             override-dependencies = [\"six==1.16.0; {active}\", \"six>=1.18; {other}\"]\n"
+        );
+        let text = format!(
+            "{}\n[manifest]\noverrides = [{}, {}]\n",
+            lock(&[six(None)], &[]),
+            six(Some(active)),
+            six(Some(other))
+        );
+        let (out, warning) = unwind_with_warning(&py, &text).unwrap();
+        assert_eq!(warning, None);
+        assert!(out.contains(&spec(">=1.17", None)), "{out}");
+        assert!(out.contains(&spec(">=1.18", Some(other))), "{out}");
     }
 
     #[test]
