@@ -27,7 +27,7 @@
 //! (so they already include `root_rel`); init scripts keep the caller's
 //! tag as their `rel`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::dsl::{
     self, all_blocks, call_at, call_sites, command_end, is_ident, is_punct, literal_of,
@@ -205,6 +205,40 @@ pub struct Decl {
     /// declaration still asks for a classifier artifact, of a name no
     /// static read can tell.
     pub classifier: Option<String>,
+}
+
+/// Declarations of a requested module, in script then catalog order.
+#[derive(Default)]
+pub(crate) struct ModuleDeclarations {
+    pub(crate) decls: Vec<Decl>,
+    pub(crate) settings_classpath: bool,
+}
+
+/// Only keep declarations for the requested groups and artifacts. Tokens
+/// and parsed catalogs can be dropped after visiting each file.
+#[derive(Default)]
+pub(crate) struct Declarations<'a> {
+    groups: BTreeMap<&'a str, BTreeMap<&'a str, ModuleDeclarations>>,
+}
+
+impl<'a> Declarations<'a> {
+    fn new(modules: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut targets = Self::default();
+        for (g, a) in modules {
+            targets.groups.entry(g).or_default().entry(a).or_default();
+        }
+        targets
+    }
+
+    /// Look up one of the modules requested in `declarations_for`, including
+    /// modules with no declarations.
+    pub(crate) fn module(&self, group: &str, artifact: &str) -> &ModuleDeclarations {
+        &self.groups[group][artifact]
+    }
+
+    fn target(&mut self, group: &str, artifact: &str) -> Option<&mut ModuleDeclarations> {
+        self.groups.get_mut(group)?.get_mut(artifact)
+    }
 }
 
 /// Whether a [`Decl::classifier`] is one the script computes rather than a
@@ -1272,12 +1306,20 @@ impl ScriptGraph {
     /// Every declaration of `group:artifact` in the checkout's scripts and
     /// version catalogs.
     pub fn declarations_of(&self, group: &str, artifact: &str) -> Vec<Decl> {
-        let mut out: Vec<Decl> = self
-            .checkout_scripts()
-            .flat_map(|s| script_decls(s, group, artifact).into_iter().map(|(d, _)| d))
-            .collect();
+        let mut out = self.declarations_for([(group, artifact)]);
+        std::mem::take(&mut out.target(group, artifact).expect("requested module").decls)
+    }
+
+    pub(crate) fn declarations_for<'a>(
+        &self,
+        modules: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Declarations<'a> {
+        let mut out = Declarations::new(modules);
+        for s in self.checkout_scripts() {
+            script_decls(s, &mut out);
+        }
         for c in &self.catalogs {
-            out.extend(catalog_decls(c, group, artifact));
+            catalog_decls(c, &mut out);
         }
         out
     }
@@ -1322,20 +1364,13 @@ impl ScriptGraph {
     /// declaration inside a settings `buildscript {}` block, or a
     /// `useModule(…)` plugin resolution rule.
     pub fn settings_classpath_has(&self, group: &str, artifact: &str) -> bool {
+        let mut out = Declarations::new([(group, artifact)]);
         self.scripts
             .iter()
             .filter(|s| s.kind == ScriptKind::Settings)
             .any(|s| {
-                let toks = dsl::tokens(&s.text, s.dsl);
-                let mut ranges = all_blocks(&toks, "buildscript");
-                ranges.extend(
-                    call_sites(&s.text, &toks, "useModule")
-                        .into_iter()
-                        .map(|c| (c.callee, c.end)),
-                );
-                script_decls(s, group, artifact)
-                    .iter()
-                    .any(|(_, at)| ranges.iter().any(|(o, c)| at > o && at < c))
+                script_decls(s, &mut out);
+                out.module(group, artifact).settings_classpath
             })
     }
 
@@ -1702,17 +1737,25 @@ fn closure_details(
     (rich, classifier)
 }
 
-/// Every declaration of `g:a` in one script, with the token index it sits
-/// at.
-fn script_decls(s: &Script, g: &str, a: &str) -> Vec<(Decl, usize)> {
+/// Collect declarations and settings classpath membership from the same tokens.
+fn script_decls(s: &Script, out: &mut Declarations<'_>) {
     let text = &s.text;
     let toks = dsl::tokens(text, s.dsl);
-    let mut out = Vec::new();
-    let mut push = |at: usize,
-                    version: Option<String>,
-                    mut rich: Option<RichVersion>,
-                    classifier: Option<String>,
-                    closure: Option<(usize, usize)>| {
+    let mut classpath = Vec::new();
+    if s.kind == ScriptKind::Settings {
+        classpath = all_blocks(&toks, "buildscript");
+        classpath.extend(
+            call_sites(text, &toks, "useModule")
+                .into_iter()
+                .map(|c| (c.callee, c.end)),
+        );
+    }
+    let push = |target: &mut ModuleDeclarations,
+                at: usize,
+                version: Option<String>,
+                mut rich: Option<RichVersion>,
+                classifier: Option<String>,
+                closure: Option<(usize, usize)>| {
         let mut classifier = classifier;
         if let Some((o, c)) = closure {
             let (r, cl) = closure_details(text, &toks, o, c);
@@ -1728,17 +1771,15 @@ fn script_decls(s: &Script, g: &str, a: &str) -> Vec<(Decl, usize)> {
             classifier = classifier.or(cl);
         }
         let kind = kind_of(version.as_deref(), &rich, &classifier);
-        out.push((
-            Decl {
-                rel: s.rel.clone(),
-                line: line_of(text, toks[at].start),
-                kind,
-                version,
-                rich,
-                classifier,
-            },
-            at,
-        ));
+        target.settings_classpath |= classpath.iter().any(|&(o, c)| at > o && at < c);
+        target.decls.push(Decl {
+            rel: s.rel.clone(),
+            line: line_of(text, toks[at].start),
+            kind,
+            version,
+            rich,
+            classifier,
+        });
     };
 
     for (i, t) in toks.iter().enumerate() {
@@ -1747,11 +1788,11 @@ fn script_decls(s: &Script, g: &str, a: &str) -> Vec<(Decl, usize)> {
         };
         // String notation `g:a[:v[:classifier]][@ext]`.
         let parts: Vec<&str> = value.split(':').collect();
-        if parts.len() >= 2
-            && parts.len() <= 4
-            && parts[0] == g
-            && parts[1].split('@').next() == Some(a)
-        {
+        let target = match &parts[..] {
+            [g, a, ..] if parts.len() <= 4 => out.target(g, a.split('@').next().unwrap_or("")),
+            _ => None,
+        };
+        if let Some(target) = target {
             let strip_ext = |p: &str| p.split('@').next().unwrap_or("").to_string();
             let mut version = parts.get(2).map(|v| strip_ext(v)).filter(|v| !v.is_empty());
             if !literal && version.as_deref().is_some_and(|v| v.contains('$')) {
@@ -1766,17 +1807,15 @@ fn script_decls(s: &Script, g: &str, a: &str) -> Vec<(Decl, usize)> {
                 && is_punct(toks.get(i + 2), b'{'))
             .then(|| matching_close(&toks, i + 2).map(|c| (i + 2, c)))
             .flatten();
-            push(i, version, rich, classifier, closure);
-            continue;
+            push(target, i, version, rich, classifier, closure);
         }
         // Kotlin positional `f("g", "a", "v", conf, "classifier")`.
-        if *literal
-            && value == g
-            && i >= 2
-            && is_punct(toks.get(i - 1), b'(')
-            && is_punct(toks.get(i + 1), b',')
-            && literal_of(toks.get(i + 2)) == Some(a)
+        if *literal && i >= 2 && is_punct(toks.get(i - 1), b'(') && is_punct(toks.get(i + 1), b',')
         {
+            let Some(target) = literal_of(toks.get(i + 2)).and_then(|a| out.target(value, a))
+            else {
+                continue;
+            };
             if let Some(call) = call_at(text, &toks, i - 2) {
                 let pos: Vec<&dsl::CallArg> =
                     call.args.iter().filter(|x| x.name.is_none()).collect();
@@ -1788,7 +1827,7 @@ fn script_decls(s: &Script, g: &str, a: &str) -> Vec<(Decl, usize)> {
                             .or_else(|| computed_classifier(text, &toks, x.first, x.last))
                     });
                     let rich = version.as_deref().and_then(bang_bang);
-                    push(i, version, rich, classifier, call.closure);
+                    push(target, i, version, rich, classifier, call.closure);
                 }
             }
         }
@@ -1807,16 +1846,18 @@ fn script_decls(s: &Script, g: &str, a: &str) -> Vec<(Decl, usize)> {
         if key != "group"
             || !(is_punct(toks.get(i + 1), b':')
                 || (is_punct(toks.get(i + 1), b'=') && !is_punct(toks.get(i + 2), b'=')))
-            || literal_of(toks.get(i + 2)) != Some(g)
         {
             continue;
         }
+        let Some(group) = literal_of(toks.get(i + 2)).and_then(|g| out.groups.get_mut(g)) else {
+            continue;
+        };
         let Some(call) = enclosing_call(text, &toks, i) else {
             continue;
         };
-        if call.named("name") != Some(Some(a)) {
+        let Some(target) = call.named("name").flatten().and_then(|a| group.get_mut(a)) else {
             continue;
-        }
+        };
         let version = call.named("version").flatten().map(str::to_string);
         let classifier = call
             .args
@@ -1828,9 +1869,8 @@ fn script_decls(s: &Script, g: &str, a: &str) -> Vec<(Decl, usize)> {
                     .or_else(|| computed_classifier(text, &toks, x.first, x.last))
             });
         let rich = version.as_deref().and_then(bang_bang);
-        push(i, version, rich, classifier, call.closure);
+        push(target, i, version, rich, classifier, call.closure);
     }
-    out
 }
 
 /// The call whose argument list holds token `i`.
@@ -1896,10 +1936,10 @@ fn catalog_plugin_ids(c: &Catalog) -> Vec<String> {
         .collect()
 }
 
-fn catalog_decls(c: &Catalog, g: &str, a: &str) -> Vec<Decl> {
+fn catalog_decls(c: &Catalog, out: &mut Declarations<'_>) {
     use toml_edit::{Document, Item, Value};
     let Ok(doc) = Document::parse(c.text.as_str()) else {
-        return Vec::new();
+        return;
     };
     let versions = doc.get("versions").and_then(Item::as_table_like);
     let rich_of = |item: Option<&Item>| -> (Option<String>, Option<RichVersion>) {
@@ -1947,47 +1987,40 @@ fn catalog_decls(c: &Catalog, g: &str, a: &str) -> Vec<Decl> {
         (version, is_rich.then_some(rich))
     }
     let Some(libs) = doc.get("libraries").and_then(Item::as_table_like) else {
-        return Vec::new();
+        return;
     };
-    let mut out = Vec::new();
     for (key, item) in libs.iter() {
+        let (target, version, rich) = if let Some(s) = item.as_str() {
+            let mut parts = s.split(':');
+            let Some(target) = parts
+                .next()
+                .zip(parts.next())
+                .and_then(|(g, a)| out.target(g, a))
+            else {
+                continue;
+            };
+            (target, parts.next().map(str::to_string), None)
+        } else if let Some(t) = item.as_table_like() {
+            let module = match t.get("module").and_then(Item::as_str) {
+                Some(m) => m.split_once(':'),
+                None => t
+                    .get("group")
+                    .and_then(Item::as_str)
+                    .zip(t.get("name").and_then(Item::as_str)),
+            };
+            let Some(target) = module.and_then(|(g, a)| out.target(g, a)) else {
+                continue;
+            };
+            let (version, rich) = rich_of(t.get("version"));
+            (target, version, rich)
+        } else {
+            continue;
+        };
         let line = libs
             .get_key_value(key)
             .and_then(|(k, _)| k.span())
             .map_or(0, |sp| line_of(&c.text, sp.start));
-        let (module, version, rich) = if let Some(s) = item.as_str() {
-            let parts: Vec<&str> = s.split(':').collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            (
-                (parts[0].to_string(), parts[1].to_string()),
-                parts.get(2).map(|v| v.to_string()),
-                None,
-            )
-        } else if let Some(t) = item.as_table_like() {
-            let module = match t.get("module").and_then(Item::as_str) {
-                Some(m) => match m.split_once(':') {
-                    Some((mg, ma)) => (mg.to_string(), ma.to_string()),
-                    None => continue,
-                },
-                None => match (
-                    t.get("group").and_then(Item::as_str),
-                    t.get("name").and_then(Item::as_str),
-                ) {
-                    (Some(mg), Some(ma)) => (mg.to_string(), ma.to_string()),
-                    _ => continue,
-                },
-            };
-            let (version, rich) = rich_of(t.get("version"));
-            (module, version, rich)
-        } else {
-            continue;
-        };
-        if module.0 != g || module.1 != a {
-            continue;
-        }
-        out.push(Decl {
+        target.decls.push(Decl {
             rel: c.rel.clone(),
             line,
             kind: DeclKind::Catalog,
@@ -1996,7 +2029,6 @@ fn catalog_decls(c: &Catalog, g: &str, a: &str) -> Vec<Decl> {
             classifier: None,
         });
     }
-    out
 }
 
 fn exclusive_filters(s: &Script) -> Vec<ExclusiveFilter> {
@@ -2550,6 +2582,56 @@ other = { group = \"x\", name = \"y\", version = \"1\" }
             })
         );
         assert_eq!(d[8].rich, None);
+    }
+
+    #[test]
+    fn batched_declarations_preserve_module_order_and_classpath_scope() {
+        let g = graph(&[
+            (
+                "settings.gradle",
+                "buildscript { dependencies { classpath 'g:a:1' } }",
+            ),
+            (
+                "build.gradle.kts",
+                r#"
+                dependencies {
+                    implementation(group = "g", name = "a", version = "2")
+                    implementation("g", "b", "3")
+                    implementation("h:a:4")
+                    implementation("g:a:5")
+                }
+            "#,
+            ),
+            (
+                "gradle/libs.versions.toml",
+                "[libraries]\nlib = 'g:a:6'\nother = { module = 'g:b', version = '7' }\n",
+            ),
+        ]);
+        let modules = [
+            ("g", "a"),
+            ("h", "a"),
+            ("g", "b"),
+            ("g", "missing"),
+            ("g", "a"),
+        ];
+        let batch = g.declarations_for(modules);
+        for (group, artifact) in modules {
+            let module = batch.module(group, artifact);
+            assert_eq!(module.decls, g.declarations_of(group, artifact));
+            assert_eq!(module.settings_classpath, (group, artifact) == ("g", "a"));
+        }
+        let versions = |a| {
+            batch
+                .module("g", a)
+                .decls
+                .iter()
+                .filter_map(|d| d.version.as_deref())
+                .collect::<Vec<_>>()
+        };
+        // Map notation follows positional and string notation within a script.
+        assert_eq!(versions("a"), ["1", "5", "2", "6"]);
+        assert_eq!(versions("b"), ["3", "7"]);
+        assert!(versions("missing").is_empty());
     }
 
     #[test]
