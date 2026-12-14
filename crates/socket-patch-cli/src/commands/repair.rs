@@ -9,9 +9,12 @@ use socket_patch_core::manifest::cleanup_blobs::{
     format_all_in_use, format_cleanup_result_for, ArtifactReferences, CleanupResult,
 };
 use socket_patch_core::manifest::operations::{manifest_exists, read_manifest};
+use socket_patch_core::manifest::schema::PatchManifest;
 use socket_patch_core::telemetry::{
     track_patch_repair_failed, track_patch_repaired, TelemetryAuth,
 };
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -431,9 +434,7 @@ const HOSTED_ONLY_REASON: &str = "Hosted patches need no local repair; re-run \
 /// Step 1's line when no patch artifact is missing: why there is nothing
 /// to download (no manifest, as in a vendored-only project, or an empty
 /// one), or that everything is on disk.
-fn format_nothing_missing(
-    manifest: Option<&socket_patch_core::manifest::schema::PatchManifest>,
-) -> String {
+fn format_nothing_missing(manifest: Option<&PatchManifest>) -> String {
     match manifest {
         None => "No manifest; no patch artifacts to download.".to_string(),
         Some(m) if m.patches.is_empty() => {
@@ -603,42 +604,57 @@ struct DownloadPass {
     offline_unrestored: Vec<(String, BlobFault)>,
 }
 
+/// Missing patched files and corrupt cached files, including originals.
+async fn check_blobs(
+    manifest: &PatchManifest,
+    blobs_path: &Path,
+) -> (HashSet<String>, HashSet<String>) {
+    (
+        get_missing_blobs(manifest, blobs_path).await,
+        get_corrupt_blobs(manifest, blobs_path).await,
+    )
+}
+
 /// Step 1's pass over the blobs to fetch (at least one): the `missing`
-/// `afterHash` blobs and the `corrupt` cached ones, both sorted. The
+/// `afterHash` blobs and the `corrupt` cached ones, sorted per group. The
 /// `--offline` errors, the `--dry-run` preview, or the download into
 /// `blobs_path` (a corrupt entry is replaced whole) and its result lines.
 async fn download_pass(
     args: &RepairArgs,
     client: &mut Option<ApiClient>,
-    missing: &[String],
-    corrupt: &[String],
+    missing: HashSet<String>,
+    corrupt: HashSet<String>,
     blobs_path: &Path,
 ) -> DownloadPass {
     let quiet = args.common.json || args.common.silent;
-    let wanted: Vec<String> = missing.iter().chain(corrupt).cloned().collect();
     let mut pass = DownloadPass {
-        wanted: wanted.len(),
+        wanted: missing.len() + corrupt.len(),
         ..DownloadPass::default()
     };
-    let faults = [(missing, BlobFault::Missing), (corrupt, BlobFault::Corrupt)];
-    if args.common.offline {
-        for (ids, fault) in faults {
+    let mut wanted = Vec::new();
+    for (ids, fault) in [(missing, BlobFault::Missing), (corrupt, BlobFault::Corrupt)] {
+        if ids.is_empty() {
+            continue;
+        }
+        let mut ids: Vec<_> = ids.into_iter().collect();
+        ids.sort_unstable();
+        if args.common.offline {
             // The run exits 1 over these, so they print even under
             // `--silent` (`--json` runs carry them in the envelope).
-            if !ids.is_empty() && !args.common.json {
-                eprintln!("{}", format_offline_error(ids, fault));
+            if !args.common.json {
+                eprintln!("{}", format_offline_error(&ids, fault));
             }
             pass.offline_unrestored
-                .extend(ids.iter().map(|id| (id.clone(), fault)));
-        }
-        return pass;
-    }
-    if !quiet {
-        for (ids, fault) in faults {
-            if !ids.is_empty() {
+                .extend(ids.into_iter().map(|id| (id, fault)));
+        } else {
+            if !quiet {
                 println!("{}", format_found(ids.len(), fault));
             }
+            wanted.extend(ids);
         }
+    }
+    if args.common.offline {
+        return pass;
     }
     if args.common.dry_run {
         if !quiet {
@@ -739,9 +755,9 @@ async fn repair_inner(
     // reports the missing ledger instead).
     let scoped_manifest = manifest.as_ref().map(|m| {
         if vendor_entries.is_empty() && vendor_references.is_empty() {
-            return std::borrow::Cow::Borrowed(m);
+            return Cow::Borrowed(m);
         }
-        let referenced_uuids: std::collections::HashSet<_> = vendor_references
+        let referenced_uuids: HashSet<_> = vendor_references
             .iter()
             .map(|(_, uuid, _)| uuid.as_str())
             .collect();
@@ -754,19 +770,9 @@ async fn repair_inner(
     // A blob that is on disk is not thereby usable: one whose bytes no
     // longer hash to its name (a `core.autocrlf` checkout, a truncated
     // file) fails every `apply`, so it is fetched again like a missing one.
-    let (missing_artifacts, corrupt_artifacts) = match &scoped_manifest {
-        None => (Vec::new(), Vec::new()),
-        Some(m) => {
-            let sorted = |set: std::collections::HashSet<String>| {
-                let mut ids: Vec<String> = set.into_iter().collect();
-                ids.sort();
-                ids
-            };
-            (
-                sorted(get_missing_blobs(m, &blobs_path).await),
-                sorted(get_corrupt_blobs(m, &blobs_path).await),
-            )
-        }
+    let (mut missing, mut corrupt) = match &scoped_manifest {
+        None => Default::default(),
+        Some(m) => check_blobs(m, &blobs_path).await,
     };
     // Step 0.5: blobs an older commit layout left under `.socket/blob/`.
     // What `.socket/blobs/` lacks (or holds corrupt) and that folder holds
@@ -786,12 +792,14 @@ async fn repair_inner(
     let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
     let from_legacy = match manifest.as_ref() {
         Some(m) if legacy_dir_exists(&legacy_dir).await => {
-            let mut wanted: Vec<String> = get_missing_blobs(m, &blobs_path)
-                .await
-                .into_iter()
-                .chain(get_corrupt_blobs(m, &blobs_path).await)
-                .collect();
-            wanted.sort();
+            // Only a narrowed selection left records unchecked above.
+            let mut wanted: Vec<_> = if matches!(scoped_manifest, Some(Cow::Owned(_))) {
+                let (all_missing, all_corrupt) = check_blobs(m, &blobs_path).await;
+                all_missing.into_iter().chain(all_corrupt).collect()
+            } else {
+                missing.iter().chain(&corrupt).cloned().collect()
+            };
+            wanted.sort_unstable();
             if args.common.dry_run {
                 legacy_blobs_available(&wanted, &legacy_dir).await
             } else {
@@ -802,12 +810,10 @@ async fn repair_inner(
     };
     // A dry run copied nothing: what it would copy is still neither a
     // download nor an offline failure.
-    let left = |ids: Vec<String>| -> Vec<String> {
-        ids.into_iter()
-            .filter(|id| !from_legacy.contains(id))
-            .collect()
-    };
-    let (missing_artifacts, corrupt_artifacts) = (left(missing_artifacts), left(corrupt_artifacts));
+    for hash in &from_legacy {
+        missing.remove(hash);
+        corrupt.remove(hash);
+    }
     if !from_legacy.is_empty() {
         let line = format_legacy_copy(from_legacy.len(), args.common.dry_run);
         if !quiet {
@@ -818,7 +824,8 @@ async fn repair_inner(
             line.trim_end_matches('.'),
         );
     }
-    let nothing_to_fetch = missing_artifacts.is_empty() && corrupt_artifacts.is_empty();
+    let corrupt_count = corrupt.len();
+    let nothing_to_fetch = missing.is_empty() && corrupt.is_empty();
     // Whether stdout already carries a line, so the blank separators
     // between sections never open the output (the offline errors go to
     // stderr).
@@ -833,14 +840,7 @@ async fn repair_inner(
         }
         DownloadPass::default()
     } else {
-        download_pass(
-            args,
-            client,
-            &missing_artifacts,
-            &corrupt_artifacts,
-            &blobs_path,
-        )
-        .await
+        download_pass(args, client, missing, corrupt, &blobs_path).await
     };
     let wanted_count = primary.wanted;
     downloaded_count += primary.downloaded;
@@ -1007,8 +1007,8 @@ async fn repair_inner(
         });
         // How many of the pass's blobs were on disk but corrupt (the human
         // path's "Found N corrupt blobs"); absent when none were.
-        if !corrupt_artifacts.is_empty() {
-            details["corrupt"] = corrupt_artifacts.len().into();
+        if corrupt_count > 0 {
+            details["corrupt"] = corrupt_count.into();
         }
         env.record(PatchEvent::artifact(action).with_details(details));
     }
@@ -1066,7 +1066,6 @@ mod tests {
 
     #[test]
     fn nothing_missing_line_says_why() {
-        use socket_patch_core::manifest::schema::PatchManifest;
         assert_eq!(
             format_nothing_missing(None),
             "No manifest; no patch artifacts to download."
