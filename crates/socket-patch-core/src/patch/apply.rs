@@ -800,6 +800,7 @@ async fn variant_installed_at(
     files: &HashMap<String, PatchFileInfo>,
     variants: &[(&str, &HashMap<String, PatchFileInfo>)],
 ) -> bool {
+    use crate::crawlers::types::Ecosystem;
     use crate::patch::jvm_jar::{self, RecordShape};
     if let RecordShape::Members { jar_leaf } = jvm_jar::classify(key, files) {
         for dir in jvm_jar::jar_copies(pkg_path, &jar_leaf) {
@@ -836,7 +837,7 @@ async fn variant_installed_at(
             let verify = verify_file_patch(&dir, name, info).await;
             if verify.status == VerifyStatus::HashMismatch
                 && variants.len() > 1
-                && key.starts_with("pkg:gem/")
+                && Ecosystem::from_purl(key) == Some(Ecosystem::Gem)
             {
                 if let Some(ruby) =
                     crate::patch::gem_ext::RubyRecord::beside(key, variants.iter().copied())

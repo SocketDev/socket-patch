@@ -1469,7 +1469,7 @@ async fn variant_is_installed(
     }
     if verified.status == VerifyStatus::HashMismatch
         && variants.len() > 1
-        && variant.starts_with("pkg:gem/")
+        && Ecosystem::from_purl(variant) == Some(Ecosystem::Gem)
     {
         let ruby = gem_ext::RubyRecord::beside(
             variant,

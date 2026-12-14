@@ -560,7 +560,10 @@ pub(crate) async fn filter_to_installed_releases(
             .find_map(|s| paths.get(&s.purl))
             .filter(|p| !p.is_empty())
             .map(|p| {
-                if base.starts_with("pkg:maven/") || base.starts_with("pkg:gem/") {
+                if matches!(
+                    Ecosystem::from_purl(&base),
+                    Some(Ecosystem::Maven | Ecosystem::Gem)
+                ) {
                     p.clone()
                 } else {
                     p[..1].to_vec()
@@ -619,7 +622,9 @@ pub(crate) async fn filter_to_installed_releases(
             .map(|(purl, files)| (purl.as_str(), files))
             .collect();
 
-        // Keep every variant present on disk.
+        // Keep every variant present on disk. Different gem platforms
+        // and Maven classifiers can coexist in the same installation,
+        // so several may match.
         let matched = select_installed_variants_any(&pkg_paths, &refs).await;
         if matched.is_empty() {
             // Installed, but no variant matches the on-disk bytes. Fall
