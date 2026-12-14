@@ -171,3 +171,6 @@ One line each. Moved from state/npm.md on 2026-11-26; search with git grep.
 - Agent `rollback --offline` does not read the before-blob from the legacy `.socket/blob/` folder; #2514 covers only `apply` and `repair`, and online rollback downloads it (10.9.9, 2026-12-08).
 - Mock artifact: agent `rollback` "Blob not found on server" when the patch-API mock lacks `/patches/blob/<hash>`; not a product bug (2026-12-09).
 - Agent-mode `scan` / `get` write no `.socket/blobs/`; blobs are fetched on demand and `apply --offline` needs `repair` first (fetch_stage.rs; v5.2.0 too) (run 81).
+- Hosted / vendored rescan without paid access (token without paid, or the proxy) over a kept paid patch (b8f8cdf, #2600): the pin / ledger stay and `vex` attests, but hosted prints "not entitled" + "1 vulnerability left to patch" and vendored "No patches selected". Known and deferred, #2600 "Not covered" item 6 (2026-12-14).
+- Mock artifact: hosted `npm ci` EINTEGRITY when the mock's tarball gzip header carries the current time (each request differs); build the tarball with `mtime=0` (2026-12-14).
+- `npm audit signatures` can't run in the sandbox (sigstore TUF host blocked): blocked, not a product result (2026-12-14).
