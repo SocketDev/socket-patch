@@ -7232,6 +7232,75 @@ impl<'a> RubyRecord<'a> {
             .min_by_key(|(other, _)| *other)
             .map(|(key, files)| RubyRecord { key, files })
     }
+
+    /// A source build can replace the very file used to identify a platform
+    /// distribution. The marker and the original binaries identify it even
+    /// after a local edit. Checking the current bytes at undo time prevents
+    /// a fallback to the source build from overwriting that edit.
+    pub async fn matches_graft(
+        self,
+        pkg_path: &Path,
+        key: &str,
+        files: &HashMap<String, PatchFileInfo>,
+        verified: &crate::patch::apply::VerifyResult,
+    ) -> bool {
+        let Some(current) = verified.current_hash.as_deref() else {
+            return false;
+        };
+        let gem = InstalledGem::at(pkg_path).await;
+        if !gem.brings_own_build(key, files) {
+            return false;
+        }
+        let scope = gem.scope(self.key, self.files);
+        let Some(copy) = gem.copy else {
+            return false;
+        };
+        let rel = normalize_file_path(&verified.file);
+        let same_source = self.files.iter().any(|(file, source)| {
+            normalize_file_path(file) == rel
+                && source.after_hash.eq_ignore_ascii_case(current)
+                && files.get(&verified.file).is_some_and(|own| {
+                    !own.before_hash.is_empty()
+                        && own.before_hash.eq_ignore_ascii_case(&source.before_hash)
+                })
+        });
+        let (rel, ruby, own) = (rel.to_owned(), self.files.clone(), files.clone());
+        crate::utils::fs::run_blocking(move || {
+            let Some(marker) = read_marker_sync(&copy.gem_dir) else {
+                return false;
+            };
+            if !marker.grafted
+                || marker.sources.is_empty()
+                || !(marker.lib_artifacts.contains_key(&rel)
+                    || (same_source && marker.sources.contains_key(&rel)))
+                || scope.precompiled.is_none()
+                || scope.builds_extensions
+                || !marker.ext_artifacts.is_empty()
+                || marker.lib_artifacts.is_empty()
+                || !marker_sources_match(&marker, &scope, &ruby)
+            {
+                return false;
+            }
+            let backup = copy.gem_dir.join(BACKUP_DIR);
+            if refuse_link(&backup, "a backup this tool made").is_err() {
+                return false;
+            }
+            let Some(info) = read_backup_info(&backup).filter(|info| info.grafted) else {
+                return false;
+            };
+            marker.lib_artifacts.keys().all(|lib| {
+                is_safe_relative_subpath(lib)
+                    && info.lib_files.contains(lib)
+                    && own.iter().any(|(file, entry)| {
+                        normalize_file_path(file) == lib
+                            && !entry.is_permissions_only()
+                            && compute_file_git_sha256_sync(&backup.join("lib").join(lib))
+                                .is_ok_and(|hash| hash.eq_ignore_ascii_case(&entry.before_hash))
+                    })
+            })
+        })
+        .await
+    }
 }
 
 /// Which command undoes the ruby gem's record ([`ruby_build_to_undo`]).
@@ -7251,10 +7320,10 @@ enum UndoFor {
 struct RubyBuildUndo {
     /// The files of the ruby gem's record that are undone, as `rollback`
     /// undoes them on the copy ([`rollback_files`]): those the copy's own
-    /// record does not list.
+    /// record does not list or patches differently.
     ruby_files: HashMap<String, PatchFileInfo>,
     /// The files of the copy's own record (its keys, sorted) that the undo
-    /// rewrites: the binaries the build replaced.
+    /// rewrites: replaced binaries and shared sources with different fixes.
     rewritten: Vec<String>,
 }
 
@@ -7304,6 +7373,15 @@ async fn rolls_back_whole(
     true
 }
 
+fn graft_still_installed(copy: &GemCopy, marker: &BuildMarker, lib: &str) -> bool {
+    marker.grafted
+        && is_safe_relative_subpath(lib)
+        && marker.lib_artifacts.get(lib).is_some_and(|expected| {
+            compute_file_git_sha256_sync(&copy.gem_dir.join(lib))
+                .is_ok_and(|actual| actual.eq_ignore_ascii_case(expected))
+        })
+}
+
 /// On a precompiled `copy` whose own record is `files`: the undo of the
 /// ruby gem's record `ruby`, when the copy holds a build made for that
 /// record and undoing it leaves the copy ready for `files`.
@@ -7318,9 +7396,9 @@ async fn rolls_back_whole(
 /// take over is then undone: the build inputs it added are removed
 /// ([`rollback_files`]), a file it changed that `files` does not list is
 /// restored, and the prebuilt binaries come back from the backup
-/// ([`restore_backup`]). A file both records list stays as it is, for
-/// `files` to be checked against: no before blob is read for it, and a
-/// project that only ever ran `apply` stores none.
+/// ([`restore_backup`]). When both records write the same content, that
+/// file stays as it is. A different fix of the same input first restores
+/// the original from a verified before blob.
 ///
 /// `None`, and nothing is undone, unless all of this holds:
 ///
@@ -7367,7 +7445,7 @@ async fn ruby_build_to_undo(
         }
         let mut rewritten = Vec::new();
         for lib in &info.lib_files {
-            if !is_safe_relative_subpath(lib) {
+            if !graft_still_installed(&c, &marker, lib) {
                 return None;
             }
             let listed = own.iter().find(|(file, entry)| {
@@ -7389,14 +7467,24 @@ async fn ruby_build_to_undo(
         Some(rewritten)
     })
     .await?;
-    rewritten.sort();
-    // A file both records list is the platform record's from here on.
     let mut ruby_files = rollback_files(pkg_path, ruby.key, ruby.files).await;
-    ruby_files.retain(|key, _| {
-        !files.iter().any(|(file, entry)| {
+    ruby_files.retain(|key, source| {
+        let Some((file, own)) = files.iter().find(|(file, entry)| {
             !entry.is_permissions_only() && normalize_file_path(file) == normalize_file_path(key)
-        })
+        }) else {
+            return true;
+        };
+        // A different fix of the same source needs its original back.
+        if !source.before_hash.is_empty()
+            && source.before_hash.eq_ignore_ascii_case(&own.before_hash)
+            && !source.after_hash.eq_ignore_ascii_case(&own.after_hash)
+        {
+            rewritten.push(file.clone());
+            return true;
+        }
+        false
     });
+    rewritten.sort();
     if !rolls_back_whole(scope, ruby.key, pkg_path, &ruby_files, blobs_path).await {
         return None;
     }
@@ -7497,6 +7585,7 @@ async fn replaced_binaries(
         // Putting the backup back writes every file it lists
         // ([`restore_backup`]): each must be a file of the record, and
         // hold content the record knows.
+        let marker = read_marker_sync(&copy.gem_dir);
         let mut replaced = Vec::new();
         for lib in &info.lib_files {
             let listed = files.iter().find(|(file, entry)| {
@@ -7509,6 +7598,12 @@ async fn replaced_binaries(
                 return Ok(Vec::new());
             }
             if holds_known_content(&copy.gem_dir.join(lib), entry)? == Some(false) {
+                if !marker
+                    .as_ref()
+                    .is_some_and(|m| graft_still_installed(&copy, m, lib))
+                {
+                    return Ok(Vec::new());
+                }
                 replaced.push(file.clone());
             }
         }
@@ -11430,6 +11525,108 @@ mod tests {
             let found = RubyRecord::beside(OWN_PURL, records(&both));
             assert_eq!(found.map(|record| record.key), Some("pkg:gem/a@1"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_verified_build_identifies_its_platform_when_the_binary_is_the_only_changed_file() {
+        use crate::patch::apply::select_installed_variants;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (mut own, _) = own_build_record(&blobs);
+        let ruby = ruby_build_record(&blobs);
+        let copy = copy_built_for_the_ruby_record(tmp.path(), &ruby);
+        std::fs::remove_file(copy.gem_dir.join("lib/a/3.3/a.bundle")).unwrap();
+        own.retain(|file, _| file == GRAFTED);
+        let both = [(RUBY_PURL, &ruby), (OWN_PURL, &own)];
+        assert_eq!(select_installed_variants(&copy.gem_dir, &both).await, [1]);
+        let backup = copy.gem_dir.join(BACKUP_DIR).join("lib").join(GRAFTED);
+        std::fs::write(&backup, b"another prebuild").unwrap();
+        assert_eq!(select_installed_variants(&copy.gem_dir, &both).await, [0]);
+        std::fs::write(&backup, PREBUILT).unwrap();
+        std::fs::write(copy.gem_dir.join(GRAFTED), b"locally changed").unwrap();
+        assert_eq!(select_installed_variants(&copy.gem_dir, &both).await, [1]);
+        let applied = apply_beside(&copy, &own, Some(&ruby), &blobs, false).await;
+        assert!(!applied.result.success);
+        assert_eq!(
+            std::fs::read(copy.gem_dir.join(GRAFTED)).unwrap(),
+            b"locally changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_binary_edit_survives_platform_apply_and_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (own, patched) = own_build_record(&blobs);
+        let ruby = ruby_build_record(&blobs);
+        let copy = copy_built_for_the_ruby_record(tmp.path(), &ruby);
+        let legacy =
+            copy_with_a_build_over_the_records_binary(&tmp.path().join("legacy"), &own, &patched);
+        for (copy, source) in [(&copy, Some(&ruby)), (&legacy, None)] {
+            let binary = copy.gem_dir.join(GRAFTED);
+            std::fs::write(&binary, b"local edit").unwrap();
+            if let Some(files) = source {
+                let mut shifted = own.clone();
+                shifted.get_mut("ext/a/a.c").unwrap().after_hash =
+                    compute_git_sha256_from_bytes(b"int a = 2;");
+                let both = [(RUBY_PURL, files), (OWN_PURL, &shifted)];
+                let selected =
+                    crate::patch::apply::select_installed_variants(&copy.gem_dir, &both).await;
+                assert_eq!(selected, [1]);
+            }
+            let result = apply_beside(copy, &own, source, &blobs, false).await;
+            assert!(!result.result.success);
+            assert_eq!(std::fs::read(&binary).unwrap(), b"local edit");
+            let rolled = rollback_gem_patch(
+                crate::utils::repo_root::ReadScope::Workspace,
+                OWN_PURL,
+                &copy.gem_dir,
+                &own,
+                &blobs,
+                false,
+                source.map(|files| RubyRecord {
+                    key: RUBY_PURL,
+                    files,
+                }),
+            )
+            .await;
+            assert!(!rolled.success);
+            assert_eq!(std::fs::read(&binary).unwrap(), b"local edit");
+            assert!(copy.gem_dir.join(BACKUP_DIR).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_under_a_new_platform_fix_restores_the_shared_source() {
+        use crate::patch::apply::select_installed_variants;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let (mut own, _) = own_build_record(&blobs);
+        let ruby = ruby_build_record(&blobs);
+        let copy = copy_built_for_the_ruby_record(tmp.path(), &ruby);
+        let source = "ext/a/a.c";
+        own.get_mut(source).unwrap().after_hash = compute_git_sha256_from_bytes(b"int a = 2;");
+        let both = [(RUBY_PURL, &ruby), (OWN_PURL, &own)];
+        assert_eq!(select_installed_variants(&copy.gem_dir, &both).await, [1]);
+        let rolled = rollback_gem_patch(
+            crate::utils::repo_root::ReadScope::Workspace,
+            OWN_PURL,
+            &copy.gem_dir,
+            &own,
+            &blobs,
+            false,
+            Some(RubyRecord {
+                key: RUBY_PURL,
+                files: &ruby,
+            }),
+        )
+        .await;
+        assert!(rolled.success, "{:?}", rolled.error);
+        assert_eq!(std::fs::read(copy.gem_dir.join(source)).unwrap(), b"int a;");
+        assert_eq!(std::fs::read(copy.gem_dir.join(GRAFTED)).unwrap(), PREBUILT);
+        assert_ruby_record_undone(&copy);
     }
 
     /// A precompiled copy patched through the ruby gem's record, then

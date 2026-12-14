@@ -1467,6 +1467,26 @@ async fn variant_is_installed(
     if variant_matches_installed(Some(&verified.status)) {
         return true;
     }
+    if verified.status == VerifyStatus::HashMismatch
+        && variants.len() > 1
+        && variant.starts_with("pkg:gem/")
+    {
+        let ruby = gem_ext::RubyRecord::beside(
+            variant,
+            variants.iter().filter_map(|key| {
+                let record = earlier.manifest.patches.get(key)?;
+                Some((key.as_str(), &record.files))
+            }),
+        );
+        if let Some(ruby) = ruby {
+            if ruby
+                .matches_graft(pkg_path, variant, telling, &verified)
+                .await
+            {
+                return true;
+            }
+        }
+    }
     if !matches!(
         earlier.policy,
         MismatchPolicy::SocketContent | MismatchPolicy::Warn
