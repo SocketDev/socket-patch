@@ -2178,6 +2178,59 @@ mod tests {
         }
     }
 
+    /// #2781: the line the rewriter added for a transitive gem is still its
+    /// own after the two edits that get it past RuboCop's default
+    /// `Layout/LineLength` (a `# rubocop:disable` after the marker, and the
+    /// call wrapped by `rubocop -a`): the unwind removes the whole line,
+    /// not only its `source:` option, which would leave the gem behind as
+    /// an exact pin the user never wrote.
+    #[test]
+    fn rewriter_added_line_restores_after_a_linter_fix_edited_it() {
+        use crate::patch::redirect::rewrite_registry_redirect;
+        let client = super::super::UpstreamClient::new(true);
+        let ctx = ctx_with(&client);
+        let lock = "GEM\n  remote: https://rubygems.org/\n  specs:\n    puma (6.0.0)\n      \
+                    rails (>= 7)\n    rails (7.0.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  puma\n\n\
+                    BUNDLED WITH\n   2.5.23\n";
+        let lf = "source \"https://rubygems.org\"\n\ngem \"puma\"\n";
+        for original in [lf.to_string(), lf.replace('\n', "\r\n")] {
+            let eol = if original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let files = BTreeMap::from([
+                ("Gemfile".to_string(), original.clone()),
+                ("Gemfile.lock".to_string(), lock.to_string()),
+            ]);
+            let written = rewrite_registry_redirect(&files, &[rails_override()]).files["Gemfile"]
+                .clone();
+            let line = declarations::added_line("rails", "7.0.0", IDX);
+            assert!(written.contains(&line), "{written:?}");
+            let marker = declarations::ADDED_LINE_MARKER;
+            for edit in [
+                format!("{line} # rubocop:disable Layout/LineLength"),
+                format!(
+                    "gem 'rails', '7.0.0',{eol}    source: '{IDX}',{eol}    require: false {marker}"
+                ),
+            ] {
+                let gemfile = written.replace(&line, &edit);
+                let wired = find_wiring(&gemfile, &gem(), "Gemfile", &ctx)
+                    .unwrap()
+                    .expect("the edited line is found");
+                assert!(
+                    matches!(wired, Wired::AddedLine(_)),
+                    "the edited line must still be recognized as added: {gemfile:?}"
+                );
+                assert_eq!(
+                    unwire_manifest(&gemfile, &wired, &gem(), &Decl::Transitive),
+                    original,
+                    "from {gemfile:?}"
+                );
+            }
+        }
+    }
+
     /// B2 / RE-D5: a hosted pin of a DIRECT gem unwinds to the pre-scan
     /// pair byte for byte, in every form the declaration is written in:
     /// the appended option goes, and the lock's entry keeps the requirement

@@ -1351,6 +1351,89 @@ mod tests {
         assert!(!is_added_line(&text, &one(&text)));
     }
 
+    /// #2781: an added line stays the rewriter's own after the edits that
+    /// get it past a line-length linter: more comment text after the
+    /// marker, and the call wrapped over several lines. Removing it takes
+    /// every line of the call and gives the file back byte for byte,
+    /// beside another added line and in either order of removal.
+    #[test]
+    fn an_added_line_a_linter_fix_edited_round_trips() {
+        let plain = added_line("parser", "3.3.14.0", URL);
+        let other = added_line("rainbow", "3.1.1", URL);
+        let wrapped = format!(
+            "gem 'parser', '3.3.14.0',\n    source: '{URL}',\n    require: false {ADDED_LINE_MARKER}"
+        );
+        let edits = [
+            format!("{plain} # rubocop:disable Layout/LineLength"),
+            format!("{plain}\t# rubocop:disable Layout/LineLength"),
+            wrapped.clone(),
+            format!("{wrapped} # rubocop:disable Layout/LineLength"),
+            format!(
+                "gem(\n  'parser',\n  '3.3.14.0',\n  source: '{URL}',\n  require: false\n) {ADDED_LINE_MARKER}"
+            ),
+            format!(
+                "gem 'parser', '3.3.14.0', \\\n  source: '{URL}', require: false {ADDED_LINE_MARKER}"
+            ),
+        ];
+        for original in [
+            "source \"https://rubygems.org\"\n\ngem \"sinatra\"\n",
+            "source \"https://rubygems.org\"\n\ngem \"sinatra\"",
+            "source \"https://rubygems.org\"\r\n\r\ngem \"sinatra\"\r\n",
+            "source \"https://rubygems.org\"\r\n\r\ngem \"sinatra\"",
+            "gem \"sinatra\"\n\n",
+        ] {
+            let eol = if original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            for edit in &edits {
+                let edit = edit.replace('\n', eol);
+                for names in [vec!["parser"], vec!["parser", "rainbow"], vec!["rainbow", "parser"]] {
+                    // What the rewriter wrote, then the linter fix.
+                    let mut written = original.to_string();
+                    for name in &names {
+                        let line = if *name == "parser" { &plain } else { &other };
+                        written = append_line(&written, line);
+                    }
+                    let edited = written.replace(&plain, &edit);
+                    assert_ne!(edited, written);
+                    for order in [names.clone(), names.iter().rev().copied().collect()] {
+                        let mut text = edited.clone();
+                        for name in order {
+                            let decls = declarations(&text);
+                            let decl = decls.of(name).next().unwrap().clone();
+                            assert!(is_added_line(&text, &decl), "{name} in {text:?}");
+                            text = without_added_line(&text, &decl);
+                        }
+                        assert_eq!(text, original, "from {edited:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Only a marker comment right after the call's end makes an added
+    /// line: the marker's text later in a comment, as the start of a longer
+    /// word, on a line of its own or in the middle of a wrapped call does
+    /// not, and neither does a call that shares its first line with code.
+    #[test]
+    fn a_line_without_the_marker_after_its_call_is_not_an_added_line() {
+        let call = format!("gem \"rack\", \"1.0.0\"{}", source_option(URL));
+        for text in [
+            format!("{call}\n"),
+            format!("{call} # see {ADDED_LINE_MARKER}\n"),
+            format!("{call} {ADDED_LINE_MARKER}s\n"),
+            format!("{call}\n{ADDED_LINE_MARKER}\n"),
+            format!(
+                "gem \"rack\", \"1.0.0\", {ADDED_LINE_MARKER}\n  source: \"{URL}\"\n"
+            ),
+            format!("x = 1; {call} {ADDED_LINE_MARKER}\n"),
+        ] {
+            assert!(!is_added_line(&text, &one(&text)), "{text:?}");
+        }
+    }
+
     /// Only a block-less `source` call outside every construct is a
     /// top-level source; a literal url written twice (a trailing slash
     /// apart) counts once, a computed one counts.
