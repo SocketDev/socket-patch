@@ -530,7 +530,13 @@ pub(crate) async fn filter_to_installed_releases(
     // splits them by ecosystem, so no filter is needed.
     let partitioned = partition_purls(&all_qualified, None);
     // Different installs can hold different classifiers or gem platforms.
-    let paths = find_all_packages_for_rollback(&partitioned, crawler_options, true).await;
+    let mut paths = find_all_packages_for_rollback(&partitioned, crawler_options, true).await;
+    // Rollback also finds stale copies. Narrow patches to the copies this
+    // project can load, as apply does, retaining qualified keys here.
+    crate::ecosystem_dispatch::boxed(|| {
+        crate::ecosystem_dispatch::retain_bundler_loaded_gem_copies(&mut paths, crawler_options)
+    })
+    .await;
 
     // Every installed base's variant views, fetched concurrently (at most
     // `api_concurrency` in flight) in the order the loop below consumes

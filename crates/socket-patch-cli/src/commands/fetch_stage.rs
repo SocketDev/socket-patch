@@ -69,7 +69,12 @@ impl StagedSources {
         }
         if self._stage.is_none() {
             let socket_dir = common.socket_dir();
-            let (stage, blobs) = stage_overlay(&socket_dir).await?;
+            // The ordinary patch sources are already staged. If there is
+            // nowhere to put optional originals, the affected copy reports
+            // the missing blob at undo time and other patches still run.
+            let Ok((stage, blobs)) = stage_overlay(&socket_dir).await else {
+                return Ok(());
+            };
             let legacy_dir = socket_dir.join(LEGACY_BLOBS_DIR);
             if legacy_dir_exists(&legacy_dir).await {
                 mirror_legacy(&legacy_dir, &blobs).await;

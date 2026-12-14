@@ -3866,12 +3866,17 @@ pub(crate) async fn rollback_patches_inner(
             continue;
         }
         let base = strip_purl_qualifiers(key);
-        let records = filtered_manifest
+        // Attribute the build against the same manifest as the rollback
+        // below. Only then check whether that record was selected.
+        let records = manifest
             .patches
             .iter()
             .filter(|(other, _)| strip_purl_qualifiers(other) == base)
             .map(|(other, record)| (other.as_str(), &record.files));
-        if let Some(ruby) = RubyRecord::for_graft(&target.dir, key, records).await {
+        if let Some(ruby) = RubyRecord::for_graft(&target.dir, key, records)
+            .await
+            .filter(|ruby| filtered_manifest.patches.contains_key(ruby.key))
+        {
             let missing = ruby
                 .missing_before_blobs(
                     &target.dir,

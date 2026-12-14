@@ -1475,9 +1475,14 @@ from a verified before blob. The manifest retains the source record for other co
 Rolling back both records also undoes the source build. Rolling back only the platform
 record leaves the other record's build alone.
 
-The build marker identifies the source record by the patched hashes of its native inputs,
-even when both an unqualified gem and an explicit `?platform=ruby` record exist. The marker
-must match the installed binaries before either command can put them back. A missing or
+The build marker records the patched hashes of the native inputs. When several records
+match, including an unqualified gem and an explicit `?platform=ruby` record, the installed
+changes to other files identify the source record. If no single record accounts for them,
+both commands keep the build. A platform record that supplies every native input and
+accounts for the installed changes can repair its own build. A platform record that lacks
+binaries for some Ruby versions rolls back its own source build normally.
+
+The marker must match the installed binaries before either command can put them back. A missing or
 unreadable marker leaves unknown binary contents alone, even with a verified backup.
 Each backed-up binary the platform record lists must match a hash the record accepts.
 Rollback requires the original hash. Other libraries return to their shipped contents.
@@ -1485,7 +1490,9 @@ Rollback requires the original hash. Other libraries return to their shipped con
 The remaining files must pass a dry run. Both commands fetch any missing original blobs
 needed to undo the source patch when online. Apply keeps its downloads in a temporary
 directory. If an original is unavailable or damaged, the source build and its backup stay
-in place. Neither command falls back to restoring just the binaries.
+in place. A failure to stage an original leaves other packages free to apply. For a missing
+original, rerun `socket-patch apply` online or use `socket-patch repair`. Neither command
+falls back to restoring just the binaries of an identified source record.
 
 A dry run previews these writes. An interrupted restore reports
 `native_extension_restore_failed`. If the build cannot be restored, save local changes

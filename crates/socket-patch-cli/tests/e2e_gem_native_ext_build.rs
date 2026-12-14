@@ -3094,12 +3094,85 @@ fn a_platform_only_or_missing_original_rollback_preserves_the_entire_source_buil
             }
             let (code, stdout, stderr) = ruby.run(&proj, &args, &[]);
             assert_ne!(code, 0, "{args:?}: {stdout} {stderr}");
+            if command == "apply" {
+                for message in [
+                    "original blob",
+                    "socket-patch repair",
+                    "bundle pristine",
+                    "gem pristine",
+                ] {
+                    assert!(stdout.contains(message), "{args:?}: {stdout} {stderr}");
+                }
+            }
             assert_tree(&proj.join("vendor"), &built, "the complete build is kept");
         }
     }
     std::fs::write(original, LIB_RB).unwrap();
     let (code, stdout, stderr) = ruby.run(&proj, &["apply", "--json", "--offline"], &[]);
     assert_eq!(code, 0, "restored original: {stdout} {stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_gem_staging_does_not_stop_an_independent_patch() {
+    use std::os::unix::fs::PermissionsExt;
+    let extra = [("lib/sp_native.rb", Some(LIB_RB), "# patched\n")];
+    let (_tmp, proj, gem, ruby, _) = precompiled_copy_under_both_records(&extra, "read-only stage");
+    let socket = proj.join(".socket");
+    std::fs::remove_file(socket.join("blobs").join(git_sha256(LIB_RB.as_bytes()))).unwrap();
+    let home = gem.parent().unwrap().parent().unwrap();
+    let side = home.join("gems/side-1.0.0/lib");
+    std::fs::create_dir_all(&side).unwrap();
+    std::fs::write(side.join("side.rb"), "# original\n").unwrap();
+    std::fs::write(
+        home.join("specifications/side-1.0.0.gemspec"),
+        "Gem::Specification.new do |s|\n  s.name = 'side'\n  s.version = '1.0.0'\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Gemfile"),
+        "source 'https://rubygems.org'\ngem 'sp_native'\ngem 'side'\n",
+    )
+    .unwrap();
+    let path = socket.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut sibling = manifest["patches"][format!("{PURL}?platform=ruby")].clone();
+    sibling["uuid"] = serde_json::json!("39963996-3996-4996-8996-399639963996");
+    let after = git_sha256(b"# fixed\n");
+    write_blob(&socket, &after, b"# fixed\n");
+    sibling["files"] = serde_json::json!({"lib/side.rb": {
+        "beforeHash": git_sha256(b"# original\n"), "afterHash": after
+    }});
+    manifest["patches"]["pkg:gem/side@1.0.0"] = sibling;
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let built = walk_files(&proj.join("vendor"));
+    // Allow lock acquisition while denying new staging directories.
+    std::fs::File::create(socket.join("apply.lock")).unwrap();
+    let permissions = std::fs::metadata(&socket).unwrap().permissions();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (code, stdout, stderr) = ruby.run(
+        &proj,
+        &[
+            "apply",
+            "--json",
+            "--dry-run",
+            "--proxy-url",
+            "http://127.0.0.1:0",
+        ],
+        &[("TMPDIR", path.to_str().unwrap())],
+    );
+    std::fs::set_permissions(&socket, permissions).unwrap();
+    assert_ne!(code, 0, "{stdout} {stderr}");
+    let response = parse_json_envelope(&stdout);
+    assert!(
+        response["events"].as_array().unwrap().iter().any(|event| {
+            event["purl"] == "pkg:gem/side@1.0.0" && event["action"] == "verified"
+        }),
+        "{stdout} {stderr}"
+    );
+    assert!(stdout.contains("original blob"), "{stdout}");
+    assert_tree(&proj.join("vendor"), &built, "the preview changed no files");
 }
 
 #[cfg(unix)]
@@ -3124,12 +3197,30 @@ async fn switching_or_rolling_back_fetches_only_the_source_original_the_copy_nee
         )];
         let (_tmp, proj, gem_dir, ruby, _) =
             precompiled_copy_under_both_records(&source_only, command);
+        // The unqualified sibling has identical native inputs but did not
+        // patch the Ruby file. It was never the owner of this build.
+        let path = proj.join(".socket/manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let source_key = format!("{PURL}?platform=ruby");
+        let platform_key = format!("{PURL}?platform=x86_64-linux");
+        let mut sibling = manifest["patches"][&source_key].clone();
+        sibling["uuid"] = serde_json::json!("39963996-3996-4996-8996-399639963996");
+        sibling["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lib/sp_native.rb");
+        manifest["patches"][PURL] = sibling;
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         let original = proj.join(".socket/blobs").join(&hash);
         std::fs::remove_file(&original).unwrap();
         let built = walk_files(&proj.join("vendor"));
         let uri = mock.uri();
         for preview in [true, false] {
             let mut args = vec![command, "--json", "--proxy-url", uri.as_str()];
+            if command == "rollback" {
+                args.extend([source_key.as_str(), platform_key.as_str()]);
+            }
             if preview {
                 args.push("--dry-run");
             }
