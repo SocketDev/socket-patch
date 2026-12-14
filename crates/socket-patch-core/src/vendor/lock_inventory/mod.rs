@@ -444,8 +444,15 @@ mod architecture_tests {
         "hosted_patch_uuid",
     ];
 
+    // Some readers have test-only imports and helpers before the entry
+    // model. Stop at the test module so those do not hide production code.
+    fn before_tests(src: &str) -> &str {
+        src.split_once("\nmod tests {")
+            .map_or(src, |(prod, _)| prod)
+    }
+
     fn check(name: &str, src: &str) {
-        let prod = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let prod = before_tests(src);
         let fs_at = prod.find(FILE_SELECTION);
         let view_at = prod.find(REGISTRY_VIEW);
         if let (Some(f), Some(v)) = (fs_at, view_at) {
@@ -479,6 +486,15 @@ mod architecture_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "the entry-model section uses `std::fs`")]
+    fn a_test_only_import_does_not_hide_io_in_the_entry_model() {
+        check(
+            "example.rs",
+            "#[cfg(test)]\nuse std::path::Path;\nfn read() { std::fs::read(path); }\n",
+        );
     }
 
     #[test]
@@ -538,7 +554,7 @@ mod architecture_tests {
     /// The impure needles used inside `// ── pure reader ──` regions of
     /// `text`'s production part.
     fn pure_reader_violations(text: &str) -> Vec<&'static str> {
-        let prod = text.split("#[cfg(test)]").next().unwrap_or_default();
+        let prod = before_tests(text);
         let mut found = Vec::new();
         let mut rest = prod;
         while let Some(at) = rest.find(PURE_READER) {
