@@ -2614,42 +2614,24 @@ fn rewrite_cargo_with(
         // 3. Validate the whole config before committing any of the
         // plans. A dotted key or inline table can already supply the
         // requested registry even though it has no [registries.…] header.
-        let defines_registry = |text: &str| {
-            toml_edit::Document::parse(crate::formats::text::strip_bom(text))
-                .map(|doc| {
-                    doc.get("registries")
-                        .and_then(|registries| registries.get(&reg))
-                        .and_then(|table| table.get("index"))
-                        .and_then(toml_edit::Item::as_str)
-                        == Some(index_url)
-                })
-                .ok()
-        };
-        let mut config_plan = plan_cargo_config(&cargo_config, cargo_config_key, &reg, index_url);
-        let proposed = config_plan
-            .as_ref()
-            .map_or(cargo_config.as_str(), |plan| plan.content.as_str());
-        if defines_registry(proposed) != Some(true) {
-            match defines_registry(&cargo_config) {
-                Some(true) => config_plan = None,
-                current => {
-                    // Parser errors can quote token-bearing configuration.
-                    let reason = if current.is_none() {
-                        "is invalid TOML. Fix the configuration"
-                    } else {
-                        "conflicts with the requested index. Check existing definitions and expand inline or dotted registries"
-                    };
-                    result.warnings.push(RewriteWarning {
-                        code: "redirect_cargo_config_conflict".into(),
-                        detail: format!(
-                            "{cargo_config_key} {reason} before adding [registries.{reg}]. Nothing rewritten for {}@{}",
-                            dep.name, dep.version
-                        ),
-                    });
-                    continue;
-                }
+        let config_plan = match checked_cargo_config(
+            &cargo_config,
+            cargo_config_key,
+            &reg,
+            index_url,
+        ) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                result.warnings.push(RewriteWarning {
+                    code: CARGO_CONFIG_CONFLICT.into(),
+                    detail: format!(
+                        "{}@{}: {cargo_config_key} {reason} [registries.{reg}]. Nothing rewritten for this crate",
+                        dep.name, dep.version
+                    ),
+                });
+                continue;
             }
-        }
+        };
 
         // In a Bazel workspace, a rules_rust hub that reads these files
         // and not the config would fail on the pin, and `bazel build` with
@@ -4767,6 +4749,50 @@ fn plan_cargo_toml(
 struct CargoConfigPlan {
     content: String,
     edit: FileEdit,
+}
+
+/// A per-crate refusal. The detail starts with the crate and version.
+pub const CARGO_CONFIG_CONFLICT: &str = "redirect_cargo_config_conflict";
+
+fn checked_cargo_config(
+    config: &str,
+    config_key: &str,
+    reg: &str,
+    index_url: &str,
+) -> Result<Option<CargoConfigPlan>, &'static str> {
+    use crate::formats::text::strip_bom;
+    // Never include a TOML diagnostic in a warning. It can quote an index
+    // containing a token, including when a later section is malformed.
+    let doc = toml_edit::Document::parse(strip_bom(config))
+        .map_err(|_| "is invalid TOML. Fix the configuration before using")?;
+    let existing = doc.get("registries").and_then(|table| table.get(reg));
+    let matches = |entry: &toml_edit::Item| {
+        entry.get("index").and_then(toml_edit::Item::as_str) == Some(index_url)
+    };
+    if existing.is_some_and(matches) {
+        return Ok(None);
+    }
+    let conflict = "conflicts with the requested index for";
+    // Only a simple header block can be regenerated. A different index
+    // inside an inline declaration or beside user settings must survive.
+    if existing.is_some_and(|item| {
+        !item.as_table().is_some_and(|table| {
+            !table.is_implicit() && !table.is_dotted() && table.iter().all(|(k, _)| k == "index")
+        })
+    }) {
+        return Err(conflict);
+    }
+    let plan = plan_cargo_config(config, config_key, reg, index_url).ok_or(conflict)?;
+    if !toml_edit::Document::parse(strip_bom(&plan.content)).is_ok_and(|doc| {
+        doc.get("registries")
+            .and_then(|table| table.get(reg))
+            .is_some_and(matches)
+    }) {
+        return Err(
+            "has a registries table that cannot take a new section. Expand the table before adding",
+        );
+    }
+    Ok(Some(plan))
 }
 
 /// Plan the managed `[registries.socket-patch-<uuid>]` block. `None` when a
@@ -22879,6 +22905,40 @@ mod tests {
         assert!(result.files.is_empty() && result.edits.is_empty());
         assert!(result.confirmed_cargo_uuids.is_empty());
         assert_eq!(result.warnings[0].code, "redirect_cargo_config_conflict");
+        assert!(result.warnings[0]
+            .detail
+            .contains("cannot take a new section"));
+    }
+
+    #[test]
+    fn cargo_invalid_config_does_not_confirm_a_previous_pin_or_quote_the_index() {
+        let mut files = cargo_files(
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nserde='1.0.190'\n",
+        );
+        let first = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        assert!(first.confirmed_cargo_uuids.contains(CARGO_UUID));
+        files.extend(first.files);
+        let key = ".cargo/config.toml";
+        files.get_mut(key).unwrap().push_str("\n[build\n");
+        let refused = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        assert!(refused.files.is_empty() && refused.edits.is_empty());
+        assert!(refused.confirmed_cargo_uuids.is_empty());
+        let warning = &refused.warnings[0];
+        assert_eq!(warning.code, CARGO_CONFIG_CONFLICT);
+        assert!(warning.detail.starts_with("serde@1.0.190:"));
+        assert!(warning.detail.contains("invalid TOML"));
+        assert!(!warning.detail.contains(&cargo_index_url()));
+
+        files.insert(
+            key.into(),
+            format!("registries.{}.index = 'private-index'\n", cargo_reg()),
+        );
+        let refused = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+        assert!(refused.files.is_empty() && refused.confirmed_cargo_uuids.is_empty());
+        assert!(refused.warnings[0]
+            .detail
+            .contains("conflicts with the requested index"));
+        assert!(!refused.warnings[0].detail.contains("private-index"));
     }
 
     #[test]
@@ -40150,6 +40210,15 @@ mod owned_pin_generation_matrix {
         assert!(config.starts_with(user), "{config}");
         assert!(config.contains(&format!("[registries.socket-patch-{B}]")));
         assert!(!repinned.contains_key(".cargo/config.toml"));
+    }
+
+    #[test]
+    fn cargo_repin_drops_the_superseded_dotted_index() {
+        let index = cargo(A).registry_override.unwrap().index_url;
+        let config = format!("registries.socket-patch-{A}.index = '{index}'\n[net]\nretry = 2\n");
+        let (repinned, result) = supersede(cargo_project(Some(&config)), &cargo(A), &cargo(B), A);
+        assert!(result.confirmed_cargo_uuids.contains(B));
+        assert!(repinned[".cargo/config"].starts_with("[net]\nretry = 2\n"));
     }
 
     fn h1(c: char) -> String {

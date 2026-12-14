@@ -291,28 +291,31 @@ pub(crate) async fn restore(
     // left behind on re-pin is referenced by nothing and would otherwise
     // outlive the restore (#864). A block any manifest or the lock still
     // names stays.
-    let mut configs: Vec<(&str, String)> = Vec::new();
+    let mut configs = Vec::new();
     for rel in CARGO_CONFIGS {
         if let Ok(Some(config)) = view.read(rel).await {
-            configs.push((rel, config));
+            // Use decoded registry names so a quoted key with a TOML escape
+            // gets the same cleanup as the declaration the planner accepted.
+            let names = registry_generations(&config);
+            configs.push((rel, config, names));
         }
     }
     let mut referenced: BTreeSet<String> = BTreeSet::new();
     for rel in manifests.iter().map(String::as_str).chain(["Cargo.lock"]) {
         if let Ok(Some(text)) = view.read(rel).await {
             referenced.extend(generation::named_generations(&text));
-            for (_, config) in &configs {
-                for uuid in generation::named_generations(config) {
-                    if lock_names_index(&text, &uuid) {
-                        referenced.insert(uuid);
+            for (_, _, names) in &configs {
+                for uuid in names {
+                    if lock_names_index(&text, uuid) {
+                        referenced.insert(uuid.clone());
                     }
                 }
             }
         }
     }
-    for (rel, config) in configs {
+    for (rel, config, names) in configs {
         let mut next = config.clone();
-        for uuid in generation::named_generations(&config) {
+        for uuid in names {
             if result.refused.contains_key(&uuid) || referenced.contains(&uuid) {
                 continue;
             }
@@ -434,72 +437,106 @@ fn unpin_line(line: &str, reg: &str) -> Option<Option<String>> {
     Some(Some(rebuilt))
 }
 
-/// The config with its `[registries.<reg>]` block removed, together with
-/// the one newline the rewriter put before it; `None` when absent.
-///
-/// The rewriter wrote `config + "\n" + block` (just `block` into an empty
-/// config), whether or not the config ended in a newline: that newline is
-/// a blank separator line after a final newline, and the line ending of a
-/// config that had none. Taking the block and that newline back restores
-/// the config's exact bytes, a missing final newline or trailing blank
-/// lines included. A file whose every line ends in CRLF is edited as LF
-/// and written back CRLF, as the rewriter does; mixed endings stay as they
-/// are.
-///
-/// The block is the header and the keys under it. Blank lines and comments
-/// after its last key are the user's (a separator, or the heading of the
-/// next section) and stay, as does everything after them. When the user
-/// put content straight after the block of a config that had no final
-/// newline, the newline stays too: without it the config's last line and
-/// that content would become one line.
-///
-/// Earlier releases wrote `config + "\n\n" + block` into a config with no
-/// final newline. Nothing in the file tells that apart from a config that
-/// had one, so a config they patched comes back with a final newline added.
-pub(crate) fn remove_registry_block(config: &str, reg: &str) -> Option<String> {
-    let lf = super::super::crlf_to_lf(config);
-    let text = lf.as_deref().unwrap_or(config);
-    let header = format!("[registries.{reg}]");
-    let lines: Vec<&str> = text.split('\n').collect();
-    let i = lines.iter().position(|l| l.trim() == header)?;
-    let mut end = lines[i + 1..]
-        .iter()
-        .position(|l| l.trim_start().starts_with('['))
-        .map_or(lines.len(), |next| i + 1 + next);
-    while end > i + 1 {
-        let line = lines[end - 1].trim();
-        if !(line.is_empty() || line.starts_with('#')) {
-            break;
-        }
-        end -= 1;
-    }
-    let bytes = |lines: &[&str]| lines.iter().map(|l| l.len() + 1).sum::<usize>();
-    let start = bytes(&lines[..i]);
-    // The last line of a file with no final newline has no newline to take.
-    let stop = (start + bytes(&lines[i..end])).min(text.len());
-    let (before, after) = (&text[..start], &text[stop..]);
-    let unseparated = before
-        .strip_suffix("\r\n")
-        .or_else(|| before.strip_suffix('\n'))
-        .unwrap_or(before);
-    // Without the newline, would the line before the block and what follows
-    // it still be separate lines?
-    let lines_stay_apart = unseparated.is_empty()
-        || unseparated.ends_with('\n')
-        || after.is_empty()
-        || after.starts_with('\n')
-        || after.starts_with("\r\n");
-    let kept = if lines_stay_apart {
-        unseparated
-    } else {
-        before
+fn registry_generations(config: &str) -> Vec<String> {
+    let Ok(doc) = toml_edit::Document::parse(crate::formats::text::strip_bom(config)) else {
+        return Vec::new();
     };
-    let removed = format!("{kept}{after}");
-    Some(if lf.is_some() {
-        removed.replace('\n', "\r\n")
-    } else {
-        removed
-    })
+    let Some(registries) = doc
+        .get("registries")
+        .and_then(toml_edit::Item::as_table_like)
+    else {
+        return Vec::new();
+    };
+    registries
+        .iter()
+        .filter_map(|(name, _)| generation::pin_name_uuid(name, false).map(str::to_owned))
+        .collect()
+}
+
+/// Drop only the managed index. Use parsed spans so a header in a multiline
+/// string, neighboring dotted keys and comments all survive.
+pub(crate) fn remove_registry_block(config: &str, reg: &str) -> Option<String> {
+    let text = crate::formats::text::strip_bom(config);
+    let bom = &config[..config.len() - text.len()];
+    let doc = toml_edit::Document::parse(text).ok()?;
+    let registries = doc.get("registries")?;
+    let entry = registries.get(reg)?;
+    let sole = entry.as_table_like()?.len() == 1;
+    let mut span = entry.get("index")?.span()?;
+    let outer = registries.as_inline_table().filter(|t| !t.is_dotted());
+    let inner = entry.as_inline_table().filter(|t| !t.is_dotted());
+    let mut out = text.to_owned();
+    for inline in [inner, outer].into_iter().flatten() {
+        if !sole || inline.len() > 1 {
+            // Use the previous value to find this field even when its key
+            // is dotted. Keep every other field and its formatting verbatim.
+            let previous = inline
+                .get_values()
+                .into_iter()
+                .filter_map(|(_, value)| value.span())
+                .filter(|other| other.end < span.start)
+                .map(|other| other.end)
+                .max();
+            let next_token = |at: usize| {
+                let mut rest = text[at..].trim_start();
+                while rest.starts_with('#') {
+                    rest = rest.split_once('\n')?.1.trim_start();
+                }
+                Some(text.len() - rest.len())
+            };
+            let comma = previous.and_then(next_token);
+            let from = comma.map_or(inline.span()?.start + 1, |i| i + 1);
+            let key = next_token(from)?;
+            let start = if text[from..key].contains('#') {
+                key
+            } else {
+                from
+            };
+            let after = next_token(span.end)?;
+            if text[after..].starts_with(',') {
+                out.remove(after);
+                out.replace_range(start..span.end, "");
+            } else {
+                out.replace_range(start..span.end, "");
+                out.remove(comma?);
+            }
+            return Some(format!("{bom}{out}"));
+        }
+        // An empty inline registries table would block the next redirect.
+        span = inline.span()?;
+    }
+    // An assignment may span several lines. Leave a trailing comment on a
+    // line of its own, even when the removed key was its only other content.
+    let mut drop_line = |span: std::ops::Range<usize>, header: bool| {
+        let mut start = out[..span.start].rfind('\n').map_or(0, |i| i + 1);
+        let tail = &out[span.end..];
+        let end = match tail.trim_start_matches([' ', '\t']).strip_prefix('#') {
+            Some(comment) => out.len() - comment.len() - 1,
+            None => tail.find('\n').map_or(out.len(), |i| span.end + i + 1),
+        };
+        // Undo exactly the separator the writer appended before the block,
+        // including after a config without a final newline. Never join lines.
+        if header && start > 0 {
+            let sep = if out[..start].ends_with("\r\n") { 2 } else { 1 };
+            if start == sep
+                || out[..start - sep].ends_with('\n')
+                || end == out.len()
+                || out[end..].starts_with(['\n', '\r'])
+            {
+                start -= sep;
+            }
+        }
+        out.replace_range(start..end, "");
+    };
+    drop_line(span, false);
+    if sole
+        && entry
+            .as_table()
+            .is_some_and(|t| !t.is_dotted() && !t.is_implicit())
+    {
+        drop_line(entry.span()?, true);
+    }
+    Some(format!("{bom}{out}"))
 }
 
 /// Respell the dependents' references to each merged hit's crate the way
@@ -821,6 +858,60 @@ mod tests {
         let (outcome, after) = restore_b(&manifest(""), &config).await;
         assert_eq!(outcome.restored().count(), 1, "{:?}", outcome.pins);
         assert_eq!(after, None, "the emptied config must be deleted");
+    }
+
+    #[tokio::test]
+    async fn restore_removes_the_managed_index_in_every_registry_shape() {
+        let reg = format!("socket-patch-{B}");
+        let index = format!("index = 'sparse+https://patch.socket.dev/token/{B}/index/'");
+        let other = "local = { index = 'sparse+https://example.org/' }";
+        let tail = "# keep\r\n[net]\r\nretry = 3";
+        for (before, expected) in [
+            (format!("registries.{reg}.{index}\r\n"), String::new()),
+            (
+                format!("registries = {{ {reg} = {{ {index} }} }}\r\n"),
+                String::new(),
+            ),
+            (
+                format!("registries = {{ {reg} = {{ {index} }}, {other} }}\r\n"),
+                format!("registries = {{ {other} }}\r\n"),
+            ),
+            (
+                format!("registries = {{ {other}, {reg}.{index} }}\r\n"),
+                format!("registries = {{ {other} }}\r\n"),
+            ),
+            (
+                format!("registries.{reg} = {{ {index}, token = 'user' }}\r\n"),
+                format!("registries.{reg} = {{ token = 'user' }}\r\n"),
+            ),
+            (
+                format!("[registries]\r\n'{reg}' = {{ {index} }}\r\n{other}\r\n"),
+                format!("[registries]\r\n{other}\r\n"),
+            ),
+            (
+                format!("[registries.'{reg}'] # header\r\n{index} # detail\r\n"),
+                "# header\r\n# detail\r\n".into(),
+            ),
+            (
+                format!("registries.\"socket-patch-\\u0062{}\".{index}\r\n", &B[1..]),
+                String::new(),
+            ),
+        ] {
+            let (outcome, after) = restore_b(&manifest(""), &format!("{before}{tail}")).await;
+            assert_eq!(outcome.restored().count(), 1, "{:?}", outcome.pins);
+            assert_eq!(after.unwrap(), format!("{expected}{tail}"), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn registry_cleanup_preserves_unrelated_bytes_and_ignores_header_like_strings() {
+        let note = format!("\u{feff}note = '''\n[registries.{REG}]\nindex = 'example'\n'''\r\n");
+        assert_eq!(remove_registry_block(&note, REG), None);
+        let config = format!("{note}registries.{REG}.index = 'url'\r\n[build]\njobs = 2");
+        assert_eq!(
+            remove_registry_block(&config, REG),
+            Some(format!("{note}[build]\njobs = 2"))
+        );
     }
 
     /// The rewriter's own append (`plan_cargo_config`), undone by the

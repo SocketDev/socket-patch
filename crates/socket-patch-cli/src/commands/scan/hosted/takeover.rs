@@ -251,7 +251,7 @@ impl Takeover {
             }
             let savepoint = group.savepoint();
             let outcome =
-                crate::commands::vendor::dispatch_revert_one(&entry, &common.cwd, false).await;
+                crate::commands::vendor::dispatch_takeover_revert(&entry, &common.cwd).await;
             let refusal = if !outcome.success {
                 Some(serde_json::json!({
                     "code": REVERT_FAILED,
@@ -493,9 +493,22 @@ async fn explain(
     // warnings, which speak of a config dependency ("config", "registry").
     let candidates = || {
         use socket_patch_core::patch::redirect::{
-            PNPM_ENV_DOCUMENT_WARNINGS, UV_OLD_RELEASE_ADVISORIES,
+            CARGO_CONFIG_CONFLICT, PNPM_ENV_DOCUMENT_WARNINGS, UV_OLD_RELEASE_ADVISORIES,
         };
         warnings.iter().filter(|w| {
+            // A config path and words such as "index" can also be crate
+            // names. A config conflict belongs only to its named crate.
+            if w.code == CARGO_CONFIG_CONFLICT {
+                return dep.is_some_and(|d| {
+                    d.ecosystem == "cargo"
+                        && w.detail.split_once('@').is_some_and(|(name, rest)| {
+                            socket_patch_core::utils::purl::cargo_names_match(name, &d.name)
+                                && rest
+                                    .strip_prefix(&d.version)
+                                    .is_some_and(|s| s.starts_with(':'))
+                        })
+                });
+            }
             !UV_OLD_RELEASE_ADVISORIES.contains(&w.code.as_str())
                 && !PNPM_ENV_DOCUMENT_WARNINGS.contains(&w.code.as_str())
         })
@@ -635,6 +648,47 @@ mod tests {
             "@types/node@20.0.0 is missing",
             "@types/node"
         ));
+    }
+
+    #[tokio::test]
+    async fn cargo_conflict_only_explains_its_crate_and_version() {
+        use socket_patch_core::patch::redirect::{DepOverride, CARGO_CONFIG_CONFLICT};
+        let entry: VendorEntry = serde_json::from_value(serde_json::json!({
+            "ecosystem": "cargo",
+            "basePurl": "pkg:cargo/config@1.0.0",
+            "uuid": "u1",
+            "artifact": { "path": ".socket/vendor/cargo/u1/config" },
+            "wiring": [],
+        }))
+        .unwrap();
+        let dep = DepOverride {
+            ecosystem: "cargo".into(),
+            name: "config".into(),
+            namespace: None,
+            version: "1.0.0".into(),
+            token: String::new(),
+            patch_uuid: "u1".into(),
+            artifact_url: String::new(),
+            npm_registry_url: None,
+            registry_override: None,
+            integrity: Default::default(),
+        };
+        let conflict = |p: &str| RewriteWarning {
+            code: CARGO_CONFIG_CONFLICT.into(),
+            detail: format!("{p}: .cargo/config.toml conflicts with the requested index"),
+        };
+        let mut warnings = vec![conflict("aaa@1.0.0"), conflict("config@1.0.1")];
+        let root = std::path::Path::new(".");
+        assert_eq!(
+            explain(root, &entry, Some(&dep), &warnings).await.0,
+            NOT_PINNED
+        );
+        let own = conflict("config@1.0.0");
+        warnings.push(own.clone());
+        assert_eq!(
+            explain(root, &entry, Some(&dep), &warnings).await.1,
+            vec![own]
+        );
     }
 
     #[tokio::test]
