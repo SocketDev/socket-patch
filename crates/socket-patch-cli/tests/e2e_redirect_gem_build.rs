@@ -3262,6 +3262,211 @@ async fn unwind_after_superseding_rescan(command: &str) {
     );
 }
 
+/// #2781: the line a hosted scan adds for a transitive gem is longer than
+/// RuboCop's default `Layout/LineLength` allows, and the two usual ways
+/// past the cop edit it: a `# rubocop:disable` directive after the marker
+/// comment, and the call wrapped over several lines (what `rubocop -a`
+/// writes). Bundler accepts both under frozen mode. `rollback` and `remove`
+/// used to take only the `source:` option off such a line and report the
+/// gem restored, leaving it behind as an exact pin with its `DEPENDENCIES`
+/// entry. They remove the whole line: the pair is the pre-scan pair again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host capstone: shells out to a real ruby/gem/bundler; \
+            the unpinned `test` job skips it, an e2e job with a pinned toolchain runs it via --ignored"]
+async fn gem_hosted_unwind_removes_an_added_line_a_linter_fix_edited() {
+    for command in ["rollback", "remove"] {
+        for edit in [AddedLineEdit::DisableDirective, AddedLineEdit::Wrapped] {
+            unwind_edited_added_line(command, edit).await;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AddedLineEdit {
+    /// `… # added by socket-patch (transitive dependency) # rubocop:disable Layout/LineLength`
+    DisableDirective,
+    /// The call requoted and wrapped after an argument, as `rubocop -a`
+    /// leaves it.
+    Wrapped,
+}
+
+async fn unwind_edited_added_line(command: &str, edit: AddedLineEdit) {
+    let what = format!("{command} {edit:?}");
+    let Some(fx) = redirect_scanned_project(
+        &format!("edited-added-line-{command}-{edit:?}").to_lowercase(),
+        Spelling::Gemfile,
+        false,
+        true,
+        None,
+        Driver::ScanVex,
+    )
+    .await
+    else {
+        return;
+    };
+    const VULN_GEN2: &str = "10000000-1a2b-4a1b-8c2d-3e4f5a6b7c8d";
+    const TINY_GEN2: &str = "80000000-1a2b-4a1b-8c2d-3e4f5a6b7c8d";
+    let stage = fx.tmp.path().join("generation-stage");
+    let vuln_gem = build_gem(
+        &stage.join(VULN_GEN2),
+        DEP,
+        DEP_VERSION,
+        "vuln_gem.rb",
+        &patched_lib(),
+        &[TRANSITIVE],
+    );
+    let tiny_patched = TINY_LIB.replace("tiny-ok", "tiny-patched");
+    let tiny_gem = build_gem(
+        &stage.join(TINY_GEN2),
+        TRANSITIVE,
+        "1.0.0",
+        "tiny_dep.rb",
+        &tiny_patched,
+        &[],
+    );
+    let api = fx._server.uri();
+    mount_patch_generation(
+        &fx._server,
+        2,
+        &[
+            GenerationGem {
+                name: DEP,
+                uuid: VULN_GEN2,
+                deps: vec![format!("{TRANSITIVE}:>= 0")],
+                lib_file: "vuln_gem.rb",
+                orig: orig_lib(),
+                gem: vuln_gem,
+                patched: patched_lib(),
+            },
+            GenerationGem {
+                name: TRANSITIVE,
+                uuid: TINY_GEN2,
+                deps: vec![],
+                lib_file: "tiny_dep.rb",
+                orig: TINY_LIB.to_string(),
+                patched: tiny_patched,
+                gem: tiny_gem,
+            },
+        ],
+    )
+    .await;
+    let (code, out, err) = run_hosted_scan(&fx.proj, &api);
+    assert_eq!(code, 0, "{what}: scan: {out}\n{err}");
+
+    // The linter fix, on the line the scan added.
+    let gemfile_path = fx.proj.join(fx.gemfile_name);
+    let lock_path = fx.proj.join(fx.lock_name);
+    let scanned = std::fs::read_to_string(&gemfile_path).unwrap();
+    let url = format!("{api}/patch-registry/gem/{TOKEN}/{TINY_GEN2}/");
+    let marker = "# added by socket-patch (transitive dependency)";
+    let added =
+        format!("gem \"{TRANSITIVE}\", \"1.0.0\", source: \"{url}\", require: false {marker}\n");
+    assert!(
+        scanned.ends_with(&format!("\n\n{added}")),
+        "{what}: the transitive gem gets one marked line:\n{scanned}"
+    );
+    let edited_line = match edit {
+        AddedLineEdit::DisableDirective => {
+            format!("{} # rubocop:disable Layout/LineLength\n", added.trim_end())
+        }
+        AddedLineEdit::Wrapped => format!(
+            "gem '{TRANSITIVE}', '1.0.0',\n    source: '{url}',\n    require: false {marker}\n"
+        ),
+    };
+    std::fs::write(&gemfile_path, scanned.replace(&added, &edited_line)).unwrap();
+
+    // Bundler takes the edited pair as it is committed.
+    let hosted_lock = std::fs::read_to_string(&lock_path).unwrap();
+    let frozen = bundle_env(&fx.proj, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(
+        frozen.status.success(),
+        "{what}: frozen install of the edited pair:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&frozen.stdout),
+        String::from_utf8_lossy(&frozen.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap(),
+        hosted_lock,
+        "{what}: the frozen install leaves the hosted lock as is"
+    );
+
+    let upstream = format!("{api}/upstream");
+    let cwd = fx.proj.to_str().expect("utf8 tmp path");
+    let unwind = |purl: &str| {
+        let mut argv = vec![command, purl, "--json", "--cwd", cwd];
+        if command == "remove" {
+            argv.push("--yes");
+        }
+        argv.extend([
+            "--api-url",
+            &api,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &api,
+        ]);
+        let (code, stdout, stderr) =
+            run_socket_env(&fx.proj, &argv, &[("SOCKET_RUBYGEMS_URL", &upstream)]);
+        assert_eq!(code, 0, "{what}: {purl}: {stdout}\nstderr:\n{stderr}");
+    };
+
+    // The transitive gem alone: its line and its DEPENDENCIES entry go, and
+    // the direct gem's pin stays.
+    unwind(&format!("pkg:gem/{TRANSITIVE}@1.0.0"));
+    let gemfile = std::fs::read_to_string(&gemfile_path).unwrap();
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(
+        !gemfile.contains(TRANSITIVE) && !gemfile.contains(marker),
+        "{what}: the added line must go whole:\n{gemfile}"
+    );
+    assert!(
+        gemfile.contains(VULN_GEN2),
+        "{what}: the direct gem keeps its pin:\n{gemfile}"
+    );
+    let dependencies = lock
+        .split("\nDEPENDENCIES\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n").next())
+        .unwrap_or_else(|| panic!("{what}: no DEPENDENCIES section:\n{lock}"));
+    assert!(
+        !dependencies.contains(TRANSITIVE),
+        "{what}: the gem must not stay a direct dependency:\n{lock}"
+    );
+    assert!(
+        !lock.contains(TINY_GEN2),
+        "{what}: the lock still names the transitive gem's patch:\n{lock}"
+    );
+
+    // Then the direct gem: the pre-scan pair, byte for byte.
+    unwind(PURL);
+    let gemfile = std::fs::read_to_string(&gemfile_path).unwrap();
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    assert_eq!(
+        gemfile.as_bytes(),
+        fx.pristine_gemfile,
+        "{what}: the Gemfile must come back byte for byte:\n{gemfile}"
+    );
+    assert_eq!(
+        lock.as_bytes(),
+        fx.pristine_lock,
+        "{what}: the lock must come back byte for byte:\n{lock}"
+    );
+    let frozen = bundle_env(&fx.proj, &["install"], &[("BUNDLE_FROZEN", "true")]);
+    assert!(
+        frozen.status.success(),
+        "{what}: frozen install after the unwind:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&frozen.stdout),
+        String::from_utf8_lossy(&frozen.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lock_path).unwrap(),
+        lock,
+        "{what}: the frozen install leaves the restored lock as is"
+    );
+}
+
 /// #2090: one gem vendored, then another hosted. The vendored gem's lock
 /// record names no `GEM` section (its spec came out of the only one), and
 /// the hosted gem's patch-registry section sorts ahead of the upstream one.

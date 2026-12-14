@@ -2203,8 +2203,8 @@ mod tests {
                 ("Gemfile".to_string(), original.clone()),
                 ("Gemfile.lock".to_string(), lock.to_string()),
             ]);
-            let written = rewrite_registry_redirect(&files, &[rails_override()]).files["Gemfile"]
-                .clone();
+            let written =
+                rewrite_registry_redirect(&files, &[rails_override()]).files["Gemfile"].clone();
             let line = declarations::added_line("rails", "7.0.0", IDX);
             assert!(written.contains(&line), "{written:?}");
             let marker = declarations::ADDED_LINE_MARKER;

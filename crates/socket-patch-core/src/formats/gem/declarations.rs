@@ -667,18 +667,35 @@ fn line_span(text: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Whether `decl` is a line the hosted rewriter added: a call alone on its
-/// line, followed by [`ADDED_LINE_MARKER`].
+/// Whether `decl` is a line the hosted rewriter added: a call with no
+/// code before it on its first line, and a comment that opens with
+/// [`ADDED_LINE_MARKER`] after its end.
+///
+/// The call may span several lines and the comment may go on after the
+/// marker: a formatter wraps the line and a linter directive is appended
+/// to it (`# rubocop:disable Layout/LineLength`), and the line is still
+/// the rewriter's (#2781).
 pub(crate) fn is_added_line(text: &str, decl: &Declaration) -> bool {
-    let (start, end) = line_span(text, decl.start);
-    decl.end <= end
-        && text[start..decl.start].trim().is_empty()
-        && text[decl.end..end].trim() == ADDED_LINE_MARKER
+    let (start, _) = line_span(text, decl.start);
+    let (_, end) = line_span(text, decl.end);
+    text[start..decl.start].trim().is_empty() && opens_with_marker(&text[decl.end..end])
 }
 
-/// Whether the line `content` (no line ending) carries the marker.
+/// Whether `rest`, what follows a call on its last line, is a comment that
+/// opens with the marker: the marker alone, or the marker and more text
+/// after a space.
+fn opens_with_marker(rest: &str) -> bool {
+    rest.trim()
+        .strip_prefix(ADDED_LINE_MARKER)
+        .is_some_and(|more| more.is_empty() || more.starts_with([' ', '\t']))
+}
+
+/// Whether the line `content` (no line ending) carries the marker, as the
+/// rewriter wrote it or with more comment text after it.
 fn is_marked(content: &str) -> bool {
-    content.trim_end().ends_with(ADDED_LINE_MARKER)
+    content
+        .find(ADDED_LINE_MARKER)
+        .is_some_and(|at| opens_with_marker(&content[at..]))
 }
 
 /// `text` with `line` added as its last line. The file keeps its line
@@ -703,24 +720,37 @@ pub(crate) fn append_line(text: &str, line: &str) -> String {
     }
 }
 
-/// `text` without the added line `decl` ([`is_added_line`]): the line goes,
-/// and with the last added line of its run the blank line
+/// `text` without the added line `decl` ([`is_added_line`]): every line of
+/// the call goes, and with the last added line of its run the blank line
 /// [`append_line`] wrote before it. A file that did not end on a line
 /// ending still does not.
 pub(crate) fn without_added_line(text: &str, decl: &Declaration) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
-    let mut offset = 0;
-    let Some(k) = lines.iter().position(|line| {
-        offset += line.len();
-        decl.start < offset
-    }) else {
+    // The line that holds byte `at`.
+    let line_of = |at: usize| {
+        let mut offset = 0;
+        lines.iter().position(|line| {
+            offset += line.len();
+            at < offset
+        })
+    };
+    let Some(first) = line_of(decl.start) else {
         return text.to_string();
     };
-    let content = |line: &str| line.trim_end_matches(['\r', '\n']).to_string();
-    remove_line(&mut lines, k);
-    let run_goes_on = lines.get(k).is_some_and(|next| is_marked(&content(next)));
-    if k >= 1 && content(&lines[k - 1]).is_empty() && !run_goes_on {
-        remove_line(&mut lines, k - 1);
+    // A call that ends the file ends on its last line.
+    let last = line_of(decl.end).unwrap_or(lines.len() - 1);
+    // The run goes on when another added line starts right below.
+    let below: usize = lines[..=last].iter().map(String::len).sum();
+    let run_goes_on = declarations(text)
+        .literal
+        .iter()
+        .any(|next| line_span(text, next.start).0 == below && is_added_line(text, next));
+    for k in (first..=last).rev() {
+        remove_line(&mut lines, k);
+    }
+    let blank = |line: &str| line.trim_end_matches(['\r', '\n']).is_empty();
+    if first >= 1 && blank(&lines[first - 1]) && !run_goes_on {
+        remove_line(&mut lines, first - 1);
     }
     lines.concat()
 }
@@ -1389,7 +1419,11 @@ mod tests {
             };
             for edit in &edits {
                 let edit = edit.replace('\n', eol);
-                for names in [vec!["parser"], vec!["parser", "rainbow"], vec!["rainbow", "parser"]] {
+                for names in [
+                    vec!["parser"],
+                    vec!["parser", "rainbow"],
+                    vec!["rainbow", "parser"],
+                ] {
                     // What the rewriter wrote, then the linter fix.
                     let mut written = original.to_string();
                     for name in &names {
@@ -1425,9 +1459,7 @@ mod tests {
             format!("{call} # see {ADDED_LINE_MARKER}\n"),
             format!("{call} {ADDED_LINE_MARKER}s\n"),
             format!("{call}\n{ADDED_LINE_MARKER}\n"),
-            format!(
-                "gem \"rack\", \"1.0.0\", {ADDED_LINE_MARKER}\n  source: \"{URL}\"\n"
-            ),
+            format!("gem \"rack\", \"1.0.0\", {ADDED_LINE_MARKER}\n  source: \"{URL}\"\n"),
             format!("x = 1; {call} {ADDED_LINE_MARKER}\n"),
         ] {
             assert!(!is_added_line(&text, &one(&text)), "{text:?}");
