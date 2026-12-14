@@ -685,13 +685,7 @@ fn apply_pins(text: &str, lines: &[&str], checks: Vec<PinCheck<'_>>, result: &mu
         }
         output.map(|lines| lines.join("\n"))
     };
-    // A newer grant for the same patch and release replaces the URL.
-    // Keep the last request's position for its warning, if any.
-    let mut seen = HashSet::new();
-    let mut last: Vec<_> = (0..checks.len())
-        .rev()
-        .filter(|&i| seen.insert((&checks[i].dep.patch_uuid, checks[i].ids[0])))
-        .collect();
+    let mut last: Vec<_> = (0..checks.len()).rev().collect();
     let mut warnings = Vec::new();
     let (winners, rendered) = loop {
         let winners = select(&result.refused_vlt_uuids);
@@ -816,19 +810,29 @@ pub(super) fn rewrite_vlt_lock(
     let invalid = invalid_grants(&npm);
     let lines = split_lines(text);
     let mut checks = Vec::new();
-    for (index, (dep, name)) in npm.iter().enumerate() {
-        if let Some(&bad) = invalid.get(dep.patch_uuid.as_str()) {
-            // Only the first bad grant emits a warning. Missing digests
-            // use plan_dep's existing warning at the same position.
-            if index != bad {
-                continue;
+    // Plan only the current URL for a patch and release. That avoids
+    // repeating a full lock search and its warnings on every refresh.
+    // A refused UUID instead reports the first invalid grant.
+    let mut seen = HashSet::new();
+    let requests: Vec<_> = npm
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(i, (dep, name))| {
+            let uuid = dep.patch_uuid.as_str();
+            match invalid.get(uuid) {
+                Some(bad) => bad == i,
+                None => seen.insert((uuid, name, &dep.version)),
             }
-            if grant_sha512(dep).is_some() {
-                result.refused_vlt_uuids.insert(dep.patch_uuid.clone());
-                result.warnings.push(pin_conflict(dep, None));
-                continue;
-            }
+        })
+        .collect();
+    for (_, (dep, name)) in requests.into_iter().rev() {
+        if invalid.contains_key(dep.patch_uuid.as_str()) && grant_sha512(dep).is_some() {
+            result.refused_vlt_uuids.insert(dep.patch_uuid.clone());
+            result.warnings.push(pin_conflict(dep, None));
+            continue;
         }
+        // Missing digests use plan_dep's existing warning.
         plan_dep(&lock, &lines, dep, name, result, &mut checks);
     }
     checks.retain(|check| !result.refused_vlt_uuids.contains(&check.dep.patch_uuid));
@@ -1339,6 +1343,20 @@ mod tests {
         assert!(!result.confirmed_vlt_uuids.contains("uuid-left-pad"));
         assert!(result.refused_vlt_uuids.contains("uuid-left-pad"));
         assert!(result.confirmed_vlt_uuids.contains("second"));
+    }
+
+    #[test]
+    fn refreshed_grants_report_missing_entries_once_in_last_request_order() {
+        let first = dep("left-pad", "1.3.0", Some(SHA));
+        let other = dep("ms", "2.1.3", Some(SHA));
+        let mut rotated = first.clone();
+        rotated.artifact_url = first.artifact_url.replace("/t/", "/rotated/");
+        let result = rewrite(&lock_with(&[]), &[first, other, rotated]);
+        assert_eq!(codes(&result), ["redirect_vlt_entry_not_found"; 2]);
+        assert!(result.warnings[0].detail.contains("ms@2.1.3"));
+        assert!(result.warnings[1].detail.contains("left-pad@1.3.0"));
+        assert!(result.edits.is_empty());
+        assert!(result.confirmed_vlt_uuids.is_empty());
     }
 
     #[test]
