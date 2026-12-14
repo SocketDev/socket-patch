@@ -146,7 +146,8 @@ fn nuget_lock_pinned_to_other_bytes_is_not_verified() {
                         .as_str()
                         .is_some_and(|detail| detail.contains(&global.display().to_string()))
             }),
-        "the run names the copy a restore still takes: {stdout}"
+        "expected the stale package warning to name {}\n{stdout}\n{stderr}",
+        global.display()
     );
     assert_eq!(std::fs::read_to_string(f.root.join(LOCK)).unwrap(), pinned);
     let (code, out) = check(&f);
