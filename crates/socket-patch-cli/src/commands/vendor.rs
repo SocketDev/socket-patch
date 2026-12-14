@@ -5966,7 +5966,7 @@ pub(crate) async fn reconcile_dropped(
                     format!(
                         "patch no longer in manifest, but {}; artifacts and ledger entry \
                          kept — {}",
-                        cause.reason(),
+                        cause.revert_reason(&purl),
                         cause.remedy("re-run `vendor`")
                     ),
                 ),
@@ -6096,7 +6096,7 @@ async fn run_revert(
                     "vendor_revert_kept",
                     format!(
                         "{}; artifacts and ledger entry kept — {}",
-                        cause.reason(),
+                        cause.revert_reason(purl),
                         cause.remedy("re-run `vendor --revert` to finish")
                     ),
                 ),

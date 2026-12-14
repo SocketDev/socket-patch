@@ -1766,7 +1766,7 @@ async fn revert_vendored_matches(
                 // contract the ledger entry stays — and so must any
                 // manifest entry, or `vendor`'s reconcile would re-revert
                 // an entry whose backing record is gone.
-                let reason = cause.reason();
+                let reason = cause.revert_reason(&key);
                 let (note, detail) = if manifest_backed {
                     (
                         "; its manifest entry was kept too",

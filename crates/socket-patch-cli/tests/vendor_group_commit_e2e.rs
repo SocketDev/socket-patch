@@ -524,19 +524,35 @@ fn gem_rollback_previews_shared_references_and_honors_preservation() {
         std::fs::write(f.root.join("gems.locked"), &wired.1).unwrap();
         let before = f.tree();
         let ledger = read(".socket/vendor/state.json");
-        let rollback =
-            |flag: &str| f.run(&["rollback", "--yes", "--offline", "--json", flag], &env);
-        let (code, stdout, stderr) = rollback("--dry-run");
-        let preview = parse_json_envelope(&stdout);
-        assert_eq!(code, 1, "{preview}\n{stderr}");
-        assert!(stdout.contains("vendor_revert_kept"), "{preview}");
-        assert!(
-            stdout.contains("vendor_revert_residual_reference"),
-            "{preview}"
-        );
-        assert_eq!(f.tree(), before);
+        for (mut args, expected) in [
+            (vec!["rollback"], 1),
+            (vec!["remove", f.patches[0].purl.as_str()], 1),
+            (vec!["vendor", "--revert"], 0),
+        ] {
+            args.extend(["--yes", "--offline", "--json", "--dry-run"]);
+            let (code, stdout, stderr) = f.run(&args, &env);
+            let preview = parse_json_envelope(&stdout);
+            assert_eq!(code, expected, "{args:?}: {preview}\n{stderr}");
+            assert!(stdout.contains("vendor_revert_kept"), "{preview}");
+            assert!(
+                stdout.contains("vendor_revert_residual_reference"),
+                "{preview}"
+            );
+            assert!(stdout.contains("would keep"), "{preview}");
+            assert!(!stdout.contains("wiring was restored"), "{preview}");
+            assert_eq!(f.tree(), before);
+        }
 
-        let (code, stdout, stderr) = rollback("--preserve-state");
+        let (code, stdout, stderr) = f.run(
+            &[
+                "rollback",
+                "--yes",
+                "--offline",
+                "--json",
+                "--preserve-state",
+            ],
+            &env,
+        );
         let report = parse_json_envelope(&stdout);
         assert_eq!(code, 0, "{report}\n{stderr}");
         assert!(

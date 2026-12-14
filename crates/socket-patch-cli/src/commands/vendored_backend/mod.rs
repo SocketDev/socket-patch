@@ -539,6 +539,16 @@ impl KeepCause {
         }
     }
 
+    /// A gem revert can predict a keep on a dry run, or encounter a
+    /// second pair it cannot read. Neither proves a restore or an install.
+    pub(crate) fn revert_reason(self, purl: &str) -> &'static str {
+        if self == Self::Reference && purl.starts_with("pkg:gem/") {
+            "another Bundler file may still need the vendored gem (see vendor_revert_residual_reference)"
+        } else {
+            self.reason()
+        }
+    }
+
     /// The remedy that finishes the unwind, for `then` (the command to
     /// re-run).
     pub(crate) fn remedy(self, then: &str) -> String {
