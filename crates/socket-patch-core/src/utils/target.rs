@@ -643,7 +643,9 @@ mod tests {
                 false,
             ),
             ("pkg:maven/Org.X/y@1.0", "pkg:maven/org.x/y", false),
-            ("pkg:cargo/Serde@1.0.0", "pkg:cargo/serde", false),
+            // crates.io folds case and `_`/`-`.
+            ("pkg:cargo/Serde@1.0.0", "pkg:cargo/serde", true),
+            ("pkg:cargo/lazy_static@1.4.0", "pkg:cargo/lazy-static", true),
             ("pkg:gem/Rails@7.0.0", "pkg:gem/rails", false),
             (
                 "pkg:pypi/Typing_Extensions@4.0.0",
