@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::api::client::{ApiClient, ApiError, BinaryBody};
-use crate::hash::git_sha256::{compute_git_sha256_from_bytes, compute_git_sha256_from_reader};
+use crate::hash::git_sha256::{compute_git_sha256_from_bytes, compute_git_sha256_from_std_reader};
 use crate::manifest::operations::{get_after_hash_blobs, get_before_hash_blobs};
 use crate::manifest::schema::PatchManifest;
 use crate::patch::apply::is_valid_blob_hash;
+use crate::utils::fs::run_blocking;
 
 /// Result of fetching a single blob.
 #[derive(Debug, Clone)]
@@ -37,17 +38,38 @@ pub type OnProgress = Box<dyn Fn(&str, usize, usize) + Send + Sync>;
 /// contents needed for applying patches. `beforeHash` blobs are
 /// downloaded on-demand during rollback.
 pub async fn get_missing_blobs(manifest: &PatchManifest, blobs_path: &Path) -> HashSet<String> {
-    let after_hash_blobs = get_after_hash_blobs(manifest);
-    let mut missing = HashSet::new();
+    missing_from_cache(get_after_hash_blobs(manifest), blobs_path).await
+}
 
-    for hash in after_hash_blobs {
-        let blob_path = blobs_path.join(&hash);
-        if tokio::fs::metadata(&blob_path).await.is_err() {
-            missing.insert(hash);
-        }
+/// The original blobs missing from the cache. Rollback fetches only
+/// those that an installed copy still needs.
+pub async fn get_missing_before_blobs(
+    manifest: &PatchManifest,
+    blobs_path: &Path,
+) -> HashSet<String> {
+    missing_from_cache(get_before_hash_blobs(manifest), blobs_path).await
+}
+
+async fn missing_from_cache(hashes: HashSet<String>, blobs_path: &Path) -> HashSet<String> {
+    // Resolve only blob names. The reader still verifies their contents.
+    filter_hashes(hashes, blobs_path, |dir, hash| {
+        !is_valid_blob_hash(hash) || std::fs::metadata(dir.join(hash)).is_err()
+    })
+    .await
+}
+
+/// Check the distinct hashes serially in one blocking task. The predicate
+/// decides whether to resolve the name and how to handle links.
+async fn filter_hashes(
+    hashes: HashSet<String>,
+    blobs_path: &Path,
+    keep: impl Fn(&Path, &str) -> bool + Send + 'static,
+) -> HashSet<String> {
+    if hashes.is_empty() {
+        return hashes;
     }
-
-    missing
+    let dir = blobs_path.to_path_buf();
+    run_blocking(move || hashes.into_iter().filter(|hash| keep(&dir, hash)).collect()).await
 }
 
 /// The cached blobs `manifest` references (`afterHash` and `beforeHash`)
@@ -62,30 +84,19 @@ pub async fn get_missing_blobs(manifest: &PatchManifest, blobs_path: &Path) -> H
 pub async fn get_corrupt_blobs(manifest: &PatchManifest, blobs_path: &Path) -> HashSet<String> {
     let mut referenced = get_after_hash_blobs(manifest);
     referenced.extend(get_before_hash_blobs(manifest));
-    let mut corrupt = HashSet::new();
-
-    for hash in referenced {
-        // Never join an unvalidated manifest string onto the directory;
-        // apply and rollback refuse such a hash by name.
-        if !is_valid_blob_hash(&hash) {
-            continue;
+    filter_hashes(referenced, blobs_path, |dir, hash| {
+        // Validate the manifest name before joining it to the directory.
+        if !is_valid_blob_hash(hash) {
+            return false;
         }
-        let blob_path = blobs_path.join(&hash);
-        // A missing entry is `get_missing_blobs`' to report. One that is
-        // not a regular file (a planted link, a directory) is refused by
-        // name where it is read, and a download never writes through it.
-        let Ok(meta) = tokio::fs::symlink_metadata(&blob_path).await else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        if !blob_file_is_intact(&blob_path, &hash).await {
-            corrupt.insert(hash);
-        }
-    }
-
-    corrupt
+        // Report missing entries separately. Ignore links and special
+        // files even when their targets would fail the hash check.
+        let path = dir.join(hash);
+        std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            && !crate::patch::file_hash::compute_file_git_sha256_sync(&path)
+                .is_ok_and(|actual| blob_hash_matches(hash, &actual))
+    })
+    .await
 }
 
 /// Whether the file at `path` holds the blob `hash` names: a regular file
@@ -96,12 +107,9 @@ pub async fn get_corrupt_blobs(manifest: &PatchManifest, blobs_path: &Path) -> H
 /// fails fast instead of blocking the run, and the size is read off the
 /// handle that is hashed.
 pub(crate) async fn blob_file_is_intact(path: &Path, hash: &str) -> bool {
-    match crate::utils::fs::open_regular_file(path).await {
-        Ok((file, metadata)) => compute_git_sha256_from_reader(metadata.len(), file)
-            .await
-            .is_ok_and(|actual| blob_hash_matches(hash, &actual)),
-        Err(_) => false,
-    }
+    crate::patch::file_hash::compute_file_git_sha256(path)
+        .await
+        .is_ok_and(|actual| blob_hash_matches(hash, &actual))
 }
 
 /// The `.socket/` folder an older commit layout kept patch blobs in. Some
@@ -122,6 +130,12 @@ pub const LEGACY_BLOBS_DIR: &str = "blob";
 /// stores verified content. Anything else is `None`, and the caller falls
 /// back to what it did before this folder was read (a download).
 pub async fn read_legacy_blob(legacy_dir: &Path, hash: &str) -> Option<Vec<u8>> {
+    let dir = legacy_dir.to_path_buf();
+    let hash = hash.to_owned();
+    run_blocking(move || read_legacy_blob_sync(&dir, &hash)).await
+}
+
+fn read_legacy_blob_sync(legacy_dir: &Path, hash: &str) -> Option<Vec<u8>> {
     if !is_valid_blob_hash(hash) {
         return None;
     }
@@ -134,8 +148,33 @@ pub async fn read_legacy_blob(legacy_dir: &Path, hash: &str) -> Option<Vec<u8>> 
     ) {
         return None;
     }
-    let bytes = crate::patch::apply::read_blob_entry(&entry).await.ok()?;
+    let bytes = crate::patch::apply::read_blob_entry_sync(&entry).ok()?;
     blob_hash_matches(hash, &compute_git_sha256_from_bytes(&bytes)).then_some(bytes)
+}
+
+/// Split missing cache entries into those still needed and the verified
+/// bytes available to `apply` in the legacy folder. Keep the checked bytes
+/// so the offline gate and the writer agree, even if the folder changes.
+pub async fn resolve_legacy_blobs(
+    mut missing: HashSet<String>,
+    legacy_dir: &Path,
+) -> (HashSet<String>, HashMap<String, Vec<u8>>) {
+    if missing.is_empty() || !legacy_dir_exists(legacy_dir).await {
+        return (missing, HashMap::new());
+    }
+    let dir = legacy_dir.to_path_buf();
+    run_blocking(move || {
+        let mut found = HashMap::new();
+        missing.retain(|hash| {
+            let Some(bytes) = read_legacy_blob_sync(&dir, hash) else {
+                return true;
+            };
+            found.insert(hash.clone(), bytes);
+            false
+        });
+        (missing, found)
+    })
+    .await
 }
 
 /// Copy each blob of `hashes` that the legacy folder holds
@@ -168,20 +207,49 @@ pub async fn restore_from_legacy_dir(
     restored
 }
 
-/// The blobs of `hashes` the legacy folder holds intact
-/// ([`read_legacy_blob`]), in the order given: what
-/// [`restore_from_legacy_dir`] would copy, without writing anything.
+/// Intact blobs in the legacy folder, in the order given. This checks
+/// the source only. See [`preview_legacy_restore`] for a repair preview.
 pub async fn legacy_blobs_available(hashes: &[String], legacy_dir: &Path) -> Vec<String> {
-    if !legacy_dir_exists(legacy_dir).await {
+    filter_legacy_blobs(hashes.into(), legacy_dir, None).await
+}
+
+/// Check the legacy source, cache directory and destination's link policy
+/// without writing. A real copy can still fail, for example if the disk is full.
+pub async fn preview_legacy_restore(
+    hashes: Vec<String>,
+    legacy_dir: &Path,
+    blobs_dir: &Path,
+) -> Vec<String> {
+    filter_legacy_blobs(hashes.into(), legacy_dir, Some(blobs_dir)).await
+}
+
+// Reuse the repair command's owned list in the blocking task.
+async fn filter_legacy_blobs(
+    hashes: std::borrow::Cow<'_, [String]>,
+    legacy_dir: &Path,
+    blobs_dir: Option<&Path>,
+) -> Vec<String> {
+    if hashes.is_empty() || !legacy_dir_exists(legacy_dir).await {
         return Vec::new();
     }
-    let mut available = Vec::new();
-    for hash in hashes {
-        if read_legacy_blob(legacy_dir, hash).await.is_some() {
-            available.push(hash.clone());
+    let dir = legacy_dir.to_path_buf();
+    let dest = blobs_dir.map(Path::to_path_buf);
+    let mut available = hashes.into_owned();
+    run_blocking(move || {
+        if let Some(dir) = &dest {
+            if crate::utils::containment::ensure_dir_or_absent(dir).is_err() {
+                return Vec::new();
+            }
         }
-    }
-    available
+        available.retain(|hash| {
+            read_legacy_blob_sync(&dir, hash).is_some()
+                && dest
+                    .as_ref()
+                    .is_none_or(|dir| guard_cache_entry(&dir.join(hash)).is_ok())
+        });
+        available
+    })
+    .await
 }
 
 /// Whether `legacy_dir` is a real directory (lstat: a link is not).
@@ -246,8 +314,7 @@ pub async fn fetch_blobs_by_hash(
     let mut results: Vec<BlobFetchResult> = Vec::new();
 
     for hash in hashes {
-        let blob_path = blobs_path.join(hash);
-        if tokio::fs::metadata(&blob_path).await.is_ok() {
+        if is_valid_blob_hash(hash) && tokio::fs::metadata(blobs_path.join(hash)).await.is_ok() {
             skipped += 1;
             results.push(BlobFetchResult {
                 hash: hash.clone(),
@@ -537,10 +604,7 @@ async fn stream_cache_entry_atomic(
             .map_err(EntryError::Write)?;
         let size = stage_body(&stage, body).await?;
         if let Some(expected) = expected_hash {
-            let file = tokio::fs::File::open(&stage)
-                .await
-                .map_err(EntryError::Write)?;
-            let actual = compute_git_sha256_from_reader(size, file)
+            let actual = hash_staged_blob(&stage, size)
                 .await
                 .map_err(EntryError::Write)?;
             if !blob_hash_matches(expected, &actual) {
@@ -560,6 +624,17 @@ async fn stream_cache_entry_atomic(
         }
     }
     result
+}
+
+/// Check the staged bytes against the size `stage_body` actually wrote.
+/// A fresh stat alone would miss a file that changed length after the flush.
+async fn hash_staged_blob(stage: &Path, size: u64) -> std::io::Result<String> {
+    let stage = stage.to_path_buf();
+    crate::utils::fs::asyncify(move || {
+        let (file, _) = crate::utils::fs::open_regular_file_sync(&stage)?;
+        compute_git_sha256_from_std_reader(size, file)
+    })
+    .await
 }
 
 /// Copy `body` chunk by chunk into a new file at `stage`, returning the
@@ -656,7 +731,6 @@ async fn download_entries(
 mod tests {
     use super::*;
     use crate::manifest::schema::{PatchFileInfo, PatchManifest, PatchRecord};
-    use std::collections::HashMap;
 
     /// The sweep hashes files in a directory the user owns. A pipe where a
     /// blob was a moment ago must read as "not this blob" at once: a plain
@@ -770,6 +844,65 @@ mod tests {
         assert!(missing.is_empty());
     }
 
+    #[tokio::test]
+    async fn cache_presence_ignores_files_with_invalid_blob_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs");
+        std::fs::create_dir(&blobs).unwrap();
+        std::fs::write(blobs.join("invalid"), b"unrelated").unwrap();
+        std::fs::write(dir.path().join("manifest.json"), b"{}").unwrap();
+        let mut manifest = make_manifest_with_hashes(&["invalid"]);
+        let files = &mut manifest.patches.values_mut().next().unwrap().files;
+        files.values_mut().next().unwrap().before_hash = "../manifest.json".into();
+        assert_eq!(
+            get_missing_blobs(&manifest, &blobs).await,
+            HashSet::from(["invalid".to_string()])
+        );
+        assert_eq!(
+            get_missing_before_blobs(&manifest, &blobs).await,
+            HashSet::from(["../manifest.json".to_string()])
+        );
+        assert!(get_corrupt_blobs(&manifest, &blobs).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deletion_needs_no_after_blob_but_an_invalid_name_is_still_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs");
+        let manifest = make_manifest_with_hashes(&["", "invalid"]);
+        let expected = HashSet::from(["invalid".to_string()]);
+        assert_eq!(get_missing_blobs(&manifest, &blobs).await, expected);
+        std::fs::create_dir(&blobs).unwrap();
+        std::fs::write(blobs.join("invalid"), b"unrelated").unwrap();
+        assert_eq!(get_missing_blobs(&manifest, &blobs).await, expected);
+    }
+
+    #[tokio::test]
+    async fn cache_probes_keep_original_and_patched_references_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = "a".repeat(64);
+        let before = "b".repeat(64);
+        let after = "c".repeat(64);
+        std::fs::write(dir.path().join(&present), b"present").unwrap();
+        let mut manifest = make_manifest_with_hashes(&[&present, &after, &after, &present]);
+        let files = &mut manifest.patches.values_mut().next().unwrap().files;
+        for (i, hash) in [&before, &present, &before, ""].into_iter().enumerate() {
+            files
+                .get_mut(&format!("package/file{i}.js"))
+                .unwrap()
+                .before_hash = hash.to_owned();
+        }
+
+        assert_eq!(
+            get_missing_blobs(&manifest, dir.path()).await,
+            HashSet::from([after])
+        );
+        assert_eq!(
+            get_missing_before_blobs(&manifest, dir.path()).await,
+            HashSet::from([before])
+        );
+    }
+
     /// A present blob is corrupt exactly when its bytes do not hash to its
     /// name: the CRLF checkout and the truncation are caught for both the
     /// after and the before blob, while an intact, a missing and an
@@ -821,6 +954,33 @@ mod tests {
         assert!(get_missing_blobs(&manifest, &blobs_path)
             .await
             .contains(&h_missing));
+    }
+
+    #[tokio::test]
+    async fn corruption_checks_only_read_regular_files_with_valid_blob_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let intact = compute_git_sha256_from_bytes(b"contents").to_ascii_uppercase();
+        let directory = "a".repeat(64);
+        let corrupt = "B".repeat(64);
+        std::fs::write(path.join(&intact), b"contents").unwrap();
+        std::fs::create_dir(path.join(&directory)).unwrap();
+        std::fs::write(path.join(&corrupt), b"wrong bytes").unwrap();
+        std::fs::write(path.join("invalid"), b"unrelated").unwrap();
+        let link = "c".repeat(64);
+        let dangling = "d".repeat(64);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&corrupt, path.join(&link)).unwrap();
+            std::os::unix::fs::symlink("absent", path.join(&dangling)).unwrap();
+        }
+        let manifest = make_manifest_with_hashes(&[
+            &intact, &directory, &corrupt, "invalid", &link, &dangling,
+        ]);
+        assert_eq!(
+            get_corrupt_blobs(&manifest, path).await,
+            HashSet::from([corrupt])
+        );
     }
 
     fn ok(id: &str) -> BlobFetchResult {
@@ -906,6 +1066,24 @@ mod tests {
             .unwrap()
             .expect("200 serves a body");
         (server, body)
+    }
+
+    #[tokio::test]
+    async fn a_staged_blob_must_still_match_the_downloaded_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let bytes = vec![42; 8193];
+        let (_server, mut body) = served_body(&bytes).await;
+        let size = stage_body(&stage, &mut body).await.unwrap();
+        assert_eq!(
+            hash_staged_blob(&stage, size).await.unwrap(),
+            compute_git_sha256_from_bytes(&bytes)
+        );
+        for changed in [size - 1, size + 1] {
+            std::fs::write(&stage, vec![42; changed as usize]).unwrap();
+            let err = hash_staged_blob(&stage, size).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 
     /// [`stream_cache_entry_atomic`] with no hash check, over `bytes`.
@@ -1208,6 +1386,73 @@ mod tests {
         assert_eq!(read_legacy_blob(&legacy, "").await, None);
     }
 
+    #[tokio::test]
+    async fn legacy_preview_preserves_order_and_staging_keeps_the_verified_bytes() {
+        let socket = tempfile::tempdir().unwrap();
+        let legacy = socket.path().join(LEGACY_BLOBS_DIR);
+        let empty = write_named_blob(&legacy, b"").await;
+        let binary = write_named_blob(&legacy, b"\0\xff").await;
+        let torn = write_named_blob(&legacy, b"original").await;
+        std::fs::write(legacy.join(&torn), b"changed").unwrap();
+        let absent = "e".repeat(64);
+        let invalid = "../manifest.json".to_string();
+        let wanted = [
+            binary.clone(),
+            absent.clone(),
+            empty.clone(),
+            torn.clone(),
+            invalid.clone(),
+            binary.clone(),
+        ];
+
+        assert_eq!(
+            legacy_blobs_available(&wanted, &legacy).await,
+            [binary.clone(), empty.clone(), binary.clone()]
+        );
+        let (missing, found) = resolve_legacy_blobs(wanted.into_iter().collect(), &legacy).await;
+        std::fs::write(legacy.join(&binary), b"changed").unwrap();
+        assert_eq!(missing, HashSet::from([absent, torn, invalid]));
+        assert_eq!(
+            found,
+            HashMap::from([(empty, Vec::new()), (binary, b"\0\xff".to_vec())])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repair_preview_excludes_linked_destinations() {
+        let socket = tempfile::tempdir().unwrap();
+        let legacy = socket.path().join(LEGACY_BLOBS_DIR);
+        let blobs = socket.path().join("blobs");
+        let hash = write_named_blob(&legacy, b"legacy").await;
+        let wanted = vec![hash.clone()];
+        assert_eq!(
+            preview_legacy_restore(wanted.clone(), &legacy, &blobs).await,
+            wanted
+        );
+        assert!(!blobs.exists());
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), &blobs).unwrap();
+        assert!(preview_legacy_restore(wanted.clone(), &legacy, &blobs)
+            .await
+            .is_empty());
+        assert!(restore_from_legacy_dir(&wanted, &legacy, &blobs)
+            .await
+            .is_empty());
+        assert!(!outside.path().join(&hash).exists());
+        std::fs::remove_file(&blobs).unwrap();
+        std::fs::create_dir(&blobs).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("missing"), blobs.join(&hash)).unwrap();
+        assert!(preview_legacy_restore(wanted.clone(), &legacy, &blobs)
+            .await
+            .is_empty());
+        assert!(restore_from_legacy_dir(&wanted, &legacy, &blobs)
+            .await
+            .is_empty());
+        assert_eq!(legacy_blobs_available(&wanted, &legacy).await, wanted);
+        assert!(!outside.path().join("missing").exists());
+    }
+
     /// Neither a linked entry nor a linked folder is followed: the read
     /// must not leave `.socket/`.
     #[cfg(unix)]
@@ -1221,6 +1466,10 @@ mod tests {
         tokio::fs::create_dir_all(&legacy).await.unwrap();
         std::os::unix::fs::symlink(outside.path().join(&hash), legacy.join(&hash)).unwrap();
         assert_eq!(read_legacy_blob(&legacy, &hash).await, None);
+        let wanted = HashSet::from([hash.clone()]);
+        let (missing, found) = resolve_legacy_blobs(wanted.clone(), &legacy).await;
+        assert_eq!(missing, wanted);
+        assert!(found.is_empty());
 
         let socket = tempfile::tempdir().unwrap();
         let legacy = socket.path().join(LEGACY_BLOBS_DIR);
