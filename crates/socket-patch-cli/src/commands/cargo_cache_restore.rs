@@ -9,8 +9,9 @@
 //! the record restores the copy before replacement or undo.
 //!
 //! Check crates.io indexes and a configured directory source. A ledger
-//! record cannot identify a mirror by its cache directory, so never fall
-//! back to a different registry just because it is the only one. Only a copy that
+//! record cannot identify a mirror by its cache directory. When no
+//! crates.io copy exists, check other registries for matching bytes but
+//! never write to them. Only an identified copy that
 //! holds the record's patched bytes is written, and a before-blob that is
 //! not in `.socket/blobs` is downloaded. The bytes are the whole test: a
 //! copy another project's agent run patched with the same patch is restored
@@ -40,6 +41,7 @@ pub(crate) const WOULD_RESTORE: &str = "cargo_cache_copy_would_restore";
 #[derive(Clone, Copy)]
 enum Source {
     Registry,
+    UnverifiedRegistry,
     Directory,
     Prefix,
 }
@@ -53,6 +55,7 @@ impl CargoCopy {
     fn location(&self) -> String {
         let source = match self.source {
             Source::Registry => "cargo's registry cache",
+            Source::UnverifiedRegistry => "an unverified Cargo registry",
             Source::Directory => "the Cargo directory source",
             Source::Prefix => "the supplied Cargo source",
         };
@@ -158,6 +161,7 @@ async fn recorded_copies(common: &GlobalArgs, purl: &str) -> std::io::Result<Vec
     use std::io::{Error, ErrorKind};
     let crawler = CargoCrawler::new();
     let mut roots = BTreeMap::new();
+    let mut other_indexes = Vec::new();
     if let Some(prefix) = &common.global_prefix {
         roots.insert(prefix.clone(), Source::Prefix);
     } else {
@@ -189,13 +193,18 @@ async fn recorded_copies(common: &GlobalArgs, purl: &str) -> std::io::Result<Vec
                 while let Some(index) = indexes.next_entry().await.map_err(unreadable)? {
                     let path = index.path();
                     if is_crates_io_index(&path) {
-                        if !index.file_type().await.map_err(unreadable)?.is_dir() {
+                        let kind = index.file_type().await.map_err(unreadable)?;
+                        if kind.is_symlink() {
                             return Err(Error::other(format!(
-                                "expected a registry directory at {}. Replace the link or file with the registry directory and retry",
+                                "expected a registry directory at {}. Replace the link with the registry directory and retry",
                                 path.display()
                             )));
                         }
-                        roots.entry(path).or_insert(Source::Registry);
+                        if kind.is_dir() {
+                            roots.entry(path).or_insert(Source::Registry);
+                        }
+                    } else if index.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+                        other_indexes.push(path);
                     }
                 }
             }
@@ -205,6 +214,18 @@ async fn recorded_copies(common: &GlobalArgs, purl: &str) -> std::io::Result<Vec
     for (root, source) in roots {
         if let Some(path) = crawler.recorded_copy(&root, purl).await? {
             copies.push(CargoCopy { path, source });
+        }
+    }
+    // Agent mode can pick the first registry match if no crates.io
+    // copy exists. Listing order cannot tell us which copy it chose.
+    if !copies.iter().any(|c| matches!(c.source, Source::Registry)) {
+        for root in other_indexes {
+            if let Ok(Some(path)) = crawler.recorded_copy(&root, purl).await {
+                copies.push(CargoCopy {
+                    path,
+                    source: Source::UnverifiedRegistry,
+                });
+            }
         }
     }
     Ok(copies)
@@ -241,11 +262,24 @@ pub(crate) async fn restore(
     // hold, and a before-hash of such a file that names no blob at all.
     let mut missing: HashSet<String> = HashSet::new();
     let mut unusable: Option<String> = None;
+    let mut recheck = Vec::new();
     for copy in copies {
         let mut patched = 0;
         let mut blocked = None;
         for (file, info) in &record.files {
             let verified = verify_file_rollback(&copy.path, file, info, &blobs).await;
+            if matches!(copy.source, Source::UnverifiedRegistry) {
+                if matches!(verified.status, VerifyRollbackStatus::Ready)
+                    || (verified.status == VerifyRollbackStatus::MissingBlob
+                        && verified.current_hash.as_deref() == Some(info.after_hash.as_str()))
+                {
+                    return Err(format!(
+                        "{file} in {} matches the patch for {purl}, but the record cannot identify the registry. Save any local changes, check the source and move the matching cache copy aside before retrying.",
+                        copy.location()
+                    ));
+                }
+                continue;
+            }
             match verified.status {
                 VerifyRollbackStatus::Ready => patched += 1,
                 // Reported before the file is compared with the patched
@@ -290,6 +324,32 @@ pub(crate) async fn restore(
             }
             restored.files += patched;
             restored.copies.push(copy);
+        } else if !dry_run
+            && blocked.is_none()
+            && matches!(copy.source, Source::Directory | Source::Prefix)
+        {
+            recheck.push(copy);
+        }
+    }
+    // A previous restore may have put the files back but failed to
+    // resync Cargo's checksums. Retry the engine's all-original path
+    // before giving up the record, without claiming a file restore.
+    for copy in recheck {
+        let result = rollback_package_patch(
+            common.read_scope(),
+            purl,
+            &copy.path,
+            &record.files,
+            &blobs,
+            false,
+        )
+        .await;
+        if !result.success {
+            return Err(format!(
+                "could not recheck the checksums of {purl} in {}: {}. Fix the checksum file and retry.",
+                copy.location(),
+                result.error.as_deref().unwrap_or("the recheck failed")
+            ));
         }
     }
     if restored.copies.is_empty() {

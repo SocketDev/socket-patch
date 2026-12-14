@@ -708,14 +708,19 @@ fn ledger_key_for(state: &VendorState, purl: &str) -> Option<String> {
     socket_patch_core::vendor::state::lookup_entry_kv(&state.entries, purl).map(|(k, _)| k.clone())
 }
 
-/// A failed restore needs a retry. Keep the JSON warning and ensure a
-/// silent human run still explains its nonzero exit status.
-fn handoff_failure(common: &GlobalArgs, env: &mut Envelope, detail: String) {
-    env.mark_partial_failure();
-    if common.silent && !common.json {
+/// The vendoring succeeded but the older records still need a retry.
+/// Keep the migration warning and count the failed handoff separately.
+fn handoff_failure(common: &GlobalArgs, env: &mut Envelope, purls: &[String], detail: String) {
+    if !common.json {
         eprintln!("Error: {detail}");
     }
-    push_run_warning(env, common, VENDOR_MANIFEST_MIGRATION_FAILED, detail);
+    for purl in purls {
+        env.record(
+            PatchEvent::new(PatchAction::Failed, purl)
+                .with_error(VENDOR_MANIFEST_MIGRATION_FAILED, detail.clone()),
+        );
+    }
+    env.warn(VENDOR_MANIFEST_MIGRATION_FAILED, detail);
 }
 
 /// Migrate a project vendored by an older, manifest-mode CLI. For the purls
@@ -795,7 +800,7 @@ async fn migrate_legacy_manifest_records(
     // and the standalone `vendor` remedy it drives).
     use socket_patch_core::crawlers::Ecosystem;
     let mut attempted = std::collections::HashSet::new();
-    let mut restored_copy = false;
+    let mut restored_records = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
     for (purl, record) in records {
         let Some(key) = ledger_key_for(&state, purl) else {
@@ -835,6 +840,7 @@ async fn migrate_legacy_manifest_records(
                         handoff_failure(
                             common,
                             env,
+                            std::slice::from_ref(&k),
                             format!(
                                 "Kept the earlier manifest record for {k} after vendoring: {why}"
                             ),
@@ -842,7 +848,7 @@ async fn migrate_legacy_manifest_records(
                         continue;
                     }
                     Ok(Some(restored)) => {
-                        restored_copy = true;
+                        restored_records.push(k.clone());
                         restored.report_handoff(common, env, &entry.base_purl);
                     }
                     Ok(None) => {}
@@ -874,8 +880,8 @@ async fn migrate_legacy_manifest_records(
                 manifest_path.display(),
                 dropped.join(", ")
             );
-            if restored_copy {
-                handoff_failure(common, env, detail);
+            if !restored_records.is_empty() {
+                handoff_failure(common, env, &restored_records, detail);
             } else {
                 push_run_warning(env, common, VENDOR_MANIFEST_MIGRATION_FAILED, detail);
             }
@@ -1477,7 +1483,11 @@ mod migration_tests {
             "{stdout}{stderr}"
         );
         if let Some(detail) = error {
-            assert!(stderr.contains(detail), "{stdout}{stderr}");
+            assert_eq!(stderr.matches(detail).count(), 2, "{stdout}{stderr}");
+            assert!(
+                !stderr.contains("Warning: Kept the earlier manifest record"),
+                "{stderr}"
+            );
         }
         None
     }
@@ -1520,20 +1530,35 @@ mod migration_tests {
             },
         );
         fs::create_dir_all(root.join(".socket/blobs")).unwrap();
-        // No project marker is needed for an existing patch. A hosted
-        // registry is not a copy of the original, even when its bytes match.
+        // No project marker is needed. Another registry can be the
+        // mirror agent mode patched, or an unrelated hosted registry.
         fs::remove_file(root.join("Cargo.toml")).unwrap();
         let hosted = home.join("registry/src/other-registry/fixture-1.0.0");
         fs::create_dir_all(hosted.parent().unwrap()).unwrap();
         fs::rename(&cached, &hosted).unwrap();
         let client = crate::args::RunApiClient::new();
         use crate::commands::cargo_cache_restore::restore;
+        for dry in [false, true] {
+            let why = restore(&args, CRATE, &previous, dry, &client)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                why.contains("unverified Cargo registry") && why.contains("retry"),
+                "{why}"
+            );
+            assert_eq!(fs::read(hosted.join("lib.rs")).unwrap(), b"patched");
+        }
+        fs::write(hosted.join("lib.rs"), b"unrelated").unwrap();
         assert!(restore(&args, CRATE, &previous, false, &client)
             .await
             .unwrap()
             .is_none());
-        assert_eq!(fs::read(hosted.join("lib.rs")).unwrap(), b"patched");
+        assert_eq!(fs::read(hosted.join("lib.rs")).unwrap(), b"unrelated");
         fs::rename(&hosted, &cached).unwrap();
+        fs::write(&file, b"patched").unwrap();
+        // An ordinary file named like an index cannot hold a crate.
+        fs::write(home.join("registry/src/index.crates.io-unused"), b"").unwrap();
 
         assert!(restore(&args, CRATE, &previous, true, &client)
             .await
@@ -1694,7 +1719,20 @@ mod migration_tests {
             .iter()
             .any(|w| w.detail.contains("Cargo directory source")
                 && !w.detail.contains("move the affected cache copy")));
+        assert_eq!(env.summary.failed, 1);
+        args.silent = false;
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(env.summary.failed, 1);
         args.json = true;
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(env.summary.failed, 1);
+        assert_eq!(env.events[0].purl.as_deref(), Some(qualified.as_str()));
+        assert_eq!(
+            env.events[0].error_code.as_deref(),
+            Some(VENDOR_MANIFEST_MIGRATION_FAILED)
+        );
         std::fs::create_dir_all(root.join(".socket/blobs")).unwrap();
         std::fs::write(
             root.join(".socket/blobs").join(hash(b"original")),
@@ -1719,13 +1757,59 @@ mod migration_tests {
             restored.detail
         );
         assert!(!restored.detail.contains("registry cache"));
-        assert_eq!(std::fs::read(file).unwrap(), b"original");
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
         assert!(read_manifest(&manifest_path)
             .await
             .unwrap()
             .unwrap()
             .patches
             .is_empty());
+
+        // An interrupted attempt may have put the files back before
+        // updating Cargo's checksum file. Retain the record until the
+        // engine can resync it, even when the before-blob is gone.
+        use sha2::{Digest, Sha256};
+        std::fs::remove_file(root.join(".socket/blobs").join(hash(b"original"))).unwrap();
+        std::fs::write(
+            &manifest_path,
+            serde_json::json!({"patches":{(qualified.clone()):old}}).to_string(),
+        )
+        .unwrap();
+        let checksum = dir.join(".cargo-checksum.json");
+        std::fs::write(&checksum, b"{invalid").unwrap();
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(env.summary.failed, 1);
+        assert!(read_manifest(&manifest_path)
+            .await
+            .unwrap()
+            .unwrap()
+            .patches
+            .contains_key(&qualified));
+        assert_eq!(std::fs::read(&checksum).unwrap(), b"{invalid");
+        std::fs::write(
+            &checksum,
+            r#"{"files":{"src/lib.rs":"stale","other":"untouched"}}"#,
+        )
+        .unwrap();
+        let mut env = Envelope::new(EnvelopeCommand::Vendor);
+        migrate_legacy_manifest_records(&args, &manifest_path, &records, &client, &mut env).await;
+        assert_eq!(env.summary.failed, 0);
+        assert!(!warning_codes(&env).contains(&"cargo_cache_copy_restored"));
+        assert!(read_manifest(&manifest_path)
+            .await
+            .unwrap()
+            .unwrap()
+            .patches
+            .is_empty());
+        let checks: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(checksum).unwrap()).unwrap();
+        assert_eq!(
+            checks["files"]["src/lib.rs"],
+            format!("{:x}", Sha256::digest(b"original"))
+        );
+        assert_eq!(checks["files"]["other"], "untouched");
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
     }
 
     /// The same-uuid legacy case: the engine skipped `already_vendored`

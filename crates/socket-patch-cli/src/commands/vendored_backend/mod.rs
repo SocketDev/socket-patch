@@ -30,12 +30,33 @@ use crate::json_envelope::Envelope;
 /// Keep all of them when deciding whether a ledger record is redundant.
 type CargoRecords = HashMap<PurlKey, Vec<PatchRecord>>;
 
-fn still_recorded(records: &CargoRecords, purl: &str, record: &PatchRecord) -> bool {
-    records.get(&PurlKey::new(purl)).is_some_and(|matches| {
-        matches
-            .iter()
-            .any(|other| other.uuid == record.uuid || other.files == record.files)
-    })
+/// Agent mode still owns any file whose patched bytes it records, even
+/// when the manifest acquired a different patch of the same release.
+fn ledger_only_record<'a>(
+    records: &CargoRecords,
+    purl: &str,
+    record: &'a PatchRecord,
+) -> Option<std::borrow::Cow<'a, PatchRecord>> {
+    let Some(owners) = records.get(&PurlKey::new(purl)) else {
+        return Some(std::borrow::Cow::Borrowed(record));
+    };
+    if owners.iter().any(|other| other.uuid == record.uuid) {
+        return None;
+    }
+    // The rollback engine accepts either spelling for a package path.
+    fn relative(path: &str) -> &str {
+        path.strip_prefix("package/").unwrap_or(path)
+    }
+    let owned: std::collections::HashSet<_> = owners
+        .iter()
+        .flat_map(|owner| &owner.files)
+        .map(|(file, info)| (relative(file), info.after_hash.as_str()))
+        .collect();
+    let mut pending = record.clone();
+    pending
+        .files
+        .retain(|file, info| !owned.contains(&(relative(file), info.after_hash.as_str())));
+    (!pending.files.is_empty()).then_some(std::borrow::Cow::Owned(pending))
 }
 
 /// Stamp `details.mode` (`"vendored"` / `"hosted"`) on `events`: the
@@ -483,8 +504,12 @@ impl<'a> VendoredBackend<'a> {
         }
         use crate::commands::cargo_cache_restore::restore;
         match cargo_records.as_ref().expect("read above") {
-            Some(in_manifest) if still_recorded(in_manifest, purl, record) => Ok(None),
-            Some(_) => restore(&self.common, purl, record, opts.dry_run, api_client).await,
+            Some(in_manifest) => {
+                let Some(pending) = ledger_only_record(in_manifest, purl, record) else {
+                    return Ok(None);
+                };
+                restore(&self.common, purl, &pending, opts.dry_run, api_client).await
+            }
             // Whose patch a patched copy holds cannot be told, and the
             // entry's record may be the last one that can restore it:
             // judge the copy without writing, and keep the entry of one
@@ -704,9 +729,21 @@ mod cargo_record_tests {
         let mut newer = record.clone();
         newer.uuid = "other".into();
         let index = |r| CargoRecords::from([(PurlKey::new(key), vec![r])]);
-        assert!(still_recorded(&index(newer.clone()), key, &record));
-        newer.files.get_mut("lib.rs").unwrap().after_hash = "c".repeat(64);
-        assert!(!still_recorded(&index(newer), key, &record));
-        assert!(still_recorded(&index(record.clone()), key, &record));
+        assert!(ledger_only_record(&index(newer.clone()), key, &record).is_none());
+        newer
+            .files
+            .insert("added.rs".into(), record.files["lib.rs"].clone());
+        let shared = newer.files.remove("lib.rs").unwrap();
+        newer.files.insert("package/lib.rs".into(), shared);
+        assert!(ledger_only_record(&index(newer.clone()), key, &record).is_none());
+        let mut two = record.clone();
+        two.files
+            .insert("old.rs".into(), record.files["lib.rs"].clone());
+        let pending = ledger_only_record(&index(newer.clone()), key, &two).unwrap();
+        assert_eq!(pending.files.len(), 1);
+        assert!(pending.files.contains_key("old.rs"));
+        newer.files.get_mut("package/lib.rs").unwrap().after_hash = "c".repeat(64);
+        assert!(ledger_only_record(&index(newer), key, &record).is_some());
+        assert!(ledger_only_record(&index(record.clone()), key, &record).is_none());
     }
 }
