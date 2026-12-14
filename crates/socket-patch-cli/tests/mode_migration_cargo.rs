@@ -1627,7 +1627,8 @@ async fn lockless_project_is_left_alone_by_hosted_and_vendored_mode() {
                 .unwrap_or_default()
                 .to_string();
             assert!(
-                detail.contains("cargo generate-lockfile") && detail.contains("1 crate"),
+                detail.contains("cargo generate-lockfile")
+                    && detail.contains("The 1 crate in cargo's registry cache"),
                 "{tag}: {stdout}"
             );
             assert!(
@@ -1661,9 +1662,10 @@ async fn lockless_project_is_left_alone_by_hosted_and_vendored_mode() {
     untouched("human scan", &said);
 
     // `get` names the crate itself, so the backends answer.
-    for (mode, want) in [
-        ("hosted", "redirect_cargo_no_lockfile"),
-        ("vendored", "cargo_no_lockfile"),
+    // The hosted refusal is a warning; the vendored one fails the crate.
+    for (mode, want, exit) in [
+        ("hosted", "redirect_cargo_no_lockfile", 0),
+        ("vendored", "cargo_no_lockfile", 1),
     ] {
         let mut args = vec!["get", UUID_H, "--mode", mode, "--json", "--yes"];
         args.extend(api);
@@ -1672,11 +1674,50 @@ async fn lockless_project_is_left_alone_by_hosted_and_vendored_mode() {
             stdout.contains(want) && stdout.contains("cargo generate-lockfile"),
             "get --mode {mode} (exit {code}): {stdout}\n{stderr}"
         );
+        assert_eq!(code, exit, "get --mode {mode}: {stdout}\n{stderr}");
         let env: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
         assert_eq!(hosted_pinned(&env), 0, "{stdout}");
         assert_eq!(env["summary"]["applied"], 0, "{stdout}");
         untouched(&format!("get --mode {mode}"), &stdout);
     }
+
+    // #480: the user overrides the crate with a `[patch.crates-io]` path
+    // entry. A scan leaves the lockless project out before the rewriter
+    // sees it; `get` reaches the rewriter, which reads the override and
+    // refuses to replace it rather than ask for a lock (with a lock, the
+    // crawl never finds an overridden crate).
+    let manifest = read(&proj, "Cargo.toml");
+    std::fs::create_dir_all(proj.join("local-dep/src")).unwrap();
+    std::fs::write(
+        proj.join("local-dep/Cargo.toml"),
+        format!("[package]\nname = \"{DEP}\"\nversion = \"{version}\"\nedition = \"2018\"\n"),
+    )
+    .unwrap();
+    std::fs::write(proj.join("local-dep/src/lib.rs"), "pub fn user_fork() {}\n").unwrap();
+    let overridden = format!("{manifest}\n[patch.crates-io]\n{DEP} = {{ path = \"local-dep\" }}\n");
+    std::fs::write(proj.join("Cargo.toml"), &overridden).unwrap();
+    // The consent gate answers first; with the conflict accepted, the
+    // rewriter still refuses to replace the override.
+    for (flags, want) in [
+        (&[][..], "user_patch_conflict"),
+        (
+            &["--allow-patch-conflicts"][..],
+            "redirect_cargo_dep_overridden",
+        ),
+    ] {
+        let mut args = vec!["get", UUID_H, "--mode", "hosted", "--json", "--yes"];
+        args.extend(flags);
+        args.extend(api);
+        let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
+        assert!(
+            stdout.contains(want),
+            "get over a user override, {flags:?} (exit {code}): {stdout}\n{stderr}"
+        );
+        assert_eq!(read(&proj, "Cargo.toml"), overridden, "{stdout}");
+        assert!(!proj.join(".cargo/config.toml").exists(), "{stdout}");
+    }
+    std::fs::write(proj.join("Cargo.toml"), &manifest).unwrap();
+    std::fs::remove_dir_all(proj.join("local-dep")).unwrap();
 
     // With the lock back, the same scan vendors the crate.
     std::fs::write(proj.join("Cargo.lock"), &lock).unwrap();
@@ -1824,8 +1865,8 @@ async fn existing_wiring_survives_a_missing_lock() {
         "the pin is left in place: {stdout}"
     );
 
-    // `get` names the patch again: the pin is confirmed where it is, with
-    // the note that no lock records its version, and not refused.
+    // `get` names the patch again: hosted mode does nothing more with the
+    // pin until a lock exists. It is left as it is, and the warning says so.
     let mut args = vec!["get", UUID_H, "--mode", "hosted", "--json", "--yes"];
     args.extend(api);
     let (code, stdout, stderr) = run_socket(&proj, &args, &cargo_home);
@@ -1833,7 +1874,11 @@ async fn existing_wiring_survives_a_missing_lock() {
     let env: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
     assert_eq!(
         warning_codes(&env),
-        vec!["redirect_pin_lockless".to_string()],
+        vec!["redirect_cargo_no_lockfile".to_string()],
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("pin already in Cargo.toml is left as it is"),
         "{stdout}"
     );
     assert_eq!(

@@ -73,8 +73,9 @@ pub(super) fn lockfile_only_note(n: usize) -> String {
 
 /// What an empty crawl says when `warnings` on stderr say why nothing was
 /// found (a lockfile or layout that could not be read, project directories
-/// below that an agent-mode scan left): the generic "install first" hint
-/// would send the user the wrong way.
+/// below that an agent-mode scan left, a Cargo project with no lock whose
+/// cached crates were left out): the generic "install first" hint would
+/// send the user the wrong way.
 pub(crate) fn no_packages_unreadable(warnings: usize) -> String {
     if warnings == 1 {
         "No packages found (see the warning).".to_string()
@@ -460,21 +461,36 @@ pub(super) const PRUNE_SKIPPED_EMPTY: &str = "Warning: --prune skipped: no insta
 pub(super) const CARGO_NO_LOCKFILE: &str = "cargo_no_lockfile";
 
 /// The [`CARGO_NO_LOCKFILE`] detail. `left_out` counts the cached crates
-/// the scan dropped: none on a machine that never built the project.
-pub(super) fn cargo_no_lockfile_detail(left_out: usize) -> String {
+/// the scan dropped: none on a machine that never built the project. Only
+/// those are left out (a crate the project already vendors is still found
+/// through the vendor ledger), and a lock that is there but unreadable
+/// needs repairing before `cargo generate-lockfile` can help.
+pub(super) fn cargo_no_lockfile_detail(
+    why: socket_patch_core::crawlers::LocklessCargo,
+    left_out: usize,
+) -> String {
+    use socket_patch_core::crawlers::LocklessCargo;
     let cache = match left_out {
         0 => String::new(),
+        1 => " The 1 crate in cargo's registry cache may be another project's and was left \
+              out of this scan."
+            .to_string(),
         n => format!(
-            " The registry cache holds {}, which may be other projects' and {} left out.",
-            crate::ui::plural(n, "crate", "crates"),
-            if n == 1 { "was" } else { "were" },
+            " The {n} crates in cargo's registry cache may be other projects' and were left \
+             out of this scan."
         ),
     };
-    format!(
-        "this Cargo project has no Cargo.lock that can be read, so nothing says which crate \
-         versions it builds, and its crates were not checked for patches.{cache} Run `cargo \
-         generate-lockfile` and scan again"
-    )
+    match why {
+        LocklessCargo::NoLock => format!(
+            "this Cargo project has no Cargo.lock, so nothing says which crate versions it \
+             builds.{cache} Run `cargo generate-lockfile` and scan again"
+        ),
+        LocklessCargo::UnreadableLock => format!(
+            "this Cargo project's Cargo.lock cannot be read as a lockfile, so nothing says \
+             which crate versions it builds.{cache} Repair Cargo.lock, or delete it and run \
+             `cargo generate-lockfile`, then scan again"
+        ),
+    }
 }
 
 /// The `vendor_ledger_entry_unwired` warning: vendored entries whose

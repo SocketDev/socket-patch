@@ -533,26 +533,40 @@ async fn cargo_prelude(
     // left in cargo's shared registry cache, and cargo prefers a `[patch]`
     // entry that satisfies the requirement over a newer registry release,
     // so wiring it would move the build to this version, or wire a crate
-    // the project never builds (#2577). A crate this project already
-    // vendors at this version was decided earlier and stays vendorable: a
-    // library that keeps its lock out of version control has none on a
-    // fresh clone.
-    let wired_before =
-        prior_manifest_path.is_some() || !legacy_paths.is_empty() || prior_socket_copy;
-    if !wired_before
-        && matches!(
-            cargo_lock::probe_lock_entry(project_root, name, version).await,
-            cargo_lock::LockEntryProbe::NoLockfile
-        )
-    {
-        return Err(refused(
-            NO_LOCKFILE,
-            format!(
-                "this project has no Cargo.lock, so nothing says which version of {name} it \
-                 builds ({name} {version} may be another project's copy in cargo's shared \
-                 registry cache); run `cargo generate-lockfile`, then run this again"
-            ),
-        ));
+    // the project never builds (#2577). A crate this project already wires
+    // at this version (a `[patch]` entry, in the manifest or a legacy
+    // config) was decided earlier and stays vendorable: a library that
+    // keeps its lock out of version control has none on a fresh clone. A
+    // copy dir left behind with nothing pointing at it is not wiring.
+    //
+    // A lock that is there but cannot be read says as little, and the wet
+    // run would only fail on it after the download and the manifest edit.
+    let wired_before = prior_manifest_path.is_some() || !legacy_paths.is_empty();
+    if !wired_before {
+        match cargo_lock::probe_lock_entry(project_root, name, version).await {
+            cargo_lock::LockEntryProbe::NoLockfile => {
+                return Err(refused(
+                    NO_LOCKFILE,
+                    format!(
+                        "this project has no Cargo.lock, so nothing says which version of \
+                         {name} it builds ({name} {version} may be another project's copy in \
+                         cargo's shared registry cache); run `cargo generate-lockfile`, then \
+                         run this again"
+                    ),
+                ));
+            }
+            cargo_lock::LockEntryProbe::Unreadable => {
+                return Err(refused(
+                    NO_LOCKFILE,
+                    format!(
+                        "this project's Cargo.lock cannot be read as a lockfile, so nothing \
+                         says which version of {name} it builds; repair Cargo.lock (or delete \
+                         it and run `cargo generate-lockfile`), then run this again"
+                    ),
+                ));
+            }
+            _ => {}
+        }
     }
 
     // Wiring (manifest or legacy config) already points at THIS copy.
@@ -2799,6 +2813,58 @@ mod tests {
         );
         assert!(!root.join(".socket/vendor").exists());
         assert!(!root.join("Cargo.lock").exists());
+
+        // A lock that is there but cannot be read says as little: refused
+        // before the download too, with the lock named as what to repair.
+        tokio::fs::write(root.join("Cargo.lock"), "<<<<<<< HEAD\n")
+            .await
+            .unwrap();
+        for dry_run in [true, false] {
+            let detail = expect_refused(
+                run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await,
+                NO_LOCKFILE,
+            );
+            assert!(
+                detail.contains("cannot be read") && detail.contains("repair Cargo.lock"),
+                "{detail}"
+            );
+        }
+        assert_eq!(
+            tokio::fs::read(root.join("Cargo.toml")).await.unwrap(),
+            manifest
+        );
+        assert!(!root.join(".socket/vendor").exists());
+    }
+
+    /// A copy dir an earlier run left behind, with no `[patch]` entry on
+    /// it any more (the user put the manifest back), is not wiring: with no
+    /// lock the crate is refused like one never vendored.
+    #[tokio::test]
+    async fn test_no_lockfile_refuses_a_leftover_copy_with_no_wiring() {
+        let (dir, blobs, pristine, record) = fixture().await;
+        let root = dir.path();
+        let manifest = tokio::fs::read(root.join("Cargo.toml")).await.unwrap();
+        let (result, _, _) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        tokio::fs::write(root.join("Cargo.toml"), &manifest)
+            .await
+            .unwrap();
+        tokio::fs::remove_file(root.join("Cargo.lock"))
+            .await
+            .unwrap();
+        assert!(socket_copy_present(root, "cfg-if", "1.0.4").await);
+
+        for dry_run in [true, false] {
+            expect_refused(
+                run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await,
+                NO_LOCKFILE,
+            );
+        }
+        assert_eq!(
+            tokio::fs::read(root.join("Cargo.toml")).await.unwrap(),
+            manifest
+        );
     }
 
     /// A crate the project already vendors stays vendorable once its lock

@@ -2583,13 +2583,6 @@ fn rewrite_cargo_with(
                     continue;
                 }
             }
-        } else if toml_plans.iter().all(|(_, plan)| !plan.changed) {
-            // NO Cargo.lock, and every declaration carries this patch's
-            // registry already: a pin an earlier run (or an earlier release)
-            // wrote. The Socket registry serves the patched version alone,
-            // so the pin itself says what the project builds; it stays, and
-            // a `[registries]` block gone missing is put back below.
-            LockCommit::InPlace
         } else {
             // NO Cargo.lock: nothing on disk says which version of the crate
             // the project builds. The copy this dependency was found as may
@@ -2600,16 +2593,35 @@ fn rewrite_cargo_with(
             // crate in from crates.io, past a pin that reaches only the
             // declarations it sits on. Hosted mode re-points the version a
             // lock resolves, so ask for one, as the gem lane does.
-            result.warnings.push(RewriteWarning {
-                code: "redirect_cargo_no_lockfile".into(),
-                detail: format!(
+            //
+            // A pin already in the manifests (written while a lock existed,
+            // or by a release before #2577) is in the same position: it
+            // stays where it is, and is neither confirmed nor moved to a
+            // newer patch until a lock says what the project resolves.
+            let pinned = manifests
+                .iter()
+                .any(|(_, t)| CargoRegistryPins::of(t).pin_for(&dep.name).is_some());
+            let detail = if pinned {
+                format!(
+                    "this project has no Cargo.lock, so nothing says what {name} resolves \
+                     to or what else depends on it; the Socket registry pin already in \
+                     Cargo.toml is left as it is (nothing rewritten). Run `cargo \
+                     generate-lockfile`, then run this again",
+                    name = dep.name
+                )
+            } else {
+                format!(
                     "this project has no Cargo.lock, so nothing says which version of {name} \
                      it builds ({name} {version} may be another project's copy in cargo's \
                      shared registry cache); redirect skipped (nothing rewritten). Run `cargo \
                      generate-lockfile`, then run this again",
                     name = dep.name,
                     version = dep.version
-                ),
+                )
+            };
+            result.warnings.push(RewriteWarning {
+                code: "redirect_cargo_no_lockfile".into(),
+                detail,
             });
             continue;
         };
@@ -22587,8 +22599,8 @@ mod tests {
     /// The served purl may name the crate by its folded name (`lazy-static`,
     /// `inflector`): the redirect pins the dependency the project declares
     /// and locks as `lazy_static` (`Inflector`), writing only that spelling,
-    /// and a re-run over its output is a no-op, with the lock and (the pin
-    /// in place, read by the manifest's dependency key) without it.
+    /// and a re-run over its output is a no-op. Without the lock the pin is
+    /// still read by the manifest's dependency key, and left as it is.
     #[test]
     fn cargo_folded_override_name_pins_the_projects_spelling() {
         for (spelled, folded) in [("lazy_static", "lazy-static"), ("Inflector", "inflector")] {
@@ -22640,17 +22652,19 @@ mod tests {
                 second.warnings
             );
             // The lock gone (a library's fresh clone): the pin is still
-            // found under the manifest's spelling, and stays.
+            // found under the manifest's spelling, and left as it is.
             again.remove("Cargo.lock");
             let lockless = rewrite_registry_redirect(&again, &overrides);
-            assert!(
-                lockless.files.is_empty() && lockless.warnings.is_empty(),
-                "{spelled}: the pin stays without the lock: {:?}",
-                lockless.warnings
+            assert!(lockless.files.is_empty(), "{spelled}");
+            assert_eq!(
+                warning_codes(&lockless),
+                vec!["redirect_cargo_no_lockfile"],
+                "{spelled}"
             );
             assert!(
-                lockless.confirmed_cargo_uuids.contains(CARGO_UUID),
-                "{spelled}"
+                lockless.warnings[0].detail.contains("left as it is"),
+                "{spelled}: {:?}",
+                lockless.warnings
             );
         }
     }
@@ -22985,10 +22999,10 @@ mod tests {
 
     /// #2577: with NO Cargo.lock nothing says which version of the crate
     /// the project builds, and the copy the scan found may be one another
-    /// project left in cargo's shared registry cache. No new pin is
-    /// written, whatever the manifests declare: the patched crate alone,
-    /// beside other dependencies, or in a workspace whose members all pin
-    /// it. A pin that is in place already stays.
+    /// project left in cargo's shared registry cache. No crate is pinned,
+    /// whatever the manifests declare: the patched crate alone, beside
+    /// other dependencies, or in a workspace whose members all pin it. A
+    /// pin already in the manifest is left as it is, unconfirmed.
     #[test]
     fn cargo_without_a_lock_is_never_pinned() {
         let head = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n";
@@ -23027,27 +23041,28 @@ mod tests {
         );
         refused(files);
 
-        // A pin to an EARLIER patch of the crate is not moved to this one.
-        refused(one(&format!(
-            "{head}[dependencies]\nserde = {{ version = \"1.0.190\", registry = \
-             \"socket-patch-00000000-0000-4000-8000-000000000000\" }}\n"
-        )));
-
-        // A pin to THIS patch, which an earlier run or release wrote, stays:
-        // the manifest is left as it is, the pin is confirmed, and only the
-        // `[registries]` block it needs is put back.
-        let pinned = format!(
-            "{head}[dependencies]\nserde = {{ version = \"1.0.190\", registry = \"{}\" }}\n",
-            cargo_reg()
-        );
-        let r = rewrite_registry_redirect(&one(&pinned), &[cargo_sparse_override()]);
-        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-        assert!(r.confirmed_cargo_uuids.contains(CARGO_UUID));
-        assert_eq!(
-            r.files.keys().map(String::as_str).collect::<Vec<_>>(),
-            vec![".cargo/config.toml"],
-            "the manifest stays, no lock is written"
-        );
+        // A pin already in the manifest, to this patch or to an earlier
+        // one, stays as it is: nothing is written, it is not confirmed and
+        // not moved, and the detail says the pin was left.
+        for registry in [
+            cargo_reg(),
+            "socket-patch-00000000-0000-4000-8000-000000000000".to_string(),
+        ] {
+            let pinned = one(&format!(
+                "{head}[dependencies]\nserde = {{ version = \"1.0.190\", registry = \"{registry}\" }}\n"
+            ));
+            let r = rewrite_registry_redirect(&pinned, &[cargo_sparse_override()]);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{registry}");
+            assert!(r.confirmed_cargo_uuids.is_empty(), "{registry}");
+            assert_eq!(warning_codes(&r), vec!["redirect_cargo_no_lockfile"]);
+            let detail = &r.warnings[0].detail;
+            assert!(
+                detail.contains("pin already in Cargo.toml is left as it is")
+                    && detail.contains("cargo generate-lockfile")
+                    && !detail.contains("another project's copy"),
+                "{detail}"
+            );
+        }
 
         // The lock is what changes the answer.
         let r = rewrite_registry_redirect(

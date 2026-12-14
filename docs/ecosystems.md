@@ -4140,12 +4140,17 @@ lets apply try it. That case, a git dependency and a `path` dependency are repor
 Hosted and vendored mode need a `Cargo.lock`. Without one nothing says which crate
 versions the project builds, and the cache holds what every project on the machine
 built: a patch for a crate another project left there would move this project to that
-release, or wire in a crate it never builds. So `scan --mode hosted` and
-`scan --mode vendored` leave the cached crates out and warn once (`cargo_no_lockfile`),
-and `get` refuses the crate (`redirect_cargo_no_lockfile`, `cargo_no_lockfile`). Run
-`cargo generate-lockfile` and run the command again. A crate the project already
-vendors stays in sync without a lock, so a library that keeps `Cargo.lock` out of
-version control needs the lock only when it takes a new patch.
+release, or wire in a crate it never builds. So a hosted or vendored `scan` (a
+scan given no `--mode` included, when it resolves to one of them) leaves the cached
+crates out and warns once (`cargo_no_lockfile`), and `get` refuses the crate
+(`redirect_cargo_no_lockfile`, `cargo_no_lockfile`). Run `cargo generate-lockfile` and
+run the command again. Agent mode is unchanged.
+
+A library that keeps `Cargo.lock` out of version control has none on a fresh clone.
+A crate it already vendors stays in sync there, and can be checked, updated and
+reverted, so vendored mode needs the lock only to take a new crate. A hosted pin
+already in `Cargo.toml` stays as it is, and hosted mode does nothing more with it
+until the lock exists.
 
 ## Cargo: vendored wiring in Cargo.toml
 

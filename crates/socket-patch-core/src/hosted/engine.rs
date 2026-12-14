@@ -3356,10 +3356,12 @@ async fn constraints_link_warnings(
 /// the confirmed candidates whose pin would be contested wiring, a
 /// [`REDIRECT_PIN_LOCKLESS`] warning per lockless pin, and a
 /// [`REDIRECT_COPY_UNPATCHED`] warning per pnpm or yarn copy a pin's own
-/// lock installs beside it. A lockless NuGet /
-/// Cargo pin ([`UnlockedPin`]) is written as before — whether such a pin
-/// may be written at all is the open hosted-rollback decision (E45) — but
-/// the run says that nothing can manage it until a lockfile exists.
+/// lock installs beside it. A lockless NuGet pin ([`UnlockedPin`]) is
+/// written as before — whether such a pin may be written at all is the
+/// open hosted-rollback decision (E45) — but the run says that nothing can
+/// manage it until a lockfile exists. A Cargo pin is not written or
+/// confirmed without a `Cargo.lock` (the rewriter's
+/// `redirect_cargo_no_lockfile`, #2577), so none reaches this warning.
 ///
 /// A deliberate partial redirect keeps its behavior too: a dep whose
 /// bundled or user-patched copy the rewriters knowingly left on the

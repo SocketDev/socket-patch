@@ -22,10 +22,6 @@
 //! * `lockless_other_dependencies` — the same project with no committed
 //!   `Cargo.lock`: nothing says which crate versions it builds, so the scan
 //!   leaves its crates alone and asks for a lock (#2577).
-//! * `user_patch_same_crate` / `config_patch_same_crate` — a lockless
-//!   project whose user overrides the patched crate with a `[patch]` path
-//!   entry (root manifest or `.cargo/config.toml`): left alone in the same
-//!   way, the override intact (#480).
 //!
 //! Every shape runs the same chain against the real cargo: a baseline build
 //! with a private CARGO_HOME (network to crates.io for fixture setup only),
@@ -116,11 +112,6 @@ struct Shape {
     /// scan leaves the project's crates out with. The scan must leave every
     /// file untouched.
     refused: Option<&'static str>,
-    /// Extra crates.io dependencies fetched into the CARGO_HOME by a helper
-    /// project before the scan: a patched crate the project itself resolves
-    /// elsewhere (a `[patch]` override) still needs its registry copy for
-    /// the served `.crate`, exactly as on a machine that built it before.
-    prefetch: &'static str,
     /// A dependency line the fresh checkout adds AFTER the scan, which
     /// locks its own crates.io copy of the (single) patched crate version
     /// beside the Socket one (#679, #863): VEX must then attest nothing, and
@@ -495,19 +486,6 @@ async fn run_shape(shape: Shape) -> Option<()> {
     }
     if shape.lockless {
         std::fs::remove_file(proj.join("Cargo.lock")).unwrap();
-    }
-    if !shape.prefetch.is_empty() {
-        let helper = tmp.path().join("prefetch");
-        std::fs::create_dir_all(helper.join("src")).unwrap();
-        std::fs::write(helper.join("Cargo.toml"), helper_manifest(shape.prefetch)).unwrap();
-        std::fs::write(helper.join("src/main.rs"), "fn main() {}\n").unwrap();
-        let fetched = cargo(&helper, &["build", "-q"], &home);
-        assert!(
-            fetched.status.success(),
-            "{}: the prefetch helper must build:\n{}",
-            shape.tag,
-            stderr(&fetched)
-        );
     }
     let before = snapshot(&proj);
 
@@ -981,10 +959,6 @@ fn pin_patched_versions(proj: &Path, home: &Path, patches: &[Patch]) -> Result<(
     Ok(())
 }
 
-fn helper_manifest(deps: &str) -> String {
-    format!("[package]\nname = \"prefetch\"\nversion = \"0.1.0\"\nedition = \"2018\"\n\n[dependencies]\n{deps}")
-}
-
 fn consumer_manifest(deps: &str) -> String {
     format!("[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2018\"\n\n[dependencies]\n{deps}")
 }
@@ -1012,7 +986,6 @@ async fn cargo_hosted_multi_version_pins_each_declaration_and_removes_cleanly() 
         crlf: false,
         lockless: false,
         refused: None,
-        prefetch: "",
         contest: None,
         restored: vec![],
     };
@@ -1038,7 +1011,6 @@ async fn cargo_hosted_legacy_config_is_restored_byte_for_byte() {
         crlf: false,
         lockless: false,
         refused: None,
-        prefetch: "",
         contest: None,
         restored: vec![],
     };
@@ -1090,7 +1062,6 @@ async fn cargo_hosted_explicit_crates_io_registry_is_pinned() {
             crlf: false,
             lockless: false,
             refused: None,
-            prefetch: "",
             contest: None,
             restored: vec![("Cargo.toml", restored)],
         };
@@ -1126,7 +1097,6 @@ async fn cargo_hosted_multiline_inline_table_is_pinned() {
             crlf,
             lockless: false,
             refused: None,
-            prefetch: "",
             contest: None,
             restored: vec![],
         };
@@ -1181,7 +1151,6 @@ async fn cargo_hosted_dotted_and_literal_spellings_are_pinned() {
             crlf,
             lockless: false,
             refused: None,
-            prefetch: "",
             contest: None,
             restored: vec![],
         };
@@ -1226,7 +1195,6 @@ async fn cargo_hosted_config_trailing_bytes_are_restored() {
             crlf: false,
             lockless: false,
             refused: None,
-            prefetch: "",
             contest: None,
             restored: vec![],
         };
@@ -1262,7 +1230,6 @@ async fn cargo_hosted_same_line_in_two_sections_removes_cleanly() {
         crlf: false,
         lockless: false,
         refused: None,
-        prefetch: "",
         contest: None,
         restored: vec![],
     };
@@ -1304,7 +1271,6 @@ async fn cargo_hosted_workspace_member_declaration_is_pinned() {
         crlf: false,
         lockless: false,
         refused: None,
-        prefetch: "",
         contest: None,
         restored: vec![],
     };
@@ -1329,7 +1295,6 @@ async fn cargo_hosted_crlf_project_keeps_its_line_endings() {
         crlf: true,
         lockless: false,
         refused: None,
-        prefetch: "",
         contest: None,
         restored: vec![],
     };
@@ -1357,7 +1322,6 @@ async fn cargo_hosted_refuses_a_crate_another_crate_depends_on() {
         crlf: false,
         lockless: false,
         refused: Some("redirect_cargo_transitive_dependents"),
-        prefetch: "",
         contest: None,
         restored: vec![],
     };
@@ -1386,7 +1350,6 @@ async fn cargo_hosted_leaves_a_lockless_project_alone() {
         crlf: false,
         lockless: true,
         refused: Some("cargo_no_lockfile"),
-        prefetch: "",
         contest: None,
         restored: vec![],
     };
@@ -1418,88 +1381,6 @@ async fn cargo_hosted_refuses_a_project_declaring_cargo_below_1_68() {
         crlf: false,
         lockless: false,
         refused: Some("redirect_cargo_old_cargo"),
-        prefetch: "",
-        contest: None,
-        restored: vec![],
-    };
-    let _ = run_shape(shape).await;
-}
-
-fn local_crate(name: &str, version: &str) -> String {
-    format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2018\"\n")
-}
-
-/// #480: the user overrides the patched crate with a root
-/// `[patch.crates-io]` path entry. Pinning the declaration to the Socket
-/// registry would silently drop the override (cargo: "patch … was not used
-/// in the crate graph") and, with a lock, break `cargo fetch --locked`, so
-/// hosted mode must rewrite nothing. The project has no committed
-/// `Cargo.lock` (a library), and the registry cache holds the crates.io
-/// copy another project fetched: before #2577 the crawl handed that copy
-/// to the rewriter, which read the override table and refused. The scan
-/// now leaves a lockless project's crates out before the rewriter runs, so
-/// the override stays where it is with `cargo_no_lockfile`. (The rewriter's
-/// own refusal, with and without a lock, is covered by its unit tests: the
-/// lock-scoped crawl never discovers an overridden crate.)
-#[tokio::test(flavor = "multi_thread")]
-async fn cargo_hosted_leaves_a_lockless_root_manifest_patch_override_alone() {
-    let shape = Shape {
-        tag: "user-patch-same-crate",
-        files: vec![
-            (
-                "Cargo.toml",
-                format!(
-                    "{}\n[patch.crates-io]\ncfg-if = {{ path = \"cfg-if-local\" }}\n",
-                    consumer_manifest("cfg-if = \"1.0.4\"\n")
-                ),
-            ),
-            ("src/main.rs", "fn main() {}\n".to_string()),
-            ("cfg-if-local/Cargo.toml", local_crate("cfg-if", "1.0.4")),
-            (
-                "cfg-if-local/src/lib.rs",
-                "pub fn user_fork() {}\n".to_string(),
-            ),
-        ],
-        patches: vec![CFG_IF_1],
-        oracle: Vec::new(),
-        crlf: false,
-        lockless: true,
-        refused: Some("cargo_no_lockfile"),
-        prefetch: "cfg-if = \"=1.0.4\"\n",
-        contest: None,
-        restored: vec![],
-    };
-    let _ = run_shape(shape).await;
-}
-
-/// #480: the same override in the project `.cargo/config.toml` under the
-/// index-URL spelling (cargo merges `[patch]` from the config chain): the
-/// manifest says nothing, and the lockless project is still left alone.
-#[tokio::test(flavor = "multi_thread")]
-async fn cargo_hosted_leaves_a_lockless_config_patch_override_alone() {
-    let shape = Shape {
-        tag: "config-patch-same-crate",
-        files: vec![
-            ("Cargo.toml", consumer_manifest("cfg-if = \"1.0.4\"\n")),
-            (
-                ".cargo/config.toml",
-                "[patch.\"https://github.com/rust-lang/crates.io-index\"]\n\
-                 cfg-if = { path = \"local/cfg-if\" }\n"
-                    .to_string(),
-            ),
-            ("src/main.rs", "fn main() {}\n".to_string()),
-            ("local/cfg-if/Cargo.toml", local_crate("cfg-if", "1.0.4")),
-            (
-                "local/cfg-if/src/lib.rs",
-                "pub fn user_fork() {}\n".to_string(),
-            ),
-        ],
-        patches: vec![CFG_IF_1],
-        oracle: Vec::new(),
-        crlf: false,
-        lockless: true,
-        refused: Some("cargo_no_lockfile"),
-        prefetch: "cfg-if = \"=1.0.4\"\n",
         contest: None,
         restored: vec![],
     };
@@ -1526,7 +1407,6 @@ async fn cargo_hosted_contested_by_a_later_crates_io_copy() {
         refused: None,
         contest: Some("crc32fast = \"=1.5.0\""),
         restored: vec![],
-        prefetch: "",
     };
     let _ = run_shape(shape).await;
 }
