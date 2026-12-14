@@ -8,7 +8,6 @@ use std::path::Path;
 use crate::constants::npm_family::{BUN_LOCK, PNPM_SHRINKWRAP_LEGACY};
 use crate::formats::governing_locks::{npm_governing_family, npm_lock_files, NpmLockFamily};
 use crate::formats::yarn::{grammar as yarn_grammar, YarnLockGrammar};
-use crate::origin::hosted_patch_uuid;
 use crate::utils::pnpm_workspace::lockfile_disabled;
 use crate::utils::purl::npm_purl;
 use crate::vendor::npm_flavor::NpmLockFlavor;
@@ -125,7 +124,7 @@ fn is_hosted(entry: &LockfileEntry) -> bool {
     entry
         .resolved
         .as_deref()
-        .and_then(|url| hosted_patch_uuid(url, &[]))
+        .and_then(|url| crate::origin::hosted_patch_uuid(url, &[]))
         .is_some()
 }
 

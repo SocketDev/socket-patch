@@ -447,7 +447,7 @@ mod architecture_tests {
     // Some readers have test-only imports and helpers before the entry
     // model. Stop at the test module so those do not hide production code.
     fn before_tests(src: &str) -> &str {
-        src.split_once("\nmod tests {")
+        src.split_once("#[cfg(test)]\nmod ")
             .map_or(src, |(prod, _)| prod)
     }
 
@@ -462,11 +462,12 @@ mod architecture_tests {
             );
         }
         let model_end = fs_at.or(view_at).unwrap_or(prod.len());
-        // Skip the module docs and imports: the model starts after them.
+        // Imports can pull in I/O and host policy too. Keep those uses
+        // in the registry view.
         let model = &prod[..model_end];
         let model_code: String = model
             .lines()
-            .filter(|l| !l.trim_start().starts_with("//") && !l.starts_with("use "))
+            .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
         for needle in IMPURE {
@@ -495,6 +496,36 @@ mod architecture_tests {
             "example.rs",
             "#[cfg(test)]\nuse std::path::Path;\nfn read() { std::fs::read(path); }\n",
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "the entry-model section uses `std::fs`")]
+    fn an_imported_filesystem_is_still_io() {
+        check(
+            "example.rs",
+            "use std::fs;\nfn read() { fs::read_to_string(path); }\n",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the entry-model section uses `crate::origin::`")]
+    fn imported_origin_policy_is_not_part_of_a_model() {
+        check(
+            "example.rs",
+            "use crate::origin::same_hosted_base;\nfn accepts() { same_hosted_base(a, b); }\n",
+        );
+    }
+
+    #[test]
+    fn named_and_external_test_modules_end_the_production_section() {
+        for module in ["mod reader_tests { async fn read() {} }", "mod cases;"] {
+            let src = format!("{PURE_READER}\nfn parse() {{}}\n#[cfg(test)]\n{module}");
+            assert_eq!(
+                before_tests(&src),
+                format!("{PURE_READER}\nfn parse() {{}}\n")
+            );
+            assert!(pure_reader_violations(&src).is_empty());
+        }
     }
 
     #[test]
