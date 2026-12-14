@@ -4814,7 +4814,7 @@ fn pnpm_trust(
         format!("{detail}.")
     } else {
         let rush_note = if spliced_rush > 0 && !all_locks_legacy {
-            format!(" {PNPM_TRUST_RUSH_MIXED_NOTE}.")
+            format!(" For the Rush lockfiles repointed in the same run, follow these steps. {PNPM_TRUST_RUSH_MIXED_NOTE}.")
         } else {
             String::new()
         };
@@ -4824,8 +4824,8 @@ fn pnpm_trust(
              node_modules tree and an empty store with \
              `pnpm install --frozen-lockfile --store-dir <new-empty-directory>`\
              {store_note}. Do not rely on `--force`: some versions re-resolve the \
-             upstream artifact. Run `socket-patch vex` after installation to verify \
-             the patched files.{rush_note}",
+             upstream artifact.{rush_note} Run `socket-patch vex` after installation to verify \
+             the patched files.",
             detail.trim_end_matches('.')
         )
     };
@@ -9372,7 +9372,7 @@ snapshots:
     }
 
     /// #713: a run that spliced only Rush locks gets the Rush remedy (the
-    /// env var rush forwards, the pnpm 11 experiment, `rush purge`), never
+    /// env var Rush forwards, the frozen install setting, `rush purge`), never
     /// the pnpm-only one, and writes no workspace file. The same lock at the
     /// repo root still plans the trustLockfile write, and a run that spliced
     /// both keeps the generic text plus the Rush note.
@@ -9414,6 +9414,42 @@ snapshots:
         let detail = pnpm_trust_detail(&done);
         assert!(detail.contains("--store-dir"), "{detail}");
         assert!(detail.contains(PNPM_TRUST_RUSH_MIXED_NOTE), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn rush_only_and_mixed_warnings_put_the_frozen_install_setting_before_install() {
+        let mut repo = MemoryProject::new();
+        repo.insert_text("rush.json", r#"{"rushVersion":"5.182.1"}"#);
+        let lock = "common/config/subspaces/team-b/pnpm-lock.yaml";
+        repo.insert_text(lock, LEFT_PAD_V9_LOCK);
+        for mixed in [false, true] {
+            if mixed {
+                repo.insert_text("pnpm-lock.yaml", LEFT_PAD_V9_LOCK);
+            }
+            let (_, done) = npm_rewrite(&ProjectView::Memory(&repo), &BTreeSet::new()).await;
+            assert!(done.rewrite.files.contains_key(lock));
+            let detail = pnpm_trust_detail(&done);
+            assert_eq!(
+                detail.contains("No repo-root trust setting was written"),
+                !mixed
+            );
+            let mut remaining = detail;
+            for step in [
+                "repo-root `trustLockfile` setting",
+                "`--trust-lockfile` do not reach Rush's install",
+                "pnpm 12 with subspaces",
+                "usePnpmFrozenLockfileForRushInstall",
+                "common/config/rush/experiments.json",
+                "rush purge",
+                "pnpm_config_trust_lockfile=true rush install",
+                "socket-patch vex",
+            ] {
+                remaining = remaining
+                    .split_once(step)
+                    .unwrap_or_else(|| panic!("missing or out of order: {step} in {detail}"))
+                    .1;
+            }
+        }
     }
 
     /// Hosted pins the Rush locks lockfile discovery reads

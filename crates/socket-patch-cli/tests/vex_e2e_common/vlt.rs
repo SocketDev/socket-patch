@@ -89,6 +89,8 @@ impl VltMode {
 
 /// What the flow patched and how to judge it.
 pub struct VltVexCase<'a> {
+    /// Use the same CLI that produced this checkout, including in prebuilt runs.
+    pub socket_bin: PathBuf,
     /// Log / directory tag (unique per call within one scratch dir).
     pub tag: &'a str,
     pub mode: VltMode,
@@ -232,7 +234,6 @@ pub fn assert_skipped<'a>(
 }
 
 fn matrix<F: FnOnce(&Path)>(project: &Path, scratch: &Path, case: &VltVexCase<'_>, install: F) {
-    let bin = binary();
     let mode = case.mode;
     let what = format!("{} {}", case.tag, mode.label());
     let ok = |step: &str| eprintln!("VLT-VEX {} {} {step} ok", case.tag, mode.label());
@@ -264,7 +265,7 @@ fn matrix<F: FnOnce(&Path)>(project: &Path, scratch: &Path, case: &VltVexCase<'_
         ..VexRun::online(&api)
     };
 
-    let out = run_vex(&bin, &checkout, &online());
+    let out = run_vex(&case.socket_bin, &checkout, &online());
     assert_eq!(out.code, Some(0), "{what} manifest-deleted: {out}");
     assert_attested(out.doc(), case.purl, case.uuid, mode.marker(), case.vulns);
     ok("manifest-deleted");
@@ -273,7 +274,7 @@ fn matrix<F: FnOnce(&Path)>(project: &Path, scratch: &Path, case: &VltVexCase<'_
         embedded.push(VexVia::Vendor);
     }
     for via in embedded {
-        let out = run_vex(&bin, &checkout, &online().via(via));
+        let out = run_vex(&case.socket_bin, &checkout, &online().via(via));
         assert_eq!(out.code, Some(0), "{what} embedded {via:?}: {out}");
         assert_eq!(
             out.envelope["status"], "noManifest",
@@ -301,7 +302,7 @@ fn matrix<F: FnOnce(&Path)>(project: &Path, scratch: &Path, case: &VltVexCase<'_
         .collect();
     strip_ledgers(&checkout);
     let views_before = api.view_requests(case.uuid);
-    let out = run_vex(&bin, &checkout, &online());
+    let out = run_vex(&case.socket_bin, &checkout, &online());
     assert_eq!(out.code, Some(0), "{what} ledgers-deleted: {out}");
     assert_attested(out.doc(), case.purl, case.uuid, mode.marker(), case.vulns);
     assert!(
@@ -313,7 +314,7 @@ fn matrix<F: FnOnce(&Path)>(project: &Path, scratch: &Path, case: &VltVexCase<'_
 
     let requests_before = api.request_count();
     let out = run_vex(
-        &bin,
+        &case.socket_bin,
         &checkout,
         &VexRun {
             patch_server_url: case.patch_server_url.clone(),
@@ -345,7 +346,7 @@ fn matrix<F: FnOnce(&Path)>(project: &Path, scratch: &Path, case: &VltVexCase<'_
             no_verify,
             ..online()
         };
-        let out = run_vex(&bin, &checkout, &run);
+        let out = run_vex(&case.socket_bin, &checkout, &run);
         match mode {
             VltMode::Vendored => {
                 assert_eq!(

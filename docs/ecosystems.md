@@ -1206,27 +1206,27 @@ unchanged specifiers).
 
 On pnpm >=11 a repointed lock does not install under Rush's default flow: `rush install`
 either fails (`ERR_PNPM_TARBALL_URL_MISMATCH` /
-`ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION`) or, on pnpm 11, exits 0 after silently
+`ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION`) or, on pnpm 11 and on pnpm 12 with subspaces, exits 0 after silently
 re-resolving the patched entries to the upstream registry. Rush runs pnpm in `common/temp`
-with a `pnpm-workspace.yaml` it generates, so neither the registry route nor
-`trustLockfile` are written in a Rush repo; the `redirect_pnpm_trust_lockfile` warning gives
-the Rush remedy instead
-(verified with Rush 5.180.0):
+with a `pnpm-workspace.yaml` it generates. The repo-root `trustLockfile` setting and the
+`--trust-lockfile` flag do not reach Rush. Hosted mode writes no registry route or trust
+setting for the Rush locks. The `redirect_pnpm_trust_lockfile` warning gives these steps
+(verified with Rush 5.180.0 and 5.182.1).
 
-- pnpm 12: install with `pnpm_config_trust_lockfile=true rush install` (set it in CI too).
-- pnpm 11: also set `"usePnpmFrozenLockfileForRushInstall": true` in
-  `common/config/rush/experiments.json`, so `rush install` stops passing
-  `--no-prefer-frozen-lockfile`.
-- pnpm <=10: nothing extra.
+1. On pnpm 11 and on pnpm 12 with subspaces, set `"usePnpmFrozenLockfileForRushInstall": true` in
+   `common/config/rush/experiments.json`, so `rush install` stops passing
+   `--no-prefer-frozen-lockfile`.
+2. Run `rush purge` so a warm store or old `node_modules` can't serve upstream files.
+3. On pnpm 11 and later, install with `pnpm_config_trust_lockfile=true rush install` (set the
+   variable in CI too). On pnpm 10 and earlier, use `rush install`.
+4. Verify the installed files with `socket-patch vex`.
 
-Run `rush purge` before `rush install` so a warm store or old `node_modules` can't serve the
-upstream files, then verify with `socket-patch vex`. Don't rebuild the lock
-(`rush update --full`): that discards the hosted patches.
+Avoid `rush update --full`. Rebuilding the lock discards the hosted patches.
 
 ## npm: vlt notes
 
 [vlt](https://www.vlt.sh) is supported in agent and hosted mode on every release from
-0.0.0-1 to 1.2.0, and in vendored mode from 0.0.0-19 (the first release whose lock has a
+0.0.0-1 to 1.10.0, and in vendored mode from 0.0.0-19 (the first release whose lock has a
 `lockfileVersion`; older locks are refused with `vendor_lockfile_version_unsupported`),
 excluding the broken and never-published releases listed in
 [vlt compatibility](testing/vlt-compatibility.md#releases). vlt's lock is
@@ -1246,7 +1246,7 @@ reads all of them:
 | C | rc.15 … rc.32 | `1` | tilde (`~npm~name@ver`), 3-tuples |
 | D | rc.33 … 1.0.7 | `1` | tilde, the registry URL in slot [3] |
 | E | 1.0.8 … 1.1.1 | `1` | tilde, hashed peer extras (`~peer.<hex>`) |
-| F | 1.2.0 | `1` | as E, plus the global store |
+| F | 1.2.0 … 1.10.0 | `1` | as E, plus the global store |
 
 A lock socket-patch cannot read exactly as vlt does (a UTF-8 BOM, another
 `lockfileVersion`, a `nodes` section outside vlt's one-node-per-line layout) is refused:
@@ -1282,7 +1282,10 @@ no optional dependency from the lock of such a project; mixed projects install i
 release). The advisory names the kept copies by what they are: unpatched copies after
 `scan`/`get`, patched copies after `rollback`/`remove`, and, after a hosted → vendored
 takeover, the installed copies of the now-vendored optional dependencies (whatever bytes
-the hosted pin left installed). `--no-vlt-install-cleanup` (or
+the hosted pin left installed). That takeover changes the node to a `file:` link,
+so a plain `vlt install` relinks it on supported releases from 0.0.0-19 through
+0.0.0-29 and on vlt 1.4.0 and later.
+`--no-vlt-install-cleanup` (or
 `SOCKET_NO_VLT_INSTALL_CLEANUP`) keeps the tree. `redirect_vlt_reinstall_required` says
 what happened and what to run; a stale or unchecked copy is never attested by the run's
 `--vex`.
@@ -1340,14 +1343,15 @@ workspace member's a `~peer.N` one from rc.15): vendored mode writes its `file` 
 without the extra, exactly as vlt writes a `file:` dependency, keeps its peer edges, and
 `vendor --revert` restores the extra. vlt 0.0.0-31 … rc.5 cannot reinstall a vendored
 `file:` dependency without the lock (`vendor_vlt_legacy_lockfile` on era-A locks: `··` ids,
-or URL-segment ids equal to a scalar `registry`), and A0 locks are refused. From 0.0.0-30 a
+or URL-segment ids equal to a scalar `registry`), and A0 locks are refused. On 0.0.0-30 … 1.3.8 a
 plain `vlt install` keeps an optional dependency's installed upstream copy after
 vendoring; `vendor_vlt_reinstall_required` says to run `vlt ci` (or delete `node_modules`
 and run `vlt install`) to link the vendored directory, and to upgrade to vlt 1.0.5 first
 when every dependency is optional (0.0.0-30 … 1.0.4 install none from the lock). The same advisory names any dependency whose
 `node_modules` link still resolves to vlt's store, and `vendor --revert` repeats it for an
 optional dependency (a plain `vlt install` keeps the link to the removed vendored
-directory) or a link still into the vendored directory.
+directory) or a link still into the vendored directory. On vlt 1.4.0 and later, a plain
+`vlt install` relinks optional dependencies after both vendoring and reverting.
 
 `vendor --revert` undoes every recorded surface or none, and removes the directory only
 when nothing the project installs from still names it. A lock edge the ledger never

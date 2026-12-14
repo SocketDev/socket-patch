@@ -615,19 +615,24 @@ async fn vlt_hosted_then_vendored_takeover_keeps_an_optional_hosted_copy() {
         hosted::read(root, "vlt-lock.json").contains(&rel()),
         "{env:#}"
     );
+    let relink = "On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency.";
     assert_eq!(
         detail_of(&env, "redirect_vlt_reinstall_required"),
-        format!(
-            "vendored 1 hosted-pinned packages, but node_modules still holds 1 installed copies \
-             of the vendored optional dependencies; {}",
-            hosted::OPTIONAL_KEPT
-        )
+        "vendored 1 hosted-pinned packages, but node_modules still holds 1 installed \
+         copies of the vendored optional dependencies. On vlt 1.4.0 and later, run `vlt \
+         install` to relink them to the vendored directories. This also works on \
+         supported vlt releases from 0.0.0-19 through 0.0.0-29. On vlt 0.0.0-30 through \
+         1.3.8, a warm install keeps the old links, so run `vlt ci` or delete \
+         node_modules and run `vlt install`. On vlt 0.0.0-30 through 1.0.4 with only \
+         optional dependencies, upgrade to vlt 1.0.5 or later first because both \
+         commands remove the installed copy."
     );
+    let vendor = detail_of(&env, "vendor_vlt_reinstall_required");
     assert!(
-        detail_of(&env, "vendor_vlt_reinstall_required")
-            .starts_with("left-pad@1.3.0 is an optional dependency"),
+        vendor.starts_with("left-pad@1.3.0 is an optional dependency"),
         "{env:#}"
     );
+    assert!(vendor.ends_with(relink), "{env:#}");
     assert_eq!(
         std::fs::read(hosted::store_dir(root, TILDE_ID).join("index.js")).unwrap(),
         PATCHED
@@ -664,7 +669,7 @@ async fn vlt_vendored_then_hosted_takeover_of_an_optional_dep_asks_for_vlt_ci() 
     let detail = detail_of(&env, "vendor_vlt_reinstall_required");
     assert!(
         detail.starts_with(
-            "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 and later) \
+            "left-pad@1.3.0 is an optional dependency: `vlt install` (vlt 0.0.0-30 … 1.3.8) \
              keeps node_modules linked to the vendored `file:` directory"
         ) && detail.contains("run `vlt ci`"),
         "{detail}"
