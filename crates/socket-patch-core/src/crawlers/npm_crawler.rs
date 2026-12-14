@@ -4101,6 +4101,13 @@ impl NpmCrawler {
                     result.insert(purl, first);
                     continue;
                 };
+                // If the retry found no new path, keep the original walk
+                // exactly, including any entries the retry didn't probe.
+                let mut prior = first.iter();
+                if copies.iter().all(|c| prior.any(|old| old.path == c.path)) {
+                    *copies = first;
+                    continue;
+                }
                 // The retry skips already matched store entries. Put an
                 // omitted copy back before its next known neighbor, so a
                 // store copy stays ahead of a deeper importer. Matching
@@ -4111,7 +4118,9 @@ impl NpmCrawler {
                     {
                         before = index;
                     } else if !copies[before..].iter().any(|c| c.path == copy.path)
-                        && !resolves_to_any_sync(&copy.path, copies)
+                        // Only an earlier importer can stand in for a store
+                        // copy, just as when folding a single complete walk.
+                        && !resolves_to_any_sync(&copy.path, &copies[..before])
                     {
                         copies.insert(before, copy);
                     }
@@ -6309,13 +6318,20 @@ mod tests {
 
     #[test]
     fn retry_preserves_the_order_of_store_and_nested_copies() {
-        for recover in [false, true] {
+        for (recover, linked) in [(false, false), (true, false), (false, true), (true, true)] {
             let tmp = tempfile::tempdir().unwrap();
             let nm = tmp.path().join("node_modules");
             let store = nm.join(".pnpm/widget@1.0.0/node_modules/widget");
             let deep = nm.join("a/node_modules/b/node_modules/widget");
             write_pkg(&store, "widget", "1.0.0");
-            write_pkg(&deep, "widget", "1.0.0");
+            if linked {
+                // A later importer can link to an earlier store entry.
+                // A retry must not remove either first-pass spelling.
+                std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
+                link_dir(&store, &deep);
+            } else {
+                write_pkg(&deep, "widget", "1.0.0");
+            }
             let target = target_of("widget", "1.0.0");
             let purl = target.purl.clone();
             let found = retry_with_truncated_alias(&nm, &[&store, &deep], vec![target], |alias| {
