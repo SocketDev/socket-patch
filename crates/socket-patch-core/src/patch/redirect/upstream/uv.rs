@@ -3472,7 +3472,7 @@ mod declaration_tests {
     }
 
     #[test]
-    fn undo_does_not_use_the_override_it_removes_to_justify_a_release() {
+    fn undo_checks_the_override_that_survives_after_promotion() {
         let py = format!(
             "{HEAD}dependencies = [\"six>=1.17\"]\n[tool.uv]\n\
              override-dependencies = [\n    \"idna==3.7\",\n    {}\n    \"six==1.16.0\",\n]\n",
@@ -3484,12 +3484,20 @@ mod declaration_tests {
             six(None),
         );
         let (out, warning) = unwind_with_warning(&py, &text).unwrap();
-        assert!(warning.unwrap().contains("six>=1.17"));
-        assert!(!out.contains("overrides"), "{out}");
-        assert!(out.contains(&spec("==1.16.0", None)), "{out}");
+        // The ownership check only removes transitive pins. Once the
+        // dependency is direct, even a marked override stays in effect.
+        assert_eq!(warning, None);
+        assert!(
+            out.contains(&format!("requires-dist = [{}]", spec(">=1.17", None))),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("overrides = [{}]", spec("==1.16.0", None))),
+            "{out}"
+        );
 
-        // When no release remains in the lock, only the manifest's
-        // constraint needs to be respelled.
+        // A transitive override is removed. Its former version must
+        // still satisfy the remaining constraint if the package is locked.
         let py = py.replace("dependencies = [\"six>=1.17\"]", "dependencies = []")
             + "constraint-dependencies = [\"six>=1.17\"]\n";
         let text = format!(
@@ -3497,6 +3505,14 @@ mod declaration_tests {
             six(None),
             six(None)
         );
+        let locked = format!("[[package]]\nname = \"six\"\nversion = \"1.16.0\"\n\n{text}");
+        let (out, warning) = unwind_with_warning(&py, &locked).unwrap();
+        assert!(warning.unwrap().contains("six>=1.17"));
+        assert!(!out.contains("overrides"), "{out}");
+        assert!(out.contains(&spec("==1.16.0", None)), "{out}");
+
+        // When no release remains in the lock, only the manifest's
+        // constraint needs to be respelled.
         let (out, warning) = unwind_at(&py, &text, usize::MAX).unwrap();
         assert_eq!(warning, None);
         assert!(!out.contains("overrides"), "{out}");
