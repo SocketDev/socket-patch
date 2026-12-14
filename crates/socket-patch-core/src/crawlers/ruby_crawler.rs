@@ -2631,12 +2631,12 @@ pub struct BundlerRubyPlatforms {
 
 impl BundlerRubyPlatforms {
     fn record(&mut self, name: String, choice: Option<bool>) {
-        // A second declaration, including in an eval_gemfile, may
-        // override the first. Two unforced calls still agree.
+        // A second declaration, including in an eval_gemfile, can only
+        // settle the same choice when both declarations agree.
         self.choices
             .entry(name)
             .and_modify(|existing| {
-                if *existing != Some(false) || choice != Some(false) {
+                if *existing != choice {
                     *existing = None;
                 }
             })
@@ -6901,6 +6901,10 @@ mod tests {
     #[test]
     fn force_ruby_platform_counts_only_where_it_is_certain() {
         let yes = [
+            "group :test do\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
+            "group(:development) do\n  gem 'nokogiri', force_ruby_platform: true\nend\n",
+            "group :test, :development do\n  gem 'nokogiri', force_ruby_platform: true\nend\n",
+            "gem 'nokogiri', force_ruby_platform: true\ngem 'nokogiri', force_ruby_platform: true\n",
             "gem \"nokogiri\", force_ruby_platform: true\n",
             "source \"https://rubygems.org\"\ngem 'nokogiri', '1.18.10', :force_ruby_platform => true # why\n",
             "gem(\"nokogiri\", \"force_ruby_platform\": true)\n",
@@ -6920,7 +6924,10 @@ mod tests {
             "gem \"nokogiri\", force_ruby_platform: FORCE\n",
             "gem \"nokogiri\", force_ruby_platform: true if ENV[\"MUSL\"]\n",
             "if musl?\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
-            "group :test do\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
+            "if use_test?\n  group :test do\n    gem 'nokogiri', force_ruby_platform: true\n  end\nend\n",
+            "group :test do\n  platforms :ruby do\n    gem 'nokogiri', force_ruby_platform: true\n  end\nend\n",
+            "group :test do\n  install_if -> { true } do\n    gem 'nokogiri', force_ruby_platform: true\n  end\nend\n",
+            "group_by do\n  gem 'nokogiri', force_ruby_platform: true\nend\n",
             "gem \"nokogiri\", force_ruby_platform: true\ngem \"nokogiri\"\n",
             "gem \"nokogiri\", force_ruby_platform: true, **opts\n",
             "gem \"nokogiri\", force_ruby_platform: true, force_ruby_platform: false\n",

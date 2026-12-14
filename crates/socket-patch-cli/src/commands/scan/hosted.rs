@@ -1087,10 +1087,10 @@ async fn gem_stale_install_warnings(
             let judged = match local {
                 Some(record) => {
                     let judged = judge_installed_record(dir, record).await;
-                    // A local ruby patch record can name source files the
-                    // platform gem does not ship. Fall back to that build's
-                    // own archive, or withhold it just as for a view record.
-                    if unnamed_leaves.contains(leaf) && !judged.patched && !judged.stale_evidence {
+                    // A ruby patch record may describe different bytes or
+                    // files absent from a platform gem. Prefer that build's
+                    // own archive unless the files prove an in-place patch.
+                    if unnamed_leaves.contains(leaf) && !judged.patched {
                         if let Some(patched) = archive_patched().await {
                             entry.record(
                                 purl,
@@ -1099,10 +1099,12 @@ async fn gem_stale_install_warnings(
                                     stale_evidence: !patched,
                                 },
                             );
-                        } else {
-                            entry.unjudged = true;
+                            continue;
                         }
-                        continue;
+                        if !judged.stale_evidence {
+                            entry.unjudged = true;
+                            continue;
+                        }
                     }
                     if judged.patched
                         && !entry.upstream_archive
@@ -2988,8 +2990,8 @@ async fn run_redirect_selected_untracked(
         // installed materialization unpatched (or, for a copy patched in
         // place, undone by a reinstall from its upstream archive), so
         // attesting that purl from this run's records would contradict the
-        // run's own warning. Excluded purls fall back to `vex`'s normal
-        // installed-tree verification, which still attests patched files.
+        // run's own warning. When only the archive is stale the normal
+        // installed-tree verification can still attest patched files.
         // A confirmed uuid whose bundled instance (#469) or `npm:` alias
         // entry (#1081) the rewriter had to skip leaves that copy
         // unpatched, so it too is verified, never assumed.
@@ -3009,14 +3011,23 @@ async fn run_redirect_selected_untracked(
                     && !python_stale.unjudged_purls.contains(purl)
             })
             .collect();
-        // A healthy copy in another interpreter must not override a stale
-        // Python tree found by the probe, including with --vex-no-verify;
-        // likewise a vlt copy the heal could not prove patched.
+        // A healthy copy in another interpreter cannot override positive
+        // evidence from an installed copy, even with --vex-no-verify.
+        // Gem cache-only warnings and stale archives next to a verified
+        // in-place patch still allow normal verification of the files.
         params.known_stale = python_stale
             .stale_purls
             .iter()
             .chain(&nuget_stale.stale_purls)
             .chain(&vlt_stale.stale_purls)
+            .chain(
+                gem_stale
+                    .gems
+                    .iter()
+                    .filter(|gem| gem.installed.is_some() && !gem.in_place)
+                    .map(|gem| &gem.purl)
+                    .filter(|purl| gem_stale.stale_purls.contains(*purl)),
+            )
             .cloned()
             .collect();
         // An installed copy the probes could not judge is withheld, never
@@ -5429,6 +5440,22 @@ mod tests {
             url.into(),
             Some(format!("---\n1.0.0-x86_64-linux |checksum:{sha}\n")),
         );
+        // The ruby record's file hashes are for another build. A matching
+        // platform archive settles this copy even if a shared file differs.
+        let patched = gem_stale_install_warnings(
+            root,
+            false,
+            None,
+            &confirmed,
+            &records,
+            &Default::default(),
+            &mut views,
+        )
+        .await;
+        assert!(patched.stale_purls.is_empty());
+        assert!(patched.unjudged_purls.is_empty());
+        assert!(patched.gems.is_empty());
+
         let archive = root.join("vendor/cache").join(format!("{leaf}.gem"));
         std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
         std::fs::write(&archive, b"upstream prebuild").unwrap();

@@ -226,8 +226,8 @@ fn ruby_platform_option(text: &str, args: &[Arg]) -> Option<bool> {
 impl Declaration {
     /// A literal false or absent option cannot force the ruby gem when
     /// the whole declaration was read. A computed value or a conditional
-    /// true leaves the choice unknown. A source block added by a redirect
-    /// changes the registry without making the call conditional.
+    /// true leaves the choice unknown. Bundler evaluates source and group
+    /// blocks when reading the Gemfile, even for groups omitted at install.
     pub(crate) fn force_ruby_platform(&self, text: &str) -> Option<bool> {
         if self.problem.is_some() {
             return None;
@@ -244,7 +244,7 @@ impl Declaration {
             && after.is_some_and(|code| code.trim().is_empty())
             && block_stack(text, line_start)
                 .iter()
-                .all(|frame| frame.source.is_some()))
+                .all(|frame| frame.source.is_some() || frame.group))
         .then_some(true)
     }
 }

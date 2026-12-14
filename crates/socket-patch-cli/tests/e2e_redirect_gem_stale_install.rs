@@ -3865,6 +3865,70 @@ async fn a_leftover_platform_dir_of_a_ruby_only_lock_entry_is_not_judged() {
     assert_eq!(installed_lib(&leftover), UPSTREAM_LIB);
 }
 
+/// The platform gem is an active build, even when a patched ruby build
+/// is installed beside it. Trusting the record cannot hide known staleness.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_platform_prevents_attestation_beside_a_patched_ruby_copy() {
+    let server = MockServer::start().await;
+    let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
+    let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+    mount_api_with(
+        &server,
+        None,
+        &sha256_of(&real_gem(PATCHED_LIB)),
+        &[(PLATFORM, sha256_of(&prebuilt))],
+    )
+    .await;
+    serve_platform_gem_for_a_ruby_lock(&server, PLATFORM, &prebuilt, &upstream).await;
+    let uri = server.uri();
+    for no_verify in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        let home = project_home(&proj);
+        install_real_gem(&home, PATCHED_LIB);
+        let gem_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+        let vex_path = proj.join("out.vex.json");
+        let mut args = scan_args(
+            &proj,
+            &uri,
+            &[
+                "--json",
+                "--vex",
+                vex_path.to_str().unwrap(),
+                "--vex-product",
+                "pkg:gem/app@1.0.0",
+            ],
+        );
+        args.extend(["--patch-server-url", uri.as_str()]);
+        if no_verify {
+            args.push("--vex-no-verify");
+        }
+        args.push("--no-gem-install-refresh");
+        let (code, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(hosted_pinned(&env), 1, "{env}\n{stderr}");
+        assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB);
+        assert_eq!(stale_warnings(&env).len(), 1, "{env}");
+        assert!(
+            warnings_with_code(&env, "vex_omitted")
+                .iter()
+                .any(|message| message.contains("stale_install")),
+            "{env}"
+        );
+        assert_ne!(code, 0, "{env}");
+        assert!(!vex_path.exists());
+        // A refresh fixes the active copy. With the same lock and patch,
+        // the scan can now attest the release.
+        args.pop();
+        let (code, stdout, stderr) = common::run_with_env(&proj, &args, &[]);
+        assert_eq!(code, 0, "{stdout}\n{stderr}");
+        assert_eq!(installed_lib(&gem_dir), PATCHED_LIB);
+        assert!(std::fs::read_to_string(&vex_path).unwrap().contains(PURL));
+    }
+}
+
 /// #2619, where the copy cannot be replaced: the patch registry neither
 /// lists nor serves a gem for the platform copy Bundler installed for the
 /// `ruby`-only lock entry. The scan leaves the copy as it is and says so
