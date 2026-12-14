@@ -89,6 +89,7 @@ fn run_socket_env(
     cmd.current_dir(cwd);
     common::hermetic::scrub_extra(&mut cmd, &[common::hermetic::Extra::Venv]);
     cmd.env("CARGO_HOME", cargo_home);
+    cargo_e2e_matrix::isolate_build_dirs(&mut cmd);
     for (k, v) in env {
         cmd.env(k, v);
     }

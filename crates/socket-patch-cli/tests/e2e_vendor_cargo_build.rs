@@ -212,6 +212,7 @@ fn run_socket(cwd: &Path, args: &[&str], cargo_home: &Path) -> (i32, String, Str
     hermetic::scrub_extra(&mut cmd, &[hermetic::Extra::Venv]);
     cmd.current_dir(cwd);
     cmd.env("CARGO_HOME", cargo_home);
+    cargo_e2e_matrix::isolate_build_dirs(&mut cmd);
     let _fixture = prebuilt_common::prepare_command(
         &mut cmd,
         cwd,
