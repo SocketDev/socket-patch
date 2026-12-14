@@ -271,6 +271,7 @@ fn validate_warnings(v: &Value, e: &Expect, kind: Kind) -> Result<Vec<String>, S
         .flatten();
     let mut codes = Vec::new();
     let mut notices = Vec::new();
+    let mut unexpected = Vec::new();
     for warning in warnings {
         let Some(code) = warning["code"].as_str() else {
             continue;
@@ -281,9 +282,12 @@ fn validate_warnings(v: &Value, e: &Expect, kind: Kind) -> Result<Vec<String>, S
         {
             notices.push(warning);
         } else if !e.allowed_warnings.contains(&code) {
-            return Err(format!("unexpected warning: {warning}"));
+            unexpected.push(warning.to_string());
         }
         codes.push(code.to_owned());
+    }
+    if !unexpected.is_empty() {
+        return Err(format!("unexpected warnings: {}", unexpected.join(", ")));
     }
     if let Some((code, scope)) = &e.rewrite_notice {
         match (kind, scope) {
@@ -307,9 +311,12 @@ fn validate_warnings(v: &Value, e: &Expect, kind: Kind) -> Result<Vec<String>, S
                     // path can also contain the name of a missing package.
                     let subject = detail
                         .split_whitespace()
-                        .map(|word| word.trim_matches(['`', '\'', '"', ':', '.', ',']))
-                        .find(|word| word.starts_with("pkg:") || word.contains("=="));
-                    if !subject.is_some_and(|key| missing.remove(key)) {
+                        .map(|word| {
+                            word.trim_matches(['`', '\'', '"', ':', '.', ',', '(', ')', ';'])
+                        })
+                        .find(|word| word.starts_with("pkg:") || word.contains("=="))
+                        .ok_or_else(|| format!("{code}: no package subject in {detail:?}"))?;
+                    if !missing.remove(subject) {
                         return Err(format!(
                             "{code}: duplicate or unexpected package in {detail:?}"
                         ));
@@ -708,6 +715,16 @@ mod tests {
     }
 
     #[test]
+    fn unexpected_warnings_are_reported_together() {
+        let v = json!({
+            "warnings": [{"code": "first"}],
+            "redirect": {"warnings": [{"code": "second", "detail": "explanation"}]},
+        });
+        let err = validate_warnings(&v, &Expect::default(), Kind::Hosted).unwrap_err();
+        assert!(err.contains("first") && err.contains("second") && err.contains("explanation"));
+    }
+
+    #[test]
     fn uv_notices_match_whole_requirements_with_optional_quotes() {
         let expect = Expect {
             rewrite_notice: Some((
@@ -721,6 +738,17 @@ mod tests {
             {"code": "override", "detail": "override of 'bravo==2'."}
         ]});
         assert!(validate_warnings(&quoted, &expect, Kind::Hosted).is_ok());
+        let wrapped = json!({"warnings": [
+            {"code": "override", "detail": "wiring of (alpha==1) via uv"},
+            {"code": "override", "detail": "bravo==2; check uv"}
+        ]});
+        assert!(validate_warnings(&wrapped, &expect, Kind::Hosted).is_ok());
+        let unparseable = json!({"warnings": [
+            {"code": "override", "detail": "override without a requirement"}
+        ]});
+        assert!(validate_warnings(&unparseable, &expect, Kind::Hosted)
+            .unwrap_err()
+            .contains("no package subject"));
         let wrong_version = json!({"warnings": [
             {"code": "override", "detail": "override of alpha==10"},
             {"code": "override", "detail": "override of bravo==2"}
