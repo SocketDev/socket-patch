@@ -2526,17 +2526,9 @@ pub(crate) fn bundler_app_config_dir(root: &Path, env_value: Option<&OsStr>) -> 
     }
 }
 
-/// Whether Bundler is told to install the ruby-platform gem of every gem
-/// of the project at `root`, never a precompiled platform gem: its
-/// `force_ruby_platform` setting, read in `Bundler::Settings` priority
-/// (the app config file, then `BUNDLE_FORCE_RUBY_PLATFORM`, then the
-/// global config file; the first tier that sets it decides), or a
-/// `force_ruby_platform` option anywhere in the project's `Gemfile` or
-/// `gems.rb`. The manifest is only searched for the word, so a mention of
-/// it counts for every gem: the answer is for a caller that leaves a
-/// platform copy alone when Bundler may not load it.
-pub async fn bundler_forces_ruby_platform(root: &Path) -> bool {
-    bundler_forces_ruby_platform_with_env(
+/// Gems for which Bundler forces the ruby platform. `None` means all gems.
+pub async fn bundler_forced_ruby_platforms(root: &Path) -> Option<HashSet<String>> {
+    if bundler_forces_ruby_platform_with_env(
         root,
         bundle_env("BUNDLE_FORCE_RUBY_PLATFORM").as_deref(),
         bundle_env("BUNDLE_APP_CONFIG").as_deref(),
@@ -2544,11 +2536,44 @@ pub async fn bundler_forces_ruby_platform(root: &Path) -> bool {
         ambient_bundler_global_config_file(root).as_deref(),
     )
     .await
+    {
+        return None;
+    }
+    let lock = bundler_loaded_lock_in(&ProjectView::Disk(root)).await?;
+    let manifest = crate::formats::gem::bundler_manifest_for(lock);
+    let bytes = crate::utils::fs::read_regular_to_bytes(&root.join(manifest))
+        .await
+        .unwrap_or_default();
+    Some(forced_ruby_declarations(&String::from_utf8_lossy(&bytes)))
 }
 
-/// [`bundler_forces_ruby_platform`] with the environment passed explicitly
-/// (hermetic tests).
-pub async fn bundler_forces_ruby_platform_with_env(
+fn forced_ruby_declarations(text: &str) -> HashSet<String> {
+    use crate::formats::gem::declarations::{declarations, ArgKind};
+
+    if !text.contains("force_ruby_platform") {
+        return HashSet::new();
+    }
+    declarations(text)
+        .literal
+        .into_iter()
+        .filter(|decl| {
+            decl.args.iter().any(|arg| {
+                let ArgKind::Option { key, spelling, .. } = &arg.kind else {
+                    return false;
+                };
+                if key != "force_ruby_platform" {
+                    return false;
+                }
+                let value = text[arg.start + spelling.len()..arg.end].trim_start();
+                let value = value.strip_prefix("=>").unwrap_or(value).trim();
+                !matches!(value, "false" | "nil")
+            })
+        })
+        .map(|decl| decl.name)
+        .collect()
+}
+
+async fn bundler_forces_ruby_platform_with_env(
     root: &Path,
     setting_env: Option<&OsStr>,
     app_config_env: Option<&OsStr>,
@@ -2566,19 +2591,7 @@ pub async fn bundler_forces_ruby_platform_with_env(
         .or(in_file(
             read_global_config(global_config, ignore_config).await,
         ));
-    if setting.as_deref().is_some_and(bundler_truthy) {
-        return true;
-    }
-    for manifest in ["Gemfile", "gems.rb"] {
-        // Guarded: a FIFO or device squatting the path must not block. A
-        // manifest that is not UTF-8 is read as far as it can be.
-        if let Ok(bytes) = crate::utils::fs::read_regular_to_bytes(&root.join(manifest)).await {
-            if String::from_utf8_lossy(&bytes).contains("force_ruby_platform") {
-                return true;
-            }
-        }
-    }
-    false
+    setting.as_deref().is_some_and(bundler_truthy)
 }
 
 /// Bundler's app cache dir for `root` — where `bundle cache` writes and
@@ -6428,12 +6441,24 @@ mod tests {
         }
     }
 
-    /// `force_ruby_platform`, by tier and in the manifest: the app config
-    /// decides before the environment, the environment before the global
-    /// config, a falsy value at a higher tier shadows a truthy one below,
-    /// and a manifest that mentions the option counts for the project.
+    #[test]
+    fn force_ruby_platform_is_per_gem_and_ignores_comments_and_false() {
+        let text = r#"
+            gem "rack" # force_ruby_platform: true
+            gem "rake", force_ruby_platform: false
+            gem "ffi", :force_ruby_platform => false
+            gem "tzinfo", force_ruby_platform: nil
+            gem "nokogiri", force_ruby_platform: true
+            gem "sqlite3", :force_ruby_platform => true
+        "#;
+        assert_eq!(
+            forced_ruby_declarations(text),
+            HashSet::from(["nokogiri".to_string(), "sqlite3".to_string()])
+        );
+    }
+
     #[tokio::test]
-    async fn force_ruby_platform_is_read_by_tier_and_from_the_manifest() {
+    async fn force_ruby_platform_is_read_by_tier() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(root.join(".bundle")).unwrap();
@@ -6465,14 +6490,6 @@ mod tests {
         assert!(!forced(Some("true"), Some(global.clone())).await);
         std::fs::write(&app, "---\nBUNDLE_FORCE_RUBY_PLATFORM: \"true\"\n").unwrap();
         assert!(forced(Some("false"), None).await);
-        std::fs::remove_file(&app).unwrap();
-
-        std::fs::write(
-            root.join("Gemfile"),
-            "gem \"nokogiri\", force_ruby_platform: true\n",
-        )
-        .unwrap();
-        assert!(forced(None, None).await);
     }
 
     /// #2619: the platform builds of a gem version a gem home holds. Never

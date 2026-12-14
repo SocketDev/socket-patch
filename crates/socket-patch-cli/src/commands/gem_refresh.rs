@@ -1113,8 +1113,8 @@ pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
 /// builds is not asked about: there the lock says, and a build it does not
 /// name is another project's.
 ///
-/// Empty for every gem when the project forces the ruby platform
-/// ([`bundler_forces_ruby_platform`]): Bundler then loads the ruby gem,
+/// Empty for each gem for which the project forces the ruby platform
+/// ([`bundler_forced_ruby_platforms`]): Bundler then loads the ruby gem,
 /// and a platform copy in a gem home is another project's or a leftover.
 /// A platform dir with no gemspec beside a copy of the version that has
 /// one, in the same home, is a leftover nothing loads (#2087: what the
@@ -1122,19 +1122,22 @@ pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
 /// is not one of them; see [`loaded_copies`] for the same rule where a
 /// build's dir is looked up home by home.
 ///
-/// [`bundler_forces_ruby_platform`]: socket_patch_core::crawlers::ruby_crawler::bundler_forces_ruby_platform
+/// [`bundler_forced_ruby_platforms`]: socket_patch_core::crawlers::ruby_crawler::bundler_forced_ruby_platforms
 pub(crate) async fn held_platform_builds(
     cwd: &Path,
     homes: &[socket_patch_core::crawlers::ruby_crawler::BundlerGemHome],
     purls: &[String],
 ) -> Vec<Vec<GemBuild>> {
-    use socket_patch_core::crawlers::ruby_crawler::bundler_forces_ruby_platform;
+    use socket_patch_core::crawlers::ruby_crawler::bundler_forced_ruby_platforms;
     use socket_patch_core::crawlers::RubyCrawler;
 
     let mut held: Vec<Vec<GemBuild>> = vec![Vec::new(); purls.len()];
-    if purls.is_empty() || bundler_forces_ruby_platform(cwd).await {
+    if purls.is_empty() {
         return held;
     }
+    let Some(forced) = bundler_forced_ruby_platforms(cwd).await else {
+        return held;
+    };
     let crawler = RubyCrawler::new();
     let ruby_leaves: Vec<String> = purls
         .iter()
@@ -1143,7 +1146,13 @@ pub(crate) async fn held_platform_builds(
     for home in homes {
         let platform = crawler.find_platform_builds(&home.gems_dir, purls).await;
         let ruby = crawler.find_builds(&home.gems_dir, &ruby_leaves).await;
-        for ((held, builds), ruby) in held.iter_mut().zip(platform).zip(ruby) {
+        for (((held, builds), ruby), purl) in held.iter_mut().zip(platform).zip(ruby).zip(purls) {
+            if !forced.is_empty()
+                && socket_patch_core::utils::purl::purl_parts(purl)
+                    .is_some_and(|(_, name, _)| forced.contains(&name))
+            {
+                continue;
+            }
             let copies: Vec<PathBuf> = builds
                 .iter()
                 .map(|build| home.gems_dir.join(&build.leaf))

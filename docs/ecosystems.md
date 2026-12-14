@@ -5632,20 +5632,14 @@ from rubygems.org, and the files the patch changes are unpatched), it does not c
 its "keeps its patched bytes in installed trees" note or its `reinstall_required` warning:
 there is nothing to reinstall.
 
-A lock that names only the `ruby` platform (`PLATFORMS ruby`, with nokogiri locked as the plain
-`nokogiri (1.18.10)`) is what `bundle lock` writes under `force_ruby_platform`, and what older
-projects still carry. On a machine without that setting Bundler still installs the precompiled
-gem for the machine (`nokogiri-1.18.10-x86_64-linux-gnu`), prints "platform specific gems are
-getting installed, yet the lockfile includes only their generic ruby version", and loads that
-copy. The lock never names it, so for a gem locked that way socket-patch also looks at the
-platform gems installed in Bundler's gem homes: the scan replaces such a copy with the patched
-gem for that platform, checked against the sha256 the patch registry lists for it, and
-`rollback` and `remove` put the upstream platform gem back, checked against the sha256
-rubygems.org lists. When no sha256 can be had for it, the copy is left as it is and the run
-warns, naming the files to remove. A project that does set `force_ruby_platform` (in Bundler's
-config, in `BUNDLE_FORCE_RUBY_PLATFORM`, or as a gem option in the `Gemfile`) loads the ruby
-gem, and platform copies are then left alone. A `vendor/cache` archive of a platform gem the
-lock does not name is not replaced either: run `bundle cache` after the scan to refresh it.
+When a lock lists only the ruby gem (`nokogiri (1.18.10)` under `PLATFORMS ruby`),
+Bundler can still install and load a precompiled gem for the machine. The scan refreshes
+that installed copy with the platform gem verified against the patch registry's SHA-256.
+`rollback` and `remove` restore the upstream platform gem after verifying its checksum.
+If the checksum is unavailable, the copy stays in place and the run warns. When Bundler
+forces the ruby platform, the scan leaves platform copies alone. A per-gem `force_ruby_platform: true`
+option applies only to that gem. Run `bundle cache` to refresh
+`vendor/cache` archives for builds the lock does not name.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only

@@ -5084,6 +5084,46 @@ mod tests {
         assert!(out.warnings.is_empty());
     }
 
+    #[tokio::test]
+    async fn gem_stale_probe_checks_installed_prebuilds_of_a_ruby_only_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let home = gem_home(root);
+        let leaf = format!("{GEM_LEAF}-x86_64-linux");
+        let installed = home.join("gems").join(&leaf);
+        let spec = home.join("specifications").join(format!("{leaf}.gemspec"));
+        std::fs::create_dir_all(installed.join("lib")).unwrap();
+        std::fs::create_dir_all(spec.parent().unwrap()).unwrap();
+        std::fs::write(&spec, b"Gem::Specification.new {}").unwrap();
+        std::fs::write(installed.join("lib/stale_unit.rb"), GEM_UPSTREAM).unwrap();
+        std::fs::write(
+            root.join("Gemfile.lock"),
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    stale-unit (1.0.0)\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  stale-unit\n",
+        )
+        .unwrap();
+        let gemfile = root.join("Gemfile");
+        let manifest = "source 'https://rubygems.org'\ngem 'stale-unit'";
+        std::fs::write(&gemfile, manifest).unwrap();
+        let confirmed = one_confirmed();
+        let records = one_record();
+        let stale = probe(root, &confirmed, &records).await;
+        assert!(stale.stale_purls.contains(GEM_PURL));
+        assert!(detail_of(&stale.warnings[0]).contains(&leaf));
+        let unknown = probe(root, &confirmed, &Default::default()).await;
+        assert!(unknown.unjudged_purls.contains(GEM_PURL));
+
+        std::fs::write(&gemfile, format!("{manifest}, force_ruby_platform: true")).unwrap();
+        let forced = probe(root, &confirmed, &records).await;
+        assert!(forced.stale_purls.is_empty());
+        std::fs::write(&gemfile, manifest).unwrap();
+        std::fs::remove_file(spec).unwrap();
+        materialize_gem(root, GEM_PATCHED);
+        let leftover = probe(root, &confirmed, &records).await;
+        assert!(leftover.stale_purls.is_empty());
+        assert!(leftover.unjudged_purls.is_empty());
+    }
+
     /// Without an agent-mode record, an installed dir is judged by the
     /// archive RubyGems installed it from (`<home>/cache/<leaf>.gem`): a
     /// patched artifact's sha is patched and quiet, any other readable
