@@ -1138,21 +1138,29 @@ pub(crate) async fn held_platform_builds(
     let Some(forced) = bundler_forced_ruby_platforms(cwd).await else {
         return held;
     };
+    let indices: Vec<_> = purls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, purl)| {
+            (!socket_patch_core::utils::purl::purl_parts(purl)
+                .is_some_and(|(_, name, _)| forced.contains(&name)))
+            .then_some(i)
+        })
+        .collect();
+    if indices.is_empty() {
+        return held;
+    }
+    let purls: Vec<_> = indices.iter().map(|&i| purls[i].clone()).collect();
     let crawler = RubyCrawler::new();
     let ruby_leaves: Vec<String> = purls
         .iter()
         .map(|purl| GemBuild::ruby(purl).map(|b| b.leaf).unwrap_or_default())
         .collect();
     for home in homes {
-        let platform = crawler.find_platform_builds(&home.gems_dir, purls).await;
+        let platform = crawler.find_platform_builds(&home.gems_dir, &purls).await;
         let ruby = crawler.find_builds(&home.gems_dir, &ruby_leaves).await;
-        for (((held, builds), ruby), purl) in held.iter_mut().zip(platform).zip(ruby).zip(purls) {
-            if !forced.is_empty()
-                && socket_patch_core::utils::purl::purl_parts(purl)
-                    .is_some_and(|(_, name, _)| forced.contains(&name))
-            {
-                continue;
-            }
+        for ((&index, builds), ruby) in indices.iter().zip(platform).zip(ruby) {
+            let held = &mut held[index];
             let copies: Vec<PathBuf> = builds
                 .iter()
                 .map(|build| home.gems_dir.join(&build.leaf))

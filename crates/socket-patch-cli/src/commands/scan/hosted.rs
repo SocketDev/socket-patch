@@ -5089,6 +5089,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let home = gem_home(root);
+        std::fs::create_dir_all(root.join(".bundle")).unwrap();
+        std::fs::write(
+            root.join(".bundle/config"),
+            "BUNDLE_FORCE_RUBY_PLATFORM: false\n",
+        )
+        .unwrap();
         let leaf = format!("{GEM_LEAF}-x86_64-linux");
         let installed = home.join("gems").join(&leaf);
         let spec = home.join("specifications").join(format!("{leaf}.gemspec"));
@@ -5109,7 +5115,7 @@ mod tests {
         let records = one_record();
         let stale = probe(root, &confirmed, &records).await;
         assert!(stale.stale_purls.contains(GEM_PURL));
-        assert!(detail_of(&stale.warnings[0]).contains(&leaf));
+        assert!(stale.warnings.iter().any(|w| detail_of(w).contains(&leaf)));
         let unknown = probe(root, &confirmed, &Default::default()).await;
         assert!(unknown.unjudged_purls.contains(GEM_PURL));
 

@@ -2192,12 +2192,26 @@ async fn gemfile_lockfile_call_in(
     view: &ProjectView<'_>,
     manifest: &str,
 ) -> Option<crate::formats::gem::manifest::GemfileLockfile> {
-    use crate::formats::gem::manifest::{eval_gemfile_paths, gemfile_lockfile};
+    use crate::formats::gem::manifest::gemfile_lockfile;
+    let mut found: Option<crate::formats::gem::manifest::GemfileLockfile> = None;
+    visit_gemfiles(view, manifest, |text| {
+        if let Some(call) = gemfile_lockfile(text) {
+            found = Some(match found.take() {
+                None => call,
+                Some(prev) => prev.merge(call),
+            });
+        }
+    })
+    .await;
+    found
+}
+
+async fn visit_gemfiles(view: &ProjectView<'_>, manifest: &str, mut visit: impl FnMut(&str)) {
+    use crate::formats::gem::manifest::eval_gemfile_paths;
     use crate::utils::relpath::{is_anchored, resolve_rel};
     const MAX_FILES: usize = 32;
     let mut queue = std::collections::VecDeque::from([manifest.to_string()]);
     let mut seen: HashSet<String> = HashSet::new();
-    let mut found: Option<crate::formats::gem::manifest::GemfileLockfile> = None;
     while let Some(rel) = queue.pop_front() {
         if seen.len() >= MAX_FILES || !seen.insert(rel.clone()) {
             continue;
@@ -2206,12 +2220,7 @@ async fn gemfile_lockfile_call_in(
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
-        if let Some(call) = gemfile_lockfile(&text) {
-            found = Some(match found.take() {
-                None => call,
-                Some(prev) => prev.merge(call),
-            });
-        }
+        visit(&text);
         let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
         for path in eval_gemfile_paths(&text) {
             if is_anchored(&path) {
@@ -2222,7 +2231,6 @@ async fn gemfile_lockfile_call_in(
             }
         }
     }
-    found
 }
 
 /// The ONE lockfile bundler reads for the project `view` shows: the lock of
@@ -2526,7 +2534,8 @@ pub(crate) fn bundler_app_config_dir(root: &Path, env_value: Option<&OsStr>) -> 
     }
 }
 
-/// Gems for which Bundler forces the ruby platform. `None` means all gems.
+/// App config takes precedence over the environment and then global config.
+/// `None` means every gem may be forced to use the ruby platform.
 pub async fn bundler_forced_ruby_platforms(root: &Path) -> Option<HashSet<String>> {
     if bundler_forces_ruby_platform_with_env(
         root,
@@ -2539,38 +2548,52 @@ pub async fn bundler_forced_ruby_platforms(root: &Path) -> Option<HashSet<String
     {
         return None;
     }
-    let lock = bundler_loaded_lock_in(&ProjectView::Disk(root)).await?;
-    let manifest = crate::formats::gem::bundler_manifest_for(lock);
-    let bytes = crate::utils::fs::read_regular_to_bytes(&root.join(manifest))
-        .await
-        .unwrap_or_default();
-    Some(forced_ruby_declarations(&String::from_utf8_lossy(&bytes)))
+    let view = ProjectView::Disk(root);
+    let mut forced = Some(HashSet::new());
+    let manifests = match bundler_loaded_lock_in(&view).await {
+        Some(lock) => vec![crate::formats::gem::bundler_manifest_for(lock)],
+        None => vec!["Gemfile", "gems.rb"],
+    };
+    for manifest in manifests {
+        visit_gemfiles(&view, manifest, |text| {
+            if let Some(names) = &mut forced {
+                match forced_ruby_declarations(text) {
+                    Some(local) => names.extend(local),
+                    None => forced = None,
+                }
+            }
+        })
+        .await;
+    }
+    forced
 }
 
-fn forced_ruby_declarations(text: &str) -> HashSet<String> {
+fn forced_ruby_declarations(text: &str) -> Option<HashSet<String>> {
     use crate::formats::gem::declarations::{declarations, ArgKind};
-
-    if !text.contains("force_ruby_platform") {
-        return HashSet::new();
+    let mut forced = HashSet::new();
+    let calls = declarations(text);
+    if calls.dynamic
+        && crate::formats::gem::manifest::code_lines(text)
+            .any(|(_, _, code)| code.contains("force_ruby_platform"))
+    {
+        return None;
     }
-    declarations(text)
-        .literal
-        .into_iter()
-        .filter(|decl| {
-            decl.args.iter().any(|arg| {
-                let ArgKind::Option { key, spelling, .. } = &arg.kind else {
-                    return false;
-                };
-                if key != "force_ruby_platform" {
-                    return false;
+    for decl in calls.literal {
+        if decl.opaque_last(text).is_some()
+            || decl.args.iter().any(|arg| match &arg.kind {
+                ArgKind::Dynamic => true,
+                ArgKind::Option { key, spelling, .. } if key == "force_ruby_platform" => {
+                    let value = text[arg.start + spelling.len()..arg.end].trim_start();
+                    let value = value.strip_prefix("=>").unwrap_or(value).trim();
+                    !matches!(value, "false" | "nil")
                 }
-                let value = text[arg.start + spelling.len()..arg.end].trim_start();
-                let value = value.strip_prefix("=>").unwrap_or(value).trim();
-                !matches!(value, "false" | "nil")
+                _ => false,
             })
-        })
-        .map(|decl| decl.name)
-        .collect()
+        {
+            forced.insert(decl.name);
+        }
+    }
+    Some(forced)
 }
 
 async fn bundler_forces_ruby_platform_with_env(
@@ -6453,7 +6476,41 @@ mod tests {
         "#;
         assert_eq!(
             forced_ruby_declarations(text),
-            HashSet::from(["nokogiri".to_string(), "sqlite3".to_string()])
+            Some(HashSet::from([
+                "nokogiri".to_string(),
+                "sqlite3".to_string()
+            ]))
+        );
+    }
+
+    #[test]
+    fn opaque_gem_options_do_not_authorize_prebuild_refresh() {
+        assert_eq!(
+            forced_ruby_declarations("gem name, force_ruby_platform: true"),
+            None
+        );
+        for opts in ["**opts", "{ force_ruby_platform: true }", "OPTS"] {
+            assert_eq!(
+                forced_ruby_declarations(&format!("gem 'ffi', {opts}")),
+                Some(HashSet::from(["ffi".to_string()]))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_forced_platforms_from_both_candidates_and_includes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("Gemfile"), "eval_gemfile 'native.rb'").unwrap();
+        std::fs::write(
+            root.join("native.rb"),
+            "gem 'ffi', force_ruby_platform: true",
+        )
+        .unwrap();
+        std::fs::write(root.join("gems.rb"), "gem 'pg', force_ruby_platform: true").unwrap();
+        assert_eq!(
+            bundler_forced_ruby_platforms(root).await,
+            Some(HashSet::from(["ffi".to_string(), "pg".to_string()]))
         );
     }
 
