@@ -37,6 +37,15 @@ impl Size {
     }
 }
 
+/// A rewrite may report one notice for the project or one per package.
+/// Each package has a distinct subject in its notice detail, either a
+/// complete gem PURL or a uv requirement including the version.
+#[derive(Debug, Clone)]
+pub enum NoticeScope {
+    Project,
+    Packages(Vec<String>),
+}
+
 /// What a correct scan of a fixture reports.
 #[derive(Debug, Clone, Default)]
 pub struct Expect {
@@ -48,9 +57,14 @@ pub struct Expect {
     pub redirected: usize,
     /// `redirect.rewrittenFiles` for that run (project-relative).
     pub rewritten: Vec<String>,
-    /// Warning codes a correct run may emit (`redirect.warnings[].code`,
-    /// top-level `warnings[].code`). Any other code fails the run.
+    /// Optional warning codes in either warnings array. Only these and
+    /// the required `rewrite_notice` code may appear.
     pub allowed_warnings: Vec<&'static str>,
+    /// A notice that must cover its scope on a hosted scan and
+    /// disappear on a rescan (e.g. one refresh per patched gem).
+    /// These fixtures have no dry-run scenario. A dry run would need
+    /// separate expectations for proposed changes.
+    pub rewrite_notice: Option<(&'static str, NoticeScope)>,
     /// `lockfileOnlyPackages` on a rescan, when the first scan's install
     /// cleanup removes installed copies (vlt drops the patched store
     /// entries so the next install fetches the patch).
@@ -320,6 +334,7 @@ mod tests {
             );
             let uuids = |f: &Fixture| f.patches.iter().map(|p| p.uuid.clone()).collect::<Vec<_>>();
             assert_eq!(uuids(&fa), uuids(&fb), "{}", pm.name);
+            assert_eq!(fa.files, fb.files, "{}: different artifact bytes", pm.name);
             assert_eq!(fa.expect.scanned, size.packages, "{}", pm.name);
             assert_eq!(fa.patches.len(), size.patched, "{}", pm.name);
             assert_eq!(fa.expect.redirected, size.patched, "{}", pm.name);
@@ -333,6 +348,109 @@ mod tests {
                     pm.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bundler_serves_the_gem_and_installed_file_it_advertises() {
+        use sha2::Digest as _;
+        use std::io::Read as _;
+
+        fn member(bytes: &[u8], name: &str) -> Vec<u8> {
+            let mut archive = tar::Archive::new(bytes);
+            let mut data = Vec::new();
+            archive
+                .entries()
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.path().unwrap() == std::path::Path::new(name))
+                .unwrap()
+                .read_to_end(&mut data)
+                .unwrap();
+            data
+        }
+
+        fn unpack(gem: &[u8], name: &str) -> Vec<u8> {
+            let compressed = member(gem, name);
+            let mut data = Vec::new();
+            flate2::read::GzDecoder::new(compressed.as_slice())
+                .read_to_end(&mut data)
+                .unwrap();
+            data
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = other::build_gem(
+            &mut gen::Tree::new(tmp.path()).unwrap(),
+            Size::scaled(20, 3, 1.0),
+        )
+        .unwrap();
+        assert_eq!(fixture.files.len(), 2 * fixture.patches.len());
+        for patch in &fixture.patches {
+            let registry = &patch.reference["registryOverride"];
+            let index = registry["indexUrl"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(PATCH_HOST)
+                .unwrap();
+            let ids = &registry["identifiers"];
+            let name = ids["name"].as_str().unwrap();
+            let version = ids["version"].as_str().unwrap();
+            let url = format!("{index}gems/{name}-{version}.gem");
+            let (_, gem, _) = fixture
+                .files
+                .iter()
+                .find(|(path, _, _)| *path == url)
+                .unwrap();
+            let artifact = patch.reference["artifacts"][0]["url"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(PATCH_HOST)
+                .unwrap();
+            assert!(fixture
+                .files
+                .iter()
+                .any(|(path, bytes, _)| path == artifact && bytes == gem));
+            let digest = hex::encode(sha2::Sha256::digest(gem));
+            assert_eq!(ids["gemChecksumSha256"], digest);
+            assert_eq!(
+                patch.reference["artifacts"][0]["integrity"]["sha256"],
+                digest
+            );
+            let root = tmp.path().join("project/vendor/bundle/ruby/3.3.0");
+            let installed = root.join(format!("gems/{name}-{version}"));
+            let spec = std::fs::read_to_string(
+                root.join(format!("specifications/{name}-{version}.gemspec")),
+            )
+            .unwrap();
+            let metadata = String::from_utf8(unpack(gem, "metadata.gz")).unwrap();
+            let module = name.replace('-', "_");
+            let file = format!("lib/{module}.rb");
+            let version_file = format!("lib/{module}/version.rb");
+            let paths = [file.as_str(), version_file.as_str(), "README.md"];
+            let archived: Vec<_> = metadata
+                .lines()
+                .filter_map(|line| line.strip_prefix("- "))
+                .collect();
+            assert_eq!(archived, paths);
+            assert!(spec.contains(&format!("s.files = {paths:?}")), "{spec}");
+
+            let tar = unpack(gem, "data.tar.gz");
+            for path in [version_file.as_str(), "README.md"] {
+                assert_eq!(
+                    member(&tar, path),
+                    std::fs::read(installed.join(path)).unwrap()
+                );
+            }
+            let contents = member(&tar, &file);
+            assert_ne!(contents, std::fs::read(installed.join(&file)).unwrap());
+            let mut hash = sha2::Sha256::new();
+            hash.update(format!("blob {}\0", contents.len()));
+            hash.update(&contents);
+            assert_eq!(
+                patch.view["files"][format!("package/{file}")]["afterHash"],
+                hex::encode(hash.finalize())
+            );
         }
     }
 
