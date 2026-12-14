@@ -38,6 +38,10 @@ coverage are distinct; neither should be inferred from the other.
 ### Bundler
 
 The RubyGems proof pins `activesupport` 6.0.3 for GHSA-2p68-f74v-9wc6.
+Both Bundler preflights check that the CLI’s top-ranked free patch is in
+the accepted set and that its package reference is available. A withdrawn
+reference can remain listed in the catalog.
+
 The scan must change the direct gem's source and SHA-256 checksum. After a
 frozen reinstall, the test checks each installed file the patch changes
 against the published hashes. The [vendored proof](vendored-production-e2e.md#rubygems-artifact-validation)
@@ -48,8 +52,9 @@ uses the same patch.
 1. Choose a published free patch in the same ecosystem, preferably a small package
    supported by each affected installer.
 2. Update the catalog constants, accepted patch set, and patched-byte marker in
-   both production suites. Read the selected record rather than assuming the
-   catalog's ranking is unchanged.
+   both production suites. For Bundler, keep the direct gem in the
+   [Artifactory mirror test](../../crates/socket-patch-cli/tests/e2e_artifactory_mirror.rs)
+   in sync. Verify the selected record and each changed file.
 3. Run preflight and every affected native install proof. Keep the production
    fixtures and assertions consistent; a missing fixture must not silently turn a
    required install check into a pass.

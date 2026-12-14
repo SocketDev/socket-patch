@@ -43,9 +43,7 @@
 //! # Required production patches
 //!
 //! Pinned to specific free-tier patches on `patches-api.socket.dev`. If Socket
-//! unpublishes one, [`preflight_required_patches_are_published`] fails first
-//! and names it, rather than letting a downstream leg fail with a confusing
-//! symptom.
+//! unpublishes one, [`preflight_required_patches_are_published`] names it.
 //!
 //! | Ecosystem | PURL | Patch UUID | Marker in the patched bytes |
 //! |-----------|------|------------|-----------------------------|
@@ -111,6 +109,8 @@
 
 #[path = "common/mod.rs"]
 mod common;
+#[path = "common/gem_preflight.rs"]
+mod gem_preflight;
 use common::{binary, hermetic};
 
 use std::path::{Path, PathBuf};
@@ -166,8 +166,8 @@ const PYPI_UUIDS: &[&str] = &[
 const GEM_PURL: &str = "pkg:gem/activesupport@6.0.3";
 const GEM_NAME: &str = "activesupport";
 const GEM_VERSION: &str = "6.0.3";
-/// Each approved patch and an existing file that gains its marker.
-/// Keep the UUIDs aligned with the hosted proof's GEM_UUIDS.
+/// A new or merged patch may rank first. Keep the accepted set aligned
+/// with the hosted proof's GEM_UUIDS, with a marker file for each patch.
 const GEM_PATCHES: &[(&str, &str)] = &[
     // GHSA-2p68-f74v-9wc6 also changes redis_cache_store.rb.
     (
@@ -694,9 +694,8 @@ fn urlencode(s: &str) -> String {
 
 /// Verify every patch this suite depends on is still published and free-tier.
 ///
-/// Sorts under `preflight_` so a withdrawn patch produces one clear failure
-/// naming the PURL, instead of N confusing downstream failures that look like
-/// CLI regressions.
+/// For Bundler, also check the package reference of the top-ranked free
+/// patch. It can be withdrawn while the catalog still lists it.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live production API: contacts patches-api.socket.dev. Run with --ignored."]
 async fn preflight_required_patches_are_published() {
@@ -709,6 +708,12 @@ async fn preflight_required_patches_are_published() {
 
     let mut failures: Vec<String> = Vec::new();
     for (purl, expected) in &required {
+        if *purl == GEM_PURL {
+            if let Err(error) = gem_preflight::check(PROXY, purl, expected).await {
+                failures.push(error);
+            }
+            continue;
+        }
         match published_uuids(purl).await {
             Err(e) => failures.push(format!("{purl}: production probe failed: {e}")),
             Ok(found) if found.is_empty() => failures.push(format!(
@@ -2187,28 +2192,21 @@ fn gem_bundler_vendored_install_proof() {
     // Check the direct dependency even if a transitive gem also has a patch.
     assert_vendor_applied_for(&env_json, &format!("{GEM_NAME}@{GEM_VERSION}"), LEG);
 
-    // Count only the direct gem's route markers. The successful apply
-    // and fresh install below also require a usable gemspec.
-    let route_markers = env_json["events"]
+    // Invalid stubs fail the apply. Require the successful service fetch.
+    let downloads = env_json["events"]
         .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
+        .into_iter()
+        .flatten()
         .filter(|e| {
-            e["purl"]
-                .as_str()
-                .map(|p| p.contains(GEM_NAME))
-                .unwrap_or(false)
-                && matches!(
-                    e["errorCode"].as_str(),
-                    Some("vendor_prebuilt_stub_invalid") | Some("vendor_prebuilt_downloaded")
-                )
+            e["errorCode"] == "vendor_prebuilt_downloaded"
+                && e["purl"]
+                    .as_str()
+                    .is_some_and(|p| p.split('?').next() == Some(GEM_PURL))
         })
         .count();
     assert_eq!(
-        route_markers, 1,
-        "{LEG}: expected exactly one route marker (vendor_prebuilt_downloaded XOR \
-         vendor_prebuilt_stub_invalid) for {GEM_NAME}.\nenvelope:\n{env_json:#}"
+        downloads, 1,
+        "{LEG}: expected exactly one vendor_prebuilt_downloaded event for {GEM_PURL}.\nenvelope:\n{env_json:#}"
     );
 
     // The committable artifact + the mandatory pair edit.
