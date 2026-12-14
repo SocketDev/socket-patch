@@ -418,19 +418,24 @@ pub fn gemfile_lockfile(contents: &str) -> Option<GemfileLockfile> {
 
 /// The literal paths a Gemfile hands to `eval_gemfile`, as written
 /// (bundler reads a relative one against the evaluating file's directory).
-/// A computed path is left out.
-pub fn eval_gemfile_paths(contents: &str) -> Vec<String> {
+/// A computed path is left out. The flag records whether all arguments
+/// were plain literals so callers can detect a partial read.
+pub(crate) fn eval_gemfile_paths(contents: &str) -> (Vec<String>, bool) {
     let mut out = Vec::new();
+    let mut complete = true;
     for (_, _, code) in code_lines(contents) {
         for at in ident_positions(code, "eval_gemfile") {
             let arg = code[at + "eval_gemfile".len()..].trim_start();
             let arg = arg.strip_prefix('(').map(str::trim_start).unwrap_or(arg);
-            if let Some((value, _)) = plain_literal(arg) {
+            if let Some((value, after)) = plain_literal(arg) {
                 out.push(value.to_string());
+                complete &= matches!(after.trim(), "" | ")");
+            } else {
+                complete = false;
             }
         }
     }
-    out
+    (out, complete)
 }
 
 /// What follows a `lockfile` that starts its statement: the call it makes,
@@ -853,7 +858,10 @@ mod tests {
                 "eval_gemfile \"Gemfile.common\"\neval_gemfile('a/b.rb')\n\
                  eval_gemfile File.join(x)\n# eval_gemfile \"c\"\n"
             ),
-            vec!["Gemfile.common".to_string(), "a/b.rb".to_string()]
+            (
+                vec!["Gemfile.common".to_string(), "a/b.rb".to_string()],
+                false
+            )
         );
     }
 

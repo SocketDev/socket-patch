@@ -551,6 +551,9 @@ struct ViewFallback<'a> {
     /// (its compact-index document), by `(name, version)`: see
     /// [`Self::listed_gem_sha`].
     gem_registries: std::collections::BTreeMap<(String, String), String>,
+    /// Independent checksums for platform builds the run has grants for.
+    /// The ruby archive has different bytes and cannot verify a prebuild.
+    gem_platform_shas: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Those documents as read so far, by URL; `None` for one that could
     /// not be read.
     gem_indexes: std::collections::BTreeMap<String, Option<String>>,
@@ -562,6 +565,7 @@ impl<'a> ViewFallback<'a> {
             api: (!offline).then_some(api),
             fetched: std::collections::BTreeMap::new(),
             gem_registries: std::collections::BTreeMap::new(),
+            gem_platform_shas: std::collections::BTreeMap::new(),
             gem_indexes: std::collections::BTreeMap::new(),
         }
     }
@@ -582,6 +586,26 @@ impl<'a> ViewFallback<'a> {
         gems.sort_by_key(|o| gem_platform(o).is_some());
         for o in gems {
             if let Some(registry) = &o.registry_override {
+                if let Some(platform) = gem_platform(o) {
+                    // RubyGems also spells a Linux GNU platform without
+                    // the -gnu suffix. Both names refer to one build.
+                    let leaf = format!(
+                        "{}-{}-{}",
+                        o.name,
+                        o.version,
+                        platform.trim_end_matches("-gnu")
+                    );
+                    let checksums = self.gem_platform_shas.entry(leaf).or_default();
+                    for digest in [
+                        &registry.identifiers.gem_checksum_sha256,
+                        &o.integrity.sha256,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        checksums.insert(digest.to_ascii_lowercase());
+                    }
+                }
                 let url = gem_index_info_url(&registry.index_url, &o.name);
                 self.gem_registries
                     .entry((o.name.clone(), o.version.clone()))
@@ -598,6 +622,7 @@ impl<'a> ViewFallback<'a> {
             api: None,
             fetched: std::collections::BTreeMap::new(),
             gem_registries: std::collections::BTreeMap::new(),
+            gem_platform_shas: std::collections::BTreeMap::new(),
             gem_indexes: std::collections::BTreeMap::new(),
         }
     }
@@ -624,12 +649,13 @@ impl<'a> ViewFallback<'a> {
     }
 
     /// The sha256 the patch registry of the gem `purl` lists for its build
-    /// `leaf` (`<name>-<version>-<platform>`): the patched gem of a
-    /// platform build that no patch of the run is for. A lock that names a
+    /// `leaf` (`<name>-<version>-<platform>`). A generic lock that names a
     /// gem as its ruby-platform gem alone pins that one gem, and Bundler
     /// installs the platform's precompiled gem for the entry all the same,
     /// from the registry the entry is on, trusting what that registry lists
     /// for it; the registry of a fix lists and serves every gem of the fix.
+    /// If the run also holds a grant for this platform, the index and
+    /// the grant must agree. A ruby grant identifies a different archive.
     /// One small document per gem, read at most once. `None` when nothing
     /// says (`--offline`, a failed read, a registry that lists no such
     /// build): the copy is then never judged by its archive.
@@ -647,7 +673,13 @@ impl<'a> ViewFallback<'a> {
             self.gem_indexes.insert(url.clone(), index);
         }
         let index = self.gem_indexes.get(&url)?.as_deref()?;
-        socket_patch_core::hosted::gem_index::listed_sha256(index, token)
+        let listed = socket_patch_core::hosted::gem_index::listed_sha256(index, token)?;
+        if let Some(grants) = self.gem_platform_shas.get(leaf.trim_end_matches("-gnu")) {
+            if grants.len() != 1 || !grants.contains(&listed) {
+                return None;
+            }
+        }
+        Some(listed)
     }
 }
 
@@ -5274,6 +5306,57 @@ mod tests {
         let leftover = probe(root, &confirmed, &records).await;
         assert!(leftover.stale_purls.is_empty());
         assert!(leftover.unjudged_purls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gem_listed_checksum_must_agree_with_the_platform_grant() {
+        use socket_patch_core::patch::redirect::{RegistryOverride, RegistryOverrideIdentifiers};
+        let sha = "a".repeat(64);
+        let mut grant = npm_override("https://example.invalid/patched.gem");
+        grant.ecosystem = "gem".into();
+        grant.name = "stale-unit".into();
+        grant.registry_override = Some(RegistryOverride {
+            kind: "rubygems-compact-index".into(),
+            index_url: "https://example.invalid/registry/".into(),
+            identifiers: RegistryOverrideIdentifiers {
+                name: grant.name.clone(),
+                version: grant.version.clone(),
+                gem_platform: Some("x86_64-linux-gnu".into()),
+                gem_checksum_sha256: Some(sha.clone()),
+                ..Default::default()
+            },
+        });
+        let mut views = super::ViewFallback::offline()
+            .with_gem_registries(std::slice::from_ref(&grant), &Default::default());
+        let url = views.gem_registries.values().next().unwrap().clone();
+        let leaf = format!("{GEM_LEAF}-x86_64-linux");
+        for (digest, expected) in [("b".repeat(64), None), (sha.clone(), Some(sha.clone()))] {
+            views.gem_indexes.insert(
+                url.clone(),
+                Some(format!("---\n1.0.0-x86_64-linux |checksum:{digest}\n")),
+            );
+            assert_eq!(views.listed_gem_sha(GEM_PURL, &leaf).await, expected);
+        }
+
+        // A grant with no registry digest can use its artifact digest.
+        // Conflicting sources, or a grant with neither digest, cannot.
+        for (registry, artifact, expected) in [
+            (None, Some(sha.to_ascii_uppercase()), Some(sha.clone())),
+            (Some(sha.clone()), Some("b".repeat(64)), None),
+            (None, None, None),
+        ] {
+            grant
+                .registry_override
+                .as_mut()
+                .unwrap()
+                .identifiers
+                .gem_checksum_sha256 = registry;
+            grant.integrity.sha256 = artifact;
+            let mut checked = super::ViewFallback::offline()
+                .with_gem_registries(std::slice::from_ref(&grant), &Default::default());
+            checked.gem_indexes.clone_from(&views.gem_indexes);
+            assert_eq!(checked.listed_gem_sha(GEM_PURL, &leaf).await, expected);
+        }
     }
 
     /// Without an agent-mode record, an installed dir is judged by the

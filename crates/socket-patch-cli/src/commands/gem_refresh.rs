@@ -809,6 +809,36 @@ pub(crate) struct Report {
     pub(crate) summary: Option<Summary>,
 }
 
+impl Report {
+    /// A prebuild may belong to another project. Report the uncertainty
+    /// without prescribing removal of an installation we cannot identify.
+    fn unchecked_prebuilds(&mut self, purls: &BTreeSet<String>) {
+        if purls.is_empty() {
+            return;
+        }
+        let reason = "Bundler's active manifest or its `force_ruby_platform` setting is unclear";
+        let remedy = "Check which copy Bundler loads and install into a clean project-local gem home if necessary.";
+        for purl in purls {
+            self.warnings.push((
+                Direction::Upstream.stale_code(),
+                format!(
+                    "{purl}: an installed prebuild may still be patched. It was left unchecked because {reason}. {remedy}"
+                ),
+            ));
+        }
+        self.summary
+            .get_or_insert_with(|| Summary {
+                headline: "Bundler may still load a patched prebuild".into(),
+                bullets: Vec::new(),
+            })
+            .bullets
+            .push(format!(
+                "Unchecked prebuilds of {}: {reason}. {remedy}",
+                labels(purls.iter().map(String::as_str))
+            ));
+    }
+}
+
 /// Why `gem` (its installed copy, else its cache-dir archive) is still
 /// stale after `attempt`.
 fn why_stale(gem: &StaleGem, attempt: &Attempt) -> Why {
@@ -1141,9 +1171,10 @@ pub(crate) struct HeldBuilds {
 /// gems into): `<home>/gems/<name>-<version>-<platform>`. Element `i`
 /// answers `purls[i]`, in name order.
 ///
-/// These are the project's builds of a gem its lock names as the
-/// ruby-platform gem alone ([`ruby_gem_alone`]; #2619). For such an entry
-/// Bundler installs the precompiled gem of the machine's platform, says so
+/// These can be the project's builds when the lock has only a generic
+/// ruby platform and names the ruby-platform gem alone
+/// ([`ruby_gem_alone`], #2619). For such an entry Bundler installs
+/// the precompiled gem of the machine's platform, says so
 /// ("platform specific gems are getting installed, yet the lockfile
 /// includes only their generic ruby version"), and loads that copy. The
 /// lock never states its name, so the gem homes are what says which
@@ -1651,6 +1682,11 @@ pub(crate) async fn after_vendored_unwind(
     refresh
         .upstream_installs
         .retain(|purl| !named.uncertain.contains(purl));
+    // An uncertain prebuild may be the only installed copy. It never
+    // enters the refresh pass, even with shared refresh enabled.
+    if !common.dry_run {
+        refresh.report.unchecked_prebuilds(&named.uncertain);
+    }
     refresh
 }
 
@@ -1826,6 +1862,8 @@ async fn refresh_restored(
     // lookup below.
     let upstream = gem_upstream(&common.cwd, staged, common.offline).await;
     let named = project_builds(common, &upstream, &gems).await;
+    // Vendored unwind reports its entire set in after_vendored_unwind.
+    let report_uncertain = scope == Scope::All && !policy.dry_run && !named.uncertain.is_empty();
     // A lock names a platform build for every platform the project
     // supports, and this machine holds one of them: only a platform build
     // that is installed in a gem home Bundler uses or (in [`Scope::All`])
@@ -1905,7 +1943,12 @@ async fn refresh_restored(
             }
         }
     }
-    if shas.is_empty() && unverified.is_empty() && judged.is_empty() && pinned.is_empty() {
+    if !report_uncertain
+        && shas.is_empty()
+        && unverified.is_empty()
+        && judged.is_empty()
+        && pinned.is_empty()
+    {
         return RestoreRefresh::default();
     }
     // A hosted unwind's copies that no archive judges (none in the gem
@@ -1946,7 +1989,7 @@ async fn refresh_restored(
         .iter()
         .filter_map(|(leaf, build)| Some((leaf.clone(), build.sha256.clone()?)))
         .collect();
-    if stale.is_empty() && unchecked.is_empty() && no_record.is_empty() {
+    if !report_uncertain && stale.is_empty() && unchecked.is_empty() && no_record.is_empty() {
         return RestoreRefresh {
             upstream_sha256,
             ..RestoreRefresh::default()
@@ -2001,11 +2044,15 @@ async fn refresh_restored(
             installed.push(gem);
         }
     }
+    let mut report = report(direction, &installed, &pass, &policy);
+    if report_uncertain {
+        report.unchecked_prebuilds(&named.uncertain);
+    }
     RestoreRefresh {
         refreshed_installs: pass.fully_refreshed_installs(&installed, &named.uncertain),
         upstream_sha256,
         upstream_installs: BTreeSet::new(),
-        report: report(direction, &installed, &pass, &policy),
+        report,
         replaced_archives: if policy.dry_run {
             Vec::new()
         } else {
@@ -2122,6 +2169,57 @@ mod tests {
         assert!(stale
             .iter()
             .any(|gem| gem.cache_archive.as_ref() == Some(&archive)));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn vendored_unwind_reports_an_uncertain_prebuild_even_without_a_ruby_install() {
+        let _env = crate::test_env::EnvGuard::many([
+            ("BUNDLE_IGNORE_CONFIG", Some("1")),
+            ("BUNDLE_FORCE_RUBY_PLATFORM", None),
+            ("BUNDLE_GEMFILE", None),
+            ("BUNDLE_LOCKFILE", None),
+            ("BUNDLE_PATH", None),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let common = GlobalArgs {
+            cwd: root.to_path_buf(),
+            offline: true,
+            gem_refresh_shared: true,
+            ..Default::default()
+        };
+        let purl = "pkg:gem/rack@1.0.0";
+        std::fs::write(root.join("Gemfile"), "gem 'rack', **opts").unwrap();
+        std::fs::write(
+            root.join("Gemfile.lock"),
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (1.0.0)\n\n\
+             PLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n",
+        )
+        .unwrap();
+        let home = root.join("vendor/bundle/ruby/3.3.0");
+        let leaf = "rack-1.0.0-x86_64-linux";
+        let lib = home.join("gems").join(leaf).join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("rack.rb"), b"patched").unwrap();
+        std::fs::create_dir_all(home.join("specifications")).unwrap();
+        std::fs::write(home.join(format!("specifications/{leaf}.gemspec")), b"").unwrap();
+        let result =
+            after_vendored_unwind(&common, &[purl.into()], &BTreeMap::new(), &BTreeMap::new())
+                .await;
+        assert!(result.refreshed_installs.is_empty());
+        assert!(result.upstream_installs.is_empty());
+        let [(code, detail)] = result.report.warnings.as_slice() else {
+            panic!("{:?}", result.report);
+        };
+        assert_eq!(*code, "upstream_gem_stale_install");
+        assert!(
+            detail.contains(purl) && detail.contains("prebuild"),
+            "{detail}"
+        );
+        assert!(!detail.contains("remove"), "{detail}");
+        assert!(result.report.summary.unwrap().paragraph().contains("rack"));
+        assert_eq!(std::fs::read(lib.join("rack.rb")).unwrap(), b"patched");
     }
 
     /// #2214: what proves an installed gem never got its patch. Each record

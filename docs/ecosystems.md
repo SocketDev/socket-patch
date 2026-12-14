@@ -5641,17 +5641,25 @@ copy. The lock never names it, so for a gem locked that way socket-patch also lo
 platform gems installed in Bundler's gem homes: the scan replaces such a copy with the patched
 gem for that platform, checked against the sha256 the patch registry lists for it, and
 `rollback` and `remove` put the upstream platform gem back, checked against the sha256
-rubygems.org lists. If the checksum is unavailable, the scan can still check the installed
-files against a patch record. If neither check is conclusive, the scan leaves the copy in
+rubygems.org lists. If the scan also has a grant for that platform, its checksums must
+agree with the index. A missing or conflicting checksum leaves the scan to check the
+installed files against a patch record. If neither check is conclusive, the scan leaves the copy in
 place, reports `redirect_gem_install_unverified` and withholds the gem from `--vex`.
 Restore the archive in the gem home or reinstall the patched build and scan online.
 
-Bundler's `force_ruby_platform` setting leaves all platform copies alone.
+If `PLATFORMS` also lists a specific platform, Bundler takes the exact build in the lock.
+For a plain `nokogiri (1.18.10)` entry the scan then leaves other projects' prebuilds alone.
+Bundler's global `force_ruby_platform` setting has the same effect. An explicitly empty
+app setting disables it even if the environment or global config enables it.
 An unconditional `force_ruby_platform: true` in the manifest or a literal `eval_gemfile`
-include leaves that gem's prebuilds alone. With computed options or a conditional
-declaration, the scan keeps the prebuild, warns and withholds the gem from `--vex`.
-A dynamic gem name can affect other gems only when the setting cannot be attributed
-to a particular declaration.
+include excludes that gem's prebuilds.
+
+Computed options, a conditional declaration or a Gemfile include the scan cannot follow
+can leave the choice uncertain. The scan keeps the prebuild, warns and withholds the gem
+from `--vex`. A dynamic gem name can affect other gems only when the setting cannot be
+attributed to a particular declaration. On unwind, if Bundler's active manifest or the
+setting is uncertain, `upstream_gem_stale_install` warns that a prebuild may still be
+patched. Check which copy Bundler loads before changing a shared installation.
 
 A `vendor/cache` archive of a platform gem the lock does not name stays untouched
 during scan and unwind. When it differs from the patched checksum of an installed

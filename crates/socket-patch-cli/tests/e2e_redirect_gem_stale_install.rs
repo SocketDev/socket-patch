@@ -3432,6 +3432,61 @@ async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
     );
 }
 
+/// A setting becomes dynamic after the scan. Unwinding the pin must
+/// report the possibly active prebuild without replacing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_reports_a_prebuild_when_the_platform_choice_became_uncertain() {
+    let server = MockServer::start().await;
+    let patched = real_gem_for(PATCHED_LIB, PLATFORM);
+    let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+    mount_api_with(
+        &server,
+        None,
+        &sha256_of(&real_gem(PATCHED_LIB)),
+        &[(PLATFORM, sha256_of(&patched))],
+    )
+    .await;
+    serve_platform_gem_for_a_ruby_lock(&server, &patched, &upstream).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path();
+    write_manifest_pair(proj);
+    let dir = install_real_gem_for(&project_home(proj), UPSTREAM_LIB, PLATFORM);
+    let uri = server.uri();
+    let (code, stdout, stderr) = hosted_scan_json(proj, &uri);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert_eq!(installed_lib(&dir), PATCHED_LIB);
+
+    let file = proj.join("Gemfile");
+    let current = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{current}\neval_gemfile File.join(__dir__, 'options.rb')\n"),
+    )
+    .unwrap();
+    std::fs::write(proj.join("options.rb"), "# computed include\n").unwrap();
+    let rubygems = format!("{uri}/upstream");
+    let (code, stdout, stderr) = common::run_with_env(
+        proj,
+        &["rollback", PURL, "--json", "--patch-server-url", &uri],
+        &[("SOCKET_RUBYGEMS_URL", &rubygems)],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\n{stderr}");
+    assert!(!std::fs::read_to_string(proj.join("Gemfile.lock"))
+        .unwrap()
+        .contains(UUID));
+    assert_eq!(installed_lib(&dir), PATCHED_LIB);
+    let warnings = warnings_with_code(&env, "upstream_gem_stale_install");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(DEP) && w.contains("prebuild")),
+        "{env}"
+    );
+    assert!(warnings_with_code(&env, "upstream_gem_install_refreshed").is_empty());
+    assert!(!warnings_with_code(&env, "reinstall_required").is_empty());
+}
+
 /// A project that forces the ruby platform (`force_ruby_platform`, here in
 /// the environment; the same lock) loads the ruby-platform gem. A platform
 /// copy in the gem home is then not one Bundler loads for it: the scan
@@ -3470,6 +3525,34 @@ async fn a_platform_copy_under_force_ruby_platform_is_not_judged() {
         stale_warnings(&env).is_empty()
             && warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
         "the platform copy is not this project's: {env}"
+    );
+    assert_eq!(installed_lib(&platform_dir), UPSTREAM_LIB);
+
+    // A concrete platform has the same effect without the force setting.
+    // Bundler takes the exact ruby build named in the lock.
+    let path = proj.join("Gemfile.lock");
+    let lock = std::fs::read_to_string(&path).unwrap();
+    let specific = lock.replace(
+        "PLATFORMS\n  ruby",
+        &format!("PLATFORMS\n  {PLATFORM}\n  ruby"),
+    );
+    assert_ne!(specific, lock);
+    std::fs::write(&path, specific).unwrap();
+    let (code, stdout, stderr) = common::run_with_env(
+        &proj,
+        &scan_args(&proj, &uri, &["--json", "--gem-refresh-shared"]),
+        &[],
+    );
+    let env = common::parse_json_envelope(&stdout);
+    assert_eq!(code, 0, "{env}\nstderr:\n{stderr}");
+    assert!(stale_warnings(&env).is_empty(), "{env}");
+    assert!(
+        warnings_with_code(&env, "redirect_gem_install_unverified").is_empty(),
+        "{env}"
+    );
+    assert!(
+        warnings_with_code(&env, "redirect_gem_install_refreshed").is_empty(),
+        "{env}"
     );
     assert_eq!(installed_lib(&platform_dir), UPSTREAM_LIB);
 }
