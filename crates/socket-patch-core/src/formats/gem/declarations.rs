@@ -679,12 +679,21 @@ pub(crate) fn is_added_line(text: &str, decl: &Declaration) -> bool {
     let (start, _) = line_span(text, decl.start);
     let (_, end) = line_span(text, decl.end);
     let call = &text[decl.start..end];
-    if !text[start..decl.start].trim().is_empty() || !call.contains(ADDED_LINE_MARKER) {
+    // A call the reader could not follow to its end is never removed: its
+    // range may stop short of the statement, or run past it.
+    if decl.problem.is_some()
+        || !text[start..decl.start].trim().is_empty()
+        || !call.contains(ADDED_LINE_MARKER)
+    {
         return false;
     }
     let masked = masked_source(text);
-    call.match_indices(ADDED_LINE_MARKER)
-        .any(|(at, _)| opens_marker_comment(text, &masked, decl.start + at))
+    // The call is alone on its lines: a statement after it (`; gem …`)
+    // would go with the line, and a marker there is that statement's.
+    masked[decl.end..end].trim().is_empty()
+        && call
+            .match_indices(ADDED_LINE_MARKER)
+            .any(|(at, _)| opens_marker_comment(text, &masked, decl.start + at))
 }
 
 /// Whether the marker text at byte `at` opens a comment: it is not code
@@ -706,7 +715,7 @@ fn opens_marker_comment(text: &str, masked: &str, at: usize) -> bool {
 /// which is given the byte range of the lines it spans.
 fn added_line_where(text: &str, at: impl Fn(usize, usize) -> bool) -> bool {
     declarations(text).literal.iter().any(|decl| {
-        is_added_line(text, decl) && at(line_span(text, decl.start).0, line_span(text, decl.end).1)
+        at(line_span(text, decl.start).0, line_span(text, decl.end).1) && is_added_line(text, decl)
     })
 }
 
@@ -1485,6 +1494,31 @@ mod tests {
             format!("x = 1; {call} {ADDED_LINE_MARKER}\n"),
         ] {
             assert!(!is_added_line(&text, &one(&text)), "{text:?}");
+        }
+        // The marker of another statement on the line is not this call's:
+        // removing the line would take that statement with it.
+        let added = added_line("tiny-dep", "1.0.0", URL);
+        let text = format!("{call}; {added}\n");
+        let decls = declarations(&text);
+        for name in ["rack", "tiny-dep"] {
+            let decl = decls.of(name).next().unwrap();
+            assert!(!is_added_line(&text, decl), "{name} in {text:?}");
+        }
+        // A call the reader cannot follow to its end has no lines to
+        // remove: one that stops in the middle of an expression, and one
+        // whose `(` never closes.
+        for text in [
+            format!(
+                "gem 'rack', '1.0.0', source: '{URL}', {ADDED_LINE_MARKER}\n    require:\n      false\n"
+            ),
+            format!(
+                "gem('rack', '1.0.0', source: '{URL}' {ADDED_LINE_MARKER}\ngem 'sinatra'\n"
+            ),
+        ] {
+            let decls = declarations(&text);
+            let decl = decls.of("rack").next().unwrap();
+            assert!(decl.problem.is_some(), "{text:?}");
+            assert!(!is_added_line(&text, decl), "{text:?}");
         }
     }
 
