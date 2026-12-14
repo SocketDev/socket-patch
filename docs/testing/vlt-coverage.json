@@ -22,9 +22,10 @@
     "redirect_vlt_unsupported_lock_key": [
       "an_unsupported_instance_refuses_every_instance_of_the_dep_only",
       "residual_gate_refuses_when_the_parsed_node_is_not_the_spliced_line",
-      "competing_pins_keep_edit_order_but_confirm_only_the_final_slots",
+      "competing_pins_record_only_the_final_edit_and_confirm_its_slots",
       "a_later_url_supersedes_even_an_unchanged_pin",
-      "rotating_a_grant_keeps_the_same_patch_confirmed",
+      "golden:npm/vlt/competing-pins",
+      "golden:npm/vlt/conflicting-grants",
       "a_refused_vlt_uuid_cannot_also_be_confirmed",
       "repeated_grants_decide_each_patch_by_its_last_requested_pin",
       "a_third_grant_cannot_clear_a_digest_conflict",

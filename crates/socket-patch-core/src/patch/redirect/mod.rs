@@ -680,6 +680,10 @@ pub(crate) fn maven_coordinates(dep: &DepOverride) -> (Option<&RegistryOverride>
 }
 
 /// Run every rewriter and merge the results (each owns distinct files).
+///
+/// Supply vlt grants in request order, with a refreshed URL last. Grants
+/// have no freshness field. A missing sha512 or a disagreement for the
+/// same UUID and release excludes that UUID from the vlt rewrite.
 pub fn rewrite_registry_redirect(
     files: &BTreeMap<String, String>,
     overrides: &[DepOverride],

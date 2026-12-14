@@ -1258,12 +1258,22 @@ itself never downloads them.
 
 **Hosted: which lock confirms.** vlt drives a project when its install state
 (`node_modules/.vlt-lock.json` or `node_modules/.vlt/`) is present or no other npm-family
-lock is. Then only `vlt-lock.json` can confirm a redirect, and a dependency vlt refuses is
-refused for every lock. If two patches target the same release with different URLs or
-integrity hashes, the last accepted pin wins. `redirect_vlt_unsupported_lock_key` tells you
-which patch it superseded. A refreshed URL for the same patch ID and integrity hash keeps
-that patch confirmed. If grants for one patch ID disagree on the hash, vlt refuses to
-confirm it. With a sibling `package-lock.json` (or another npm-family lock)
+lock is. Then only `vlt-lock.json` can confirm a redirect. If socket-patch refuses a
+patch for this lock, it cannot confirm that patch through a sibling lock.
+If two patches target the same release with different URLs or integrity hashes,
+the last accepted pin in request order wins.
+`redirect_vlt_unsupported_lock_key` reports the superseded patch and shows canonical
+patch IDs when available. Each changed node gets one edit from its original entry to
+the final pin. Repeating the same requests leaves an already matching lock untouched.
+
+When sending several grants for one patch ID and release, put the current URL last.
+The rewriter uses request order because it has no timestamp to compare. Different
+releases can have different digests. If any grant lacks a sha512 digest or the digests
+for the same ID and release disagree, socket-patch skips that ID before editing
+`vlt-lock.json`. It records no edits for that patch and leaves any existing pin
+in place unless another accepted patch replaces it.
+
+With a sibling `package-lock.json` (or another npm-family lock)
 and no vlt install state, both are rewritten and `redirect_vlt_sibling_lockfiles` asks you
 to delete the lock your installs do not use.
 
