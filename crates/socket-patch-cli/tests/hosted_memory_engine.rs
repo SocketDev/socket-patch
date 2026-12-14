@@ -1708,6 +1708,8 @@ async fn reference_metadata_answers_the_archive_reads_in_memory() {
     for case in &cases {
         let server = MockServer::start().await;
         let url = format!("{}{}", server.uri(), case.artifact);
+        let mut repo = prefixed("a", &case.files);
+        repo.extend(prefixed("b", &case.files));
         let mut locks = Vec::new();
         for stated in [false, true] {
             server.reset().await;
@@ -1739,28 +1741,33 @@ async fn reference_metadata_answers_the_archive_reads_in_memory() {
                 .mount(&server)
                 .await;
 
-            let output = run_engine(&server, build_input(&case.files, &[], options(false))).await;
-            let project = &output.projects[0];
-            assert!(
-                project.error.is_none(),
-                "{}: {:?}",
-                case.purl,
-                project.error
-            );
-            assert_eq!(
-                project.redirected.len(),
-                1,
-                "{} (stated: {stated}): {:?}",
-                case.purl,
-                project.skipped
-            );
+            let output = run_engine(&server, build_input(&repo, &[], options(false))).await;
+            assert_eq!(output.projects.len(), 2);
+            for project in &output.projects {
+                assert!(
+                    project.error.is_none(),
+                    "{}: {:?}",
+                    case.purl,
+                    project.error
+                );
+                assert_eq!(
+                    project.redirected.len(),
+                    1,
+                    "{} (stated: {stated}): {:?}",
+                    case.purl,
+                    project.skipped
+                );
+            }
             let downloads = count(&server, "GET", case.artifact).await;
             if stated {
                 assert_eq!(downloads, 0, "{}: no archive is downloaded", case.purl);
             } else {
-                assert!(downloads > 0, "{}: the archive is downloaded", case.purl);
+                assert_eq!(downloads, 1, "{}: both roots share one download", case.purl);
             }
-            let lock = String::from_utf8(engine_changed(&output)[case.lock].clone()).unwrap();
+            let changed = engine_changed(&output);
+            let lock = &changed[&format!("a/{}", case.lock)];
+            assert_eq!(lock, &changed[&format!("b/{}", case.lock)]);
+            let lock = String::from_utf8(lock.clone()).unwrap();
             assert!(lock.contains(case.pinned), "{}:\n{lock}", case.purl);
             locks.push(lock);
         }

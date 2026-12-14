@@ -2756,9 +2756,21 @@ impl ReferenceMetadata {
     /// The served tarball's `package.json` text the reference of `dep`
     /// states, if it is one the tarball's own would be read as.
     fn npm_manifest(&self, dep: &DepOverride) -> Option<String> {
-        self.npm_package_json
-            .get(&dep.patch_uuid)
-            .and_then(|text| super::npm_manifest::reference_npm_manifest(text))
+        let text = self.npm_package_json.get(&dep.patch_uuid)?;
+        // Berry permits an absent sha512. A supplied one must be a
+        // canonical 64-byte digest or the download's SRI check would
+        // fail. Leave that failure to the download, including for "".
+        if let Some(sri) = dep.integrity.sha512.as_deref() {
+            use base64::Engine as _;
+            let digest = sri.strip_prefix("sha512-")?;
+            let len = base64::engine::general_purpose::STANDARD
+                .decode_slice(digest, &mut [0; 64])
+                .ok()?;
+            if len != 64 {
+                return None;
+            }
+        }
+        super::npm_manifest::reference_npm_manifest(text)
     }
 
     /// Answer `targets` ([`wheel_targets`]) from the references: the
@@ -2823,7 +2835,7 @@ impl ReferenceMetadata {
         targets
             .into_iter()
             .filter(|dep| {
-                if !grants_sha1(dep) {
+                if dep.integrity.sha512.is_none() || !grants_sha1(dep) {
                     return true;
                 }
                 match self.npm_manifest(dep) {
@@ -7535,7 +7547,7 @@ mod tests {
         let mut dep = grant_dep("npm", url);
         dep.name = name.into();
         dep.version = version.into();
-        dep.integrity.sha512 = Some("sha512-x".into());
+        dep.integrity.sha512 = Some(crate::utils::digest::sha512_sri_of(b"archive"));
         dep.integrity.sha1 = sha1.map(Into::into);
         Candidate {
             purl: format!("pkg:npm/{name}@{version}"),
@@ -7640,6 +7652,55 @@ mod tests {
             sha1s,
             ["s1", "from-the-tarball", "from-the-tarball", "s1", "s1"]
         );
+    }
+
+    #[test]
+    fn reference_metadata_leaves_unusable_tarball_digests_to_the_download() {
+        let mut dep = classic_candidate("one", "1.0.0", Some(&"a".repeat(40))).dep;
+        let references = HashMap::from([(
+            dep.patch_uuid.clone(),
+            reference(serde_json::json!({ "status": "granted", "npmPackageJson": "{}" })),
+        )]);
+        let metadata = ReferenceMetadata::of(&references);
+        let mut manifests = BTreeMap::new();
+        // The grant gate accepts empty optional fields and checks the
+        // alphabet of an SRI. A download would reject all these digests.
+        for sri in [
+            "",
+            "sha512-x",
+            "sha512-YQ==",
+            &format!("sha512-{}", "A".repeat(88)),
+        ] {
+            dep.integrity.sha512 = Some(sri.into());
+            assert_eq!(
+                metadata
+                    .answer_classic_artifacts(vec![&dep], &mut manifests)
+                    .len(),
+                1,
+                "{sri:?}"
+            );
+            assert_eq!(
+                metadata
+                    .answer_berry_manifests(vec![&dep], &mut manifests)
+                    .len(),
+                1,
+                "{sri:?}"
+            );
+            assert!(manifests.is_empty());
+        }
+        // Berry can rely on its own cache checksum when no tarball
+        // integrity was supplied. Classic needs both hashes.
+        dep.integrity.sha512 = None;
+        assert_eq!(
+            metadata
+                .answer_classic_artifacts(vec![&dep], &mut manifests)
+                .len(),
+            1
+        );
+        assert!(metadata
+            .answer_berry_manifests(vec![&dep], &mut manifests)
+            .is_empty());
+        assert_eq!(manifests[&dep.artifact_url], "{}");
     }
 
     /// #2625: a wheel whose metadata declares no dependencies is answered

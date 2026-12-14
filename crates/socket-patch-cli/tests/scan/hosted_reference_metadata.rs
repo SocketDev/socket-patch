@@ -234,9 +234,9 @@ async fn assert_reference_answers(
 ) -> String {
     let server = MockServer::start().await;
     let (downloaded, requests) = scan_with(&server, patched, json!({}), write, lock).await;
-    assert!(
-        requests > 0,
-        "a reference that states nothing still downloads the archive"
+    assert_eq!(
+        requests, 1,
+        "a reference that states nothing downloads the archive once"
     );
     let (stated_lock, requests) = scan_with(&server, patched, stated, write, lock).await;
     assert_eq!(
@@ -326,6 +326,42 @@ async fn classic_yarn_pin_reads_the_package_json_the_reference_states() {
         )),
         "the pin carries the patched package's dependencies:\n{lock}"
     );
+}
+
+#[tokio::test]
+async fn classic_yarn_pin_with_unusable_sha512_still_checks_the_archive() {
+    let server = MockServer::start().await;
+    for sri in ["", "sha512-x", "sha512-YQ=="] {
+        let mut patched = classic_patched(CLASSIC_MANIFEST, true);
+        patched.artifacts[0]["integrity"]["sha512"] = json!(sri);
+        server.reset().await;
+        mock_api(
+            &server,
+            &patched,
+            &json!({ "npmPackageJson": CLASSIC_MANIFEST }),
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        write_classic_project(&root);
+
+        let (_, doc, stderr) = scan(&root, &server.uri());
+        assert!(
+            common::envelope::hosted_pins(&doc).is_empty(),
+            "{doc:#}\n{stderr}"
+        );
+        assert!(
+            common::envelope::mode_events(&doc, "hosted")
+                .iter()
+                .any(|e| e["action"] == "skipped" && e["errorCode"] == "npm_tarball_unavailable"),
+            "{doc:#}\n{stderr}"
+        );
+        assert_eq!(archive_requests(&server, &patched).await, 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("yarn.lock")).unwrap(),
+            CLASSIC_LOCK
+        );
+    }
 }
 
 /// The tarball's sha1 is the `resolved` fragment of a classic pin (#558).
