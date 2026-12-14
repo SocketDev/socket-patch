@@ -133,11 +133,12 @@ fn nuget_lock_pinned_to_other_bytes_is_not_verified() {
             && !stdout.contains("missing or stale"),
         "the run says what was stale: {stdout}"
     );
-    let envelope: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("invalid vendor JSON: {err}\n{stdout}\n{stderr}"));
     assert!(
         envelope["events"]
             .as_array()
-            .unwrap()
+            .unwrap_or_else(|| panic!("missing vendor events\n{stdout}\n{stderr}"))
             .iter()
             .any(|warning| {
                 warning["errorCode"] == "vendor_nuget_stale_global_package"
