@@ -132,9 +132,11 @@ const OPTIONAL_KEPT: &str = "socket-patch does not remove them because `vlt inst
 /// Changing from a hosted tarball to a file link changes the node ID.
 const OPTIONAL_TAKEOVER: &str =
     "On vlt 1.4.0 and later, run `vlt install` to relink them to the vendored \
-     directories. On vlt 0.0.0-30 through 1.3.8, a warm install keeps the old links. \
-     Run `vlt ci` or delete node_modules and run `vlt install`. If every dependency is \
-     optional, upgrade vlt to 1.0.5 or later first.";
+     directories. This also works on supported vlt releases from 0.0.0-19 through \
+     0.0.0-29. On vlt 0.0.0-30 through 1.3.8, a warm install keeps the old links, so \
+     run `vlt ci` or delete node_modules and run `vlt install`. On vlt 0.0.0-30 through \
+     1.0.4 with only optional dependencies, upgrade to vlt 1.0.5 or later first because \
+     both commands remove the installed copy.";
 
 /// `detail` followed by the optional copies the heal kept (`held` names
 /// them), when there are any besides what `detail` reports.
@@ -276,8 +278,8 @@ fn takeover_detail(tally: &HealTally, vendored: usize) -> Option<String> {
         )
     } else if tally.optional_left > 0 {
         return Some(format!(
-            "The project now vendors these packages. Its node_modules tree still contains \
-             the old optional dependencies ({}). {OPTIONAL_TAKEOVER}",
+            "vendored {vendored} hosted-pinned packages, but node_modules still holds \
+             {} {held}. {OPTIONAL_TAKEOVER}",
             tally.optional_left
         ));
     } else {
@@ -636,8 +638,9 @@ mod tests {
         assert_eq!(
             takeover_detail(&optional(0, 0, 0), 1).unwrap(),
             format!(
-                "The project now vendors these packages. Its node_modules tree still contains \
-                 the old optional dependencies (2). {OPTIONAL_TAKEOVER}"
+                "vendored 1 hosted-pinned packages, but node_modules still holds 2 \
+                 installed copies of the vendored optional dependencies. \
+                 {OPTIONAL_TAKEOVER}"
             )
         );
         assert_eq!(

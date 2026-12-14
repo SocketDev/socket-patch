@@ -1277,7 +1277,8 @@ release). The advisory names the kept copies by what they are: unpatched copies 
 `scan`/`get`, patched copies after `rollback`/`remove`, and, after a hosted → vendored
 takeover, the installed copies of the now-vendored optional dependencies (whatever bytes
 the hosted pin left installed). That takeover changes the node to a `file:` link,
-so vlt 1.4.0 and later can also relink it with a plain `vlt install`.
+so a plain `vlt install` relinks it on supported releases from 0.0.0-19 through
+0.0.0-29 and on vlt 1.4.0 and later.
 `--no-vlt-install-cleanup` (or
 `SOCKET_NO_VLT_INSTALL_CLEANUP`) keeps the tree. `redirect_vlt_reinstall_required` says
 what happened and what to run; a stale or unchecked copy is never attested by the run's

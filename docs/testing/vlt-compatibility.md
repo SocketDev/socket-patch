@@ -68,8 +68,9 @@ asserted and each named test or row exists.
   requests and pushes to main, nightly, and `workflow_dispatch` with
   `versions` / `shapes` / `modes`). A path-filtered workflow cannot be a
   required check. Jobs: `build` (the capstones and the CLI, once per OS);
-  `install-proof` (every capstone on 31 Linux, 11 macOS and 15 Windows
-  releases, the Node floors 22.22.0 / 22.13.0 / 22.7.0 / 22.0.0 with the
+  `install-proof` and `install-proof-macos` (every capstone on 33 Linux,
+  11 macOS and 15 Windows releases, the Node floors
+  22.22.0 / 22.13.0 / 22.7.0 / 22.0.0 with the
   collation golden, and the store linkers auto / hardlink / copy / unpack / a `/dev/shm`
   cache root; a cell `ci.yml`'s `e2e` rows run identically is left to them,
   see `scripts/ci-vlt-proof-suites.py`, except on dispatch); `native` (the backtest against production, artifacts
@@ -79,6 +80,8 @@ asserted and each named test or row exists.
   intermittently loses `patch.socket.dev` for minutes while the service is up);
   `lock-diff` (the same cell's `vlt-lock.json` must be byte-identical on Linux,
   macOS and Windows); `matrix-coverage` (every era × suite × OS).
+  Only the Linux matrix pins 1.3.8 and 1.4.0. The macOS install proofs
+  run outside pull requests.
 - **Nightly:** `canary` runs every capstone on `vlt@latest` on 3 OS (only the
   exact-version pin is relaxed), fails when npm lists a vlt release that the
   Releases table below neither supports nor excludes, and, once a release
@@ -214,11 +217,16 @@ through 1.2.0 was run through all five capstones on macOS during SP-9;
 samples them per OS). On macOS arm64 with Node 24.23.0, every release from
 1.3.8 through 1.10.0 passed the production backtest for direct and mixed
 optional dependencies in all three modes, both takeover directions and
-vendored optional-only installs. All five capstones also passed on vlt 1.3.8
-and 1.4.0 on that platform. A plain install kept the optional link on 1.3.8
-and relinked it on 1.4.0 after vendoring, revert and a hosted-to-vendored
-takeover. Both versions kept the installed optional copy after a hosted
-URL and integrity change alone.
+vendored optional-only installs. All five capstones also passed on vlt 1.3.8,
+1.4.0 and 1.10.0 on that platform. For 1.5.0 through 1.9.0, the local evidence
+consists of the production backtest and two hosted legs,
+`optional_dependency_heal` and `then_vendored_optional_takeover`.
+
+After a hosted-to-vendored takeover, a plain install kept the optional link
+on 1.3.8 and relinked it on every tested release from 1.4.0 through 1.10.0.
+A change to the hosted URL and integrity alone left the installed optional
+copy in place on all those releases. The full capstones also checked
+relinking after vendoring and revert.
 
 ## Leg inventory
 
