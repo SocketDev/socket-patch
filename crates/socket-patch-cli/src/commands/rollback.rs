@@ -3814,6 +3814,63 @@ pub(crate) async fn rollback_patches_inner(
         None
     };
 
+    // A narrowed-out source record can still have files to restore on
+    // a selected platform copy. Probe only the files its undo would read.
+    // Feed those files to the ordinary offline gate and download planner.
+    let mut gate_manifest = std::borrow::Cow::<PatchManifest>::Borrowed(&gate_manifest);
+    for target in &rollback_targets {
+        use socket_patch_core::patch::gem_ext::{RubyRecord, UndoFor};
+        let key = &target.purl;
+        if Ecosystem::from_purl(key) != Some(Ecosystem::Gem) {
+            continue;
+        }
+        let base = strip_purl_qualifiers(key);
+        // Attribute the build against the same manifest as the rollback
+        // below. Only then check whether that record was selected.
+        let records = manifest
+            .patches
+            .iter()
+            .filter(|(other, _)| strip_purl_qualifiers(other) == base)
+            .map(|(other, record)| (other.as_str(), &record.files));
+        if let Some(ruby) = RubyRecord::for_graft(&target.dir, key, records)
+            .await
+            .filter(|ruby| filtered_manifest.patches.contains_key(ruby.key))
+        {
+            let missing = ruby
+                .missing_before_blobs(
+                    &target.dir,
+                    key,
+                    &filtered_manifest.patches[key].files,
+                    &blobs_path,
+                    UndoFor::Rollback,
+                )
+                .await;
+            if !missing.is_empty() {
+                let source = &filtered_manifest.patches[ruby.key];
+                let gated = gate_manifest
+                    .to_mut()
+                    .patches
+                    .entry(ruby.key.to_owned())
+                    .or_insert_with(|| {
+                        let mut record = source.clone();
+                        record.files.clear();
+                        record
+                    });
+                gated.files.extend(
+                    source
+                        .files
+                        .iter()
+                        .filter(|(_, info)| missing.contains(&info.before_hash))
+                        .map(|(file, info)| (file.clone(), info.clone())),
+                );
+                let paths = all_packages_multi.entry(ruby.key.to_owned()).or_default();
+                if !paths.contains(&target.dir) {
+                    paths.push(target.dir.clone());
+                }
+            }
+        }
+    }
+
     // Of the absent blobs, keep only those an installed file would actually
     // READ: the engine restores from a before-blob only when the on-disk
     // file exists and is not already at its original bytes —
@@ -4084,24 +4141,32 @@ pub(crate) async fn rollback_patches_inner(
                         // rollback of the platform record alone leaves the
                         // other record's patch on the copy.
                         let base = strip_purl_qualifiers(purl);
-                        let ruby_record = gem_ext::RubyRecord::beside(
+                        let ruby_record = gem_ext::RubyRecord::for_graft(
+                            pkg_path,
                             purl,
-                            filtered_manifest
+                            manifest
                                 .patches
                                 .iter()
                                 .filter(|(key, _)| strip_purl_qualifiers(key) == base)
                                 .map(|(key, record)| (key.as_str(), &record.files)),
-                        );
-                        gem_ext::rollback_gem_patch(
-                            common.read_scope(),
-                            purl,
-                            pkg_path,
-                            &patch.files,
-                            &blobs_path,
-                            common.dry_run,
-                            ruby_record,
                         )
-                        .await
+                        .await;
+                        if ruby_record
+                            .is_some_and(|ruby| !filtered_manifest.patches.contains_key(ruby.key))
+                        {
+                            gem_ext::protected_ruby_build(purl, pkg_path)
+                        } else {
+                            gem_ext::rollback_gem_patch(
+                                common.read_scope(),
+                                purl,
+                                pkg_path,
+                                &patch.files,
+                                &blobs_path,
+                                common.dry_run,
+                                ruby_record,
+                            )
+                            .await
+                        }
                     } else {
                         rollback_package_patch(
                             common.read_scope(),

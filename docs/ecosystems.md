@@ -6213,6 +6213,11 @@ and CI install different builds, write the manifest with
 `socket-patch scan --mode agent --all-releases`: it records the patch of every build that has
 one, and each machine applies its own.
 
+If a platform patch becomes available after a rebuild from source, the next `apply` with
+both records switches to the verified platform patch. It undoes the source-only changes
+and restores the original prebuild before installing the new binary. A local edit to that
+binary blocks the switch. A rollback of both records restores the original install.
+
 A precompiled gem ships one binary for each Ruby version it supports, and `apply` rebuilds the one
 for the Ruby it runs with, the way `gem install` builds a gem for the Ruby that installs it.
 `vex` attests the patch from then on. If a second Ruby version uses the same gem home, run
