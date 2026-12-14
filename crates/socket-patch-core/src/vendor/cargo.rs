@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::formats::cargo::{floor, is_crates_io_source};
+use crate::formats::cargo::{floor, is_crates_io_source, manifest_dependency_spelling};
 use crate::manifest::schema::PatchRecord;
 use crate::patch::apply::PatchSources;
 use crate::patch::copy_tree::remove_tree;
@@ -320,6 +320,18 @@ struct CargoPrelude {
     points_here: bool,
 }
 
+/// The spelling the workspace-root manifest's dependency tables give crate
+/// `name` when it is another ([`manifest_dependency_spelling`]). `None`
+/// when the manifest is unreadable or spells it `name` or not at all; the
+/// prelude's own manifest checks refuse an unreadable one.
+async fn root_manifest_spelling(project_root: &Path, name: &str) -> Option<String> {
+    let text = cargo_manifest::read_manifest(project_root).await.ok()?;
+    let doc = MANIFEST_MEMO
+        .parse(text.as_bytes(), || cargo_manifest::parse_manifest(&text))
+        .ok()?;
+    manifest_dependency_spelling(&doc, name)
+}
+
 async fn cargo_prelude(
     purl: &str,
     project_root: &Path,
@@ -350,8 +362,13 @@ async fn cargo_prelude(
     }
     // The purl may carry the folded crate name (`lazy-static`); every path,
     // `[patch]` key and lock edit below uses the lock's own spelling
-    // (`lazy_static`), the one cargo and the registry use.
-    let spelled = cargo_lock::locked_spelling(project_root, name, version).await;
+    // (`lazy_static`), the one cargo and the registry use. Without a lock
+    // entry, the root manifest's dependency on the crate spells it: a
+    // `[patch]` entry under another spelling is one cargo rejects.
+    let mut spelled = cargo_lock::locked_spelling(project_root, name, version).await;
+    if spelled.is_none() {
+        spelled = root_manifest_spelling(project_root, name).await;
+    }
     let name = spelled.as_deref().unwrap_or(name);
     if !is_safe_single_segment(name) {
         return Err(refused(
@@ -3198,6 +3215,54 @@ mod tests {
         // The uuid dir is gone, and the empty eco level pruned with it.
         assert!(!root.join(format!(".socket/vendor/cargo/{UUID}")).exists());
         assert!(!root.join(".socket/vendor/cargo").exists());
+    }
+
+    /// Without a `Cargo.lock`, a folded purl takes the spelling of the
+    /// root manifest's dependency on the crate (a plain key or a renamed
+    /// one's `package = "…"`): a `[patch]` entry naming `lazy-static` for
+    /// a copy declaring `lazy_static` is one cargo rejects.
+    #[tokio::test]
+    async fn a_folded_purl_without_a_lock_takes_the_manifests_spelling() {
+        for dependency in [
+            "lazy_static = \"1\"",
+            "lazy = { package = \"lazy_static\", version = \"1\" }",
+        ] {
+            let (dir, blobs, pristine, record) = fixture().await;
+            let root = dir.path();
+            tokio::fs::remove_file(root.join("Cargo.lock"))
+                .await
+                .unwrap();
+            tokio::fs::write(
+                root.join("Cargo.toml"),
+                format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dependency}\n"),
+            )
+            .await
+            .unwrap();
+            let text = tokio::fs::read_to_string(pristine.join("Cargo.toml"))
+                .await
+                .unwrap();
+            tokio::fs::write(
+                pristine.join("Cargo.toml"),
+                text.replace("cfg-if", "lazy_static"),
+            )
+            .await
+            .unwrap();
+
+            let purl = "pkg:cargo/lazy-static@1.0.4";
+            let (result, entry, _warnings) =
+                expect_done(run_vendor(purl, root, &blobs, &pristine, &record, false).await);
+            assert!(result.success, "{dependency}: {:?}", result.error);
+            let copy_rel = format!(".socket/vendor/cargo/{UUID}/lazy_static-1.0.4");
+            assert_eq!(entry.unwrap().artifact.path, copy_rel);
+            let manifest = tokio::fs::read_to_string(root.join("Cargo.toml"))
+                .await
+                .unwrap();
+            assert!(
+                manifest.contains(&format!("package = \"lazy_static\", path = \"{copy_rel}\"")),
+                "{manifest}"
+            );
+            assert!(!manifest.contains("lazy-static"), "{manifest}");
+        }
     }
 
     /// The patch API may name a crate by its folded name: a patch of

@@ -2124,63 +2124,43 @@ fn cargo_project_spelling(
     name: &str,
     version: &str,
 ) -> Option<String> {
-    if let Some(lock) = lock {
-        // The lock already spells it this way: no parse needed.
-        if lock.text().contains(&format!("name = \"{name}\"")) {
-            return None;
-        }
-        if let Some(model) = lock.model() {
-            let mut same = model
-                .packages()
-                .iter()
-                .filter(|p| cargo_names_match(&p.name, name));
-            let first = same.clone().next();
-            if let Some(p) = same.find(|p| p.version == version).or(first) {
-                return (p.name != name).then(|| p.name.clone());
-            }
+    // A registry entry already spelled `name` at the patch's version is
+    // the one the patch targets: no parse needed.
+    if lock.is_some_and(|lock| {
+        lock.text().contains(&format!(
+            "name = \"{name}\"\nversion = \"{version}\"\nsource = \""
+        ))
+    }) {
+        return None;
+    }
+    if let Some(model) = lock.and_then(CargoHostedLock::model) {
+        // The entry at the patch's version decides, a registry one first:
+        // a root or path package of the same folded name at another
+        // version (`lazy-static` 0.1.0) is not the dependency
+        // (`lazy_static` 1.4.0) the patch targets.
+        let same: Vec<_> = model
+            .packages()
+            .iter()
+            .filter(|p| cargo_names_match(&p.name, name))
+            .collect();
+        let at_version = |registry: bool| {
+            same.iter()
+                .find(|p| p.version == version && p.source.is_some() == registry)
+        };
+        if let Some(p) = at_version(true)
+            .or_else(|| at_version(false))
+            .or_else(|| same.iter().find(|p| p.source.is_some()))
+            .or(same.first())
+        {
+            return (p.name != name).then(|| p.name.clone());
         }
     }
     for (_, text) in manifests {
         let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
             continue;
         };
-        fn push_deps<'a>(
-            t: &'a dyn toml_edit::TableLike,
-            out: &mut Vec<&'a dyn toml_edit::TableLike>,
-        ) {
-            for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if let Some(deps) = t.get(kind).and_then(toml_edit::Item::as_table_like) {
-                    out.push(deps);
-                }
-            }
-        }
-        let mut tables: Vec<&dyn toml_edit::TableLike> = Vec::new();
-        let root = doc.as_table();
-        push_deps(root, &mut tables);
-        if let Some(ws) = root
-            .get("workspace")
-            .and_then(toml_edit::Item::as_table_like)
-        {
-            push_deps(ws, &mut tables);
-        }
-        if let Some(targets) = root.get("target").and_then(toml_edit::Item::as_table_like) {
-            for (_, target) in targets.iter() {
-                if let Some(target) = target.as_table_like() {
-                    push_deps(target, &mut tables);
-                }
-            }
-        }
-        for deps in tables {
-            for (key, value) in deps.iter() {
-                let declared = value
-                    .as_table_like()
-                    .and_then(|t| t.get("package"))
-                    .and_then(toml_edit::Item::as_str)
-                    .unwrap_or(key);
-                if cargo_names_match(declared, name) && declared != name {
-                    return Some(declared.to_string());
-                }
-            }
+        if let Some(spelled) = crate::formats::cargo::manifest_dependency_spelling(&doc, name) {
+            return Some(spelled);
         }
     }
     None
@@ -22716,6 +22696,28 @@ mod tests {
             }),
             integrity: Integrity::default(),
         }
+    }
+
+    /// A root package spelled exactly as the folded purl (`lazy-static`
+    /// 0.1.0) is not the registry dependency (`lazy_static` 1.4.0) the
+    /// patch targets: the lock entry at the patch's version decides.
+    #[test]
+    fn cargo_spelling_takes_the_lock_entry_at_the_patch_version() {
+        let lock = CargoHostedLock::new(
+            "version = 3\n\n\
+             [[package]]\nname = \"lazy-static\"\nversion = \"0.1.0\"\ndependencies = [\n \"lazy_static\",\n]\n\n\
+             [[package]]\nname = \"lazy_static\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+                .to_string(),
+        );
+        assert_eq!(
+            cargo_project_spelling(Some(&lock), &[], "lazy-static", "1.4.0").as_deref(),
+            Some("lazy_static")
+        );
+        // The root package itself keeps its own spelling.
+        assert_eq!(
+            cargo_project_spelling(Some(&lock), &[], "lazy-static", "0.1.0"),
+            None
+        );
     }
 
     /// The served purl may name the crate by its folded name (`lazy-static`,
