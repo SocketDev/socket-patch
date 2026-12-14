@@ -9,8 +9,7 @@ use crate::utils::purl::percent_decode_purl_component;
 use crate::utils::requirements::{parse_requirement, requirement_name, Requirement};
 use crate::vendor::state::{VendorEntry, WiringAction};
 
-pub(crate) const INCLUDED_NO_BINARY: &str = "<socket-patch:requirements-no-binary>";
-pub(crate) const UNREADABLE_INCLUDE: &str = "<socket-patch:requirements-unreadable-include>";
+pub(crate) const INCLUDED_WHEEL_POLICY: &str = "<socket-patch:requirements-wheel-policy>";
 
 pub(super) struct LogicalRequirement {
     pub(super) original: String,
@@ -160,7 +159,11 @@ fn archive_version(location: &str, name: &str) -> Option<String> {
 /// arbitrary equality, a direct reference is socket-patch's own artifact
 /// or the user's source, and anything that is not one exact clause is
 /// ambiguous.
-fn requirement_version(requirement: &Requirement<'_>, name: &str) -> RequirementVersion {
+fn requirement_version(
+    requirement: &Requirement<'_>,
+    name: &str,
+    current: &str,
+) -> RequirementVersion {
     // The rewrite carries long `--` options over, but a short one (`-C`,
     // pip's `--config-settings`) would be dropped: refuse, as before.
     if requirement
@@ -174,7 +177,9 @@ fn requirement_version(requirement: &Requirement<'_>, name: &str) -> Requirement
         let Some(version) = archive_version(location, name) else {
             return RequirementVersion::Ambiguous;
         };
-        if crate::vendor::lock_inventory::pypi::socket_reference_coords(location).is_none() {
+        if !crate::vendor::lock_inventory::pypi::replaceable_hosted_pin(
+            location, current, name, &version,
+        ) {
             return RequirementVersion::UserReference {
                 location: location.to_string(),
                 version,
@@ -215,11 +220,16 @@ pub(crate) fn rewrite(
     let settings = super::pylock_uv_settings(files);
     let mut options =
         crate::vendor::pypi_requirements::no_binary_options("requirements.txt", content);
-    if let Some(included) = files.get(INCLUDED_NO_BINARY) {
-        if let Ok(flags) = serde_json::from_str::<Vec<(String, String)>>(included) {
-            options.extend(flags);
-        }
-    }
+    let included = files
+        .get(INCLUDED_WHEEL_POLICY)
+        .and_then(|s| {
+            serde_json::from_str::<crate::vendor::pypi_requirements::IncludedWheelPolicy>(s).ok()
+        })
+        .unwrap_or_default();
+    options.extend(included.options);
+    let uv_project = !settings.is_empty()
+        || included.generated_by_uv
+        || crate::vendor::pypi_requirements::generated_by_uv(content);
     let mut row_counts = BTreeMap::<String, usize>::new();
     // Every line that names a package counts, parseable or not, so a
     // stray second line keeps an unpinned entry ambiguous (fail closed).
@@ -251,15 +261,17 @@ pub(crate) fn rewrite(
             continue;
         };
         let target = canonicalize_pypi_name(&dep.name);
-        let mut wheel_warning = if let Some(detail) =
-            super::upstream::requirements_no_binary(&target, &options, &settings)
-        {
+        let restriction = super::upstream::requirements_no_binary(&target, &options, &settings);
+        // pip accepts remote includes and direct wheel references. As in
+        // vendored mode, an unknown restriction alone only blocks uv projects.
+        let blocked = restriction.is_some() || (uv_project && included.unreadable.is_some());
+        let mut wheel_warning = if let Some(detail) = restriction {
             Some(RewriteWarning {
                 code: "redirect_requirements_no_binary".into(),
                 detail,
             })
         } else {
-            files.get(UNREADABLE_INCLUDE).map(|why| RewriteWarning {
+            included.unreadable.as_ref().map(|why| RewriteWarning {
                 code: "redirect_requirements_include_unreadable".into(),
                 detail: format!(
                     "{} ({why})",
@@ -267,7 +279,6 @@ pub(crate) fn rewrite(
                 ),
             })
         };
-        let blocked = wheel_warning.is_some();
         // Unhashed file: the url's `#sha256=` fragment, which pip
         // verifies without turning hash-checking mode on.
         let location = if hashed {
@@ -310,7 +321,7 @@ pub(crate) fn rewrite(
                 .map_or((cleaned.as_str(), ""), |index| {
                     (&cleaned[..index], &cleaned[index..])
                 });
-            match requirement_version(&parsed, &target) {
+            match requirement_version(&parsed, &target, &dep.artifact_url) {
                 // pip resolves `==` under PEP 440 (`==1.16` installs 1.16.0).
                 RequirementVersion::Exact(version)
                     if !crate::utils::pep440::versions_equal(&version, &dep.version) =>
@@ -354,23 +365,12 @@ pub(crate) fn rewrite(
                 }
             }
             matched = true;
-            if blocked {
-                if let Some(warning) = wheel_warning.take() {
-                    result.warnings.push(warning);
-                }
-                // Keep an existing pin visible to management commands.
-                // The same package/version can also name an older patch:
-                // require the current URL and integrity, even on a re-scan.
-                if parsed.direct_reference == Some(location.as_str())
-                    && (!hashed
-                        || crate::utils::requirements::hash_options(parsed.options)
-                            .contains(sha256))
-                {
-                    result
-                        .confirmed_requirements_uuids
-                        .insert(dep.patch_uuid.clone());
-                    break;
-                }
+            if let Some(warning) = wheel_warning.take() {
+                result.warnings.push(warning);
+            }
+            // Only a hosted reference for this release can reach here as
+            // a direct reference. Keep it up to date for pip users.
+            if blocked && parsed.direct_reference.is_none() {
                 continue;
             }
             result
@@ -600,6 +600,8 @@ flavor: Some(flavor.into()),
 mod tests {
     use super::super::{rewrite_registry_redirect, Integrity};
     use super::*;
+    use crate::hosted::engine::{read_candidate_files, Candidate};
+    use crate::vendor::lock_inventory::{MemoryProject, ProjectView};
 
     const URL: &str = "https://patch.socket.dev/patch/pypi/requests/2.28.1/11111111-1111-1111-1111-111111111111/33333333-3333-3333-3333-333333333333/requests-2.28.1-py3-none-any.whl";
     const HASH: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -626,27 +628,33 @@ mod tests {
         BTreeMap::from([("requirements.txt".into(), text.into())])
     }
 
+    async fn plan_files(view: ProjectView<'_>) -> RewriteResult {
+        let candidate = Candidate {
+            purl: "pkg:pypi/requests@2.28.1".into(),
+            dep: patch(),
+        };
+        let read = read_candidate_files(&view, &BTreeSet::new(), &[candidate]).await;
+        rewrite_registry_redirect(&read.files, &[patch()])
+    }
+
     #[tokio::test]
     async fn requirements_include_policy_uses_only_supplied_files() {
-        use crate::hosted::engine::{read_candidate_files, Candidate};
-        use crate::vendor::lock_inventory::{MemoryProject, ProjectView};
-
         async fn plan(project: &MemoryProject) -> RewriteResult {
-            let candidate = Candidate {
-                purl: "pkg:pypi/requests@2.28.1".into(),
-                dep: patch(),
-            };
-            let read = read_candidate_files(
-                &ProjectView::Memory(project),
-                &BTreeSet::new(),
-                &[candidate],
-            )
-            .await;
-            rewrite_registry_redirect(&read.files, &[patch()])
+            plan_files(ProjectView::Memory(project)).await
         }
 
         let mut project = MemoryProject::new();
         project.insert_text("requirements.txt", "-r flags.in\nrequests==2.28.1\n");
+        // Filename-only selection does not know which files -r needs.
+        let root_only = plan(&project).await;
+        assert!(root_only.files["requirements.txt"].contains(URL));
+        assert!(root_only
+            .confirmed_requirements_uuids
+            .contains(&patch().patch_uuid));
+        assert!(root_only
+            .warnings
+            .iter()
+            .any(|w| w.code == "redirect_requirements_include_unreadable"));
         project.insert_text("flags.in", "-r deps/nested/base.txt\n");
         project.insert_text("deps/nested/base.txt", "--no-binary requests\n");
         let result = plan(&project).await;
@@ -663,7 +671,9 @@ mod tests {
         // A supplied include can itself include another file, or form a cycle.
         project.insert_text("flags.in", "--requirement=\"nested flags.in\"\n");
         let unknown = plan(&project).await;
-        assert!(unknown.confirmed_requirements_uuids.is_empty());
+        assert!(unknown
+            .confirmed_requirements_uuids
+            .contains(&patch().patch_uuid));
         assert!(unknown
             .warnings
             .iter()
@@ -675,27 +685,54 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "redirect_requirements_no_binary"));
+        for includes in ["-r missing.in\n-r flags.in", "-r flags.in\n-r missing.in"] {
+            project.insert_text(
+                "requirements.txt",
+                format!("{includes}\nrequests==2.28.1\n"),
+            );
+            let blocked = plan(&project).await;
+            assert!(blocked.confirmed_requirements_uuids.is_empty());
+            assert!(blocked
+                .warnings
+                .iter()
+                .any(|w| w.code == "redirect_requirements_no_binary"));
+        }
+        project.insert_text("requirements.txt", "-r flags.in\nrequests==2.28.1\n");
         project.insert_text("nested flags.in", "-r flags.in\n--no-binary idna\n");
         assert!(plan(&project).await.files.contains_key("requirements.txt"));
         project.insert_text("flags.in", "-r ${RULES}\n");
         project.insert_text("${RULES}", "--no-binary idna\n");
-        assert!(plan(&project).await.confirmed_requirements_uuids.is_empty());
+        let unresolved = plan(&project).await;
+        assert!(unresolved
+            .confirmed_requirements_uuids
+            .contains(&patch().patch_uuid));
+        assert!(unresolved
+            .warnings
+            .iter()
+            .any(|w| w.code == "redirect_requirements_include_unreadable"));
         project.insert_text(
             "flags.in",
             "-r https://example.test/remote.txt?token=secret\n",
         );
         let remote = plan(&project).await;
-        assert!(remote.confirmed_requirements_uuids.is_empty());
+        assert!(remote
+            .confirmed_requirements_uuids
+            .contains(&patch().patch_uuid));
         assert!(remote
             .warnings
             .iter()
             .any(|w| w.code == "redirect_requirements_include_unreadable"
                 && w.detail.contains("remote")
                 && !w.detail.contains("secret")));
+        project.insert_text(
+            "flags.in",
+            "# This file was autogenerated by uv via the following command:\n-r missing.in\n",
+        );
+        assert!(plan(&project).await.confirmed_requirements_uuids.is_empty());
         project.insert_text("uv.toml", "no-binary = true\n");
         let no_pypi =
             read_candidate_files(&ProjectView::Memory(&project), &BTreeSet::new(), &[]).await;
-        assert!(!no_pypi.files.contains_key(UNREADABLE_INCLUDE));
+        assert!(!no_pypi.files.contains_key(INCLUDED_WHEEL_POLICY));
         assert!(!no_pypi.files.contains_key("uv.toml"));
         project.insert_text("uv.toml", "");
         project.insert_text("flags.in", "-c constraints.txt\n");
@@ -716,10 +753,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requirements_missing_include_never_confirms_an_unchecked_wheel() {
-        use crate::vendor::lock_inventory::{MemoryProject, ProjectView};
+    async fn requirements_missing_include_blocks_a_new_wheel_in_a_uv_project() {
         let mut project = MemoryProject::new();
         project.insert_text("requirements.txt", "-r nested.in\nrequests==2.28.1\n");
+        project.insert_text("uv.toml", "[pip]\n");
         for (included, expected) in [
             (None, Some("redirect_requirements_include_unreadable")),
             (
@@ -731,16 +768,7 @@ mod tests {
             if let Some(content) = included {
                 project.insert_text("nested.in", content);
             }
-            let candidates = crate::hosted::engine::read_candidate_files(
-                &ProjectView::Memory(&project),
-                &BTreeSet::new(),
-                &[crate::hosted::engine::Candidate {
-                    purl: "pkg:pypi/requests@2.28.1".into(),
-                    dep: patch(),
-                }],
-            )
-            .await;
-            let result = rewrite_registry_redirect(&candidates.files, &[patch()]);
+            let result = plan_files(ProjectView::Memory(&project)).await;
             assert_eq!(
                 result.files.contains_key("requirements.txt"),
                 expected.is_none()
@@ -762,8 +790,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn requirements_no_binary_keeps_existing_hosted_pins_confirmed() {
+    #[tokio::test]
+    async fn requirements_unreadable_includes_are_advisory_on_disk_without_uv_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for prefix in [
+            "",
+            "# This file was autogenerated by uv via the following command:\n",
+        ] {
+            std::fs::write(
+                root.join("requirements.txt"),
+                format!(
+                    "{prefix}-r https://example.test/base.txt?token=secret\nrequests==2.28.1\n"
+                ),
+            )
+            .unwrap();
+            let result = plan_files(ProjectView::Disk(root)).await;
+            assert_eq!(
+                result.files.contains_key("requirements.txt"),
+                prefix.is_empty()
+            );
+            assert_eq!(
+                result
+                    .confirmed_requirements_uuids
+                    .contains(&patch().patch_uuid),
+                prefix.is_empty()
+            );
+            assert!(result
+                .warnings
+                .iter()
+                .any(|w| w.code == "redirect_requirements_include_unreadable"
+                    && !w.detail.contains("secret")));
+        }
+    }
+
+    #[tokio::test]
+    async fn requirements_no_binary_keeps_existing_hosted_pins_confirmed() {
         for pin in [
             format!("{URL}#sha256={HASH}"),
             format!("{URL} --hash=sha256:{HASH}"),
@@ -778,9 +840,13 @@ mod tests {
             assert!(result
                 .confirmed_requirements_uuids
                 .contains(&patch().patch_uuid));
-            let mut missing = input(&format!("-r missing.txt\nrequests @ {pin}\n"));
-            missing.insert(UNREADABLE_INCLUDE.into(), String::new());
-            let result = rewrite_registry_redirect(&missing, &[patch()]);
+            let mut missing = MemoryProject::new();
+            missing.insert_text("uv.toml", "[pip]\n");
+            missing.insert_text(
+                "requirements.txt",
+                format!("-r missing.txt\nrequests @ {pin}\n"),
+            );
+            let result = plan_files(ProjectView::Memory(&missing)).await;
             assert!(result
                 .confirmed_requirements_uuids
                 .contains(&patch().patch_uuid));
@@ -793,9 +859,36 @@ mod tests {
                 source.replace(&patch().patch_uuid, "44444444-4444-4444-4444-444444444444"),
             ] {
                 let result = rewrite_registry_redirect(&input(&stale), &[patch()]);
-                assert!(!result.files.contains_key("requirements.txt"));
-                assert!(result.confirmed_requirements_uuids.is_empty());
+                assert_eq!(result.files["requirements.txt"], source);
+                assert!(result
+                    .confirmed_requirements_uuids
+                    .contains(&patch().patch_uuid));
+                assert!(result
+                    .warnings
+                    .iter()
+                    .any(|w| w.code == "redirect_requirements_no_binary"));
             }
+        }
+        let source = format!(
+            "--no-binary :all:\nrequests @ {URL}#sha256={HASH}\nidna==3.5 --hash=sha256:{HASH}\n"
+        );
+        let result = rewrite_registry_redirect(&input(&source), &[patch()]);
+        assert_eq!(
+            result.files["requirements.txt"],
+            source.replace("#sha256=", " --hash=sha256:")
+        );
+        assert!(result
+            .confirmed_requirements_uuids
+            .contains(&patch().patch_uuid));
+        for url in [
+            "https://example.test/requests-2.28.1-py3-none-any.whl".to_string(),
+            URL.replace("patch.socket.dev", "example.test"),
+            URL.replace("2.28.1", "2.28.0"),
+        ] {
+            let source = format!("--no-binary :all:\nrequests @ {url}#sha256={HASH}\n");
+            let result = rewrite_registry_redirect(&input(&source), &[patch()]);
+            assert!(!result.files.contains_key("requirements.txt"));
+            assert!(result.confirmed_requirements_uuids.is_empty());
         }
     }
 

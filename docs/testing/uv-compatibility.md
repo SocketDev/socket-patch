@@ -300,26 +300,28 @@ frozen, locked, and ordinary installation outcomes separately where supported.
   line in the file or a `-r` include cover the package. Hosted mode reports
   `redirect_requirements_no_binary` and vendored mode reports
   `pypi_uv_no_binary`. uv 0.11.19 and 0.11.32 still reject the wheel if a later line
-  says `--no-binary :none:`. pip accepts direct wheel paths here, so
-  existing vendored paths remain eligible for updates with a warning.
-  Hosted mode keeps an existing URL confirmed if its integrity and URL
-  match the current patch. A settings file outside the checkout does
-  not by itself identify a pip project as a uv project.
+  says `--no-binary :none:`. A plain requirements file can be used with
+  either installer. Even without uv settings, `uv pip install` rejects
+  a wheel covered by an explicit `--no-binary` rule. pip 26.2.1 accepts
+  direct wheel paths in that case, so existing vendored and hosted pins
+  can still receive new patches for the same release with a warning.
+  Hosted mode updates the URL and integrity together.
   With uv 0.11.19, `--no-index --no-binary six` blocks a wheel, while
   `--pre --no-binary six` and `--index-url https://example.invalid/simple --no-binary six`
   permit it. Two `--no-binary` flags on one line cause a parse error, as
   does `--no-binary ${PKG}` even when `PKG` is set. In `[pip]` or `[tool.uv.pip]`,
   `no-binary` takes a list. Only the top-level uv setting takes a boolean.
-- Hosted mode skips new references when it cannot read a `-r` include
-  (`redirect_requirements_include_unreadable`). For in-memory scans,
-  supply the referenced files, including nested includes. The selector
-  sees filenames only. It cannot infer arbitrary includes, and the scan
-  never resolves `-r` or `-c` paths from the host environment. Vendored
-  mode refuses fresh wiring in this case if the project has uv settings
-  or a uv-generated requirements file (`pypi_requirements_include_unreadable`).
-  A pip project can still use a remote include. The scanner never fetches
-  remote files. To make those settings visible, provide local copies or
-  inline the contents.
+- When a `-r` include is unavailable, hosted mode warns
+  (`redirect_requirements_include_unreadable`). Both modes skip new wheels
+  in this case if the project has uv settings or a uv-generated requirements
+  file (vendored `pypi_requirements_include_unreadable`). A settings file
+  outside the checkout alone does not identify a uv project. An ordinary
+  pip project can still use a remote include. Restrictions found in
+  readable files still count. The scanner never fetches remote files.
+  Provide local copies or inline the contents to make their settings visible.
+  For in-memory scans, supply referenced files, including nested includes.
+  The selector sees filenames only. It cannot infer arbitrary includes,
+  and the scan never resolves `-r` or `-c` paths from the host environment.
 - Native projects and scripts resolving multiple versions of the same package
   are refused when a global uv source would replace another version. Supporting
   those cases requires marker-specific source mappings. Standalone PEP 751
