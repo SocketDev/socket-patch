@@ -224,30 +224,75 @@ pub(crate) fn admits_version(clauses: &[String], version: &str) -> Option<bool> 
     parse(version).map(|v| clauses.iter().all(|clause| v.matches_clause(clause)))
 }
 
-/// Prove that two simple bounds on numeric releases cannot both hold.
-/// Leave wildcards, prereleases and unrecognized clauses undecided.
+/// Prove two numeric release clauses disjoint. A wildcard covers its
+/// whole prefix, a compatible release covers the prefix up to the last
+/// component, and an exclusion can leave two ranges to check. Unknown
+/// syntax, prereleases and overflow never exclude a marker branch.
 pub(crate) fn disjoint_release_bounds(a: &str, b: &str) -> bool {
-    fn bound(text: &str) -> Option<(&str, Version)> {
+    use std::ops::Bound::{self, Excluded, Included, Unbounded};
+
+    type Interval = (Bound<Version>, Bound<Version>);
+    fn intervals(text: &str) -> Option<Vec<Interval>> {
         let text = text.trim();
-        let op = ["==", ">=", "<=", ">", "<"]
+        let op = ["==", "!=", "~=", ">=", "<=", ">", "<"]
             .into_iter()
             .find(|op| text.starts_with(op))?;
-        let value = text[op.len()..].trim();
+        let raw = text[op.len()..].trim();
+        let prefix = raw.strip_suffix(".*");
+        if prefix.is_some() && !matches!(op, "==" | "!=") {
+            return None;
+        }
+        let value = prefix.unwrap_or(raw);
         if !value.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             return None;
         }
-        Some((op, parse(value)?))
+        let v = parse(value)?;
+        if prefix.is_some() || op == "~=" {
+            let mut next = parse(value)?;
+            if op == "~=" {
+                next.release.pop();
+            }
+            let last = next.release.last_mut()?;
+            *last = last.parse::<u64>().ok()?.checked_add(1)?.to_string();
+            return Some(if op == "!=" {
+                vec![(Unbounded, Excluded(v)), (Included(next), Unbounded)]
+            } else {
+                vec![(Included(v), Excluded(next))]
+            });
+        }
+        Some(match op {
+            "<" => vec![(Unbounded, Excluded(v))],
+            "<=" => vec![(Unbounded, Included(v))],
+            ">" => vec![(Excluded(v), Unbounded)],
+            ">=" => vec![(Included(v), Unbounded)],
+            "==" => vec![(Included(v), Included(parse(value)?))],
+            "!=" => vec![
+                (Unbounded, Excluded(v)),
+                (Excluded(parse(value)?), Unbounded),
+            ],
+            _ => return None,
+        })
     }
-    let Some(((left, x), (right, y))) = bound(a).zip(bound(b)) else {
+
+    fn before(end: &Bound<Version>, start: &Bound<Version>) -> bool {
+        let (Included(x) | Excluded(x), Included(y) | Excluded(y)) = (end, start) else {
+            return false;
+        };
+        match x.release_cmp(y, x.release.len().max(y.release.len())) {
+            Ordering::Less => true,
+            Ordering::Equal => matches!(end, Excluded(_)) || matches!(start, Excluded(_)),
+            Ordering::Greater => false,
+        }
+    }
+
+    let Some((left, right)) = intervals(a).zip(intervals(b)) else {
         return false;
     };
-    let apart = |upper: &str, lower: &str, order: Ordering| {
-        matches!(upper, "<" | "<=" | "==")
-            && matches!(lower, ">" | ">=" | "==")
-            && (order.is_lt() || (order.is_eq() && (upper == "<" || lower == ">")))
-    };
-    let order = x.release_cmp(&y, x.release.len().max(y.release.len()));
-    apart(left, right, order) || apart(right, left, order.reverse())
+    left.iter().all(|(lo, hi)| {
+        right
+            .iter()
+            .all(|(other_lo, other_hi)| before(hi, other_lo) || before(other_hi, lo))
+    })
 }
 
 /// Whether `text` is a valid PEP 440 version.
@@ -351,6 +396,22 @@ mod tests {
             ("==3.9", "<3.9", true),
             ("==3.9", ">=3.9", false),
             ("==3.9.*", ">3.9", false),
+            ("==3.8.*", ">=3.9", true),
+            ("==3.8.*", ">=3.8.5", false),
+            ("==3.8.*", "!=3.8.*", true),
+            ("!=3.8.*", "==3.8.5", true),
+            ("!=3.8.*", "==3.*", false),
+            ("!=3.8.5", "==3.8.5", true),
+            ("!=3.8.5", "==3.8.*", false),
+            ("~=3.9", ">=4", true),
+            ("~=3.9", "==3.13.*", false),
+            ("~=3.9.1", ">=3.10", true),
+            ("~=3.9.1", "<3.9.1", true),
+            ("~=3.9.1", "<=3.9.1", false),
+            ("~=3.9.1", "!=3.9.*", true),
+            ("~=3", "<3", false),
+            ("<3.9.*", ">=3.9", false),
+            ("==18446744073709551615.*", "<3", false),
             ("<3.9", ">=3.9rc1", false),
             ("<3.9", ">=3..10", false),
         ] {

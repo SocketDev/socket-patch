@@ -382,7 +382,8 @@ still apply, while `build-constraint-dependencies` applies in isolated
 build environments and may select another release. uv records declarations
 even for Python versions outside `requires-python`. Revert preserves their
 specifiers when the marker and the supported Python range have provably
-disjoint numeric bounds. It checks every potentially active branch. The same
+disjoint numeric bounds, including `==3.8.*`, `!=3.9.*` and `~=3.9`.
+It checks every potentially active branch. The same
 rules apply to the `[manifest]` entries in PEP 723 script locks. If the new
 requirement excludes that release, revert restores the recorded specifier.
 Hosted rollback and newly promoted direct dependencies have no recorded

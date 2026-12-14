@@ -3471,6 +3471,37 @@ mod declaration_tests {
     }
 
     #[test]
+    fn rollback_preserves_excluded_minor_versions_in_uv_metadata() {
+        // uv normalizes python_version equality to a wildcard on the full version.
+        for (required, declared, marker) in [
+            (
+                ">=3.9",
+                "python_version == '3.8'",
+                "python_full_version == '3.8.*'",
+            ),
+            (
+                "==3.9.*",
+                "python_version != '3.9'",
+                "python_full_version != '3.9.*'",
+            ),
+            (
+                "~=3.9",
+                "python_full_version >= '4'",
+                "python_full_version >= '4'",
+            ),
+        ] {
+            let py = format!(
+                "{}dependencies = [\"six>=1.17; {declared}\"]\n",
+                HEAD.replace(">=3.9", required)
+            );
+            let text = lock(&[six(Some(marker))], &[]).replace(">=3.9", required);
+            let (out, warning) = unwind_with_warning(&py, &text).unwrap();
+            assert!(warning.is_none(), "{py}\n{out}");
+            assert!(out.contains(&spec(">=1.17", Some(marker))), "{out}");
+        }
+    }
+
+    #[test]
     fn rollback_keeps_uncertain_marker_branches_in_the_check() {
         for marker in [
             "python_full_version < '3.9' or sys_platform == 'linux'",
