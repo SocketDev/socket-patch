@@ -1550,7 +1550,8 @@ async fn vlt_pinned_matrix_hosted_then_vendored_optional_takeover() {
             detail,
             format!(
                 "vendored 1 hosted-pinned packages, but node_modules still holds 1 installed \
-                 copies of the vendored optional dependencies; {OPTIONAL_KEPT}"
+                 copies of the vendored optional dependencies; {OPTIONAL_KEPT} \
+                 On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency."
             ),
             "{kind}"
         );

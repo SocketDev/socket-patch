@@ -250,31 +250,27 @@ pub fn pnpm_trust_manual_guidance(server: &str) -> String {
 /// and on pnpm 12 in a subspace.
 pub fn pnpm_trust_rush_detail(server: &str) -> String {
     format!(
-        "The Rush pnpm lockfile was repointed at {server}. Rush generates its own \
-         pnpm-workspace.yaml in common/temp, so a repo-root `trustLockfile` setting \
-         never reaches the install. On pnpm >=11, avoid ERR_PNPM_TARBALL_URL_MISMATCH \
-         and ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION by running \
-         `pnpm_config_trust_lockfile=true rush install` (set the variable in CI too). \
-         On pnpm 11 and on pnpm 12 with subspaces, also set \
-         `\"usePnpmFrozenLockfileForRushInstall\": true` in common/config/rush/experiments.json \
-         before installing. Otherwise Rush can pass `--no-prefer-frozen-lockfile` and \
-         silently install the unpatched upstream package even when the install succeeds. \
-         pnpm <=10 installs work unchanged. Trusting the lockfile makes pnpm skip \
+        "The Rush pnpm lockfile was repointed at {server}. No repo-root trust setting \
+         was written. {PNPM_TRUST_RUSH_MIXED_NOTE}. The environment variable prevents \
+         ERR_PNPM_TARBALL_URL_MISMATCH and ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION \
+         on pnpm >=11. Trusting the lockfile makes pnpm skip \
          lockfile re-verification (minimumReleaseAge / trustPolicy re-checks) for ALL \
          entries. Per-entry sha512 integrity pins are still enforced. Do NOT rebuild \
          the lockfile (`rush update --full`, or deleting it). That discards the hosted \
-         patches. Run `rush purge` before installing for a clean reinstall, then run \
-         `socket-patch vex` to verify the patched files"
+         patches"
     )
 }
 
-/// Appended when a run spliced both Rush and non-Rush pnpm locks.
+/// The Rush steps, also appended to the general advice in a mixed repository.
 pub const PNPM_TRUST_RUSH_MIXED_NOTE: &str =
-    "For the Rush lockfiles, run `rush purge` first, then \
-     `pnpm_config_trust_lockfile=true rush install` on pnpm >=11. On pnpm 11 and on \
-     pnpm 12 with subspaces, also set `\"usePnpmFrozenLockfileForRushInstall\": true` in \
-     common/config/rush/experiments.json before installing or Rush can silently \
-     install the unpatched upstream package";
+    "Rush generates its own pnpm-workspace.yaml in common/temp. The repo-root \
+     `trustLockfile` setting and pnpm flags such as `--trust-lockfile` do not reach \
+     Rush's install. On pnpm 11 and on pnpm 12 with subspaces, first set \
+     `\"usePnpmFrozenLockfileForRushInstall\": true` in common/config/rush/experiments.json. \
+     Otherwise Rush can pass `--no-prefer-frozen-lockfile` and silently install the \
+     unpatched upstream package. Run `rush purge` for a clean reinstall. On pnpm >=11, \
+     run `pnpm_config_trust_lockfile=true rush install` (set the variable in CI too). \
+     On pnpm <=10, run `rush install`. Verify the patched files with `socket-patch vex`";
 
 /// The LEGACY-lock variant (lockfileVersion 5.x/6.0 — pnpm 7/8): those
 /// majors have neither the pnpm >=11 lockfile trust policy nor any trust

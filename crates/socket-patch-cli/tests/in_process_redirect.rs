@@ -3477,9 +3477,9 @@ async fn rush_subspace_repo_state_does_not_flag_a_common_only_rewrite() {
 /// pnpm-workspace.yaml `trustLockfile` key, a `--store-dir` reinstall) do
 /// nothing in a Rush repo: rush runs pnpm in common/temp with a workspace
 /// file it generates itself (#713). A run that spliced only Rush locks must
-/// carry the Rush remedy instead: the `pnpm_config_trust_lockfile=true rush
-/// install` env var, the pnpm 11 `usePnpmFrozenLockfileForRushInstall`
-/// experiment, and a `rush purge` clean reinstall.
+/// explain the frozen install setting on pnpm 11 and pnpm 12 with subspaces,
+/// the `rush purge` clean reinstall and the environment variable for
+/// `pnpm_config_trust_lockfile=true rush install`.
 #[tokio::test]
 #[serial]
 async fn rush_pnpm_trust_warning_gives_rush_remedy() {

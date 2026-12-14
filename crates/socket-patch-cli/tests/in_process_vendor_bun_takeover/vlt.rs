@@ -615,19 +615,21 @@ async fn vlt_hosted_then_vendored_takeover_keeps_an_optional_hosted_copy() {
         hosted::read(root, "vlt-lock.json").contains(&rel()),
         "{env:#}"
     );
+    let relink = "On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency.";
     assert_eq!(
         detail_of(&env, "redirect_vlt_reinstall_required"),
         format!(
             "vendored 1 hosted-pinned packages, but node_modules still holds 1 installed copies \
-             of the vendored optional dependencies; {}",
+             of the vendored optional dependencies; {} {relink}",
             hosted::OPTIONAL_KEPT
         )
     );
+    let vendor = detail_of(&env, "vendor_vlt_reinstall_required");
     assert!(
-        detail_of(&env, "vendor_vlt_reinstall_required")
-            .starts_with("left-pad@1.3.0 is an optional dependency"),
+        vendor.starts_with("left-pad@1.3.0 is an optional dependency"),
         "{env:#}"
     );
+    assert!(vendor.ends_with(relink), "{env:#}");
     assert_eq!(
         std::fs::read(hosted::store_dir(root, TILDE_ID).join("index.js")).unwrap(),
         PATCHED

@@ -1202,20 +1202,20 @@ On pnpm >=11 a repointed lock does not install under Rush's default flow: `rush 
 either fails (`ERR_PNPM_TARBALL_URL_MISMATCH` /
 `ERR_PNPM_LOCKFILE_RESOLUTION_VERIFICATION`) or, on pnpm 11 and on pnpm 12 with subspaces, exits 0 after silently
 re-resolving the patched entries to the upstream registry. Rush runs pnpm in `common/temp`
-with a `pnpm-workspace.yaml` it generates, so neither the registry route nor
-`trustLockfile` are written in a Rush repo; the `redirect_pnpm_trust_lockfile` warning gives
-the Rush remedy instead
-(verified with Rush 5.180.0 and 5.182.1):
+with a `pnpm-workspace.yaml` it generates. The repo-root `trustLockfile` setting and the
+`--trust-lockfile` flag do not reach Rush. Hosted mode writes no registry route or trust
+setting for the Rush locks. The `redirect_pnpm_trust_lockfile` warning gives these steps
+(verified with Rush 5.180.0 and 5.182.1).
 
-- pnpm 11 and 12: install with `pnpm_config_trust_lockfile=true rush install` (set it in CI too).
-- On pnpm 11 and on pnpm 12 with subspaces, first set `"usePnpmFrozenLockfileForRushInstall": true` in
-  `common/config/rush/experiments.json`, so `rush install` stops passing
-  `--no-prefer-frozen-lockfile`.
-- pnpm <=10: nothing extra.
+1. On pnpm 11 and on pnpm 12 with subspaces, set `"usePnpmFrozenLockfileForRushInstall": true` in
+   `common/config/rush/experiments.json`, so `rush install` stops passing
+   `--no-prefer-frozen-lockfile`.
+2. Run `rush purge` so a warm store or old `node_modules` can't serve upstream files.
+3. On pnpm 11 and 12, install with `pnpm_config_trust_lockfile=true rush install` (set the
+   variable in CI too). On pnpm 10 and earlier, use `rush install`.
+4. Verify the installed files with `socket-patch vex`.
 
-Run `rush purge` before `rush install` so a warm store or old `node_modules` can't serve the
-upstream files, then verify with `socket-patch vex`. Don't rebuild the lock
-(`rush update --full`): that discards the hosted patches.
+Avoid `rush update --full`. Rebuilding the lock discards the hosted patches.
 
 ## npm: vlt notes
 
@@ -1276,7 +1276,9 @@ no optional dependency from the lock of such a project; mixed projects install i
 release). The advisory names the kept copies by what they are: unpatched copies after
 `scan`/`get`, patched copies after `rollback`/`remove`, and, after a hosted → vendored
 takeover, the installed copies of the now-vendored optional dependencies (whatever bytes
-the hosted pin left installed). `--no-vlt-install-cleanup` (or
+the hosted pin left installed). That takeover changes the node to a `file:` link,
+so vlt 1.4.0 and later can also relink it with a plain `vlt install`.
+`--no-vlt-install-cleanup` (or
 `SOCKET_NO_VLT_INSTALL_CLEANUP`) keeps the tree. `redirect_vlt_reinstall_required` says
 what happened and what to run; a stale or unchecked copy is never attested by the run's
 `--vex`.

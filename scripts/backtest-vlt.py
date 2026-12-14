@@ -315,11 +315,11 @@ def known_vlt_limitation(version, mode, shape_name):
 
 
 def optional_warm_kept(version, mode, shape_name):
-    """On 0.0.0-30 … 1.3.8 a plain `vlt install` keeps an installed optional
-    dependency whose spec moved to the vendored `file:` directory; `vlt ci`
-    relinks it (boundary table)."""
-    return mode == 'vendored' and bool(SHAPES[shape_name].get('optional')) and between(
-        version, '0.0.0-30', '1.3.8')
+    """From 0.0.0-30 until 1.4.0, a plain `vlt install` keeps an installed
+    optional dependency whose spec moved to the vendored `file:` directory.
+    `vlt ci` relinks it (boundary table)."""
+    return (mode == 'vendored' and bool(SHAPES[shape_name].get('optional')) and
+            at_least(version, '0.0.0-30') and not at_least(version, '1.4.0'))
 
 
 def integrity_enforced(version, optional, code, err, installed, patched_bytes_used):

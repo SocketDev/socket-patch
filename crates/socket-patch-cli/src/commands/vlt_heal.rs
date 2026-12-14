@@ -232,6 +232,15 @@ fn rollback_detail(tally: &HealTally, restored: usize) -> Option<String> {
 }
 
 fn takeover_detail(tally: &HealTally, vendored: usize) -> Option<String> {
+    // A takeover changes the optional dependency's node ID to a file link.
+    // A hosted rewrite or rollback keeps the ID, so a warm install skips it.
+    let finish = |mut detail: String| {
+        if tally.optional_left > 0 {
+            detail
+                .push_str(" On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency.");
+        }
+        Some(detail)
+    };
     let held = "installed copies of the vendored optional dependencies";
     let detail = if tally.stale_left > 0 {
         format!(
@@ -258,7 +267,7 @@ fn takeover_detail(tally: &HealTally, vendored: usize) -> Option<String> {
              so node_modules is incomplete until you run `vlt install`"
         )
     } else if tally.optional_left > 0 {
-        return Some(format!(
+        return finish(format!(
             "vendored {vendored} hosted-pinned packages, but node_modules still holds {} {held}; \
              {OPTIONAL_KEPT}",
             tally.optional_left
@@ -266,7 +275,7 @@ fn takeover_detail(tally: &HealTally, vendored: usize) -> Option<String> {
     } else {
         return None;
     };
-    Some(with_optional_kept(detail, tally.optional_left, held))
+    finish(with_optional_kept(detail, tally.optional_left, held))
 }
 
 /// The arm for copies the heal could not judge and so kept. `did` is what
@@ -548,7 +557,11 @@ mod tests {
         let also = |held: &str| format!("node_modules also still holds 2 {held}; {OPTIONAL_KEPT}");
         let unpatched = also("unpatched copies of optional dependencies");
         let patched = also("patched copies of optional dependencies");
-        let hosted = also("installed copies of the vendored optional dependencies");
+        let relink = "On vlt 1.4.0 and later, a plain `vlt install` relinks the dependency.";
+        let hosted = format!(
+            "{} {relink}",
+            also("installed copies of the vendored optional dependencies")
+        );
 
         assert_eq!(
             reinstall_detail(&optional(0, 0, 0)),
@@ -612,7 +625,7 @@ mod tests {
             takeover_detail(&optional(0, 0, 0), 1).unwrap(),
             format!(
                 "vendored 1 hosted-pinned packages, but node_modules still holds 2 installed \
-                 copies of the vendored optional dependencies; {OPTIONAL_KEPT}"
+                 copies of the vendored optional dependencies; {OPTIONAL_KEPT} {relink}"
             )
         );
         assert_eq!(

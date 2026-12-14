@@ -214,7 +214,11 @@ through 1.2.0 was run through all five capstones on macOS during SP-9;
 samples them per OS). On macOS arm64 with Node 24.23.0, every release from
 1.3.8 through 1.10.0 passed the production backtest for direct and mixed
 optional dependencies in all three modes, both takeover directions and
-vendored optional-only installs.
+vendored optional-only installs. All five capstones also passed on vlt 1.3.8
+and 1.4.0 on that platform. A plain install kept the optional link on 1.3.8
+and relinked it on 1.4.0 after vendoring, revert and a hosted-to-vendored
+takeover. Both versions kept the installed optional copy after a hosted
+URL and integrity change alone.
 
 ## Leg inventory
 
