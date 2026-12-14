@@ -96,6 +96,12 @@ pub(crate) fn join_root(root: &str, rel: &str) -> String {
 /// above the project (the closest setting winning).
 pub(crate) const YARNRC_NAME: &str = ".yarnrc.yml";
 
+/// The files uv reads its settings from, in the order it looks in one
+/// directory: it applies the nearest one at or above a project that holds
+/// settings (a `pyproject.toml` holds them in a `[tool.uv]` table).
+pub(crate) const UV_SETTINGS_NAMES: [&str; 2] =
+    [crate::utils::python_script::UV_TOML, "pyproject.toml"];
+
 /// The directories strictly above `root` inside the repository, nearest
 /// first, ending with the repository root (`""`). None for the repository
 /// root itself.

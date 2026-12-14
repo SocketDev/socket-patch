@@ -55,7 +55,7 @@ pub(crate) const SNAPSHOT_MIN_BYTES: usize = 1024;
 /// kind records a lockfile fragment and is never rewritten.
 pub(crate) const WHOLE_FILE_KINDS: &[&str] = &[
     "maven_pom_repository",
-    "nuget_config_source",
+    super::nuget_feed::CONFIG_SOURCE_WIRING_KIND,
     "python_lock_document",
     "python_script_metadata",
     "hatch_document",

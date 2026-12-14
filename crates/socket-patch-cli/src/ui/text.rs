@@ -172,12 +172,13 @@ fn numbered_next_steps(steps: &[String]) -> Vec<String> {
 /// project's package manager is not known. `apply_now` is a `--save-only`
 /// run, whose patches are recorded but not applied yet. `reapply` is false
 /// when no install can remove the patches (Go builds from the committed
-/// copies), which leaves the commit step alone.
+/// copies), which leaves the commit step alone. Any `extra` steps follow.
 pub(crate) fn agent_next_steps(
     commit: &str,
     installs: &[&str],
     apply_now: bool,
     reapply: bool,
+    extra: &[String],
 ) -> Vec<String> {
     let mut steps = vec![format!("Commit {commit} to keep the patches.")];
     if reapply {
@@ -200,6 +201,7 @@ pub(crate) fn agent_next_steps(
     } else if apply_now {
         steps.push("Run `socket-patch apply` to apply the patches.".to_string());
     }
+    steps.extend(extra.iter().cloned());
     numbered_next_steps(&steps)
 }
 
@@ -712,7 +714,7 @@ mod tests {
     #[test]
     fn agent_next_steps_name_the_commit_and_the_reapply_after_each_install() {
         assert_eq!(
-            agent_next_steps(".socket/", &["bundle install"], false, true),
+            agent_next_steps(".socket/", &["bundle install"], false, true, &[]),
             vec![
                 "Next steps:",
                 "  1. Commit .socket/ to keep the patches.",
@@ -720,24 +722,30 @@ mod tests {
                  A fresh install removes the patches.",
             ]
         );
-        let two = agent_next_steps(".socket/", &["npm install", "pip install"], false, true);
+        let two = agent_next_steps(
+            ".socket/",
+            &["npm install", "pip install"],
+            false,
+            true,
+            &[],
+        );
         assert!(
             two[2].contains("after every `npm install` and `pip install`, locally"),
             "{two:?}"
         );
-        let three = agent_next_steps(".socket/", &["a", "b", "c"], false, true);
+        let three = agent_next_steps(".socket/", &["a", "b", "c"], false, true, &[]);
         assert!(
             three[2].contains("after every `a`, `b` and `c`,"),
             "{three:?}"
         );
         // No known package manager: still say when to re-apply.
-        let unknown = agent_next_steps(".socket/", &[], false, true);
+        let unknown = agent_next_steps(".socket/", &[], false, true, &[]);
         assert!(
             unknown[2].contains("after every dependency install, locally"),
             "{unknown:?}"
         );
         // `--save-only` recorded the patch without applying it.
-        let saved = agent_next_steps(".socket/", &["npm install"], true, true);
+        let saved = agent_next_steps(".socket/", &["npm install"], true, true, &[]);
         assert!(
             saved[2]
                 .starts_with("  2. Run `socket-patch apply` now, and after every `npm install`,"),
@@ -745,18 +753,18 @@ mod tests {
         );
         // Nothing an install could undo: the commit is the only step.
         assert_eq!(
-            agent_next_steps(".socket/ and go.mod", &[], false, false),
+            agent_next_steps(".socket/ and go.mod", &[], false, false, &[]),
             vec![
                 "Next steps:",
                 "  1. Commit .socket/ and go.mod to keep the patches."
             ]
         );
         assert_eq!(
-            agent_next_steps(".socket/ and go.mod", &[], true, false)[2],
+            agent_next_steps(".socket/ and go.mod", &[], true, false, &[])[2],
             "  2. Run `socket-patch apply` to apply the patches."
         );
         // No sentence runs past 25 words.
-        for line in agent_next_steps(".socket/", &["bundle install"], true, true) {
+        for line in agent_next_steps(".socket/", &["bundle install"], true, true, &[]) {
             for sentence in line.split(". ") {
                 assert!(sentence.split_whitespace().count() <= 25, "{sentence}");
             }
