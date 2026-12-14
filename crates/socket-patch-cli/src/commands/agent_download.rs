@@ -2810,7 +2810,23 @@ pub(crate) fn next_steps(
     // No install removes a Go patch, so a Go-only run has nothing to
     // re-apply.
     let reapply = ecosystems.iter().any(|e| *e != Ecosystem::Golang) || ecosystems.is_empty();
-    crate::ui::agent_next_steps(&commit, &installs, save_only, reapply)
+    // A gem library's gemspec that lists the files git tracks packs the
+    // committed manifest into the gem it builds, whatever the patches are
+    // for (#2354). A directory outside the project is not among those
+    // files.
+    let inside = socket_dir.strip_prefix(project_root).is_ok_and(|below| {
+        below
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    });
+    let mut extra = Vec::new();
+    if inside {
+        extra.extend(super::gemspec_hints::packed_dir_step(
+            project_root,
+            &shown_dir,
+        ));
+    }
+    crate::ui::agent_next_steps(&commit, &installs, save_only, reapply, &extra)
 }
 
 /// The purls of the patches a run recorded in the manifest: its
@@ -3065,5 +3081,55 @@ mod tests {
             elsewhere[1],
             "  1. Commit ops/patches/ to keep the patches."
         );
+    }
+
+    #[test]
+    fn next_steps_name_a_gemspec_that_packs_the_committed_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let gemspec = "Gem::Specification.new do |spec|\n  spec.files = `git ls-files -z`.split(\"\\x0\")\nend\n";
+        std::fs::write(root.join("mylib.gemspec"), gemspec).unwrap();
+        let gem = steps(&["pkg:gem/rack@2.2.3"], root);
+        assert_eq!(gem.len(), 4, "{gem:?}");
+        assert_eq!(
+            gem[3],
+            "  3. mylib.gemspec lists the gem's files with `git ls-files`, so `gem build` would \
+             pack the committed .socket/ into the gem. Add `.socket/` to the paths the gemspec \
+             rejects."
+        );
+        // The manifest's own directory is the one named.
+        let elsewhere = next_steps(
+            &["pkg:gem/rack@2.2.3"],
+            &root.join("ops/patches"),
+            root,
+            false,
+        );
+        assert!(
+            elsewhere[3].contains("the committed ops/patches/ into the gem"),
+            "{elsewhere:?}"
+        );
+        // The gemspec packs the manifest whatever the patch is for.
+        assert_eq!(steps(&["pkg:npm/minimist@1.2.2"], root).len(), 4);
+        // A manifest outside the project, or in its root, names no
+        // directory the gemspec could reject.
+        let outside = tempfile::tempdir().unwrap();
+        for socket_dir in [
+            outside.path().to_path_buf(),
+            root.join("../shared/patches"),
+            root.to_path_buf(),
+        ] {
+            let away = next_steps(&["pkg:gem/rack@2.2.3"], &socket_dir, root, false);
+            assert_eq!(away.len(), 3, "{away:?}");
+        }
+        // A gemspec that leaves the directory out is left alone.
+        std::fs::write(
+            root.join("mylib.gemspec"),
+            gemspec.replace(
+                ".split(\"\\x0\")",
+                ".split(\"\\x0\").reject { |f| f.start_with?(\".socket/\") }",
+            ),
+        )
+        .unwrap();
+        assert_eq!(steps(&["pkg:gem/rack@2.2.3"], root).len(), 3);
     }
 }
