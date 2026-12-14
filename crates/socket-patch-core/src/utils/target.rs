@@ -184,7 +184,7 @@ impl Target {
     /// from then on; every other target comes back unchanged.
     ///
     /// Packages are counted by [`package_identity`], so case-distinct
-    /// npm, Go, Maven, cargo and gem packages are two. A name typed with
+    /// npm, Go, Maven and gem packages are two. A name typed with
     /// an uppercase letter settles on its exact-case spelling among them
     /// (`JSONStream`); an all-lowercase name reaching both is ambiguous
     /// (`jsonstream`), since lowercase is how any name may be typed.
@@ -285,8 +285,8 @@ impl Target {
 /// A package's identity: the [`PurlKey`] spelling of its purl
 /// ([`canonical_base_purl`]) without the version (`pkg:npm/@babel/core`).
 /// Case folds only where the ecosystem folds it (PyPI's PEP 503 form,
-/// NuGet and Composer names); npm, Go, Maven, cargo and gem names keep
-/// their case, so `JSONStream` and `jsonstream` are two packages. Two
+/// NuGet and Composer names, cargo names with `_` read as `-`); npm, Go,
+/// Maven and gem names keep their case, so `JSONStream` and `jsonstream` are two packages. Two
 /// purls with the same identity are versions (or release variants) of one
 /// package.
 pub fn package_identity(purl: &str) -> Option<String> {
@@ -643,7 +643,9 @@ mod tests {
                 false,
             ),
             ("pkg:maven/Org.X/y@1.0", "pkg:maven/org.x/y", false),
-            ("pkg:cargo/Serde@1.0.0", "pkg:cargo/serde", false),
+            // crates.io folds case and `_`/`-`.
+            ("pkg:cargo/Serde@1.0.0", "pkg:cargo/serde", true),
+            ("pkg:cargo/lazy_static@1.4.0", "pkg:cargo/lazy-static", true),
             ("pkg:gem/Rails@7.0.0", "pkg:gem/rails", false),
             (
                 "pkg:pypi/Typing_Extensions@4.0.0",
