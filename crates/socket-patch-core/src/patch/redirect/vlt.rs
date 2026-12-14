@@ -9,7 +9,7 @@
 //! revert ([`revert_vlt_slots`]) works slot by slot.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -630,7 +630,14 @@ pub(super) fn rewrite_vlt_lock(
             let nodes = parse_nodes_of(rendered.as_deref().unwrap_or(text), ids);
             // Insert late refusals in reverse so each warning stays with
             // its override without shifting earlier insertion points.
+            let mut seen = HashSet::new();
             for check in checks.iter().rev() {
+                // On retry, a patch may have requested several URLs or
+                // digests for the same nodes. Only its last accepted
+                // request can confirm or refuse that patch.
+                if !batch && !seen.insert((check.dep.patch_uuid.as_str(), check.ids.as_slice())) {
+                    continue;
+                }
                 if nodes.as_ref().is_some_and(|nodes| check.matches(nodes)) {
                     attempt
                         .confirmed_vlt_uuids
@@ -1087,6 +1094,46 @@ mod tests {
         assert!(result.refused_vlt_uuids.contains(FIRST));
         assert!(result.confirmed_vlt_uuids.contains(SECOND));
         assert!(result.confirmed_vlt_uuids.contains("uuid-ms"));
+    }
+
+    #[test]
+    fn repeated_grants_decide_each_patch_by_its_last_requested_pin() {
+        const A: &str = "11111111-1111-4111-8111-111111111111";
+        const B: &str = "22222222-2222-4222-8222-222222222222";
+        let lock = lock_with(&[&registry_entry()]);
+        let files = files(&[(VLT_LOCK, &lock)]);
+        let grant = |uuid: &str, url: &str, sha: &str| {
+            let mut pin = dep("left-pad", "1.3.0", Some(sha));
+            pin.patch_uuid = uuid.into();
+            pin.artifact_url = url.into();
+            pin
+        };
+        let first = grant(A, URL, SHA);
+        let updated = grant(A, &URL.replace("/t/", "/rotated/"), SHA);
+        let other = grant(B, URL, "sha512-NEXT");
+        for (grants, loser) in [
+            (vec![first.clone(), updated.clone()], None),
+            (vec![first.clone(), other, updated.clone()], Some(B)),
+            // B pins the slots A first requested, but A changed its request.
+            (vec![first, updated, grant(B, URL, SHA)], Some(A)),
+        ] {
+            let result = crate::patch::redirect::rewrite_registry_redirect(&files, &grants);
+            let winner = grants.last().unwrap();
+            assert_eq!(result.edits.len(), grants.len());
+            assert!(result.files[VLT_LOCK].contains(&winner.artifact_url));
+            assert_eq!(
+                result.confirmed_vlt_uuids,
+                [winner.patch_uuid.clone()].into()
+            );
+            assert_eq!(
+                result.refused_vlt_uuids,
+                loser.into_iter().map(str::to_string).collect()
+            );
+            assert_eq!(result.warnings.len(), usize::from(loser.is_some()));
+            if let Some(loser) = loser {
+                assert!(result.warnings[0].detail.ends_with(&format!("({loser})")));
+            }
+        }
     }
 
     #[test]
