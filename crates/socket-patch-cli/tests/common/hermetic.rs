@@ -136,6 +136,12 @@ const NEUTRAL_MAVEN_SETTINGS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 pub fn neutral_maven_settings() -> std::path::PathBuf {
     static FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let file = FILE.get_or_init(|| {
+        // USER can be unset or shared by different accounts in the same
+        // temp directory. Keep the owner-only file private to its writer.
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions.
+        let account = format!("uid-{}", unsafe { libc::geteuid() });
+        #[cfg(not(unix))]
         let account: String = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_default()
