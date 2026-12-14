@@ -1020,6 +1020,62 @@ async fn hosted_then_vendored_takeover_leaves_pure_vendored() {
         mount_crates_index(&server, &version, &String::from_utf8_lossy(&lock_pristine)).await;
     stage_patch(&proj, &purl, &orig, &patched);
     let manifest = read(&proj, ".socket/manifest.json");
+
+    // A checkout can also carry an older, detached ledger entry beside
+    // this hosted pin. Neither eject nor scan may drop its last record
+    // when the old shared copy cannot be restored.
+    let ledger = proj.join(".socket/vendor/state.json");
+    let stale: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let previous = serde_json::json!({
+        "version": 1, "entries": {(purl.clone()): {
+            "basePurl": purl, "ecosystem": "cargo", "uuid": UUID_V,
+            "record": stale["patches"][&purl], "detached": true, "wiring": [],
+            "artifact": {"path": format!(".socket/vendor/cargo/{UUID_V}/{DEP}-{version}")}
+        }}
+    });
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    std::fs::write(&ledger, previous.to_string()).unwrap();
+    std::fs::remove_file(proj.join(".socket/manifest.json")).unwrap();
+    let lib = crate_dir.join("src/lib.rs");
+    std::fs::write(&lib, &patched).unwrap();
+    let before = project_snapshot(&proj);
+    let uri = server.uri();
+    for eject in [true, false] {
+        let (code, stdout, stderr) = if eject {
+            vendor_over_hosted(&proj, &cargo_home, &server, &index)
+        } else {
+            run_socket_env(
+                &proj,
+                &[
+                    "scan",
+                    "--mode",
+                    "vendored",
+                    "--json",
+                    "--yes",
+                    "--api-url",
+                    &uri,
+                    "--org",
+                    ORG,
+                    "--api-token",
+                    "fake",
+                    "--patch-server-url",
+                    &uri,
+                ],
+                &cargo_home,
+                &[("SOCKET_CRATES_INDEX", &index)],
+            )
+        };
+        assert_ne!(code, 0, "{stdout}{stderr}");
+        assert!(
+            stdout.contains("cargo_cache_restore_failed"),
+            "{stdout}{stderr}"
+        );
+        assert!(project_snapshot(&proj) == before, "{stdout}{stderr}");
+        assert_eq!(std::fs::read(&lib).unwrap(), patched);
+    }
+    std::fs::write(lib, &orig).unwrap();
+    std::fs::remove_file(ledger).unwrap();
+    std::fs::write(proj.join(".socket/manifest.json"), &manifest).unwrap();
     let (code, stdout, stderr) = vendor_over_hosted(&proj, &cargo_home, &server, &index);
     assert_eq!(code, 0, "vendor failed: {stdout}\n{stderr}");
     let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("json envelope");
@@ -1716,8 +1772,8 @@ async fn vendored_upgrade_restores_the_agent_copy_from_the_detached_ledger() {
     let bytes = build_patched_crate(&tmp.path().join("next"), &crate_dir, &version, &next);
     let replacement = MockServer::start().await;
     mount_patch_mocks(&replacement, NEXT, &purl, &version, &bytes, &orig, &next).await;
-    let uri = replacement.uri();
-    let scan = |flag| {
+    let scan = |service: &MockServer, flag: &str| {
+        let uri = service.uri();
         run_socket(
             &proj,
             &[
@@ -1742,28 +1798,152 @@ async fn vendored_upgrade_restores_the_agent_copy_from_the_detached_ledger() {
     let saved = read(&proj, ledger);
     let lock = read(&proj, "Cargo.lock");
     let manifest = read(&proj, "Cargo.toml");
-    let (code, stdout, stderr) = scan("--silent");
+    // A missing original must not turn an unserved upgrade into a
+    // failure, nor an available one change the cache on a benign skip.
+    for (status, code) in [
+        ("pending_build", "vendor_prebuilt_pending"),
+        ("build_failed", "vendor_prebuilt_unavailable"),
+    ] {
+        let unserved = MockServer::start().await;
+        mount_patch_mocks(&unserved, NEXT, &purl, &version, &bytes, &orig, &next).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/(patch|patches)/package$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"results": {(NEXT): {"status":status}}})),
+            )
+            .with_priority(1)
+            .mount(&unserved)
+            .await;
+        let (exit, stdout, stderr) = scan(&unserved, "--json");
+        assert_eq!(exit, 0, "{stdout}{stderr}");
+        assert!(
+            stdout.contains(code) && !stdout.contains("cargo_cache_"),
+            "{status}: {stdout}"
+        );
+        assert_eq!(read(&proj, ledger), saved);
+        assert_eq!(read(&proj, "Cargo.lock"), lock);
+        assert_eq!(read(&proj, "Cargo.toml"), manifest);
+        assert_eq!(std::fs::read(&lib).unwrap(), patched);
+        std::fs::write(&before, &orig).unwrap();
+    }
+    std::fs::remove_file(&before).unwrap();
+    let (code, stdout, stderr) = scan(&replacement, "--silent");
     assert_ne!(code, 0, "{stdout}{stderr}");
     assert!(
         stderr.contains("still carries the patch"),
         "{stdout}{stderr}"
     );
-    let (code, stdout, stderr) = scan("--json");
+    let (code, stdout, stderr) = scan(&replacement, "--json");
     assert_ne!(code, 0, "{stdout}{stderr}");
     assert!(stdout.contains("cargo_cache_restore_failed"), "{stdout}");
+    assert!(!proj.join(".socket/vendor/cargo").join(NEXT).exists());
     assert_eq!(read(&proj, ledger), saved);
     assert_eq!(read(&proj, "Cargo.lock"), lock);
     assert_eq!(read(&proj, "Cargo.toml"), manifest);
     assert_eq!(std::fs::read(&lib).unwrap(), patched);
 
     std::fs::write(before, &orig).unwrap();
-    let (code, stdout, stderr) = scan("--json");
+    let path = proj.join(".socket/manifest.json");
+    let original_manifest = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{invalid").unwrap();
+    let (code, stdout, stderr) = scan(&replacement, "--json");
+    assert_ne!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("cargo_cache_restore_failed"), "{stdout}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"{invalid");
+    assert_eq!(read(&proj, ledger), saved);
+    assert_eq!(std::fs::read(&lib).unwrap(), patched);
+    std::fs::write(path, original_manifest).unwrap();
+    let (code, stdout, stderr) = scan(&replacement, "--json");
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(stdout.contains("cargo_cache_copy_restored"), "{stdout}");
     let state: serde_json::Value = serde_json::from_str(&read(&proj, ledger)).unwrap();
     assert_eq!(state["entries"][&purl]["uuid"], NEXT);
     assert_eq!(std::fs::read(&lib).unwrap(), orig);
     assert!(!read(&proj, ".socket/manifest.json").contains(&purl));
+}
+
+/// A standalone vendor can replace a detached ledger record too.
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_vendor_restores_a_superseded_detached_cargo_copy() {
+    const NEXT: &str = "923a6925-ec1d-4a1b-8c2d-0123456789ab";
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((proj, home, version, crate_dir)) = stage_fixture(tmp.path()) else {
+        return;
+    };
+    let purl = format!("pkg:cargo/{DEP}@{version}");
+    let server = MockServer::start().await;
+    let (orig, _) =
+        agent_then_vendored_takeover(&tmp, &proj, &home, &version, &crate_dir, &server).await;
+    let next: Vec<u8> = [orig.as_slice(), b"\n// newer patch\n"].concat();
+    stage_patch(&proj, &purl, &orig, &next);
+    let manifest = ".socket/manifest.json";
+    std::fs::write(
+        proj.join(manifest),
+        read(&proj, manifest).replace(UUID_V, NEXT),
+    )
+    .unwrap();
+    let bytes = build_patched_crate(&tmp.path().join("next"), &crate_dir, &version, &next);
+    let replacement = MockServer::start().await;
+    mount_patch_mocks(&replacement, NEXT, &purl, &version, &bytes, &orig, &next).await;
+    let uri = replacement.uri();
+    let (code, stdout, stderr) = run_socket(
+        &proj,
+        &[
+            "vendor",
+            "--json",
+            "--api-url",
+            &uri,
+            "--org",
+            ORG,
+            "--api-token",
+            "fake",
+            "--patch-server-url",
+            &uri,
+        ],
+        &home,
+    );
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("cargo_cache_copy_restored"), "{stdout}");
+    assert!(read(&proj, ".socket/vendor/state.json").contains(NEXT));
+    assert!(read(&proj, manifest).contains(NEXT));
+    assert_eq!(std::fs::read(crate_dir.join("src/lib.rs")).unwrap(), orig);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vendored_undo_preserves_the_files_of_an_overlapping_agent_patch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((proj, home, version, crate_dir)) = stage_fixture(tmp.path()) else {
+        return;
+    };
+    let purl = format!("pkg:cargo/{DEP}@{version}");
+    let server = MockServer::start().await;
+    let (orig, patched) =
+        agent_then_vendored_takeover(&tmp, &proj, &home, &version, &crate_dir, &server).await;
+    stage_patch(&proj, &purl, &orig, &patched);
+    let path = proj.join(".socket/manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let other = b"// agent-only file\n";
+    std::fs::write(crate_dir.join("src/extra.rs"), other).unwrap();
+    let owner = &mut manifest["patches"][&purl];
+    owner["uuid"] = serde_json::json!(UUID_H);
+    owner["files"]["src/extra.rs"] =
+        serde_json::json!({"beforeHash":"", "afterHash":git_sha256(other)});
+    std::fs::write(&path, manifest.to_string()).unwrap();
+
+    let (code, stdout, stderr) = run_socket(&proj, &["vendor", "--revert", "--json"], &home);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!stdout.contains("cargo_cache_copy_restored"), "{stdout}");
+    assert!(!vendor_ledger_claims(&proj, &purl));
+    assert_eq!(
+        std::fs::read(crate_dir.join("src/lib.rs")).unwrap(),
+        patched
+    );
+    assert_eq!(
+        std::fs::read(crate_dir.join("src/extra.rs")).unwrap(),
+        other
+    );
 }
 
 /// The undo of a vendored crate judges the cache copy by its bytes: one
@@ -1815,15 +1995,22 @@ async fn vendored_undo_restores_only_a_patched_cache_copy() {
 ///   names is outside `.socket/blobs`.
 /// * A manifest that cannot be read leaves open whether agent mode still
 ///   records the patch on a patched copy: the entry stays.
+/// * A lone mirror with matching bytes is ambiguous. Retain the entry
+///   without writing to the mirror.
 #[tokio::test(flavor = "multi_thread")]
 async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
-    for case in ["other bytes", "unsafe before-hash", "unreadable manifest"] {
+    for case in [
+        "other bytes",
+        "unsafe before-hash",
+        "unreadable manifest",
+        "mirror",
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let Some((proj, cargo_home, version, crate_dir)) = stage_fixture(tmp.path()) else {
             return;
         };
         let purl = format!("pkg:cargo/{DEP}@{version}");
-        let lib = crate_dir.join("src/lib.rs");
+        let mut lib = crate_dir.join("src/lib.rs");
         let server = MockServer::start().await;
         let (_, patched) =
             agent_then_vendored_takeover(&tmp, &proj, &cargo_home, &version, &crate_dir, &server)
@@ -1833,6 +2020,13 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
         std::fs::write(&sentinel, "not a blob").unwrap();
         let mut expect_copy = patched.clone();
         match case {
+            "mirror" => {
+                let mirror = cargo_home.join("registry/src/mirror-1234567890abcdef");
+                std::fs::rename(crate_dir.parent().unwrap(), &mirror).unwrap();
+                lib = mirror
+                    .join(crate_dir.file_name().unwrap())
+                    .join("src/lib.rs");
+            }
             "other bytes" => {
                 expect_copy = b"pub fn edited_by_hand() {}\n".to_vec();
                 std::fs::write(&lib, &expect_copy).unwrap();
@@ -1867,7 +2061,11 @@ async fn vendored_undo_of_a_cache_copy_it_cannot_restore() {
                 "{case}: the wiring stays"
             );
             assert!(
-                out.contains("still carries the patch"),
+                out.contains(if case == "mirror" {
+                    "unverified Cargo registry"
+                } else {
+                    "still carries the patch"
+                }),
                 "{case}: the failure names the patched copy: {out}"
             );
         }

@@ -4103,20 +4103,26 @@ attesting the patch.
 Nothing deletes a crate from the cache when the project stops using it, so the
 patch record stays the only way to restore that copy. `scan --mode vendored` moves the
 record to the vendor ledger when the patch is unchanged. When vendoring a different
-patch for the same crate, `scan` and `get` restore the matching copy before dropping
-the old record (`cargo_cache_copy_restored`). If the old record lives only in the
-vendor ledger, a failed restore blocks the upgrade. If the manifest still owns
+patch for the same crate, `scan`, `get` and standalone `vendor` restore matching
+files before replacing the old entry (`cargo_cache_copy_restored`). A pending or
+unavailable upgrade that keeps the old entry leaves the cache alone. If the old
+record lives only in the vendor ledger, a failed restore blocks the upgrade. If the manifest still owns
 the patch, a failed restore keeps that record alongside the new vendored patch
 for a retry.
 
 The restore checks crates.io caches and the project's configured `cargo vendor`
-directory. A config above the checkout prevents directory lookup. Copies in
-other registries stay untouched. `rollback`, `remove` and `vendor --revert` restore
-matching copies before undoing the vendored patch, unless the manifest still
-records that same patch. They download the original files when `.socket/blobs`
+directory. If the files in a directory source are already original, the restore
+still checks `.cargo-checksum.json` in case an earlier attempt stopped before
+updating it. A config above the checkout prevents directory lookup. If no
+crates.io copy exists, matching patched files in another registry may belong to
+a mirror that agent mode patched. The command keeps the record and reports the
+location so you can check it. It never rewrites that registry's files.
+`rollback`, `remove` and `vendor --revert` restore matching files before undoing
+the vendored patch. Agent mode keeps any files whose patched hashes it still
+records, even under another patch UUID. The commands download originals when `.socket/blobs`
 no longer holds them. When the files can't be had (`--offline`, or the patch API is
 unreachable) the undo fails and leaves the vendored patch in place: run it again
-online. `scan --prune` / `--sync` keep the record of a crate the lock no longer
+online. In agent mode, `scan --prune` / `--sync` keep the record of a crate the lock no longer
 resolves while its cache copy is still patched (`cargo_cache_patch_kept`;
 `socket-patch rollback <purl>` restores the copy and drops the record).
 

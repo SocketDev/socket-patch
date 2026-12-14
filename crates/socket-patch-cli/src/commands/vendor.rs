@@ -4983,50 +4983,36 @@ pub(crate) async fn vendor_records_reusing(
                 }
             }
 
-            // A same-UUID takeover left the old agent patch on disk and
-            // moved its only record into the detached ledger. Restore it
-            // before dispatch can replace the wiring and that exact key.
-            // A record still owned by the manifest migrates after success.
-            if detached
-                && eject.is_none()
-                && !common.dry_run
-                && takeover_undo.is_none()
-                && Ecosystem::from_purl(candidate) == Some(Ecosystem::Cargo)
-            {
-                if let Some(previous) = state
-                    .entries
-                    .get(candidate)
-                    .filter(|entry| entry.detached && entry.uuid != record.uuid)
-                {
-                    let restored = crate::ecosystem_dispatch::boxed(|| async {
-                        let client = crate::args::RunApiClient::new_with(
-                            service.and_then(|config| config.client.clone()),
-                        );
-                        VendoredBackend::new(common, service)
-                            .restore_cargo_cache_copy(
-                                previous,
-                                RevertOpts::new(false),
-                                &mut cargo_records,
-                                &client,
-                            )
-                            .await
-                    })
-                    .await;
-                    match restored {
-                        Ok(Some(copy)) => copy.report_handoff(common, env, &previous.base_purl),
-                        Ok(None) => {}
-                        Err(detail) => {
-                            has_errors = true;
-                            env.record(
-                                PatchEvent::new(PatchAction::Failed, candidate.clone())
-                                    .with_error("cargo_cache_restore_failed", detail.clone()),
-                            );
-                            report_vendor_failure(common, candidate, &detail);
-                            continue;
-                        }
-                    }
-                }
-            }
+            // A detached Cargo entry may hold the only record of an
+            // agent patch. Any writer can replace the exact ledger key.
+            // Stage the replacement first so a refused upgrade (including
+            // a pending prebuilt) cannot change the shared cache.
+            let previous_cargo = state.entries.get(candidate).filter(|entry| {
+                !common.dry_run
+                    && entry.detached
+                    && entry.record.is_some()
+                    && entry.uuid != record.uuid
+                    && Ecosystem::from_purl(candidate) == Some(Ecosystem::Cargo)
+            });
+            let cargo_savepoint = if previous_cargo.is_some() && takeover_undo.is_none() {
+                // A hosted takeover already has a savepoint from before
+                // the upstream restore. The normal wet path always has
+                // a group, except when a test switches it off.
+                let Some(group) = group.as_ref() else {
+                    let detail =
+                        "replacing a detached Cargo entry requires the vendor group commit";
+                    has_errors = true;
+                    env.record(
+                        PatchEvent::new(PatchAction::Failed, candidate.clone())
+                            .with_error("cargo_cache_restore_failed", detail),
+                    );
+                    report_vendor_failure(common, candidate, detail);
+                    continue;
+                };
+                Some(group.savepoint())
+            } else {
+                None
+            };
 
             status.set(format_vendor_progress(
                 common.dry_run,
@@ -5051,6 +5037,69 @@ pub(crate) async fn vendor_records_reusing(
             )
             .await;
             status.finish();
+            // An artifact-only rebuild cannot supersede a different
+            // UUID (the same check as record_vendor_entry below).
+            if let Some(previous) = previous_cargo.filter(|previous| {
+                matches!(outcome.as_ref(),
+                    Some(VendorOutcome::Done { result, entry: Some(next), warnings })
+                    if result.success && next.uuid != previous.uuid
+                        && !warnings.iter().any(|w| w.code == "vendor_artifact_rebuilt"))
+            }) {
+                let restored = crate::ecosystem_dispatch::boxed(|| async {
+                    let client = crate::args::RunApiClient::new_with(
+                        service.and_then(|config| config.client.clone()),
+                    );
+                    // An eject can still roll back all its packages.
+                    // Its savepoint cannot undo a shared-cache write.
+                    let copy = VendoredBackend::new(common, service)
+                        .restore_cargo_cache_copy(
+                            previous,
+                            RevertOpts::new(eject.is_some()),
+                            &mut cargo_records,
+                            &client,
+                        )
+                        .await?;
+                    if eject.is_some() && copy.is_some() {
+                        return Err("a previous Cargo patch still lives in the shared cache. \
+                            Revert the previous vendoring before ejecting"
+                            .to_string());
+                    }
+                    Ok(copy)
+                })
+                .await;
+                match restored {
+                    Ok(Some(copy)) => copy.report_handoff(common, env, &previous.base_purl),
+                    Ok(None) => {}
+                    Err(mut detail) => {
+                        if let Some(undo) = takeover_undo.take() {
+                            undo.abandon(group.as_ref());
+                        } else if let Some((group, point)) = group.as_ref().zip(cargo_savepoint) {
+                            group.rollback_to(point);
+                        }
+                        // Artifacts are outside the overlay. Remove
+                        // only this run's unreferenced new UUID dir.
+                        if let Some(dir) = vendor_dirs_before.as_ref().and_then(|before| {
+                            before.new_cargo_dir(&common.cwd, &state, &record.uuid)
+                        }) {
+                            if let Err(e) =
+                                remove_tree_and_prune(&dir, &common.cwd.join(SOCKET_DIR)).await
+                            {
+                                detail.push_str(&format!(
+                                    ". Could not remove {}: {e}",
+                                    dir.display()
+                                ));
+                            }
+                        }
+                        has_errors = true;
+                        env.record(
+                            PatchEvent::new(PatchAction::Failed, candidate.clone())
+                                .with_error("cargo_cache_restore_failed", detail.clone()),
+                        );
+                        report_vendor_failure(common, candidate, &detail);
+                        continue;
+                    }
+                }
+            }
             let vendored =
                 matches!(&outcome, Some(VendorOutcome::Done { result, .. }) if result.success);
             if let Some(undo) = takeover_undo.take() {
@@ -5734,6 +5783,29 @@ fn print_vendor_closing(
 struct VendorDirsBefore {
     dirs: std::collections::BTreeSet<std::path::PathBuf>,
     referenced: Vec<std::path::PathBuf>,
+}
+
+impl VendorDirsBefore {
+    /// Roll back a single Cargo candidate without touching a sibling
+    /// package's artifacts or any directory from before the run.
+    fn new_cargo_dir(
+        &self,
+        root: &Path,
+        state: &VendorState,
+        uuid: &str,
+    ) -> Option<std::path::PathBuf> {
+        let dir = root.join(vendor::path::vendor_uuid_dir_rel("cargo", uuid)?);
+        if self.dirs.contains(&dir)
+            || self.referenced.iter().any(|p| p.starts_with(&dir))
+            || state
+                .entries
+                .values()
+                .any(|e| e.ecosystem == "cargo" && e.uuid == uuid)
+        {
+            return None;
+        }
+        Some(dir)
+    }
 }
 
 /// Remove the vendored artifact dirs that appeared since `before`, except
