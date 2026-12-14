@@ -570,8 +570,8 @@ Each Legacy format has an upgrade path and an undo path. Both work in v5:
   Socket API's answer for the patch. Skipping the download requires a valid
   sha512, a nonempty sha1 and a usable `package.json` of at most 4 MiB.
   Otherwise the scan downloads the tarball, checks it against the grant's
-  sha512 and reads its `package.json`. It pins the downloaded tarball's
-  sha1 only when the grant has none. It compares the
+  sha512 and any nonempty sha1, then reads its `package.json`. It uses the
+  downloaded tarball's sha1 when the grant has none. It compares the
   `package.json` with the lock: yarn 1 installs only the dependencies the lock
   names, so when the patch adds a dependency (or changes a range) that no
   `yarn.lock` block locks, the pin is refused with

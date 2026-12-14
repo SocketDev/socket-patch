@@ -3022,6 +3022,36 @@ fn classic_registry_copies(lock: &str) -> HashSet<(String, String)> {
         .collect()
 }
 
+/// Record a downloaded classic tarball after checking its cache key.
+/// Several candidates can share a URL. Reject only the ones whose granted
+/// sha1 disagrees with the bytes, even when the sha512 matched.
+pub fn record_checked_classic_artifact(
+    candidates: &mut Vec<Candidate>,
+    manifests: &mut BTreeMap<String, String>,
+    url: &str,
+    artifact: &crate::hosted::npm_manifest::HostedClassicArtifact,
+    skipped: &mut Vec<SkippedPatch>,
+) {
+    candidates.retain(|candidate| {
+        let dep = &candidate.dep;
+        if dep.artifact_url == url
+            && dep
+                .integrity
+                .sha1
+                .as_deref()
+                .is_some_and(|sha1| !sha1.is_empty() && !sha1.eq_ignore_ascii_case(&artifact.sha1))
+        {
+            skipped.push(npm_tarball_unavailable(
+                dep,
+                "hosted tarball does not match its published sha1",
+            ));
+            return false;
+        }
+        true
+    });
+    record_classic_artifact(candidates, manifests, url, artifact);
+}
+
 /// Record what the served tarball at `url` yielded: its sha1 on every
 /// candidate granted that artifact without one, and its manifest (keyed by
 /// URL) for the rewriter.
@@ -3041,7 +3071,7 @@ pub fn record_classic_artifact(
 }
 
 /// The skip recorded for an npm dep whose served tarball could not be
-/// fetched, did not match its grant's sha512 or had no readable
+/// fetched, disagreed with a granted digest or had no readable
 /// package.json, so its yarn classic pin could not be checked (`detail`
 /// redacted by [`redact_artifact_text`]).
 pub fn npm_tarball_unavailable(dep: &DepOverride, detail: &str) -> SkippedPatch {
@@ -7653,6 +7683,39 @@ mod tests {
             sha1s,
             ["s1", "from-the-tarball", "from-the-tarball", "s1", "s1"]
         );
+    }
+
+    #[test]
+    fn downloaded_classic_tarball_checks_each_grant_sharing_its_url() {
+        let claimed = "B".repeat(40);
+        let mut candidates: Vec<_> = [Some("a".repeat(40)), Some(claimed.clone()), None]
+            .into_iter()
+            .map(|hash| classic_candidate("same", "1.0.0", hash.as_deref()))
+            .collect();
+        candidates[0].dep.patch_uuid = "bad".into();
+        candidates.push(classic_candidate("other", "2.0.0", None));
+        let url = candidates[0].dep.artifact_url.clone();
+        let artifact = crate::hosted::npm_manifest::HostedClassicArtifact {
+            sha1: "b".repeat(40),
+            manifest: "{}".into(),
+        };
+        let mut skipped = Vec::new();
+        let mut manifests = BTreeMap::new();
+        record_checked_classic_artifact(
+            &mut candidates,
+            &mut manifests,
+            &url,
+            &artifact,
+            &mut skipped,
+        );
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].uuid, "bad");
+        assert_eq!(skipped[0].reason, "npm_tarball_unavailable");
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].dep.integrity.sha1, Some(claimed));
+        assert_eq!(candidates[1].dep.integrity.sha1, Some(artifact.sha1));
+        assert!(candidates[2].dep.integrity.sha1.is_none());
+        assert_eq!(manifests[&url], artifact.manifest);
     }
 
     #[test]

@@ -1485,7 +1485,16 @@ async fn issue_558_yarn_classic_pin_takes_sha1_from_the_served_tarball() {
             .to_vec(),
     );
 
-    for served in [true, false] {
+    for (served, supplied) in [
+        (true, None),
+        (false, None),
+        (true, Some("0".repeat(40))),
+        (true, Some(sha1.to_ascii_uppercase())),
+    ] {
+        let mut integrity = serde_json::json!({ "sha512": sha512 });
+        if let Some(digest) = &supplied {
+            integrity["sha1"] = serde_json::json!(digest);
+        }
         let server = MockServer::start().await;
         let artifact = format!("/patch/npm/left-pad/1.3.0/tok/{UUID}/left-pad-1.3.0.tgz");
         let url = format!("{}{artifact}", server.uri());
@@ -1497,7 +1506,7 @@ async fn issue_558_yarn_classic_pin_takes_sha1_from_the_served_tarball() {
                 "url": url,
                 "purl": null,
                 "artifacts": [
-                    { "kind": "tarball", "url": url, "integrity": { "sha512": sha512 } }
+                    { "kind": "tarball", "url": url, "integrity": integrity }
                 ],
                 "registryOverride": null,
             }),
@@ -1517,12 +1526,17 @@ async fn issue_558_yarn_classic_pin_takes_sha1_from_the_served_tarball() {
         let project = &output.projects[0];
         assert!(project.error.is_none(), "{:?}", project.error);
         let changed = engine_changed(&output);
-        if served {
+        if served
+            && supplied
+                .as_ref()
+                .is_none_or(|s| s.eq_ignore_ascii_case(&sha1))
+        {
+            let fragment = supplied.as_ref().unwrap_or(&sha1);
             assert_eq!(project.redirected.len(), 1, "{:?}", project.skipped);
             let lock = String::from_utf8(changed["yarn.lock"].clone()).unwrap();
             assert!(
                 lock.contains(&format!(
-                    "  resolved \"{url}#{sha1}\"\n  integrity {sha512}\n"
+                    "  resolved \"{url}#{fragment}\"\n  integrity {sha512}\n"
                 )),
                 "{lock}"
             );

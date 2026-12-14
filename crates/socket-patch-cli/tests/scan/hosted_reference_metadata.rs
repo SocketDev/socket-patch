@@ -329,18 +329,23 @@ async fn classic_yarn_pin_reads_the_package_json_the_reference_states() {
 }
 
 #[tokio::test]
-async fn classic_yarn_pin_with_unusable_sha512_still_checks_the_archive() {
+async fn classic_yarn_pin_rejects_a_digest_that_the_archive_cannot_verify() {
     let server = MockServer::start().await;
-    for sri in ["", "sha512-x", "sha512-YQ=="] {
+    for (key, value, stated) in [
+        ("sha512", "", true),
+        ("sha512", "sha512-x", true),
+        ("sha512", "sha512-YQ==", true),
+        ("sha1", "0000000000000000000000000000000000000000", false),
+    ] {
         let mut patched = classic_patched(CLASSIC_MANIFEST, true);
-        patched.artifacts[0]["integrity"]["sha512"] = json!(sri);
+        patched.artifacts[0]["integrity"][key] = json!(value);
         server.reset().await;
-        mock_api(
-            &server,
-            &patched,
-            &json!({ "npmPackageJson": CLASSIC_MANIFEST }),
-        )
-        .await;
+        let fields = if stated {
+            json!({ "npmPackageJson": CLASSIC_MANIFEST })
+        } else {
+            json!({})
+        };
+        mock_api(&server, &patched, &fields).await;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("proj");
         write_classic_project(&root);

@@ -2067,7 +2067,7 @@ async fn run_redirect_selected_untracked(
     // `resolved` fragment yarn 1 keys its cache slot on when the grant
     // carries none (#558), and its package.json's dependencies must match
     // the lock block's sub-maps, every new descriptor locked (#591). The
-    // tarball is checked against the grant's sha512; one that cannot be
+    // tarball must match the sha512 and any supplied sha1. One that cannot be
     // fetched, verified or read drops its patch. A grant that carries the
     // sha1, with a reference that states the package.json, needs no
     // tarball (#2625).
@@ -2102,11 +2102,12 @@ async fn run_redirect_selected_untracked(
         )
         .await
         {
-            Ok(artifact) => engine::record_classic_artifact(
+            Ok(artifact) => engine::record_checked_classic_artifact(
                 &mut candidates,
                 &mut python_metadata,
                 &url,
                 &artifact,
+                &mut skipped,
             ),
             Err(detail) => {
                 unavailable_python_artifacts.insert(url.clone());

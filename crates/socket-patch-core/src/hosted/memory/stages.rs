@@ -372,11 +372,12 @@ pub(crate) async fn rewrite(
     }
     for (url, _) in &npm_classic {
         match artifact_classic.get(url) {
-            Some(Ok(artifact)) => engine::record_classic_artifact(
+            Some(Ok(artifact)) => engine::record_checked_classic_artifact(
                 &mut candidates,
                 &mut python_metadata,
                 url,
                 artifact,
+                &mut skipped,
             ),
             Some(Err(detail)) => {
                 if unavailable.insert(url.clone()) {
