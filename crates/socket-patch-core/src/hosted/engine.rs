@@ -1787,6 +1787,15 @@ pub async fn read_candidate_files_in(
     // unsatisfiable. Keyed `<dir>/Cargo.toml` for the cargo rewriter.
     let cargo = candidates.iter().any(|c| c.dep.ecosystem == "cargo");
     if out.files.contains_key("Cargo.toml") && cargo {
+        // Preserve the distinction between a missing lock and one that needs repair.
+        if !out.files.contains_key("Cargo.lock")
+            && (unreadable.contains("Cargo.lock") || view.exists_no_follow("Cargo.lock").await)
+        {
+            out.files.insert(
+                crate::patch::redirect::CARGO_LOCK_UNREADABLE_KEY.to_string(),
+                String::new(),
+            );
+        }
         for rel in crate::utils::cargo_workspace::member_manifests_in(view).await {
             out.read(view, unreadable, &rel).await;
         }

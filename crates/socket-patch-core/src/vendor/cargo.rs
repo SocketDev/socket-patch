@@ -2783,18 +2783,19 @@ mod tests {
         blobs: &Path,
         pristine: &Path,
         record: &PatchRecord,
-    ) -> VendorEntry {
+    ) -> Option<VendorEntry> {
         let (result, entry, _) =
             expect_done(run_vendor(PURL, root, blobs, pristine, record, false).await);
         assert!(result.success, "{:?}", result.error);
         tokio::fs::remove_file(root.join("Cargo.lock"))
             .await
             .unwrap();
-        let mut entry = entry.unwrap();
-        entry.lock = None;
-        entry.wiring.retain(|w| w.kind != "cargo_lock_entry");
-        assert_eq!(entry.wiring.len(), 1, "only the manifest wire is recorded");
-        entry
+        entry.map(|mut entry| {
+            entry.lock = None;
+            entry.wiring.retain(|w| w.kind != "cargo_lock_entry");
+            assert_eq!(entry.wiring.len(), 1, "only the manifest wire is recorded");
+            entry
+        })
     }
 
     /// #2577: with no `Cargo.lock` nothing says which version of the crate
@@ -2903,7 +2904,9 @@ mod tests {
     async fn test_no_lockfile_keeps_a_vendored_crate_vendorable() {
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
-        vendored_without_a_lock(root, &blobs, &pristine, &record).await;
+        vendored_without_a_lock(root, &blobs, &pristine, &record)
+            .await
+            .unwrap();
 
         for dry_run in [true, false] {
             let (result, entry, warnings) =
@@ -7008,7 +7011,9 @@ mod tests {
     async fn revert_without_originals_drops_the_first_builds_tag() {
         let (dir, blobs, pristine, record) = fixture().await;
         let root = dir.path();
-        let entry = vendored_without_a_lock(root, &blobs, &pristine, &record).await;
+        let entry = vendored_without_a_lock(root, &blobs, &pristine, &record)
+            .await
+            .unwrap();
         let first_build = format!(
             "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
              dependencies = [\n \"cfg-if\",\n]\n\n[[package]]\nname = \"cfg-if\"\nversion = \"{}\"\n",
@@ -7045,7 +7050,7 @@ mod tests {
         tokio::fs::write(root.join("Cargo.lock"), &other)
             .await
             .unwrap();
-        let out = revert_cargo_vendor(&entry, root, false).await;
+        let out = revert_cargo_vendor(&entry.unwrap(), root, false).await;
         assert!(out.success, "{out:?}");
         assert_eq!(lock_text(root).await, other);
     }

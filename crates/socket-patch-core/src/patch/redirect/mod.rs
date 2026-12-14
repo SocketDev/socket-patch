@@ -2183,6 +2183,9 @@ pub(crate) fn cargo_config_key(files: &BTreeMap<String, String>) -> &'static str
     }
 }
 
+/// Synthetic evidence that a Cargo.lock exists but its bytes were unavailable.
+pub(crate) const CARGO_LOCK_UNREADABLE_KEY: &str = "<socket-patch:cargo-lock-unreadable>";
+
 /// [`rewrite_cargo`] with `cargo_outer`: where the cargo configs read for a
 /// build in the project (its own, every parent directory's and
 /// `$CARGO_HOME`'s) take crates.io from. The project's own config is also
@@ -2604,6 +2607,17 @@ fn rewrite_cargo_with(
             // or by a release before #2577) is in the same position: it
             // stays where it is, and is neither confirmed nor moved to a
             // newer patch until a lock says what the project resolves.
+            if files.contains_key(CARGO_LOCK_UNREADABLE_KEY) {
+                result.warnings.push(RewriteWarning {
+                    code: "redirect_cargo_no_lockfile".into(),
+                    detail: format!(
+                        "this project's Cargo.lock cannot be read. No files were rewritten for {}. \
+                         Please repair Cargo.lock or its read permissions, then run this again",
+                        dep.name
+                    ),
+                });
+                continue;
+            }
             let pins: Vec<(&String, String)> = manifests
                 .iter()
                 .filter_map(|(path, t)| Some((path, CargoRegistryPins::of(t).pin_for(&dep.name)?)))
@@ -2618,6 +2632,23 @@ fn rewrite_cargo_with(
                 // `cargo generate-lockfile` would run: the definition is
                 // still put back below. (A pin to an earlier patch names
                 // that patch's registry, which this run cannot define.)
+                // Without a lock only a missing definition can be restored.
+                // Preserve existing settings, including dotted and inline
+                // forms, and never append a table to an invalid config.
+                let can_restore =
+                    toml_edit::Document::parse(crate::formats::text::strip_bom(&cargo_config))
+                        .is_ok_and(|doc| {
+                            doc.get("registries").is_none_or(|entries| {
+                                entries.is_table() && entries.get(&reg).is_none()
+                            })
+                        });
+                if !can_restore {
+                    result.warnings.push(RewriteWarning {
+                        code: "redirect_cargo_no_lockfile".into(),
+                        detail: cargo_lockless_pin_detail(&dep.name, &holders, false),
+                    });
+                    continue;
+                }
                 LockCommit::Unconfirmed(holders)
             } else {
                 let detail = if holders.is_empty() {
@@ -3138,11 +3169,12 @@ fn cargo_lockless_pin_detail(
         " The registry's definition was missing from the cargo config and was put back, so \
          cargo can load the manifest again."
     } else {
-        ""
+        " If Cargo cannot find the registry, restore the matching Cargo config entry \
+         or run `socket-patch get <uuid> --mode hosted` for the exact patch named by the pin."
     };
     format!(
         "this project has no Cargo.lock, so nothing says what {crate_name} resolves to or \
-         what else depends on it; the Socket registry pin already in {} is left as it is, \
+         what else depends on it. The Socket registry pin already in {} is left as it is, \
          not confirmed.{restored} Run `cargo generate-lockfile`, then run this again",
         holders.join(", ")
     )
@@ -23180,6 +23212,44 @@ source = { registry = "https://pypi.org/simple" }
         assert_eq!(cargo_socket_registry_pin(&renamed_other, "serde"), None);
     }
 
+    #[tokio::test]
+    async fn cargo_without_a_lock_distinguishes_an_unreadable_file() {
+        use crate::hosted::engine::{read_candidate_files, Candidate};
+        use crate::vendor::lock_inventory::{MemoryProject, ProjectView};
+        let manifest = "[package]\nname = 'app'\nversion = '0.1.0'\n[dependencies]\nserde = '1'\n";
+        let candidates = [Candidate {
+            purl: "pkg:cargo/serde@1.0.190".into(),
+            dep: cargo_sparse_override(),
+        }];
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), manifest).unwrap();
+        std::fs::create_dir(root.path().join("Cargo.lock")).unwrap();
+        let mut project = MemoryProject::new();
+        project.insert_text("Cargo.toml", manifest);
+        for (view, unreadable) in [
+            (
+                ProjectView::Disk(root.path()),
+                std::collections::BTreeSet::new(),
+            ),
+            (
+                ProjectView::Memory(&project),
+                std::collections::BTreeSet::from(["Cargo.lock".into()]),
+            ),
+        ] {
+            let read = read_candidate_files(&view, &unreadable, &candidates).await;
+            let result = rewrite_registry_redirect(&read.files, &[cargo_sparse_override()]);
+            assert!(result.files.is_empty() && result.edits.is_empty());
+            assert!(result.confirmed_cargo_uuids.is_empty());
+            assert_eq!(warning_codes(&result), vec!["redirect_cargo_no_lockfile"]);
+            let detail = &result.warnings[0].detail;
+            assert!(
+                detail.contains("cannot be read") && detail.contains("repair Cargo.lock"),
+                "{detail}"
+            );
+            assert!(!detail.contains("generate-lockfile"), "{detail}");
+        }
+    }
+
     /// #2577: with NO Cargo.lock nothing says which version of the crate
     /// the project builds, and the copy the scan found may be one another
     /// project left in cargo's shared registry cache. No crate is pinned,
@@ -23251,6 +23321,8 @@ source = { registry = "https://pypi.org/simple" }
         let r = rewrite_registry_redirect(&one(&pinned_to(earlier)), &[cargo_sparse_override()]);
         assert!(r.files.is_empty() && r.edits.is_empty());
         assert!(!left(&r).contains("put back"));
+        assert!(left(&r).contains("restore the matching Cargo config"));
+        assert!(left(&r).contains("get <uuid> --mode hosted"));
         // The same pin on a declaration the planner leaves alone (its
         // requirement excludes this patch's version): this patch's
         // registry is referenced by nothing, so it is not defined.
@@ -23262,6 +23334,35 @@ source = { registry = "https://pypi.org/simple" }
             r.files.keys()
         );
         assert!(r.confirmed_cargo_uuids.is_empty());
+        // A file that could not be read is not permission to repair any config.
+        let mut unreadable = one(&pinned_to(&cargo_reg()));
+        unreadable.insert(CARGO_LOCK_UNREADABLE_KEY.into(), String::new());
+        let r = rewrite_registry_redirect(&unreadable, &[cargo_sparse_override()]);
+        assert!(r.files.is_empty() && r.edits.is_empty());
+        assert!(r.confirmed_cargo_uuids.is_empty());
+        assert!(r.warnings[0].detail.contains("repair Cargo.lock"));
+        // Do not append a second table after a dotted key, or replace an
+        // existing definition while the pin cannot be confirmed.
+        for config in [
+            format!(
+                "registries.{}.index = 'sparse+https://mirror.example/'\n",
+                cargo_reg()
+            ),
+            format!(
+                "[registries.{}]\nindex = 'sparse+https://mirror.example/'\n# keep this\n",
+                cargo_reg()
+            ),
+            "registries = {}\n".to_owned(),
+            "[registries.unfinished\n".to_owned(),
+        ] {
+            let mut files = one(&pinned_to(&cargo_reg()));
+            files.insert(".cargo/config.toml".into(), config.clone());
+            let r = rewrite_registry_redirect(&files, &[cargo_sparse_override()]);
+            assert!(r.files.is_empty() && r.edits.is_empty(), "{config}");
+            assert!(r.confirmed_cargo_uuids.is_empty());
+            assert_eq!(warning_codes(&r), vec!["redirect_cargo_no_lockfile"]);
+            assert!(!r.warnings[0].detail.contains("put back"));
+        }
         // This patch, its registry not defined in the cargo config: cargo
         // could not even load the manifest, so the definition is put back,
         // and the pin still is not confirmed.
