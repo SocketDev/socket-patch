@@ -171,6 +171,18 @@ async fn purls_still_patched(
     patched
 }
 
+pub(crate) async fn cargo_registry_is_shadowed(options: &CrawlerOptions) -> bool {
+    let local = !options.global && options.global_prefix.is_none();
+    let cargo_project =
+        options.cwd.join("Cargo.toml").is_file() || options.cwd.join("Cargo.lock").is_file();
+    local
+        && cargo_project
+        && CargoCrawler::new()
+            .directory_source(&options.cwd)
+            .await
+            .is_some()
+}
+
 /// The copies of the Cargo `purls` [`find_all_packages_for_rollback`]
 /// locates (the roots rollback restores), plus, with `shadowed_registry`,
 /// the shared `$CARGO_HOME/registry/src` copies of a local Cargo project
@@ -186,17 +198,7 @@ pub async fn find_cargo_copies(
 ) -> HashMap<String, Vec<PathBuf>> {
     let partitioned = HashMap::from([(Ecosystem::Cargo, purls)]);
     let mut found = find_all_packages_for_rollback(&partitioned, options, true).await;
-    let local = !options.global && options.global_prefix.is_none();
-    let cargo_project =
-        options.cwd.join("Cargo.toml").is_file() || options.cwd.join("Cargo.lock").is_file();
-    if shadowed_registry
-        && local
-        && cargo_project
-        && CargoCrawler::new()
-            .directory_source(&options.cwd)
-            .await
-            .is_some()
-    {
+    if shadowed_registry && cargo_registry_is_shadowed(options).await {
         let registry = CrawlerOptions {
             cwd: options.cwd.clone(),
             global: true,
