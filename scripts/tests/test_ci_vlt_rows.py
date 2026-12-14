@@ -277,7 +277,8 @@ class CompatibilityWorkflow(unittest.TestCase):
         for row in self.rows:
             if not ({"node", "linker", "cache_root", "suites"} & set(row)):
                 plain.setdefault(row["os"], []).append(row["vlt"])
-        self.assertEqual(len(plain["ubuntu-latest"]), 31)
+        self.assertEqual(len(plain["ubuntu-latest"]), 33)
+        self.assertTrue({"1.3.8", "1.4.0"} <= set(plain["ubuntu-latest"]))
         self.assertLessEqual(
             {"0.0.0-30", "1.0.0-rc.8", "1.0.0-rc.13", "1.0.0-rc.14", "1.0.0-rc.15", "1.0.0-rc.22",
              "1.0.0-rc.33", "1.0.8", "1.1.1", "1.2.0"}, set(plain["macos-latest"]))

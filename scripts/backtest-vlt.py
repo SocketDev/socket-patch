@@ -84,7 +84,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LEG_MANIFEST = ROOT / 'crates' / 'socket-patch-cli' / 'tests' / 'vlt-leg-manifest.json'
 HISTORICAL_INTEGRITY = Path(__file__).with_name('vlt-historical-integrity.json')
 
-VERSIONS = ['0.0.0-16', '0.0.0-32', '1.0.0-rc.14', '1.0.0-rc.32', '1.0.4', '1.0.10', '1.2.0']
+VERSIONS = ['0.0.0-16', '0.0.0-32', '1.0.0-rc.14', '1.0.0-rc.32', '1.0.4', '1.0.10', '1.2.0', '1.3.8', '1.4.0']
 MODES = ['hosted', 'vendored', 'agent']
 PURL = 'pkg:npm/minimist@1.2.2'
 UUID = '642d7f02-ebc1-4ab0-99e2-07f5dd8463cb'

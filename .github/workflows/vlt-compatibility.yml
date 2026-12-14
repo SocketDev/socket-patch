@@ -261,6 +261,8 @@ jobs:
           - {os: ubuntu-latest, vlt: '1.0.10'}
           - {os: ubuntu-latest, vlt: '1.1.1'}
           - {os: ubuntu-latest, vlt: '1.2.0'}
+          - {os: ubuntu-latest, vlt: '1.3.8'}
+          - {os: ubuntu-latest, vlt: '1.4.0'}
           - {os: windows-latest, vlt: '0.0.0-11'}
           - {os: windows-latest, vlt: '0.0.0-19'}
           - {os: windows-latest, vlt: '0.0.0-30'}
@@ -425,7 +427,7 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           defaults = {
-              'ubuntu-latest': ['0.0.0-16', '0.0.0-32', '1.0.0-rc.14', '1.0.0-rc.32', '1.0.4', '1.0.10', '1.2.0'],
+              'ubuntu-latest': ['0.0.0-16', '0.0.0-32', '1.0.0-rc.14', '1.0.0-rc.32', '1.0.4', '1.0.10', '1.2.0', '1.3.8', '1.4.0'],
               'macos-latest': ['1.0.0-rc.14', '1.2.0'],
               'windows-latest': ['1.0.0-rc.14', '1.2.0'],
           }
