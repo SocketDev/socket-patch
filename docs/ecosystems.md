@@ -5641,11 +5641,17 @@ copy. The lock never names it, so for a gem locked that way socket-patch also lo
 platform gems installed in Bundler's gem homes: the scan replaces such a copy with the patched
 gem for that platform, checked against the sha256 the patch registry lists for it, and
 `rollback` and `remove` put the upstream platform gem back, checked against the sha256
-rubygems.org lists. If the scan also has a grant for that platform, its checksums must
-agree with the index. A missing or conflicting checksum leaves the scan to check the
+rubygems.org lists. If the scan has grants for that platform, the index must match at
+least one grant's gem checksum. A grant without a gem checksum uses the artifact digest.
+For a Linux prebuild the exact registry spelling wins. When the registry lists only the
+other spelling (`-linux` or `-linux-gnu`), a refresh also checks that the gemspec in the
+installed archive matches the replacement. A missing or conflicting checksum leaves the scan to check the
 installed files against a patch record. If neither check is conclusive, the scan leaves the copy in
 place, reports `redirect_gem_install_unverified` and withholds the gem from `--vex`.
-Restore the archive in the gem home or reinstall the patched build and scan online.
+Check that the registry lists the patched build for this platform. If a checksum is
+available, restore the archive in the gem home and scan online. If no patched prebuild
+exists and the gem supports a source build, consider `force_ruby_platform: true` and
+reinstall in a clean project-local gem home.
 
 If `PLATFORMS` also lists a specific platform, Bundler takes the exact build in the lock.
 For a plain `nokogiri (1.18.10)` entry the scan then leaves other projects' prebuilds alone.
@@ -5663,7 +5669,9 @@ patched. Check which copy Bundler loads before changing a shared installation.
 
 A `vendor/cache` archive of a platform gem the lock does not name stays untouched
 during scan and unwind. When it differs from the patched checksum of an installed
-prebuild, `redirect_gem_unlisted_cache` advises running `bundle cache` before reinstalling.
+prebuild, the scan reports `redirect_gem_unlisted_cache`. On unwind, a mismatch with the
+verified upstream checksum triggers `upstream_gem_stale_cache`. Delete the named archive,
+then run `bundle cache` before reinstalling. Bundler can reuse a file already in the cache.
 
 Nothing is changed when the patched gem cannot be downloaded or verified: the run still exits 0
 and warns (`redirect_gem_stale_install`), naming the files to remove by hand. `--dry-run` only

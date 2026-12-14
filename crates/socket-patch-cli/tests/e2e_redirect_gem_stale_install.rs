@@ -3269,8 +3269,13 @@ async fn stale_guard_follows_the_builds_the_lock_names_in_a_home_with_both() {
 /// The registry routes of the `ruby`-only lock arms: the patch registry
 /// serves the patched platform gem `prebuilt` under the platform gem's
 /// name, and rubygems.org's stand-in lists and serves the upstream one.
-async fn serve_platform_gem_for_a_ruby_lock(server: &MockServer, prebuilt: &[u8], upstream: &[u8]) {
-    let leaf = format!("{DEP}-{DEP_VERSION}-{PLATFORM}");
+async fn serve_platform_gem_for_a_ruby_lock(
+    server: &MockServer,
+    platform: &str,
+    prebuilt: &[u8],
+    upstream: &[u8],
+) {
+    let leaf = format!("{DEP}-{DEP_VERSION}-{platform}");
     for (route, body) in [
         (
             format!("/patch-registry/gem/{TOKEN}/{UUID}/gems/{leaf}.gem"),
@@ -3287,7 +3292,7 @@ async fn serve_platform_gem_for_a_ruby_lock(server: &MockServer, prebuilt: &[u8]
     Mock::given(method("GET"))
         .and(path(format!("/upstream/info/{DEP}")))
         .respond_with(ResponseTemplate::new(200).set_body_string(format!(
-            "---\n{DEP_VERSION} |checksum:{}\n{DEP_VERSION}-{PLATFORM} |checksum:{}\n",
+            "---\n{DEP_VERSION} |checksum:{}\n{DEP_VERSION}-{platform} |checksum:{}\n",
             sha256_of(&real_gem(UPSTREAM_LIB)),
             sha256_of(upstream),
         )))
@@ -3308,17 +3313,32 @@ async fn serve_platform_gem_for_a_ruby_lock(server: &MockServer, prebuilt: &[u8]
 ///   against the sha256 rubygems.org lists.
 #[tokio::test(flavor = "multi_thread")]
 async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
+    check_unlisted_prebuild(PLATFORM, PLATFORM, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_reports_a_cached_prebuild_outside_the_lock_without_replacing_it() {
+    check_unlisted_prebuild(PLATFORM, PLATFORM, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implicit_linux_prebuild_uses_the_registry_spelling_for_both_downloads() {
+    check_unlisted_prebuild("x86_64-linux-gnu", "x86_64-linux", false).await;
+    check_unlisted_prebuild("x86_64-linux", "x86_64-linux-gnu", false).await;
+}
+
+async fn check_unlisted_prebuild(registry: &str, installed: &str, cache_patched: bool) {
     let server = MockServer::start().await;
-    let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
-    let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+    let prebuilt = real_gem_for(PATCHED_LIB, registry);
+    let upstream = real_gem_for(UPSTREAM_LIB, registry);
     mount_api_with(
         &server,
         None,
         &sha256_of(&real_gem(PATCHED_LIB)),
-        &[(PLATFORM, sha256_of(&prebuilt))],
+        &[(registry, sha256_of(&prebuilt))],
     )
     .await;
-    serve_platform_gem_for_a_ruby_lock(&server, &prebuilt, &upstream).await;
+    serve_platform_gem_for_a_ruby_lock(&server, registry, &prebuilt, &upstream).await;
 
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("proj");
@@ -3326,12 +3346,14 @@ async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
     write_manifest_pair(&proj);
     let lock = std::fs::read_to_string(proj.join("Gemfile.lock")).unwrap();
     let home = project_home(&proj);
-    let leaf = format!("{DEP}-{DEP_VERSION}-{PLATFORM}");
-    let gem_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+    let leaf = format!("{DEP}-{DEP_VERSION}-{installed}");
+    let gem_dir = install_real_gem_for(&home, UPSTREAM_LIB, installed);
     let archive = home.join("cache").join(format!("{leaf}.gem"));
-    // A committed `bundle cache` of the upstream platform gem. An archive
-    // of a build the lock does not name is the project's to replace: the
-    // run judges the installed copy only.
+    // A RubyGems version may spell the installed directory differently
+    // from the registry. Its cached archive still has the registry bytes.
+    std::fs::write(&archive, &upstream).unwrap();
+    // An unlisted project archive is advisory only. Scan and rollback
+    // replace the installed copy and leave this archive untouched.
     let committed = proj
         .join("vendor")
         .join("cache")
@@ -3389,6 +3411,10 @@ async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
     );
     assert_eq!(std::fs::read(&archive).unwrap(), prebuilt);
 
+    if cache_patched {
+        // A subsequent `bundle cache` can copy the patched archive here.
+        std::fs::write(&committed, &prebuilt).unwrap();
+    }
     let rubygems = format!("{uri}/upstream");
     let (code, stdout, stderr) = common::run_with_env(
         &proj,
@@ -3419,15 +3445,25 @@ async fn refresh_follows_the_platform_copy_of_a_ruby_only_lock_entry() {
     );
     assert_eq!(installed_lib(&gem_dir), UPSTREAM_LIB);
     assert_eq!(std::fs::read(&archive).unwrap(), upstream);
-    assert_eq!(std::fs::read(&committed).unwrap(), upstream);
+    let listed = warnings_with_code(&env, "upstream_gem_stale_cache");
+    if cache_patched {
+        assert_eq!(std::fs::read(&committed).unwrap(), prebuilt);
+        assert_eq!(listed.len(), 1, "{env}");
+        assert!(
+            listed[0].contains(&leaf) && listed[0].contains("bundle cache"),
+            "{env}"
+        );
+    } else {
+        assert_eq!(std::fs::read(&committed).unwrap(), upstream);
+        assert!(listed.is_empty(), "{env}");
+    }
     assert_eq!(
         warnings_with_code(&env, "upstream_gem_install_refreshed").len(),
         1,
         "the installed copy: {env}"
     );
     assert!(
-        warnings_with_code(&env, "upstream_gem_stale_cache").is_empty()
-            && warnings_with_code(&env, "upstream_gem_stale_install").is_empty(),
+        warnings_with_code(&env, "upstream_gem_stale_install").is_empty(),
         "nothing is left on the patched build: {env}"
     );
 }
@@ -3446,7 +3482,7 @@ async fn rollback_reports_a_prebuild_when_the_platform_choice_became_uncertain()
         &[(PLATFORM, sha256_of(&patched))],
     )
     .await;
-    serve_platform_gem_for_a_ruby_lock(&server, &patched, &upstream).await;
+    serve_platform_gem_for_a_ruby_lock(&server, PLATFORM, &patched, &upstream).await;
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path();
     write_manifest_pair(proj);
@@ -3504,7 +3540,7 @@ async fn a_platform_copy_under_force_ruby_platform_is_not_judged() {
         &[(PLATFORM, sha256_of(&prebuilt))],
     )
     .await;
-    serve_platform_gem_for_a_ruby_lock(&server, &prebuilt, &upstream).await;
+    serve_platform_gem_for_a_ruby_lock(&server, PLATFORM, &prebuilt, &upstream).await;
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
@@ -3573,7 +3609,7 @@ async fn a_shared_platform_copy_of_a_ruby_only_lock_entry_is_left_alone_unless_a
         &[(PLATFORM, sha256_of(&prebuilt))],
     )
     .await;
-    serve_platform_gem_for_a_ruby_lock(&server, &prebuilt, &upstream).await;
+    serve_platform_gem_for_a_ruby_lock(&server, PLATFORM, &prebuilt, &upstream).await;
 
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("proj");

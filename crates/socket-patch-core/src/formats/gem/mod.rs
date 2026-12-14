@@ -382,6 +382,36 @@ impl GemBuild {
     }
 }
 
+/// Some RubyGems versions drop the GNU suffix when naming the installed
+/// directory. Only Linux with the default libc has this alternate spelling.
+pub fn linux_gnu_alias(leaf: &str) -> Option<String> {
+    if leaf.ends_with("-linux-gnu") {
+        Some(leaf.strip_suffix("-gnu")?.to_owned())
+    } else {
+        leaf.ends_with("-linux").then(|| format!("{leaf}-gnu"))
+    }
+}
+
+/// Resolve an installed prebuild against a compact index. Prefer the
+/// exact token even when its checksum is absent or malformed. A lock
+/// that explicitly names a build must always use that exact build.
+pub fn implicit_index_token<'a>(index: &'a str, token: &str) -> Option<&'a str> {
+    let alias = linux_gnu_alias(token);
+    let mut alternative = None;
+    for row in index.lines() {
+        let Some(listed) = row.split_whitespace().next() else {
+            continue;
+        };
+        if listed == token {
+            return Some(listed);
+        }
+        if Some(listed) == alias.as_deref() {
+            alternative = Some(listed);
+        }
+    }
+    alternative
+}
+
 /// The name and version of the gem `purl`, qualifiers dropped.
 fn gem_coordinates(purl: &str) -> Option<(String, String)> {
     let (ecosystem, name, version) = crate::utils::purl::purl_parts(purl)?;
@@ -849,6 +879,27 @@ fn parse_checksum(entry: &str) -> Option<((&str, &str), Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_implicit_linux_build_prefers_its_own_index_entry() {
+        let plain = "1.0-x86_64-linux";
+        let gnu = "1.0-x86_64-linux-gnu";
+        // Even a line missing its checksum cannot borrow the other's.
+        let both = format!("{gnu} |checksum:abc\n{plain} |\n");
+        for token in [gnu, plain] {
+            assert_eq!(implicit_index_token(&both, token), Some(token));
+        }
+        assert_eq!(implicit_index_token(gnu, plain), Some(gnu));
+        assert_eq!(implicit_index_token(plain, gnu), Some(plain));
+        for other in [
+            "1.0-x86_64-linux-musl",
+            "1.0-x86_64-linux-gnueabihf",
+            "1.0-aarch64-linux",
+            "1.0",
+        ] {
+            assert_eq!(implicit_index_token(&both, other), None);
+        }
+    }
 
     #[test]
     fn locked_platforms_are_the_lines_of_the_platforms_section() {

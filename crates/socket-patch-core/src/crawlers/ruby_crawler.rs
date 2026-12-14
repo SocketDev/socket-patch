@@ -2549,19 +2549,36 @@ pub(crate) fn bundler_app_config_dir(root: &Path, env_value: Option<&OsStr>) -> 
     }
 }
 
+/// Why an installed prebuild could neither be selected nor ruled out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BundlerPlatformUncertainty {
+    Manifest,
+    Include,
+    DynamicName,
+    Declaration,
+}
+
 /// The per-gem settings observed without executing any Ruby.
 #[derive(Default)]
 pub struct BundlerRubyPlatforms {
     forced: HashSet<String>,
     uncertain: HashSet<String>,
-    unattributed: bool,
+    unattributed: Option<BundlerPlatformUncertainty>,
 }
 
 impl BundlerRubyPlatforms {
+    pub fn uncertainty(&self, name: &str) -> Option<BundlerPlatformUncertainty> {
+        self.unattributed.or_else(|| {
+            self.uncertain
+                .contains(name)
+                .then_some(BundlerPlatformUncertainty::Declaration)
+        })
+    }
+
     /// `None` means the installed prebuild might be loaded. A scan can
     /// neither replace it safely nor assume the project runs the ruby gem.
     pub fn forces_ruby(&self, name: &str) -> Option<bool> {
-        if self.unattributed || self.uncertain.contains(name) {
+        if self.uncertainty(name).is_some() {
             None
         } else if self.forced.contains(name) {
             Some(true)
@@ -2592,7 +2609,7 @@ pub async fn bundler_ruby_platforms(root: &Path) -> Option<BundlerRubyPlatforms>
         // Combining declarations from both candidates can treat an
         // option on the inactive manifest as a definite setting.
         return Some(BundlerRubyPlatforms {
-            unattributed: true,
+            unattributed: Some(BundlerPlatformUncertainty::Manifest),
             ..Default::default()
         });
     };
@@ -2613,10 +2630,12 @@ pub async fn bundler_ruby_platforms(root: &Path) -> Option<BundlerRubyPlatforms>
         let local = forced_ruby_declarations(text);
         forced.forced.extend(local.forced);
         forced.uncertain.extend(local.uncertain);
-        forced.unattributed |= local.unattributed;
+        forced.unattributed = forced.unattributed.or(local.unattributed);
     })
     .await;
-    forced.unattributed |= !complete;
+    if !complete {
+        forced.unattributed = Some(BundlerPlatformUncertainty::Include);
+    }
     Some(forced)
 }
 
@@ -2636,8 +2655,8 @@ fn forced_ruby_declarations(text: &str) -> BundlerRubyPlatforms {
             next = decl.end;
         }
         other.push_str(&text[next..]);
-        forced.unattributed =
-            crate::formats::gem::manifest::code_lines(&other).any(|(_, _, code)| {
+        forced.unattributed = crate::formats::gem::manifest::code_lines(&other)
+            .any(|(_, _, code)| {
                 code.split("force_ruby_platform").skip(1).any(|tail| {
                     let tail = tail.trim_start_matches(['"', '\'']).trim_start();
                     let Some(value) = tail
@@ -2656,7 +2675,8 @@ fn forced_ruby_declarations(text: &str) -> BundlerRubyPlatforms {
                         "false" | "nil"
                     )
                 })
-            });
+            })
+            .then_some(BundlerPlatformUncertainty::DynamicName);
     }
 
     let masked = masked_source(text);

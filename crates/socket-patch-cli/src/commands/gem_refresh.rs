@@ -810,6 +810,41 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    /// The lock restore checks only the archives its entries name. Bundler
+    /// can also install a cached prebuild it selected for a ruby entry.
+    /// Leave that project file alone, as the scan does.
+    async fn unlisted_cache(&mut self, common: &GlobalArgs, checks: BTreeMap<&str, &str>) {
+        use socket_patch_core::patch::redirect::upstream::GEM_STALE_CACHE;
+        if checks.is_empty() || common.dry_run {
+            return;
+        }
+        let cache =
+            socket_patch_core::crawlers::ruby_crawler::bundler_app_cache_dir(&common.cwd).await;
+        for (leaf, sha) in checks {
+            let path = cache.join(format!("{leaf}.gem"));
+            let Some(got) = socket_patch_core::vendor::file_sha256_hex(&path).await else {
+                continue;
+            };
+            if got.eq_ignore_ascii_case(sha) {
+                continue;
+            }
+            let detail = format!(
+                "{} differs from the upstream platform gem. The lock does not name this build, \
+                 so the archive was left in place. Delete it, then run `bundle cache` to cache \
+                 the upstream gem before reinstalling.",
+                path.display()
+            );
+            self.warnings.push((GEM_STALE_CACHE, detail.clone()));
+            self.summary
+                .get_or_insert_with(|| Summary {
+                    headline: "Bundler may reinstall a patched prebuild".into(),
+                    bullets: Vec::new(),
+                })
+                .bullets
+                .push(detail);
+        }
+    }
+
     /// A prebuild may belong to another project. Report the uncertainty
     /// without prescribing removal of an installation we cannot identify.
     fn unchecked_prebuilds(&mut self, purls: &BTreeSet<String>) {
@@ -1161,7 +1196,8 @@ pub(crate) fn ruby_gem_alone(builds: &[GemBuild]) -> bool {
 pub(crate) struct HeldBuilds {
     pub(crate) builds: Vec<GemBuild>,
     /// A computed or conditional setting leaves the choice unresolved.
-    pub(crate) uncertain: bool,
+    pub(crate) uncertain:
+        Option<socket_patch_core::crawlers::ruby_crawler::BundlerPlatformUncertainty>,
     /// Active directories by home, including a retained ruby copy.
     loaded: BTreeSet<PathBuf>,
 }
@@ -1213,7 +1249,7 @@ pub(crate) async fn held_platform_builds(
         .filter_map(|(i, purl)| {
             let (_, name, _) = socket_patch_core::utils::purl::purl_parts(purl)?;
             let forced = platforms.forces_ruby(&name);
-            held[i].uncertain = forced.is_none();
+            held[i].uncertain = platforms.uncertainty(&name);
             (forced != Some(true)).then_some(i)
         })
         .collect();
@@ -1806,7 +1842,7 @@ async fn project_builds(
         if held.builds.is_empty() {
             continue;
         }
-        if held.uncertain {
+        if held.uncertain.is_some() {
             named.uncertain.insert(purl.clone());
             continue;
         }
@@ -1838,7 +1874,8 @@ async fn refresh_restored(
     // and cached as `<name>-<version>-<platform>`, and each build has its
     // own upstream archive.
     let mut shas: BTreeMap<String, Build> = BTreeMap::new();
-    let mut urls: BTreeMap<String, Option<String>> = BTreeMap::new();
+    // Installed leaf to registry leaf and download URL.
+    let mut downloads = BTreeMap::new();
     // The builds whose upstream sha256 the registry is not asked for, each
     // with why: their installed copies are reported, not passed over.
     let mut unverified: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -1899,8 +1936,8 @@ async fn refresh_restored(
             if build.platform.is_some() && !held.contains(&build.leaf) {
                 continue;
             }
-            match upstream.archive(purl, build).await {
-                Some(UpstreamArchive::Known { sha256, url }) => {
+            match upstream.archive_for_install(purl, build).await {
+                Some((leaf, UpstreamArchive::Known { sha256, url })) => {
                     // A vendored revert does not prove where the lock
                     // resolves the gem from: an entry vendored over hosted
                     // wiring before v5 reverts to its hosted pin, whose
@@ -1916,7 +1953,7 @@ async fn refresh_restored(
                         sha256: Some(sha256),
                     };
                     shas.insert(build.leaf.clone(), known);
-                    urls.insert(build.leaf.clone(), url);
+                    downloads.insert(build.leaf.clone(), (leaf, url));
                     if let Some(record) = records.get(purl) {
                         judged.insert(purl.clone(), record.clone());
                     }
@@ -1927,7 +1964,7 @@ async fn refresh_restored(
                 // (Only a gem the lock resolves from rubygems.org comes
                 // back unverified, so the vendored unwind's rule holds for
                 // it too.)
-                Some(UpstreamArchive::Unverified(why)) => {
+                Some((_, UpstreamArchive::Unverified(why))) => {
                     unverified.insert(build.leaf.clone(), (purl.clone(), why));
                 }
                 None => {
@@ -1989,18 +2026,31 @@ async fn refresh_restored(
         .iter()
         .filter_map(|(leaf, build)| Some((leaf.clone(), build.sha256.clone()?)))
         .collect();
-    if !report_uncertain && stale.is_empty() && unchecked.is_empty() && no_record.is_empty() {
+    let mut cache_checks = BTreeMap::new();
+    for leaf in &named.unnamed {
+        if let (Some(sha), Some((listed, _))) = (upstream_sha256.get(leaf), downloads.get(leaf)) {
+            cache_checks.insert(leaf.as_str(), sha.as_str());
+            cache_checks.insert(listed.as_str(), sha.as_str());
+        }
+    }
+    if !report_uncertain
+        && cache_checks.is_empty()
+        && stale.is_empty()
+        && unchecked.is_empty()
+        && no_record.is_empty()
+    {
         return RestoreRefresh {
             upstream_sha256,
             ..RestoreRefresh::default()
         };
     }
     let wanted = |gem: &StaleGem| {
+        let (leaf, url) = downloads.get(&gem.leaf)?;
         Some(Wanted {
-            leaf: gem.leaf.clone(),
+            leaf: leaf.clone(),
             kind: direction.wanted(),
             sha256: BTreeSet::from([shas.get(&gem.leaf)?.sha256.clone()?]),
-            urls: urls.get(&gem.leaf)?.iter().cloned().collect(),
+            urls: url.iter().cloned().collect(),
             on_disk: Vec::new(),
         })
     };
@@ -2045,6 +2095,7 @@ async fn refresh_restored(
         }
     }
     let mut report = report(direction, &installed, &pass, &policy);
+    report.unlisted_cache(common, cache_checks).await;
     if report_uncertain {
         report.unchecked_prebuilds(&named.uncertain);
     }

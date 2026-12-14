@@ -68,8 +68,7 @@ pub enum Source<'a> {
 /// The archive a gem's stale materializations are refreshed from.
 #[derive(Debug, Clone)]
 pub struct Wanted {
-    /// `<name>-<version>[-<platform>]`, as the gem dir and the archive are
-    /// named.
+    /// `<name>-<version>[-<platform>]`, as the registry names the archive.
     pub leaf: String,
     /// `patched` or `upstream`, for the messages.
     pub kind: &'static str,
@@ -369,8 +368,17 @@ async fn refresh_installed(
 ) -> Result<(), String> {
     let kind = wanted.kind;
     let install = Install::of(gem_dir)
-        .filter(|install| install.leaf == wanted.leaf)
         .ok_or_else(|| format!("{} is not a RubyGems install of it", gem_dir.display()))?;
+    let alias = install.leaf != wanted.leaf;
+    if alias
+        && crate::formats::gem::linux_gnu_alias(&install.leaf).as_deref()
+            != Some(wanted.leaf.as_str())
+    {
+        return Err(format!(
+            "{} is not a RubyGems install of it",
+            gem_dir.display()
+        ));
+    }
     // What can be read without changing anything.
     let checked = {
         let (install, archive) = (install.clone(), archive.clone());
@@ -404,6 +412,13 @@ async fn refresh_installed(
                 Some(metadata) if metadata != archive.metadata => Err(format!(
                     "the {kind} gem's gemspec differs from the installed one"
                 )),
+                // The registry and installed names differ. The pinned
+                // archive passed the exact name check in `inspect`, so
+                // require proof that this copy came from that build too.
+                None if alias => Err(
+                    "the installed archive cannot confirm the Linux GNU platform spelling"
+                        .to_string(),
+                ),
                 _ => Ok(()),
             }
         })
@@ -946,6 +961,43 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, vec![std::ffi::OsString::from("rack-2.2.3.gem")]);
+    }
+
+    #[tokio::test]
+    async fn a_linux_alias_needs_matching_installed_archive_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let installed = "rack-2.2.3-x86_64-linux";
+        let dir = home.join("gems").join(installed);
+        let spec = home
+            .join("specifications")
+            .join(format!("{installed}.gemspec"));
+        let cached = home.join("cache").join(format!("{installed}.gem"));
+        for path in [&dir, spec.parent().unwrap(), cached.parent().unwrap()] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(&spec, "Gem::Specification.new {}").unwrap();
+        let metadata =
+            metadata("rack", "2.2.3", &[]).replace("platform: ruby", "platform: x86_64-linux-gnu");
+        let archive = gem_with(&metadata, &[("lib/rack.rb", PATCHED_LIB, 0o644)]);
+        let source = home.join("patched.gem");
+        std::fs::write(&source, &archive).unwrap();
+        let mut want = wanted(&archive, &[&source]);
+        want.leaf = format!("{installed}-gnu");
+        for bytes in [None, Some(upstream())] {
+            if let Some(bytes) = bytes {
+                std::fs::write(&cached, bytes).unwrap();
+            }
+            let out = refresh(
+                &want,
+                &[Target::Installed(dir.clone())],
+                &Source::DiskOnly,
+                &ruby(home),
+            )
+            .await;
+            assert!(out[0].is_err());
+            assert!(!dir.join("lib/rack.rb").exists());
+        }
     }
 
     #[tokio::test]
