@@ -70,7 +70,7 @@ use std::path::Path;
 use crate::crawlers::Ecosystem;
 use crate::manifest::schema::PatchFileInfo;
 use crate::patch::apply::{mark_new_file_collision, verify_file_patch, VerifyStatus};
-use crate::patch::conda_copy::metadata_dir;
+use crate::patch::conda_copy::{metadata_dir_in, MetadataListings};
 use crate::utils::fs::read_regular_to_string;
 use crate::utils::purl::{parse_pypi_purl, purl_qualifier, strip_purl_qualifiers};
 
@@ -128,9 +128,10 @@ impl InstalledWheel {
     /// has one. An artifact id spells the dots of a file name as dashes,
     /// so the tags are compared as a set of words, in no order.
     fn is_named_by(&self, key: &str) -> bool {
-        let Some(mut named) = NamedWheel::of(key) else {
-            return false;
-        };
+        NamedWheel::of(key).is_some_and(|named| self.matches(named))
+    }
+
+    fn matches(&self, mut named: NamedWheel) -> bool {
         named.tags.sort();
         named.build == self.build && named.tags == self.tags
     }
@@ -202,12 +203,16 @@ fn names_platform_wheel(key: &str) -> bool {
 /// The wheel the copy of `purl` in `site_packages` came from. `None` for
 /// a purl of another ecosystem, a copy whose metadata is not found, and
 /// one with no readable `WHEEL` tags.
-async fn installed_wheel(purl: &str, site_packages: &Path) -> Option<InstalledWheel> {
+async fn installed_wheel(
+    listings: Option<&mut MetadataListings>,
+    purl: &str,
+    site_packages: &Path,
+) -> Option<InstalledWheel> {
     if Ecosystem::from_purl(purl) != Some(Ecosystem::Pypi) {
         return None;
     }
     let (name, version) = parse_pypi_purl(strip_purl_qualifiers(purl))?;
-    let metadata = metadata_dir(site_packages, &name, &version).await?;
+    let metadata = metadata_dir_in(listings, site_packages, &name, &version).await?;
     let wheel = read_regular_to_string(&metadata.join("WHEEL")).await.ok()?;
     InstalledWheel::of(&wheel)
 }
@@ -222,8 +227,16 @@ pub async fn own_wheel_record<'k>(
 ) -> Option<&'k str> {
     let mut keys = keys.into_iter().peekable();
     let first = *keys.peek()?;
-    let wheel = installed_wheel(first, site_packages).await?;
-    keys.find(|key| wheel.is_named_by(key))
+    // Vendor asks once per candidate, including for gem variants.
+    if Ecosystem::from_purl(first) != Some(Ecosystem::Pypi) {
+        return None;
+    }
+    let mut candidates = keys
+        .filter_map(|key| Some((key, NamedWheel::of(key)?)))
+        .peekable();
+    candidates.peek()?;
+    let wheel = installed_wheel(None, first, site_packages).await?;
+    candidates.find_map(|(key, named)| wheel.matches(named).then_some(key))
 }
 
 /// Why the record `key`, with `files`, is another artifact's than the copy
@@ -247,24 +260,35 @@ pub async fn anothers_record<'f>(
     release: impl IntoIterator<Item = &str>,
     files: &'f HashMap<String, PatchFileInfo>,
 ) -> Option<(&'f str, VerifyStatus)> {
+    anothers_record_in(None, site_packages, key, release, files).await
+}
+
+pub(crate) async fn anothers_record_in<'f>(
+    listings: Option<&mut MetadataListings>,
+    site_packages: &Path,
+    key: &str,
+    release: impl IntoIterator<Item = &str>,
+    files: &'f HashMap<String, PatchFileInfo>,
+) -> Option<(&'f str, VerifyStatus)> {
     if Ecosystem::from_purl(key) != Some(Ecosystem::Pypi) {
         return None;
     }
     let platform_wheel = names_platform_wheel(key);
-    let others: Vec<&str> = release.into_iter().filter(|other| *other != key).collect();
-    // The common case, one record of a pure wheel or an sdist: nothing
-    // to read.
-    if !platform_wheel && others.is_empty() {
+    let mut others = release
+        .into_iter()
+        .filter(|other| *other != key)
+        .filter_map(NamedWheel::of)
+        .peekable();
+    // Only another wheel can be the copy's own. With no such candidate
+    // only a platform wheel's record needs the installed metadata.
+    if !platform_wheel && others.peek().is_none() {
         return None;
     }
-    let wheel = installed_wheel(key, site_packages).await;
+    let wheel = installed_wheel(listings, key, site_packages).await;
     if wheel.as_ref().is_some_and(|wheel| wheel.is_named_by(key)) {
         return None;
     }
-    let another_is_own = wheel
-        .as_ref()
-        .is_some_and(|wheel| others.iter().any(|other| wheel.is_named_by(other)));
-    if !platform_wheel && !another_is_own {
+    if !platform_wheel && !wheel.is_some_and(|wheel| others.any(|named| wheel.matches(named))) {
         return None;
     }
     let mut names: Vec<&String> = files.keys().collect();
@@ -460,6 +484,35 @@ mod tests {
             )
             .await,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gem_probe_stops_after_the_first_key() {
+        let mut keys = ["pkg:gem/x@1?platform=ruby", "pkg:gem/x@1?platform=java"].into_iter();
+        assert_eq!(own_wheel_record(Path::new("."), &mut keys).await, None);
+        assert_eq!(keys.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_parseable_wheel_can_identify_another_artifact() {
+        let dir = site("urllib3", "2.2.2", Some("Tag: py3-none-any\n"));
+        let bare = "pkg:pypi/urllib3@2.2.2";
+        let short = "pkg:pypi/urllib3@2.2.2?artifact_id=py3-none-whl";
+        let differs = HashMap::from([other_build("urllib3/response.py")]);
+        let sources = [SDIST, bare, short];
+        assert_eq!(own_wheel_record(dir.path(), sources).await, None);
+        assert_eq!(
+            anothers_record(dir.path(), SDIST, sources, &differs).await,
+            None
+        );
+
+        let full = "pkg:pypi/urllib3@2.2.2?artifact_id=urllib3-2.2.2-py3-none-any.whl";
+        let mixed = [SDIST, bare, short, full, PURE];
+        assert_eq!(own_wheel_record(dir.path(), mixed).await, Some(full));
+        assert_eq!(
+            anothers_record(dir.path(), SDIST, mixed, &differs).await,
+            Some(("urllib3/response.py", VerifyStatus::NotFound))
         );
     }
 
