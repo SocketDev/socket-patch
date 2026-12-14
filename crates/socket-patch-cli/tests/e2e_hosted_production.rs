@@ -714,12 +714,17 @@ fn wired_gem_registry_uuid_reads_the_named_gems_declaration() {
 /// A successful scan of its transitive dependency must not pass this proof.
 #[tokio::test(flavor = "multi_thread")]
 async fn gem_preflight_detects_withdrawn_direct_patch_beside_a_redirected_dependency() {
+    let direct = "pkg:gem/activestorage@6.0.3";
+    check_withdrawn_gem(direct, direct).await;
+    check_withdrawn_gem(direct, &format!("{direct}?platform=ruby")).await;
+}
+
+async fn check_withdrawn_gem(direct: &str, record: &str) {
     use serde_json::json;
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let proxy = MockServer::start().await;
-    let direct = "pkg:gem/activestorage@6.0.3";
     let dependency = "pkg:gem/activesupport@6.0.3";
     let withdrawn = "33333333-3333-4333-8333-333333333333";
     let available = "22222222-2222-4222-8222-222222222222";
@@ -729,8 +734,11 @@ async fn gem_preflight_detects_withdrawn_direct_patch_beside_a_redirected_depend
         ("activestorage", direct, withdrawn),
         ("activesupport", dependency, available),
     ] {
+        // The batch group echoes the requested bare purl. Individual
+        // patch records can use either spelling of the pure Ruby build.
+        let patch_purl = if purl == direct { record } else { purl };
         let patch = json!({
-            "purl": purl, "uuid": uuid, "tier": "free", "vulnerabilities": {},
+            "purl": patch_purl, "uuid": uuid, "tier": "free", "vulnerabilities": {},
             "publishedAt": "2026-01-01T00:00:00Z", "description": "", "license": "MIT",
             "cveIds": [], "ghsaIds": [], "title": "gem fixture"
         });
@@ -750,7 +758,6 @@ async fn gem_preflight_detects_withdrawn_direct_patch_beside_a_redirected_depend
             native["uuid"] = json!("44444444-4444-4444-8444-444444444444");
             native["purl"] = json!(format!("{direct}?platform=x86_64-linux"));
             native["publishedAt"] = json!("2026-02-01T00:00:00Z");
-            patches[1]["purl"] = json!(format!("{direct}?platform=ruby"));
             patches.push(native);
         }
         Mock::given(method("GET"))
@@ -830,7 +837,8 @@ BUNDLED WITH
     assert_eq!(wired_gem_registry_uuid(&gemfile, "activestorage"), None);
     assert!(
         env["events"].as_array().unwrap().iter().any(|event| {
-            event["purl"] == direct
+            event["purl"] == record
+                && event["uuid"] == withdrawn
                 && event["action"] == "skipped"
                 && event["errorCode"] == "withdrawn"
         }),
