@@ -237,6 +237,36 @@ async fn bundled_copies_are_named_beside_the_inventory() {
 }
 
 #[tokio::test]
+async fn escaped_bundle_keys_count_only_in_the_selected_npm_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let view = ProjectView::Disk(tmp.path());
+    let escaped = BUNDLING_LOCK.replace("inBundle", r"in\u0042undle");
+    write(
+        tmp.path(),
+        "package-lock.json",
+        &format!("\u{feff}{escaped}"),
+    )
+    .await;
+    assert_eq!(
+        npm_bundled_purls_in(&view).await,
+        ["pkg:npm/left-pad@1.3.0"]
+    );
+
+    // The selected shrinkwrap has no bundle flags. Do not fall through
+    // to the package lock, and still inventory the ordinary package.
+    write(
+        tmp.path(),
+        "npm-shrinkwrap.json",
+        r#"{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1.0.0"}}}"#,
+    )
+    .await;
+    assert!(npm_bundled_purls_in(&view).await.is_empty());
+    let entries = inventory_project(tmp.path()).await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].purl, "pkg:npm/a@1.0.0");
+}
+
+#[tokio::test]
 async fn invalid_utf8_in_shrinkwrap_still_shadows_the_package_lock() {
     let tmp = tempfile::tempdir().unwrap();
     write(tmp.path(), "package-lock.json", BUNDLING_LOCK).await;

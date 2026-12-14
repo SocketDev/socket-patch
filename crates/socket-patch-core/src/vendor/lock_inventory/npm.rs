@@ -447,15 +447,16 @@ pub(super) async fn invalid_package_lock_in(
     })
 }
 
-/// The parsed lock npm installs from, when it has a `packages` map: what
-/// [`inventory_package_lock_in`] and [`package_lock_bundled_purls_in`]
-/// both read, so the two never answer for different files.
-async fn read_package_lock_in(view: &ProjectView<'_>) -> Option<Value> {
-    let (_, bytes) = package_lock_bytes_in(view).await?;
-    let doc = crate::vendor::common::parse_json_manifest(&bytes).ok()?;
-    // v1 legacy locks have no `packages` map — no inventory (documented).
+fn parse_package_lock(text: &str) -> Option<Value> {
+    let doc = crate::vendor::common::parse_json_text(text).ok()?;
+    // v1 legacy locks have no `packages` map and yield no inventory.
     doc.get("packages")?.as_object()?;
     Some(doc)
+}
+
+async fn package_lock_text_in(view: &ProjectView<'_>) -> Option<String> {
+    let (_, bytes) = package_lock_bytes_in(view).await?;
+    String::from_utf8(bytes).ok()
 }
 
 /// The releases the lock names only as copies a dependency ships in its
@@ -465,7 +466,14 @@ async fn read_package_lock_in(view: &ProjectView<'_>) -> Option<Value> {
 /// names, and npm unpacks it whenever it installs the bundling package.
 /// Names and versions pass the inventory's own guard ([`npm_purl`]).
 pub(super) async fn package_lock_bundled_purls_in(view: &ProjectView<'_>) -> Vec<String> {
-    let Some(doc) = read_package_lock_in(view).await else {
+    // Only `inBundle: true` marks a bundled entry in `packages`. Any
+    // escape could spell part of that key, as in `in\u0042undle`.
+    let Some(doc) = package_lock_text_in(view)
+        .await
+        .as_deref()
+        .filter(|text| text.contains('\\') || text.contains(r#""inBundle""#))
+        .and_then(parse_package_lock)
+    else {
         return Vec::new();
     };
     let purls: std::collections::BTreeSet<String> = npm_lock_bundled_nodes(&doc)
@@ -478,7 +486,10 @@ pub(super) async fn package_lock_bundled_purls_in(view: &ProjectView<'_>) -> Vec
 pub(super) async fn inventory_package_lock_in(
     view: &ProjectView<'_>,
 ) -> Option<Vec<LockfileEntry>> {
-    let doc = read_package_lock_in(view).await?;
+    let doc = package_lock_text_in(view)
+        .await
+        .as_deref()
+        .and_then(parse_package_lock)?;
 
     let mut out = Vec::new();
     for node in npm_lock_nodes(&doc) {
