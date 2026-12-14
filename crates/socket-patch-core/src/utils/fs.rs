@@ -323,9 +323,20 @@ pub fn read_regular_to_bytes_sync(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 
     let (mut file, metadata) = open_regular_file_sync(path)?;
-    let mut content = Vec::with_capacity(metadata.len() as usize);
+    let mut content = file_buffer(metadata.len())?;
     file.read_to_end(&mut content)?;
     Ok(content)
+}
+
+// A file length need not fit in this process's address space. Keep a
+// failed reservation on the read-error path even inside a blocking task.
+fn file_buffer(len: u64) -> std::io::Result<Vec<u8>> {
+    let len = usize::try_from(len).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    Ok(bytes)
 }
 
 /// The one regular-file guard: `O_NONBLOCK` open on Unix, then the
@@ -1960,6 +1971,17 @@ mod tests {
                 let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
                 panic!("the sync reader wedged in open(2) on a FIFO");
             }
+        }
+    }
+
+    #[test]
+    fn an_unrepresentable_file_length_is_a_read_error() {
+        // Too large for a Vec on this target, without creating a large file.
+        for len in [isize::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(
+                file_buffer(len).unwrap_err().kind(),
+                std::io::ErrorKind::OutOfMemory
+            );
         }
     }
 
