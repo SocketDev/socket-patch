@@ -3593,6 +3593,69 @@ async fn a_platform_copy_under_force_ruby_platform_is_not_judged() {
     assert_eq!(installed_lib(&platform_dir), UPSTREAM_LIB);
 }
 
+/// A comment cannot hide an active prebuild. Only a definite true
+/// excludes it. A conditional declaration reports the uncertainty and
+/// leaves the copy in place because it could belong to another project.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_certain_force_ruby_platform_hides_the_platform_copy() {
+    let declared = |tail: &str| {
+        format!("source \"https://rubygems.org\"\ngem \"{DEP}\", \"{DEP_VERSION}\"{tail}\n")
+    };
+    for (gemfile, forced) in [
+        (
+            format!("# force_ruby_platform\n{}", declared("")),
+            Some(false),
+        ),
+        (
+            declared(", force_ruby_platform: true if ENV[\"MUSL\"]"),
+            None,
+        ),
+        (declared(", force_ruby_platform: true"), Some(true)),
+    ] {
+        let server = MockServer::start().await;
+        let patched = real_gem(PATCHED_LIB);
+        let prebuilt = real_gem_for(PATCHED_LIB, PLATFORM);
+        let upstream = real_gem_for(UPSTREAM_LIB, PLATFORM);
+        mount_api_with(
+            &server,
+            None,
+            &sha256_of(&patched),
+            &[(PLATFORM, sha256_of(&prebuilt))],
+        )
+        .await;
+        serve_platform_gem_for_a_ruby_lock(&server, PLATFORM, &prebuilt, &upstream).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        write_manifest_pair(&proj);
+        std::fs::write(proj.join("Gemfile"), &gemfile).unwrap();
+        let home = project_home(&proj);
+        install_real_gem(&home, PATCHED_LIB);
+        let platform_dir = install_real_gem_for(&home, UPSTREAM_LIB, PLATFORM);
+
+        let uri = server.uri();
+        let (_, stdout, stderr) =
+            common::run_with_env(&proj, &scan_args(&proj, &uri, &["--json"]), &[]);
+        let env = common::parse_json_envelope(&stdout);
+        assert_eq!(hosted_pinned(&env), 1, "{gemfile}\n{env}\n{stderr}");
+        assert!(stale_warnings(&env).is_empty(), "{gemfile}\n{env}");
+        let refreshed = warnings_with_code(&env, "redirect_gem_install_refreshed");
+        let unclear = warnings_with_code(&env, "redirect_gem_install_unverified");
+        assert_eq!(
+            unclear.len(),
+            usize::from(forced.is_none()),
+            "{gemfile}\n{env}"
+        );
+        if forced == Some(false) {
+            assert_eq!(refreshed.len(), 1, "{gemfile}\n{env}");
+            assert_eq!(installed_lib(&platform_dir), PATCHED_LIB, "{gemfile}");
+        } else {
+            assert!(refreshed.is_empty(), "{gemfile}\n{env}");
+            assert_eq!(installed_lib(&platform_dir), UPSTREAM_LIB, "{gemfile}");
+        }
+    }
+}
+
 /// #2619 in a gem home other projects share: the platform copy Bundler
 /// loads for the `ruby`-only lock entry is reported and left alone, like
 /// any stale copy there, and replaced on request (`--gem-refresh-shared`).

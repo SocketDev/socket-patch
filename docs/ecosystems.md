@@ -5657,8 +5657,9 @@ If `PLATFORMS` also lists a specific platform, Bundler takes the exact build in 
 For a plain `nokogiri (1.18.10)` entry the scan then leaves other projects' prebuilds alone.
 Bundler's global `force_ruby_platform` setting has the same effect. An explicitly empty
 app setting disables it even if the environment or global config enables it.
-An unconditional `force_ruby_platform: true` in the manifest or a literal `eval_gemfile`
-include excludes that gem's prebuilds.
+A single unconditional `force_ruby_platform: true` in the active manifest or a literal
+`eval_gemfile` include excludes that gem's prebuilds. Comments and literal false values
+do not force the ruby platform. Conflicting declarations leave the choice uncertain.
 
 Computed options, a conditional declaration or a Gemfile include the scan cannot follow
 can leave the choice uncertain. The scan keeps the prebuild, warns and withholds the gem

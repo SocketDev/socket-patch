@@ -1221,6 +1221,8 @@ pub(crate) struct HeldBuilds {
 /// Empty for each gem for which the project forces the ruby platform
 /// ([`bundler_ruby_platforms`]): Bundler then loads the ruby gem,
 /// and a platform copy in a gem home is another project's or a leftover.
+/// For uncertain settings, retain the candidate builds so the caller
+/// can warn without attesting to or replacing an unidentified copy.
 /// A platform dir with no gemspec beside a copy of the version that has
 /// one, in the same home, is a leftover nothing loads (#2087: what the
 /// remedy of an earlier warning leaves once the ruby gem is installed) and

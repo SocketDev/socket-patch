@@ -186,6 +186,66 @@ impl Declarations {
     }
 }
 
+/// Whether the manifest `text` certainly makes Bundler install the
+/// ruby-platform gem of `name`: its one declaration of the gem is an
+/// unconditional call whose every argument can be read and which
+/// carries `force_ruby_platform: true`.
+///
+/// Anything short of that is `false`: the word in a comment or a string,
+/// another value than the literal `true`, a second declaration of the gem,
+/// a declaration inside a block (`group`, `platforms`, `if`) or with a
+/// statement modifier, a splat, a hash or a trailing positional that may
+/// hold options, a `gem` call whose gem cannot be read, or a call the
+/// reader cannot follow. A caller that then judges the platform copy as
+/// well as the ruby one covers whichever Bundler loads; one that skipped a
+/// platform copy on a wrong `true` would leave the loaded build unjudged.
+pub(crate) fn forces_ruby_platform(text: &str, name: &str) -> bool {
+    let all = declarations(text);
+    if all.dynamic {
+        return false;
+    }
+    let mut of_gem = all.of(name);
+    let (Some(decl), None) = (of_gem.next(), of_gem.next()) else {
+        return false;
+    };
+    decl.force_ruby_platform(text) == Some(true)
+}
+
+impl Declaration {
+    /// A literal false or absent option cannot force the ruby gem. A
+    /// computed value or a conditional true leaves the choice unknown.
+    /// A source block added by a redirect changes the registry, not
+    /// whether the call executes.
+    pub(crate) fn force_ruby_platform(&self, text: &str) -> Option<bool> {
+        if self.dynamic(text).is_some() || self.opaque_last(text).is_some() {
+            return None;
+        }
+        let mut values = self.args.iter().filter_map(|arg| match &arg.kind {
+            ArgKind::Option { key, spelling, .. } if key == "force_ruby_platform" => {
+                let value = text[arg.start + spelling.len()..arg.end].trim_start();
+                Some(value.strip_prefix("=>").unwrap_or(value).trim())
+            }
+            _ => None,
+        });
+        match (values.next(), values.next()) {
+            (None | Some("false" | "nil"), None) => return Some(false),
+            (Some("true"), None) if self.problem.is_none() => {}
+            _ => return None,
+        }
+        let line_start = text[..self.start].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = text[self.end..]
+            .find('\n')
+            .map_or(text.len(), |at| self.end + at);
+        let after = super::gemfile::code_of(&text[self.end..line_end]);
+        (text[line_start..self.start].trim().is_empty()
+            && after.is_some_and(|code| code.trim().is_empty())
+            && block_stack(text, line_start)
+                .iter()
+                .all(|frame| frame.source.is_some()))
+        .then_some(true)
+    }
+}
+
 /// Words that end a `gem` call's arguments as a statement modifier.
 const MODIFIERS: [&str; 5] = ["if", "unless", "while", "until", "rescue"];
 
@@ -867,6 +927,42 @@ pub(crate) fn top_level_source_count(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an unconditional, fully readable, single top-level declaration
+    /// with the literal `true` says that Bundler installs the ruby gem.
+    #[test]
+    fn force_ruby_platform_counts_only_where_it_is_certain() {
+        let yes = [
+            "gem \"nokogiri\", force_ruby_platform: true\n",
+            "source \"https://rubygems.org\"\ngem 'nokogiri', '1.18.10', :force_ruby_platform => true # why\n",
+            "gem(\"nokogiri\", \"force_ruby_platform\": true)\n",
+            "gem \"nokogiri\",\n    \"1.18.10\",\n    force_ruby_platform: true\n",
+        ];
+        for text in yes {
+            assert!(forces_ruby_platform(text, "nokogiri"), "{text}");
+            assert!(!forces_ruby_platform(text, "rack"), "{text}");
+        }
+        let no = [
+            "gem \"nokogiri\"\n",
+            "# force_ruby_platform\ngem \"nokogiri\"\n",
+            "gem \"nokogiri\" # force_ruby_platform: true\n",
+            "gem \"nokogiri\", require: \"force_ruby_platform: true\"\n",
+            "gem \"nokogiri\", force_ruby_platform: false\n",
+            "gem \"nokogiri\", force_ruby_platform: FORCE\n",
+            "gem \"nokogiri\", force_ruby_platform: true if ENV[\"MUSL\"]\n",
+            "if musl?\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
+            "group :test do\n  gem \"nokogiri\", force_ruby_platform: true\nend\n",
+            "gem \"nokogiri\", force_ruby_platform: true\ngem \"nokogiri\"\n",
+            "gem \"nokogiri\", force_ruby_platform: true, **opts\n",
+            "gem \"nokogiri\", force_ruby_platform: true, force_ruby_platform: false\n",
+            "gem \"rack\", force_ruby_platform: true\ngem \"nokogiri\"\n",
+            "gem name\ngem \"nokogiri\", force_ruby_platform: true\n",
+            "x = 1; gem \"nokogiri\", force_ruby_platform: true\n",
+        ];
+        for text in no {
+            assert!(!forces_ruby_platform(text, "nokogiri"), "{text}");
+        }
+    }
 
     const URL: &str = "https://patch.test/patch-registry/gem/tok/uuid/";
 
