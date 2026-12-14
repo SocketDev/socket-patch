@@ -212,10 +212,11 @@ fn entry_parts(body: &str) -> (&str, &str) {
 }
 
 /// `text` with the entry `group:artifact:from_v` locked at `to_v` instead.
-/// Each line keeps its own line ending and its configuration tail, and the
-/// file keeps its final newline (or lack of one). When `to_v` is already
-/// locked, the configurations of both lines merge into the `to_v` line and
-/// the `from_v` line goes. `None` when `from_v` is not locked.
+/// A replacement preserves line endings and configuration tails. When
+/// `to_v` is already locked, merge the configurations into its line and
+/// remove the `from_v` line. Removing an unterminated final line consumes
+/// one separator, leaving any preceding blank lines in place.
+/// Returns `None` when `from_v` is not locked.
 pub fn rewrite_entry(
     text: &str,
     group: &str,
@@ -500,12 +501,14 @@ empty=annotationProcessor,testAnnotationProcessor
     }
 
     #[test]
-    fn merges_keep_the_bom_and_the_absence_of_a_final_newline() {
+    fn merges_keep_the_bom_and_remove_only_the_dropped_lines_separator() {
         let mut batch = LockEdits::default();
         batch.add("g", "a", "1", "2");
         batch.add("g", "b", "1", "2");
         for (text, expected) in [
             ("g:a:2=compile\ng:a:1=runtime", "g:a:2=compile,runtime"),
+            ("g:a:2\n\ng:a:1", "g:a:2\n"),
+            ("g:a:2\r\n\r\ng:a:1", "g:a:2\r\n"),
             (
                 "\u{feff}g:a:1=runtime\ng:a:2=compile",
                 "\u{feff}g:a:2=compile,runtime",
