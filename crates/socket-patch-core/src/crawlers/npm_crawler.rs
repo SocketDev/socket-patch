@@ -3900,15 +3900,17 @@ impl NpmCrawler {
                 true,
             );
 
-            // Pass 2 — unfiltered fallback, only for targets pass 1 could not
-            // resolve: a target can physically exist ONLY inside another
+            // Pass 2 also retries incomplete importer reads: a failed
+            // manifest could be another copy of an already resolved PURL.
+            // Only unresolved targets need the unfiltered store fallback.
+            // A target can physically exist ONLY inside another
             // package's store entry (a bundled dependency at
             // `.pnpm/host@1.0.0/node_modules/host/node_modules/<target>`),
             // whose entry name decodes to the HOST's name — the pass-1 filter
             // skips it, leaving an installed, scan-visible package invisible
             // to apply (fail-open: apply reported it not installed). Probe
-            // every store entry for just the leftovers; the common all-
-            // resolved case never reaches this pass, so its perf is intact.
+            // every store entry for just the leftovers. A complete walk
+            // that found every target never reaches this pass.
             if !pending.is_empty() {
                 Self::resolve_pending_targets(
                     scope,
@@ -3926,19 +3928,18 @@ impl NpmCrawler {
 
     /// One breadth-first resolution pass over the tree rooted at
     /// `node_modules_path`: the root `node_modules` first (so a root-level
-    /// install always wins), then — only while targets remain unresolved —
-    /// each nested `node_modules`. npm nests a conflicting version under
-    /// the dependent package, so a patched version can exist *only*
-    /// nested; CLI_CONTRACT ("Deeply nested transitive dependencies are
-    /// fully supported") promises those are patched identically to direct
-    /// deps, and `crawl_all` (scan) already discovers them at unbounded
-    /// depth.
+    /// install always wins), then each nested `node_modules`. npm nests
+    /// a conflicting version under the dependent package, so a patched
+    /// version can exist *only* nested. CLI_CONTRACT ("Deeply nested
+    /// transitive dependencies are fully supported") promises those are
+    /// patched identically to direct deps, and `crawl_all` (scan) already
+    /// discovers them at unbounded depth.
     ///
     /// EVERY matching physical copy of each target lands in `result`
     /// (keyed by the target's verbatim PURL, root-copy-first). Targets are
-    /// kept live across the whole walk. Skip the retry for unresolved
-    /// targets only after a complete non-store walk. Store discovery may
-    /// filter entries and does not report partial directory reads.
+    /// kept live across the whole walk. Incomplete reads can hide a
+    /// duplicate of any target. A store alone needs a retry only for
+    /// unmatched targets, since store discovery may filter entries.
     /// `filter_store_entries` selects whether pnpm virtual-store entries are
     /// bounded by the still-unmatched-name filter (pass 1) or all probed
     /// (the pass-2 fallback) — see `find_by_purls`.
@@ -3965,15 +3966,33 @@ impl NpmCrawler {
         if pending.is_empty() {
             return pending;
         }
-        let retry_unresolved = AtomicBool::new(false);
+        // The second pass revisits importers for every target whose copies
+        // were uncertain. Only PURLs with no copy at all may probe all store
+        // entries: keep them in a prefix so visit indices still address
+        // `pending` without allocating another target list.
+        let mut store_targets = pending.len();
+        if !filter_store_entries && !result.is_empty() {
+            store_targets = 0;
+            for index in 0..pending.len() {
+                if !result.contains_key(&pending[index].purl) {
+                    pending.swap(index, store_targets);
+                    store_targets += 1;
+                }
+            }
+        }
+        // Replay a partial walk in queue order. A recovered root alias
+        // must precede a nested copy found on the first pass.
+        let previous = (store_targets < pending.len()).then(|| std::mem::take(result));
+        let incomplete = AtomicBool::new(false);
+        let mut saw_store = false;
         // Each dir is tagged `true` when it is a store entry's
         // `node_modules` (see `StoreKind::classify`).
         let mut level: Vec<(PathBuf, bool)> = vec![(node_modules_path.to_path_buf(), false)];
         let mut visited = HashSet::new();
         // The root's relocated Yarn pnpm-linker store (#859), contributed
         // by the root's visit like a store found there by name.
-        let mut yarn_store = probe_yarn_pnpm_store(scope, node_modules_path, &retry_unresolved)
-            .map(|store| {
+        let mut yarn_store =
+            probe_yarn_pnpm_store(scope, node_modules_path, &incomplete).map(|store| {
                 NestedNodeModules::StoreEntries(StoreEntry::from_dirs(
                     Self::list_npm_store_entries_sync(&store, false),
                 ))
@@ -3985,12 +4004,17 @@ impl NpmCrawler {
             // Store and importer visits have different link policies, so
             // retain both modes; each resolution pass gets its own set.
             level.retain(|(path, store_entry)| {
-                let canonical = resolver_probe(std::fs::canonicalize(path), &retry_unresolved)
+                let canonical = resolver_probe(std::fs::canonicalize(path), &incomplete)
                     .unwrap_or_else(|| path.clone());
                 visited.insert((canonical, *store_entry))
             });
             let mut visits: Vec<ResolverVisit> = par_map(level, |(nm_path, store_entry)| {
-                Self::visit_resolver_dir(nm_path, store_entry, &pending)
+                let targets = if store_entry {
+                    &pending[..store_targets]
+                } else {
+                    &pending
+                };
+                Self::visit_resolver_dir(nm_path, store_entry, targets)
             });
             if let Some(store) = yarn_store.take() {
                 if let Some(root) = visits.first_mut() {
@@ -4000,7 +4024,7 @@ impl NpmCrawler {
             let mut next_level: Vec<(PathBuf, bool)> = Vec::new();
             for visit in visits {
                 if visit.incomplete {
-                    retry_unresolved.store(true, Ordering::Relaxed);
+                    incomplete.store(true, Ordering::Relaxed);
                 }
                 for (index, pkg_path) in visit.matched {
                     let target = &pending[index];
@@ -4033,12 +4057,13 @@ impl NpmCrawler {
                 // The filter is walk-wide, so it is only sound within ONE
                 // install: separate pnpm installs must be separate roots
                 // (see `pnpm_isolated_global_install_roots`, #435).
-                let unmatched_names: HashSet<&str> = pending
+                let unmatched_names: HashSet<&str> = pending[..store_targets]
                     .iter()
                     .filter(|t| !result.contains_key(&t.purl))
                     .map(|t| t.dir_key.as_str())
                     .collect();
-                let filter = filter_store_entries.then_some(&unmatched_names);
+                let filter =
+                    (filter_store_entries || store_targets == 0).then_some(&unmatched_names);
                 for nested in visit.nested {
                     match nested {
                         NestedNodeModules::Dir(dir) => next_level.push((dir, false)),
@@ -4047,7 +4072,7 @@ impl NpmCrawler {
                                 .into_iter()
                                 .partition(|entry| Self::store_entry_may_hold(entry, filter));
                             // An empty store list can also mean a failed read.
-                            retry_unresolved.store(true, Ordering::Relaxed);
+                            saw_store = true;
                             next_level.extend(probed.into_iter().map(|e| (e.node_modules, true)));
                             // A skipped entry's own package can still
                             // carry a BUNDLED copy of a target that was
@@ -4067,7 +4092,29 @@ impl NpmCrawler {
             }
             level = next_level;
         }
-        if !retry_unresolved.into_inner() {
+        // Keep a copy seen only on the first pass. A recovered importer
+        // link can already represent that physical store copy, in which
+        // case its importer path wins as in a single complete walk.
+        if let Some(previous) = previous {
+            for (purl, first) in previous {
+                let Some(copies) = result.get_mut(&purl) else {
+                    result.insert(purl, first);
+                    continue;
+                };
+                for copy in first {
+                    if !copies.iter().any(|c| c.path == copy.path)
+                        && !resolves_to_any_sync(&copy.path, copies)
+                    {
+                        copies.push(copy);
+                    }
+                }
+            }
+        }
+        // No third pass, even if the retry itself saw an incomplete read.
+        if filter_store_entries && incomplete.into_inner() {
+            return pending;
+        }
+        if !filter_store_entries || !saw_store {
             return Vec::new();
         }
         pending.retain(|t| !result.contains_key(&t.purl));
@@ -6170,6 +6217,113 @@ mod tests {
             );
             assert_eq!(result[&purl][0].path, path);
         }
+    }
+
+    /// A manifest cut off during a rewrite, then the same install after
+    /// `between` runs. Observe both passes without racing a filesystem edit.
+    fn retry_with_truncated_alias(
+        nm: &Path,
+        first_copy: &Path,
+        targets: Vec<Target>,
+        between: impl FnOnce(&Path),
+    ) -> HashMap<String, Vec<CrawledPackage>> {
+        use crate::utils::repo_root::ReadScope;
+        let alias = nm.join("renamed");
+        std::fs::create_dir_all(&alias).unwrap();
+        std::fs::write(alias.join("package.json"), r#"{"name":"widget","#).unwrap();
+        let mut result = HashMap::new();
+        let count = targets.len();
+        let purl = targets[0].purl.clone();
+        let pending = NpmCrawler::resolve_pending_targets(
+            ReadScope::Workspace,
+            nm,
+            targets,
+            &mut result,
+            true,
+        );
+        assert_eq!(result.len(), 1);
+        assert_eq!(copy_paths(&result, &purl), [first_copy.to_path_buf()]);
+        assert_eq!(pending.len(), count, "the alias may be another copy");
+        between(&alias);
+        let pending = NpmCrawler::resolve_pending_targets(
+            ReadScope::Workspace,
+            nm,
+            pending,
+            &mut result,
+            false,
+        );
+        assert!(pending.is_empty(), "never schedule a third pass");
+        result
+    }
+
+    #[test]
+    fn a_truncated_alias_is_retried_even_after_the_direct_copy_resolves() {
+        for dir in ["widget", "parent/node_modules/widget"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let nm = tmp.path().join("node_modules");
+            let direct = nm.join(dir);
+            write_pkg(&direct, "widget", "1.0.0");
+            let target = target_of("widget", "1.0.0");
+            let purl = target.purl.clone();
+            let found = retry_with_truncated_alias(&nm, &direct, vec![target], |alias| {
+                write_pkg(alias, "widget", "1.0.0");
+            });
+            let alias = nm.join("renamed");
+            let expected = if dir == "widget" {
+                [direct, alias]
+            } else {
+                [alias, direct]
+            };
+            assert_eq!(copy_paths(&found, &purl), expected);
+        }
+    }
+
+    #[test]
+    fn retrying_a_link_does_not_report_its_store_copy_twice() {
+        for direct in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let nm = tmp.path().join("node_modules");
+            let store = nm.join(".pnpm/widget@1.0.0/node_modules/widget");
+            write_pkg(&store, "widget", "1.0.0");
+            let target = target_of("widget", "1.0.0");
+            let purl = target.purl.clone();
+            let found = retry_with_truncated_alias(&nm, &store, vec![target], |alias| {
+                std::fs::remove_dir_all(alias).unwrap();
+                link_dir(&store, alias);
+                if direct {
+                    link_dir(&store, &nm.join("widget"));
+                }
+            });
+            let expected = if direct { nm.join("widget") } else { store };
+            assert_eq!(copy_paths(&found, &purl), [expected]);
+        }
+    }
+
+    #[test]
+    fn retrying_importer_copies_only_expands_the_store_for_unmatched_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nm = tmp.path().join("node_modules");
+        let direct = nm.join("widget");
+        let store = nm.join(".pnpm/host@1.0.0/node_modules");
+        write_pkg(&direct, "widget", "1.0.0");
+        for name in ["host", "widget", "other"] {
+            write_pkg(&store.join(name), name, "1.0.0");
+        }
+        let target = || target_of("widget", "1.0.0");
+        let complete = NpmCrawler::resolve_pending_targets(
+            crate::utils::repo_root::ReadScope::Workspace,
+            &nm,
+            vec![target()],
+            &mut HashMap::new(),
+            true,
+        );
+        assert!(complete.is_empty(), "a store alone does not retry a hit");
+        // Leave the alias unreadable on the second pass.
+        let other = target_of("other", "1.0.0");
+        let purl = other.purl.clone();
+        let found = retry_with_truncated_alias(&nm, &direct, vec![target(), other], |_| {});
+        assert_eq!(copy_paths(&found, &target().purl), [direct]);
+        assert_eq!(copy_paths(&found, &purl), [store.join("other")]);
     }
 
     #[test]
