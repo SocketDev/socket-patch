@@ -427,6 +427,16 @@ pub fn run_disk_with(
     run_disk_in_with(server, files, "", dry_run, extra)
 }
 
+/// [`run_disk`] as a `--dry-run` of another `--mode` (`vendored`): what
+/// that mode plans over the same scrubbed checkout.
+pub fn run_disk_dry_mode(
+    server: &MockServer,
+    files: &BTreeMap<String, Vec<u8>>,
+    mode: &str,
+) -> DiskRun {
+    disk_run(disk_command_mode(server, files, "", mode), files, true, &[])
+}
+
 fn run_disk_in_with(
     server: &MockServer,
     files: &BTreeMap<String, Vec<u8>>,
@@ -434,7 +444,16 @@ fn run_disk_in_with(
     dry_run: bool,
     extra: &[&str],
 ) -> DiskRun {
-    let (checkout, _home, mut cmd) = disk_command(server, files, cwd_rel);
+    disk_run(disk_command(server, files, cwd_rel), files, dry_run, extra)
+}
+
+/// Run a [`disk_command`] with `--json` and read what it changed.
+fn disk_run(
+    (checkout, _home, mut cmd): (tempfile::TempDir, tempfile::TempDir, std::process::Command),
+    files: &BTreeMap<String, Vec<u8>>,
+    dry_run: bool,
+    extra: &[&str],
+) -> DiskRun {
     cmd.arg("--json");
     if dry_run {
         cmd.arg("--dry-run");
@@ -470,6 +489,16 @@ fn disk_command(
     server: &MockServer,
     files: &BTreeMap<String, Vec<u8>>,
     cwd_rel: &str,
+) -> (tempfile::TempDir, tempfile::TempDir, std::process::Command) {
+    disk_command_mode(server, files, cwd_rel, "hosted")
+}
+
+/// [`disk_command`] for `scan --mode <mode>`.
+fn disk_command_mode(
+    server: &MockServer,
+    files: &BTreeMap<String, Vec<u8>>,
+    cwd_rel: &str,
+    mode: &str,
 ) -> (tempfile::TempDir, tempfile::TempDir, std::process::Command) {
     let checkout = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
@@ -515,7 +544,7 @@ fn disk_command(
     cmd.args([
         "scan",
         "--mode",
-        "hosted",
+        mode,
         "--yes",
         "--cwd",
         cwd.to_str().unwrap(),

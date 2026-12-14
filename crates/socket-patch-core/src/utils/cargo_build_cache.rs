@@ -193,21 +193,9 @@ impl ConfigDirs {
     }
 }
 
-/// Crate names compare the way crates.io does: ASCII case-insensitive,
-/// `-` and `_` equivalent.
-fn same_crate(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes().zip(b.bytes()).all(|(x, y)| {
-            let n = |c: u8| {
-                if c == b'_' {
-                    b'-'
-                } else {
-                    c.to_ascii_lowercase()
-                }
-            };
-            n(x) == n(y)
-        })
-}
+// Crate names compare the way crates.io does: ASCII case-insensitive,
+// `-` and `_` equivalent.
+use crate::utils::purl::cargo_names_match as same_crate;
 
 /// Whether `dir_name` is a fingerprint directory of `crate_name`:
 /// `<name>-<16 lowercase hex>`.

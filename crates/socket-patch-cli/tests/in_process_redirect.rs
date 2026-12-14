@@ -6088,6 +6088,126 @@ async fn yarn_berry_rollback_reads_the_tarball_from_the_project_registry() {
     );
 }
 
+/// #2652: the project's registry is the only one a berry restore needs.
+/// The patch host's upstream checksum is checked against the version
+/// document the entry is rebuilt from, so a network that reaches the
+/// project's mirror and the patch host, and not the default registry
+/// (`SOCKET_NPM_REGISTRY` here, which serves nothing in the first two
+/// rows), can still undo a pin. The last row is the case that still asks
+/// the default registry, as before: a mirror whose document carries no
+/// `dist.integrity` for the check to read.
+#[tokio::test]
+#[serial]
+async fn yarn_berry_unwind_needs_only_the_project_registry() {
+    let tarball = upstream_tarball();
+    let integrity = vlt_hosted_common::sha512_sri(&tarball);
+    let checksum =
+        socket_patch_core::vendor::test_support::service_fixture::berry_checksum(&tarball, NAME)
+            .unwrap();
+    let default_document = format!("/npm-registry/{NAME}/{VERSION}");
+    for (command, mirror_has_integrity) in
+        [("rollback", true), ("remove", true), ("rollback", false)]
+    {
+        let what =
+            format!("{command}, the mirror's document with an integrity: {mirror_has_integrity}");
+        let server = MockServer::start().await;
+        mock_discovery(&server).await;
+        let hosted_url = HOSTED_URL.replace("https://patch.test", &server.uri());
+        mock_reference_with_berry_url(&server, &hosted_url).await;
+        mock_view(&server).await;
+        // The project's mirror: its version document.
+        let mirror = format!("{}/mirror", server.uri());
+        let mut dist = serde_json::json!({
+            "tarball": format!("{mirror}/{NAME}/-/{NAME}-{VERSION}.tgz"),
+            "shasum": "0".repeat(40),
+        });
+        if mirror_has_integrity {
+            dist["integrity"] = integrity.clone().into();
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/mirror/{NAME}/{VERSION}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": NAME,
+                "version": VERSION,
+                "dist": dist,
+            })))
+            .mount(&server)
+            .await;
+        // The patch host's upstream checksum document.
+        Mock::given(method("GET"))
+            .and(path(format!("/upstream/npm/{UUID}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": NAME, "version": VERSION, "integrity": integrity, "yarnBerry10c0": checksum
+            })))
+            .mount(&server)
+            .await;
+        // The default registry answers only where the mirror's document
+        // cannot vouch for the archive.
+        if !mirror_has_integrity {
+            Mock::given(method("GET"))
+                .and(path(default_document.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": NAME,
+                    "version": VERSION,
+                    "dist": {
+                        "tarball": format!("{}{default_document}.tgz", server.uri()),
+                        "integrity": integrity,
+                    },
+                })))
+                .mount(&server)
+                .await;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_berry_project(tmp.path());
+        std::fs::write(
+            tmp.path().join(".yarnrc.yml"),
+            format!("nodeLinker: node-modules\nnpmRegistryServer: \"{mirror}\"\n"),
+        )
+        .unwrap();
+        let lock_path = tmp.path().join("yarn.lock");
+        let pristine = std::fs::read_to_string(&lock_path).unwrap();
+
+        let env = run_redirect_subprocess_with(
+            tmp.path(),
+            &server.uri(),
+            &["--patch-server-url", &server.uri()],
+        );
+        assert_eq!(vlt_hosted_common::redirected(&env), 1, "{what}: {env:#}");
+
+        let args: &[&str] = if command == "remove" {
+            &["remove", PURL]
+        } else {
+            &["rollback"]
+        };
+        let (code, env) = hosted_unwind_json(tmp.path(), &server, &server.uri(), args);
+        let asked_default: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .filter(|p| p.starts_with("/npm-registry/"))
+            .collect();
+        let expected_default: Vec<String> = if mirror_has_integrity {
+            Vec::new()
+        } else {
+            vec![default_document.clone()]
+        };
+        assert_eq!(
+            (code, asked_default),
+            (Some(0), expected_default),
+            "{what}: the default registry is asked only where the mirror cannot vouch: {env:#}"
+        );
+        let restored = std::fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(
+            restored,
+            pristine.replace(&format!("10c0/{}", "3".repeat(128)), &checksum),
+            "{what}: the lock from before the scan, with the patch host's upstream checksum"
+        );
+    }
+}
+
 /// #1465: a metadata mirror that passes the default registry's documents
 /// through unchanged hands out tarball URLs conventional under the default
 /// registry (npmjs normally, `SOCKET_NPM_REGISTRY` here), not under itself.
