@@ -213,8 +213,8 @@ pub async fn legacy_blobs_available(hashes: &[String], legacy_dir: &Path) -> Vec
     filter_legacy_blobs(hashes.into(), legacy_dir, None).await
 }
 
-/// Check the legacy source and the destination's link policy without
-/// writing. A real copy can still fail, for example if the disk is full.
+/// Check the legacy source, cache directory and destination's link policy
+/// without writing. A real copy can still fail, for example if the disk is full.
 pub async fn preview_legacy_restore(
     hashes: Vec<String>,
     legacy_dir: &Path,
@@ -236,6 +236,11 @@ async fn filter_legacy_blobs(
     let dest = blobs_dir.map(Path::to_path_buf);
     let mut available = hashes.into_owned();
     run_blocking(move || {
+        if let Some(dir) = &dest {
+            if crate::utils::containment::ensure_dir_or_absent(dir).is_err() {
+                return Vec::new();
+            }
+        }
         available.retain(|hash| {
             read_legacy_blob_sync(&dir, hash).is_some()
                 && dest
@@ -858,6 +863,18 @@ mod tests {
             HashSet::from(["../manifest.json".to_string()])
         );
         assert!(get_corrupt_blobs(&manifest, &blobs).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deletion_needs_no_after_blob_but_an_invalid_name_is_still_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = dir.path().join("blobs");
+        let manifest = make_manifest_with_hashes(&["", "invalid"]);
+        let expected = HashSet::from(["invalid".to_string()]);
+        assert_eq!(get_missing_blobs(&manifest, &blobs).await, expected);
+        std::fs::create_dir(&blobs).unwrap();
+        std::fs::write(blobs.join("invalid"), b"unrelated").unwrap();
+        assert_eq!(get_missing_blobs(&manifest, &blobs).await, expected);
     }
 
     #[tokio::test]

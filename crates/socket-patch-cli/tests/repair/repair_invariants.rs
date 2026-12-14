@@ -402,6 +402,33 @@ fn repair_offline_with_no_orphans_succeeds_quietly() {
     );
 }
 
+#[test]
+fn repair_preview_and_restore_both_refuse_a_file_in_place_of_the_cache_directory() {
+    use crate::common::envelope::{find_event, parse_json_envelope, warning_codes};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = make_socket_dir(tmp.path());
+    let legacy = socket.join("blob");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::write(legacy.join(REFERENCED_HASH), REFERENCED_BYTES).unwrap();
+    let cache = socket.join("blobs");
+    std::fs::write(&cache, b"not a directory").unwrap();
+
+    for flags in [&["--dry-run"][..], &[]] {
+        let (code, stdout) = run_repair(tmp.path(), flags);
+        assert_eq!(code, 1, "{flags:?}: {stdout}");
+        let env = parse_json_envelope(&stdout);
+        assert!(!warning_codes(&env).contains(&"legacy_blob_dir".to_string()));
+        let failure = find_event(&env, "failed", Some("offline_missing_sources"));
+        assert_eq!(failure["details"]["hash"], REFERENCED_HASH);
+        assert_eq!(std::fs::read(&cache).unwrap(), b"not a directory");
+        assert_eq!(
+            std::fs::read(legacy.join(REFERENCED_HASH)).unwrap(),
+            REFERENCED_BYTES
+        );
+    }
+}
+
 /// An intact legacy blob can only count as restored if the writer accepts
 /// its destination. Both the cache directory and a dangling entry can link.
 #[cfg(unix)]

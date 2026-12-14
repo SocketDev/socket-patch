@@ -5583,14 +5583,18 @@ mod tests {
     /// exclude a cargo PURL: a missing cargo before-blob is a real problem.
     #[tokio::test]
     async fn gate_manifest_keeps_cargo_before_blobs_in_missing_check() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes;
+
+        let cargo_before = compute_git_sha256_from_bytes(b"cargo");
+        let npm_before = compute_git_sha256_from_bytes(b"npm");
         let mut patches = HashMap::new();
         patches.insert(
             "pkg:cargo/serde@1.0.0".to_string(),
-            record_with_file("uuid-cargo", "src/lib.rs", "cargo_before"),
+            record_with_file("uuid-cargo", "src/lib.rs", &cargo_before),
         );
         patches.insert(
             "pkg:npm/foo@1.0.0".to_string(),
-            record_with_file("uuid-npm", "index.js", "npm_before"),
+            record_with_file("uuid-npm", "index.js", &npm_before),
         );
         let manifest = PatchManifest {
             patches,
@@ -5604,7 +5608,7 @@ mod tests {
         // Blobs dir holds only the npm before-blob; the cargo one is absent.
         let tmp = tempfile::tempdir().unwrap();
         let blobs = tmp.path();
-        tokio::fs::write(blobs.join("npm_before"), b"x")
+        tokio::fs::write(blobs.join(npm_before), b"npm")
             .await
             .unwrap();
 
@@ -5613,10 +5617,7 @@ mod tests {
         let attempted: HashSet<&str> = manifest.patches.keys().map(String::as_str).collect();
         let gate = before_blob_gate_manifest(&manifest, &attempted, &common);
         let gate_missing = get_missing_before_blobs(&gate, blobs).await;
-        assert!(
-            gate_missing.contains("cargo_before"),
-            "gate must keep cargo before-blobs (in-place rollback), got {gate_missing:?}"
-        );
+        assert_eq!(gate_missing, HashSet::from([cargo_before]));
         // And the cargo PURL must not be classified as a redirect.
         assert!(!is_local_go("pkg:cargo/serde@1.0.0", &common));
     }
@@ -5628,14 +5629,18 @@ mod tests {
     /// an offline local-go rollback.
     #[tokio::test]
     async fn gate_manifest_excludes_local_go_before_blobs_from_missing_check() {
+        use socket_patch_core::hash::git_sha256::compute_git_sha256_from_bytes;
+
+        let go_before = compute_git_sha256_from_bytes(b"go");
+        let npm_before = compute_git_sha256_from_bytes(b"npm");
         let mut patches = HashMap::new();
         patches.insert(
             "pkg:golang/github.com%2Fpkg%2Ferrors@0.9.1".to_string(),
-            record_with_file("uuid-go", "errors.go", "go_before"),
+            record_with_file("uuid-go", "errors.go", &go_before),
         );
         patches.insert(
             "pkg:npm/foo@1.0.0".to_string(),
-            record_with_file("uuid-npm", "index.js", "npm_before"),
+            record_with_file("uuid-npm", "index.js", &npm_before),
         );
         let manifest = PatchManifest {
             patches,
@@ -5649,14 +5654,14 @@ mod tests {
         // Blobs dir holds only the npm before-blob; the go one is absent.
         let tmp = tempfile::tempdir().unwrap();
         let blobs = tmp.path();
-        tokio::fs::write(blobs.join("npm_before"), b"x")
+        tokio::fs::write(blobs.join(npm_before), b"npm")
             .await
             .unwrap();
 
         // Full manifest: the go before-blob shows up as missing, which an
         // unfiltered gate would spuriously abort on.
         let full_missing = get_missing_before_blobs(&manifest, blobs).await;
-        assert!(full_missing.contains("go_before"));
+        assert_eq!(full_missing, HashSet::from([go_before]));
 
         // Gate manifest: the local-go PURL is excluded, so its before-blob is
         // not counted as missing. With the npm blob present, the gate reports
