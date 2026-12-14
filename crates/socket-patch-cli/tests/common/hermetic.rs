@@ -148,10 +148,17 @@ pub fn neutral_maven_settings() -> std::path::PathBuf {
         // Written beside and renamed over, so a suite running at the same
         // time never reads half a file.
         if std::fs::read_to_string(&file).ok().as_deref() != Some(NEUTRAL_MAVEN_SETTINGS) {
-            let staged = dir.join(format!("settings.xml.{}", std::process::id()));
-            std::fs::write(&staged, NEUTRAL_MAVEN_SETTINGS)
+            // A test binary can include this module by path more than once.
+            // Each copy has its own OnceLock, so a PID alone can collide.
+            use std::io::Write as _;
+            let mut staged =
+                tempfile::NamedTempFile::new_in(&dir).expect("stage the neutral Maven settings");
+            staged
+                .write_all(NEUTRAL_MAVEN_SETTINGS.as_bytes())
                 .expect("write the neutral Maven settings");
-            std::fs::rename(&staged, &file).expect("place the neutral Maven settings");
+            staged
+                .persist(&file)
+                .expect("place the neutral Maven settings");
         }
         file
     });
