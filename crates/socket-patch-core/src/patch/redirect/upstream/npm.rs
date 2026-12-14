@@ -2098,11 +2098,8 @@ pub(crate) async fn restore_pnpm_locks(
             // pnpm records `tarball:` under lockfileIncludeTarballUrl and for
             // a URL it cannot derive from the registry (#557).
             let derived = policy.derives_tarball(name, version, &dist.tarball, found.from_project);
-            let restored = if (policy.always && !in_env) || !derived {
-                resolution.rewrite(integrity, &dist.tarball)
-            } else {
-                resolution.restore(integrity)
-            };
+            let tarball = ((policy.always && !in_env) || !derived).then_some(dist.tarball.as_str());
+            let restored = resolution.rewrite(integrity, tarball);
             // A URL pnpm records anyway is no guess, and neither is an env
             // document entry.
             let guessed =
