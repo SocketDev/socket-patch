@@ -239,6 +239,26 @@ impl Attempt {
             Target::CacheArchive(path) => self.in_place.contains(path),
         })
     }
+
+    /// Only a complete refresh can suppress the unwind's reinstall advice.
+    fn fully_refreshed_installs(
+        &self,
+        unresolved: &[StaleGem],
+        uncertain: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let mut refreshed: BTreeSet<_> = self
+            .refreshed
+            .iter()
+            .filter(|(purl, target)| {
+                matches!(target, Target::Installed(_)) && !uncertain.contains(purl)
+            })
+            .map(|(purl, _)| purl.clone())
+            .collect();
+        for gem in unresolved {
+            refreshed.remove(&gem.purl);
+        }
+        refreshed
+    }
 }
 
 /// One leaf's part of a pass: the archive, and each target with the purl
@@ -1968,16 +1988,6 @@ async fn refresh_restored(
         .into_iter()
         .filter(|gem| gem.installed.is_some())
         .collect();
-    let refreshed_installs = pass
-        .refreshed
-        .iter()
-        .filter(|(purl, target)| {
-            matches!(target, Target::Installed(_))
-                && !installed.iter().any(|gem| &gem.purl == purl)
-                && !no_record.iter().any(|(gem, _)| &gem.purl == purl)
-        })
-        .map(|(purl, _)| purl.clone())
-        .collect();
     for gem in unchecked {
         if let (Some((dir, _)), Some((_, why))) = (&gem.installed, unverified.get(&gem.leaf)) {
             pass.left
@@ -1992,7 +2002,7 @@ async fn refresh_restored(
         }
     }
     RestoreRefresh {
-        refreshed_installs,
+        refreshed_installs: pass.fully_refreshed_installs(&installed, &named.uncertain),
         upstream_sha256,
         upstream_installs: BTreeSet::new(),
         report: report(direction, &installed, &pass, &policy),
@@ -2007,6 +2017,31 @@ async fn refresh_restored(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refreshing_one_build_does_not_clear_reinstall_advice_for_unchecked_prebuilds() {
+        let purl = "pkg:gem/rack@1.0.0".to_string();
+        let pass = Attempt {
+            refreshed: vec![(purl.clone(), Target::Installed("gems/rack-1.0.0".into()))],
+            ..Default::default()
+        };
+        let prebuild = StaleGem {
+            purl: purl.clone(),
+            leaf: "rack-1.0.0-java".into(),
+            installed: Some(("gems/rack-1.0.0-java".into(), true)),
+            cache_archive: None,
+            in_place: false,
+        };
+        assert!(pass
+            .fully_refreshed_installs(&[], &BTreeSet::new())
+            .contains(&purl));
+        assert!(pass
+            .fully_refreshed_installs(&[prebuild], &BTreeSet::new())
+            .is_empty());
+        assert!(pass
+            .fully_refreshed_installs(&[], &BTreeSet::from([purl]))
+            .is_empty());
+    }
 
     #[tokio::test]
     #[serial_test::serial]
