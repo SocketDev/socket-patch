@@ -5953,15 +5953,13 @@ mod tests {
         );
     }
 
-    async fn tracked_store_expansion(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    async fn tracked_store_expansion<const N: usize>(
+        mut groups: [Vec<PathBuf>; N],
+    ) -> ([Vec<PathBuf>; N], Vec<PathBuf>) {
         run_walk(move || {
             let mut variants = PeerVariants::default();
-            let mut expanded = paths;
-            variants.expand(
-                crate::utils::repo_root::ReadScope::Workspace,
-                [&mut expanded],
-            );
-            (expanded, variants.scans)
+            variants.expand(crate::utils::repo_root::ReadScope::Workspace, &mut groups);
+            (groups, variants.scans)
         })
         .await
     }
@@ -7580,7 +7578,7 @@ mod tests {
             .unwrap();
         let paths: Vec<_> = found[&purl].iter().map(|pkg| pkg.path.clone()).collect();
         assert_eq!(paths.len(), peers.len());
-        let (expanded, scans) = tracked_store_expansion(paths.clone()).await;
+        let ([expanded], scans) = tracked_store_expansion([paths.clone()]).await;
         assert_eq!(
             expanded, paths,
             "all original copies and their order survive"
@@ -7634,9 +7632,19 @@ mod tests {
             ("pkg:npm/bar@2.0.0".to_string(), vec![newer.clone()]),
             ("pkg:gem/bar@1.0.0".to_string(), vec![bar.clone()]),
         ]);
+        // Different releases and a qualified PURL share one enumeration.
+        let npm = [
+            "pkg:npm/foo@1.0.0",
+            "pkg:npm/bar@1.0.0",
+            "pkg:npm/bar@1.0.0?x=y",
+            "pkg:npm/bar@2.0.0",
+        ];
+        let (expanded, scans) = tracked_store_expansion(npm.map(|purl| copies[purl].clone())).await;
+        assert_eq!(scans, [store]);
         let found =
             with_manifest_peer_variants(crate::utils::repo_root::ReadScope::Workspace, copies)
                 .await;
+        assert_eq!(expanded, npm.map(|purl| found[purl].clone()));
         assert_eq!(found["pkg:npm/foo@1.0.0"], [foo]);
         assert_eq!(found["pkg:npm/bar@1.0.0"], [bar.clone(), alias]);
         assert_eq!(found["pkg:npm/bar@1.0.0?x=y"], found["pkg:npm/bar@1.0.0"]);
@@ -7707,7 +7715,7 @@ mod tests {
         link_dir(&inputs[0], &linked_alias);
         inputs.push(linked_alias);
 
-        let (expanded, scans) = tracked_store_expansion(inputs.clone()).await;
+        let ([expanded], scans) = tracked_store_expansion([inputs.clone()]).await;
         assert_eq!(&expanded[..inputs.len()], inputs);
         assert_eq!(
             expanded.len(),
