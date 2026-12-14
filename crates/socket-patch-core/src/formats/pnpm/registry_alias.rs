@@ -1233,6 +1233,28 @@ mod tests {
     }
 
     #[test]
+    fn pin_refuses_both_plain_and_routed_keys_for_one_release() {
+        let text = "lockfileVersion: '9.0'\n\npackages:\n\n  leaf@1.0.0:\n    \
+                    resolution: {integrity: sha512-A}\n\n  leaf@socket-12345678:1.0.0:\n    \
+                    resolution: {integrity: sha512-B}\n\nsnapshots:\n\n  leaf@1.0.0: {}\n\n  \
+                    leaf@socket-12345678:1.0.0: {}\n";
+        let mut lock = OverrideLock::parse(text, &Owned::default()).unwrap();
+        let pin = AliasPin {
+            name: "leaf",
+            version: "1.0.0",
+            alias: "socket-12345678",
+            integrity: "sha512-C",
+            tarball: "https://patch.test/leaf.tgz",
+        };
+        let refusal = lock.pin(&pin).unwrap_err();
+        assert_eq!(
+            refusal,
+            "locks leaf@1.0.0 under more than one `packages:` key"
+        );
+        assert_eq!(lock.render(), None);
+    }
+
+    #[test]
     fn peer_rewriting_preserves_longer_versions_and_nested_groups() {
         let rewrite = peer_rewriter("p", "1.0.0", "socket-12345678:1.0.0");
         assert_eq!(rewrite("v(p@1.0.01)(p@1.0.0-beta)"), None);

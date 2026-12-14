@@ -11589,6 +11589,30 @@ snapshots:
         .await;
     }
 
+    #[tokio::test]
+    async fn a_late_importer_refusal_discards_every_legacy_alias_rename() {
+        let legacy = |text: String| {
+            text.replace(IS_NUMBER_ALIAS, &format!("socket-patch-{IS_NUMBER_UUID}"))
+                .replace(LEFT_PAD_ALIAS, &format!("socket-patch-{FIXTURE_UUID}"))
+        };
+        let lock = legacy(two_package_routed_lock());
+        let mut project = pnpm12_project(&lock);
+        project.insert_text(PNPM_WORKSPACE_REL, legacy(two_package_routed_workspace()));
+        let grants = [is_number_candidate(true), left_pad_registry_candidate()];
+        let converted = registry_rewrite(&project, &grants).await;
+        assert_eq!(
+            lock_of(&converted),
+            Some(two_package_routed_lock().as_str())
+        );
+
+        // is-number moves first. Only the second rename lacks a specifier.
+        let missing = format!("        specifier: socket-patch-{FIXTURE_UUID}:1.3.0\n");
+        project.insert_text("pnpm-lock.yaml", lock.replace(&missing, ""));
+        let refused = registry_rewrite(&project, &grants).await;
+        assert_eq!(lock_of(&refused), None);
+        assert!(edits_of(&refused, "pnpm-lock.yaml").is_empty());
+    }
+
     /// A registry per patch named by the whole UUID, with the override
     /// value `<alias>:<version>` and the lock keyed by that registry.
     #[tokio::test]
