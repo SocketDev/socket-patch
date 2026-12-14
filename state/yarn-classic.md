@@ -1,10 +1,10 @@
 [agent] Progress ledger for the scheduled Yarn classic (1.x) bug-hunt routine (label pm:yarn-classic).
 
-Last run: 2026-12-12 (run 54), main `c93ae85` (v5.2.0 + 47 commits incl. #2632 stale verdict vs lockfiles below --cwd, #2636 BOM package.json, #2595 apply without superseded/vendored record files), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #2511 and #2341 (both still reproduce on `c93ae85`), #691 (`agent:needs-human`). #2625 (enhancement, not bughunt) is open too.
+Last run: 2026-12-14 (run 55), main `c93ae85` (unchanged since run 54; v5.2.0 + 47 commits), release v5.2.0, newest yarn classic 1.22.22 (no 1.x release since). Open `pm:yarn-classic` bughunt issues: #2511 and #2341 (both reproduced on `c93ae85` in run 54), #691 (`agent:needs-human`). #2625 (enhancement, not bughunt) is open too.
 
 ## Coverage matrix
 
-H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = agent (`scan --mode agent`, then `apply` after each fresh install; `setup` was removed in v5). Every cell runs: install, scan, fresh-checkout `yarn install --frozen-lockfile` on a cold cache, patched bytes loaded, `vex -O` attests `not_affected` naming `pkg:npm/left-pad@1.3.0`, `rollback`, then another fresh frozen install (unpatched). Local mock patch API (see known-non-bugs "Run-53 harness"). Linux only (probe workflows are switched off). CI's `yarn-classic` legs (1.0.2, 1.6.0, 1.7.0, 1.9.4, 1.10.1, 1.22.22) are green on the 2026-12-10 nightly.
+H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = agent (`scan --mode agent`, then `apply` after each fresh install; `setup` was removed in v5). Every cell runs: install, scan, fresh-checkout `yarn install --frozen-lockfile` on a cold cache, patched bytes loaded, `vex -O` attests `not_affected` naming `pkg:npm/left-pad@1.3.0`, `rollback`, then another fresh frozen install (unpatched). Local mock patch API (see known-non-bugs "Run-55 harness", multi-package). Linux only (probe workflows are switched off). CI's `yarn-classic` legs (1.0.2, 1.6.0, 1.7.0, 1.9.4, 1.10.1, 1.22.22) are green on the 2026-12-14 nightly.
 
 | workflow | H | V | A |
 | --- | --- | --- | --- |
@@ -33,24 +33,25 @@ H = hosted (`scan --mode hosted`), V = vendored (`scan --mode vendored`), A = ag
 | Warm yarn cache (in-place frozen, fresh dir, plain `yarn install`) | pass 1.0.2 / 1.7.0 / 1.10.1 / 1.22.22 (2026-12-10) | pass 1.7.0 / 1.10.1 / 1.22.22 (2026-12-10); 1.0.2 = #2511 | n/a |
 | Lock shapes: no trailing newline (LF / CRLF), `optionalDependencies`, stray `.yarnrc.yml` beside a v1 lock | pass 1.22.22 (2026-12-10) | pass 1.22.22 (2026-12-10) | pass optional / `.yarnrc.yml` 1.22.22 (2026-12-10) |
 | `.yarnrc` `--modules-folder` / `.socket/blob/` legacy folder + `repair --offline` | n/a | n/a | pass 1.22.22 (2026-12-10) |
-| Scoped package (`@isaacs/string-locale-compare`; + CRLF; + `npm:` alias of it) | pass 1.22.22 CRLF, rollback byte-for-byte (2026-12-12); alias beside it: #2341 class | pass 1.22.22 incl. alias, 1.7.0 + `yarn add` re-save (2026-12-12) | pass 1.22.22 incl. alias (2026-12-12) |
+| Scoped package (`@isaacs/string-locale-compare`; + CRLF; + `npm:` alias of it; + `resolutions` plain / `**/`) | pass 1.0.2 / 1.10.1 (2026-12-14), resolutions 1.22.22 (2026-12-14), 1.22.22 CRLF, rollback byte-for-byte (2026-12-12); alias beside it: #2341 class | pass 1.7.0 / 1.10.1, resolutions 1.22.22 (2026-12-14), 1.22.22 incl. alias, 1.7.0 + `yarn add` re-save (2026-12-12) | pass 1.0.2 (2026-12-14), 1.22.22 incl. alias (2026-12-12) |
 | Custom registry `resolved` with a path prefix (Artifactory-style) | pass 1.22.22 (2026-12-12; rollback needs `SOCKET_NPM_REGISTRY`, then byte-for-byte; documented) | pass 1.22.22, rollback byte-for-byte (2026-12-12) | n/a |
 | BOM `package.json` (root + member) | pass 1.22.22 (2026-12-12) | pass 1.22.22 (2026-12-12) | pass 1.22.22 (2026-12-12) |
 | Patched version only nested / `nohoist` / split unmerged blocks for one version | pass 1.22.22 (2026-12-12) | pass 1.22.22 (2026-12-12) | pass nested / nohoist 1.22.22 (2026-12-12) |
 | `.yarnrc --modules-folder` | pass 1.22.22 (2026-12-12; vex reads nm2, refuses tampered bytes) | pass 1.22.22 (2026-12-12; tampered tree warns, attests from artifact by design) | pass 1.22.22 (2026-12-10) |
 | Scoped hosted URL vs `.npmrc` scoped / always-auth tokens | pass 1.0.2 / 1.7.0 / 1.22.22: no registry token sent to the patch host (2026-12-12) | n/a | n/a |
+| Two / three patched packages: one grant `forbidden`; partial `rollback <name>` (+ CRLF+BOM lock) | pass 1.22.22 / 1.7.0 (2026-12-14) | pass 1.22.22 / 1.7.0 / 1.10.1 (2026-12-14) | pass forbidden-grant 1.22.22 (2026-12-14) |
+| #2593 superseded record (agent A, then hosted B): fresh frozen, `apply --check`, `apply`, vex, rollback | pass 1.22.22 / 1.7.0 (2026-12-14) | n/a | (agent side of the same cell) |
 | macOS / Windows | probes off; last results in history (run 31 / 18) | same | same |
 
 ## Backlog
 
 1. #2511 follow-up: if fixed, check the warning/refusal fires for `packageManager: yarn@1.0`–`1.6.x` (incl. `+sha…` suffixes) and for `.yarnrc yarn-path` → a 1.0–1.6 release file, stays silent on 1.7.0+, and that hosted mode is still offered.
 2. #2341 follow-up: when fixed, re-run the git / `file:` / `npm:` alias (incl. scoped alias) shapes beside a pinned entry.
-3. #2593 superseded-record path with yarn: agent record of patch A, then a hosted scan wiring a newer patch B (needs a two-uuid mock), then `apply` / `apply --check` / vex on a fresh frozen install.
-4. Two patched packages in one lock (left-pad + scoped) with one withheld: does vex attest the other? (two-package mock).
-5. `engines.yarn` / `.yarnrc yarn-path` in a workspace member (does the vendored wiring respect a member-level rc?).
-6. Scoped package on yarn 1.0.2 hosted / 1.10.1 vendored; `resolutions` on a scoped name.
-7. `vex --grype-config` with a yarn project (needs grype; generic, low priority).
-8. #691 (`agent:needs-human`): leave it alone unless a maintainer comments.
+3. Two patches of one release offered at once (older + newer uuid in one batch): which one each mode pins, and re-scan when the newer is published later (H→H upgrade, V→V upgrade) with a fresh frozen install.
+4. `engines.yarn` / `.yarnrc yarn-path` in a workspace member (does the vendored wiring respect a member-level rc?).
+5. Superseded record (#2593) in a workspace with the package only in a member, and with a CRLF lock.
+6. `vex --grype-config` with a yarn project (needs grype; generic, low priority).
+7. #691 (`agent:needs-human`): leave it alone unless a maintainer comments.
 
 ## Known non-bugs
 
@@ -60,10 +61,8 @@ Full list: `known-non-bugs/yarn-classic.md` (search it with `git grep`). The one
 - With a mock patch host, hosted pins count as hosted wiring only when `--patch-server-url` names it; rollback otherwise says "Manifest not found".
 - Hosted mode refuses a yarn offline mirror (`redirect_yarn_classic_offline_mirror`) and skips `npm:` alias entries (`redirect_yarn_classic_alias_skipped`); both documented.
 - Agent mode patches yarn-cache copies when `--cache-folder` is a non-hidden dir inside the project; keep harness caches outside the project.
-- npm 7+ `npm install` in a yarn 1 project rewrites yarn.lock, so the frozen install still passes (#1629 context).
-- yarn 1 `workspaces` ignore `!` patterns.
 - Lock / ledger mixed merges fail closed (`vendor --check` / `rollback` exit 1); the remedy loop is the #1072 / #991 class.
 - `yarn upgrade <pkg>` / an exact `yarn add <pkg>@<ver>` re-resolve and drop a hosted or vendored pin. socket-patch fails closed (`vendor --check` exit 1, vex omits).
-- A `resolutions` key that starts with a workspace member name (`"a/left-pad"`) is ignored by yarn 1 but leaves an orphan block; scan pins it and vex names a version nothing installs (harmless).
 - Scans run from a hoisted workspace member find nothing ("No packages found", exit 0, vendored included since ~v5.2). That's the one-project model: run from the root.
+- With a mock patch host, `apply`'s `patch_superseded` skip needs `SOCKET_PATCH_SERVER_URL` naming the mock (else hash mismatch). Harness artifact.
 - `vex --json` needs `--output`; `setup` and `scan --apply` were removed in v5 (use `--mode agent` + `apply`).
