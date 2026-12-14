@@ -4826,16 +4826,16 @@ the takeover's commit), is skipped with the refusal code and is reported with
 eject (`vendor` over hosted pins) snapshots every Gradle wiring file before it
 restores, so a failed vendor step rolls the whole build back byte-exact.
 
-The manual snippet reads the Maven registry URL from the Gradle property
-`socketPatchRepo_<patch UUID>` in the user's Gradle home. Neither the JSON warning
-nor the human output includes the grant token.
-
 Refusals write nothing for the dep and are followed by `redirect_gradle_manual_snippet`
 (a per-DSL snippet applying the owned script's rules for this dep: `exclusiveContent`
 for the suffixed version, every request whose selector admits the base rewritten to it
 — by dependency substitution on the strictly / require / prefer constraint, so a
 `prefer`-only rich version is covered, and by `eachDependency` — and every other
-candidate at or below the base rejected; it declares no dependency):
+candidate at or below the base rejected; it declares no dependency).
+
+The snippet reads the Maven grant URL from the Gradle property
+`socketPatchRepo_<patch UUID>` with hyphens replaced by underscores.
+Configuration requires this property. The CLI omits the token from its warning.
 
 | Code | Cause |
 |---|---|

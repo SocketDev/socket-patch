@@ -1858,7 +1858,11 @@ fn gradle_hosted_pasted_snippet_not_attested() {
     assert!(!snippet.contains("<redacted>"));
     std::fs::write(
         c.home.join("gradle.properties"),
-        format!("socketPatchRepo_{UUID}={}\n", HOSTED.prod_index_url()),
+        format!(
+            "socketPatchRepo_{}={}\n",
+            UUID.replace('-', "_"),
+            HOSTED.prod_index_url()
+        ),
     )
     .unwrap();
     let build = c.proj.join("build.gradle");
@@ -1872,6 +1876,7 @@ fn gradle_hosted_pasted_snippet_not_attested() {
 
 /// The code of the fallback snippet a refusal printed.
 fn snippet_code(json: &serde_json::Value) -> String {
+    assert!(!json.to_string().contains(TOKEN));
     let detail = json["warnings"]
         .as_array()
         .into_iter()
@@ -2012,7 +2017,11 @@ fn fallback_case(dsl: Dsl, kind: Request) {
     assert!(!snippet.contains("<redacted>"));
     std::fs::write(
         c.home.join("gradle.properties"),
-        format!("socketPatchRepo_{UUID}={}\n", HOSTED.prod_index_url()),
+        format!(
+            "socketPatchRepo_{}={}\n",
+            UUID.replace('-', "_"),
+            HOSTED.prod_index_url()
+        ),
     )
     .unwrap();
     let build = c.proj.join(dsl.build_file());
