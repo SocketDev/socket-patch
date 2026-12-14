@@ -3792,6 +3792,8 @@ pub(crate) async fn rollback_patches_inner(
         .collect();
     not_installed.sort();
 
+    use socket_patch_core::patch::apply::is_valid_blob_hash;
+
     // `--dry-run`: verification needs real blob content for an accurate
     // preview, but the preview must not leave new files in the committable
     // `.socket/blobs` (a wet run's sweep would have removed them) — so stage
@@ -3812,8 +3814,10 @@ pub(crate) async fn rollback_patches_inner(
         let staged_path = stage.path().to_path_buf();
         for patch in gate_manifest.patches.values() {
             for info in patch.files.values() {
-                if info.before_hash.is_empty() {
-                    continue; // created-by-patch marker: no blob to read
+                // Neither a created-file sentinel nor an invalid hash
+                // names a blob. The gate below reports needed bad hashes.
+                if !is_valid_blob_hash(&info.before_hash) {
+                    continue;
                 }
                 let src = blobs_path.join(&info.before_hash);
                 let dst = staged_path.join(&info.before_hash);
@@ -3898,6 +3902,35 @@ pub(crate) async fn rollback_patches_inner(
             }
         }
     }
+    // A malformed name cannot be fetched, even online. Only report the
+    // packages that need these specific blobs and stop before downloading.
+    if missing_blobs.iter().any(|hash| !is_valid_blob_hash(hash)) {
+        if !common.json {
+            eprintln!(
+                "Error: invalid beforeHash. Restore the patch manifest before retrying rollback."
+            );
+        }
+        missing_blobs.retain(|hash| !is_valid_blob_hash(hash));
+        let mut results = missing_blob_abort_results(
+            &gate_manifest,
+            &missing_blobs,
+            &all_packages,
+            |hash| {
+                format!("Invalid beforeHash {hash:?} (expected 64 hex characters). Restore the patch manifest before retrying rollback.")
+            },
+        );
+        results.retain(|result| blob_gated_purls.contains(&result.package_key));
+        return Ok(RollbackOutcome {
+            success: false,
+            results,
+            vendored_skipped,
+            not_installed,
+            narrowed_out: Vec::new(),
+            aborted: true,
+            warnings: Vec::new(),
+            superseded: Vec::new(),
+        });
+    }
     if !missing_blobs.is_empty() {
         // Only the packages that genuinely need a missing blob enter the
         // synthesized abort envelope — a gated sibling file that happens to
@@ -3969,7 +4002,9 @@ pub(crate) async fn rollback_patches_inner(
         // abort the run over a blob nothing will read.
         let mut still_missing: HashSet<String> = HashSet::new();
         for hash in &missing_blobs {
-            if tokio::fs::metadata(blobs_path.join(hash)).await.is_err() {
+            if !is_valid_blob_hash(hash)
+                || tokio::fs::metadata(blobs_path.join(hash)).await.is_err()
+            {
                 still_missing.insert(hash.clone());
             }
         }

@@ -3,9 +3,9 @@ use std::path::Path;
 
 use crate::manifest::schema::PatchManifest;
 
-/// The patched content that apply and repair need. A deletion has an
-/// empty `afterHash` and no blob. Leave nonempty names for the cache to
-/// validate, including malformed ones.
+/// Collect content references for the blob cache. An empty `afterHash`
+/// names no blob. Each backend decides whether it supports deletions.
+/// Leave nonempty names for the cache to validate, including malformed ones.
 pub fn get_after_hash_blobs(manifest: &PatchManifest) -> HashSet<String> {
     let mut blobs = HashSet::new();
 
