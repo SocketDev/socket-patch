@@ -661,6 +661,12 @@ async fn unwired_check_failure(
     if let Some(diag) = discovery.pnpm_tarball_dropped(&entry.uuid) {
         return format!("wiring incomplete: {}", diag.detail);
     }
+    // A pnpm lock still names the artifact in an entry whose resolution
+    // map the lock grammar refuses: unread is not removed, so the prune
+    // is not the remedy (#2551).
+    if let Some(diag) = discovery.pnpm_resolution_unread(&entry.uuid) {
+        return format!("wiring incomplete: {}", diag.detail);
+    }
     // Only the npm-family and Python extractors record every lock entry
     // (`resolved_elsewhere`), so only there does "no lock resolves it"
     // prove the dependency is gone rather than unreadable.
@@ -3381,7 +3387,6 @@ async fn record_vendor_entry(
     detached: bool,
     record: &PatchRecord,
 ) -> (bool, Vec<StaleArtifact>) {
-    let candidate = candidate.to_string();
     entry.detached = detached;
     // EVERY entry embeds its patch record, not only detached ones, so a
     // checkout whose manifest is gone or was never committed can still
@@ -3404,29 +3409,28 @@ async fn record_vendor_entry(
     // of a fragment only when its own run found it unwired, so whichever
     // has one has the true one), it leaves the ledger and its copy is
     // swept.
-    let replaced = replaced_gem_entries(&state.entries, &candidate, &entry);
-    let prevs: Vec<VendorEntry> = std::iter::once(&candidate)
-        .chain(&replaced)
-        .filter_map(|key| state.entries.get(key).cloned())
-        .collect();
-    for prev in &prevs {
-        vendor::carry_forward_wiring(prev, &mut entry);
+    let key = candidate.to_owned();
+    let replaced = replaced_gem_entries(&state.entries, candidate, &entry);
+    for old_key in std::iter::once(&key).chain(&replaced) {
+        if let Some(prev) = state.entries.get(old_key) {
+            vendor::carry_forward_wiring(prev, &mut entry);
+        }
     }
     let new_uuid = entry.uuid.clone();
     // Persist per-package so a crash mid-run leaves a ledger that matches
     // what's already wired (under a group commit this lands in the run's
     // captured state, committed with the wiring it describes).
-    let key = candidate.clone();
-    if let Err(e) = save_state_shared(&common.cwd, state, move |s| {
-        for replaced in &replaced {
-            s.entries.remove(replaced);
-        }
-        s.entries.insert(key, entry);
+    // Keep the displaced entries for the sweep in the same order as the
+    // carry-forward, without cloning their wiring and file inventories.
+    let mut prevs = Vec::new();
+    if let Err(e) = save_state_shared(&common.cwd, state, |s| {
+        prevs.extend(s.entries.insert(key, entry));
+        prevs.extend(replaced.iter().filter_map(|key| s.entries.remove(key)));
     })
     .await
     {
         env.record(
-            PatchEvent::new(PatchAction::Failed, candidate.clone())
+            PatchEvent::new(PatchAction::Failed, candidate)
                 .with_error("vendor_state_write_failed", e.to_string()),
         );
         return (true, Vec::new());
@@ -3437,7 +3441,7 @@ async fn record_vendor_entry(
         .into_iter()
         .filter(|prev| prev.uuid != new_uuid && swept.insert(prev.uuid.clone()))
         .map(|prev| StaleArtifact {
-            candidate: candidate.clone(),
+            candidate: candidate.to_owned(),
             prev,
         })
         .collect();
@@ -5657,6 +5661,13 @@ fn print_vendor_closing(
         if gems > for_bazel {
             extra.extend(super::docker_hints::gem_layer_step(&common.cwd));
         }
+        // A gem library's gemspec that lists the files git tracks packs
+        // the committed `.socket/` into the gem it builds, whatever was
+        // vendored there (#2354).
+        extra.extend(super::gemspec_hints::packed_dir_step(
+            &common.cwd,
+            SOCKET_DIR,
+        ));
         if wired_flavors.contains("bun") && common.cwd.join("bun.lockb").exists() {
             extra.push(
                 "For binary Bun workspaces, also commit the workspace members' \
@@ -6501,33 +6512,21 @@ pub(crate) async fn run_vendor_gc(
                 out.dropped_reverted.push(purl);
                 continue;
             }
-            let entry = state.entries.get(&purl).cloned().expect("listed above");
-            let mut outcome = dispatch_revert_one(&entry, &common.cwd, false).await;
+            let entry = state.entries.get(&purl).expect("listed above");
+            let mut outcome = dispatch_revert_one(entry, &common.cwd, false).await;
             // The patch left the manifest while the package stays locked:
             // the restored lock pins the version the vendored build is
             // installed as, which pip, PDM, uv and Pipenv keep (#477), and a
             // patched gem archive in Bundler's cache installs again (#1594).
-            if outcome.success && !outcome.kept_artifact {
-                crate::commands::pypi_reinstall::push_vendor_advisory(
-                    &common.cwd,
-                    &purl,
-                    entry.flavor.as_deref(),
-                    &entry
-                        .wiring
-                        .iter()
-                        .map(|w| w.file.clone())
-                        .collect::<Vec<_>>(),
-                    &mut outcome.warnings,
-                )
-                .await;
-            }
-            if outcome.success && (!outcome.kept_artifact || outcome.kept_for_residual_reference())
+            if outcome.success
+                && (!outcome.kept_artifact
+                    || KeepCause::of(&purl, &outcome) == KeepCause::GemReference)
             {
-                crate::commands::vendored_backend::push_gem_stale_cache(
-                    &common.cwd,
-                    &entry.ecosystem,
-                    &entry.base_purl,
-                    common.offline,
+                crate::commands::vendored_backend::push_revert_advisories(
+                    common,
+                    &purl,
+                    entry,
+                    false,
                     &mut outcome.warnings,
                 )
                 .await;
@@ -6550,32 +6549,30 @@ pub(crate) async fn run_vendor_gc(
     // (a) left it, before (b) reverts anything: a revert rewrites locks,
     // and the entries still to judge must not see a half-pruned state.
     let mut manifest_dirty = false;
-    let candidates: Vec<String> = state
+    let mut candidates = state
         .entries
         .iter()
         .filter(|(purl, entry)| {
             ecosystem_in_scope(common, &entry.ecosystem) && !handled_by_a.contains(*purl)
         })
-        .map(|(purl, _)| purl.clone())
-        .collect();
+        .peekable();
     let mut unused: Vec<String> = Vec::new();
-    if !candidates.is_empty() {
+    if candidates.peek().is_some() {
         let discovery = crate::commands::discover_wiring(common, &common.cwd).await;
-        for purl in candidates {
-            let entry = state.entries.get(&purl).expect("listed above");
+        for (purl, entry) in candidates {
             // In use, or cannot determine — keep.
             if discovery.vendor_entry_in_use(&common.cwd, entry).await == Some(false) {
-                unused.push(purl);
+                unused.push(purl.clone());
             }
         }
     }
     for purl in unused {
-        let entry = state.entries.get(&purl).cloned().expect("listed above");
         if dry_run {
             out.unused_reverted.push(purl);
             continue;
         }
-        let outcome = dispatch_revert_one(&entry, &common.cwd, false).await;
+        let entry = state.entries.get(&purl).expect("listed above");
+        let outcome = dispatch_revert_one(entry, &common.cwd, false).await;
         out.take_advisories(&outcome);
         // A kept artifact, same gate as (a) — and the purl's manifest
         // records must survive too: pruning them would make the next
@@ -6584,14 +6581,14 @@ pub(crate) async fn run_vendor_gc(
         if out.note_unreclaimed(&purl, &outcome) {
             continue;
         }
-        state.entries.remove(&purl);
-        ledger_dirty = true;
         if let Some(m) = manifest.as_mut() {
-            for k in unused_vendored_manifest_keys(&m.patches, &purl, &entry) {
+            for k in unused_vendored_manifest_keys(&m.patches, &purl, entry) {
                 m.patches.remove(&k);
                 manifest_dirty = true;
             }
         }
+        state.entries.remove(&purl);
+        ledger_dirty = true;
         out.unused_reverted.push(purl);
     }
 

@@ -121,11 +121,15 @@ impl Takeover {
             return Ok(out);
         }
         let mut refused: Vec<String> = Vec::new();
+        let lookup = vendor_state
+            .as_ref()
+            .ok()
+            .map(|s| socket_patch_core::vendor::entry_lookup(&s.entries));
         for candidate in candidates.iter() {
             let purl = &candidate.purl;
-            let entry = vendor_state.as_ref().ok().and_then(|s| {
-                socket_patch_core::vendor::lookup_entry(&s.entries, strip_purl_qualifiers(purl))
-            });
+            let entry = lookup
+                .as_ref()
+                .and_then(|find| find(strip_purl_qualifiers(purl)));
             if !takeover::in_reach(purl, entry) {
                 continue;
             }

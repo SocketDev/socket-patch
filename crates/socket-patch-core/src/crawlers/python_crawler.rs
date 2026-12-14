@@ -37,27 +37,32 @@ pub fn find_python_command_with(runner: &dyn CommandRunner) -> Option<&'static s
 // PEP 503 name canonicalization
 // ---------------------------------------------------------------------------
 
+/// Common PEP 503 names that need no case or separator folding.
+pub(crate) fn is_canonical_pypi_name(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.as_bytes().windows(2).any(|pair| pair == b"--")
+}
+
 /// Canonicalize a Python package name per PEP 503.
 ///
 /// Lowercases, trims, and replaces runs of `[-_.]` with a single `-`.
 pub(crate) fn canonicalize_pypi_name(name: &str) -> String {
-    let trimmed = name.trim().to_lowercase();
-    let mut result = String::with_capacity(trimmed.len());
-    let mut in_separator_run = false;
-
-    for ch in trimmed.chars() {
-        if ch == '-' || ch == '_' || ch == '.' {
-            if !in_separator_run {
+    let name = name.trim();
+    // Fold ASCII while copying. Unicode lowercasing can depend on the
+    // surrounding characters, so keep the whole-string operation there.
+    let lower = (!name.is_ascii()).then(|| name.to_lowercase());
+    let name = lower.as_deref().unwrap_or(name);
+    let mut result = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !result.ends_with('-') {
                 result.push('-');
-                in_separator_run = true;
             }
-            // else: skip consecutive separators
         } else {
-            in_separator_run = false;
-            result.push(ch);
+            result.push(ch.to_ascii_lowercase());
         }
     }
-
     result
 }
 
@@ -8066,6 +8071,7 @@ G=
     #[test]
     fn test_canonicalize_pypi_name_trim() {
         assert_eq!(canonicalize_pypi_name("  requests  "), "requests");
+        assert_eq!(canonicalize_pypi_name(" ΣΟΣ._ABC "), "σος-abc");
     }
 
     // `find_by_purls` delegates purl parsing to the shared

@@ -679,30 +679,7 @@ pub fn carry_forward_wiring(prev: &VendorEntry, entry: &mut VendorEntry) {
         entry.artifact.file_inventory = prev.artifact.file_inventory.clone();
     }
 
-    for rec in &mut entry.wiring {
-        if rec.action == WiringAction::Rewritten && rec.original.is_none() {
-            let mut candidates = prev
-                .wiring
-                .iter()
-                .filter(|p| wiring_surface_matches(p, rec));
-            if rec.kind == "bun_lock_package" && !prev.wiring.iter().any(|p| p.kind == rec.kind) {
-                rec.original = migrated_bun_original(prev, rec);
-            } else if let Some(prev_rec) = candidates.next() {
-                // Multiple equal binary resolutions can have different
-                // registry originals. Renumbered IDs cannot disambiguate
-                // them, so do not attach a guessed restore payload.
-                if rec.kind == "bun_lockb_package"
-                    && candidates.any(|p| match (&p.original, &prev_rec.original) {
-                        (Some(a), Some(b)) => !binary_snapshot_identity_matches(a, b),
-                        (a, b) => a != b,
-                    })
-                {
-                    continue;
-                }
-                rec.original = prev_rec.original.clone();
-            }
-        }
-    }
+    fill_wiring_originals(prev, &mut entry.wiring);
 
     if let Some(prev_meta) = prev.pnpm.as_ref() {
         match entry.pnpm.as_mut() {
@@ -721,15 +698,67 @@ pub fn carry_forward_wiring(prev: &VendorEntry, entry: &mut VendorEntry) {
         return;
     }
 
-    for prev_rec in &prev.wiring {
-        let present = entry
-            .wiring
-            .iter()
-            .any(|r| wiring_surface_matches(prev_rec, r));
-        if !present {
-            entry.wiring.push(prev_rec.clone());
+    // Preserve ledger order. Each appended record also counts as current
+    // for subsequent matches, including Bun's predecessor resolution.
+    let mut present: HashSet<_> = entry
+        .wiring
+        .iter()
+        .filter_map(WiringRecord::predecessor)
+        .collect();
+    let mut missing = Vec::new();
+    for rec in &prev.wiring {
+        if rec.surface().is_some_and(|key| present.contains(&key)) {
+            continue;
+        }
+        if let Some(key) = rec.predecessor() {
+            present.insert(key);
+        }
+        missing.push(rec);
+    }
+    entry.wiring.extend(missing.into_iter().cloned());
+}
+
+fn fill_wiring_originals(prev: &VendorEntry, current: &mut [WiringRecord]) {
+    let originals = std::cell::LazyCell::new(|| wiring_originals(&prev.wiring));
+    let had_bun_text = prev.wiring.iter().any(|r| r.kind == "bun_lock_package");
+    for rec in current {
+        if rec.action != WiringAction::Rewritten || rec.original.is_some() {
+            continue;
+        }
+        if rec.kind == "bun_lock_package" && !had_bun_text {
+            rec.original = migrated_bun_original(prev, rec);
+        } else if let Some(surface) = rec.predecessor() {
+            rec.original = originals.get(&surface).copied().flatten().cloned();
         }
     }
+}
+
+/// A widely used package may have thousands of referring lock entries.
+/// Keep the first original for each surface, including an absent one.
+fn wiring_originals(
+    wiring: &[WiringRecord],
+) -> HashMap<WiringSurface<'_>, Option<&serde_json::Value>> {
+    let mut originals: HashMap<_, Option<&serde_json::Value>> =
+        HashMap::with_capacity(wiring.len());
+    for rec in wiring {
+        let Some(surface) = rec.surface() else {
+            continue;
+        };
+        originals
+            .entry(surface)
+            .and_modify(|first| {
+                // Equal binary resolutions can have different registry
+                // originals. A renumbered ID cannot disambiguate them.
+                if rec.kind == "bun_lockb_package" {
+                    let id = first.and_then(binary_identity);
+                    if id.is_none() || id != rec.original.as_ref().and_then(binary_identity) {
+                        *first = None;
+                    }
+                }
+            })
+            .or_insert(rec.original.as_ref());
+    }
+    originals
 }
 
 /// The pre-vendor original of a `bun.lock` record that re-pinned a tuple
@@ -749,44 +778,61 @@ fn migrated_bun_original(prev: &VendorEntry, current: &WiringRecord) -> Option<s
         .then_some(serde_json::Value::String(first))
 }
 
-/// Binary IDs are offsets into Bun's package array and may change after an
-/// installer re-save. Match the predecessor's semantic resolution instead.
-fn wiring_surface_matches(previous: &WiringRecord, current: &WiringRecord) -> bool {
-    // A cargo entry has ONE `[patch.crates-io]` surface wherever it lives:
-    // the pre-v5 `.cargo/config*` record and the v5 `Cargo.toml` record (or
-    // a manifest record under another key) are the same wiring, so a
-    // migrated entry never carries the retired config record forward.
-    if previous.kind == "cargo_patch_entry" && current.kind == "cargo_patch_entry" {
-        return true;
-    }
-    if previous.file != current.file || previous.kind != current.kind {
-        return false;
-    }
-    if current.kind == "bun_lockb_package" {
-        return match (&previous.new, &current.new) {
-            (Some(previous), Some(current)) => binary_snapshot_identity_matches(
-                previous,
-                current.get("previous").unwrap_or(current),
+#[derive(PartialEq, Eq, Hash)]
+enum WiringSurface<'a> {
+    Fragment(&'a str, &'a str, Option<super::path::WiringKey<'a>>),
+    CargoPatch,
+    BunBinary(&'a str, BinaryIdentity<'a>),
+}
+
+impl WiringRecord {
+    fn surface(&self) -> Option<WiringSurface<'_>> {
+        Some(match self.kind.as_str() {
+            // A Cargo patch in the old config and its replacement in
+            // Cargo.toml are the same surface, even under another key.
+            "cargo_patch_entry" => WiringSurface::CargoPatch,
+            "bun_lockb_package" => {
+                WiringSurface::BunBinary(&self.file, binary_identity(self.new.as_ref()?)?)
+            }
+            kind => WiringSurface::Fragment(
+                &self.file,
+                kind,
+                self.key.as_deref().map(super::path::wiring_key),
             ),
-            _ => false,
-        };
+        })
     }
-    match (previous.key.as_deref(), current.key.as_deref()) {
-        (Some(a), Some(b)) => super::path::wiring_key_matches(a, b),
-        (a, b) => a == b,
+
+    /// Binary IDs are offsets into Bun's package array and may change after
+    /// an installer re-save. Match the predecessor's semantic resolution.
+    fn predecessor(&self) -> Option<WiringSurface<'_>> {
+        if self.kind == "bun_lockb_package" {
+            if let Some(previous) = self.new.as_ref()?.get("previous") {
+                return Some(WiringSurface::BunBinary(
+                    &self.file,
+                    binary_identity(previous)?,
+                ));
+            }
+        }
+        self.surface()
     }
 }
 
-fn binary_snapshot_identity_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    // Require the mandatory identity fields; a corrupt snapshot with missing
-    // fields must not accidentally compare equal to another corrupt record.
-    a.get("name").and_then(serde_json::Value::as_str).is_some()
-        && a.get("resolution")
-            .and_then(serde_json::Value::as_str)
-            .is_some()
-        && ["name", "version", "resolution", "integrity"]
-            .iter()
-            .all(|key| a.get(key) == b.get(key))
+#[derive(PartialEq, Eq, Hash)]
+struct BinaryIdentity<'a> {
+    name: &'a str,
+    resolution: &'a str,
+    version: Option<&'a serde_json::Value>,
+    integrity: Option<&'a serde_json::Value>,
+}
+
+/// Corrupt snapshots missing a mandatory field must never match each other.
+fn binary_identity(value: &serde_json::Value) -> Option<BinaryIdentity<'_>> {
+    Some(BinaryIdentity {
+        name: value.get("name")?.as_str()?,
+        resolution: value.get("resolution")?.as_str()?,
+        version: value.get("version"),
+        integrity: value.get("integrity"),
+    })
 }
 
 /// The ledger entry addressable as `purl`: the exact map key first, then
@@ -801,6 +847,43 @@ pub fn lookup_entry<'a>(
     purl: &str,
 ) -> Option<&'a VendorEntry> {
     lookup_entry_kv(entries, purl).map(|(_, entry)| entry)
+}
+
+/// Repeated [`lookup_entry`] calls on one immutable ledger. Exact keys
+/// always win. Build the alternate spellings only on the first miss.
+pub fn entry_lookup<'a>(
+    entries: &'a HashMap<String, VendorEntry>,
+) -> impl Fn(&str) -> Option<&'a VendorEntry> + 'a {
+    let aliases = std::sync::LazyLock::new(move || {
+        let mut index = HashMap::with_capacity(entries.len());
+        for (key, entry) in entries {
+            let mut insert = |purl: &str| {
+                let first = index
+                    .entry(PurlKey::qualified(purl))
+                    .or_insert((key, entry));
+                // Match lookup_entry_kv's smallest raw key on collisions,
+                // including one entry's key against another's base PURL.
+                if key < first.0 {
+                    *first = (key, entry);
+                }
+            };
+            insert(key);
+            if key != &entry.base_purl {
+                insert(&entry.base_purl);
+            }
+        }
+        index
+    });
+    move |purl| {
+        if entries.is_empty() {
+            return None;
+        }
+        entries.get(purl).or_else(|| {
+            aliases
+                .get(&PurlKey::qualified(purl))
+                .map(|(_, entry)| *entry)
+        })
+    }
 }
 
 /// [`lookup_entry`], keeping the ledger key the entry is filed under.
@@ -998,7 +1081,11 @@ pub async fn save_state(project_root: &Path, state: &VendorState) -> std::io::Re
     if !state.entries.is_empty() {
         // Inside a group-committed run the ledger is held as a value and
         // rendered once, at the commit (or when something reads its bytes).
-        if crate::utils::group_commit::capture_value(&path, Arc::new(state.clone()), render_state) {
+        if crate::utils::group_commit::capture_value(
+            &path,
+            || Arc::new(state.clone()),
+            render_state,
+        ) {
             return Ok(());
         }
         return write_json_ledger(&path, &ledger_value(state)?).await;
@@ -1045,27 +1132,39 @@ pub async fn save_state_shared(
     save_state(project_root, state).await
 }
 
-/// The ledger's on-disk JSON: a whole-file wiring record's `new` is
-/// stored as a version-2 edit of its `original` (see
-/// `super::ledger_snapshots`); a ledger without one keeps its version-1
-/// form.
-fn ledger_value(state: &VendorState) -> std::io::Result<serde_json::Value> {
+/// Serialize ordinary wiring straight from the typed ledger. Only whole-file
+/// records need a mutable JSON tree for redaction and version-2 snapshot edits.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum OnDiskLedger<'a> {
+    Plain(std::borrow::Cow<'a, VendorState>),
+    Prepared(serde_json::Value),
+}
+
+fn ledger_value(state: &VendorState) -> std::io::Result<OnDiskLedger<'_>> {
     // A package wired this run beside one that created a shared scaffold
     // records `false`; persist the shared flags so a later run's revert
     // order cannot matter.
-    let mut ledger = if state.scaffold_flags_shared() {
-        serde_json::to_value(state)
-    } else {
-        let mut shared = state.clone();
-        shared.share_scaffold_flags();
-        serde_json::to_value(&shared)
+    let mut state = std::borrow::Cow::Borrowed(state);
+    if !state.scaffold_flags_shared() {
+        state.to_mut().share_scaffold_flags();
     }
-    .map_err(std::io::Error::other)?;
+    // Check the records themselves, including short NuGet configs and
+    // records filed under a different ecosystem in an older ledger.
+    let whole_file = state
+        .entries
+        .values()
+        .flat_map(|e| &e.wiring)
+        .any(|r| super::ledger_snapshots::WHOLE_FILE_KINDS.contains(&r.kind.as_str()));
+    if !whole_file {
+        return Ok(OnDiskLedger::Plain(state));
+    }
+    let mut ledger = serde_json::to_value(state).map_err(std::io::Error::other)?;
     // The ledger is committed: no credential of a recorded `nuget.config`
     // goes to disk, whichever build recorded it.
     super::nuget_feed::redact_ledger(&mut ledger);
     super::ledger_snapshots::encode(&mut ledger);
-    Ok(ledger)
+    Ok(OnDiskLedger::Prepared(ledger))
 }
 
 /// The bytes [`write_json_ledger`] writes for a captured ledger.
@@ -1854,6 +1953,10 @@ mod tests {
         state
             .entries
             .insert("pkg:npm/lodash@4.17.21".into(), sample_entry());
+        assert!(matches!(
+            ledger_value(&state).unwrap(),
+            OnDiskLedger::Plain(std::borrow::Cow::Borrowed(_))
+        ));
         save_state(tmp.path(), &state).await.unwrap();
         let mut expected = serde_json::to_vec_pretty(&state).unwrap();
         expected.push(b'\n');
@@ -1873,6 +1976,23 @@ mod tests {
         bytes.push(b'\n');
         std::fs::write(tmp.path().join(VENDOR_STATE_REL), &bytes).unwrap();
         assert_eq!(load_state(tmp.path()).await.unwrap(), legacy);
+    }
+
+    #[test]
+    fn even_a_short_nuget_record_in_an_unrelated_entry_is_redacted() {
+        let mut entry = sample_entry();
+        let mut config = entry.wiring[0].clone();
+        config.kind = super::super::nuget_feed::CONFIG_SOURCE_WIRING_KIND.into();
+        config.file = "nuget.config".into();
+        config.original = Some(serde_json::json!(
+            r#"<configuration><packageSourceCredentials><feed><add key="ClearTextPassword" value="test-secret" /></feed></packageSourceCredentials></configuration>"#
+        ));
+        entry.wiring.push(config);
+        let mut state = VendorState::new();
+        state.entries.insert(entry.base_purl.clone(), entry);
+        let json = serde_json::to_string(&ledger_value(&state).unwrap()).unwrap();
+        assert!(!json.contains("test-secret"));
+        assert!(json.contains("socket-patch:redacted"));
     }
 
     fn composer_entry(base_purl: &str) -> VendorEntry {
@@ -1916,6 +2036,28 @@ mod tests {
         let npm_keys = npm.purl_keys();
         assert!(purl_keys_cover(&npm_keys, "pkg:npm/lodash@4.17.21?x=y"));
         assert!(!purl_keys_cover(&npm_keys, "pkg:npm/lodash@4.17.21.0"));
+    }
+
+    #[test]
+    fn repeated_lookup_preserves_exact_keys_and_orders_alias_collisions() {
+        let first = "pkg:pypi/Some_Pkg@1?artifact_id=wheel";
+        let second = "pkg:pypi/some-pkg@1";
+        let entries = HashMap::from([first, second].map(|key| {
+            let mut entry = sample_entry();
+            entry.base_purl = crate::utils::purl::strip_purl_qualifiers(key).into();
+            (key.to_owned(), entry)
+        }));
+        let lookup = entry_lookup(&entries);
+        for (purl, expected) in [
+            ("pkg:pypi/some.pkg@1", Some(first)),
+            (second, Some(second)),
+            ("pkg:pypi/some-pkg@1?artifact_id=wheel", Some(first)),
+            ("pkg:pypi/some-pkg@1?artifact_id=sdist", None),
+            ("pkg:pypi/some-pkg@2", None),
+        ] {
+            assert_eq!(lookup(purl), expected.map(|k| &entries[k]), "{purl}");
+            assert_eq!(lookup(purl), lookup_entry(&entries, purl));
+        }
     }
 
     /// `lookup_entry_kv` finds a composer entry filed under another spelling
@@ -2424,6 +2566,29 @@ mod tests {
     }
 
     #[test]
+    fn carry_forward_keeps_first_original_and_appends_missing_records_in_order() {
+        let mut prev = sample_entry();
+        let mut first = prev.wiring[0].clone();
+        first.original = None;
+        let mut other = first.clone();
+        other.file = "npm-shrinkwrap.json".into();
+        let mut last = first.clone();
+        last.key = Some("node_modules/parent/node_modules/lodash".into());
+        prev.wiring = vec![
+            other.clone(),
+            first.clone(),
+            prev.wiring[0].clone(),
+            last.clone(),
+            other.clone(),
+        ];
+
+        let mut current = sample_entry();
+        current.wiring = vec![first.clone()];
+        carry_forward_wiring(&prev, &mut current);
+        assert_eq!(current.wiring, [first, other, last]);
+    }
+
+    #[test]
     fn binary_carry_forward_preserves_original_after_id_reordering_and_supersede() {
         let snapshot = |name: &str, resolution: &str| {
             serde_json::json!({
@@ -2459,6 +2624,18 @@ mod tests {
             assert_eq!(current.wiring[0].original, Some(original.clone()));
             assert_eq!(current.wiring[0].key.as_deref(), Some("7"));
         }
+
+        // Renumbered IDs cannot resolve conflicting registry originals.
+        let mut previous = sample_entry();
+        previous.wiring = vec![
+            record("1", Some(original.clone()), old.clone()),
+            record("2", Some(snapshot("minimist", "another")), old.clone()),
+        ];
+        let mut current = sample_entry();
+        current.wiring = vec![record("7", None, old.clone())];
+        carry_forward_wiring(&previous, &mut current);
+        assert_eq!(current.wiring.len(), 1);
+        assert!(current.wiring[0].original.is_none());
 
         // Reusing the same numeric ID for another package must never copy
         // that package's registry snapshot into the current record.

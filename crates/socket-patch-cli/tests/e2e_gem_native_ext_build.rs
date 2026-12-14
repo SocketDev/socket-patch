@@ -2942,6 +2942,233 @@ fn a_platform_copy_takes_its_own_platforms_record_alone() {
     );
 }
 
+/// The precompiled copy of [`fake_precompiled_gem`], patched through the
+/// ruby gem's record (`extra`: what that record lists beside the C
+/// source), after the manifest gained the record of the copy's own
+/// platform, which brings the C source and both prebuilt binaries: the
+/// state a scan leaves on the day the platform gem's patch is published.
+/// Returns the fixture, the stand-in Ruby and the `vendor` tree as it was
+/// installed.
+#[cfg(unix)]
+#[allow(clippy::type_complexity)]
+fn precompiled_copy_under_both_records(
+    extra: &[RecordFile<'_>],
+    case: &str,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    FakeRuby,
+    Vec<(String, Vec<u8>)>,
+) {
+    let (tmp, proj, gem_dir) = fake_precompiled_gem(true);
+    let socket = proj.join(".socket");
+    let ruby_key = format!("{PURL}?platform=ruby");
+    let own_key = format!("{PURL}?platform=x86_64-linux");
+    let (c1, c2) = (c_source(1), c_source(2));
+    // Day 1: the patch service offers the ruby gem's patch alone.
+    let mut entries: Vec<RecordFile<'_>> = vec![(C_KEY, Some(&c1), &c2)];
+    entries.extend_from_slice(extra);
+    write_record(&socket, &ruby_key, &entries);
+    let ruby = FakeRuby::new();
+    ruby.serve_source_gem(&c_source(1));
+    let installed = walk_files(&proj.join("vendor"));
+    let (code, stdout, stderr) = ruby.run(&proj, &["apply", "--json", "--offline"], &[]);
+    assert_eq!(code, 0, "{case}: day 1 apply:\n{stdout}\n{stderr}");
+    let (code, stdout, _) = ruby.run(&proj, &["apply", "--check", "--json"], &[]);
+    assert_eq!(code, 0, "{case}: day 1 check: {stdout}");
+    assert!(
+        vex_attests(|args| ruby.run(&proj, args, &[])),
+        "{case}: day 1 vex attests"
+    );
+    assert_eq!(
+        std::fs::read_to_string(gem_dir.join("lib/sp_native/3.4/sp_native.so")).unwrap(),
+        built_from(&c2),
+        "{case}: day 1 leaves a build of the source gem"
+    );
+
+    // A project that only ever ran `apply` stores no before blob of the
+    // ruby gem's record: none is read for it.
+    let _ = std::fs::remove_file(socket.join("blobs").join(git_sha256(BASE_PATCH.as_bytes())));
+
+    // Day 2: the platform gem's patch is published, and a scan records it
+    // beside the ruby gem's.
+    let (p33, p34) = (prebuilt("3.3"), prebuilt("3.4"));
+    let own: [RecordFile<'_>; 3] = [
+        (C_KEY, Some(&c1), &c2),
+        ("lib/sp_native/3.3/sp_native.so", Some(&p33), OWN_PATCHED_33),
+        ("lib/sp_native/3.4/sp_native.so", Some(&p34), OWN_PATCHED_34),
+    ];
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(socket.join("manifest.json")).unwrap())
+            .unwrap();
+    let mut files = serde_json::Map::new();
+    for (key, before, after) in &own {
+        let before = before.unwrap();
+        write_blob(&socket, &git_sha256(before.as_bytes()), before.as_bytes());
+        write_blob(&socket, &git_sha256(after.as_bytes()), after.as_bytes());
+        files.insert(
+            key.to_string(),
+            serde_json::json!({
+                "beforeHash": git_sha256(before.as_bytes()),
+                "afterHash": git_sha256(after.as_bytes()),
+            }),
+        );
+    }
+    let mut record = manifest["patches"][&ruby_key].clone();
+    record["uuid"] = serde_json::json!("29962996-2996-4996-8996-299629962996");
+    record["files"] = serde_json::Value::Object(files);
+    manifest["patches"][&own_key] = record;
+    std::fs::write(
+        socket.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    (tmp, proj, gem_dir, ruby, installed)
+}
+
+const OWN_PATCHED_33: &str = "\x7fELF patched for 3.3";
+const OWN_PATCHED_34: &str = "\x7fELF patched for 3.4";
+
+/// What the ruby gem's record lists beside the C source: the three shapes
+/// of #2512 (nothing, a build input the precompiled copy does not hold
+/// plus one the patch adds, an added one alone), and a Ruby file of the
+/// copy that the platform record does not list.
+#[cfg(unix)]
+fn ruby_record_extras() -> [(&'static str, Vec<RecordFile<'static>>); 4] {
+    let changed: RecordFile<'static> =
+        ("patches/0001-base.patch", Some(BASE_PATCH), "base, fixed\n");
+    let added: RecordFile<'static> = ("patches/0100-CVE-test.patch", None, "the fix\n");
+    let ruby_file: RecordFile<'static> = (
+        "lib/sp_native.rb",
+        Some(LIB_RB),
+        "require \"sp_native/sp_native\"\n# patched\n",
+    );
+    [
+        ("the C source alone", vec![]),
+        (
+            "a build input the copy lacks, and an added one",
+            vec![changed, added],
+        ),
+        ("an added build input alone", vec![added]),
+        (
+            "a Ruby file the platform record does not list",
+            vec![changed, ruby_file],
+        ),
+    ]
+}
+
+/// A precompiled copy patched through the ruby gem's record holds a build
+/// of the source gem. Once the manifest holds the record of the copy's own
+/// platform, `apply` undoes what the ruby gem's record did to the copy
+/// (the prebuilt binary back, the build inputs it wrote removed) and
+/// applies the platform record whole, whatever the ruby gem's record
+/// listed beside the C source (#2512). A dry run says so and writes
+/// nothing; `apply --check` and `vex` then attest the copy, and `rollback`
+/// gives it back as it was installed.
+#[cfg(unix)]
+#[test]
+fn a_platform_record_is_applied_over_the_build_of_the_ruby_gems_record() {
+    for (case, extra) in ruby_record_extras() {
+        let (_tmp, proj, gem_dir, ruby, installed) =
+            precompiled_copy_under_both_records(&extra, case);
+        let run = |args: &[&str]| ruby.run(&proj, args, &[]);
+        let own_key = format!("{PURL}?platform=x86_64-linux");
+        let day_1 = walk_files(&proj.join("vendor"));
+        let calls = ruby.calls().len();
+
+        let (code, stdout, stderr) = run(&["apply", "--json", "--offline", "--dry-run"]);
+        assert_eq!(code, 0, "{case}: day 2 dry run:\n{stdout}\n{stderr}");
+        assert_tree(&proj.join("vendor"), &day_1, "a dry run writes nothing");
+        // Until `apply` runs, the platform record is not applied: the copy
+        // still ships the unpatched binary of the other Ruby.
+        let (code, stdout, _) = run(&["apply", "--check", "--json"]);
+        assert_eq!(code, 1, "{case}: day 2 check before apply: {stdout}");
+
+        let (code, stdout, stderr) = run(&["apply", "--json", "--offline"]);
+        assert_eq!(code, 0, "{case}: day 2 apply:\n{stdout}\n{stderr}");
+        let envelope = parse_json_envelope(&stdout);
+        let events = envelope["events"].as_array().cloned().unwrap_or_default();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["purl"] == own_key.as_str() && e["action"] == "applied"),
+            "{case}: the platform record is applied: {stdout}"
+        );
+        // The copy as the patched platform gem ships it: the record's three
+        // files, and nothing the ruby gem's record left.
+        let rel = |file: &str| {
+            let gem = gem_dir.strip_prefix(proj.join("vendor")).unwrap();
+            gem.join(file).to_string_lossy().replace('\\', "/")
+        };
+        let mut expected = installed.clone();
+        for (file, content) in [
+            (C_KEY, c_source(2)),
+            ("lib/sp_native/3.3/sp_native.so", OWN_PATCHED_33.to_string()),
+            ("lib/sp_native/3.4/sp_native.so", OWN_PATCHED_34.to_string()),
+        ] {
+            expected = tree_with(&expected, &rel(file), content.as_bytes());
+        }
+        assert_eq!(
+            tree_diff(&expected, &walk_files(&proj.join("vendor"))),
+            Vec::<String>::new(),
+            "{case}: the copy holds the platform record's files alone"
+        );
+        assert_eq!(ruby.calls().len(), calls, "{case}: no Ruby ran on day 2");
+
+        let (code, stdout, _) = run(&["apply", "--check", "--json"]);
+        assert_eq!(code, 0, "{case}: day 2 check: {stdout}");
+        assert!(vex_attests(run), "{case}: day 2 vex attests");
+        let (code, stdout, stderr) = run(&["apply", "--json", "--offline"]);
+        assert_eq!(code, 0, "{case}: a second apply:\n{stdout}\n{stderr}");
+
+        let (code, stdout, stderr) = run(&["rollback", "--json", "--offline"]);
+        assert_eq!(code, 0, "{case}: rollback:\n{stdout}\n{stderr}");
+        assert_eq!(
+            tree_diff(&installed, &walk_files(&proj.join("vendor"))),
+            Vec::<String>::new(),
+            "{case}: rollback gives the copy back as it was installed"
+        );
+    }
+}
+
+/// The same copy, rolled back before any `apply` ran on it under both
+/// records: `rollback` undoes the ruby gem's record there and gives the
+/// copy back as it was installed (#2512).
+#[cfg(unix)]
+#[test]
+fn a_rollback_under_both_records_undoes_the_build_of_the_ruby_gems_record() {
+    for (case, extra) in ruby_record_extras() {
+        let (_tmp, proj, _gem_dir, ruby, installed) =
+            precompiled_copy_under_both_records(&extra, case);
+        let run = |args: &[&str]| ruby.run(&proj, args, &[]);
+        let day_1 = walk_files(&proj.join("vendor"));
+
+        let (code, stdout, stderr) = run(&["rollback", "--json", "--offline", "--dry-run"]);
+        assert_eq!(code, 0, "{case}: dry run:\n{stdout}\n{stderr}");
+        assert_tree(&proj.join("vendor"), &day_1, "a dry run writes nothing");
+
+        let (code, stdout, stderr) = run(&["rollback", "--json", "--offline"]);
+        assert_eq!(code, 0, "{case}: rollback:\n{stdout}\n{stderr}");
+        // The platform record is reported with the files the run restored,
+        // the binary under the build among them.
+        let envelope = parse_json_envelope(&stdout);
+        let own_key = format!("{PURL}?platform=x86_64-linux");
+        let event = common::envelope::event_for(&envelope, &own_key);
+        assert_eq!(event["action"], "rolledBack", "{case}: {stdout}");
+        assert_eq!(
+            event_files(event),
+            [C_KEY, "lib/sp_native/3.4/sp_native.so"],
+            "{case}: {stdout}"
+        );
+        assert_eq!(
+            tree_diff(&installed, &walk_files(&proj.join("vendor"))),
+            Vec::<String>::new(),
+            "{case}: rollback gives the copy back as it was installed"
+        );
+    }
+}
+
 /// A gem RubyGems built, with its archive still in the home's `cache/`
 /// (where RubyGems and Bundler leave it), is rebuilt from that archive in
 /// a stage: no network, the installed gemspec is not loaded, and the copy
