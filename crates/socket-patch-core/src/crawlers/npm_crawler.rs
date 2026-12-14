@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use super::pnpm_layout::MODULES_YAML as PNPM_MODULES_YAML;
-use super::types::{CrawledPackage, CrawlerOptions};
+use super::types::{CrawledPackage, CrawlerOptions, Ecosystem};
 use super::walk_pool::{par_map, run_walk};
 use crate::formats::yarn::classic_rc;
 use crate::patch::path_safety;
@@ -5765,13 +5765,16 @@ pub async fn with_manifest_peer_variants(
     scope: crate::utils::repo_root::ReadScope,
     mut copies: HashMap<String, Vec<PathBuf>>,
 ) -> HashMap<String, Vec<PathBuf>> {
-    if !copies.keys().any(|purl| purl.starts_with("pkg:npm/")) {
+    if !copies
+        .keys()
+        .any(|purl| Ecosystem::from_purl(purl) == Some(Ecosystem::Npm))
+    {
         return copies;
     }
     run_walk(move || {
         let npm = copies
             .iter_mut()
-            .filter(|(purl, _)| purl.starts_with("pkg:npm/"))
+            .filter(|(purl, _)| Ecosystem::from_purl(purl) == Some(Ecosystem::Npm))
             .map(|(_, paths)| paths);
         PeerVariants::default().expand(scope, npm);
         copies
