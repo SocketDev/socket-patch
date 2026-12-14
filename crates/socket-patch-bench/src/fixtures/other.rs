@@ -12,7 +12,7 @@ use serde_json::json;
 use super::gen::{self, Rng, Tree};
 use super::npm::view_json;
 use super::pypi::pretty4;
-use super::{fixture, Fixture, Size, PATCH_HOST};
+use super::{fixture, Fixture, NoticeScope, Size, PATCH_HOST};
 use crate::mock::PatchSpec;
 
 /// A generic package of a non-npm ecosystem.
@@ -214,7 +214,10 @@ pub fn build_gem(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
         })
         .collect();
     let mut f = fixture(gems.len(), patches, &["Gemfile", "Gemfile.lock"], &[]);
-    f.expect.rewrite_notice = Some(("redirect_gem_install_refreshed", f.patches.len()));
+    f.expect.rewrite_notice = Some((
+        "redirect_gem_install_refreshed",
+        NoticeScope::Packages(f.patches.iter().map(|p| p.purl.clone()).collect()),
+    ));
     f.files = files;
     Ok(f)
 }
@@ -858,7 +861,10 @@ pub fn build_maven(t: &mut Tree, size: Size) -> std::io::Result<Fixture> {
         &[],
     );
     // Each suffixed pin restricts its repository to that version.
-    f.expect.rewrite_notice = Some(("redirect_maven_repository_filter_enabled", 1));
+    f.expect.rewrite_notice = Some((
+        "redirect_maven_repository_filter_enabled",
+        NoticeScope::Project,
+    ));
     f.expect.rewritten.extend(
         f.patches
             .iter()

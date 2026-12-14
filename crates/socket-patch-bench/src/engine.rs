@@ -7,7 +7,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::fixtures::{Fixture, PATCH_HOST};
+use crate::fixtures::{Expect, Fixture, NoticeScope, PATCH_HOST};
 use crate::mock::{Catalog, MockApi, Stats};
 use crate::report::{BinaryResult, Sample, ScenarioResult};
 use crate::scenarios::{Auth, Kind, Scenario};
@@ -260,14 +260,59 @@ fn replace_in_json(v: &mut Value, from: &str, to: &str) {
     }
 }
 
-fn warning_codes(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|w| w["code"].as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+fn validate_warnings(v: &Value, e: &Expect, kind: Kind) -> Result<Vec<String>, String> {
+    // Pre-v5 binaries nest hosted warnings under redirect.
+    let warnings = [&v["warnings"], &v["redirect"]["warnings"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten();
+    let mut codes = Vec::new();
+    let mut notices = Vec::new();
+    for warning in warnings {
+        let Some(code) = warning["code"].as_str() else {
+            continue;
+        };
+        if e.rewrite_notice
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == code)
+        {
+            notices.push(warning["detail"].as_str().unwrap_or_default());
+        } else if !e.allowed_warnings.contains(&code) {
+            return Err(format!("unexpected warning: {warning}"));
+        }
+        codes.push(code.to_owned());
+    }
+    if let Some((code, scope)) = &e.rewrite_notice {
+        let want = match scope {
+            _ if kind == Kind::Rescan => 0,
+            NoticeScope::Project => 1,
+            NoticeScope::Packages(keys) => keys.len(),
+        };
+        if notices.len() != want {
+            return Err(format!(
+                "{code}: got {} notices, want {want}",
+                notices.len()
+            ));
+        }
+        // Two notices for the same package cannot cover a missing one.
+        if let NoticeScope::Packages(keys) = scope {
+            let mut missing: std::collections::BTreeSet<_> =
+                keys.iter().map(String::as_str).collect();
+            for detail in notices {
+                if !detail
+                    .split_whitespace()
+                    .any(|word| missing.remove(word.trim_end_matches(':')))
+                {
+                    return Err(format!(
+                        "{code}: duplicate or unexpected package in {detail:?}"
+                    ));
+                }
+            }
+        }
+    }
+    codes.sort();
+    codes.dedup();
+    Ok(codes)
 }
 
 // The base and head binaries may straddle the v5 JSON envelope change
@@ -403,29 +448,8 @@ fn validate(
             return Err(format!("{field}: got {got}, want {want}"));
         }
     }
-    let mut codes = warning_codes(&v["warnings"]);
+    let codes = validate_warnings(&v, e, kind)?;
     let redirect = &v["redirect"];
-    // Pre-v5 binaries nest the hosted warnings under `redirect`.
-    codes.extend(warning_codes(&redirect["warnings"]));
-    if let Some((code, count)) = e.rewrite_notice {
-        let want = if kind == Kind::Rescan { 0 } else { count };
-        let got = codes.iter().filter(|c| *c == code).count();
-        if got != want {
-            return Err(format!("{code}: got {got} notices, want {want}"));
-        }
-    }
-    let unexpected: Vec<&String> = codes
-        .iter()
-        .filter(|c| e.rewrite_notice.is_none_or(|(code, _)| *c != code))
-        .filter(|c| !e.allowed_warnings.contains(&c.as_str()))
-        .collect();
-    if !unexpected.is_empty() {
-        return Err(format!(
-            "unexpected warnings {unexpected:?}: {}",
-            serde_json::to_string(&v["warnings"]).unwrap_or_default()
-                + &serde_json::to_string(&redirect["warnings"]).unwrap_or_default()
-        ));
-    }
     let skipped = hosted_skips(&v);
     if !skipped.is_empty() {
         return Err(format!(
@@ -477,8 +501,6 @@ fn validate(
             }
         }
     }
-    codes.sort();
-    codes.dedup();
     Ok(codes)
 }
 
@@ -619,4 +641,45 @@ pub fn run_scenario(
         binaries: results,
         comparison: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rewrite_notices_cover_each_package_only_on_the_first_scan() {
+        let expect = Expect {
+            rewrite_notice: Some((
+                "refresh",
+                NoticeScope::Packages(vec!["pkg:gem/a@1".into(), "pkg:gem/b@2".into()]),
+            )),
+            ..Expect::default()
+        };
+        let a = json!({"code": "refresh", "detail": "pkg:gem/a@1: replaced the install"});
+        let b = json!({"code": "refresh", "detail": "pkg:gem/b@2: replaced the install"});
+        for v in [
+            json!({"warnings": [a,b]}),
+            json!({"redirect": {"warnings": [b,a]}}),
+        ] {
+            assert_eq!(
+                validate_warnings(&v, &expect, Kind::Hosted).unwrap(),
+                ["refresh"]
+            );
+            assert!(validate_warnings(&v, &expect, Kind::Rescan).is_err());
+        }
+        for warnings in [
+            json!([]),
+            json!([a]),
+            json!([a, a]),
+            json!([a, b, a]),
+            json!([a,b,{"code":"unexpected"}]),
+        ] {
+            assert!(
+                validate_warnings(&json!({"warnings":warnings}), &expect, Kind::Hosted).is_err()
+            );
+        }
+        assert!(validate_warnings(&json!({}), &expect, Kind::Rescan).is_ok());
+    }
 }

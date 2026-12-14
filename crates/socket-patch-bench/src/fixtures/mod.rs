@@ -37,6 +37,14 @@ impl Size {
     }
 }
 
+/// A rewrite may report one notice for the project or one per package.
+/// Package keys are the identifiers printed in each notice's detail.
+#[derive(Debug, Clone)]
+pub enum NoticeScope {
+    Project,
+    Packages(Vec<String>),
+}
+
 /// What a correct scan of a fixture reports.
 #[derive(Debug, Clone, Default)]
 pub struct Expect {
@@ -51,9 +59,9 @@ pub struct Expect {
     /// Warning codes a correct run may emit (`redirect.warnings[].code`,
     /// top-level `warnings[].code`). Any other code fails the run.
     pub allowed_warnings: Vec<&'static str>,
-    /// A notice that must appear this many times on the first scan and
+    /// A notice that must cover its scope on the first scan and
     /// disappear on a rescan (e.g. one refresh per patched gem).
-    pub rewrite_notice: Option<(&'static str, usize)>,
+    pub rewrite_notice: Option<(&'static str, NoticeScope)>,
     /// `lockfileOnlyPackages` on a rescan, when the first scan's install
     /// cleanup removes installed copies (vlt drops the patched store
     /// entries so the next install fetches the patch).
@@ -337,6 +345,71 @@ mod tests {
                     pm.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bundler_serves_the_gem_and_installed_file_it_advertises() {
+        use sha2::Digest as _;
+        use std::io::Read as _;
+
+        fn member(bytes: &[u8], name: &str) -> Vec<u8> {
+            let mut archive = tar::Archive::new(bytes);
+            let mut data = Vec::new();
+            archive
+                .entries()
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.path().unwrap() == std::path::Path::new(name))
+                .unwrap()
+                .read_to_end(&mut data)
+                .unwrap();
+            data
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = other::build_gem(
+            &mut gen::Tree::new(tmp.path()).unwrap(),
+            Size::scaled(20, 3, 1.0),
+        )
+        .unwrap();
+        assert_eq!(fixture.files.len(), 3);
+        for patch in &fixture.patches {
+            let registry = &patch.reference["registryOverride"];
+            let index = registry["indexUrl"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(PATCH_HOST)
+                .unwrap();
+            let ids = &registry["identifiers"];
+            let name = ids["name"].as_str().unwrap();
+            let version = ids["version"].as_str().unwrap();
+            let url = format!("{index}gems/{name}-{version}.gem");
+            let (_, gem, _) = fixture
+                .files
+                .iter()
+                .find(|(path, _, _)| *path == url)
+                .unwrap();
+            let digest = hex::encode(sha2::Sha256::digest(gem));
+            assert_eq!(ids["gemChecksumSha256"], digest);
+            assert_eq!(
+                patch.reference["artifacts"][0]["integrity"]["sha256"],
+                digest
+            );
+            let compressed = member(gem, "data.tar.gz");
+            let mut tar = Vec::new();
+            flate2::read::GzDecoder::new(compressed.as_slice())
+                .read_to_end(&mut tar)
+                .unwrap();
+            let file = format!("lib/{}.rb", name.replace('-', "_"));
+            let contents = member(&tar, &file);
+            let mut hash = sha2::Sha256::new();
+            hash.update(format!("blob {}\0", contents.len()));
+            hash.update(&contents);
+            assert_eq!(
+                patch.view["files"][format!("package/{file}")]["afterHash"],
+                hex::encode(hash.finalize())
+            );
         }
     }
 
