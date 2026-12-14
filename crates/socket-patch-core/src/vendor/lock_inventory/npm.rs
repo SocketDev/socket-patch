@@ -256,6 +256,17 @@ fn npm_lock_nodes(doc: &Value) -> impl Iterator<Item = NpmLockNode<'_>> {
         .map(|entry| entry.node)
 }
 
+/// The copies a dependency bundles, located by their `packages` key or
+/// v1 dependency chain. Keep flat keys borrowed as in the install walk.
+#[allow(dead_code, reason = "Used by bundled-copy lock resolution in #2656")]
+fn npm_lock_bundled_nodes(
+    doc: &Value,
+) -> impl IntoIterator<Item = (Cow<'_, str>, NpmLockNode<'_>)> {
+    npm_install_entries(doc)
+        .filter(|entry| entry.bundled)
+        .map(|entry| (entry.location, entry.node))
+}
+
 /// The non-bundled nodes of a v2 lock's legacy mirror. Discovery
 /// compares the tree npm 6 installs against the refs in `packages`.
 pub(crate) fn npm_lock_legacy_mirror_nodes(doc: &Value) -> impl Iterator<Item = NpmLockNode<'_>> {
@@ -743,18 +754,22 @@ mod tests {
             names(npm_lock_nodes(&doc)),
             ["@scope/pkg", "t~x", "left-pad", "host", "g"]
         );
-        fn located(doc: &Value, bundled: bool) -> Vec<(String, &str)> {
-            npm_install_entries(doc)
-                .filter(|entry| entry.bundled == bundled)
-                .map(|entry| (entry.location.into_owned(), entry.node.name))
+        let nested = npm_install_entries(&doc)
+            .filter(|entry| !entry.bundled)
+            .nth(1)
+            .unwrap();
+        assert_eq!(
+            (nested.location.as_ref(), nested.node.name),
+            ("node_modules/@scope/pkg/node_modules/t~x", "t~x")
+        );
+        fn bundled(doc: &Value) -> Vec<(Cow<'_, str>, &str)> {
+            npm_lock_bundled_nodes(doc)
+                .into_iter()
+                .map(|(location, node)| (location, node.name))
                 .collect()
         }
         assert_eq!(
-            located(&doc, false)[1],
-            ("node_modules/@scope/pkg/node_modules/t~x".into(), "t~x")
-        );
-        assert_eq!(
-            located(&doc, true),
+            bundled(&doc),
             [("node_modules/host/node_modules/inner".into(), "inner")]
         );
         // The v2 mirror npm 6 reads: alias decoded, bundled copy skipped.
@@ -773,7 +788,7 @@ mod tests {
             names(npm_lock_nodes(&v1)),
             ["@scope/pkg", "t~x", "left-pad", "host"]
         );
-        assert_eq!(located(&v1, true), [("host > inner".into(), "inner")]);
+        assert_eq!(bundled(&v1), [("host > inner".into(), "inner")]);
         assert!(npm_lock_legacy_mirror_nodes(&v1).next().is_none());
     }
 
