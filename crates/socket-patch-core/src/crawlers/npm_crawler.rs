@@ -407,31 +407,34 @@ pub async fn read_package_json(pkg_json_path: &Path) -> Option<(String, String)>
     let content = crate::utils::fs::read_regular_to_string(pkg_json_path)
         .await
         .ok()?;
-    parse_package_json_identity(&content)
+    parse_package_json_identity(&content).ok().flatten()
 }
 
 /// Blocking twin of [`read_package_json`] for the walks that run whole on
 /// the blocking pool: the same FIFO-safe `read_regular_to_string_sync`
 /// open and the same parse.
 fn read_package_json_sync(pkg_json_path: &Path) -> Option<(String, String)> {
-    let content = crate::utils::fs::read_regular_to_string_sync(pkg_json_path).ok()?;
+    try_read_package_json_sync(pkg_json_path).ok().flatten()
+}
+
+/// Keep a failed open or a truncated document distinct from a manifest
+/// without a package identity for the resolver's second pass.
+fn try_read_package_json_sync(pkg_json_path: &Path) -> std::io::Result<Option<(String, String)>> {
+    let content = crate::utils::fs::read_regular_to_string_sync(pkg_json_path)?;
     parse_package_json_identity(&content)
 }
 
 /// `(name, version)` from package.json text, if both are present and
 /// non-empty.
-fn parse_package_json_identity(content: &str) -> Option<(String, String)> {
+fn parse_package_json_identity(content: &str) -> std::io::Result<Option<(String, String)>> {
     // npm and Node both tolerate a leading UTF-8 BOM in package.json
     // (Windows-authored packages ship them), but serde_json rejects it —
     // a BOM'd install would be invisible to scan and unpatchable.
-    let pkg: PackageJsonPartial =
-        serde_json::from_str(crate::formats::text::strip_bom(content)).ok()?;
-    let name = pkg.name?;
-    let version = pkg.version?;
-    if name.is_empty() || version.is_empty() {
-        return None;
-    }
-    Some((name, version))
+    let pkg: PackageJsonPartial = serde_json::from_str(crate::formats::text::strip_bom(content))?;
+    Ok(pkg
+        .name
+        .zip(pkg.version)
+        .filter(|(name, version)| !name.is_empty() && !version.is_empty()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2539,28 +2542,39 @@ fn relocated_yarn_pnpm_store_sync(
     scope: crate::utils::repo_root::ReadScope,
     nm: &Path,
 ) -> Option<PathBuf> {
-    if nm.file_name() != Some(OsStr::new("node_modules")) || !is_dir_sync(nm) {
+    probe_yarn_pnpm_store(scope, nm, &AtomicBool::default())
+}
+
+fn probe_yarn_pnpm_store(
+    scope: crate::utils::repo_root::ReadScope,
+    nm: &Path,
+    incomplete: &AtomicBool,
+) -> Option<PathBuf> {
+    if nm.file_name() != Some(OsStr::new("node_modules")) || !resolver_dir(nm, incomplete) {
         return None;
     }
     let (abs_project, project) = crate::utils::relpath::ancestors_keeping_spelling(nm.parent()?)
-        .find(|(abs, _)| abs.join("yarn.lock").is_file())?;
+        .find(|(abs, _)| {
+            resolver_probe(abs.join("yarn.lock").metadata(), incomplete)
+                .is_some_and(|m| m.is_file())
+        })?;
     let store = super::pkg_managers::active_yarn_pnpm_store(scope, &abs_project)?;
-    let (Ok(real_store), Ok(real_project)) = (
-        std::fs::canonicalize(store),
-        std::fs::canonicalize(&abs_project),
-    ) else {
-        return None;
-    };
+    let real_store = resolver_probe(std::fs::canonicalize(store), incomplete)?;
+    let real_project = resolver_probe(std::fs::canonicalize(&abs_project), incomplete)?;
     let below = path_below(&real_project, &real_store)?;
     if below == Path::new("node_modules").join(NPM_LINKED_STORE_NAME)
-        || std::fs::canonicalize(nm.join(NPM_LINKED_STORE_NAME)).is_ok_and(|d| d == real_store)
+        || resolver_probe(
+            std::fs::canonicalize(nm.join(NPM_LINKED_STORE_NAME)),
+            incomplete,
+        )
+        .is_some_and(|d| d == real_store)
     {
         return None;
     }
     let mut dir = project;
     for component in below.components() {
         dir.push(component);
-        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        if !resolver_probe(std::fs::symlink_metadata(&dir), incomplete)?.is_dir() {
             return None;
         }
     }
@@ -2587,7 +2601,7 @@ fn relocated_yarn_pnpm_store_sync(
 /// apply and rollback refuse it as shared (see
 /// [`crate::patch::shared_store`]) instead of passing it by.
 fn reachable_pnpm_global_virtual_store_entries_sync(nm: &Path) -> Vec<StoreEntry> {
-    let Some(links) = pnpm_global_virtual_store_of_sync(nm) else {
+    let Some(links) = pnpm_global_virtual_store_of_sync(nm, &AtomicBool::default()) else {
         return Vec::new();
     };
     linked_store_entries(nm, &links)
@@ -2620,16 +2634,22 @@ fn linked_store_entries(nm: &Path, links: &Path) -> Vec<StoreEntry> {
 /// record only names the store; the walk is still seeded from `nm`'s own
 /// links, so a record from some unrelated enclosing project can at worst
 /// let `nm`'s real links into a real global store be followed.
-fn pnpm_global_virtual_store_of_sync(nm: &Path) -> Option<PathBuf> {
+fn pnpm_global_virtual_store_of_sync(nm: &Path, incomplete: &AtomicBool) -> Option<PathBuf> {
     let own = nm.join(PNPM_MODULES_YAML);
-    let modules_yaml = if std::fs::symlink_metadata(&own).is_ok() {
+    let modules_yaml = if resolver_probe(std::fs::symlink_metadata(&own), incomplete).is_some() {
         own
     } else {
-        enclosing_pnpm_modules_yaml_sync(nm)?
+        enclosing_pnpm_modules_yaml_sync(nm, incomplete)?
     };
-    let text = crate::utils::fs::read_regular_to_string_sync(&modules_yaml).ok()?;
+    let text = resolver_probe(
+        crate::utils::fs::read_regular_to_string_sync(&modules_yaml),
+        incomplete,
+    )?;
     let recorded = parse_modules_yaml_virtual_store_dir(&text)?;
-    let links = std::fs::canonicalize(modules_yaml.parent()?.join(recorded)).ok()?;
+    let links = resolver_probe(
+        std::fs::canonicalize(modules_yaml.parent()?.join(recorded)),
+        incomplete,
+    )?;
     crate::patch::shared_store::is_pnpm_global_virtual_store_dir(&links).then_some(links)
 }
 
@@ -2638,18 +2658,18 @@ fn pnpm_global_virtual_store_of_sync(nm: &Path) -> Option<PathBuf> {
 /// importer is resolved to its real path first: under the default
 /// `--cwd .` `nm` is the relative `node_modules`, whose lexical
 /// ancestors never reach the workspace root.
-fn enclosing_pnpm_modules_yaml_sync(nm: &Path) -> Option<PathBuf> {
+fn enclosing_pnpm_modules_yaml_sync(nm: &Path, incomplete: &AtomicBool) -> Option<PathBuf> {
     let parent = nm.parent()?;
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")
     } else {
         parent
     };
-    let importer = std::fs::canonicalize(parent).ok()?;
+    let importer = resolver_probe(std::fs::canonicalize(parent), incomplete)?;
     importer.ancestors().skip(1).find_map(|dir| {
         let candidate = dir.join("node_modules").join(PNPM_MODULES_YAML);
-        std::fs::symlink_metadata(&candidate)
-            .is_ok_and(|m| m.is_file())
+        resolver_probe(std::fs::symlink_metadata(&candidate), incomplete)?
+            .is_file()
             .then_some(candidate)
     })
 }
@@ -3227,6 +3247,22 @@ impl ProbeFilter {
         }
         lower_names.contains(&component.to_ascii_lowercase())
     }
+}
+
+/// An absent optional file or directory is a normal miss. Other failures
+/// leave the walk incomplete even if every directory listing succeeded.
+fn resolver_probe<T>(result: std::io::Result<T>, incomplete: &AtomicBool) -> Option<T> {
+    result
+        .inspect_err(|e| {
+            if !not_there(e) {
+                incomplete.store(true, Ordering::Relaxed);
+            }
+        })
+        .ok()
+}
+
+fn resolver_dir(path: &Path, incomplete: &AtomicBool) -> bool {
+    resolver_probe(path.metadata(), incomplete).is_some_and(|m| m.is_dir())
 }
 
 /// Remember partial reads under both a node_modules and its scopes.
@@ -3929,15 +3965,15 @@ impl NpmCrawler {
         if pending.is_empty() {
             return pending;
         }
-        let mut retry_unresolved = false;
+        let retry_unresolved = AtomicBool::new(false);
         // Each dir is tagged `true` when it is a store entry's
         // `node_modules` (see `StoreKind::classify`).
         let mut level: Vec<(PathBuf, bool)> = vec![(node_modules_path.to_path_buf(), false)];
         let mut visited = HashSet::new();
         // The root's relocated Yarn pnpm-linker store (#859), contributed
         // by the root's visit like a store found there by name.
-        let mut yarn_store =
-            relocated_yarn_pnpm_store_sync(scope, node_modules_path).map(|store| {
+        let mut yarn_store = probe_yarn_pnpm_store(scope, node_modules_path, &retry_unresolved)
+            .map(|store| {
                 NestedNodeModules::StoreEntries(StoreEntry::from_dirs(
                     Self::list_npm_store_entries_sync(&store, false),
                 ))
@@ -3949,7 +3985,8 @@ impl NpmCrawler {
             // Store and importer visits have different link policies, so
             // retain both modes; each resolution pass gets its own set.
             level.retain(|(path, store_entry)| {
-                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                let canonical = resolver_probe(std::fs::canonicalize(path), &retry_unresolved)
+                    .unwrap_or_else(|| path.clone());
                 visited.insert((canonical, *store_entry))
             });
             let mut visits: Vec<ResolverVisit> = par_map(level, |(nm_path, store_entry)| {
@@ -3962,7 +3999,9 @@ impl NpmCrawler {
             }
             let mut next_level: Vec<(PathBuf, bool)> = Vec::new();
             for visit in visits {
-                retry_unresolved |= visit.incomplete;
+                if visit.incomplete {
+                    retry_unresolved.store(true, Ordering::Relaxed);
+                }
                 for (index, pkg_path) in visit.matched {
                     let target = &pending[index];
                     let copies = result.entry(target.purl.clone()).or_default();
@@ -4008,7 +4047,7 @@ impl NpmCrawler {
                                 .into_iter()
                                 .partition(|entry| Self::store_entry_may_hold(entry, filter));
                             // An empty store list can also mean a failed read.
-                            retry_unresolved = true;
+                            retry_unresolved.store(true, Ordering::Relaxed);
                             next_level.extend(probed.into_iter().map(|e| (e.node_modules, true)));
                             // A skipped entry's own package can still
                             // carry a BUNDLED copy of a target that was
@@ -4028,7 +4067,7 @@ impl NpmCrawler {
             }
             level = next_level;
         }
-        if !retry_unresolved {
+        if !retry_unresolved.into_inner() {
             return Vec::new();
         }
         pending.retain(|t| !result.contains_key(&t.purl));
@@ -4080,11 +4119,14 @@ impl NpmCrawler {
                 // (`npm i foo@npm:bar@1.0.0`) puts a different package in
                 // `node_modules/foo`, so matching on version alone would
                 // misidentify it and patch the wrong package's files.
-                read_package_json_sync(&pkg_path.join("package.json"))
-                    .is_some_and(|(found_name, found_version)| {
-                        found_name == target.dir_key && found_version == target.version
-                    })
-                    .then_some((index, pkg_path))
+                resolver_probe(
+                    try_read_package_json_sync(&pkg_path.join("package.json")),
+                    &incomplete,
+                )?
+                .is_some_and(|(found_name, found_version)| {
+                    found_name == target.dir_key && found_version == target.version
+                })
+                .then_some((index, pkg_path))
             })
             .collect();
         // npm's linked store keeps an alias install in an entry named after
@@ -4101,7 +4143,7 @@ impl NpmCrawler {
             nested.extend(own_package_nested_node_modules_sync(&nm_path));
         }
         if gvs_member {
-            if let Some(links) = pnpm_global_virtual_store_of_sync(&nm_path) {
+            if let Some(links) = pnpm_global_virtual_store_of_sync(&nm_path, &incomplete) {
                 nested.push(NestedNodeModules::StoreEntries(linked_store_entries(
                     &nm_path, &links,
                 )));
@@ -4172,8 +4214,11 @@ impl NpmCrawler {
         }
         let mut found = Vec::new();
         for (dir_key, pkg_path) in candidates {
-            let Some((name, version)) = read_package_json_sync(&pkg_path.join("package.json"))
-            else {
+            let Some((name, version)) = resolver_probe(
+                try_read_package_json_sync(&pkg_path.join("package.json")),
+                incomplete,
+            )
+            .flatten() else {
                 continue;
             };
             if name == dir_key {
@@ -4252,12 +4297,12 @@ impl NpmCrawler {
                         && scoped.file_type.is_some_and(|ft| ft.is_dir())
                 })
                 .map(|scoped| entry_path.join(&scoped.name).join("node_modules"))
-                .filter(|nested| is_dir_sync(nested))
+                .filter(|nested| resolver_dir(nested, incomplete))
                 .map(NestedNodeModules::Dir)
                 .collect()
         } else {
             let nested = entry_path.join("node_modules");
-            if is_dir_sync(&nested) {
+            if resolver_dir(&nested, incomplete) {
                 vec![NestedNodeModules::Dir(nested)]
             } else {
                 Vec::new()
@@ -6090,6 +6135,118 @@ mod tests {
         assert_eq!(unresolved().len(), 1);
         std::fs::create_dir_all(nm.join(".pnpm/other@1.0.0/node_modules/other")).unwrap();
         assert_eq!(unresolved().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_package_probe_keeps_the_retry_for_direct_and_alias_installs() {
+        use crate::utils::repo_root::ReadScope;
+        for dir in ["widget", "renamed"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let nm = tmp.path().join("node_modules");
+            let path = nm.join(dir);
+            let manifest = path.join("package.json");
+            // A directory here fails the regular-file read deterministically.
+            std::fs::create_dir_all(&manifest).unwrap();
+            let mut result = HashMap::new();
+            let target = target_of("widget", "1.0.0");
+            let purl = target.purl.clone();
+            let pending = NpmCrawler::resolve_pending_targets(
+                ReadScope::Workspace,
+                &nm,
+                vec![target],
+                &mut result,
+                true,
+            );
+            assert!(result.is_empty());
+            assert_eq!(pending.len(), 1, "{dir}");
+            std::fs::remove_dir(&manifest).unwrap();
+            std::fs::write(&manifest, r#"{"name":"widget","version":"1.0.0"}"#).unwrap();
+            NpmCrawler::resolve_pending_targets(
+                ReadScope::Workspace,
+                &nm,
+                pending,
+                &mut result,
+                false,
+            );
+            assert_eq!(result[&purl][0].path, path);
+        }
+    }
+
+    #[test]
+    fn a_failed_manifest_parse_keeps_the_retry_but_missing_fields_are_still_a_miss() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nm = tmp.path().join("node_modules");
+        std::fs::create_dir_all(nm.join("widget")).unwrap();
+        let manifest = nm.join("widget/package.json");
+        let incomplete = || {
+            NpmCrawler::visit_resolver_dir(nm.clone(), false, &[target_of("widget", "1.0.0")])
+                .incomplete
+        };
+        std::fs::write(&manifest, r#"{"name":"widget"}"#).unwrap();
+        assert!(!incomplete());
+        std::fs::write(&manifest, r#"{"name":"widget","#).unwrap();
+        assert!(incomplete(), "the file was cut off during a rewrite");
+    }
+
+    #[test]
+    fn a_failed_workspace_store_probe_keeps_the_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nm = tmp.path().join("member/node_modules");
+        std::fs::create_dir_all(nm.join("@scope")).unwrap();
+        let record = tmp.path().join("node_modules/.modules.yaml");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let incomplete = || {
+            NpmCrawler::visit_resolver_dir(nm.clone(), false, &[target_of("pkg", "1.0.0")])
+                .incomplete
+        };
+        assert!(!incomplete(), "an absent workspace record is normal");
+        std::fs::write(&record, [0xff]).unwrap();
+        assert!(incomplete(), "the workspace record could not be read");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_direct_link_and_yarn_store_probes_keep_the_retry() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let nm = tmp.path().join("node_modules");
+        std::fs::create_dir_all(&nm).unwrap();
+        let unresolved = || {
+            NpmCrawler::resolve_pending_targets(
+                crate::utils::repo_root::ReadScope::Workspace,
+                &nm,
+                vec![target_of("widget", "1.0.0")],
+                &mut HashMap::new(),
+                true,
+            )
+        };
+        assert!(unresolved().is_empty());
+        // Only the direct probe follows a link. Alias discovery skips it.
+        let link = nm.join("widget");
+        symlink("widget", &link).unwrap();
+        assert_eq!(unresolved().len(), 1);
+        std::fs::remove_file(&link).unwrap();
+        assert!(unresolved().is_empty());
+        symlink("yarn.lock", tmp.path().join("yarn.lock")).unwrap();
+        assert_eq!(unresolved().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_nested_stat_keeps_the_retry_under_both_kinds_of_package() {
+        for dir in ["parent", "@scope/parent"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let nm = tmp.path().join("node_modules");
+            let nested = nm.join(dir).join("node_modules");
+            std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+            let incomplete = || {
+                NpmCrawler::visit_resolver_dir(nm.clone(), false, &[target_of("pkg", "1.0.0")])
+                    .incomplete
+            };
+            assert!(!incomplete(), "an absent nested install is normal");
+            std::os::unix::fs::symlink("node_modules", nested).unwrap();
+            assert!(incomplete(), "stat failed on a symlink loop under {dir}");
+        }
     }
 
     /// A resolver visit records one entry per MATCH, not one probe slot
