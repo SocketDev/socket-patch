@@ -231,15 +231,6 @@ impl Attempt {
             })
     }
 
-    /// Whether the pass brought an installed copy in line with the lock:
-    /// it replaced the copy, or the archive beside one patched in place.
-    pub(crate) fn refreshed_an_install(&self) -> bool {
-        self.refreshed.iter().any(|(_, target)| match target {
-            Target::Installed(_) => true,
-            Target::CacheArchive(path) => self.in_place.contains(path),
-        })
-    }
-
     /// Only a complete refresh can suppress the unwind's reinstall advice.
     fn fully_refreshed_installs(
         &self,
@@ -258,6 +249,15 @@ impl Attempt {
             refreshed.remove(&gem.purl);
         }
         refreshed
+    }
+
+    /// Whether the pass brought an installed copy in line with the lock:
+    /// it replaced the copy, or the archive beside one patched in place.
+    pub(crate) fn refreshed_an_install(&self) -> bool {
+        self.refreshed.iter().any(|(_, target)| match target {
+            Target::Installed(_) => true,
+            Target::CacheArchive(path) => self.in_place.contains(path),
+        })
     }
 }
 
