@@ -946,6 +946,7 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
             )
         });
     let mut restore = UvRestoreSpec::new(recorded_version.as_deref().unwrap_or(&version));
+    let mut relock_warning = None;
     let created_sources_table = entry
         .uv
         .as_ref()
@@ -1044,6 +1045,10 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
             }
             (orig, _) => orig.map(str::to_string),
         };
+        // Computing the desired spelling can detect a mismatch even
+        // when the fragment is gone or already restored. Report only
+        // the requirement that this undo actually puts in the lock.
+        let warning = restore.warning.take();
         let original_text = respelled.as_deref();
         let drifted = |what: &str| {
             VendorWarning::new(
@@ -1063,7 +1068,12 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
             "uv_lock_requires_dev" | "uv_lock_manifest_constraints" => {
                 match revert_array_elements(&lock_text, &rec.kind, new_text, original_text, &probe)
                 {
-                    ArrayRevert::Reverted(t) => lock_text = t,
+                    ArrayRevert::Reverted(t) => {
+                        if t != lock_text {
+                            relock_warning = relock_warning.or(warning);
+                        }
+                        lock_text = t;
+                    }
                     ArrayRevert::Converged => {}
                     ArrayRevert::Drift => {
                         warnings.push(removed(rec).unwrap_or_else(|| drifted("uv.lock")))
@@ -1072,7 +1082,12 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
             }
             "uv_lock_package" | "uv_lock_requires_dist" => {
                 match replace_fragment(&lock_text, new_text, original_text) {
-                    Some(t) => lock_text = t,
+                    Some(t) => {
+                        if t != lock_text {
+                            relock_warning = relock_warning.or(warning);
+                        }
+                        lock_text = t;
+                    }
                     None => {
                         // ALREADY CONVERGED (the LIVENESS CONTRACT,
                         // vendor/mod.rs): the lock already carries the
@@ -1238,7 +1253,12 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
             &pyproject_text,
             &mut restore,
         ) {
-            Ok(t) => lock_text = t,
+            Ok(t) => {
+                if t != lock_text {
+                    relock_warning = relock_warning.or(restore.warning);
+                }
+                lock_text = t;
+            }
             Err(reason) => {
                 drift_kept = true;
                 warnings.push(VendorWarning::new(
@@ -1287,7 +1307,7 @@ pub(super) async fn revert_uv(entry: &VendorEntry, root: &Path, dry_run: bool) -
         }
     }
     if !drift_kept {
-        if let Some(detail) = restore.warning {
+        if let Some(detail) = relock_warning {
             warnings.push(VendorWarning::new(UV_REQUIREMENT_CHANGED, detail));
         }
     }
@@ -8319,6 +8339,44 @@ six = { path = ".socket/vendor/pypi/9f6b2c4e-1d3a-4f6b-8c2d-7e5a9b1c3d5f/six-1.1
         let outcome = revert_uv(&entry, tmp.path(), false).await;
         let reverted = read_pair(tmp.path()).await;
         (outcome, (edited_py, wired_lock), reverted)
+    }
+
+    #[tokio::test]
+    async fn revert_does_not_report_an_excluded_release_for_an_already_restored_lock() {
+        let tmp = write_pair(DIRECT_REGISTRY_PYPROJECT, DIRECT_REGISTRY_LOCK).await;
+        let p = load_uv_project(tmp.path()).await.unwrap();
+        let (wiring, meta, _) = wire_uv(
+            &p,
+            tmp.path(),
+            "six",
+            "1.16.0",
+            REL_WHEEL,
+            WHEEL_NAME,
+            WHEEL_SHA,
+            UUID,
+        )
+        .await
+        .unwrap();
+        let (wired, _) = read_pair(tmp.path()).await;
+        tokio::fs::write(
+            tmp.path().join("pyproject.toml"),
+            wired.replace("six==1.16.0", "six>=1.17"),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(tmp.path().join("uv.lock"), DIRECT_REGISTRY_LOCK)
+            .await
+            .unwrap();
+        let outcome = revert_uv(&entry_for(wiring, meta), tmp.path(), false).await;
+        assert!(outcome.success && !outcome.drift_skipped(), "{outcome:?}");
+        assert!(
+            !outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == UV_REQUIREMENT_CHANGED),
+            "{outcome:?}"
+        );
+        assert_eq!(read_pair(tmp.path()).await.1, DIRECT_REGISTRY_LOCK);
     }
 
     #[tokio::test]

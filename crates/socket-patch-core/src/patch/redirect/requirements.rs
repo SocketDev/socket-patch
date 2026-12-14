@@ -336,13 +336,29 @@ pub(crate) fn rewrite(
                 }
                 RequirementVersion::UserReference { location, .. } => {
                     matched = true;
-                    result.warnings.push(RewriteWarning {
-                        code: "redirect_requirements_direct_reference".into(),
-                        detail: format!(
+                    let detail =
+                        if crate::vendor::lock_inventory::pypi::socket_reference_coords(&location)
+                            .is_some()
+                        {
+                            // A lookalike path is not proof of ownership. The URL
+                            // may also contain a grant in its path.
+                            format!(
+                                "requirements.txt installs {}@{} from an unverified patch URL. \
+                             If you changed patch servers or mirrors, run `socket-patch rollback` \
+                             with the original settings before scanning with the new ones. \
+                             The direct reference was left unchanged.",
+                                dep.name, dep.version
+                            )
+                        } else {
+                            format!(
                             "requirements.txt installs {}@{} from the direct reference {location}; \
                              refusing to overwrite a user-authored source (not rewritten)",
                             dep.name, dep.version
-                        ),
+                        )
+                        };
+                    result.warnings.push(RewriteWarning {
+                        code: "redirect_requirements_direct_reference".into(),
+                        detail,
                     });
                     continue;
                 }
@@ -890,6 +906,21 @@ mod tests {
             assert!(!result.files.contains_key("requirements.txt"));
             assert!(result.confirmed_requirements_uuids.is_empty());
         }
+    }
+
+    #[test]
+    fn requirements_changed_mirror_explains_how_to_move_the_pin_without_exposing_it() {
+        let previous = URL.replace("patch.socket.dev", "example.test/other");
+        let file = format!("requests @ {previous}#sha256={HASH}\n");
+        let result = rewrite_registry_redirect(&input(&file), &[patch()]);
+        assert!(result.files.is_empty() && result.confirmed_requirements_uuids.is_empty());
+        let [warning] = result.warnings.as_slice() else {
+            panic!("missing mirror warning")
+        };
+        assert_eq!(warning.code, "redirect_requirements_direct_reference");
+        assert!(warning.detail.contains("mirror"));
+        assert!(warning.detail.contains("rollback"));
+        assert!(!warning.detail.contains("11111111"));
     }
 
     #[test]

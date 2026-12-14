@@ -1536,6 +1536,25 @@ fn script_declarations(script: &str) -> Option<Vec<(&'static str, String)>> {
     Some(out)
 }
 
+/// Check the release the particular script lock restores, even for
+/// an older entry whose base purl describes a different patch version.
+/// If more than one release was present we cannot pick one by name.
+fn script_registry_version(original: &str, name: &str) -> Option<String> {
+    let doc = lock_document(original).ok()?;
+    let mut versions = doc
+        .get("package")?
+        .as_array_of_tables()?
+        .iter()
+        .filter(|unit| {
+            unit.get("name")
+                .and_then(Item::as_str)
+                .is_some_and(|n| canonicalize_pypi_name(n) == name)
+        })
+        .filter_map(|unit| unit.get("version")?.as_str());
+    let version = versions.next()?;
+    versions.all(|v| v == version).then(|| version.to_string())
+}
+
 pub(super) async fn revert_python_locks(
     entry: &VendorEntry,
     root: &Path,
@@ -1690,39 +1709,41 @@ pub(super) async fn revert_python_locks(
         // NOW, never the recorded one blindly (the script-lock twin of
         // #840).
         let respelled;
-        let mut restore = UvRestoreSpec::new(version);
+        let mut relock_warning = None;
         let original = match (
             record.kind == KIND,
             script_texts.get(record.file.as_str()),
             package_name.as_deref(),
         ) {
-            (true, Some(script), Some(name)) => match respell_script_lock(
-                original,
-                pair_of(&record.file),
-                script,
-                vendored_script(entry, &record.file),
-                name,
-                &mut restore,
-            ) {
-                Ok(text) => {
-                    if let Some(detail) = restore.warning {
-                        relock_warnings.push(VendorWarning::new(UV_REQUIREMENT_CHANGED, detail));
+            (true, Some(script), Some(name)) => {
+                let recorded = script_registry_version(original, name);
+                let mut restore = UvRestoreSpec::new(recorded.as_deref().unwrap_or(version));
+                match respell_script_lock(
+                    original,
+                    pair_of(&record.file),
+                    script,
+                    vendored_script(entry, &record.file),
+                    name,
+                    &mut restore,
+                ) {
+                    Ok(text) => {
+                        relock_warning = restore.warning;
+                        respelled = text;
+                        respelled.as_str()
                     }
-                    respelled = text;
-                    respelled.as_str()
-                }
-                Err(reason) => {
-                    warnings.push(VendorWarning::new(
-                        "vendor_lock_entry_drifted",
-                        format!(
-                            "{} entry for {name} can't be restored to match its script \
+                    Err(reason) => {
+                        warnings.push(VendorWarning::new(
+                            "vendor_lock_entry_drifted",
+                            format!(
+                                "{} entry for {name} can't be restored to match its script \
                              ({reason}); left untouched",
-                            record.file
-                        ),
-                    ));
-                    continue;
+                                record.file
+                            ),
+                        ));
+                        continue;
+                    }
                 }
-            },
+            }
             _ => original,
         };
         let restored = if record.kind == SCRIPT_KIND {
@@ -1766,6 +1787,9 @@ pub(super) async fn revert_python_locks(
             ));
         }
         if restored != live {
+            if let Some(detail) = relock_warning {
+                relock_warnings.push(VendorWarning::new(UV_REQUIREMENT_CHANGED, detail));
+            }
             edits.push((record.file.clone(), live, restored));
         }
     }
@@ -3317,6 +3341,27 @@ mod tests {
     /// spelling of it in the lock is not derivable, so the revert keeps
     /// both files and their recovery state (`vendor_lock_entry_drifted`)
     /// rather than restoring a stale or guessed specifier.
+    #[tokio::test]
+    async fn script_revert_checks_the_version_recorded_in_this_script_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut entry, script, _) = vendor_script_pair(root).await;
+        entry.base_purl = "pkg:pypi/one@2".into();
+        let edited = script.replace("one==1", "one>=2");
+        tokio::fs::write(root.join("job.py"), edited).await.unwrap();
+        let outcome = revert_python_locks(&entry, root, false).await;
+        assert!(outcome.success && !outcome.drift_skipped(), "{outcome:?}");
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.code == UV_REQUIREMENT_CHANGED && w.detail.contains("one==1")),
+            "{outcome:?}"
+        );
+        let lock = std::fs::read_to_string(root.join("job.py.lock")).unwrap();
+        assert!(!lock.contains(">=2"), "{lock}");
+    }
+
     #[tokio::test]
     async fn script_revert_keeps_drift_for_an_underivable_new_requirement() {
         let temp = tempfile::tempdir().unwrap();

@@ -368,6 +368,33 @@ fn selection_policy(
         })
 }
 
+/// A tree listing cannot follow `-r` directives before it has the file
+/// contents. Include common requirements layouts without fetching unrelated
+/// text files across the checkout. The policy reader follows actual includes
+/// only. It still reports any file the host did not supply.
+fn requirements_candidate(rel: &str) -> bool {
+    let Some((stem, extension)) = rel.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(extension, "txt" | "in") {
+        return false;
+    }
+    if let Some((dir, _)) = rel.split_once('/') {
+        return matches!(dir, "requirements" | "requirements.d")
+            && !rel
+                .split('/')
+                .any(|part| EXCLUDED_ROOT_SEGMENTS.contains(&part));
+    }
+    extension == "in"
+        || stem.starts_with("requirements-")
+        || stem.starts_with("requirements.")
+        || stem.ends_with("-requirements")
+        || matches!(
+            stem,
+            "base" | "common" | "dev" | "development" | "prod" | "production" | "test" | "testing"
+        )
+}
+
 /// `selectHostedScanPaths`: roots (detected, or `options.projectRoots`)
 /// that the repo's socket.yml path policy admits, plus the files to stream
 /// for them. Only `blob` entries are files; mode `120000` is a symbolic link
@@ -515,9 +542,13 @@ pub fn select_paths(entries: &[TreeEntryInput], options: &SelectOptions) -> Path
     let wanted = (selected("npm"), selected("gem"));
     let mut needs: BTreeMap<String, Need> = BTreeMap::new();
     for (root, files) in &per_root {
+        let requirements =
+            selected("pypi") && files.contains(crate::formats::governing_locks::PYPI_REQUIREMENTS);
         for rel in files {
-            let Some(need) = classify(rel, files, wanted) else {
-                continue;
+            let need = match classify(rel, files, wanted) {
+                Some(need) => need,
+                None if requirements && requirements_candidate(rel) => Need::Text,
+                None => continue,
             };
             let full = join_root(root, rel);
             let slot = needs.entry(full).or_insert(need);
@@ -656,6 +687,59 @@ mod tests {
             kind: "blob".into(),
             size: Some(10),
         }
+    }
+
+    #[test]
+    fn selects_requirements_includes_only_for_requirements_projects() {
+        let mut entries = vec![
+            blob("app/requirements.txt"),
+            blob("app/uv.toml"),
+            blob("app/requirements/base.in"),
+            blob("app/requirements/dev/python.txt"),
+            blob("app/base.txt"),
+            blob("app/requirements-dev.txt"),
+            blob("app/flags.in"),
+            blob("app/docs/index.txt"),
+            blob("app/notes.txt"),
+            blob("app/requirements/test.json"),
+            blob("lib/flags.in"),
+            blob("lib/uv.lock"),
+        ];
+        let mut link = blob("app/requirements/link.txt");
+        link.mode = "120000".into();
+        entries.push(link);
+        let options = SelectOptions {
+            project_roots: Some(vec!["app".into(), "lib".into()]),
+            ..Default::default()
+        };
+        let selected = select_paths(&entries, &options);
+        let paths: Vec<_> = selected.fetch_text.iter().map(String::as_str).collect();
+        for wanted in [
+            "app/requirements/base.in",
+            "app/requirements/dev/python.txt",
+            "app/base.txt",
+            "app/requirements-dev.txt",
+            "app/flags.in",
+        ] {
+            assert!(paths.contains(&wanted), "{wanted} missing from {paths:?}");
+        }
+        for unwanted in [
+            "app/docs/index.txt",
+            "app/notes.txt",
+            "app/requirements/test.json",
+            "lib/flags.in",
+            "app/requirements/link.txt",
+        ] {
+            assert!(!paths.contains(&unwanted), "{unwanted} in {paths:?}");
+        }
+        let selected = select_paths(
+            &entries,
+            &SelectOptions {
+                ecosystems: Some(vec!["npm".into()]),
+                ..options
+            },
+        );
+        assert!(!selected.fetch_text.iter().any(|s| s.ends_with("base.in")));
     }
 
     #[test]
