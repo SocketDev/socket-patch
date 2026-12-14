@@ -133,6 +133,25 @@ async fn multi_version_warning(
     ))
 }
 
+/// Note code: a crate this run puts behind a path `[patch]` entry for the
+/// first time. Cargo compiles a path source as local code, without the
+/// `--cap-lints allow` it passes for a registry crate (#2541).
+pub const LINTS_UNCAPPED: &str = "cargo_vendored_lints_uncapped";
+
+/// The [`LINTS_UNCAPPED`] note for `name@version`. Which crates it bites is
+/// not knowable without compiling them, so every newly wired crate gets it.
+fn lints_uncapped_warning(name: &str, version: &str) -> VendorWarning {
+    VendorWarning::new(
+        LINTS_UNCAPPED,
+        format!(
+            "cargo builds the vendored {name}@{version} as local code, without the \
+             `--cap-lints allow` it gives a registry crate: the crate's warnings are printed, \
+             `-D warnings` applies to it, and a lint its own source denies fails the build. \
+             Build the project once before you commit"
+        ),
+    )
+}
+
 /// True if a crate is vendored under `<project_root>/vendor/` (in either the
 /// `<name>-<version>/` or bare `<name>/` layout the cargo crawler probes). A
 /// real `cargo vendor` tree already provides committed, project-owned bytes
@@ -734,6 +753,9 @@ pub async fn vendor_cargo_crate<'a>(
         if let Some(w) = multi_version_warning(project_root, name, version).await {
             dry_warnings.push(w);
         }
+        if prior_manifest_path.is_none() && legacy_paths.is_empty() && !prior_socket_copy {
+            dry_warnings.push(lints_uncapped_warning(name, version));
+        }
         // Preview the wet run's lock edit — unless a live hosted redirect
         // still owns the lock entry: the wet run reverts it from the
         // redirect ledger first, so its lock is not this one.
@@ -1112,6 +1134,12 @@ pub async fn vendor_cargo_crate<'a>(
     // ── marker + ledger entry ─────────────────────────────────────────────
     let marker = VendorMarker::new("cargo", strip_purl_qualifiers(purl), record, vendored_at);
     write_marker_or_warn(&uuid_dir, &marker, &mut warnings).await;
+
+    // The crate was a registry source until this run (a re-vendor over
+    // Socket wiring already built it as a path source).
+    if !had_prior_wiring {
+        warnings.push(lints_uncapped_warning(name, version));
+    }
 
     let mut entry = cargo_entry(purl, name, record, &copy_rel, &ensured, lock_original);
     entry.artifact.file_inventory = file_inventory;
@@ -2429,7 +2457,7 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .all(|w| w.code == "vendor_prebuilt_downloaded"),
+                .all(|w| w.code == "vendor_prebuilt_downloaded" || w.code == LINTS_UNCAPPED),
             "unexpected warnings: {warnings:?}"
         );
 
@@ -2708,6 +2736,57 @@ mod tests {
         // The copy + manifest [patch] entry still landed.
         assert!(root.join(copy_rel()).join("src/lib.rs").exists());
         assert!(manifest_path(root).await.is_some());
+    }
+
+    /// #2541: the run that first puts a crate behind a path `[patch]` entry
+    /// says cargo stops capping its lints, wet or dry. A re-run in sync and
+    /// a patch update over the existing wiring do not repeat it: the crate
+    /// was already a path source.
+    #[tokio::test]
+    async fn first_vendor_notes_the_uncapped_lints_once() {
+        let noted = |warnings: &[VendorWarning]| {
+            warnings
+                .iter()
+                .filter(|w| w.code == LINTS_UNCAPPED)
+                .map(|w| w.detail.clone())
+                .collect::<Vec<_>>()
+        };
+        let (dir, blobs, pristine, record) = fixture().await;
+        let root = dir.path();
+
+        let (_, _, dry) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, true).await);
+        let (result, _, wet) =
+            expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, false).await);
+        assert!(result.success, "{:?}", result.error);
+        for warnings in [&dry, &wet] {
+            let details = noted(warnings);
+            assert_eq!(details.len(), 1, "{warnings:?}");
+            assert!(
+                details[0].contains("cfg-if@1.0.4") && details[0].contains("--cap-lints allow"),
+                "{details:?}"
+            );
+        }
+
+        for dry_run in [true, false] {
+            let (_, _, again) =
+                expect_done(run_vendor(PURL, root, &blobs, &pristine, &record, dry_run).await);
+            assert!(
+                noted(&again).is_empty(),
+                "in sync, dry={dry_run}: {again:?}"
+            );
+        }
+        let mut update = record.clone();
+        update.uuid = UUID2.into();
+        for dry_run in [true, false] {
+            let (result, _, updated) =
+                expect_done(run_vendor(PURL, root, &blobs, &pristine, &update, dry_run).await);
+            assert!(result.success, "{:?}", result.error);
+            assert!(
+                noted(&updated).is_empty(),
+                "patch update, dry={dry_run}: {updated:?}"
+            );
+        }
     }
 
     /// A failed FRESH vendor unwinds the whole `<uuid>/` dir with

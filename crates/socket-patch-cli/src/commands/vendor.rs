@@ -841,6 +841,7 @@ fn advisory_tier(code: &str) -> AdvisoryTier {
         | "vendor_takeover_reverted_redirect"
         | "cargo_wiring_migrated"
         | "cargo_version_tagged"
+        | vendor::cargo::LINTS_UNCAPPED
         | vendor::GIT_METADATA_WRITTEN => AdvisoryTier::Note,
         _ => AdvisoryTier::Warning,
     }
